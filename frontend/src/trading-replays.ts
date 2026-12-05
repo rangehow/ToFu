@@ -14,8 +14,8 @@ const STATUS_LABEL = {
 } as const;
 
 export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void {
-  mountTradingHoldings(root, host);
-  mountTradingTransactions(root, host);
+  const refreshJournal = mountTradingTransactions(root, host);
+  mountTradingHoldings(root, host, refreshJournal);
   const form = root.querySelector<HTMLFormElement>('#tradingReplayQuery');
   const run = form?.querySelector<HTMLInputElement>('[name="run"]');
   const date = form?.querySelector<HTMLInputElement>('[name="date"]');

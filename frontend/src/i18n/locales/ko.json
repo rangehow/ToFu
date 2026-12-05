@@ -7484,5 +7484,7 @@
   "trading.sell": "매도",
   "trading.transactionsEmpty": "거래 내역 없음",
   "trading.addHolding": "보유 자산 추가",
-  "trading.assetName": "자산 이름"
+  "trading.assetName": "자산 이름",
+  "trading.holdingActions": "작업",
+  "trading.confirmRemoveHolding": "이 보유 종목을 제거하고 거래 내역에 매도를 기록할까요?"
 }

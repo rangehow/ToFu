@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
 };
 
@@ -247,7 +247,7 @@ async fn trading_holdings_pages_current_owner_and_projects_book_data() {
     assert_eq!(
         holdings[0],
         json!({
-            "id":(trading_list_limit() + 1).to_string(),"symbol":"600519","buy_price":15.0,"buy_date":"2024-12-31",
+            "id":(trading_list_limit() + 1).to_string(),"version":"1","symbol":"600519","buy_price":15.0,"buy_date":"2024-12-31",
             "shares":2.5,"note":"owner note","asset_name":"name",
         })
     );
@@ -542,6 +542,7 @@ async fn trading_transactions_preserve_the_latest_window_and_owner_scope() {
 struct HoldingWrites {
     rows: Mutex<BTreeMap<String, Value>>,
     batches: AtomicUsize,
+    lose_response: AtomicBool,
 }
 
 impl ApiStoragePort for HoldingWrites {
@@ -559,11 +560,7 @@ impl ApiStoragePort for HoldingWrites {
         if operation == TRADING_GET {
             return Ok(rows
                 .get(payload["key"].as_str().unwrap())
-                .map(|document| {
-                    json!({
-                        "document":document,"version":1,
-                    })
-                })
+                .cloned()
                 .unwrap_or(Value::Null));
         }
         assert_eq!(operation, TRADING_LIST);
@@ -571,7 +568,7 @@ impl ApiStoragePort for HoldingWrites {
         Ok(Value::Array(
             rows.iter()
                 .filter(|(key, _)| key.starts_with(prefix))
-                .map(|(_, document)| json!({"document":document,"version":1}))
+                .map(|(_, receipt)| receipt.clone())
                 .collect(),
         ))
     }
@@ -586,36 +583,82 @@ impl ApiStoragePort for HoldingWrites {
         assert_eq!(payload["user_id"], 7);
         assert!(key.is_some_and(|key| key.starts_with("http:")));
         let mutations = payload["mutations"].as_array().unwrap();
-        assert_eq!(mutations.len(), 3);
-        assert_eq!(
-            mutations
-                .iter()
-                .map(|mutation| mutation["document"]["logical_table"].as_str().unwrap())
-                .collect::<Vec<_>>(),
+        let tables = mutations
+            .iter()
+            .map(|mutation| {
+                if mutation["action"] == "delete" {
+                    assert!(mutation["key"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("row|trading_holdings|"));
+                    "delete_holding"
+                } else {
+                    mutation["document"]["logical_table"].as_str().unwrap()
+                }
+            })
+            .collect::<Vec<_>>();
+        assert!(matches!(
+            tables.as_slice(),
             [
                 "trading_holdings",
                 "trading_transactions",
                 "trading_holding_add_receipts"
-            ]
-        );
+            ] | ["trading_holdings", "trading_holding_change_receipts"]
+                | [
+                    "delete_holding",
+                    "trading_transactions",
+                    "trading_holding_change_receipts"
+                ]
+        ));
         let mut rows = self.rows.lock().unwrap();
         for mutation in mutations {
             let document = &mutation["document"];
-            assert_eq!(mutation["expected_version"], 0);
-            assert_eq!(document["owner_user_id"], 7);
-            assert!(rows
-                .insert(document["key"].as_str().unwrap().into(), document.clone())
-                .is_none());
+            let id = if mutation["action"] == "delete" {
+                mutation["key"].as_str().unwrap()
+            } else {
+                assert_eq!(document["owner_user_id"], 7);
+                document["key"].as_str().unwrap()
+            };
+            let version = rows
+                .get(id)
+                .map_or(0, |row| row["version"].as_u64().unwrap());
+            if mutation["expected_version"] != version {
+                return Err(RouteStorageError::new(
+                    "database_conflict",
+                    "Fixture version conflict",
+                    false,
+                    None,
+                    None,
+                ));
+            }
+        }
+        let mut results = Vec::new();
+        for mutation in mutations {
+            if mutation["action"] == "delete" {
+                let key = mutation["key"].as_str().unwrap();
+                assert!(rows.remove(key).is_some());
+                results.push(json!({"key": key, "deleted": true}));
+            } else {
+                let document = &mutation["document"];
+                let key = document["key"].as_str().unwrap();
+                let version = mutation["expected_version"].as_u64().unwrap() + 1;
+                rows.insert(key.into(), json!({"document":document,"version":version}));
+                results.push(json!({"key": key, "version": version}));
+            }
         }
         self.batches.fetch_add(1, Ordering::Relaxed);
-        // The write was applied. Recover the result through the owned receipt.
-        Err(RouteStorageError::new(
-            "database_unavailable",
-            "Fixture lost the response",
-            true,
-            None,
-            None,
-        ))
+        if self.lose_response.swap(false, Ordering::Relaxed) {
+            // The write was applied. Recover the result through the owned receipt.
+            Err(RouteStorageError::new(
+                "database_unavailable",
+                "Fixture lost the response",
+                true,
+                None,
+                None,
+            ))
+        } else {
+            Ok(json!({"results": results}))
+        }
     }
 }
 
@@ -624,27 +667,43 @@ async fn add_holding_fixture(
     actor: &AuthContext,
     body: &Value,
 ) -> (StatusCode, Value) {
+    write_holding_fixture(
+        routes,
+        actor,
+        Method::POST,
+        "/api/v4/trading/holdings",
+        "holding-fixture",
+        body,
+    )
+    .await
+}
+
+async fn write_holding_fixture(
+    routes: &NativeRoutes,
+    actor: &AuthContext,
+    method: Method,
+    path: &str,
+    key: &'static str,
+    body: &Value,
+) -> (StatusCode, Value) {
     let mut headers = HeaderMap::new();
     headers.insert(
         http::header::CONTENT_TYPE,
         http::HeaderValue::from_static("application/json"),
     );
-    headers.insert(
-        "idempotency-key",
-        http::HeaderValue::from_static("holding-fixture"),
-    );
+    headers.insert("idempotency-key", http::HeaderValue::from_static(key));
     let response = routes
         .handle(
-            &Method::POST,
-            "/api/v4/trading/holdings",
-            None,
+            &method,
+            path.split('?').next().unwrap(),
+            path.split_once('?').map(|(_, query)| query),
             &headers,
             Bytes::from(body.to_string()),
             Some(actor),
             "trading-holding-fixture",
         )
         .await
-        .expect("native holding insertion");
+        .expect("native holding write");
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, serde_json::from_slice(&bytes).unwrap())
@@ -653,6 +712,7 @@ async fn add_holding_fixture(
 #[tokio::test]
 async fn trading_holding_add_recovers_a_committed_receipt_and_records_one_purchase() {
     let store = Arc::new(HoldingWrites::default());
+    store.lose_response.store(true, Ordering::Relaxed);
     let routes = NativeRoutes::with_store(store.clone());
     assert!(routes.claims_mutation(&Method::POST, "/api/v4/trading/holdings"));
     let actor = principal(7, true);
@@ -674,6 +734,11 @@ async fn trading_holding_add_recovers_a_committed_receipt_and_records_one_purcha
         StatusCode::FORBIDDEN
     );
     assert_eq!(store.batches.load(Ordering::Relaxed), 1);
+    assert!(store.rows.lock().unwrap().values().any(|receipt| {
+        receipt["document"]["logical_table"] == "trading_holding_add_receipts"
+            && receipt["document"]["row"]["input_digest"]
+                == "a108a2df756250a19fb58a228f0b6777540cf9fab9d955379e162ce86a697b33"
+    }));
 
     let (_, holdings) = read(
         &routes,
@@ -699,4 +764,167 @@ async fn trading_holding_add_recovers_a_committed_receipt_and_records_one_purcha
     assert_eq!(journal["data"]["transactions"].as_array().unwrap().len(), 1);
     assert_eq!(journal["data"]["transactions"][0]["amount"], 2.67);
     assert_eq!(journal["data"]["transactions"][0]["type"], "buy");
+}
+
+#[tokio::test]
+async fn trading_holding_edits_are_versioned_and_never_rewrite_the_purchase() {
+    let store = Arc::new(HoldingWrites::default());
+    let routes = NativeRoutes::with_store(store.clone());
+    let actor = principal(7, true);
+    let first = json!({"symbol":"FUND","asset_name":"Original","shares":1,"buy_price":4,"buy_date":"2024-01-08","note":"original"});
+    let (status, accepted) = add_holding_fixture(&routes, &actor, &first).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = accepted["data"]["holding_id"].as_str().unwrap();
+    let path = format!("/api/v4/trading/holdings/{id}");
+    assert!(routes.claims_mutation(&Method::PUT, &path));
+
+    let edit = json!({"shares":2,"buy_price":12,"buy_date":"2024-01-12","note":"first edit","expected_version":"1"});
+    let later = json!({"shares":3,"buy_price":13,"buy_date":"2024-01-13","note":"later edit","expected_version":"2"});
+    for (key, input) in [
+        ("first-edit", &edit),
+        ("later-edit", &later),
+        ("first-edit", &edit),
+    ] {
+        let (status, response) =
+            write_holding_fixture(&routes, &actor, Method::PUT, &path, key, input).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["data"]["holding_id"], id);
+    }
+    let (status, _) =
+        write_holding_fixture(&routes, &actor, Method::PUT, &path, "stale-edit", &edit).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let changed = json!({"shares":10,"expected_version":"3"});
+    let (status, _) =
+        write_holding_fixture(&routes, &actor, Method::PUT, &path, "first-edit", &changed).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = write_holding_fixture(
+        &routes,
+        &actor,
+        Method::PUT,
+        "/api/v4/trading/holdings/1",
+        "missing-edit",
+        &edit,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(store.batches.load(Ordering::Relaxed), 3);
+
+    let (_, body) = read(
+        &routes,
+        Method::GET,
+        "/api/v4/trading/holdings",
+        Some(&actor),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let row = &body["data"]["holdings"][0];
+    assert_eq!(row["version"], "3");
+    assert_eq!(row["shares"], 3.0);
+    assert_eq!(row["asset_name"], "Original");
+    assert_eq!(row["note"], "later edit");
+    let (_, body) = read(
+        &routes,
+        Method::GET,
+        "/api/v4/trading/transactions",
+        Some(&actor),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let journal = body["data"]["transactions"].as_array().unwrap();
+    assert_eq!(journal.len(), 1);
+    assert_eq!(journal[0]["amount"], 4.0);
+    assert_eq!(journal[0]["note"], "original");
+}
+
+#[tokio::test]
+async fn trading_holding_removal_fences_stale_versions_and_preserves_exactly_one_sale() {
+    let store = Arc::new(HoldingWrites::default());
+    let routes = NativeRoutes::with_store(store.clone());
+    let actor = principal(7, true);
+    let purchase = json!({
+        "symbol":"FUND","asset_name":"Original","shares":2,
+        "buy_price":12.5,"buy_date":"2024-01-08","note":"original"
+    });
+    let (status, body) = add_holding_fixture(&routes, &actor, &purchase).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = body["data"]["holding_id"].as_str().unwrap();
+    let path = format!("/api/v4/trading/holdings/{id}");
+    assert!(routes.claims_mutation(&Method::DELETE, &path));
+    let stale = format!("{path}?expected_version=2");
+    assert_eq!(
+        write_holding_fixture(
+            &routes,
+            &actor,
+            Method::DELETE,
+            &stale,
+            "stale-remove",
+            &Value::Null
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    let duplicate_query = format!("{path}?expected_version=1&expected_version=2");
+    assert_eq!(
+        write_holding_fixture(
+            &routes,
+            &actor,
+            Method::DELETE,
+            &duplicate_query,
+            "invalid-remove",
+            &Value::Null
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    store.lose_response.store(true, Ordering::Relaxed);
+    let requested = format!("{path}?expected_version=1");
+    for _ in 0..2 {
+        let (status, result) = write_holding_fixture(
+            &routes,
+            &actor,
+            Method::DELETE,
+            &requested,
+            "exact-remove",
+            &Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(result["data"]["holding_id"], id);
+    }
+    let (status, _) = write_holding_fixture(
+        &routes,
+        &actor,
+        Method::DELETE,
+        &requested,
+        "new-remove",
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(store.batches.load(Ordering::Relaxed), 2);
+    let (_, body) = read(
+        &routes,
+        Method::GET,
+        "/api/v4/trading/holdings",
+        Some(&actor),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["data"]["holdings"], json!([]));
+    let (_, body) = read(
+        &routes,
+        Method::GET,
+        "/api/v4/trading/transactions",
+        Some(&actor),
+    )
+    .await;
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    let journal = body["data"]["transactions"].as_array().unwrap();
+    assert_eq!(journal.len(), 2);
+    let sale = journal.iter().find(|row| row["type"] == "sell").unwrap();
+    assert_eq!(sale["amount"], 25.0);
+    assert_eq!(sale["symbol"], "FUND");
+    assert_eq!(sale["tx_date"].as_str().unwrap().len(), 10);
 }

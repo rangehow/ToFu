@@ -2,6 +2,7 @@
 //! text is a transport reply; the provider checkpoints only effect metadata.
 
 use crate::command_services::CommandServices;
+use crate::placement_advice::WorkspaceCandidates;
 use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceSelector};
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
@@ -21,6 +22,10 @@ pub struct WorkspaceExecRequest {
     pub uri: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<WorkspaceSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_candidates: Option<WorkspaceCandidates>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_runtime_path: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub runtimes: BTreeSet<String>,
     pub command: String,
@@ -33,15 +38,21 @@ pub struct WorkspaceExecRequest {
 
 impl WorkspaceExecRequest {
     pub fn validate(&self) -> io::Result<()> {
-        match (&self.selection, self.uri.is_empty()) {
-            (None, false) => {}
-            (Some(selection), true) if !selection.workspace.trim().is_empty() => {}
+        match (&self.selection, self.uri.is_empty(), &self.workspace_candidates) {
+            (None, false, None) => {}
+            (Some(selection), true, None) if !selection.workspace.trim().is_empty() => {}
+            (None, true, Some(candidates)) if !matches!(candidates, WorkspaceCandidates::Explicit(list) if list.is_empty()) => {}
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "Choose a registered workspace or a workspace directory address.",
+                    "Choose one workspace, a workspace directory address, or a nonempty workspace candidate selection.",
                 ))
             }
+        }
+        if self.home_runtime_path.as_deref().is_some_and(|path| {
+            self.workspace_candidates.is_none() || path.contains('\0')
+        }) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Invalid Home runtime search path."));
         }
         if self.runtimes.iter().any(|name| name.trim().is_empty()) {
             return Err(io::Error::new(
@@ -191,6 +202,8 @@ pub enum WorkspaceExecReply {
     Finished {
         node: crate::NodeId,
         output: CommandOutput,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace: Option<String>,
     },
     Stopped {
         entered: bool,

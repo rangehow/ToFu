@@ -935,7 +935,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" &&
                 printf '%s' "$DOWNLOAD_URL"
         "#).await;
-        let WorkspaceExecReply::Finished { node, output } = result else {
+        let WorkspaceExecReply::Finished { node, output, .. } = result else {
             panic!("Could not read the named file on the replacement node: {result:?}");
         };
         assert_eq!(node.as_str(), "file-replacement");
@@ -1055,7 +1055,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(plan["execution"]["run_command"]["services"], inputs["services"]);
         let result = workspace_command(&directory.0, &inputs,
             r#"curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" && printf '%s' "$DOWNLOAD_URL""#).await;
-        let WorkspaceExecReply::Finished { node, output } = result else {
+        let WorkspaceExecReply::Finished { node, output, .. } = result else {
             panic!("Could not read the shared file in its serving workspace: {result:?}");
         };
         assert_eq!(node.as_str(), "file-provider");

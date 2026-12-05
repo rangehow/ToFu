@@ -692,12 +692,15 @@ async fn audit_endpoint_coverage_inventory() {
     let endpoints = idx["endpoints"].as_array().unwrap();
 
     let tmp = new_temp_dir("audit");
+    // Mutation probes, including update/start, must stay in the fixture.
+    let project_root = tmp.0.join("project");
+    std::fs::create_dir(&project_root).unwrap();
     let audit_store = Wave7MockStore::new();
     let routes = NativeRoutes::with_store(audit_store.clone())
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root);
+        .with_project_root(project_root);
 
     let admin = make_principal(1, "audit-key", &["admin"], false);
     let mut headers = HeaderMap::new();

@@ -457,6 +457,13 @@ Older launch records continue to
 support activity and completion recovery until their commands finish.
 [Linux pidfd signal semantics](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
 
+On Linux, a local command in an ordinary saved conversation automatically
+hands off after 120 seconds of subprocess time. An active stdin prompt keeps
+the process in the foreground until the prompt settles. A completed or
+stopped command never hands off. An execution deadline still applies to the
+original process after transfer. Automatic and manual handoffs share
+the same child, captured output, receipt and stop control.
+
 The originating saved conversation can also use `kill` after a manual
 foreground-to-background handoff on Linux. The resident checks the original
 owner, tenant and conversation before asking its reaper to stop the process.

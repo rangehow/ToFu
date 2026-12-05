@@ -507,9 +507,20 @@ fn scheduled_compaction_kind(owner: u64, operation: &str, payload: &Map<String, 
     if operation == "record.get" {
         return Some("query");
     }
+    if payload.contains_key(tofu_db::scheduled_compaction::CLAIM) {
+        return (operation == "record.put"
+            && tofu_db::scheduled_compaction::MarkerClaim::parse(payload).is_some())
+            .then_some("command");
+    }
     let version = payload.get("expected_version")?.as_u64()?;
     let marker = match operation {
-        "record.put" if version == 0 => payload.get("value")?.as_object()?,
+        "record.put" if version == 0 => {
+            let value = payload.get("value")?.as_object()?;
+            if value.contains_key("claim") {
+                return None;
+            }
+            value
+        }
         "record.delete" if version > 0 => payload.get("expected_value")?.as_object()?,
         _ => return None,
     };
@@ -1509,6 +1520,11 @@ impl SessionTransport for SqlSession {
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
             && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
         {
+            if payload.contains_key(tofu_db::scheduled_compaction::CLAIM)
+                && !self.turn_event_owner_scope
+            {
+                return Ok(refusal("database_unsupported", "Scheduled compaction requires the scoped Worker authority"));
+            }
             let Some(kind) = scheduled_compaction_kind(self.owner, operation, payload) else {
                 return Ok(refusal("database_forbidden", "Scheduled compaction record escaped the configured owner"));
             };

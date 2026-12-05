@@ -190,6 +190,35 @@ fn finish_failure(
     )
 }
 
+/// Read the conversation's retained paper-document projection for diagnostics.
+///
+/// `paper.document.current` follows the same source pointer the preview uses,
+/// so this reports the latest retained receipt without compiling or mutating
+/// the document.
+pub fn read_paper_build_diagnostics(
+    store: &dyn PaperBuildStore,
+    owner_user_id: u64,
+    conversation_id: &str,
+) -> PaperResult<Value> {
+    let projection = command(
+        store,
+        "paper.document.current",
+        json!({"user_id": owner_user_id, "conversation_id": conversation_id}),
+    )?;
+    if projection.is_null() {
+        return Ok(json!({
+            "document_id": Value::Null,
+            "status": "unselected",
+            "receipt": Value::Null,
+        }));
+    }
+    Ok(json!({
+        "document_id": projection["document_id"],
+        "status": projection["status"],
+        "receipt": projection["receipt"],
+    }))
+}
+
 /// Register, execute, retain and finish one Overleaf build.
 ///
 /// Successful builds return `{receipt, document_id, generation, published,
@@ -368,6 +397,11 @@ mod tests {
                 .push((operation.to_owned(), payload.clone()));
             match operation {
                 "paper.document.register" => Ok(json!({"document_id": "d".repeat(64)})),
+                "paper.document.current" => Ok(json!({
+                    "document_id": "d".repeat(64),
+                    "status": "ready",
+                    "receipt": {"build_id": "b".repeat(32), "status": "success"},
+                })),
                 "paper.document.request" => Ok(json!({"generation": 3})),
                 "paper.artifact.prepare" => Ok(json!({"next_sequence": 0})),
                 "paper.artifact.append" => Ok(json!({"next_sequence": 1})),
@@ -393,6 +427,15 @@ mod tests {
             build_id: "b".repeat(32),
             now_ms: 1_800_000_000_000,
         }
+    }
+
+    #[test]
+    fn diagnostics_read_the_current_retained_receipt() {
+        let store = MockStore::default();
+        let view = read_paper_build_diagnostics(&store, 7, "conv").unwrap();
+        assert_eq!(view["document_id"], "d".repeat(64));
+        assert_eq!(view["receipt"]["build_id"], "b".repeat(32));
+        assert_eq!(view["receipt"]["status"], "success");
     }
 
     #[test]

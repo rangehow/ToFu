@@ -603,6 +603,24 @@ Replaying the same tool call returns the saved review. A changed configuration
 revision requires a fresh review. A paired-root fixture with two writable
 bindings adds a 247-byte compact snapshot to the existing change record.
 
+**Problem.** A command rejected for missing execution approval used to leave
+the model or owner to rediscover the correct workspace binding.
+
+**Decision.** When a writable command target is available and its execution
+grant is missing, Home returns the exact `enable_workspace_execution`
+request for the logical binding root. The refused command's effect remains
+`not_started`. The conversation shows the review action for that
+server-proven outcome. Clicking it prepares the existing owner approval in
+the conversation using the current binding and configuration revision. The
+model can use the same request with `resource_change`. Draft creation and
+approval run no command. Home keeps ordinary refusal prose separate from
+the structured action, including prose returned by a paired node.
+
+**Alternatives considered.** Creating drafts on every refusal would produce
+unused approval records. Offering a review for a read-only root, unavailable
+node, or an unrelated admission failure would ask for a grant that cannot
+fix the refusal.
+
 **Alternatives considered.** Deriving the address from the new directory
 would lose the workspace's identity. Resolving the address again every time
 the review opens would let another move change the subject of the approval.

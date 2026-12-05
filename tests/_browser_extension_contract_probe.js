@@ -1530,6 +1530,30 @@ async function cookieMatchProbe() {
   };
 }
 
+async function cookiePresenceProbe() {
+  const cookie = (domain, name) => ({
+    domain, name,
+    get value() { throw new Error('cookie values must not be read'); },
+  });
+  const queries = [];
+  chrome.cookies.getAll = async (details) => {
+    queries.push(details);
+    return [
+      cookie('.fixture.invalid', 'sid'),
+      cookie('www.fixture.invalid', 'other'),
+      cookie('suffixfixture.invalid', 'sid'),
+    ];
+  };
+  context.__presence = {domain:'fixture.invalid', names:['sid']};
+  const named = await vm.runInContext("executeCommand('cookie_presence', __presence)", context);
+  context.__presence.names = [];
+  const unnamed = await vm.runInContext("executeCommand('cookie_presence', __presence)", context);
+  return {
+    named, unnamed, queries,
+    advertised: vm.runInContext("BROWSER_CAPABILITIES.includes('cookie_presence')", context),
+  };
+}
+
 async function temporaryTabTimeoutProbe() {
   const timers = new Map();
   let timerId = 0;
@@ -2006,6 +2030,7 @@ const probes = {
   researchHintBudget: researchHintBudgetProbe,
   pagination: paginationProbe,
   cookieMatch: cookieMatchProbe,
+  cookiePresence: cookiePresenceProbe,
 };
 
 Promise.resolve().then(async () => {

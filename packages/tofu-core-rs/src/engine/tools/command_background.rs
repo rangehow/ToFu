@@ -213,14 +213,16 @@ impl Delivery {
     }
 
     #[cfg(target_os = "linux")]
-    pub(in crate::engine) fn prepare_handoff(self, command: &str, pid: u32) -> std::io::Result<Completion> {
+    pub(in crate::engine) fn prepare_handoff(
+        self, command: &str, pid: u32, deadline: Option<Instant>,
+    ) -> std::io::Result<Completion> {
         let command_id = format!("bg_{}", crate::round::random_hex(6));
         let mut record = Record::create(
             &self.data_root, &self.storage, &self.conversation, &command_id, command,
             self.wake.as_ref().map(|(attempt, _)| attempt.as_str()),
         )?;
         record.prepare_handoff(pid)?;
-        Ok(Completion { delivery: self, command_id, deadline: None, record })
+        Ok(Completion { delivery: self, command_id, deadline, record })
     }
 
     #[cfg(target_os = "linux")]
@@ -398,6 +400,16 @@ impl Completion {
     pub(in crate::engine) fn accept_handoff(&mut self) {
         #[cfg(target_os = "linux")]
         self.record.accept_handoff();
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn captures_handoff(&self) -> bool {
+        self.record.captures_handoff()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn deadline(&self) -> Option<Instant> {
+        self.deadline
     }
 
     #[cfg(target_os = "linux")]

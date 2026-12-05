@@ -570,41 +570,15 @@ async fn handle_delete_def(
     v4_json_response(method, StatusCode::OK, &json!({}), request_id)
 }
 
-// ── Durable run helpers (layout guard + outcome projection) ───────────
+// ── Durable run helpers (layout + outcome projection) ─────────────────
 
-fn has_definition_layout(definition: &Map<String, Value>) -> bool {
-    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
-        return true;
+fn project_run_layout(run: &mut Map<String, Value>) {
+    let Some(definition) = run.get_mut("definition").filter(|value| value.is_object()) else {
+        return;
     };
-    for node in nodes {
-        let Some(nobj) = node.as_object() else {
-            return false;
-        };
-        let Some(pos) = nobj.get("pos").and_then(Value::as_object) else {
-            return false;
-        };
-        let valid_x = pos
-            .get("x")
-            .and_then(Value::as_f64)
-            .is_some_and(f64::is_finite);
-        let valid_y = pos
-            .get("y")
-            .and_then(Value::as_f64)
-            .is_some_and(f64::is_finite);
-        if !valid_x || !valid_y {
-            return false;
-        }
+    if !tofu_orchestration::graph::has_definition_layout(definition) {
+        *definition = tofu_orchestration::graph::project_definition_layout(definition);
     }
-    true
-}
-
-fn run_needs_python_fallthrough(run: &Map<String, Value>) -> bool {
-    if let Some(def) = run.get("definition").and_then(Value::as_object) {
-        if !has_definition_layout(def) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Mirror `lib/orchestration/_layout.py:layout_definition` (BFS layering +
@@ -1080,13 +1054,11 @@ async fn handle_list_tasks(
         let Some(mut obj) = row.as_object().cloned() else {
             continue;
         };
-        if run_needs_python_fallthrough(&obj) {
-            return None;
-        }
         if runs.len() < limit_usize {
             if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut obj).await {
                 return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
             }
+            project_run_layout(&mut obj);
         }
         project_run_outcome(&mut obj);
         runs.push(Value::Object(obj));
@@ -1142,12 +1114,10 @@ async fn handle_get_task(
             ));
         }
     };
-    if run_needs_python_fallthrough(&run) {
-        return None;
-    }
     if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
         return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
     }
+    project_run_layout(&mut run);
     project_run_outcome(&mut run);
     Some(v4_conditional_read_response(
         method,
@@ -1227,9 +1197,6 @@ async fn handle_task_events(
         ));
     };
 
-    if run_needs_python_fallthrough(&run) {
-        return None;
-    }
     if let Err(error) = observe_human_gate_expiry(routes, owner_id, &tenant, &mut run).await {
         return Some(crate::routes::v4_storage_problem(method, &error, path, request_id, false));
     }
@@ -1291,6 +1258,7 @@ async fn handle_task_events(
         json!({"requested": cursor, "next": next_cursor, "reset": cursor_reset}),
     );
     if done && caught_up {
+        project_run_layout(&mut run);
         data.insert("run".to_owned(), Value::Object(run));
     }
     Some(v4_conditional_read_response(

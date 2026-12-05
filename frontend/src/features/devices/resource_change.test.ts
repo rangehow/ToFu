@@ -425,18 +425,26 @@ it('shows a replacement preview and confirms its new ID only on a separate click
   const refreshDraft = vi.fn().mockResolvedValue(replacement);
   const confirm = vi.fn().mockResolvedValue({ ...replacement, state: 'applied', revision: 5 });
   const client = { confirmResourceChange: confirm };
+  const focusDraft = vi.fn(() => expect(document.querySelector('dialog[open]')).toBeNull());
+  const draftFollowup = vi.fn(() => focusDraft);
   const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, stale.id,
-    vi.fn(), undefined, stale, refreshDraft);
+    vi.fn(), undefined, stale, { replaceReview: refreshDraft, draftFollowup });
   const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
     .find(node => node.textContent === label);
   try {
     expect(button(t('devicesPage.wizard.confirm'))).toBeUndefined();
+    expect(button(t('devicesPage.change.draftFollowup'))).toBeUndefined();
     button(t('devicesPage.retry'))?.click();
     await vi.waitFor(() => expect(document.body.textContent).toContain('https://example.test/updated-report'));
     expect(refreshDraft).toHaveBeenCalledExactlyOnceWith(stale.id);
     expect(confirm).not.toHaveBeenCalled();
     button(t('devicesPage.wizard.confirm'))?.click();
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(replacement.id));
+    await vi.waitFor(() => expect(button(t('devicesPage.change.draftFollowup'))).toBeDefined());
+    expect(draftFollowup).not.toHaveBeenCalled();
+    button(t('devicesPage.change.draftFollowup'))?.click();
+    expect(draftFollowup).toHaveBeenCalledExactlyOnceWith({ ...replacement, state: 'applied', revision: 5 });
+    expect(focusDraft).toHaveBeenCalledOnce();
   } finally {
     close();
   }

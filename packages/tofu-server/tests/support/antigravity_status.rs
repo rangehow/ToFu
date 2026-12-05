@@ -179,7 +179,7 @@ fn verify_bound_catalog(sqlite: bool) {
         config(),
         json!([{
             "runtime":"acp","subscription":"antigravity","label":"Antigravity (CLI)","brand":"antigravity",
-            "connected":true,"refreshing":false,"models":models,
+            "connected":true,"availability":"no_route","refreshing":false,"models":models,
         }])
     );
 

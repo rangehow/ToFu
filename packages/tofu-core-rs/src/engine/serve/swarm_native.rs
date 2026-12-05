@@ -208,6 +208,8 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         claim,
         swarm,
         run,
+        #[cfg(target_os = "linux")]
+        conversation: &launch.conversation_id,
         agent_id: &launch.agent_id,
     };
     let Some(target) = bound_target(ctx, price) else {
@@ -246,6 +248,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         .into_iter().flatten().filter_map(|member| {
             let agent_id = member["agent_id"].as_str()?;
             Some(SwarmAgentState {
+                local_native_worker:false,
                 agent_id:agent_id.into(),
                 role:member["role"].as_str()?.into(),
                 status:member["status"].as_str()?.into(),
@@ -255,6 +258,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     if agents.is_empty() {
         // Before roster replies the acknowledged entry carried only this single Worker.
         agents.push(SwarmAgentState {
+            local_native_worker:false,
             agent_id:launch.agent_id.clone(),
             role:launch.role.clone(),
             status:"running".into(),
@@ -409,6 +413,8 @@ struct WorkerStore<'a> {
     claim: &'a WorkerClaim,
     swarm: &'a str,
     run: &'a str,
+    #[cfg(target_os = "linux")]
+    conversation: &'a str,
     agent_id: &'a str,
 }
 
@@ -435,6 +441,12 @@ impl WorkerStore<'_> {
             } else {
                 self.ctx.swarms.settle_native_member(
                     self.ctx.owner_user_id, self.swarm, self.run, self.agent_id, status,
+                );
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(scope) = super::super::resident::BackgroundCommandScope::from_storage(&self.ctx.client) {
+                self.ctx.registry.background_poll_events.swarm_changed(
+                    self.ctx.owner_user_id, self.conversation, scope, self.swarm, self.run,
                 );
             }
             Ok(())

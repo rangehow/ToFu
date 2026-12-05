@@ -492,11 +492,14 @@ and `all`. The same reaper and recovery watcher notify waiters after
 publishing their observations. Stop settles the waiting Turn and the
 background command continues under its original ownership. Conversation-
 latched callers can use `check_background_command`. `poll` also reads
-immediate snapshots of the current Swarm in the originating conversation.
-The same storage authority supplies member status, the exact current run ID
-and available terminal results. Swarm waits, earlier run archives through
-`poll`, other handle families and cross-process project-mailbox interruption
-remain migration work.
+snapshots of the current Swarm in the originating conversation. The same
+storage authority supplies member status, the exact current run ID and
+terminal results. Positive waits bind to that run when its pending members
+are registered with the current resident. The existing Worker emits the
+wake after its outcome commits. Other-resident members and members awaiting
+local registration return an immediate snapshot. Earlier run archives
+through `poll`, other handle families and cross-process project-mailbox
+interruption remain migration work.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

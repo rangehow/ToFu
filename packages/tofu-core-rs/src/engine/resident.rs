@@ -1484,6 +1484,7 @@ impl ActiveTurnRegistry {
 #[derive(Clone)]
 pub struct SwarmAgentState {
     pub agent_id: String,
+    pub(super) local_native_worker: bool,
     pub role: String,
     pub status: String,
     pub cancel: CancelToken,
@@ -1523,6 +1524,10 @@ impl SwarmSessionRegistry {
     }
 
     pub(crate) fn register_native_member(&self, mut session: SwarmSessionState, agent_id: &str) {
+        let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) else {
+            return;
+        };
+        session.agents[index].local_native_worker = true;
         let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
         let key = (session.owner_user_id, session.swarm_id.clone());
         let Some(current) = sessions.get_mut(&key).filter(|entry| entry.swarm_run_id == session.swarm_run_id) else {
@@ -1534,9 +1539,6 @@ impl SwarmSessionRegistry {
                 current.task_aliases.push(alias);
             }
         }
-        let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) else {
-            return;
-        };
         let mut member = session.agents.remove(index);
         if current.terminated {
             drop(sessions);
@@ -1627,6 +1629,19 @@ impl SwarmSessionRegistry {
             "swarm_id": session.swarm_id,
             "swarm_run_id": session.swarm_run_id,
             "agents": agents,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn observes_native_members(
+        &self, owner: u64, key: &str, run: &str, agents: &[&str],
+    ) -> bool {
+        let sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        sessions.get(&(owner, key.to_owned())).is_some_and(|session| {
+            session.swarm_run_id == run && session.active && !session.terminated
+                && agents.iter().all(|id| session.agents.iter().any(|agent| {
+                    agent.agent_id == *id && agent.local_native_worker
+                }))
         })
     }
 
@@ -3429,12 +3444,14 @@ mod tests {
             cancel: CancelToken::new(),
             agents: vec![
                 SwarmAgentState {
+                    local_native_worker: false,
                     agent_id: "first".into(),
                     role: "researcher".into(),
                     status: "running".into(),
                     cancel: first,
                 },
                 SwarmAgentState {
+                    local_native_worker: false,
                     agent_id: "sibling".into(),
                     role: "analyst".into(),
                     status: "running".into(),
@@ -4265,12 +4282,14 @@ mod tests {
             cancel: swarm_cancel.clone(),
             agents: vec![
                 SwarmAgentState {
+                    local_native_worker: false,
                     agent_id: "agent-a".into(),
                     role: "research".into(),
                     status: "running".into(),
                     cancel: agent_a_cancel.clone(),
                 },
                 SwarmAgentState {
+                    local_native_worker: false,
                     agent_id: "agent-b".into(),
                     role: "coder".into(),
                     status: "running".into(),

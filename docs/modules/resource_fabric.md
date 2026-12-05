@@ -682,8 +682,9 @@ requirements, model service, dependency service, and an observed network
 target. The private Home resource socket handles the request for the
 authenticated owner. Home uses its live pairing state and current grants.
 The storage decision includes the logical binding address. A caller can
-provide a workspace name, ID, or binding URI. When a workspace has several
-bindings, the request needs the intended binding in its path or URI.
+provide a workspace name, ID, or binding URI. A request without a path uses
+the registered primary binding. If there are several bindings with no
+primary, include the intended binding in the path or URI.
 Runtime requirements need fresh toolchain evidence before ranking.
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested

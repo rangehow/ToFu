@@ -148,6 +148,14 @@ impl AdviceRequest {
         } else {
             return Ok(None);
         };
+        let path = if path.is_empty() {
+            inventory
+                .workspace(&id)
+                .and_then(|workspace| workspace.bindings.iter().find(|binding| binding.primary))
+                .map_or(path, |binding| binding.alias.clone())
+        } else {
+            path
+        };
         Ok(Some((locate(inventory, &id, &path)?, path)))
     }
 }
@@ -342,6 +350,23 @@ mod tests {
         assert_eq!(
             advise(&inventory, unknown, 1.0).unwrap_err().code,
             codes::UNKNOWN_ALIAS
+        );
+        let mut multiple = config;
+        multiple["home_roots"].as_array_mut().unwrap().push(json!({
+            "resource_id":"archive","name":"Archive","path":"/archive","filesystem_id":"archive-disk"
+        }));
+        multiple["grants"].as_array_mut().unwrap().push(json!({
+            "id":"archive-read","node_id":"home","resource_id":"archive","capabilities":["workspace.read"]
+        }));
+        multiple["workspaces"][0]["bindings"].as_array_mut().unwrap().push(json!({
+            "alias":"archive","node_id":"home","resource_id":"archive","mode":"read_only","primary":false
+        }));
+        let primary =
+            registered::project(multiple.as_object().unwrap(), vec![], vec![], 1.0).unwrap();
+        let by_workspace = AdviceRequest::parse(&json!({"workspace":"Project"})).unwrap();
+        assert_eq!(
+            advise(&primary, by_workspace, 1.0).unwrap().summary["storage"]["address"],
+            "tofu://workspace/project/files/"
         );
         let mut command = input;
         command["execute"] = json!(true);

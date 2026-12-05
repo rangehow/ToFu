@@ -102,7 +102,8 @@ fn read_owned_board(
     };
     let mut indexed = BTreeMap::new();
     if head.get("taskKeys").is_some_and(Value::is_array) {
-        let prefix = scope_prefix(&json!(scope));
+        let expected_scope = json!(scope);
+        let prefix = scope_prefix(&expected_scope);
         let mut after = String::new();
         loop {
             let mut history_request = json!({
@@ -127,7 +128,7 @@ fn read_owned_board(
                     .ok_or_else(invalid_history)?;
                 let task_key = key.strip_prefix(&prefix).ok_or_else(invalid_history)?;
                 let record = &row["value"];
-                if record["key"] != task_key {
+                if record["key"] != task_key || record["scope"] != expected_scope {
                     return Err(invalid_history());
                 }
                 after.clear();

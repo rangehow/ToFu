@@ -103,7 +103,7 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
                 "board":{"summary":"Prototype verification","revision":7,"updatedAt":5,
                     "tasks":[{"title":"Review prototype","status":"completed"}]},
                 "taskKeys":[BOARD_TASK],
-                "historyDelta":[{"key":BOARD_TASK,"title":"Review prototype","formerTitles":["Prototype draft"],
+                "historyDelta":[{"scope":scope,"key":BOARD_TASK,"title":"Review prototype","formerTitles":["Prototype draft"],
                     "status":"completed","changedRevision":7,"changedAt":5}],
             },
         }), "report-progress-head");
@@ -113,15 +113,17 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
         };
         let active_prefix = history_prefix(1);
         let stale_prefix = history_prefix(2);
+        let mut stale_scope = scope.clone();
+        stale_scope["bindingRevision"] = json!(2);
         for (prefix, key, record, command) in [
             (active_prefix.as_str(), BOARD_TASK,
-                json!({"key":BOARD_TASK,"title":"Old cached label","changedRevision":6,"changedAt":4}),
+                json!({"scope":scope,"key":BOARD_TASK,"title":"Old cached label","changedRevision":6,"changedAt":4}),
                 "report-progress-index-behind"),
             (active_prefix.as_str(), ARCHIVED_TASK,
-                json!({"key":ARCHIVED_TASK,"title":"Archive findings","status":"completed",
+                json!({"scope":scope,"key":ARCHIVED_TASK,"title":"Archive findings","status":"completed",
                     "changedRevision":6,"changedAt":4}), "report-progress-indexed-history"),
             (stale_prefix.as_str(), STALE_TASK,
-                json!({"key":STALE_TASK,"title":"Wrong binding task","changedRevision":6,"changedAt":4}),
+                json!({"scope":stale_scope,"key":STALE_TASK,"title":"Wrong binding task","changedRevision":6,"changedAt":4}),
                 "report-progress-index-other-binding"),
         ] {
             seed("record.put", json!({

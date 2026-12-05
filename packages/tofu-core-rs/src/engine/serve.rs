@@ -1907,6 +1907,20 @@ fn build_provider_from_config(
     fallback_model: Option<&str>,
     conversation_id: &str,
     attempt_id: &str,
+) -> Result<ResidentStreamingProvider, String> {
+    build_provider_with_scheduled_budget(
+        ctx, attempt_config, model, fallback_model, conversation_id, attempt_id,
+    )
+    .map(|(provider, _)| provider)
+}
+
+fn build_provider_with_scheduled_budget(
+    ctx: &ServeContext,
+    attempt_config: &Map<String, Value>,
+    model: &str,
+    fallback_model: Option<&str>,
+    conversation_id: &str,
+    attempt_id: &str,
 ) -> Result<(ResidentStreamingProvider, Option<ContextBudgetConfig>), String> {
     let explicit_base_url = attempt_config
         .get("providerBaseUrl")
@@ -2949,7 +2963,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
     }
 
-    let (mut provider, scheduled_budget) = match build_provider_from_config(
+    let (mut provider, scheduled_budget) = match build_provider_with_scheduled_budget(
         ctx,
         &attempt_config,
         &model,

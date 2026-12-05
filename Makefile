@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help build-native test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -102,14 +102,17 @@ test-storage-recovery: ## Verify that an acknowledged write survives abrupt stor
 	$(RUST_TEST) --manifest-path $(NATIVE_STORAGE_MANIFEST) --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up
 
 test-slow: test-native ## Run the standalone runtime suites, including process tests
-test-visual: ## Browser/visual tests are not part of the Rust workspace
-	@echo "test-visual retired with the Python tooling"
+test-visual: build-frontend-tools ## Verify production bundle startup in Chromium
+	npm run build:frontend
+
 test-e2e: test-api test-chaos ## Run HTTP and process-recovery integration suites
-test-all: test-full ## Run the root workspace and standalone runtime suites
+test-all: test-full contracts-check test-frontend test-sdk ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
-test-frontend: ## Build and test the browser against the Rust contracts
+build-frontend-tools:
 	$(CARGO) build --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
+
+test-frontend: build-frontend-tools ## Build and test the browser against the Rust contracts
 	npm run check:frontend
 	npm run test:unit
 

@@ -1203,6 +1203,10 @@ pub enum TransactionIrStep {
         updated_at_ms: u64,
         slot: usize,
     },
+    VerifyProjectLinkedRework {
+        project: String,
+        assignment: Value,
+    },
     ProjectDispatchCutover {
         project: String,
         committed_at_ms: u64,
@@ -2463,6 +2467,18 @@ impl TransactionIr {
                     if *updated_at_ms == 0 {
                         return Err(invalid_input("Transaction IR document timestamp is zero"));
                     }
+                }
+                TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
+                    if project.trim().is_empty() || project.contains('\0')
+                        || project.chars().count() > crate::generated_project_dispatch_storage::PROJECT_PATH_CHARACTERS
+                        || assignment["request"]["projectPath"] != project.as_str()
+                    {
+                        return Err(invalid_input("Invalid project rework witness"));
+                    }
+                    let encoded = serde_json::to_vec(assignment)
+                        .map_err(|_| invalid_input("Invalid project rework witness"))?;
+                    literal_bytes = literal_bytes.checked_add(encoded.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
                     let initialized = initialized_slots.get_or_insert(*slot);
@@ -7117,6 +7133,7 @@ fn prepare_transaction_ir_mode(
                         "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
                         "projectConsultationDispatch": 1,
                         "projectConsultationTextDependencies": 1,
+                        (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1
                     }))
@@ -8827,6 +8844,9 @@ fn prepare_transaction_ir_mode(
                     serde_json::to_vec(&json!({"version": version}))
                         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?,
                 ));
+            }
+            TransactionIrStep::VerifyProjectLinkedRework { project, assignment } => {
+                crate::turn::project_birth::verify_linked_rework(database, &mut transaction, project, assignment)?;
             }
             TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::project_dispatch_cutover::advance(

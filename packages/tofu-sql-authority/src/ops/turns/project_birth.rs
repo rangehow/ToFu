@@ -3,7 +3,7 @@
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::project_dispatch::{
-    dependency_states_permit, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
+    dependency_evidence_consumed, dependency_states_permit, LINKED_REWORK_CONFIG, segmented_ready, DependencyScope, DispatchDocument, TextDependency,
     TextDependencyGraph,
 };
 
@@ -56,6 +56,19 @@ fn put_assignment(session: &Session<'_>, project_key: &str, document: &DispatchD
     Ok(())
 }
 
+pub(in crate::ops) fn verify_linked_rework(
+    session: &Session<'_>,
+    owner: i64,
+    project: &str,
+    key: &str,
+    assignment: &Value,
+) -> OpResult<()> {
+    if assignment["grant"]["owner"] != owner || assignment["request"]["projectPath"] != project {
+        return fail("database_conflict", "Invalid linked project rework scope");
+    }
+    check_dependencies(session, owner, assignment, key, false)
+}
+
 fn check_dependencies(
     session: &Session<'_>,
     owner: i64,
@@ -70,7 +83,7 @@ fn check_dependencies(
     let Some(mut graph) = TextDependencyGraph::new(row) else {
         return fail("database_conflict", "Invalid project consultation prerequisites");
     };
-    if request["dependencies"].is_null() || request["dependencies"].as_array().is_some_and(Vec::is_empty) {
+    if graph.is_empty() {
         return Ok(());
     }
     let binding = record(session, BINDINGS, project_key)?;
@@ -249,6 +262,9 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
             }
         },
     });
+    if !frozen["reworkOf"].is_null() {
+        pair["config"][LINKED_REWORK_CONFIG] = Value::Bool(true);
+    }
     if assignment.is_segmented() {
         pair["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] = Value::Bool(true);
     }
@@ -419,7 +435,8 @@ fn associated_grant(
     {
         return fail("database_conflict", "Project consultation is no longer the staged association");
     }
-    check_dependencies(session, owner, row, &project_key, true)?;
+    check_dependencies(session, owner, row, &project_key,
+        dependency_evidence_consumed(&row["request"], config))?;
     Ok(AssociatedGrant { project_key, document })
 }
 

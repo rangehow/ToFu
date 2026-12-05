@@ -34,6 +34,13 @@ pub enum ProposalError {
     Conflict,
     Forbidden,
     InvalidSnapshot,
+    AllocationFailed(String),
+}
+
+pub struct ProposalAuthor<'a> {
+    pub subject: &'a str,
+    pub task: &'a str,
+    pub now_ms: i64,
 }
 
 pub struct RecordProposal<'a> {
@@ -85,6 +92,9 @@ impl<'a> RecordProposal<'a> {
             .get("text")
             .and_then(|value| bounded_text(value, limits().text_chars))
             .ok_or("Invalid WorkingFactRecord: text length must be 1..=2000")?;
+        if text.trim().is_empty() {
+            return Err("Working fact text must not be blank");
+        }
         let sources = command
             .get("sources")
             .and_then(Value::as_array)
@@ -123,9 +133,8 @@ impl<'a> RecordProposal<'a> {
     pub fn apply(
         &self,
         facts: &mut Map<String, Value>,
-        subject: &str,
-        producer_task: &str,
-        now_ms: i64,
+        author: ProposalAuthor<'_>,
+        allocate_fact_id: impl FnOnce() -> Result<String, String>,
         state: impl Fn(&Value) -> (&'static str, &'static str),
         has_quote: impl Fn(&Value) -> bool,
     ) -> Result<String, ProposalError> {
@@ -215,11 +224,11 @@ impl<'a> RecordProposal<'a> {
         let created_at = previous
             .and_then(|fact| fact.get("createdAt"))
             .and_then(Value::as_i64)
-            .unwrap_or(now_ms);
-        let id = self
-            .id
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("wf_{}", uuid::Uuid::new_v4().simple()));
+            .unwrap_or(author.now_ms);
+        let id = match self.id {
+            Some(id) => id.to_owned(),
+            None => allocate_fact_id().map_err(ProposalError::AllocationFailed)?,
+        };
         let previous = facts.insert(
             id.clone(),
             json!({
@@ -230,11 +239,11 @@ impl<'a> RecordProposal<'a> {
                 "sources": self.sources,
                 "active": true,
                 "actor": "agent",
-                "subject": subject,
-                "producerTaskId": producer_task,
+                "subject": author.subject,
+                "producerTaskId": author.task,
                 "note": "",
                 "createdAt": created_at,
-                "updatedAt": now_ms,
+                "updatedAt": author.now_ms,
             }),
         );
         if let Err(error) = assert_acyclic(facts) {

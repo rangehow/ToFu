@@ -41,7 +41,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use working_fact_sources::QuotedSources;
 
 use tofu_contracts::working_facts_records;
-use tofu_memory::working_facts::commands::{ProposalError, RecordProposal};
+use tofu_memory::working_facts::commands::{ProposalAuthor, ProposalError, RecordProposal};
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
 const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
@@ -596,9 +596,8 @@ async fn handle_update_working_facts(
     let target_id = if let Some(proposal) = proposal {
         match proposal.apply(
             &mut facts_map,
-            &subject_id,
-            "",
-            now,
+            ProposalAuthor { subject: &subject_id, task: "", now_ms: now },
+            || random_hex(16).map(|hex| format!("wf_{hex}")),
             |source| quoted.state(source),
             |source| quoted.quote(source).is_some(),
         ) {
@@ -621,6 +620,9 @@ async fn handle_update_working_facts(
             }
             Err(ProposalError::InvalidSnapshot) => {
                 return Some(v4_internal_error(method, "Working facts graph is invalid", path, request_id));
+            }
+            Err(ProposalError::AllocationFailed(message)) => {
+                return Some(v4_internal_error(method, &message, path, request_id));
             }
         }
     } else {

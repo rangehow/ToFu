@@ -28,6 +28,14 @@ impl Sidecar {
     }
 
     pub(super) fn start_with_config(config: Config) -> Self {
+        Self::start_relay(config, None)
+    }
+
+    pub(super) fn start_losing_command_reply(directory: &Path, operation: &'static str) -> Self {
+        Self::start_relay(Config::for_data_dir(directory.join("sql")), Some(operation))
+    }
+
+    fn start_relay(config: Config, lose_once: Option<&'static str>) -> Self {
         let backend = Arc::new(Backend::start(config).unwrap());
         let server = Server::new(backend.clone(), TOKEN.to_owned(), false);
         let listener = Server::bind().unwrap();
@@ -41,6 +49,7 @@ impl Sidecar {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let pause = Arc::new(Mutex::new(None::<PausedStorageCommand>));
         let stop_relay = Arc::new(AtomicBool::new(false));
+        let lost_reply = Arc::new(AtomicBool::new(false));
         let relay = {
             let seen = seen.clone();
             let pause = pause.clone();
@@ -53,6 +62,7 @@ impl Sidecar {
                     let Ok(socket) = socket else { break };
                     let seen = seen.clone();
                     let pause = pause.clone();
+                    let lost_reply = Arc::clone(&lost_reply);
                     thread::spawn(move || {
                         let mut socket = socket;
                         let mut authority = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
@@ -74,6 +84,15 @@ impl Sidecar {
                             let Ok(response) = read_frame(&mut authority) else {
                                 return;
                             };
+                            // Only discard a reply after the selected command has a
+                            // successful SQLite receipt. A retry observes the same commit.
+                            if lose_once == Some(operation)
+                                && serde_json::from_slice::<Value>(&response[4..])
+                                    .is_ok_and(|reply| reply["ok"] == true)
+                                && !lost_reply.swap(true, Ordering::AcqRel)
+                            {
+                                return;
+                            }
                             if socket.write_all(&response).is_err() {
                                 return;
                             }

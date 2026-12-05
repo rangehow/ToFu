@@ -13,10 +13,28 @@ const ADMIN_TOKEN: &str = "tofu_live_admin_user_fixture_admin";
 const USER_TOKEN: &str = "tofu_live_admin_user_fixture_member";
 const NAMED_TENANT_ADMIN: &str = "tofu_live_admin_user_fixture_named_tenant";
 
+/// The signed request proof binds the command identity and exact payload.
+/// Count logical commands while checking any repeated delivery stays identical.
+fn distinct_signed_dispatches<'a>(
+    deliveries: impl Iterator<Item = &'a (String, Value)>,
+    proof_field: &str,
+) -> Vec<(&'a str, &'a Value)> {
+    let mut signed = std::collections::BTreeMap::new();
+    for (operation, payload) in deliveries {
+        let proof = payload[proof_field].as_str().filter(|proof| {
+            proof.len() == 64 && proof.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }).expect("signed admin storage dispatch");
+        if let Some(prior) = signed.insert((operation.as_str(), proof), payload) {
+            assert_eq!(prior, payload, "authorized replay must preserve its exact payload");
+        }
+    }
+    signed.into_iter().map(|((operation, _), payload)| (operation, payload)).collect()
+}
+
 #[test]
 fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
     let root = scratch("sqlite-admin-user-detail");
-    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let sidecar = manual_compaction_sql::Sidecar::start_losing_command_reply(&root, "credential.update");
     seed(|op, payload, id| sidecar.seed(op, payload, id));
     verify(
         root.clone(),
@@ -34,38 +52,38 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert!(!dispatched.iter().any(|(operation, _)| {
             matches!(operation.as_str(), "tenant.user.set_role" | "tenant.user.set_status")
         }));
-        let commands = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH);
-        assert!(commands.count() >= 3);
-        assert!(dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH)
-            .all(|(_, payload)| payload[ADMIN_USER_PATCH_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)));
-        let issued = dispatched.iter().filter(|(operation, payload)| {
-            operation == ADMIN_USER_KEY_MINT && payload.get(ADMIN_USER_KEY_MINT_PROOF_FIELD).is_some()
-        })
-            .map(|(_, payload)| payload).collect::<Vec<_>>();
+        let commands = distinct_signed_dispatches(
+            dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH),
+            ADMIN_USER_PATCH_PROOF_FIELD,
+        );
+        assert!(commands.len() >= 3);
+        let issued = distinct_signed_dispatches(
+            dispatched.iter().filter(|(operation, payload)| {
+                operation == ADMIN_USER_KEY_MINT && payload.get(ADMIN_USER_KEY_MINT_PROOF_FIELD).is_some()
+            }),
+            ADMIN_USER_KEY_MINT_PROOF_FIELD,
+        );
         assert_eq!(issued.len(), 1);
-        assert!(issued[0][ADMIN_USER_KEY_MINT_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64));
-        assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
-        assert_eq!(issued[0]["user_id"], OWNER);
-        assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
-        let operator_keys: Vec<_> = dispatched.iter()
-            .filter(|(_, payload)| payload.get(OPERATOR_KEY_FIELD).is_some())
-            .collect();
-        assert_eq!(operator_keys.iter().filter(|(op, _)| op == "credential.create").count(), 2);
+        let (_, receipt) = issued[0];
+        assert_eq!(receipt["actor"]["owner_user_id"], OWNER);
+        assert_eq!(receipt["user_id"], OWNER);
+        assert_eq!(receipt["owner_user_id"], OWNER + 1);
+        let delivered_keys = dispatched.iter().filter(|(_, payload)| payload.get(OPERATOR_KEY_FIELD).is_some());
+        let operator_keys = distinct_signed_dispatches(delivered_keys.clone(), OPERATOR_KEY_PROOF_FIELD);
+        assert!(delivered_keys.count() > operator_keys.len(), "fixture should replay a dropped receipt");
+        assert_eq!(operator_keys.iter().filter(|(op, _)| *op == "credential.create").count(), 2);
         // Three route updates and two explicitly rejected authority updates.
-        assert_eq!(operator_keys.iter().filter(|(op, _)| op == "credential.update").count(), 5);
+        assert_eq!(operator_keys.iter().filter(|(op, _)| *op == "credential.update").count(), 5);
         assert!(operator_keys.iter().all(|(_, payload)| {
-            payload[OPERATOR_KEY_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)
-                && payload["actor"]["owner_user_id"] == OWNER
+            payload["actor"]["owner_user_id"] == OWNER
                 && payload[OPERATOR_KEY_FIELD]["owner_user_id"] == OWNER
         }));
-        let account_creations: Vec<_> = dispatched.iter()
-            .filter(|(operation, _)| operation == ADMIN_USER_CREATE)
-            .map(|(_, payload)| payload).collect();
+        let account_creations = distinct_signed_dispatches(
+            dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_CREATE),
+            ADMIN_USER_CREATE_PROOF_FIELD,
+        );
         assert_eq!(account_creations.len(), 2);
-        assert!(account_creations.iter().all(|payload| {
-            payload[ADMIN_USER_CREATE_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)
-                && payload["actor"]["owner_user_id"] == OWNER
-        }));
+        assert!(account_creations.iter().all(|(_, payload)| payload["actor"]["owner_user_id"] == OWNER));
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),

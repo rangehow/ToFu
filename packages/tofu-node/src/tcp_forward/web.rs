@@ -170,7 +170,7 @@ fn reply(
     }
     write!(
         out,
-        "HTTP/1.1 {} \r\nConnection: close\r\nCache-Control: no-store\r\n",
+        "HTTP/1.1 {} \r\nCache-Control: no-store\r\n",
         head.status
     )?;
     write!(out, "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: sandbox; default-src 'none'\r\n")?;
@@ -192,11 +192,13 @@ fn reply(
         }
     }
     if has_body {
+        // Some clients treat a Connection: close response as complete at EOF
+        // even when its chunked framing lacks the terminal chunk.
         write!(out, "Transfer-Encoding: chunked\r\n\r\n")?;
         peer_page::copy_body(&head, &mut body, &mut Chunks(out)).map_err(io::Error::other)?;
         out.write_all(b"0\r\n\r\n")
     } else {
-        out.write_all(b"\r\n")
+        out.write_all(b"Connection: close\r\n\r\n")
     }
 }
 
@@ -289,6 +291,7 @@ mod tests {
         reply(&mut complete, &page, head.clone(), &b"body"[..]).unwrap();
         let complete = String::from_utf8(complete).unwrap();
         assert!(complete.contains("\r\nLocation: /next\r\n"));
+        assert!(!complete.contains("\r\nConnection: close\r\n"));
         assert!(complete.ends_with("\r\n4\r\nbody\r\n0\r\n\r\n"));
 
         for location in [

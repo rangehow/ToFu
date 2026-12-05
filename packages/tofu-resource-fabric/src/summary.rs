@@ -133,11 +133,25 @@ pub struct ResourceCenter {
     pub network_exports: Vec<SharedResourceSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegated_public_web: Vec<crate::changes::DelegatedPublicWebGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_resources: Vec<crate::network::catalog::NetworkResource>,
 }
 
 pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
-    let topology = NetworkTopology::build(inventory, now).ok();
     let graph = ResourceGraph::project(inventory, now).ok();
+    resource_center_with_graph(inventory, Vec::new(), graph.as_ref(), now)
+}
+
+pub fn resource_center_with_graph(
+    inventory: &Inventory,
+    delegated_public_web: Vec<crate::changes::DelegatedPublicWebGrant>,
+    graph: Option<&ResourceGraph>,
+    now: f64,
+) -> ResourceCenter {
+    let topology = NetworkTopology::build(inventory, now).ok();
+    let network_resources = crate::network::catalog::network_resources(
+        inventory, &delegated_public_web, topology.as_ref(), now,
+    );
     let mut resources = 0;
     let mut model_services = 0;
     let mut nodes = Vec::with_capacity(inventory.nodes.len());
@@ -306,7 +320,8 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
         services,
         reachability_matrix,
         network_exports: all_exports,
-        delegated_public_web: Vec::new(),
+        delegated_public_web,
+        network_resources,
     }
 }
 

@@ -543,6 +543,36 @@
       }
     },
 
+    "networkResourceAccess": {
+      "enum": ["home_web_read", "paired_web_read", "home_command_tcp", "paired_tcp"]
+    },
+    "networkResourceProvider": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["node_id", "protocol", "online", "reachability", "access"],
+      "properties": {
+        "node_id": {"type": "string"},
+        "protocol": {"enum": ["http", "https", "tcp"]},
+        "online": {"type": "boolean"},
+        "reachability": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityState"},
+        "access": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/networkResourceAccess"}}
+      }
+    },
+    "networkResource": {
+      "type": "object",
+      "description": "An approved logical public web scope or named service. Providers carry observed route state and reviewed access for their protocol.",
+      "additionalProperties": false,
+      "required": ["id", "address", "name", "kind", "access", "follows_delegation"],
+      "properties": {
+        "id": {"type": "string"},
+        "address": {"type": "string", "format": "uri"},
+        "name": {"type": "string"},
+        "kind": {"enum": ["public_page", "public_site", "service"]},
+        "access": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/networkResourceAccess"}},
+        "follows_delegation": {"type": "boolean"},
+        "providers": {"type": "array", "items": {"$ref": "#/$defs/networkResourceProvider"}}
+      }
+    },
     "resourceCenter": {
       "type": "object",
       "additionalProperties": false,
@@ -554,6 +584,7 @@
         "services": {"type": "array", "items": {"$ref": "#/$defs/serviceSummary"}},
         "reachability_matrix": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityMatrix"},
         "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}},
+        "network_resources": {"type": "array", "items": {"$ref": "#/$defs/networkResource"}},
         "delegated_public_web": {
           "type": "array",
           "description": "Reviewed public web scopes served by current and future providers that delegate public web access to this Home.",

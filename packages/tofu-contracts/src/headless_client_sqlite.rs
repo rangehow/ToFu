@@ -1,8 +1,19 @@
 //! Owner-only SQLite writes for standalone client-tool Headless Sessions.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const CAPABILITY: &str = "ownerScopedHeadlessClientTools";
+pub const PAID_CONTEXT: &str = "paidHeadlessRoute";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidRoute {
+    pub owner: u64,
+    pub wallet: String,
+    pub price: super::direct_model_pricing::DirectModelPriceWitness,
+}
+
 pub const TASK_PREFIX: &str = "agent_client_";
 pub const RECORD_SCOPE: &str = "_nativeHeadlessClientTools";
 pub const CHECKPOINT_SCOPE: &str = "_nativeHeadlessClientCheckpoint";

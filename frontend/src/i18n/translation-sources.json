@@ -7261,7 +7261,15 @@
     "devicesPage.change.sharePublicPageReview": "a724c407627295e4",
     "devicesPage.change.followDelegatedSiteReview": "e7baea35a3b29916",
     "devicesPage.change.followDelegatedPageReview": "356e03cc1548182b",
-    "devicesPage.fabric.waitingForDelegatedProvider": "e13b4d1fa07b9568"
+    "devicesPage.fabric.waitingForDelegatedProvider": "e13b4d1fa07b9568",
+    "devicesPage.resources.publicPage": "e2ce929def455148",
+    "devicesPage.resources.publicSite": "01f7d5c6a600be16",
+    "devicesPage.resources.homeWebRead": "2d0a24ae08f72cfe",
+    "devicesPage.resources.pairedWebRead": "9e02f3c46d4a6bf7",
+    "devicesPage.resources.homeCommandTcp": "94525a6e2f5373be",
+    "devicesPage.resources.pairedTcp": "5bda96aa5bc0968e",
+    "devicesPage.resources.onlineProviders": "66f7e4fdf3edf35d",
+    "devicesPage.resources.chatAboutAddress": "83e5d8bd627469e3"
   },
   "studioGate.kicker": "b1cac023d4f78e2e",
   "studioGate.title": "d1ce4b36840f86b5",

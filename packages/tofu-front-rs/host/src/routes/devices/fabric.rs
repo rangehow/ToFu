@@ -31,7 +31,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
 use tofu_resource_fabric::{
-    apply_delta, inventory, resource_center, Inventory, InventoryDelta, ManifestMergeOutcome,
+    apply_delta, inventory, summary::resource_center_with_graph, Inventory, InventoryDelta, ManifestMergeOutcome,
     NodeId, NodeManifest, ResourceGraph,
 };
 
@@ -497,9 +497,9 @@ async fn build_inventory(
 
 fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Result<Value, String> {
     let now = now_millis() as f64 / 1000.0;
-    let mut center = resource_center(inventory, now);
-    center.delegated_public_web = tofu_resource_fabric::changes::delegated_public_web(config)?;
     let graph = ResourceGraph::project(inventory, now).map_err(|error| error.message)?;
+    let delegated = tofu_resource_fabric::changes::delegated_public_web(config)?;
+    let center = resource_center_with_graph(inventory, delegated, Some(&graph), now);
     Ok(json!({
         "available": true, "rev": rev, "config": config, "change_drafts": true,
         "resource_center": center, "graph": graph,

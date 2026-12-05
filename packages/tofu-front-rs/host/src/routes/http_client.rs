@@ -743,6 +743,8 @@ pub(crate) async fn stream_post_lines(
     .map_err(|e| OutboundError::network(format!("Stream worker join failed: {e}")))?
 }
 
+mod canonical_chat;
+
 /// Resolved provider target for live LLM / image / audio / embedding calls.
 #[derive(Clone, Debug)]
 pub(crate) struct ResolvedProviderTarget {
@@ -810,6 +812,38 @@ pub(crate) async fn resolve_owner_provider_target(
     preferred_provider: Option<&str>,
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, requested_model, preferred_provider, capability, OwnedRouteCatalog::Flat,
+    ).await
+}
+
+pub(crate) async fn resolve_owner_chat_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    structured: Option<&tofu_model_routing::domain::NativeModelSelection>,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, requested_model, preferred_provider, "chat", OwnedRouteCatalog::Chat(structured),
+    ).await
+}
+
+enum OwnedRouteCatalog<'a> {
+    Flat,
+    Chat(Option<&'a tofu_model_routing::domain::NativeModelSelection>),
+}
+
+async fn resolve_provider_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    requested_model: Option<&str>,
+    preferred_provider: Option<&str>,
+    capability: &str,
+    catalog: OwnedRouteCatalog<'_>,
+) -> Result<ResolvedProviderTarget, String> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
     payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
@@ -826,6 +860,17 @@ pub(crate) async fn resolve_owner_provider_target(
             "No {capability} model configured in owner model routing"
         ));
     };
+
+    if let OwnedRouteCatalog::Chat(structured) = catalog {
+        if doc.contains_key("contract_version") {
+            return canonical_chat::resolve(
+                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured,
+            ).await;
+        }
+        if structured.is_some() {
+            return Err("No authorized chat route is configured for this model.".to_owned());
+        }
+    }
 
     let providers = doc
         .get("providers")

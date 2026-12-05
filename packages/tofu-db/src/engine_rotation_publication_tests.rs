@@ -172,8 +172,9 @@ fn measure_rotation_publication_overlap(unlocked: bool, delay_ms: u64) -> (f64, 
         None => tempfile::tempdir().unwrap(),
     };
     let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
+    let entered_sender = Arc::new(entered_sender);
     let gate = Arc::new(GenerationIoGate {
-        entered: entered_sender,
+        entered: Arc::downgrade(&entered_sender),
         armed: std::sync::atomic::AtomicBool::new(false),
         released: Mutex::new(false),
         wake: std::sync::Condvar::new(),
@@ -271,8 +272,9 @@ fn rotation_publication_real_control_fsync_does_not_block_foreground_ack() {
 fn history_publication_real_control_fsync_does_not_block_foreground_ack() {
     let directory = tempfile::tempdir().unwrap();
     let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
+    let entered_sender = Arc::new(entered_sender);
     let gate = Arc::new(GenerationIoGate {
-        entered: entered_sender,
+        entered: Arc::downgrade(&entered_sender),
         armed: std::sync::atomic::AtomicBool::new(false),
         released: Mutex::new(false),
         wake: std::sync::Condvar::new(),
@@ -292,16 +294,24 @@ fn history_publication_real_control_fsync_does_not_block_foreground_ack() {
     let prepared = engine.try_prepare_history_compaction(1).unwrap().unwrap();
     gate.armed.store(true, std::sync::atomic::Ordering::Release);
     let publisher = std::thread::spawn(move || {
+        // The gate only borrows the sender. Exiting before reaching CONTROL
+        // (including an unwind) closes the channel and wakes the test.
+        let _entered_sender = entered_sender;
         let outcome = encode_history_compaction(&prepared);
         (prepared, outcome)
     });
-    let entered = entered_receiver.recv_timeout(std::time::Duration::from_secs(5));
-    let foreground =
-        engine.commit_transaction(b"during history publish", &[b"live history-window bytes"]);
+    let foreground = entered_receiver.recv().is_ok().then(|| {
+        engine.commit_transaction(b"during history publish", &[b"live history-window bytes"])
+    });
     *gate.released.lock().unwrap() = true;
     gate.wake.notify_all();
     let (prepared, outcome) = publisher.join().unwrap();
-    entered.expect("history publication must pause in actual CONTROL sync");
+    let foreground = foreground.unwrap_or_else(|| {
+        panic!(
+            "history publication exited before actual CONTROL sync: {:?}",
+            outcome.as_ref().err()
+        )
+    });
     assert_eq!(foreground.unwrap().sequence, 3);
     engine.finish_history_compaction(prepared, outcome).unwrap();
     assert_eq!(engine.state.durable_sequence, 3);

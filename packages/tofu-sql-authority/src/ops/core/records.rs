@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::headless_completion_sqlite as blocking_chat;
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
 use super::invocations::{
@@ -829,6 +830,10 @@ fn metadata_mapping(metadata: &Value) -> Option<Value> {
 pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let blocking_chat_scope = payload.contains_key(blocking_chat::REPLAY_SCOPE);
+    if blocking_chat_scope && (map_get(payload, blocking_chat::REPLAY_SCOPE) != true || !blocking_chat::replay(payload)) {
+        return protocol("Invalid blocking completion replay");
+    }
     let include_terminal_payload =
         bool_flag(payload, "include_terminal_payload", "include_terminal_payload must be boolean")?;
     let include_metadata = bool_flag(payload, "include_metadata", "include_metadata must be boolean")?;
@@ -842,13 +847,18 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
         Err(Some(failure)) => return Err(failure),
         Err(None) => return fail("database_integrity", "Stored task result is invalid"),
     };
-    let fields: &[&str] =
-        if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
-    let value = hydrated_task_result_value(value, Some(fields))?;
-    let Value::Object(value) = value else {
+    let Some(stored) = value.as_object() else {
         return fail("database_integrity", "Stored task result is not an object");
     };
-    let raw_user_id = map_get(&value, "user_id");
+    if blocking_chat_scope
+        && (map_get(stored, blocking_chat::RECORD_SCOPE) != true
+            || map_get(stored, "task_id").as_str() != Some(key.as_str())
+            || map_get(stored, "user_id").as_i64() != Some(user_id)
+            || map_get(stored, "conv_id") != "")
+    {
+        return Ok(Value::Null);
+    }
+    let raw_user_id = map_get(stored, "user_id");
     let row_user_id = if raw_user_id.is_boolean() {
         0
     } else {
@@ -860,11 +870,16 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
     if row_user_id != user_id {
         return Ok(Value::Null);
     }
-    let task_id_value = map_get(&value, "task_id");
+    let task_id_value = map_get(stored, "task_id");
     let stored_task_id = if truthy(task_id_value) { json::python_str(task_id_value) } else { key.clone() };
     if stored_task_id != key {
         return fail("database_integrity", "Stored task-result identity is invalid");
     }
+    let fields: &[&str] =
+        if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
+    let Value::Object(value) = hydrated_task_result_value(value, Some(fields))? else {
+        return fail("database_integrity", "Stored task result is not an object");
+    };
     let metadata = metadata_mapping(map_get(&value, "metadata")).unwrap_or_else(empty_object);
     let metadata = match metadata {
         Value::Object(map) => map,
@@ -1321,6 +1336,13 @@ fn commit_cache_settings(
 }
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) {
+        let owner = integer(payload, "user_id", None, Some(1), None)? as u64;
+        if !blocking_chat::checkpoint(payload, owner) {
+            return protocol("Invalid blocking completion checkpoint");
+        }
+        return checkpoint_with_event(session, payload, false);
+    }
     if map_get(payload, "key").as_str().is_some_and(crate::ops::workflows::text_role::is_task_id) {
         return checkpoint_orchestration_role(session, payload);
     }
@@ -1373,6 +1395,9 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
         };
         if result.get("rejected").is_some() {
             return fail("database_conflict", "Task event was fenced");
+        }
+        if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && result["inserted"] != true {
+            return fail("database_conflict", "The blocking completion event already exists");
         }
         if role_birth && result["inserted"] != true {
             return fail("database_conflict", "The initial orchestration replay event already exists");
@@ -1586,6 +1611,15 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                 return Ok(result(false, 0, 0, false, Map::new()));
             }
             let current_status = map_get(current_value, "status").clone();
+            if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE)
+                && (expected != 1 || current_status != "running"
+                    || map_get(current_value, blocking_chat::RECORD_SCOPE) != true
+                    || map_get(current_value, "task_id").as_str() != Some(key.as_str())
+                    || map_get(current_value, "conv_id") != ""
+                    || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at"))
+            {
+                return Ok(result(false, 0, 0, false, Map::new()));
+            }
             let incoming_status = map_get(&checkpoint_value, "status").clone();
             let writer = task_result_writer_attempt(&Value::Object(checkpoint_value.clone()))?;
             let holder = if writer.is_empty() { String::new() } else { task_result_writer_attempt(&decoded_current)? };

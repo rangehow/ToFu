@@ -837,3 +837,226 @@ fn public_task_durable_abort_sqlite() {
 fn public_task_durable_abort_tofudb() {
     exercise_tofudb(Exit::TaskAbort);
 }
+
+fn exercise_public_canonical_chat_completion(
+    root: &Path,
+    storage: &Path,
+    key: &'static str,
+    seed_credential: impl Fn(&str, Value),
+    seed_model: impl FnOnce(&Path, &str),
+    sqlite: bool,
+) -> String {
+    const PROMPT: &str = "Write a Markdown project handoff.";
+    const DELIVERABLE: &str = "# Handoff\n- Build checked\n- Release ready";
+    seed_credential(
+        "chat-proof-owner",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"chat-proof-owner",
+            "name":"Chat proof owner","prefix":"tofu_live_","scopes":["chat","tasks"],
+            "secret_hash":format!("{:x}", sha2::Sha256::digest(TOKEN)), "rate_limit_rpm":0,
+            "rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let mut reader = BufReader::new(socket.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_eq!(line, "POST /v1/chat/completions HTTP/1.1\r\n");
+        let mut payload_length = 0;
+        let mut auth_count = 0;
+        let mut deployment_header = false;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            let (header, value) = line.split_once(':').unwrap();
+            let value = value.trim();
+            match header.to_ascii_lowercase().as_str() {
+                "authorization" => {
+                    auth_count += 1;
+                    assert!(
+                        value.strip_prefix("Bearer ") == Some(key),
+                        "provider authorization changed"
+                    );
+                }
+                "content-length" => payload_length = value.parse().unwrap(),
+                "x-precedence" => deployment_header = value == "dep",
+                _ => {}
+            }
+        }
+        assert_eq!(auth_count, 1);
+        assert!(deployment_header);
+        let mut bytes = vec![0; payload_length];
+        reader.read_exact(&mut bytes).unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert_eq!(request["messages"][0]["content"], PROMPT);
+        observed.fetch_add(1, Ordering::SeqCst);
+        let response = json!({
+            "choices":[{"index":0,"message":{"role":"assistant","content":DELIVERABLE},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}
+        }).to_string();
+        write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",response.len()).unwrap();
+    });
+    let config = root.join("data").join("config");
+    fs::create_dir_all(&config).unwrap();
+    seed_model(
+        &config,
+        &format!("{}/chat/completions", provider.base_url()),
+    );
+
+    let app = ComposedHttp::start(root, storage);
+    let request = json!({
+        "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+        "routing":{"preferred_provider_id":"local_mock"},
+        "messages":[{"role":"user","content":PROMPT}],
+    });
+    let endpoint = "/api/v4/chat/completions";
+    let mut unavailable = request.clone();
+    unavailable["model"]["creator_id"] = json!("unconfigured-creator");
+    app.request("POST", endpoint, TOKEN, Some(unavailable), 503);
+    if sqlite {
+        let mut streaming = request.clone();
+        streaming["stream"] = json!(true);
+        app.request("POST", endpoint, TOKEN, Some(streaming), 422);
+        let mut attached = request.clone();
+        attached["conversation_id"] = json!(CONVERSATION);
+        app.request("POST", endpoint, TOKEN, Some(attached), 422);
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let completion = app.request("POST", endpoint, TOKEN, Some(request), 200);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        completion["data"]["choices"][0]["message"]["content"],
+        DELIVERABLE
+    );
+    let task_id = completion["data"]["task_id"].as_str().unwrap();
+    drop(app);
+    let reopened = ComposedHttp::start(root, storage);
+    let proof = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{task_id}/proof"),
+        TOKEN,
+        None,
+        200,
+    );
+    let bundle = &proof["data"]["proof"];
+    let digest = format!(
+        "sha256:{:x}",
+        sha2::Sha256::digest(
+            serde_json::to_vec(&json!({"content":DELIVERABLE,"thinking":""})).unwrap()
+        )
+    );
+    assert_eq!(bundle["subject"]["identity"]["taskId"], task_id);
+    assert_eq!(bundle["subject"]["contentDigest"], digest);
+    assert_eq!(bundle["contentIncluded"], false);
+    assert!(!bundle.to_string().contains(PROMPT));
+    assert!(!bundle.to_string().contains(DELIVERABLE));
+    assert!(!bundle.to_string().contains(key));
+    let events_path = format!("/api/v4/tasks/{task_id}/events");
+    let events = reopened.request("GET", &events_path, TOKEN, None, 200);
+    let data = &events["data"];
+    let events = data["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["type"], "start");
+    assert_eq!(events[1]["type"], "done");
+    assert_eq!(events[1]["content"], DELIVERABLE);
+    let done_sequence = events[1]["seq"].as_u64().unwrap();
+    let tail = reopened.request(
+        "GET", &format!("{events_path}?cursor={done_sequence}"), TOKEN, None, 200,
+    );
+    assert_eq!(tail["data"]["events"], json!([events[1]]));
+    assert_eq!(tail["data"]["next_cursor"], data["next_cursor"]);
+    let frames = completed_stream_events(
+        &reopened, &format!("/api/v4/tasks/{task_id}/stream?cursor={done_sequence}"),
+    );
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["type"], "done");
+    assert_eq!(frames[0]["content"], DELIVERABLE);
+    task_id.to_owned()
+}
+
+#[test]
+fn public_canonical_chat_completion_tofudb() {
+    let root = unique_test_dir("canonical-chat-tofudb");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    let task_id = exercise_public_canonical_chat_completion(
+        &root,
+        &storage,
+        "orchestration-loopback-test-key",
+        |id, body| {
+            client
+                .command("credential.create", body.as_object(), Some(id), None)
+                .unwrap();
+        },
+        |config, url| seed_orchestration_role_model_route(&client, config, url),
+        false,
+    );
+    drop(client);
+    backend.shutdown();
+    {
+        let backend = IsolatedTofuDb::open_or_init_for_owner(root.join("db"), OWNER_ID + 1);
+        backend.write_storage_config(&storage);
+        let client = backend.client();
+        let foreign = foreign_task_reader(&root, &storage, &|id, body| {
+            client
+                .command("credential.create", body.as_object(), Some(id), None)
+                .unwrap();
+        });
+        foreign.request(
+            "GET",
+            &format!("/api/v4/tasks/{task_id}/proof"),
+            FOREIGN_TOKEN,
+            None,
+            404,
+        );
+        drop(foreign);
+        drop(client);
+        backend.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_canonical_chat_completion_sqlite() {
+    let root = unique_test_dir("canonical-chat-sqlite");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let task_id = exercise_public_canonical_chat_completion(
+        &root,
+        &storage,
+        SQL_MOCK_API_KEY,
+        |id, body| sqlite_fixture_command(&sidecar.backend, "credential.create", id, body),
+        |config, url| seed_sql_fixture_model_route(&sidecar.backend, config, url),
+        true,
+    );
+    let foreign = foreign_task_reader(&root, &storage, &|id, body| {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", id, body);
+    });
+    foreign.request(
+        "GET",
+        &format!("/api/v4/tasks/{task_id}/proof"),
+        FOREIGN_TOKEN,
+        None,
+        404,
+    );
+    foreign.request("GET", &format!("/api/v4/tasks/{task_id}/events"), FOREIGN_TOKEN, None, 404);
+    let foreign_storage = root.join("foreign-storage.json");
+    let foreign_client = sidecar.client(&foreign_storage);
+    let event_query = json!({"task_id":task_id, "after_sequence":0, "limit":10});
+    assert_eq!(foreign_client.query("event.list", event_query.as_object(), None, None).unwrap(), json!([]));
+    let bounds_query = json!({"task_id":task_id});
+    let bounds = foreign_client.query("event.bounds", bounds_query.as_object(), None, None).unwrap();
+    assert_eq!(bounds["retained_count"], 0);
+    drop(foreign_client);
+    drop(foreign);
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}

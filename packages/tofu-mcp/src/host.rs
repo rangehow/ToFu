@@ -22,6 +22,8 @@ use std::sync::{Arc, Mutex, RwLock};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+#[cfg(feature = "native-network")]
+use tofu_core_utils::mcp_settings::{McpSettingsError, McpSettingsFile};
 
 #[derive(Default, Clone)]
 struct Settings {
@@ -121,7 +123,24 @@ fn owner_param(params: &Value) -> Result<Option<u64>, CallError> {
     }
 }
 
+#[cfg(feature = "native-network")]
+fn settings_connection_error(error: McpSettingsError) -> &'static str {
+    match error {
+        McpSettingsError::Missing => McpSettingsError::Changed.code(),
+        error => error.code(),
+    }
+}
+
 impl Host {
+    #[cfg(feature = "native-network")]
+    fn saved_settings_owner(&self, params: &Value) -> Result<(u64, &std::path::Path), CallError> {
+        let invalid = || CallError::Invalid("Saved MCP Settings require the host's bound owner".into());
+        let owner = owner_param(params)?.filter(|owner| Some(*owner) == self.bound_owner)
+            .ok_or_else(invalid)?;
+        let path = self.saved_settings.as_deref().ok_or_else(invalid)?;
+        Ok((owner, path))
+    }
+
     fn owner(&self, params: &Value) -> Result<Option<u64>, CallError> {
         let requested = owner_param(params)?;
         if let Some(bound_owner) = self.bound_owner {
@@ -326,12 +345,7 @@ impl Host {
             }
             #[cfg(feature = "native-network")]
             "reenable_saved_server" => {
-                let owner = owner_param(params)?;
-                let path = self.saved_settings.as_deref().filter(|_| {
-                    owner.is_some() && owner == self.bound_owner
-                }).ok_or_else(|| CallError::Invalid(
-                    "Saved MCP re-enable requires the host's bound owner".into(),
-                ))?;
+                let (owner, path) = self.saved_settings_owner(params)?;
                 let name = str_param(params, "name")?;
                 let expected = params.get("config").filter(|row| {
                     row["enabled"].as_bool() == Some(false)
@@ -340,38 +354,78 @@ impl Host {
                 ))?;
                 let mut enabled = expected.clone();
                 enabled["enabled"] = Value::Bool(true);
-                let bridge = self.bridge(owner);
+                let bridge = self.bridge(Some(owner));
                 Ok(bridge.connect_saved_server_before_publish(name, enabled.clone(), || {
-                    crate::saved_settings::enable(path, name, expected, &enabled)
+                    McpSettingsFile::open(path)
+                        .and_then(|file| file.enable(name, expected, &enabled))
+                        .map_err(settings_connection_error)
                 }).await)
             }
+            #[cfg(feature = "native-network")]
             "connect_saved_server" | "connect_saved_servers" => {
-                let owner = owner_param(params)?;
-                if owner.is_none() || owner != self.bound_owner {
-                    return Err(CallError::Invalid(
-                        "Saved MCP connection requires the host's bound owner".into(),
-                    ));
-                }
-                let bridge = self.bridge(owner);
+                let (owner, path) = self.saved_settings_owner(params)?;
+                let bridge = self.bridge(Some(owner));
+                let connect = |name: &str, config: &Value| {
+                    let name = name.to_owned();
+                    let config = config.clone();
+                    let bridge = &bridge;
+                    async move {
+                        let receipt = bridge.connect_saved_server_before_publish(&name, config.clone(), || {
+                            McpSettingsFile::open(path)
+                                .and_then(|file| file.confirm(&name, &config))
+                                .map_err(settings_connection_error)
+                        }).await;
+                        (name, receipt)
+                    }
+                };
                 if method == "connect_saved_server" {
                     let name = str_param(params, "name")?;
                     let config = params
                         .get("config")
                         .filter(|value| value.is_object())
                         .ok_or_else(|| CallError::Invalid("Missing saved MCP configuration".into()))?;
-                    return Ok(bridge.connect_saved_server(name, config.clone()).await);
+                    return Ok(connect(name, config).await.1);
                 }
                 let configs = params.get("configs").and_then(Value::as_object)
                     .filter(|map| map.values().all(Value::is_object))
                     .ok_or_else(|| CallError::Invalid("Missing saved MCP configurations".into()))?;
-                let settled = futures::future::join_all(configs.iter().map(|(name, config)| {
-                    let bridge = &bridge;
-                    async move { (name.clone(), bridge.connect_saved_server(name, config.clone()).await) }
-                })).await;
+                let settled = futures::future::join_all(configs.iter().map(|(name, config)| connect(name, config))).await;
                 let connected: Map<_, _> = settled.into_iter()
                     .filter(|(_, receipt)| receipt["tools"].is_array())
                     .collect();
                 Ok(json!({"connections": connected}))
+            }
+            #[cfg(feature = "native-network")]
+            "replace_saved_tool_filter" => {
+                let (owner, path) = self.saved_settings_owner(params)?;
+                let name = str_param(params, "name")?;
+                let mut tools: Vec<_> = params["tools"].as_array().and_then(|tools| {
+                    tools.iter().map(|tool| tool.as_str().filter(|name| !name.trim().is_empty())
+                        .map(str::to_owned)).collect::<Option<Vec<_>>>()
+                }).ok_or_else(|| CallError::Invalid("Missing disabled MCP tool list".into()))?;
+                tools.sort();
+                tools.dedup();
+                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&Some(owner)).cloned();
+                let result = match bridge {
+                    Some(bridge) => bridge.replace_saved_tool_filter(path, name, &tools).await,
+                    None => McpSettingsFile::open(path)
+                        .and_then(|file| file.replace_disabled_tools(name, &tools))
+                        .map(|_| json!({"applied":false,"mcp_tool_summary":{"servers":[],"total":0}})),
+                };
+                Ok(result.unwrap_or_else(|error| json!({"error":error.code()})))
+            }
+            #[cfg(feature = "native-network")]
+            "remove_saved_server" => {
+                let (owner, path) = self.saved_settings_owner(params)?;
+                let name = str_param(params, "name")?;
+                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&Some(owner)).cloned();
+                Ok(match bridge {
+                    Some(bridge) => bridge.remove_saved_server(path, name).await,
+                    None => match McpSettingsFile::remove_offline(path, name) {
+                        Ok(()) => json!({"removed":true}),
+                        Err(error) => json!({"error":error.code()}),
+                    },
+                })
             }
             "configure_server" => {
                 let bridge = self.bridge(self.owner(params)?);

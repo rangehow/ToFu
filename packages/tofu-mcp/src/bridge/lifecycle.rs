@@ -378,10 +378,6 @@ impl Bridge {
     }
 
     /// Ensure a saved configuration has one live connection in this bridge.
-    pub(crate) async fn connect_saved_server(&self, name: &str, config: Value) -> Value {
-        self.connect_saved_server_before_publish(name, config, || Ok(())).await
-    }
-
     pub(crate) async fn connect_saved_server_before_publish<T>(
         &self,
         name: &str,
@@ -415,21 +411,28 @@ impl Bridge {
     /// Keep the existing handle available until its transport confirms closure.
     /// A timed-out owner request can retry under the same per-name lock.
     pub(crate) async fn disconnect_saved_server(&self, name: &str) -> bool {
+        let Some(lock) = self.existing_saved_server_lock(name) else {
+            return true;
+        };
+        let _guard = lock.lock().await;
+        self.close_saved_server(name).await
+    }
+
+    fn existing_saved_server_lock(&self, name: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
         let known = {
             let state = self.lock();
             state.servers.contains_key(name) || state.configs.contains_key(name)
         };
-        let lock = if known {
-            self.reconnect_lock(name)
+        if known {
+            Some(self.reconnect_lock(name))
         } else {
             // A first connect may already hold a lock before it has a session.
             let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(lock) = locks.get(name).cloned() else {
-                return true;
-            };
-            lock
-        };
-        let _guard = lock.lock().await;
+            locks.get(name).cloned()
+        }
+    }
+
+    async fn close_saved_server(&self, name: &str) -> bool {
         let session = self.lock().servers.get(name).and_then(|handle| handle.session.clone());
         if let Some(session) = session {
             if !session.is_transport_closed()
@@ -441,6 +444,56 @@ impl Bridge {
         }
         self.detach_server(name, true, false);
         true
+    }
+
+    #[cfg(feature = "native-network")]
+    /// Close the named peer before deleting the exact saved row.
+    pub async fn remove_saved_server(&self, path: &std::path::Path, name: &str) -> Value {
+        use tofu_core_utils::mcp_settings::{McpSettingsError, McpSettingsFile};
+        let lock = self.existing_saved_server_lock(name);
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let expected = match McpSettingsFile::open(path) {
+            Ok(file) => file.server(name).cloned(),
+            Err(McpSettingsError::Missing) => None,
+            Err(error) => return json!({"error":error.code()}),
+        };
+        if lock.is_some() && !self.close_saved_server(name).await {
+            return json!({"error":"mcp_disconnect_unconfirmed"});
+        }
+        // Do not hold the owner-wide file lock while a transport shuts down.
+        match McpSettingsFile::open(path) {
+            Ok(file) => match file.remove(name, expected.as_ref()) {
+                Ok(()) => json!({"removed":true}),
+                Err(error) => json!({"error":error.code()}),
+            },
+            Err(McpSettingsError::Missing) if expected.is_none() => json!({"removed":true}),
+            Err(McpSettingsError::Missing) => json!({"error":McpSettingsError::Changed.code()}),
+            Err(error) => json!({"error":error.code()}),
+        }
+    }
+
+    #[cfg(feature = "native-network")]
+    pub(crate) async fn replace_saved_tool_filter(
+        &self,
+        path: &std::path::Path,
+        name: &str,
+        tools: &[String],
+    ) -> Result<Value, tofu_core_utils::mcp_settings::McpSettingsError> {
+        let lock = self.reconnect_lock(name);
+        let _guard = lock.lock().await;
+        let _file = tofu_core_utils::mcp_settings::McpSettingsFile::open(path)?
+            .replace_disabled_tools(name, tools)?;
+        let attached = {
+            let state = self.lock();
+            state.servers.contains_key(name) || state.configs.contains_key(name)
+        };
+        if attached {
+            self.set_disabled_tools(name, tools);
+        }
+        Ok(json!({"applied":attached,"mcp_tool_summary":self.get_enabled_tool_summary()}))
     }
 
     /// Disconnect the owner's named and currently observed sessions together.
@@ -595,34 +648,17 @@ impl Bridge {
         name: &str,
         stored: Option<Value>,
     ) -> Result<(), String> {
-        let (config, old, failing) = {
-            let state = self.lock();
-            let config = state
-                .servers
-                .get(name)
-                .map(|h| h.config.clone())
-                .or_else(|| state.configs.get(name).cloned());
-            let old = state.servers.get(name).and_then(|h| h.session.clone());
-            (config, old, state.breaker.contains_key(name))
-        };
-        let Some(config) = config else {
-            return Err(format!("cannot reconnect unknown MCP server: {name}"));
-        };
-        let config = match self.reconnect_config(name, config, stored, failing).await {
-            Ok(config) => config,
-            Err(disabled) => {
-                let _ = self.disconnect_one(name, true, false).await;
-                return Err(disabled);
-            }
-        };
+        let old = self.lock().servers.get(name).and_then(|h| h.session.clone());
         let lock = self.reconnect_lock(name);
         let _guard = lock.lock().await;
-        let current = {
+        let (config, current, failing) = {
             let state = self.lock();
-            if !state.servers.contains_key(name) && !state.configs.contains_key(name) {
-                return Err(format!("MCP server {name} was disconnected while waiting to reconnect"));
-            }
-            state.servers.get(name).and_then(|handle| handle.session.clone())
+            let handle = state.servers.get(name);
+            (
+                handle.map(|handle| handle.config.clone()).or_else(|| state.configs.get(name).cloned()),
+                handle.and_then(|handle| handle.session.clone()),
+                state.breaker.contains_key(name),
+            )
         };
         if let Some(current) = current {
             if old.as_ref().is_none_or(|old| !same_session(old, &current)) {
@@ -633,6 +669,24 @@ impl Bridge {
                 return Ok(());
             }
         }
+        let Some(config) = config else {
+            return Err(format!("MCP server {name} was disconnected while waiting to reconnect"));
+        };
+        // A caller can prepare renewed credentials before the named lock was
+        // acquired. Keep the filter already applied by this bridge in that case.
+        let mut stored = stored;
+        if let (Some(filter), Some(row)) = (
+            config.get("disabled_tools"), stored.as_mut().and_then(Value::as_object_mut),
+        ) {
+            row.insert("disabled_tools".into(), filter.clone());
+        }
+        let config = match self.reconnect_config(name, config, stored, failing).await {
+            Ok(config) => config,
+            Err(disabled) => {
+                let _ = self.disconnect_one(name, true, false).await;
+                return Err(disabled);
+            }
+        };
         let mut fields = Map::new();
         fields.insert("server".into(), json!(name));
         self.hooks.audit("mcp_reconnect", fields);

@@ -1,5 +1,45 @@
 # Community source coverage
 
+## Native held-out comparison
+
+`native-holdout.json` fixes 28 reference-source questions and four negative
+controls. It covers six languages, both scoped and open-web queries, and
+technical documentation, statistics, recruiting, public policy, geography and
+scientific publications. Freeze the manifest before running either arm and
+preserve the original receipts. A blocked reference can still be a valid
+discovery target. Successful reading belongs to a separate evidence measure.
+
+```sh
+node evaluations/search_quality/native-holdout.mjs \
+  evaluations/search_quality/native-holdout.json \
+  /path/to/baseline/tofu-mcp-host /path/to/candidate/tofu-mcp-host \
+  /path/to/new-evidence-directory
+node evaluations/search_quality/native-holdout-report.mjs /path/to/new-evidence-directory
+```
+
+Each arm launches a fresh owner-bound host with the same settings, source
+configuration and search budget. Two rounds alternate the order of the
+binaries. The driver issues one query every 200 ms to match Mwmbl's published
+free API rate and records latency from each query's dispatch. The protocol
+records the binary and corpus hashes. The report keeps missing tool responses,
+host exits and per-case results alongside median and 90th-percentile latency.
+[Mwmbl API terms](https://developer.mwmbl.org/terms/)
+
+Reference hits use established result URLs, with separately counted
+unverified leads. A source annotation can allow an explicit edition-path
+pattern. Host matching normalizes case and the `www.` prefix. Required
+query-string parameters retain their values. URLs absent from the annotations
+can be useful evidence and need separate review. Reference discovery,
+publisher access and factual accuracy remain distinct measurements.
+
+`native-holdout-model.json` freezes a six-question agent follow-up. Pass only
+the prompts to the same registered model in both arms. The adjudication uses
+the actual successful fetched passages and the delivered answer. Record
+timeouts in the planned denominator and compare token cost only over the
+same subset of completed cases.
+
+## Historical community-source comparison
+
 **Problem:** four development tasks and synthetic ranking fixtures cannot show
 how often free retrieval reaches independently recorded sources across topics.
 **Decision:** `source_corpus.py` pins the official Google SimpleQA Verified CSV

@@ -1,5 +1,12 @@
 # Search quality diagnostic
 
+The native holdout described in `source-probe.md` uses two versioned
+`tofu-mcp-host` binaries with the same public queries and settings.
+`native-holdout.json` freezes source identities and negative controls.
+`native-holdout-model.json` keeps model prompts and adjudication separate.
+Verify live discovery and evidence grounding separately. Preserve each
+arm's raw receipts and report missing responses.
+
 `contracts.py` owns default public questions, budgets, citation-host policies
 and conservative evidence predicates, including the shared optional fetch-query
 schema. Its `observed_sources` projection owns chronological URL discovery for

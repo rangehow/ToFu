@@ -65,7 +65,7 @@ fn podcast_reads_saved_audio_through_tofu_db() {
     );
 }
 
-fn routing(provider: SocketAddr, voice_capability: bool, revision: u64) -> Value {
+pub(super) fn routing(provider: SocketAddr, voice_capability: bool, revision: u64) -> Value {
     let capability = if voice_capability { "tts" } else { "text" };
     let model = json!({"creator_id":"local","model_id":"fixture-voice"});
     json!({

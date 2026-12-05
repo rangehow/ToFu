@@ -19,6 +19,14 @@ const EXECUTION_IDENTITY: &str =
 const WORKER_JOB_LIFECYCLE: &str = include_str!("../../../contracts/worker_job_lifecycle_v1.json");
 const TOOL_RESULT_QUERY: &str = include_str!("../../../contracts/tool_result_query_v1.json");
 
+pub(crate) fn router_namespaces() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!("../../../contracts/router_v1.schema.json"))
+            .expect("Router storage contract")
+    })["namespaces"]
+}
+
 pub(crate) fn research_budget() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     CONTRACT.get_or_init(|| {

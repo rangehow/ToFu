@@ -316,6 +316,10 @@ fn supported_kind(
         | "model_routing.get"
         | "model_routing.secret.get"
         | "turn.get"
+        | "turn.sync.changes"
+        | "turn.sync.page"
+        | "turn.sync.round_directory"
+        | "turn.sync.snapshot"
         | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
@@ -488,6 +492,47 @@ fn desktop_read_scope(
             tofu_db::desktop_pairing_contract::sqlite_record(owner, operation, payload)
         }
         _ => return None,
+    };
+    Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
+}
+
+fn router_read_scope(owner: u64, operation: &str, payload: &Map<String, Value>) -> Option<bool> {
+    if !matches!(operation, "record.get" | "record.list") {
+        return None;
+    }
+    let namespace = payload.get("namespace")?;
+    let namespaces = crate::contract::router_namespaces();
+    let instructions = namespace == &namespaces["instructions"];
+    let applications = namespace == &namespaces["applications"];
+    if !instructions && !applications && namespace != &namespaces["portfolio"] {
+        return None;
+    }
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let owner_prefix = format!("{owner}:");
+    let in_partition = if operation == "record.get" {
+        instructions
+            && text("key")
+                .and_then(|key| key.strip_prefix(&owner_prefix))
+                .is_some_and(|key| !key.trim().is_empty())
+    } else {
+        text("prefix").is_some_and(|prefix| {
+            let valid_prefix = if applications {
+                prefix
+                    .strip_prefix(&owner_prefix)
+                    .and_then(|suffix| suffix.strip_suffix(':'))
+                    .is_some_and(|id| !id.trim().is_empty())
+            } else {
+                prefix == owner_prefix
+            };
+            valid_prefix
+                && payload.get("after_key").is_none_or(|value| {
+                    value.as_str().is_some_and(|key| {
+                        key.is_empty()
+                            || key.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty())
+                    })
+                })
+                && !payload.contains_key("before_key")
+        })
     };
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
@@ -698,6 +743,10 @@ impl SessionTransport for SqlSession {
             && command_id.is_none()
             && payload.len() == 2 && payload.contains_key("cursor")
             && payload.get("timer_schedule") == Some(&Value::Bool(true));
+        let conversation_watch = operation == crate::contract::contract().conversation_watch_operation
+            && command_id.is_none()
+            && payload.len() == 1
+            && payload.contains_key("cursor");
         let is_chain_id = |id: &Value| {
             id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
         };
@@ -778,6 +827,10 @@ impl SessionTransport for SqlSession {
         let desktop_read = desktop_read_scope(self.owner, operation, payload);
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
+        }
+        let router_read = router_read_scope(self.owner, operation, payload);
+        if router_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Router read escaped the configured owner"));
         }
         let owned_credential_operation = match operation {
             "credential.get" | "credential.list" => Some("query"),
@@ -890,6 +943,12 @@ impl SessionTransport for SqlSession {
                     "Research workspace commit is outside the ordinary owner CAS transport",
                 ));
             }
+        }
+        if matches!(operation, "turn.sync.changes" | "turn.sync.page" | "turn.sync.round_directory" | "turn.sync.snapshot")
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Conversation sync read escaped the configured owner"));
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
@@ -1029,7 +1088,7 @@ impl SessionTransport for SqlSession {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if scoped_read || timer_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
+        } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1043,7 +1102,8 @@ impl SessionTransport for SqlSession {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if scheduler_kind.is_some() {
             scheduler_kind
-        } else if research_index || coordination_bindings || desktop_read == Some(true) {
+        } else if research_index || coordination_bindings || desktop_read == Some(true)
+            || router_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind
@@ -1171,6 +1231,7 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && !(role_record && role_operation.is_some())
+                && router_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload))
         {
@@ -1241,7 +1302,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !wallet && !scoped_read
+        if !timer_watch && !conversation_watch && !wallet && !scoped_read
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1295,6 +1356,11 @@ impl SessionTransport for SqlSession {
                     let mut value = response["result"].clone();
                     if timer_watch {
                         value = json!({"cursor":value["cursor"]});
+                    }
+                    if conversation_watch {
+                        if let Some(scopes) = value.get_mut("conversations").and_then(Value::as_array_mut) {
+                            scopes.retain(|scope| scope["userId"].as_u64() == Some(self.owner));
+                        }
                     }
                     // The existing schema marker only describes durable
                     // staging. Advertise dispatch after the authenticated

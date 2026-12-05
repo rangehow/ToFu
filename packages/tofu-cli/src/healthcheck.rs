@@ -17,8 +17,9 @@ use crate::http_client;
 use crate::login_url::parse_env_boolean;
 use serde_json::{json, Value};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tofu_manager::datapaths;
 use tofu_manager::envpolicy::{self, Env};
@@ -39,7 +40,6 @@ pub struct HealthcheckArgs {
     pub require_browser: bool,
     pub json: bool,
     pub timeout_override: Option<f64>,
-    pub python_override: Option<PathBuf>,
 }
 
 fn print_usage() {
@@ -59,7 +59,6 @@ Options:
   --wait SECONDS           Wait up to this long for runtime startup (0-3600, default: 0)
   --require-browser        Treat an unavailable browser engine as a runtime failure
   --project PATH           Project checkout path (default: auto-detected)
-  --python PATH            Python interpreter for the Playwright/Chromium glyph probe
   --timeout SECONDS        Per-probe HTTP timeout override
   --json                   Emit machine-readable JSON output
   -h, --help               Show this help
@@ -107,7 +106,6 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
         require_browser: false,
         json: false,
         timeout_override: None,
-        python_override: None,
     };
 
     let mut i = 0;
@@ -225,17 +223,6 @@ fn parse_args(args: &[String]) -> Result<Option<HealthcheckArgs>, (i32, String)>
                 parsed.project = PathBuf::from(&s["--project=".len()..]);
                 i += 1;
             }
-            "--python" => {
-                let Some(val) = args.get(i + 1) else {
-                    return Err((2, "error: --python requires a path".into()));
-                };
-                parsed.python_override = Some(PathBuf::from(val));
-                i += 2;
-            }
-            s if s.starts_with("--python=") => {
-                parsed.python_override = Some(PathBuf::from(&s["--python=".len()..]));
-                i += 1;
-            }
             other => {
                 return Err((
                     2,
@@ -338,258 +325,178 @@ fn has_llm_credential(project: &Path, worker_data_dir: &Path, ambient: &Env, dot
     false
 }
 
-const BROWSER_LAUNCH_PROBE_PY: &str = r#"
-import json, os, sys
-from pathlib import Path
-
-root = Path(sys.argv[1])
-if str(root) not in sys.path:
-    sys.path.append(str(root))
-
-try:
-    import playwright  # noqa: F401
-except ImportError:
-    print(json.dumps({"status": "no_playwright"}))
-    raise SystemExit(0)
-
-diag = {}
-try:
-    from playwright.sync_api import sync_playwright
-    try:
-        from chromium_env import describe_chromium_env, ensure_chromium_env
-        prefix = ""
-        try:
-            with open(root / ".tofu_env.json", encoding="utf-8") as mf:
-                prefix = json.load(mf).get("env_prefix") or ""
-        except Exception:
-            pass
-        ensure_chromium_env(env_prefix=prefix)
-        diag = describe_chromium_env(env_prefix=prefix) or {}
-    except Exception:
-        diag = {}
-
-    with sync_playwright() as pw:
-        br = pw.chromium.launch(headless=True, args=["--no-sandbox"])
-        try:
-            pg = br.new_page()
-            pg.set_content("<h1>tofu 中文</h1>")
-            widths = pg.evaluate(
-                "(()=>{const c=document.createElement('canvas')"
-                ".getContext('2d');c.font='60px sans-serif';"
-                "return [c.measureText('tofu').width,"
-                "c.measureText('中').width,"
-                "c.measureText(String.fromCodePoint(0x10ffff)).width];})()"
-            )
-            gw = widths[0] if widths else 0
-        finally:
-            br.close()
-    exe = (diag or {}).get("executable") or ""
-    if gw and gw > 0 and widths[1] != widths[2]:
-        print(json.dumps({
-            "status": "ok",
-            "glyphWidth": gw,
-            "executable": exe,
-        }))
-    elif not gw or gw <= 0:
-        print(json.dumps({
-            "status": "zero_fonts",
-            "executable": exe,
-        }))
-    else:
-        print(json.dumps({
-            "status": "missing_cjk",
-            "glyphWidth": gw,
-            "executable": exe,
-        }))
-except Exception as exc:
-    msg = str(exc).replace("\n", " ")[:200]
-    hint = "; ".join((diag or {}).get("issues") or [])
-    print(json.dumps({
-        "status": "launch_failed",
-        "error": msg,
-        "diagnosis": hint,
-    }))
+const BROWSER_PROBE_HTML: &str = r#"<!doctype html>
+<html><body><canvas id="c"></canvas><pre id="r"></pre><script>
+const c=document.getElementById('c').getContext('2d');c.font='60px sans-serif';
+const w=[c.measureText('tofu').width,c.measureText('\u4e2d').width,c.measureText(String.fromCodePoint(0x10ffff)).width];
+document.getElementById('r').textContent='tofu-probe:'+w.join(',');
+</script></body></html>
 "#;
+const BROWSER_PROBE_MARKER: &str = "tofu-probe:";
+const BROWSER_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn resolve_probe_python(project: &Path, explicit: Option<&Path>, ambient: &Env) -> Option<PathBuf> {
-    if let Some(p) = explicit {
-        if dispatch::is_executable_file(p) {
-            return Some(p.to_path_buf());
+/// Launch the discovered Chromium directly and read the glyph widths its DOM
+/// reports. No Python/Playwright process is involved.
+fn probe_browser_runtime(ambient: &Env) -> (bool, String, Option<String>) {
+    let Some(bin) = find_browser_binary(ambient) else {
+        return (
+            false,
+            "Chromium cannot launch — browser binary not found".to_owned(),
+            None,
+        );
+    };
+    let executable = bin.to_string_lossy().into_owned();
+    let suffix = if executable.contains("headless") {
+        " [headless shell]"
+    } else {
+        " [full build]"
+    };
+    static NEXT_PROBE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let probe_dir = std::env::temp_dir().join(format!(
+        "tofu-browser-probe-{}-{nonce}-{}",
+        std::process::id(),
+        NEXT_PROBE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let cleanup = || {
+        let _ = fs::remove_dir_all(&probe_dir);
+    };
+    if fs::create_dir_all(&probe_dir).is_err() {
+        return (
+            false,
+            "Chromium probe could not create a temporary page".to_owned(),
+            None,
+        );
+    }
+    let page = probe_dir.join("probe.html");
+    if fs::write(&page, BROWSER_PROBE_HTML).is_err() {
+        cleanup();
+        return (
+            false,
+            "Chromium probe could not write its temporary page".to_owned(),
+            None,
+        );
+    }
+    let stderr_path = probe_dir.join("stderr.log");
+    let mut command = Command::new(&bin);
+    command
+        .args([
+            "--headless",
+            "--no-sandbox",
+            "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--dump-dom",
+        ])
+        .arg(format!("file://{}", page.display()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped());
+    match fs::File::create(&stderr_path) {
+        Ok(file) => {
+            command.stderr(Stdio::from(file));
+        }
+        Err(_) => {
+            command.stderr(Stdio::null());
         }
     }
-    if let Ok(text) = fs::read_to_string(project.join(".tofu_env.json")) {
-        if let Ok(doc) = serde_json::from_str::<Value>(&text) {
-            if let Some(py) = doc.get("python").and_then(Value::as_str) {
-                let path = PathBuf::from(py);
-                if dispatch::is_executable_file(&path) {
-                    return Some(path);
-                }
-            }
-        }
-    }
-    for rel in [".venv/bin/python3", ".venv/bin/python"] {
-        let cand = project.join(rel);
-        if dispatch::is_executable_file(&cand) {
-            return Some(cand);
-        }
-    }
-    if let Some(path_env) = ambient.get("PATH") {
-        for dir in std::env::split_paths(path_env) {
-            for name in ["python3", "python"] {
-                let cand = dir.join(name);
-                if dispatch::is_executable_file(&cand) {
-                    return Some(cand);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn probe_browser_runtime(
-    project: &Path,
-    python_override: Option<&Path>,
-    ambient: &Env,
-) -> (bool, String, Option<String>) {
-    // 6. Optional browser engine (JS-rendered page fetching)
-    // Actually launch Chromium via Playwright + chromium_env and measure both
-    // Latin and Chinese glyphs vs U+10FFFF to distinguish launch failure,
-    // zero-fonts blank screenshots, and missing CJK coverage.
-    if let Some(python) = resolve_probe_python(project, python_override, ambient) {
-        let mut child = match Command::new(&python)
-            .args(["-c", BROWSER_LAUNCH_PROBE_PY, &project.to_string_lossy()])
-            .current_dir(project)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(_) => {
-                let browser_bin = find_browser_binary(ambient);
-                return match browser_bin {
-                    Some(bin) => (
-                        true,
-                        format!("browser binary available ({})", bin.display()),
-                        Some(bin.to_string_lossy().into_owned()),
-                    ),
-                    None => (
-                        false,
-                        "Chromium cannot launch — browser binary not found".to_owned(),
-                        None,
-                    ),
-                };
-            }
-        };
-
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let timed_out = loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break false,
-                Ok(None) if Instant::now() >= deadline => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break true;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-                Err(_) => break true,
-            }
-        };
-
-        if timed_out {
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            cleanup();
             return (
                 false,
-                "playwright imports but Chromium cannot launch — browser probe timed out after 30s"
-                    .to_owned(),
+                format!("Chromium is present but cannot launch — {error}"),
                 None,
             );
         }
-
-        if let Ok(output) = child.wait_with_output() {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            if let Some(last_line) = stdout.lines().rev().find(|l| !l.trim().is_empty()) {
-                if let Ok(doc) = serde_json::from_str::<Value>(last_line) {
-                    let status = doc.get("status").and_then(Value::as_str).unwrap_or("");
-                    let exe = doc
-                        .get("executable")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned);
-                    match status {
-                        "ok" => {
-                            let gw = doc.get("glyphWidth").and_then(Value::as_f64).unwrap_or(0.0);
-                            let which = match &exe {
-                                Some(path) if path.contains("headless") => " [headless shell]",
-                                Some(_) => " [full build]",
-                                None => "",
-                            };
-                            let msg = format!(
-                                "browser engine launches and renders text (glyph width {gw:.0}px){which}"
-                            );
-                            return (true, msg, exe);
-                        }
-                        "zero_fonts" => {
-                            return (
-                                false,
-                                "Chromium launches but renders NO text (zero fonts) — screenshots will come back blank-but-styled. Install fontconfig + a font family into the env (conda install -c conda-forge fontconfig font-ttf-dejavu-sans-mono)".to_owned(),
-                                exe,
-                            );
-                        }
-                        "missing_cjk" => {
-                            return (
-                                false,
-                                "Chromium renders Latin text but Chinese is missing-glyph boxes. Install CJK coverage (conda install -c conda-forge font-ttf-noto-cjk, or apt-get install fonts-noto-cjk)".to_owned(),
-                                exe,
-                            );
-                        }
-                        "launch_failed" => {
-                            let err = doc
-                                .get("error")
-                                .and_then(Value::as_str)
-                                .unwrap_or("unknown");
-                            let hint = doc.get("diagnosis").and_then(Value::as_str).unwrap_or("");
-                            let suffix = if hint.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" [diagnosis: {hint}]")
-                            };
-                            return (
-                                false,
-                                format!(
-                                    "playwright imports but Chromium cannot launch — browser screenshots unavailable: {err}{suffix}"
-                                ),
-                                None,
-                            );
-                        }
-                        "no_playwright" => {
-                            return (
-                                false,
-                                "playwright not importable — JS-rendered page fetching disabled"
-                                    .to_owned(),
-                                find_browser_binary(ambient)
-                                    .map(|p| p.to_string_lossy().into_owned()),
-                            );
-                        }
-                        _ => {}
-                    }
-                }
+    };
+    let deadline = Instant::now() + BROWSER_PROBE_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
             }
         }
+    };
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
     }
-
-    let browser_bin = find_browser_binary(ambient);
-    match browser_bin {
-        Some(bin) => (
-            true,
-            format!("browser binary available ({})", bin.display()),
-            Some(bin.to_string_lossy().into_owned()),
-        ),
-        None => (
+    let stderr_tail = fs::read_to_string(&stderr_path)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .rev()
+        .take(2)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    cleanup();
+    let Some(status) = status else {
+        return (
             false,
-            "Chromium cannot launch — Chromium binary not found".to_owned(),
+            "Chromium cannot launch — browser probe timed out after 30s".to_owned(),
             None,
-        ),
+        );
+    };
+    let widths = stdout.split(BROWSER_PROBE_MARKER).skip(1).find_map(|tail| {
+        let token: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-'))
+            .collect();
+        let values: Vec<f64> = token
+            .split(',')
+            .filter_map(|part| part.parse().ok())
+            .collect();
+        (values.len() == 3).then_some(values)
+    });
+    let Some(widths) = widths else {
+        let detail = if stderr_tail.is_empty() {
+            status.to_string()
+        } else {
+            format!("{status}: {stderr_tail}")
+        };
+        return (
+            false,
+            format!("Chromium is present but the glyph probe failed — {detail}"),
+            None,
+        );
+    };
+    if !(widths[0] > 0.0) {
+        return (
+            false,
+            "Chromium launches but renders NO text (zero fonts) — screenshots will come back blank-but-styled. Install fontconfig + a font family into the env (conda install -c conda-forge fontconfig font-ttf-dejavu-sans-mono)".to_owned(),
+            Some(executable),
+        );
     }
+    if widths[1] == widths[2] {
+        return (
+            false,
+            "Chromium renders Latin text but Chinese is missing-glyph boxes. Install CJK coverage (conda install -c conda-forge font-ttf-noto-cjk, or apt-get install fonts-noto-cjk)".to_owned(),
+            Some(executable),
+        );
+    }
+    (
+        true,
+        format!(
+            "browser engine launches and renders text (glyph width {:.0}px){suffix}",
+            widths[0]
+        ),
+        Some(executable),
+    )
 }
 
 fn find_browser_binary(ambient: &Env) -> Option<PathBuf> {
@@ -613,6 +520,7 @@ fn find_browser_binary(ambient: &Env) -> Option<PathBuf> {
                         "chrome-linux/chrome",
                         "chrome-linux64/chrome-headless-shell",
                         "chrome-linux64/chrome",
+                        "chrome-headless-shell-linux64/chrome-headless-shell",
                     ] {
                         let cand = entry.path().join(rel);
                         if dispatch::is_executable_file(&cand) {
@@ -827,8 +735,7 @@ fn run_runtime_mode(args: &HealthcheckArgs) -> i32 {
     };
 
     // 6. Browser engine check (launches Chromium & measures Latin + CJK glyphs)
-    let (browser_ok, browser_msg, browser_bin) =
-        probe_browser_runtime(&project, args.python_override.as_deref(), &ambient);
+    let (browser_ok, browser_msg, browser_bin) = probe_browser_runtime(&ambient);
     if !browser_ok {
         if args.require_browser {
             errors.push(browser_msg.clone());
@@ -1283,5 +1190,100 @@ mod tests {
         let err = parse_args(&args).unwrap_err();
         assert_eq!(err.0, 2);
         assert!(err.1.contains("1 to 65535"));
+    }
+
+    fn browser_probe_root(label: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "tofu-healthcheck-{label}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn fake_browser(root: &Path, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = root.join("chromium_headless_shell-9999/chrome-headless-shell-linux64");
+        fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("chrome-headless-shell");
+        fs::write(&bin, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        bin
+    }
+
+    fn browser_ambient(root: &Path) -> Env {
+        let mut env = Env::new();
+        env.insert(
+            "PLAYWRIGHT_BROWSERS_PATH".into(),
+            root.to_string_lossy().into_owned(),
+        );
+        env
+    }
+
+    #[test]
+    fn browser_probe_reads_native_glyph_metrics() {
+        let root = browser_probe_root("glyphs");
+        let bin = fake_browser(
+            &root,
+            "echo '<html><body><pre>tofu-probe:100.5,60,45</pre></body></html>'",
+        );
+        assert_eq!(
+            find_browser_binary(&browser_ambient(&root)),
+            Some(bin.clone())
+        );
+        let (ok, message, executable) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(ok, "{message}");
+        assert!(message.contains("glyph width 100px"), "{message}");
+        assert_eq!(executable.as_deref(), Some(bin.to_string_lossy().as_ref()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn browser_probe_distinguishes_missing_cjk_and_zero_fonts() {
+        let root = browser_probe_root("fonts");
+        fake_browser(&root, "echo '<pre>tofu-probe:100.5,60,60</pre>'");
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(!ok);
+        assert!(message.contains("Chinese"), "{message}");
+
+        let root = browser_probe_root("zero");
+        fake_browser(&root, "echo '<pre>tofu-probe:0,60,45</pre>'");
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(!ok);
+        assert!(message.contains("NO text"), "{message}");
+    }
+
+    #[test]
+    fn browser_probe_reports_launch_failure_and_absence() {
+        let root = browser_probe_root("failure");
+        fake_browser(&root, "echo 'boom' >&2; exit 1");
+        let (ok, message, _) = probe_browser_runtime(&browser_ambient(&root));
+        assert!(!ok);
+        assert!(message.contains("glyph probe failed"), "{message}");
+        assert!(message.contains("boom"), "{message}");
+
+        let (ok, message, executable) = probe_browser_runtime(&Env::new());
+        assert!(!ok);
+        assert!(message.contains("not found"), "{message}");
+        assert!(executable.is_none());
+    }
+
+    #[test]
+    #[ignore = "certifies the Chromium installed on this host"]
+    fn installed_chromium_renders_glyphs_through_the_native_probe() {
+        let ambient = envpolicy::process_environment();
+        if find_browser_binary(&ambient).is_none() {
+            eprintln!("no Chromium installed; certification skipped");
+            return;
+        }
+        let (ok, message, executable) = probe_browser_runtime(&ambient);
+        assert!(ok, "{message}");
+        assert!(message.contains("glyph width"), "{message}");
+        assert!(executable.is_some());
+        eprintln!("{message} [{}]", executable.unwrap());
     }
 }

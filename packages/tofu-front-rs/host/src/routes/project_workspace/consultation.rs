@@ -194,20 +194,26 @@ impl Dispatch<'_> {
     }
 
     async fn record(&self, namespace: &str, identity: &str) -> Result<Value, Error> {
-        let envelope = self.record_envelope(namespace, identity).await?;
-        let mut value = envelope["value"].clone();
-        if namespace == tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE && !value.is_null() {
-            let version = envelope["version"].as_u64()
-                .filter(|version| *version > 0)
-                .ok_or(Error::Refused(RetryRefusal::BindingChanged))?;
-            let fields = value.as_object_mut().ok_or(Error::Refused(RetryRefusal::BindingChanged))?;
-            if fields.get("revision").is_some_and(|revision| *revision != version) {
-                return Err(Error::Refused(RetryRefusal::BindingChanged));
-            }
-            fields.insert("revision".to_owned(), json!(version));
-            fields.entry("availability".to_owned()).or_insert_with(|| json!("available"));
+        if namespace == tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE {
+            return self.coordination_binding(identity).await.map(|(_, binding)| binding);
         }
-        Ok(value)
+        Ok(self.record_envelope(namespace, identity).await?["value"].clone())
+    }
+
+    async fn coordination_binding(&self, identity: &str) -> Result<(u64, Value), Error> {
+        use tofu_contracts::project_dispatch::{coordination_binding_epoch, COORDINATION_BINDING_NAMESPACE};
+        let envelope = self.record_envelope(COORDINATION_BINDING_NAMESPACE, identity).await?;
+        let mut binding = envelope["value"].clone();
+        if binding.is_null() {
+            return Ok((0, binding));
+        }
+        let version = envelope["version"].as_u64().unwrap_or(0);
+        let epoch = coordination_binding_epoch(&binding, version)
+            .ok_or(Error::Refused(RetryRefusal::BindingChanged))?;
+        let fields = binding.as_object_mut().expect("validated coordination binding");
+        fields.insert("revision".to_owned(), json!(epoch));
+        fields.entry("availability".to_owned()).or_insert_with(|| json!("available"));
+        Ok((version, binding))
     }
 
     async fn record_envelope(&self, namespace: &str, identity: &str) -> Result<Value, Error> {

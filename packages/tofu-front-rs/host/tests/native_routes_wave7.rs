@@ -578,6 +578,17 @@ fn audit_mock_accepts_an_unversioned_document_write() {
 }
 
 #[tokio::test]
+async fn task_abort_refuses_a_replay_record_without_status() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    let response = routes.handle(
+        &Method::POST, "/api/v4/tasks/missing-status/abort", None, &HeaderMap::new(),
+        bytes::Bytes::new(), Some(&admin), "missing-status",
+    ).await.expect("task abort belongs to native routes");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn audit_endpoint_coverage_inventory() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
@@ -1165,7 +1176,7 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     // DX channel returns 409 when not enabled in deployment/config; zero upstream hits.
     let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/channels/dx", &admin_hdr, b"").await;
     assert_eq!(st, 409);
-    // Project integration status requires an active project or `?path=` (400 when none active).
+    // A tenant administrator cannot read personal project integration state.
     let (st, _, _) = send_raw(
         front_addr,
         "GET",
@@ -1174,7 +1185,7 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         b"",
     )
     .await;
-    assert_eq!(st, 400);
+    assert_eq!(st, 403);
 
     // 4. Conversation export format=text + pending-resume dismiss + chat/abort-conv
     let (st, _, body) = send_raw(

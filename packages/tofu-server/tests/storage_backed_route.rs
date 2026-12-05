@@ -23,6 +23,7 @@ use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const PAUSED_STORAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct PausedStorageCommand {
     operation: &'static str,
@@ -82,6 +83,8 @@ mod artifact_owner_reads;
 mod paper_library_reads;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
+#[path = "support/paper_podcast_reads.rs"]
+mod paper_podcast_reads;
 #[path = "support/paper_shelf_pdfs.rs"]
 mod paper_shelf_pdfs;
 #[path = "support/native_resource_manifest.rs"]
@@ -138,7 +141,7 @@ fn pause_before_command(
     drop(pending);
     if let Some(fault) = current {
         let _ = fault.arrived.send(command_id);
-        let _ = fault.release.recv_timeout(Duration::from_secs(20));
+        let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
         return fault.disconnect;
     }
     false
@@ -1765,16 +1768,25 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(partial, replay);
 
     let address = server.address;
+    let scope_endpoint = "/api/v4/project/coordination/scope-changes";
     let mutate = |endpoint: &str, command: &str, input: &Value, status| {
         let body = input.to_string();
         let mut stream = TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        // Scope changes wait for durable cancellation and mailbox effects after publication.
+        let read_budget = if endpoint == scope_endpoint {
+            HTTP_RESPONSE_TIMEOUT.saturating_add(PAUSED_STORAGE_TIMEOUT)
+        } else {
+            HTTP_RESPONSE_TIMEOUT
+        };
+        stream.set_read_timeout(Some(read_budget)).unwrap();
         write!(stream,
             "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: {command}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         ).unwrap();
         let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
+        stream.read_to_string(&mut response).unwrap_or_else(|error| {
+            panic!("{endpoint} ({command}) did not complete within {read_budget:?}: {error}\n{response}")
+        });
         assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
@@ -1817,7 +1829,6 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let staged_task = format!("conversation-attempt:{staged_attempt}");
     assert!(call(1, "worker_job.get", json!({"user_id":1,"task_id":staged_task}), None).is_null());
 
-    let scope_endpoint = "/api/v4/project/coordination/scope-changes";
     let scope_command = "browser-scope-shrink";
     let scope_request = json!({
         "projectPath":project,"coordinatorId":"lead","authorizationSource":witness,
@@ -2987,6 +2998,11 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let provider_url = format!("http://{}/v1", provider.local_addr().unwrap());
     provider.set_nonblocking(true).unwrap();
+    let server = start_server_in(root, backend.port, |_, process| {
+        process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
+        process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
+    });
+    // Start the mock's request window once the API server can accept the DAG.
     let model_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls = Arc::clone(&model_requests);
     let model = thread::spawn(move || {
@@ -3020,10 +3036,6 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
             ).as_bytes()).unwrap();
             calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-    });
-    let server = start_server_in(root, backend.port, |_, process| {
-        process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
-        process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
     });
     let body = json!({"expectedDagRevision":0,"nodes":[
         {"nodeId":"first","title":"Inspect","promptSpec":"Inspect fixture","model":"fixture"},

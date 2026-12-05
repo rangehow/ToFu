@@ -237,8 +237,13 @@ new approval to extend their audience. A paired node can then run
 selected Home after a DNS or TCP failure. A single saved pairing is selected
 automatically. With several pairings, use `--home <attachment ID or name>`.
 The command returns redirect responses to its caller for a new destination
-decision. Clients that need the response status, location, and
-truncation state can use `--json`.
+decision. The default command streams the response body to stdout, so
+scripts and applications can read binary files through the same approved
+route. With a current Home and serving node, the payload uses the paired
+byte stream. The consumer sees successful completion after the provider
+confirms its read. Connection and stalled I/O deadlines still apply.
+Clients that need a bounded response with status, location, and truncation
+state can use `--json`.
 
 The Home accepts the request only from the active pairing's credential.
 The placement check uses the requesting node as consumer and applies current
@@ -252,7 +257,12 @@ independently. Site commands use the paired protocol's `fabric_public_site`
 capability. Page commands retain `fabric_public_page`. The current
 process-local relay accepts the owner and execution process of a personal
 Linux Home. Tenant-bound execution requires a tenant identity at that
-boundary. The existing buffered Desktop response limit applies.
+boundary. The buffered Desktop response limit applies to chat previews,
+`--json`, and replies from older paired nodes. Default `fetch` exits with an
+error on a truncated legacy reply or an interrupted stream. The stream
+offer is bound to the current provider credential and requires its egress
+ceiling when the node opens the upload. Home releases the offer when the
+consumer disconnects.
 
 An origin-wide tunnel would admit additional methods and payloads. The
 chosen scope describes public reads and keeps the destination explicit.

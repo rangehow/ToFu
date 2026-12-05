@@ -2201,6 +2201,7 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write","primary":true}
         ]}]
     });
+    let destination_name = if ssh.is_some() { "SSH fixture" } else { "Tofu Home" };
     if let Some(access) = ssh {
         assert_eq!(access.host, "127.0.0.1");
         let node = tofu_resource_fabric::NodeId::parse("ssh-fixture").unwrap();
@@ -2221,9 +2222,17 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
     let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
     let collection = "/api/v4/resources/changes";
     let (status, draft) = resource_change_request(&routes, Method::POST, collection, &reader, json!({
-        "operation":"move_workspace","workspace_id":"project","target_resource_id":"target"
+        "operation":"move_workspace","selection":{
+            "workspace":"Sample project","destination_node":destination_name
+        }
     })).await;
     assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let preview = &draft["data"]["workspace_move_review"];
+    assert_eq!(preview["address"], "tofu://workspace/project/files/");
+    assert_eq!(preview["source"]["path"], json!(source));
+    assert_eq!(preview["destination"]["name"], destination_name);
+    assert_eq!(preview["destination"]["path"], json!(target));
+    assert_eq!(draft["data"]["preview"]["intent"]["target_resource_id"], "target");
     let id = draft["data"]["id"].as_str().unwrap();
     let confirm = format!("{collection}/{id}/confirm");
     assert!(!target.join("payload.bin").exists());

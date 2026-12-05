@@ -847,10 +847,22 @@ define the provider boundary.
 
 ### Moving a registered workspace
 
-From chat, ask to move a registered workspace to a registered destination.
-`resource_change` drafts the move using `workspace_id`, the `alias` when the
-workspace has several bindings, and `target_resource_id`. An administrator
-confirms it in Resources. The source requires a root read grant and the
+From chat, ask to move a registered workspace to a named destination node.
+`resource_change` accepts `move_workspace` with a `selection` containing the
+workspace name, ID, or binding URI and the destination node name or ID.
+Supply the exact registered destination path when several eligible roots
+match. A workspace with several bindings needs its alias or binding URI.
+Ambiguous input returns the matching names, paths, or addresses for a
+follow-up question. A resolved request creates the ordinary review directly.
+The review shows the stable address and both node names and paths. It pins
+resource, path, and filesystem identities from the configuration revision
+used to resolve the request. Confirmation checks those identities and the
+current grants and transport before any data is copied. Retrying the same
+chat tool call returns its existing review, even after a registration change.
+The paired-node fixture adds a 419-byte review field in compact JSON to the
+existing change record. Reading or replaying the review adds no durable rows.
+Clients can also supply `workspace_id`, `alias`, and `target_resource_id`. An
+administrator confirms in Resources. The source requires a root read grant and the
 destination requires root read and write grants. The destination is an empty
 directory or an available path in an existing parent. A copy that already
 matches the approved version can be reused after an interrupted request.

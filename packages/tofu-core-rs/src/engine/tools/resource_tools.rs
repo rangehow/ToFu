@@ -11,7 +11,7 @@ use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
 use tofu_resource_fabric::{
-    inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
+    inventory::NativeNodeProjection, migration::selection::WorkspaceMoveSelection, placement_advice, registered, workspace::binding_uri,
     workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest}, NodeId,
 };
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
@@ -316,7 +316,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for commands and clients on paired nodes, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_http_service with service_id and the exact HTTP endpoint offered by a paired node. The approved service is read at tofu://service/<service_id>. Revoke it by service_id. Use share_tcp_service for an offered tcp://host:port endpoint. Set audience to home_commands to use the service from run_command on Home, paired_nodes for commands and clients on paired nodes, or home_and_paired_nodes for both. Revoke it with revoke_tcp_service and its ID. For HTTP and public shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -328,6 +328,75 @@ fn invalid_registration() -> ToolRun {
         output: "The resource configuration could not be read. Inspect it in Resources.".into(),
         is_error: true,
     }
+}
+
+struct PairedResourceNodes {
+    nodes: Vec<NativeNodeProjection>,
+    credentials: std::collections::BTreeMap<String, String>,
+}
+
+fn paired_resource_nodes(ctx: &StorageToolContext<'_>, tool: &str, until_node: Option<&str>) -> Result<PairedResourceNodes, ToolRun> {
+    let mut native_nodes = Vec::new();
+    let mut native_credentials = std::collections::BTreeMap::new();
+    let prefix = format!("{}:", ctx.owner_user_id);
+    let mut after = String::new();
+    loop {
+        const STORAGE_MAX_RECORD_PAGE: usize = 1000;
+        let request = json!({
+            "namespace": "desktop.node.v1", "prefix": prefix,
+            "after_key": after, "limit": STORAGE_MAX_RECORD_PAGE,
+        });
+        let result = match ctx
+            .client
+            .query("record.list", request.as_object(), None, None)
+        {
+            Ok(value) => value,
+            Err(error) => return Err(storage_err_run(tool, error)),
+        };
+        let Some(page) = result.as_array() else {
+            return Err(invalid_registration());
+        };
+        for row in page {
+            let Some(key) = row["key"].as_str().filter(|key| key.starts_with(&prefix)) else {
+                return Err(invalid_registration());
+            };
+            let node = &row["value"];
+            if node["owner"].as_u64() != Some(ctx.owner_user_id) {
+                return Err(invalid_registration());
+            }
+            after = key.into();
+            if node["state"] != "active" {
+                continue;
+            }
+            let Some(id) = node["nodeId"].as_str() else {
+                return Err(invalid_registration());
+            };
+            let Ok(node_id) = NodeId::parse(id) else {
+                return Err(invalid_registration());
+            };
+            if let Some(credential) = node["credentialId"].as_str() {
+                native_credentials.insert(id.to_owned(), credential.to_owned());
+            }
+            native_nodes.push(NativeNodeProjection {
+                node_id,
+                name: node["name"].as_str().unwrap_or(id).into(),
+                online: false,
+                labels: Default::default(),
+                roots: vec![],
+                model_services: vec![],
+                compute: vec![],
+                tiers: Default::default(),
+                read_write: false,
+            });
+            if until_node == Some(id) {
+                return Ok(PairedResourceNodes { nodes: native_nodes, credentials: native_credentials });
+            }
+        }
+        if page.len() < STORAGE_MAX_RECORD_PAGE {
+            break;
+        }
+    }
+    Ok(PairedResourceNodes { nodes: native_nodes, credentials: native_credentials })
 }
 
 pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
@@ -351,69 +420,17 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     } else {
         return invalid_registration();
     };
-    let shares_on = args.get("shared_roots_on").and_then(Value::as_str);
-    let mut native_nodes = Vec::new();
-    let mut native_credentials = std::collections::BTreeMap::new();
-    let prefix = format!("{}:", ctx.owner_user_id);
-    let mut after = String::new();
-    loop {
-        const STORAGE_MAX_RECORD_PAGE: usize = 1000;
-        let request = json!({
-            "namespace": "desktop.node.v1", "prefix": prefix,
-            "after_key": after, "limit": STORAGE_MAX_RECORD_PAGE,
-        });
-        let result = match ctx
-            .client
-            .query("record.list", request.as_object(), None, None)
-        {
-            Ok(value) => value,
-            Err(error) => return storage_err_run("resource_query", error),
-        };
-        let Some(page) = result.as_array() else {
-            return invalid_registration();
-        };
-        for row in page {
-            let Some(key) = row["key"].as_str().filter(|key| key.starts_with(&prefix)) else {
-                return invalid_registration();
-            };
-            let node = &row["value"];
-            if node["owner"].as_u64() != Some(ctx.owner_user_id) {
-                return invalid_registration();
-            }
-            after = key.into();
-            if node["state"] != "active" {
-                continue;
-            }
-            let Some(id) = node["nodeId"].as_str() else {
-                return invalid_registration();
-            };
-            let Ok(node_id) = NodeId::parse(id) else {
-                return invalid_registration();
-            };
-            if shares_on == Some(id) {
-                return shared_roots(ctx, id, node["credentialId"].as_str().unwrap_or_default());
-            }
-            if let Some(credential) = node["credentialId"].as_str() {
-                native_credentials.insert(id.to_owned(), credential.to_owned());
-            }
-            native_nodes.push(NativeNodeProjection {
-                node_id,
-                name: node["name"].as_str().unwrap_or(id).into(),
-                online: false,
-                labels: Default::default(),
-                roots: vec![],
-                model_services: vec![],
-                compute: vec![],
-                tiers: Default::default(),
-                read_write: false,
-            });
+    let shares_on = args["shared_roots_on"].as_str();
+    let (native_nodes, native_credentials) = match paired_resource_nodes(ctx, "resource_query", shares_on) {
+        Ok(nodes) => (nodes.nodes, nodes.credentials),
+        Err(error) => return error,
+    };
+    if let Some(node) = shares_on {
+        if !native_nodes.iter().any(|record| record.node_id.as_str() == node) {
+            return draft_error("Choose a registered paired node ID.");
         }
-        if page.len() < STORAGE_MAX_RECORD_PAGE {
-            break;
-        }
-    }
-    if shares_on.is_some() {
-        return draft_error("Choose a registered paired node ID.");
+        let credential = native_credentials.get(node).map_or("", String::as_str);
+        return shared_roots(ctx, node, credential);
     }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -671,6 +688,16 @@ fn change_schema() -> Value {
         "type": "object",
         "properties": {
             "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "share_public_page", "revoke_public_page", "share_public_site", "revoke_public_site", "share_http_service", "revoke_http_service", "share_tcp_service", "revoke_tcp_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "selection":{
+                "type":"object","description":"Resolve a move_workspace by registered names or addresses. Supply this or the workspace and target IDs.",
+                "properties":{
+                    "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
+                    "destination_node":{"type":"string","description":"Registered destination node name or ID."},
+                    "destination_path":{"type":"string","description":"Exact registered destination directory if the node has several."},
+                    "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
+                },
+                "required":["workspace","destination_node"],"additionalProperties":false
+            },
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move when the workspace has several."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
@@ -749,13 +776,20 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     if let Err(error) = ctx.verify_owner() {
         return error;
     }
-    let Ok(mut intent) = serde_json::from_value::<ChangeIntent>(args.clone()) else {
-        return draft_error("Use the resource_change fields for the selected operation.");
+    let (intent, selection) = match WorkspaceMoveSelection::from_change_request(args) {
+        Ok(Some(selection)) => (None, Some(selection)),
+        Ok(None) => {
+            let Ok(mut intent) = serde_json::from_value::<ChangeIntent>(args.clone()) else {
+                return draft_error("Use the resource_change fields for the selected operation.");
+            };
+            intent.follow_public_web_delegation();
+            if let Err(message) = intent.preview() {
+                return draft_error(&message);
+            }
+            (Some(intent), None)
+        }
+        Err(message) => return draft_error(&message),
     };
-    intent.follow_public_web_delegation();
-    if let Err(message) = intent.preview() {
-        return draft_error(&message);
-    }
     let command = ctx.cmd_id("resource-change-draft");
     let Some((_, suffix)) = command.split_once(':') else {
         return invalid_registration();
@@ -773,13 +807,21 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         };
         let mut recorded_intent = record.intent.clone();
         recorded_intent.follow_public_web_delegation();
-        if record.owner != ctx.owner_user_id || recorded_intent != intent || record.id != id {
+        let same_request = match (&selection, &record.workspace_move_review) {
+            (Some(selection), Some(review)) => review.selection == *selection
+                && matches!(recorded_intent, ChangeIntent::MoveWorkspace { .. }),
+            (None, None) => intent.as_ref() == Some(&recorded_intent),
+            _ => false,
+        };
+        if record.owner != ctx.owner_user_id || !same_request || record.id != id {
             return draft_error("The recorded draft belongs to a different resource change.");
         }
         return draft_result(&record);
     }
-    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) || intent.uses_model_routing() {
-        0
+    let (base_revision, config) = if intent.as_ref().is_some_and(|intent| {
+        matches!(intent, ChangeIntent::PrepareColab { .. }) || intent.uses_model_routing()
+    }) {
+        (0, Value::Null)
     } else {
         let config_key = json!({
             "namespace": registered::CONFIG_NAMESPACE, "key": ctx.owner_user_id.to_string(),
@@ -792,13 +834,37 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             Ok(config) => config,
             Err(error) => return storage_err_run("resource_change", error),
         };
-        if config.is_null() {
+        let revision = if config.is_null() {
             0
         } else if let Some(revision) = config["version"].as_i64().filter(|version| *version > 0) {
             revision
         } else {
             return invalid_registration();
+        };
+        (revision, config)
+    };
+    let (intent, workspace_move_review) = if let Some(selection) = selection {
+        let Some(config) = config["value"].as_object() else {
+            return if config.is_null() {
+                draft_error("Register a workspace and its destination before moving it.")
+            } else {
+                invalid_registration()
+            };
+        };
+        let nodes = match paired_resource_nodes(ctx, "resource_change", None) {
+            Ok(nodes) => nodes.nodes,
+            Err(error) => return error,
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+        let Ok(inventory) = registered::project(config, nodes, Vec::new(), now) else {
+            return invalid_registration();
+        };
+        match selection.resolve(&inventory, now) {
+            Ok((intent, review)) => (intent, Some(review)),
+            Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
         }
+    } else {
+        (intent.expect("parsed resource change"), None)
     };
     let record = ChangeRecord {
         owner: ctx.owner_user_id,
@@ -806,6 +872,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         base_revision,
         conversation_id: Some(ctx.conversation_id.to_owned()),
         intent,
+        workspace_move_review,
         settlement: Settlement::AwaitingConfirmation,
     };
     let write = json!({

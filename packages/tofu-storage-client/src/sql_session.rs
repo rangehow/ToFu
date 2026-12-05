@@ -116,6 +116,7 @@ impl SessionConnector for SqlConnector {
             billing_read: false,
             wallet_ledger_read: false,
             admin_user_read: false,
+            admin_user_directory: false,
             admin_user_patch: false,
             desktop_pairing: false,
             desktop_device_waits: false,
@@ -202,6 +203,8 @@ impl SessionConnector for SqlConnector {
         session.wallet_ledger_read = self.backend == "sqlite"
             && health[tofu_db::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_directory = self.backend == "sqlite"
+            && health[tofu_db::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.manual_compaction =
@@ -276,6 +279,7 @@ struct SqlSession {
     billing_read: bool,
     wallet_ledger_read: bool,
     admin_user_read: bool,
+    admin_user_directory: bool,
     admin_user_patch: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
@@ -1104,18 +1108,21 @@ impl SessionTransport for SqlSession {
             None
         };
         use tofu_db::account_read::{
-            AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
+            AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
         };
         let billing_read = matches!(operation, PAYMENT_LIST | REDEEM_CODE_LIST);
-        let admin_user_read = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
+        let admin_user_directory = operation == ADMIN_USER_LIST;
+        let admin_user_detail = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
+        let admin_user_read = admin_user_detail || admin_user_directory;
         let wallet_ledger_read = matches!(operation, WALLET_GET | LEDGER_LIST)
             && payload.contains_key(BILLING_SCOPE_FIELD);
         let scoped_read = billing_read || wallet_ledger_read || admin_user_read;
-        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_read;
+        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_detail;
         if scoped_read {
             let (available, scope_field) = if admin_user_read {
-                (self.admin_user_read, ADMIN_USER_SCOPE_FIELD)
+                let available = if admin_user_directory { self.admin_user_directory } else { self.admin_user_read };
+                (available, ADMIN_USER_SCOPE_FIELD)
             } else {
                 let available = if wallet_ledger_read { self.wallet_ledger_read } else { self.billing_read };
                 (available, BILLING_SCOPE_FIELD)
@@ -1133,12 +1140,13 @@ impl SessionTransport for SqlSession {
                 LEDGER_LIST => &["user_id", "limit", "offset", "kinds", BILLING_SCOPE_FIELD],
                 PAYMENT_LIST => &["user_id", "provider", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 REDEEM_CODE_LIST => &["user_id", "batch", "status", "limit", "offset", BILLING_SCOPE_FIELD],
+                ADMIN_USER_LIST => &["user_id", "limit", "offset", "status", ADMIN_USER_SCOPE_FIELD],
                 _ => &["user_id", ADMIN_USER_SCOPE_FIELD],
             };
             let valid_selector = if account_selector_read {
                 payload.get("user_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
             } else {
-                // StorageV2Client supplies the configured numeric owner for redemption codes.
+                // Directory and redemption reads carry the configured numeric requester.
                 payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             };
             if !valid_scope || !valid_selector || !payload.keys().all(|key| allowed_fields.contains(&key.as_str())) {

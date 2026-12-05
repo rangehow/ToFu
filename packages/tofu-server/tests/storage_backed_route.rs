@@ -40,6 +40,8 @@ struct FakeAuthority {
 
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
+#[path = "support/router_reads.rs"]
+mod router_reads;
 #[path = "support/myday_sqlite.rs"]
 mod myday_sqlite;
 #[path = "support/myday_linked.rs"]

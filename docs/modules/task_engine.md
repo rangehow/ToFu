@@ -467,8 +467,8 @@ captured stdout, stderr and observed exit through the same background
 receipt queue. The existing collective wake supplies that evidence to the
 originating conversation using the original attempt configuration. The
 handoff keeps the original process and its open pipes. The SQLite and
-TofuDB fixtures used 845–848 bytes of launch metadata before adding the
-staged receipt. Successful admission deletes the temporary journal.
+TofuDB fixtures each used about 0.85 KiB of launch metadata before adding
+the staged receipt. Successful admission deletes the temporary journal.
 A restart can publish results already staged by the original resident.
 Recovery discards unstaged handoff journals because their pipes belonged
 to the previous resident.

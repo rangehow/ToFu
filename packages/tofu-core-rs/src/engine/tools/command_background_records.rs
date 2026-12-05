@@ -203,8 +203,12 @@ impl Record {
         File::open(&self.path)?.sync_all()
     }
 
-    pub(super) fn has_staged_result(&self) -> bool {
-        self.path.join("completion.json").is_file()
+    pub(super) fn discard_unstaged_handoff(&self) -> io::Result<bool> {
+        if !self.captures_handoff() || self.path.join("completion.json").try_exists()? {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&self.path)?;
+        Ok(true)
     }
 
     pub(super) fn discard(mut self) {
@@ -543,16 +547,15 @@ impl Record {
         shutdown: &AtomicBool,
         registry: &ActiveTurnRegistry,
     ) -> bool {
-        if self.captures_handoff() && !self.has_staged_result() {
-            // Pipe capture belonged to the previous resident. Only an actual
-            // staged outcome can participate in completion recovery.
-            return match fs::remove_dir_all(&self.path) {
-                Ok(()) => true,
-                Err(error) => {
-                    eprintln!("background handoff {} journal cleanup failed ({error})", self.source.command_id);
-                    false
-                }
-            };
+        // Pipe capture belonged to the previous resident. Only an actual
+        // staged outcome can participate in completion recovery.
+        match self.discard_unstaged_handoff() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("background handoff {} journal cleanup failed ({error})", self.source.command_id);
+                return false;
+            }
         }
         let observation = self.observe_if_live(registry);
         while !shutdown.load(Ordering::SeqCst) {

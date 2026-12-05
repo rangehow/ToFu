@@ -475,10 +475,16 @@ impl Completion {
             };
             if let Err(error) = self.record.stage_handoff_result(&self.delivery.storage, &outcome) {
                 eprintln!("background command {} completion capture failed ({error})", self.command_id);
-                if !self.record.has_staged_result() {
-                    self.record.discard();
-                    self.delivery.drive_wakes();
-                    return;
+                match self.record.discard_unstaged_handoff() {
+                    Ok(true) => {
+                        self.delivery.drive_wakes();
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("background handoff {} journal cleanup failed ({error})", self.command_id);
+                        return;
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::headless_completion_sqlite;
 
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
@@ -39,6 +40,10 @@ impl TaskJournal {
         }
     }
 
+    pub(super) fn scope_sqlite_blocking_completion(&mut self) {
+        self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+    }
+
     pub(crate) fn set_metadata(&mut self, key: &str, value: Value) {
         self.record["metadata"][key] = value;
     }
@@ -67,11 +72,14 @@ impl TaskJournal {
             }
         }
         let event = self.event(event_type, details);
-        let payload = json!({
+        let mut payload = json!({
             "key": self.task_id, "user_id": self.user_id, "expected_version": self.version,
             "guard_contract": "tofu.task-results.checkpoint.guard/v1",
             "value": record, "headless_event": event,
         });
+        if record[headless_completion_sqlite::RECORD_SCOPE] == true {
+            payload[headless_completion_sqlite::CHECKPOINT_SCOPE] = json!(true);
+        }
         let command_id = format!("headless-task:{}:{event_type}", self.task_id);
         let reply = self
             .command("task_results.checkpoint", payload, Some(command_id))

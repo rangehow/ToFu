@@ -20,6 +20,7 @@ jobs:
           - packages/tofu-contracts/Cargo.toml
           - packages/tofu-channel-stdio/Cargo.toml
           - packages/tofu-mcp/Cargo.toml
+          - packages/tofu-ops-tools/Cargo.toml
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

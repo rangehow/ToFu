@@ -8,7 +8,8 @@
 # this exact loader build.
 #
 # usage: android/native/build-proot.sh [BUILD_DIR]   (default: android/native/build)
-# needs: ANDROID_HOME with ndk/$NDK_VERSION, curl, unzip, tar, make, python3,
+# needs: ANDROID_HOME with ndk/$NDK_VERSION, curl, unzip, tar, make, Cargo,
+#        python3 for the upstream talloc Waf build,
 #        GNU awk (proot's src/loader/loader-info.awk uses gawk extensions)
 set -eu
 
@@ -129,7 +130,8 @@ grep -qx "const ssize_t offset_to_pokedata_workaround=$((0x$stub - 0x$start));" 
 
 "$llvm/llvm-strip" --strip-all -o "$out/libproot.so" "$proot_src/proot"
 "$llvm/llvm-strip" --strip-all -o "$out/libproot-loader.so" "$proot_src/loader/loader"
-python3 "$here/check_proot.py" "$build_dir" || {
+cargo run --manifest-path "$here/../../packages/tofu-ops-tools/Cargo.toml" \
+  --locked --offline --bin tofu-ops-tools-cli -- android-check-proot "$here" "$build_dir" || {
   rm -rf "$build_dir/jniLibs"
   die "static checks failed; outputs removed"
 }

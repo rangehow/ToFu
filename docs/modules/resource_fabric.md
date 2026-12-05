@@ -1001,7 +1001,9 @@ before publishing. The verified cutover stores the root, its read, search and
 write grants, and the existing workspace's new binding in one configuration
 revision. Command execution continues to require its own explicit permission.
 Replays settle the same candidate and command ID. Rolling back preserves
-the registration and both copies.
+the registration and both copies. The directory-selection fixture stores
+the 542-byte compact review in the existing change record. Publication adds
+one root and one grant to the existing configuration.
 
 **Alternatives considered.** Registering before copying would publish the
 grant even when the move later failed. Adding a second logical workspace at

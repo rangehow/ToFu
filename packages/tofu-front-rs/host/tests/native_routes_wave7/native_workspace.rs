@@ -332,6 +332,27 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
     } else {
         json!({"operation":"move_workspace","workspace_id":"fixture-project","target_resource_id":"fixture-native.destination"})
     };
+    let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
+    if register_on_move {
+        let occupied = target.join("existing.txt");
+        std::fs::write(&occupied, b"keep this").unwrap();
+        let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, conflict) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{conflict}");
+        assert_eq!(conflict["data"]["state"], "needs_reconciliation");
+        assert_eq!(std::fs::read(&occupied).unwrap(), b"keep this");
+        assert!(!target.join("payload.bin").exists());
+        {
+            let records = store.records.lock().unwrap();
+            let (config, revision) = &records[&config_key];
+            assert_eq!(*revision, 1);
+            assert!(config["native_roots"].is_null());
+            assert_eq!(config["grants"].as_array().unwrap().len(), 1);
+        }
+        std::fs::remove_file(occupied).unwrap();
+    }
     let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
     let first = draft["data"]["id"].as_str().unwrap();
@@ -349,7 +370,6 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
         prefix
     };
     let confirm = format!("{collection}/{first}/confirm");
-    let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
     if register_on_move {
         let review = &draft["data"]["workspace_move_review"];
         assert_eq!(review["register_destination"], true);

@@ -20,6 +20,8 @@ pub mod image_cache;
 pub mod image_store;
 pub mod integrity;
 pub mod loopback_service;
+#[cfg(target_os = "linux")]
+pub mod native_preflight;
 pub mod project_command;
 pub mod qemu;
 pub mod session;

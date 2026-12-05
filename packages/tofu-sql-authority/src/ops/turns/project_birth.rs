@@ -440,6 +440,39 @@ fn associated_grant(
     Ok(AssociatedGrant { project_key, document })
 }
 
+pub(super) fn check_scope_cancellation(
+    session: &Session<'_>,
+    owner: i64,
+    attempt: &crate::session::Row,
+    tenant: Option<&str>,
+    change_id: &str,
+) -> OpResult<()> {
+    let config = load(attempt.get("config_json"))?;
+    let admission = &config[ADMISSION];
+    let (Some(project), Some(assignment)) = (admission["projectPath"].as_str(), admission["assignmentId"].as_str()) else {
+        return fail("database_conflict", "Missing retired project identity");
+    };
+    let recipient = attempt.text("conversation_id");
+    let tenant = json!(tenant);
+    if admission["owner"] != owner || admission["tenant"] != tenant || admission["recipientId"] != recipient {
+        return fail("database_conflict", "Scope cancellation escaped the project Attempt");
+    }
+    let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+    let key = format!("{project_key}:scope_changes:{:x}", Sha256::digest(change_id.as_bytes()));
+    let scope = record(session, DOCUMENTS, &key)?;
+    let Some(row) = assignment_document(session, &project_key, assignment)? else {
+        return fail("database_conflict", "Missing retired project grant");
+    };
+    let witness = tofu_contracts::project_dispatch::ScopeCancellation {
+        owner: owner as u64, tenant: &tenant, project, assignment, recipient: &recipient,
+        turn: &attempt.text("turn_id"), attempt: &attempt.text("attempt_id"),
+    };
+    if !witness.authorizes(&scope["value"]["record"], change_id, row.record()) {
+        return fail("database_conflict", "No exact withdrawn scope association for this Attempt");
+    }
+    Ok(())
+}
+
 pub(super) fn check_queue_association(
     session: &Session<'_>,
     owner: i64,

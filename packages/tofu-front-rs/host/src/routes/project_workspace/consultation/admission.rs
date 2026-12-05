@@ -197,7 +197,7 @@ impl Proposal {
 }
 
 impl Dispatch<'_> {
-    async fn grant_head(&self) -> Result<(u64, Value), Error> {
+    pub(super) async fn grant_head(&self) -> Result<(u64, Value), Error> {
         let envelope = match self.document("head", "root").await {
             Ok(head) => head,
             Err(Error::Missing) => Value::Null,
@@ -341,7 +341,7 @@ impl Dispatch<'_> {
     }
 }
 
-fn append_document(head: &mut Value, field: &str, row: Value) -> Result<Vec<Value>, Error> {
+pub(super) fn append_document(head: &mut Value, field: &str, row: Value) -> Result<Vec<Value>, Error> {
     let increment = |number: &Value| {
         number
             .as_i64()
@@ -354,6 +354,19 @@ fn append_document(head: &mut Value, field: &str, row: Value) -> Result<Vec<Valu
     Ok(seg_build_changes(field, &row, sequence, 0, true, &json!({})))
 }
 
+pub(super) fn request_command(headers: &HeaderMap) -> Result<&str, Error> {
+    let mut commands = headers.get_all("idempotency-key").iter();
+    let command = commands
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .filter(|command| !command.trim().is_empty() && command.chars().count() <= 256)
+        .ok_or(Error::InvalidInput)?;
+    if commands.next().is_some() {
+        return Err(Error::InvalidInput);
+    }
+    Ok(command)
+}
+
 pub(in crate::routes::project_workspace) async fn authorize(
     routes: &NativeRoutes,
     method: &Method,
@@ -364,15 +377,7 @@ pub(in crate::routes::project_workspace) async fn authorize(
     request_id: &str,
 ) -> Response<BoxBody> {
     let result = async {
-        let mut commands = headers.get_all("idempotency-key").iter();
-        let command = commands
-            .next()
-            .and_then(|value| value.to_str().ok())
-            .filter(|command| !command.trim().is_empty() && command.chars().count() <= 256)
-            .ok_or(Error::InvalidInput)?;
-        if commands.next().is_some() {
-            return Err(Error::InvalidInput);
-        }
+        let command = request_command(headers)?;
         let dispatch = available_context(routes, auth, &input).await?;
         if !dispatch.segmented_grants {
             return Err(Error::Unsupported);

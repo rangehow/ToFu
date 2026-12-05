@@ -1021,6 +1021,10 @@ async fn handle_timer_delivery(
     };
     let status = timer["status"].as_str().unwrap_or("");
     if status != "active" {
+        if status == "cancelled" && only_if_ready {
+            // A cancelled check can have an incurred bill. It cannot continue.
+            let _ = timer_check::recover_paid_model(routes, principal, owner, timer_id, &timer).await;
+        }
         return v4_problem_with_code(
             method, StatusCode::CONFLICT, "timer_inactive",
             &format!("Timer is not active (status={status})"), path, request_id,

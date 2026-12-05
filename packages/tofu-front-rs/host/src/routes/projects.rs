@@ -60,7 +60,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
-mod scope_change_history;
+pub(super) mod scope_change_history;
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
@@ -1847,13 +1847,7 @@ async fn read_coordinator_reports(
 // ── 11. GET /api/v4/project/coordination/messages ────────────────────
 
 fn mailbox_key(owner: i64, project: &str, recipient: &str) -> String {
-    // Matches `json.dumps({"owner": owner, "project": project, "recipient": recipient}, sort_keys=True)`.
-    let canonical = format!(
-        "{{\"owner\": {owner}, \"project\": {}, \"recipient\": {}}}",
-        python_ascii_json_string(project),
-        python_ascii_json_string(recipient),
-    );
-    sha256_hex(canonical.as_bytes())
+    tofu_turn_lifecycle::project_domain::mailbox_binding_key(owner, project, recipient)
 }
 
 fn is_valid_uuid_canonical(value: &str) -> bool {
@@ -1936,6 +1930,7 @@ fn is_void_arrival(val: &Map<String, Value>) -> bool {
 async fn mailbox_get(
     routes: &NativeRoutes,
     key: &str,
+    binding: &Value,
 ) -> Result<(Option<Map<String, Value>>, i64), RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
@@ -1943,6 +1938,13 @@ async fn mailbox_get(
         Value::String(PROJECT_MESSAGES_NAMESPACE.to_owned()),
     );
     payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    let owner = binding["owner"].as_i64().ok_or_else(|| integrity_err("Invalid mailbox owner"))?;
+    let project = binding["project"].as_str().ok_or_else(|| integrity_err("Invalid mailbox project"))?;
+    let recipient = binding["recipient"].as_str().ok_or_else(|| integrity_err("Invalid mailbox recipient"))?;
+    payload.insert("user_id".into(), json!(owner));
+    payload.insert("project_mailbox_binding".into(), json!(
+        tofu_turn_lifecycle::project_domain::mailbox_binding_json(owner, project, recipient)
+    ));
     let raw = routes.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok((None, 0));
@@ -1970,7 +1972,7 @@ async fn read_mailbox_head(
     mkey: &str,
     expected_binding: &Value,
 ) -> Result<MailboxHead, RouteStorageError> {
-    let (raw_opt, _) = mailbox_get(routes, mkey).await?;
+    let (raw_opt, _) = mailbox_get(routes, mkey, expected_binding).await?;
     let val = match raw_opt {
         Some(v) => v,
         None => {
@@ -2110,7 +2112,7 @@ async fn read_mailbox_segment(
     number: usize,
 ) -> Result<Vec<Value>, RouteStorageError> {
     let seg_key = format!("{mkey}:segment:{number}");
-    let (raw_opt, _) = mailbox_get(routes, &seg_key).await?;
+    let (raw_opt, _) = mailbox_get(routes, &seg_key, expected_binding).await?;
     let Some(val) = raw_opt else {
         return Err(integrity_err("Invalid project mailbox segment"));
     };
@@ -2132,9 +2134,10 @@ async fn read_mailbox_segment(
 async fn read_mailbox_tail(
     routes: &NativeRoutes,
     mkey: &str,
+    binding: &Value,
     head: &MailboxHead,
 ) -> Result<Vec<Value>, RouteStorageError> {
-    let (_, drawn) = mailbox_get(routes, &format!("{mkey}:tickets")).await?;
+    let (_, drawn) = mailbox_get(routes, &format!("{mkey}:tickets"), binding).await?;
     let mut rows = Vec::new();
     let mut seen: HashSet<String> = head
         .messages
@@ -2142,7 +2145,7 @@ async fn read_mailbox_tail(
         .filter_map(|m| m.get("id").and_then(Value::as_str).map(str::to_owned))
         .collect();
     for ticket in (head.tickets + 1)..=drawn {
-        let (arrival_opt, _) = mailbox_get(routes, &format!("{mkey}:arrival:{ticket}")).await?;
+        let (arrival_opt, _) = mailbox_get(routes, &format!("{mkey}:arrival:{ticket}"), binding).await?;
         let Some(arrival_map) = arrival_opt else {
             continue;
         };
@@ -2178,7 +2181,7 @@ async fn locate_mailbox_message(
     if !is_valid_uuid_canonical(before_id) {
         return Ok(None);
     }
-    let (loc_opt, _) = mailbox_get(routes, &format!("{mkey}:message:{before_id}")).await?;
+    let (loc_opt, _) = mailbox_get(routes, &format!("{mkey}:message:{before_id}"), expected_binding).await?;
     let Some(loc) = loc_opt else {
         return Ok(None);
     };
@@ -2310,7 +2313,7 @@ async fn read_project_messages(
     });
     let mkey = mailbox_key(owner, &project, conv_id);
     let head = read_mailbox_head(routes, &mkey, &binding).await?;
-    let tail = read_mailbox_tail(routes, &mkey, &head).await?;
+    let tail = read_mailbox_tail(routes, &mkey, &binding, &head).await?;
 
     let total = if !before_id.is_empty() {
         match locate_mailbox_message(routes, &mkey, &binding, &head, &tail, before_id).await? {

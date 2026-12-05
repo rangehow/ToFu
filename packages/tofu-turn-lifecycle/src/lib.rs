@@ -13,6 +13,7 @@ pub mod folders;
 pub mod mailbox_progress_ops;
 pub mod progress;
 pub mod project_domain;
+pub mod project_mailbox_write;
 pub mod projection;
 pub mod restart_session;
 pub mod review_loops;

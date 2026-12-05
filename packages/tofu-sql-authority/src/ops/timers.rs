@@ -465,6 +465,9 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 mod model_transport;
 
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(recovery) = payload.get("paid_recover") {
+        return model_transport::recover_paid_check(session, payload, recovery);
+    }
     if let Some(value) = payload.get("paid_check") {
         return start_paid_check(session, payload, value);
     }
@@ -743,10 +746,16 @@ fn timer_poll_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 }
 
 fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
-    timer_poll_commit_inner(session, payload, false)
+    timer_poll_commit_inner(session, payload, None)
 }
 
-fn timer_poll_commit_inner(session: &Session<'_>, payload: &Payload, settled_model: bool) -> OpResult<Value> {
+#[derive(Clone, Copy)]
+enum ModelPollAuthority {
+    Live,
+    Recovered,
+}
+
+fn timer_poll_commit_inner(session: &Session<'_>, payload: &Payload, settled_model: Option<ModelPollAuthority>) -> OpResult<Value> {
     let timer_id = timer_id(payload)?;
     let user_id = timer_owner(payload)?;
     session.lock_key("timer", &timer_id);
@@ -761,7 +770,7 @@ fn timer_poll_commit_inner(session: &Session<'_>, payload: &Payload, settled_mod
         let Ok(admission) = serde_json::from_value::<EvaluationAdmission>(value.clone()) else {
             return fail("database_protocol_error", "Invalid timer evaluation commitment");
         };
-        if admission.payer.is_some() && !settled_model {
+        if admission.payer.is_some() && settled_model.is_none() {
             return fail("database_protocol_error", "Paid timer results require a settled provider receipt");
         }
         let poll_id = required_text(payload, "poll_id", 80)?;
@@ -810,7 +819,11 @@ fn timer_poll_commit_inner(session: &Session<'_>, payload: &Payload, settled_mod
         return fail("database_not_found", "Timer not found");
     }
     if let Some((admission, poll_id)) = evaluation {
-        super::worker_jobs::settle_timer_evaluation(session, user_id, &timer_id, &admission, &poll_id)?;
+        if matches!(settled_model, Some(ModelPollAuthority::Recovered)) {
+            super::worker_jobs::retire_recovered_timer(session, user_id, &timer_id, &admission, Some(&poll_id))?;
+        } else {
+            super::worker_jobs::settle_timer_evaluation(session, user_id, &timer_id, &admission, &poll_id)?;
+        }
     }
     result["advanced"] = Value::Bool(true);
     session.hint_queue_changed();

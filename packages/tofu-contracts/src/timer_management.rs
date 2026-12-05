@@ -251,6 +251,46 @@ impl PaidTimerCheck {
     }
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaidTimerRecovery {
+    pub poll_count: i64,
+    pub wallet: String,
+}
+
+impl PaidTimerRecovery {
+    pub fn valid(&self) -> bool {
+        (0..i64::MAX).contains(&self.poll_count) && !self.wallet.is_empty()
+            && self.wallet.trim() == self.wallet && self.wallet.chars().count() <= 200
+    }
+
+    pub fn observation_key(&self, owner: u64, timer: &str) -> String {
+        format!("observation:{}", model_check_request_id(owner, self.poll_count, timer))
+    }
+
+    /// Derive the original Worker and price from the immutable observation.
+    /// The HTTP caller contributes only its authenticated wallet and frontier.
+    pub fn publication(&self, owner: u64, timer: &str, receipt: &Value) -> Option<ModelTransportRequest> {
+        let payer: ModelCheckPayer = serde_json::from_value(receipt["payer"].clone()).ok()?;
+        if payer.wallet != self.wallet {
+            return None;
+        }
+        let request = ModelTransportRequest {
+            action: ModelTransportAction::PublishObservation,
+            evaluation: EvaluationAdmission {
+                poll_count: self.poll_count,
+                worker_claim: EvaluationClaim {
+                    worker_id: receipt["transport"]["worker_id"].as_str()?.to_owned(),
+                    fencing_token: receipt["transport"]["fencing_token"].as_u64()?,
+                },
+                payer: Some(payer.clone()),
+            },
+            observation: None,
+        };
+        (request.valid(owner, timer) && request.observation_matches(&payer, receipt)).then_some(request)
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelCheckPayer {

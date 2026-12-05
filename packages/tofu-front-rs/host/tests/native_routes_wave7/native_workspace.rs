@@ -71,6 +71,16 @@ impl Drop for FixtureNode {
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
+    exercise_native_workspace_migration(false).await;
+}
+
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn native_workspace_migration_registers_an_advertised_destination_at_cutover() {
+    exercise_native_workspace_migration(true).await;
+}
+
+async fn exercise_native_workspace_migration(register_on_move: bool) {
     let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("home-workspace");
@@ -273,51 +283,56 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     assert_eq!(status, 400);
     let mut adopt = adopt;
     adopt["paired_workspace"]["directory_id"] = offered["directory_id"].clone();
-    let (status, _, draft) = send_raw(
-        address,
-        "POST",
-        collection,
-        &admin,
-        adopt.to_string().as_bytes(),
-    )
-    .await;
-    assert_eq!(status, 201, "{draft}");
-    let preview = &draft["data"]["preview"];
-    assert_eq!(preview["node_name"], "Native fixture");
-    let workspace_id = preview["workspace_id"].as_str().unwrap();
-    assert_eq!(preview["address"], format!("tofu://workspace/{workspace_id}/files/"));
-    assert_eq!(preview["intent"]["native"]["filesystem_id"], "native-volume");
-    assert!(!draft.to_string().contains("fixture-bridge"));
-    assert_eq!(
-        draft["data"]["preview"]["resource_id"],
-        "fixture-native.destination"
-    );
-    assert_eq!(
-        draft["data"]["preview"]["intent"]["workspace_root"],
-        target.to_str().unwrap()
-    );
-    let confirm = format!(
-        "{collection}/{}/confirm",
-        draft["data"]["id"].as_str().unwrap()
-    );
-    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
-    assert_eq!(status, 200, "{receipt}");
-    assert_eq!(receipt["data"]["state"], "applied");
-    let (_, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
-    let center = &catalog["data"]["resource_center"];
-    assert!(center["discovered"]["workspaces"].is_null());
-    let approved = center["workspaces"].as_array().unwrap().iter()
-        .find(|workspace| workspace["id"] == workspace_id).unwrap();
-    assert_eq!(approved["bindings"][0]["uri"], preview["address"]);
-    assert_eq!(approved["bindings"][0]["primary"], true);
-    let root = store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0
-        ["native_roots"][0]
-        .clone();
-    assert_eq!(root["root"]["filesystem_id"], "native-volume");
+    if !register_on_move {
+        let (status, _, draft) = send_raw(
+            address,
+            "POST",
+            collection,
+            &admin,
+            adopt.to_string().as_bytes(),
+        )
+        .await;
+        assert_eq!(status, 201, "{draft}");
+        let preview = &draft["data"]["preview"];
+        assert_eq!(preview["node_name"], "Native fixture");
+        let workspace_id = preview["workspace_id"].as_str().unwrap();
+        assert_eq!(preview["address"], format!("tofu://workspace/{workspace_id}/files/"));
+        assert_eq!(preview["intent"]["native"]["filesystem_id"], "native-volume");
+        assert!(!draft.to_string().contains("fixture-bridge"));
+        assert_eq!(
+            draft["data"]["preview"]["resource_id"],
+            "fixture-native.destination"
+        );
+        assert_eq!(
+            draft["data"]["preview"]["intent"]["workspace_root"],
+            target.to_str().unwrap()
+        );
+        let confirm = format!(
+            "{collection}/{}/confirm",
+            draft["data"]["id"].as_str().unwrap()
+        );
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+        let (_, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        let center = &catalog["data"]["resource_center"];
+        assert!(center["discovered"]["workspaces"].is_null());
+        let approved = center["workspaces"].as_array().unwrap().iter()
+            .find(|workspace| workspace["id"] == workspace_id).unwrap();
+        assert_eq!(approved["bindings"][0]["uri"], preview["address"]);
+        assert_eq!(approved["bindings"][0]["primary"], true);
+        let root = store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0
+            ["native_roots"][0]
+            .clone();
+        assert_eq!(root["root"]["filesystem_id"], "native-volume");
+    }
 
-    let (status, _, draft) = send_raw(address, "POST", collection, &admin, br#"{
-        "operation":"move_workspace", "workspace_id":"fixture-project", "target_resource_id":"fixture-native.destination"
-    }"#).await;
+    let request = if register_on_move {
+        json!({"operation":"move_workspace","selection":{"workspace":"Fixture","destination_node":"Native fixture"}})
+    } else {
+        json!({"operation":"move_workspace","workspace_id":"fixture-project","target_resource_id":"fixture-native.destination"})
+    };
+    let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
     let first = draft["data"]["id"].as_str().unwrap();
     assert!(!target.join("payload.bin").exists());
@@ -334,6 +349,40 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         prefix
     };
     let confirm = format!("{collection}/{first}/confirm");
+    let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
+    if register_on_move {
+        let review = &draft["data"]["workspace_move_review"];
+        assert_eq!(review["register_destination"], true);
+        assert_eq!(review["address"], "tofu://workspace/fixture-project/files/");
+        assert_eq!(review["destination"]["path"], json!(target));
+        let key = ("resource_fabric.change.v1".to_owned(), format!("1:{first}"));
+        let size = store.records.lock().unwrap()[&key].0["workspace_move_review"].to_string().len();
+        eprintln!("Workspace move with advertised destination review: {size} compact JSON bytes");
+        let policy = ("desktop.device_policy.v1".to_owned(), "1".to_owned());
+        store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["write"] = json!(false);
+        let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 400, "{refusal}");
+        assert!(!target.join("payload.bin").exists());
+        {
+            let records = store.records.lock().unwrap();
+            let (config, revision) = &records[&config_key];
+            assert_eq!(*revision, 1);
+            assert!(config["native_roots"].is_null());
+            assert_eq!(config["workspaces"][0]["bindings"][0]["resource_id"], "home-workspace");
+        }
+        store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["write"] = json!(true);
+        store.lose_resource_receipt.store(true, Ordering::SeqCst);
+        let (status, _, missing_receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 503, "{missing_receipt}");
+        assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), payload);
+        let records = store.records.lock().unwrap();
+        let (config, revision) = &records[&config_key];
+        assert_eq!(*revision, 2);
+        assert_eq!(config["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(config["workspaces"][0]["bindings"][0]["resource_id"], "fixture-native.destination");
+        assert_eq!(config["native_roots"][0]["root"]["filesystem_id"], "native-volume");
+        assert_eq!(config["grants"][1]["capabilities"], json!(["workspace.read","workspace.search","workspace.write"]));
+    }
     let (status, _, receipt) = tokio::time::timeout(
         Duration::from_secs(25),
         send_raw(address, "POST", &confirm, &admin, b"{}"),

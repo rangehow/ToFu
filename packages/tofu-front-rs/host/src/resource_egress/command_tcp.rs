@@ -2,29 +2,68 @@
 //! connection. Closing that connection closes the listeners and their tunnels.
 
 use crate::routes::NativeRoutes;
-use std::{io, net::Ipv4Addr, sync::Arc};
-use tofu_resource_fabric::ServiceId;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    net::Ipv4Addr,
+    sync::Arc,
+};
+use tofu_resource_fabric::{
+    network::relay_socket::{CommandNetworkPorts, CommandNetworkRequest},
+    ServiceId,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UnixStream},
     task::JoinSet,
 };
 
+pub(super) enum Bindings {
+    LegacyTcp(Vec<ServiceId>),
+    Network(CommandNetworkRequest),
+}
+
 pub(super) async fn serve(
     mut control: UnixStream,
     owner: i64,
     routes: Arc<NativeRoutes>,
-    ids: Vec<ServiceId>,
+    bindings: Bindings,
 ) {
     let setup = async {
-        routes.authorize_home_command_services(owner, &ids).await?;
+        let (ids, http, legacy) = match bindings {
+            Bindings::LegacyTcp(ids) => {
+                routes.authorize_home_command_services(owner, &ids).await?;
+                (ids, BTreeSet::new(), true)
+            }
+            Bindings::Network(services) => {
+                let http = routes.admit_home_command_network(owner, &services).await?;
+                (
+                    services
+                        .ids
+                        .into_iter()
+                        .filter(|id| !http.contains(id))
+                        .collect(),
+                    http,
+                    false,
+                )
+            }
+        };
         let mut offers = Vec::new();
-        let mut reply = vec![0];
+        let mut ports = BTreeMap::new();
         for id in ids {
             let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-            reply.extend_from_slice(&listener.local_addr()?.port().to_be_bytes());
+            ports.insert(id.clone(), listener.local_addr()?.port());
             offers.push((id, listener));
         }
+        let reply = if legacy {
+            let mut response = vec![0];
+            for (id, _) in &offers {
+                response.extend_from_slice(&ports[id].to_be_bytes());
+            }
+            response
+        } else {
+            CommandNetworkPorts { http, tcp: ports }.encode()?
+        };
         Ok::<_, io::Error>((offers, reply))
     };
     let result = tokio::select! {
@@ -40,6 +79,9 @@ pub(super) async fn serve(
         }
     };
     if control.write_all(&reply).await.is_err() {
+        return;
+    }
+    if offers.is_empty() {
         return;
     }
     let mut listeners = JoinSet::new();

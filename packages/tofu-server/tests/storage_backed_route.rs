@@ -135,6 +135,8 @@ mod automation_action_approval;
 #[cfg(target_os = "linux")]
 #[path = "support/resident_background_activity.rs"]
 mod resident_background_activity;
+#[path = "support/skill_package_metadata.rs"]
+mod skill_package_metadata;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

@@ -181,6 +181,12 @@ canonical Turns under a running Turn would race its events and publication.
 compaction above for every conversation; the destructive rewrite stays
 idle-only.
 
+The native HTTP route schedules an ordinary conversation when the idle
+compaction preflight finds unfinished Turns or an active worker. It writes the
+same owner-scoped marker and returns `protection: null` and
+`appliesAt: next_reply`. Until that marker is cleared, repeated requests
+return its existing identity even if the worker becomes idle.
+
 - `schedule_busy_compaction` records the same durable marker, and only after
   that commit `hint_scheduled_compaction` sets a volatile wake hint on this
   owner's live tasks of the conversation that can apply it

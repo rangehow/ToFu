@@ -16,9 +16,7 @@
 //! - `POST /api/v4/skills/install` (multipart zip extraction + validator)
 //! - `GET /api/v4/skills/catalog/search` & `POST /api/v4/skills/catalog/install`
 //!   (outbound ClawHub/HTTPS fetch + zip installer)
-//! - Packages with nested YAML frontmatter blocks, `agents/openai.yaml`
-//!   sidecar policies without explicit `allow_implicit_invocation`, or
-//!   unmigrated legacy stores fall through cleanly to Python.
+//! Installed packages use the native frontmatter and sidecar policy readers.
 
 use crate::auth::AuthContext;
 use crate::routes::memory::{
@@ -38,6 +36,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -534,7 +533,6 @@ fn clear_skill_vault_env(data_dir: &Path, skill_id: &str, owner_user_id: i64) {
 enum SkillReadOutcome {
     Ok(Map<String, Value>),
     Skip,
-    Fallback,
 }
 
 fn read_package_sidecars(package_dir: &Path) -> (String, Option<Map<String, Value>>) {
@@ -605,35 +603,39 @@ fn read_skill_package_record_with_metadata(
     let Ok(text) = fs::read_to_string(skill_md) else {
         return SkillReadOutcome::Skip;
     };
+    let parse_native = || {
+        let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
+        (meta.into_iter().collect(), body)
+    };
     let (mut meta, body) = match metadata {
         SkillMetadataRead::Standard => match parse_frontmatter(&text) {
             FrontmatterOutcome::Parsed(m, b) => (m, b),
-            FrontmatterOutcome::NeedsYamlFallback => return SkillReadOutcome::Fallback,
+            FrontmatterOutcome::NeedsYamlFallback => parse_native(),
         },
-        SkillMetadataRead::MemoryToggle => {
-            let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
-            (meta.into_iter().collect(), body)
-        }
+        SkillMetadataRead::MemoryToggle => parse_native(),
     };
 
-    // If `agents/openai.yaml` sidecar exists and `allow_implicit_invocation` is not explicit,
-    // delegate to Python's openai.yaml parser.
+    // An explicit frontmatter policy takes precedence over the package sidecar.
     if !matches!(meta.get("allow_implicit_invocation"), Some(Value::Bool(_))) {
-        let sidecar = package_dir.join("agents").join("openai.yaml");
-        if let Ok(m) = fs::symlink_metadata(&sidecar) {
-            if m.is_file() && !m.file_type().is_symlink() {
-                if metadata == SkillMetadataRead::Standard {
-                    return SkillReadOutcome::Fallback;
-                }
-                if m.len() > SKILL_MD_MAX_BYTES {
-                    return SkillReadOutcome::Skip;
-                }
-                let Ok(raw) = fs::read_to_string(&sidecar) else {
-                    return SkillReadOutcome::Skip;
-                };
-                if let Some(policy) = tofu_memory::frontmatter::parse_openai_yaml_policy(&raw) {
-                    meta.insert("allow_implicit_invocation".to_owned(), Value::Bool(policy));
-                }
+        let agents = package_dir.join("agents");
+        let sidecar = agents.join("openai.yaml");
+        if fs::symlink_metadata(&agents).is_ok_and(|entry| entry.is_dir())
+            && fs::symlink_metadata(&sidecar).is_ok_and(|entry| entry.is_file())
+        {
+            let Ok(file) = fs::File::open(&sidecar) else {
+                return SkillReadOutcome::Skip;
+            };
+            let mut raw = String::new();
+            if file
+                .take(SKILL_MD_MAX_BYTES + 1)
+                .read_to_string(&mut raw)
+                .is_err()
+                || raw.len() as u64 > SKILL_MD_MAX_BYTES
+            {
+                return SkillReadOutcome::Skip;
+            }
+            if let Some(policy) = tofu_memory::frontmatter::parse_openai_yaml_policy(&raw) {
+                meta.insert("allow_implicit_invocation".to_owned(), Value::Bool(policy));
             }
         }
     }
@@ -933,7 +935,6 @@ fn scan_skills(
             ) {
                 SkillReadOutcome::Ok(r) => r,
                 SkillReadOutcome::Skip => continue,
-                SkillReadOutcome::Fallback => return None,
             };
             let real_pkg = resolve_realpath_lossy(&pkg_dir);
             let skill_ref = sha256_hex(real_pkg.to_string_lossy().as_bytes());

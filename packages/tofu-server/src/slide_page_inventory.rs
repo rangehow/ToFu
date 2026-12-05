@@ -1,5 +1,5 @@
-//! Read a selected page from the owned persisted v2 PPTD snapshot. Expand
-//! semantic components through the same media studio owner as slide authoring.
+//! Read a selected page from the owned persisted v2 PPTD snapshot for the
+//! editor inventory and HTML. Both use the media studio authoring model.
 
 use serde_json::{json, Value};
 use std::{
@@ -11,6 +11,42 @@ use tofu_media_studio::slides::pptd::{
 };
 
 pub(crate) fn read(workdir: PathBuf, page_number: u32) -> io::Result<Option<Value>> {
+    let Some(page) = read_page(workdir, page_number)? else {
+        return Ok(None);
+    };
+    let elements = page_element_inventory(&page.page).map_err(|_| io::ErrorKind::InvalidData)?;
+    Ok(Some(json!({
+        "width": page.size[0], "height": page.size[1], "elements": elements,
+    })))
+}
+
+pub(crate) fn html(workdir: PathBuf, page_number: u32) -> io::Result<Option<String>> {
+    let Some(mut page) = read_page(workdir, page_number)? else {
+        return Ok(None);
+    };
+    let elements = tofu_media_studio::slides::components::expand_page_components(&page.page)
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    page.page["elements"] = Value::Array(elements);
+    let root = page.deck.to_str().ok_or(io::ErrorKind::InvalidData)?;
+    inline_image_sources(&mut page.page, root);
+    crate::presentation_preview::render_page(
+        page.size[0],
+        page.size[1],
+        root,
+        &page.theme,
+        &page.page,
+    )
+    .map(Some)
+}
+
+struct SelectedPage {
+    deck: PathBuf,
+    size: [i64; 2],
+    theme: Value,
+    page: Value,
+}
+
+fn read_page(workdir: PathBuf, page_number: u32) -> io::Result<Option<SelectedPage>> {
     let jobs = workdir
         .parent()
         .ok_or(io::ErrorKind::InvalidInput)?
@@ -28,7 +64,7 @@ pub(crate) fn read(workdir: PathBuf, page_number: u32) -> io::Result<Option<Valu
     if !manifest_path.starts_with(&deck) {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let manifest = yaml_mapping(&manifest_path)?;
+    let mut manifest = yaml_mapping(&manifest_path)?;
     if manifest["version"] != "v2" {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -53,10 +89,58 @@ pub(crate) fn read(workdir: PathBuf, page_number: u32) -> io::Result<Option<Valu
     if !page["elements"].is_null() && !page["elements"].is_array() {
         return Err(io::ErrorKind::InvalidData.into());
     }
-    let elements = page_element_inventory(&page).map_err(|_| io::ErrorKind::InvalidData)?;
-    Ok(Some(
-        json!({"width": size[0], "height": size[1], "elements": elements}),
-    ))
+    Ok(Some(SelectedPage {
+        deck,
+        size,
+        theme: manifest["theme"].take(),
+        page,
+    }))
+}
+
+fn inline_image_sources(value: &mut Value, root: &str) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                inline_image_sources(item, root);
+            }
+        }
+        Value::Object(object) => {
+            if object.get("type").and_then(Value::as_str) == Some("image")
+                || object.get("elementType").and_then(Value::as_str) == Some("image")
+            {
+                if let Some(source) = object
+                    .get_mut("src")
+                    .filter(|source| !is_embedded_image(source))
+                {
+                    *source = crate::presentation_preview::embedded_image(root, source)
+                        .map(Value::String)
+                        .unwrap_or(Value::Null);
+                }
+            }
+            for child in object.values_mut() {
+                inline_image_sources(child, root);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_embedded_image(source: &Value) -> bool {
+    let Some((media, data)) = source
+        .as_str()
+        .and_then(|source| source.split_once(";base64,"))
+    else {
+        return false;
+    };
+    media.strip_prefix("data:image/").is_some_and(|subtype| {
+        !subtype.is_empty()
+            && subtype.bytes().all(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, b'+' | b'-' | b'.')
+            })
+    }) && !data.is_empty()
+        && data.bytes().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, b'+' | b'/' | b'=')
+        })
 }
 
 fn dimension(value: &Value) -> io::Result<i64> {

@@ -1932,7 +1932,11 @@ mod tests {
         use http_body_util::BodyExt;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, http::header::HeaderValue::from_static("application/json"));
-        for _ in 0..400 {
+        let settlements = routes.paper_build_settlements();
+        loop {
+            // Register before reading so a settlement between the read and the
+            // await still leaves the notification permit available.
+            let notified = settlements.notified();
             let response = routes
                 .handle(
                     &Method::GET,
@@ -1950,9 +1954,15 @@ mod tests {
             if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
                 return body["data"].clone();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            // The durable record is the deadline-free settlement signal; this
+            // guard only keeps a broken worker from hanging the test binary.
+            if tokio::time::timeout(std::time::Duration::from_secs(300), notified)
+                .await
+                .is_err()
+            {
+                panic!("paper task {task_id} produced no settlement signal");
+            }
         }
-        panic!("paper task {task_id} did not settle");
     }
 
     struct RejectingLauncher;

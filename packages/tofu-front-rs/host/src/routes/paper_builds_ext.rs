@@ -167,6 +167,7 @@ async fn schedule_build(
     let store = Arc::clone(&routes.store.0);
     save_task(&store, owner, &initial);
     let background = Arc::clone(&store);
+    let settlements = routes.paper_build_settlements();
     let task = task_id.clone();
     std::thread::spawn(move || {
         let result = match execution {
@@ -190,6 +191,7 @@ async fn schedule_build(
         }
         record["task_id"] = json!(task);
         save_task(&background, owner, &record);
+        settlements.notify_one();
     });
     Ok(json!({
         "task_id": task_id,

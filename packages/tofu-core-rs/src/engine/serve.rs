@@ -101,6 +101,7 @@ mod orchestration_text_role;
 mod research_review;
 mod research_harvest;
 mod research_survey_map;
+pub(super) mod swarm_native;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 #[path = "serve/project_file_worker.rs"]
@@ -1436,6 +1437,7 @@ struct ServeContext {
     device_wait_selector_available: bool,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
+    swarms: Arc<super::resident::SwarmSessionRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
     transport: Arc<HttpStreamingTransport>,
     circuit_breaker: Arc<ProviderCircuitBreaker>,
@@ -2295,6 +2297,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
+        swarm_native::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == automation::CLOCK_KIND {
         automation::execute_clock(ctx, &job, task_id, &claim);
         return;
@@ -2734,6 +2740,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
+        builtins.insert(swarm_native::TOOL.to_owned());
         builtins.insert(super::tools::device_wait::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::tools::response_documents::NAME.to_owned());
@@ -2881,6 +2888,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(worker) = &file_worker {
         attempt_config.insert("tools".into(), json!(worker.specs()));
     }
+    let swarm = if !restricted_project && conversation_input_allowed && !attended_checkpoint {
+        swarm_native::prepare(ctx, &attempt_config, &model, conversation_id, turn_id, attempt_id, &claim)
+    } else {
+        None
+    };
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != swarm_native::TOOL);
+        if swarm.is_some() {
+            specs.push(swarm_native::specification());
+        }
+    } else if swarm.is_some() {
+        attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
+    }
+
     let mut provider = match build_provider_from_config(
         ctx,
         &attempt_config,
@@ -2995,6 +3016,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if swarm.is_some() {
+        tools.tool_schemas.insert(
+            swarm_native::TOOL.into(), swarm_native::specification()["function"]["parameters"].clone(),
+        );
+    }
+    tools.native_swarm = swarm;
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
     }
@@ -3638,6 +3665,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    if authority.backend == StorageBackend::TofuDb {
+        kinds.push(tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND);
+    }
     let automation_execution = authority.backend == StorageBackend::TofuDb
         || storage_health[automation::CAPABILITY] == 1;
     if automation_execution {
@@ -3903,6 +3933,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
+        swarms: Arc::clone(&handler.swarms),
         human_gates: Arc::clone(&handler.human_gates),
         transport,
         circuit_breaker,

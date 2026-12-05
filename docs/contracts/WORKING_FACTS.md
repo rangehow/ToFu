@@ -101,6 +101,11 @@ replaying writes risks duplicate effects.
 Every tool result carries fact IDs/revisions; records also carry
 the producer task identity. These facts never confer execution authorization.
 
+The Rust memory domain owns proposal validation, dependency resolution, exact
+observation matching and revision construction. It reads the proposal limits
+and quoted-source bounds from the working-facts schema. The front door supplies
+its acquired source view and commits the document through the selected store.
+
 ## Context, lifecycle and bounds
 
 The existing ROOT preparation boundary refreshes facts before prompt admission,

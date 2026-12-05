@@ -85,7 +85,7 @@ fn read_head(client: &StorageV2Client) -> Value {
             })
             .as_object(),
             None,
-                None,
+            None,
         )
         .unwrap()
 }
@@ -99,7 +99,7 @@ fn read_turn(client: &StorageV2Client, report: &Publication) -> Value {
             })
             .as_object(),
             None,
-                None,
+            None,
         )
         .unwrap()
 }
@@ -152,13 +152,21 @@ fn verify(
         "report-conversation",
     );
     put_binding(0, "report-binding");
+    let principal = json!({
+        "kind":"user", "subject_id":"coordinator-report-fixture-owner", "owner_user_id":1,
+        "tenant_id":if sql.is_some() { Value::Null } else { json!("1") }, "scopes":[],
+    });
     let pair = seed(
         "turn.create_pair",
         json!({
             "conversation_id":CONVERSATION,"user_id":1,"command_id":"report-seed-pair",
             "input_projection":{"content":"Please post the project status."},
             "dispatch_mode":"conversation_executor","dispatch_worker":true,
-            "config":{"model":"fixture", ATTEMPT_SCOPE:scope},
+            "dispatch_principal":principal,
+            "config":{
+                "model":"fixture", ATTEMPT_SCOPE:scope,
+                "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal},
+            },
         }),
         "report-seed-pair",
     );

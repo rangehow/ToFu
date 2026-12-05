@@ -47,6 +47,7 @@ mod client_tool_handoff;
 pub mod resident;
 pub mod serve;
 pub mod session;
+pub mod scratch;
 pub mod seal_codec;
 pub mod settlement;
 pub mod steer;

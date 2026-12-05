@@ -1380,6 +1380,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2",
+ "tofu-process-identity",
 ]
 
 [[package]]

@@ -2361,6 +2361,7 @@ dependencies = [
  "tofu-knowledge-studio",
  "tofu-orchestration",
  "tofu-paper",
+ "tofu-process-identity",
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",

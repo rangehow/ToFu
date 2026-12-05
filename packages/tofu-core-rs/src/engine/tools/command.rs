@@ -647,6 +647,7 @@ fn execute_prepared_command(
                     drop(input.take());
                     registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
                         spec.owner_user_id,
+                        spec.task_id.clone(),
                         bg_id.clone(),
                         spec.command.clone(),
                         pid,
@@ -727,6 +728,7 @@ pub fn tool_run_command(
     tool_call_id: &str,
     registry: Option<Arc<ActiveTurnRegistry>>,
     default_timeout: Option<Duration>,
+    scratch_env: Option<[(&'static str, String); 3]>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -786,6 +788,13 @@ pub fn tool_run_command(
             if let Some(vs) = v.as_str() {
                 extra_env.insert(k.clone(), vs.to_owned());
             }
+        }
+    }
+    // The managed scratch always wins: a model-supplied TMPDIR must not send
+    // build artifacts back to the host's `/tmp` or `/dev/shm`.
+    if let Some(env) = scratch_env {
+        for (key, value) in env {
+            extra_env.insert(key.to_owned(), value);
         }
     }
 

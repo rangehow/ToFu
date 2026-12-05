@@ -56,7 +56,7 @@ pub const MANUAL_DETECT_RESULT_MAX: usize = 5000;
 /// contracted request/response while refusing corrupt u32 allocations).
 const MAX_CONTROL_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
-pub const METHODS: [&str; 21] = [
+pub const METHODS: [&str; 22] = [
     "interrupt",
     "background",
     "swarm_abort",
@@ -70,6 +70,7 @@ pub const METHODS: [&str; 21] = [
     "stdin_response",
     "client_tool_result",
     "mcp_reconcile",
+    "mcp_catalog_snapshot",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -80,10 +81,11 @@ pub const METHODS: [&str; 21] = [
     "manual_detect",
 ];
 
-pub const OWNER_METHODS: [&str; 10] = [
+pub const OWNER_METHODS: [&str; 11] = [
     "background_activity",
     "storage_rpc_metrics",
     "mcp_reconcile",
+    "mcp_catalog_snapshot",
     "device_policy_reconcile",
     "retained_source_fingerprint",
     "channel_outbox_wake",
@@ -1569,6 +1571,7 @@ pub struct ResidentControlHandler {
     pub device_policy_invalidations: AtomicUsize,
     mcp_reconcile_log: Mutex<Vec<(u64, String, String)>>,
     mcp_reconcile_hook: Mutex<Option<McpReconcileCallback>>,
+    mcp_catalog: OnceLock<Arc<super::tools::McpHostClient>>,
     manual_detect_hook: Mutex<Option<ManualDetectCallback>>,
     storage_client: OnceLock<Arc<StorageV2Client>>,
     durable_job_kinds: OnceLock<Vec<&'static str>>,
@@ -1595,6 +1598,7 @@ impl ResidentControlHandler {
             device_policy_invalidations: AtomicUsize::new(0),
             mcp_reconcile_log: Mutex::new(Vec::new()),
             mcp_reconcile_hook: Mutex::new(None),
+            mcp_catalog: OnceLock::new(),
             manual_detect_hook: Mutex::new(None),
             storage_client: OnceLock::new(),
             durable_job_kinds: OnceLock::new(),
@@ -1624,6 +1628,7 @@ impl ResidentControlHandler {
             device_policy_invalidations: AtomicUsize::new(0),
             mcp_reconcile_log: Mutex::new(Vec::new()),
             mcp_reconcile_hook: Mutex::new(None),
+            mcp_catalog: OnceLock::new(),
             manual_detect_hook: Mutex::new(None),
             storage_client: OnceLock::new(),
             durable_job_kinds: OnceLock::new(),
@@ -1669,6 +1674,10 @@ impl ResidentControlHandler {
     /// Bind a shutdown callback invoked by the resident `shutdown` RPC to trigger clean drain.
     pub fn bind_shutdown_hook(&self, hook: ShutdownCallback) {
         let _ = self.shutdown_hook.set(hook);
+    }
+
+    pub fn bind_mcp_catalog(&self, client: Arc<super::tools::McpHostClient>) {
+        let _ = self.mcp_catalog.set(client);
     }
 
     /// Bind an async MCP reconciliation worker callback (invoked on a fresh
@@ -1975,6 +1984,22 @@ impl ControlHandler for ResidentControlHandler {
             "storage_rpc_metrics" => Ok(json!({
                 "histograms": self.storage_metrics.snapshot(),
             })),
+            "mcp_catalog_snapshot" => {
+                let storage = self.storage_client.get().ok_or("control_unavailable")?;
+                let tenant = request.params.get("tenantId").and_then(Value::as_u64);
+                if closing || request.owner_id != storage.owner_id() || tenant != storage.tenant_id() {
+                    return Err("control_unavailable".to_owned());
+                }
+                let budget = Duration::from_millis(
+                    request.deadline_unix_ms.saturating_sub(now_unix_ms()).min(ACKNOWLEDGEMENT_MS),
+                );
+                if budget.is_zero() {
+                    return Err("control_unavailable".to_owned());
+                }
+                self.mcp_catalog.get().ok_or("control_unavailable")?
+                    .live_catalog_snapshot(request.owner_id, budget)
+                    .map_err(|_| "control_unavailable".to_owned())
+            }
             "mcp_reconcile" => {
                 if closing {
                     return Ok(json!({"scheduled": false}));
@@ -2189,6 +2214,11 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                     .is_some_and(|r| {
                         !r.trim().is_empty() && r.chars().count() <= MAX_HUMAN_GATE_RESPONSE_LENGTH
                     })
+        }
+        "mcp_catalog_snapshot" => {
+            params.len() == 1 && params.get("tenantId").is_some_and(|tenant| {
+                tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
+            })
         }
         "mcp_reconcile" => {
             params.len() == 2

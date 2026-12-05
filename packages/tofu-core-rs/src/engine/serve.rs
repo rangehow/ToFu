@@ -3446,6 +3446,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
+        handler.bind_mcp_catalog(Arc::clone(mcp));
         let probe = Arc::clone(mcp);
         let bound_owner = authority.owner_user_id;
         handler.bind_github_account_probe(Arc::new(move |owner, mut params| {

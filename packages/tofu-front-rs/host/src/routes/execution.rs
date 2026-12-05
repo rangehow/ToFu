@@ -9,6 +9,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::auth::AuthContext;
 use http::StatusCode;
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
@@ -135,6 +136,10 @@ impl DurableOrchestrationRole {
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn mcp_catalog_snapshot(&self, _principal: &AuthContext) -> Option<Vec<Value>> {
+        None
+    }
+
     fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }

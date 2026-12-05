@@ -1157,7 +1157,10 @@ fn walk_passive_fork(
     context: &str,
     events: &mut Vec<Value>,
 ) -> Result<String, ControlFlowRunError> {
-    verify_parallel_join(graph, fork, Some(end))?;
+    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
+    if graph.find_common_barrier_before(&branches, Some(end)).as_deref() != Some(fork.join_id) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
     for entry in &fork.branches {
         walk_passive_segment(graph, entry, fork.join_id, None)?;
     }
@@ -1244,31 +1247,25 @@ fn start_parallel_control_flow(
             .as_array()
             .ok_or(RequiresResidentExecutor)?,
     );
-    verify_parallel_join(&graph, &proof.fork, None)?;
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
-    let context = proof.final_context(input);
-    let event = proof.event();
+    let mut context = start["context"].as_str().unwrap_or_default().to_owned();
+    if !proof.context_fits(&context) {
+        return Err(RequiresResidentExecutor);
+    }
+    walk_passive_segment(&graph, proof.start_id, proof.stages[0].fork.fork_id, None)?;
+    let mut events = Vec::with_capacity(proof.stages.len());
+    for stage in &proof.stages {
+        context = walk_passive_fork(&graph, &stage.fork, stage.boundary, &context, &mut events)?;
+    }
     Ok(finish_control_flow(
         definition,
         inspection,
         start["flow_start_event"].clone(),
         &context,
         started,
-        vec![event],
+        events,
         &[],
     ))
-}
-
-fn verify_parallel_join(
-    graph: &GraphNavigator,
-    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
-    boundary: Option<&str>,
-) -> Result<(), ControlFlowRunError> {
-    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
-    if graph.find_common_barrier_before(&branches, boundary).as_deref() != Some(fork.join_id) {
-        return Err(ControlFlowRunError::RequiresResidentExecutor);
-    }
-    Ok(())
 }
 
 fn run_control_flow(

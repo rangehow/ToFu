@@ -199,7 +199,97 @@ impl ResolvedPath {
 pub const WORKSPACE_URI_PREFIX: &str = "tofu://workspace/";
 
 pub fn binding_uri(workspace: &WorkspaceId, binding: &WorkspaceBinding) -> String {
-    format!("{WORKSPACE_URI_PREFIX}{workspace}/{}/", binding.alias)
+    logical_workspace_uri(workspace, &binding.alias, "")
+}
+
+pub fn logical_workspace_uri(workspace: &WorkspaceId, alias: &str, relative: &str) -> String {
+    format!(
+        "{WORKSPACE_URI_PREFIX}{workspace}/{alias}/{}",
+        encode_path(relative)
+    )
+}
+
+/// A human workspace reference plus an optional path in its logical namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSelector {
+    pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+impl WorkspaceSelector {
+    /// Select a stable binding without using or authorizing its physical path.
+    pub fn resolve(
+        &self,
+        workspaces: &[DistributedWorkspace],
+    ) -> Result<(WorkspaceId, String, String)> {
+        Self::resolve_reference(&self.workspace, self.path.as_deref(), workspaces)
+    }
+
+    pub(crate) fn resolve_reference(
+        reference: &str,
+        path: Option<&str>,
+        workspaces: &[DistributedWorkspace],
+    ) -> Result<(WorkspaceId, String, String)> {
+        let reference = reference.trim();
+        if reference.starts_with(WORKSPACE_URI_PREFIX) {
+            if path.is_some() {
+                return Err(FabricError::invalid(
+                    "Include the relative path in the workspace address.",
+                ));
+            }
+            let target = parse_workspace_uri(reference)?;
+            if !workspaces.iter().any(|workspace| {
+                workspace.id == target.0 && workspace.binding_for_alias(&target.1).is_some()
+            }) {
+                return Err(FabricError::new(
+                    codes::UNKNOWN_ALIAS,
+                    "Choose a registered workspace binding address.",
+                ));
+            }
+            return Ok(target);
+        }
+        let workspace = if let Some(workspace) = workspaces
+            .iter()
+            .find(|workspace| workspace.id.as_str() == reference)
+        {
+            workspace
+        } else {
+            let folded = reference.to_lowercase();
+            let mut matches = workspaces
+                .iter()
+                .filter(|workspace| workspace.name.to_lowercase() == folded);
+            let workspace = matches.next().ok_or_else(|| {
+                FabricError::new(codes::UNKNOWN_WORKSPACE, "Choose a registered workspace.")
+            })?;
+            if let Some(second) = matches.next() {
+                return Err(FabricError::invalid(
+                    "Several workspaces have that name. Choose its ID or binding address.",
+                )
+                .with_reasons(
+                    [workspace, second]
+                        .into_iter()
+                        .chain(matches)
+                        .map(|workspace| workspace.id.to_string()),
+                ));
+            }
+            workspace
+        };
+        let path = path.unwrap_or_default();
+        let binding_path = if path.is_empty() {
+            workspace
+                .bindings
+                .iter()
+                .find(|binding| binding.primary)
+                .map_or(path, |binding| binding.alias.as_str())
+        } else {
+            path
+        };
+        let normalized = normalize_relative(binding_path)?;
+        let (binding, relative) = select_binding(workspace, &normalized)?;
+        Ok((workspace.id.clone(), binding.alias.clone(), relative))
+    }
 }
 
 pub fn resolve_workspace_uri(inventory: &Inventory, uri: &str, now: f64) -> Result<ResolvedPath> {

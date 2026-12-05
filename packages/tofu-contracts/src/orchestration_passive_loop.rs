@@ -1,11 +1,12 @@
 //! Authored topology and journal proof for one bounded, effect-free loop.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
 
-use crate::orchestration_parallel_control::{fork_region, start_context, PassiveFork};
+use crate::orchestration_parallel_control::{
+    fork_region, repeated_context_fits, start_context, PassiveFork,
+};
 use crate::orchestration_role_chain::first_edge_branch_event;
 
 pub const DEFAULT_MAX_ITERATIONS: i64 = 10;
@@ -40,22 +41,10 @@ impl PassiveBranch<'_> {
 }
 
 impl PassiveLoop<'_> {
-    /// The existing persisted Run state envelope bounds the escaped final field.
-    /// Check the repeated byte count before allocating any merged context.
     pub fn body_context_fits(&self, context: &str) -> bool {
-        let Some(fork) = &self.body_fork else {
-            return true;
-        };
-        if context.is_empty() {
-            return true;
-        }
-        let quoted = serde_json::to_string(context).expect("strings serialize");
-        let escaped_bytes = quoted.len() - 2;
-        fork.repeated_copies(self.iterations as u32)
-            .and_then(|copies| (escaped_bytes + 4).checked_mul(copies))
-            // Each separator is encoded as two escaped line breaks. The final
-            // string itself requires two JSON quote bytes and no leading separator.
-            .is_some_and(|bytes| bytes - 2 < maximum_run_state_bytes())
+        self.body_fork.as_ref().is_none_or(|fork| {
+            repeated_context_fits(context, fork.repeated_copies(self.iterations as u32))
+        })
     }
 
     pub fn verify_completion(
@@ -302,21 +291,5 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         exit_fork,
         start: by_id[start],
         node_count: nodes.len(),
-    })
-}
-
-fn maximum_run_state_bytes() -> usize {
-    static LIMIT: OnceLock<usize> = OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        let contract: Value =
-            serde_json::from_str(include_str!("../../../contracts/tofudb_ir_v1.json"))
-                .expect("valid storage contract");
-        contract["logicalTables"]
-            .as_array()
-            .expect("storage logical tables")
-            .iter()
-            .find(|table| table["name"] == "orchestration_runs")
-            .and_then(|table| table["maximumRunStateBytes"].as_u64())
-            .expect("orchestration run state byte limit") as usize
     })
 }

@@ -342,12 +342,14 @@ fn probe_ram() -> (Option<u64>, Option<u64>, &'static str) {
     (None, None, "unknown")
 }
 
+const GPU_QUERY: &[&str] = &[
+    "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap",
+    "--format=csv,noheader,nounits",
+];
+
 fn probe_gpus() -> Vec<GpuInfo> {
     let Ok(output) = Command::new("nvidia-smi")
-        .args([
-            "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap",
-            "--format=csv,noheader,nounits",
-        ])
+        .args(GPU_QUERY)
         .output()
     else {
         return Vec::new();
@@ -355,7 +357,11 @@ fn probe_gpus() -> Vec<GpuInfo> {
     if !output.status.success() {
         return Vec::new();
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_gpu_report(&output.stdout)
+}
+
+fn parse_gpu_report(stdout: &[u8]) -> Vec<GpuInfo> {
+    let stdout = String::from_utf8_lossy(stdout);
     let mut gpus = Vec::new();
     for line in stdout.lines() {
         let parts: Vec<&str> = line.split(',').map(str::trim).collect();
@@ -379,6 +385,65 @@ fn probe_gpus() -> Vec<GpuInfo> {
         });
     }
     gpus
+}
+
+#[cfg(target_os = "linux")]
+pub(super) async fn observe_home_resources(
+    selection: &tofu_resource_fabric::observations::ObservationSelection<'_>,
+    data_dir: &Path,
+) -> tofu_resource_fabric::observations::LocalObservation {
+    use std::collections::BTreeMap;
+    use tofu_resource_fabric::{
+        discovery::{AcceleratorFact, ComputeFacts, ToolchainFact},
+        observations::{Dimension, LocalObservation, StorageObservation, StorageScope},
+        toolchain_discovery::{find_program, TOOLCHAINS},
+    };
+
+    let (compute, memory_source) = if selection.wants(Dimension::Compute) {
+        let gpus = tokio::process::Command::new("nvidia-smi")
+            .args(GPU_QUERY)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output()
+            .await
+            .ok()
+            .filter(|output| output.status.success())
+            .map(|output| parse_gpu_report(&output.stdout))
+            .unwrap_or_default();
+        let mut groups = BTreeMap::new();
+        for gpu in gpus {
+            *groups.entry((gpu.name, gpu.vram_total_bytes)).or_insert(0u32) += 1;
+        }
+        let (total, _, source) = probe_ram();
+        let compute = ComputeFacts {
+            cpu_cores: std::thread::available_parallelism().ok().and_then(|cpu| u32::try_from(cpu.get()).ok()),
+            memory_gib: total.map(|bytes| bytes as f64 / GIB),
+            accelerators: groups.into_iter().map(|((name, bytes), count)| AcceleratorFact {
+                kind: "gpu".into(), model: Some(name), count,
+                memory_gib_per_device: Some(bytes as f64 / GIB),
+            }).collect(),
+        };
+        (Some(compute), total.map(|_| source))
+    } else {
+        (None, None)
+    };
+    let storage = selection.wants(Dimension::Storage).then(|| {
+        rustix::fs::statvfs(data_dir).ok().map(|stat| StorageObservation {
+            scope: StorageScope::HomeDataVolume,
+            disk_total_gib: Some(stat.f_blocks as f64 * stat.f_frsize as f64 / GIB),
+            disk_free_gib: Some(stat.f_bavail as f64 * stat.f_frsize as f64 / GIB),
+        })
+    }).flatten();
+    let runtimes = selection.wants(Dimension::Runtime).then(|| {
+        TOOLCHAINS.iter().filter(|(_, names, _)| names.iter().any(|name| find_program(name, None).is_some()))
+            .map(|(name, _, _)| ((*name).to_owned(), ToolchainFact { available: true, version: None }))
+            .collect()
+    });
+    LocalObservation {
+        observed_at: crate::routes::now_millis() as f64 / 1000.0,
+        compute, memory_source, storage, runtimes,
+    }
 }
 
 fn probe_disk_usage(target: &Path) -> (Option<u64>, Option<u64>, Option<String>) {

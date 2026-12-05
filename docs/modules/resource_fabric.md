@@ -903,6 +903,44 @@ compact JSON bytes to the saved request when it selects a node and protocol.
 `resource_query` uses the same registration projection and omits live route
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
+
+### Reading node observations in chat
+
+**Problem.** Registered resources could be found by name or address, but a
+conversation still needed separate calls or shell probes to inspect the
+compute, storage, runtime, and reachability reports behind them.
+
+**Decision.** Ask for node observations with `resource_query.observations`.
+Use a registered node ID or name, or a workspace name, ID, or binding
+address to follow its current node. Omit the selector for the cluster view.
+Request any combination of `compute`, `storage`, `runtime`, and `network`
+to keep the response to the evidence needed for the task.
+
+Paired and SSH nodes return Home's latest accepted reports with their
+sample time, source, freshness, and separate connection state. Home
+samples only requested dimensions. Its compute report includes visible
+CPU, the memory source, and any GPUs returned by the shared NVIDIA probe.
+Its storage report describes the Home data volume. Its toolchain report
+looks up executable names in the Home server's search path. Paired storage
+reports retain the node's reported scope.
+
+Network observations summarize reported states or match a requested public
+URL or named `tofu://service` address. A page and its origin remain separate
+observations. The reply contains observed state and time with the source
+classification. It omits private destinations, absolute paths, and probe
+error details. Use placement to check current permission and a usable
+route. The observation query creates no durable records. Hardware data
+remains descriptive under the existing resource control policy.
+
+**Alternatives considered.** Probing every node on every question would
+repeat the node agents' work and hide the distinction between a fresh
+measurement and a last-known report. Returning entire manifests would
+expose endpoint and filesystem details and spend model context on fields
+the question does not need. Home's NVIDIA query uses the documented
+[selective CSV format](https://docs.nvidia.com/deploy/nvidia-smi/#selective-query-options).
+
+### Planning resource placement
+
 The optional `placement` request resolves a workspace, execution
 requirements, model service, dependency service, and an observed network
 target. The private Home resource socket handles the request for the

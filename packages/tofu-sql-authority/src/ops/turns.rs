@@ -13,6 +13,7 @@ mod background;
 mod branch;
 mod context;
 pub(crate) mod coordinator_report;
+mod router_report_notice;
 mod core;
 mod dispatch;
 mod events;
@@ -53,6 +54,11 @@ pub fn register(registry: &mut Registry) {
         registry,
         tofu_contracts::coordinator_report::PUBLISH_OPERATION,
         OperationSpec::command(true, coordinator_report::publish),
+    );
+    add(
+        registry,
+        tofu_contracts::router_report_notice::DELIVER_OPERATION,
+        OperationSpec::command(true, router_report_notice::deliver),
     );
     add(registry, "turn.create_pair", OperationSpec::command(false, write::turn_create_pair).with_after(capture));
     add(registry, "turn.queue.activate", OperationSpec::command(false, write::turn_queue_activate).with_after(capture));

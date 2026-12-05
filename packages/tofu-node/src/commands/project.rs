@@ -1879,13 +1879,17 @@ fn validate_project_run(params: &Value) -> Result<RunSpec, String> {
     else {
         return Err("command must be a non-empty string".into());
     };
-    guard::check(command, &target, &root, &crate::config::home_dir())?;
+    verify_project_command(command, &target, &root)?;
     let timeout = command_timeout(params.get("timeout"))?;
     Ok(RunSpec {
         command: command.to_string(),
         cwd: target,
         timeout,
     })
+}
+
+pub(crate) fn verify_project_command(command: &str, cwd: &Path, root: &Path) -> Result<(), String> {
+    guard::check(command, cwd, root, &crate::config::home_dir())
 }
 
 /// Validate and start a streamed `project_run_command`. `Err` is a refusal

@@ -193,7 +193,29 @@ fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard
     Ok(json!({"inserted": count > 0, "task_id": task_id, "sequence": sequence}))
 }
 
+pub(super) fn require_next_chat_sequence(session: &Session<'_>, task_id: &str, sequence: i64) -> OpResult<()> {
+    let last = session.fetch_one(
+        "SELECT COALESCE(MAX(sequence), 0) AS last FROM storage_events WHERE task_id=? AND stream_kind='task'",
+        &params![task_id],
+    )?.expect("aggregate row").int("last")?;
+    if last.checked_add(1) != Some(sequence) {
+        return fail("database_conflict", "Streaming completion event is not the next sequence");
+    }
+    Ok(())
+}
+
 pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::headless_completion_sqlite as chat;
+    if payload.contains_key(chat::DELTA_SCOPE) {
+        let task_id = required_text_512(payload, "task_id")?;
+        let owner = integer(payload, "user_id", None, Some(1), None)?;
+        if !chat::delta(payload, owner as u64) {
+            return protocol("Invalid streaming completion delta");
+        }
+        super::records::require_live_chat_stream(session, &task_id, owner)?;
+        let sequence = integer(payload, "sequence", None, Some(2), None)?;
+        require_next_chat_sequence(session, &task_id, sequence)?;
+    }
     append_event_row(session, payload, true, false)
 }
 

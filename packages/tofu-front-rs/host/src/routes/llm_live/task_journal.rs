@@ -8,6 +8,11 @@ use tofu_contracts::headless_completion_sqlite;
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
 
+pub(super) enum SqliteChatMode {
+    Blocking,
+    Streaming,
+}
+
 pub(crate) struct TaskJournal {
     store: Arc<dyn ApiStoragePort>,
     task_id: String,
@@ -40,8 +45,11 @@ impl TaskJournal {
         }
     }
 
-    pub(super) fn scope_sqlite_blocking_completion(&mut self) {
+    pub(super) fn scope_sqlite_completion(&mut self, mode: SqliteChatMode) {
         self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+        if matches!(mode, SqliteChatMode::Streaming) {
+            self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
+        }
     }
 
     pub(crate) fn set_metadata(&mut self, key: &str, value: Value) {
@@ -103,16 +111,17 @@ impl TaskJournal {
 
     pub async fn append_delta(&mut self, content: &str) -> Result<(), RouteStorageError> {
         let event = self.event("delta", json!({"content": content}));
-        let reply = self
-            .command(
-                "event.append",
-                json!({
-                    "task_id": self.task_id, "user_id": self.user_id,
-                    "sequence": self.next_sequence, "event": event,
-                }),
-                None,
-            )
-            .await?;
+        let mut payload = json!({
+            "task_id": self.task_id, "user_id": self.user_id,
+            "sequence": self.next_sequence, "event": event,
+        });
+        let command_id = if self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] == true {
+            payload[headless_completion_sqlite::DELTA_SCOPE] = json!(true);
+            Some(format!("headless-task:{}:delta:{}", self.task_id, self.next_sequence))
+        } else {
+            None
+        };
+        let reply = self.command("event.append", payload, command_id).await?;
         if reply["task_id"] != self.task_id
             || reply["sequence"] != self.next_sequence
             || !reply["inserted"].is_boolean()

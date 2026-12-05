@@ -10,7 +10,7 @@ use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
     socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
-    WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME,
+    WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME, COMMAND_WEB_CHECK_FRAME, COMMAND_NETWORK_FRAME,
 };
 use tofu_resource_fabric::placement_advice::AdviceRequest;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
@@ -65,6 +65,7 @@ enum Request {
     PublicStream(PublicPage),
     HttpService(tofu_resource_fabric::ServiceId),
     CommandTcp(Vec<tofu_resource_fabric::ServiceId>),
+    CommandNetwork(tofu_resource_fabric::network::relay_socket::CommandNetworkRequest),
     CommandWebCheck(Vec<PublicPage>),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
@@ -104,6 +105,12 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
         let pages = pages.iter().map(|page| PublicPage::parse(page).ok_or(io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?;
         return Ok(Request::CommandWebCheck(pages));
+    }
+    if bytes.first() == Some(&COMMAND_NETWORK_FRAME) {
+        let services: tofu_resource_fabric::network::relay_socket::CommandNetworkRequest =
+            serde_json::from_slice(&bytes[1..]).map_err(io::Error::other)?;
+        services.validate()?;
+        return Ok(Request::CommandNetwork(services));
     }
     if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Upload).map_err(io::Error::other);
@@ -153,7 +160,10 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             send_web_stream(stream, routes.open_shared_http_service(owner, &id)).await;
         }
         Request::CommandTcp(ids) => {
-            command_tcp::serve(stream, owner, routes, ids).await;
+            command_tcp::serve(stream, owner, routes, command_tcp::Bindings::LegacyTcp(ids)).await;
+        }
+        Request::CommandNetwork(services) => {
+            command_tcp::serve(stream, owner, routes, command_tcp::Bindings::Network(services)).await;
         }
         Request::CommandWebCheck(pages) => {
             let result = tokio::select! {

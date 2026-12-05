@@ -39,7 +39,7 @@ pub(super) fn bind(
 
 #[cfg(target_os = "linux")]
 fn bind_home(
-    assignments: CommandServices,
+    mut assignments: CommandServices,
     environment: &mut BTreeMap<String, String>,
     home: &HomeResourceEndpoint,
     timeout: Duration,
@@ -47,46 +47,42 @@ fn bind_home(
 ) -> io::Result<CommandServiceLease> {
     use std::net::Shutdown;
     use std::sync::Arc;
-    use tofu_resource_fabric::network::{relay_socket, web_forward};
+    use tofu_resource_fabric::network::{
+        relay_socket,
+        web_forward::{self, WebTarget},
+    };
 
     assignments.check_environment(environment)?;
     let connect = || {
         relay_socket::connect(&home.data_dir, timeout)
             .map_err(|_| io::Error::other("The Home service connection is unavailable."))
     };
-    let pages: std::collections::BTreeSet<_> =
-        assignments.web().map(|(_, page)| page.target()).collect();
-    if !pages.is_empty() {
-        let control = connect()?;
+    let mut control = connect()?;
+    let ports = {
         let interrupt = control.try_clone()?;
         let _cancel = cancel.on_cancel(move || {
             let _ = interrupt.shutdown(Shutdown::Both);
         });
-        relay_socket::check_command_web(control, home.owner, &pages)?;
-    }
-    let ids: Vec<_> = assignments.service_ids().into_iter().collect();
-    let control = if ids.is_empty() {
-        None
-    } else {
-        let mut control = connect()?;
-        let interrupt = control.try_clone()?;
-        let _cancel = cancel.on_cancel(move || {
-            let _ = interrupt.shutdown(Shutdown::Both);
-        });
-        let ports = relay_socket::request_command_tcp_ports(&mut control, home.owner, &ids)?;
-        assignments.add_environment(environment, &ids.into_iter().zip(ports).collect())?;
-        Some(control)
+        relay_socket::request_command_network(&mut control, home.owner, &assignments)?
     };
+    assignments.resolve_http(&ports.http)?;
+    assignments.add_environment(environment, &ports.tcp)?;
+    let control = (!ports.tcp.is_empty()).then_some(control);
     let home = home.clone();
     let web = web_forward::bind_command_web(
         &assignments,
         environment,
-        Arc::new(move |page| {
+        Arc::new(move |target| {
             let stream = relay_socket::connect(&home.data_dir, timeout).map_err(|_| 502_u16)?;
-            relay_socket::request_public_stream(stream, home.owner, page)
-                .map_err(|_| 502_u16)?
-                .map(|(head, body)| (head, Box::new(body) as web_forward::PageBody))
-                .ok_or(404)
+            match target {
+                WebTarget::Public(page) => {
+                    relay_socket::request_public_stream(stream, home.owner, page)
+                }
+                WebTarget::Named(id) => relay_socket::request_http_service(stream, home.owner, id),
+            }
+            .map_err(|_| 502_u16)?
+            .map(|(head, body)| (head, Box::new(body) as web_forward::PageBody))
+            .ok_or(404)
         }),
     )?;
     Ok(CommandServiceLease {

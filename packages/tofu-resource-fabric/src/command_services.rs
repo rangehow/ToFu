@@ -2,8 +2,14 @@
 
 use crate::{
     ids::validate_alias,
-    network::{http_service, public_page::PublicPage},
-    ServiceId,
+    network::{
+        evaluate_export_permission,
+        http_service::{self, HttpService},
+        public_page::PublicPage,
+        tcp_service::TcpService,
+        DataClassification, NetworkServiceExport,
+    },
+    NodeId, ServiceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -13,11 +19,13 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
 };
 
-/// The wire keeps the existing bare TCP IDs and carries canonical public URLs.
+/// A bare ID is unresolved on input and TCP after Home admission. The full
+/// logical address on the private node wire identifies a resolved HTTP binding.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 enum Binding {
     Tcp(ServiceId),
+    Http(ServiceId),
     Web(PublicPage),
 }
 
@@ -27,6 +35,9 @@ impl TryFrom<String> for Binding {
     fn try_from(address: String) -> Result<Self, Self::Error> {
         if let Some(page) = PublicPage::parse(&address) {
             return Ok(Self::Web(page));
+        }
+        if let Some(id) = http_service::parse_address(&address) {
+            return Ok(Self::Http(id));
         }
         validate_alias(&address).map_err(|error| error.to_string())?;
         ServiceId::parse(address)
@@ -39,6 +50,7 @@ impl From<Binding> for String {
     fn from(binding: Binding) -> Self {
         match binding {
             Binding::Tcp(service) => service.to_string(),
+            Binding::Http(service) => http_service::address(&service),
             Binding::Web(page) => page.target().to_owned(),
         }
     }
@@ -96,6 +108,91 @@ impl CommandServices {
         self.0.is_empty()
     }
 
+    pub fn validate_request(&self) -> io::Result<()> {
+        self.validate()?;
+        if self.named_http().next().is_some() {
+            return Err(invalid(
+                "Home selects the protocol for named command services.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn resolve_http(&mut self, ids: &BTreeSet<ServiceId>) -> io::Result<()> {
+        if !ids.is_subset(&self.service_ids()) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        for binding in self.0.values_mut() {
+            if let Binding::Tcp(id) = binding {
+                if ids.contains(id) {
+                    *binding = Binding::Http(id.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn approved_http(
+        ids: &BTreeSet<ServiceId>,
+        exports: &[NetworkServiceExport],
+        home: &NodeId,
+        consumer: &NodeId,
+        now: f64,
+    ) -> io::Result<BTreeSet<ServiceId>> {
+        let mut http = BTreeSet::new();
+        let mut tcp = BTreeSet::new();
+        for export in exports {
+            let protocol = HttpService::from_export(export)
+                .map(|service| (service.id().clone(), false))
+                .or_else(|| {
+                    TcpService::from_export(export).map(|service| (service.id().clone(), true))
+                });
+            let Some((id, duplex)) = protocol else {
+                continue;
+            };
+            if !ids.contains(&id)
+                || !export.data_policy.allowed_environments.is_empty()
+                || !export
+                    .data_policy
+                    .permits(DataClassification::Internal, duplex)
+                || !evaluate_export_permission(export, home, consumer, None, None, &[], now)
+                    .0
+                    .effective
+            {
+                continue;
+            }
+            if duplex {
+                tcp.insert(id);
+            } else {
+                http.insert(id);
+            }
+        }
+        if let Some(id) = http.intersection(&tcp).next() {
+            return Err(invalid(format!(
+                "{} has both HTTP and TCP approval for this command. Give the services distinct IDs.",
+                http_service::address(id),
+            )));
+        }
+        if let Some(id) = ids
+            .iter()
+            .find(|id| !tcp.contains(*id) && !http.contains(*id))
+        {
+            let audience = if consumer == home {
+                "Home commands".into()
+            } else {
+                format!("commands on node {consumer}")
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "Service {} is not approved for {audience}.",
+                    http_service::address(id)
+                ),
+            ));
+        }
+        Ok(http)
+    }
+
     pub fn addresses(&self) -> BTreeMap<&str, String> {
         self.0
             .iter()
@@ -103,7 +200,9 @@ impl CommandServices {
                 (
                     name.as_str(),
                     match binding {
-                        Binding::Tcp(service) => http_service::address(service),
+                        Binding::Tcp(service) | Binding::Http(service) => {
+                            http_service::address(service)
+                        }
                         Binding::Web(page) => page.target().to_owned(),
                     },
                 )
@@ -116,15 +215,22 @@ impl CommandServices {
             .values()
             .filter_map(|binding| match binding {
                 Binding::Tcp(service) => Some(service.clone()),
-                Binding::Web(_) => None,
+                Binding::Http(_) | Binding::Web(_) => None,
             })
             .collect()
     }
 
     pub fn web(&self) -> impl Iterator<Item = (&str, &PublicPage)> {
         self.0.iter().filter_map(|(name, binding)| match binding {
-            Binding::Tcp(_) => None,
+            Binding::Tcp(_) | Binding::Http(_) => None,
             Binding::Web(page) => Some((name.as_str(), page)),
+        })
+    }
+
+    pub fn named_http(&self) -> impl Iterator<Item = (&str, &ServiceId)> {
+        self.0.iter().filter_map(|(name, binding)| match binding {
+            Binding::Http(id) => Some((name.as_str(), id)),
+            Binding::Tcp(_) | Binding::Web(_) => None,
         })
     }
 

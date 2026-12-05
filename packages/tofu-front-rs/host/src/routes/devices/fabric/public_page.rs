@@ -49,6 +49,25 @@ enum WebReply {
 }
 
 impl NativeRoutes {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn admit_home_command_network(
+        &self, owner: i64, services: &tofu_resource_fabric::network::relay_socket::CommandNetworkRequest,
+    ) -> std::io::Result<BTreeSet<ServiceId>> {
+        let named_http = if services.ids.is_empty() {
+            BTreeSet::new()
+        } else {
+            let home = NodeId::parse("home").expect("stable Home identity");
+            let (config, _) = load_config(self, owner).await
+                .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
+            resolve_command_http(&config, &home, &services.ids)?
+        };
+        let pages = services.pages.iter().map(|url| PublicPage::parse(url).ok_or(std::io::ErrorKind::InvalidInput))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.check_command_web(owner, None, pages).await?;
+        self.check_command_http(owner, None, named_http.clone()).await?;
+        Ok(named_http)
+    }
+
     /// Execute a request from the authenticated Home runtime. Read the live
     /// grant, device ceiling, and credential-bound observation before dispatch.
     pub(crate) async fn read_shared_public_page(
@@ -325,8 +344,25 @@ impl NativeRoutes {
         owner: i64,
         id: &ServiceId,
     ) -> std::io::Result<Option<BoxBody>> {
-        self.open_http_service_for(owner, "", None, id).await
+        self.open_http_service_for(owner, "", None, id, false).await
             .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn check_command_http(
+        &self, owner: i64, source: Option<(&NodeId, &str)>, ids: BTreeSet<ServiceId>,
+    ) -> std::io::Result<()> {
+        let failed = BTreeSet::new();
+        for id in ids {
+            if self.select_http_service(owner, "", source, &id, true, &failed).await
+                .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?
+                .is_none()
+            {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                    format!("No authorized HTTP route is available to the command for {}.", http_service::address(&id))));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -336,38 +372,15 @@ impl NativeRoutes {
         tenant: &str,
         source: Option<(&NodeId, &str)>,
         id: &ServiceId,
+        shared_export: bool,
     ) -> Result<Option<BoxBody>, RouteStorageError> {
         let mut failed = BTreeSet::new();
         loop {
             if !failed.is_empty() && !paired_reader_is_current(self, owner, tenant, source).await? {
                 return Ok(None);
             }
-            let (config, _) = load_config(self, owner).await?;
-            let exports: Vec<NetworkServiceExport> =
-                registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
-            let candidates = exports.into_iter().filter(|export| {
-                !failed.contains(&export.provider_node_id)
-                    && HttpService::from_export(export).is_some_and(|service| service.id() == id)
-                    && source.is_none_or(|(node, _)| export.allows_consumer(node) && export.provider_node_id != *node)
-            }).collect();
-            let Some((mut inventory, mut bindings)) = self.egress_provider_inventory(owner, tenant, source, candidates).await? else {
+            let Some((node, service, link)) = self.select_http_service(owner, tenant, source, id, shared_export, &failed).await? else {
                 return Ok(None);
-            };
-            bindings.retain(|_, (binding, _)| {
-                self.desktop_commands.public_web_stream_available(binding)
-                    && self.desktop_commands.web_feature_available(binding, http_service::FEATURE)
-            });
-            inventory.network_exports.retain(|export| bindings.contains_key(&export.provider_node_id));
-            let consumer = source.map_or(&inventory.home.node_id, |(node, _)| node);
-            let now = now_millis() as f64 / 1000.0;
-            let Some((node, service)) = http_service::place_http_service(&inventory, consumer, id, now) else {
-                return Ok(None);
-            };
-            let Some((_, credential)) = bindings.remove(&node) else {
-                return Ok(None);
-            };
-            let link = crate::routes::desktop_workspace::Link {
-                owner, tenant: tenant.into(), node: node.to_string(), credential,
             };
             match self.workspace_bridge.open_web_read(
                 self.desktop_commands.clone(), link, http_service::FEATURE, service.target(),
@@ -380,6 +393,58 @@ impl NativeRoutes {
         }
     }
 
+    #[cfg(unix)]
+    async fn select_http_service(
+        &self, owner: i64, tenant: &str, source: Option<(&NodeId, &str)>,
+        id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>,
+    ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
+        let (config, _) = load_config(self, owner).await?;
+        let exports: Vec<NetworkServiceExport> =
+            registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
+        let candidates = exports.into_iter().filter(|export| {
+            !failed.contains(&export.provider_node_id)
+                && HttpService::from_export(export).is_some_and(|service| service.id() == id)
+                && source.is_none_or(|(node, _)| {
+                    export.allows_consumer(node) && (shared_export || export.provider_node_id != *node)
+                })
+        }).collect();
+        let Some((mut inventory, mut bindings)) = self.egress_provider_inventory(owner, tenant, source, candidates).await? else {
+            return Ok(None);
+        };
+        bindings.retain(|_, (binding, _)| {
+            self.desktop_commands.public_web_stream_available(binding)
+                && self.desktop_commands.web_feature_available(binding, http_service::FEATURE)
+        });
+        inventory.network_exports.retain(|export| bindings.contains_key(&export.provider_node_id));
+        let consumer = source.map_or(&inventory.home.node_id, |(node, _)| node);
+        let now = now_millis() as f64 / 1000.0;
+        let Some((node, service)) = http_service::place_http_service(&inventory, consumer, id, shared_export, now) else {
+            return Ok(None);
+        };
+        Ok(bindings.remove(&node).map(|(_, credential)| {
+            let link = crate::routes::desktop_workspace::Link {
+                owner, tenant: tenant.into(), node: node.to_string(), credential,
+            };
+            (node, service, link)
+        }))
+    }
+
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn resolve_command_http(
+    config: &Map<String, Value>, consumer: &NodeId,
+    ids: &BTreeSet<ServiceId>,
+) -> std::io::Result<BTreeSet<ServiceId>> {
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let exports = registered::config_list(config, "network_exports")
+        .map_err(|_| std::io::Error::other("Command service permissions are unavailable."))?;
+    let home = NodeId::parse("home").expect("stable Home identity");
+    tofu_resource_fabric::command_services::CommandServices::approved_http(
+        ids, &exports, &home, consumer, now_millis() as f64 / 1000.0,
+    )
 }
 
 fn project_live_node(id: &NodeId, tiers: BTreeSet<String>) -> inventory::NativeNodeProjection {
@@ -452,7 +517,7 @@ pub(in crate::routes::devices) async fn peer_public_page(
         if !prefers_stream {
             return v4_bad_request(method, "Named HTTP services require a streaming response.", path, request_id);
         }
-        return match routes.open_http_service_for(owner, &tenant, source, &id).await {
+        return match routes.open_http_service_for(owner, &tenant, source, &id, request.shared_export).await {
             Ok(Some(body)) => web_stream_response(body),
             Ok(None) => v4_not_found(method, "No authorized paired node can read this HTTP service.", path, request_id),
             Err(error) => storage(&error),

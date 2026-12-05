@@ -23,6 +23,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS;
 
 pub(super) mod decomposition;
 mod evidence;
@@ -32,7 +33,6 @@ const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const DISPATCH_LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 const DISPATCH_STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
 const DISPATCH_CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
-const DISPATCH_HISTORY_PAGE_ROWS: i64 = 64;
 const CAS_ATTEMPTS: usize = 8;
 const MAX_ITEMS: usize = 128;
 const LIST_PAGE: usize = 1000;
@@ -1452,13 +1452,15 @@ async fn load_newest_dispatch_rows(
         list_payload.insert("after_key".to_owned(), Value::String(String::new()));
         list_payload.insert(
             "limit".to_owned(),
-            Value::from(DISPATCH_HISTORY_PAGE_ROWS + 1),
+            Value::from(HISTORY_PAGE_ROWS),
         );
         let page_raw = store.query("project.dispatch.list", list_payload).await?;
-        let entries = page_raw.as_array().cloned().unwrap_or_default();
-        let take = entries.len().min(DISPATCH_HISTORY_PAGE_ROWS as usize);
-        let mut rows = Vec::with_capacity(take);
-        for entry in entries.into_iter().take(take) {
+        let entries = page_raw.as_array().filter(|rows| rows.len() <= HISTORY_PAGE_ROWS)
+            .ok_or_else(|| RouteStorageError::new(
+                "database_integrity", "Invalid newest dispatch page", false, None, None,
+            ))?;
+        let mut rows = Vec::with_capacity(entries.len());
+        for entry in entries {
             let Some(aid) = entry
                 .get("value")
                 .and_then(Value::as_object)
@@ -1519,7 +1521,7 @@ async fn load_newest_dispatch_rows(
     };
     let skip = assignments
         .len()
-        .saturating_sub(DISPATCH_HISTORY_PAGE_ROWS as usize);
+        .saturating_sub(HISTORY_PAGE_ROWS);
     Ok(assignments
         .iter()
         .skip(skip)
@@ -1550,6 +1552,7 @@ async fn handle_linkable_requests(
             "namespace".to_owned(),
             Value::String(COORDINATION_NAMESPACE.to_owned()),
         );
+        list_payload.insert("user_id".to_owned(), Value::from(owner));
         list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
         list_payload.insert("after_key".to_owned(), Value::String(after.clone()));
         list_payload.insert("limit".to_owned(), Value::from(LIST_PAGE as i64));
@@ -1579,15 +1582,10 @@ async fn handle_linkable_requests(
             return v4_storage_problem(method, &err, path, request_id, false);
         }
         for row in rows {
-            let Some(key) = row.get("key").and_then(Value::as_str) else {
-                continue;
-            };
-            let Some(val) = row.get("value").and_then(Value::as_object) else {
-                continue;
-            };
+            let key = row.get("key").and_then(Value::as_str).unwrap_or_default();
             if !key.starts_with(&prefix)
                 || (!after.is_empty() && key <= after.as_str())
-                || val.get("user_id").and_then(Value::as_i64) != Some(owner)
+                || row["value"]["user_id"].as_i64() != Some(owner)
             {
                 let err = RouteStorageError::new(
                     "database_integrity",
@@ -1599,6 +1597,7 @@ async fn handle_linkable_requests(
                 return v4_storage_problem(method, &err, path, request_id, false);
             }
             after = key.to_owned();
+            let val = &row["value"];
             let Some(project) = val.get("projectPath").and_then(Value::as_str) else {
                 continue;
             };
@@ -1617,9 +1616,17 @@ async fn handle_linkable_requests(
             let mut conv_payload = Map::new();
             conv_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
             conv_payload.insert("user_id".to_owned(), Value::from(owner));
-            let Ok(Value::Object(conv)) = routes.query("conversation.get", conv_payload).await
-            else {
-                continue;
+            let conv = match routes.query("conversation.get", conv_payload).await {
+                Ok(Value::Object(conv)) => conv,
+                Ok(Value::Null) => continue,
+                Err(error) if error.code == "database_not_found" => continue,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+                Ok(_) => {
+                    let error = RouteStorageError::new(
+                        "database_integrity", "Invalid Coordinator snapshot", false, None, None,
+                    );
+                    return v4_storage_problem(method, &error, path, request_id, false);
+                }
             };
             let settings = conv.get("settings").and_then(Value::as_object).or_else(|| {
                 conv.get("metadata")
@@ -1653,8 +1660,9 @@ async fn handle_linkable_requests(
 
     let mut requests: Vec<Value> = Vec::new();
     for (project, coordinator_id) in bound_projects {
-        let Ok(rows) = load_newest_dispatch_rows(routes.route_store(), owner, &project).await else {
-            continue;
+        let rows = match load_newest_dispatch_rows(routes.route_store(), owner, &project).await {
+            Ok(rows) => rows,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
         let mut groups: HashMap<String, ReqGroup> = HashMap::new();
         for row in rows {

@@ -1196,15 +1196,23 @@ fn verify_legacy_published_resume(sqlite: bool) {
             .unwrap();
     storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let command = |operation, payload: Value, id| {
-        storage
-            .command(operation, payload.as_object(), Some(id), None)
-            .unwrap()
+        if let Some(sidecar) = &sql {
+            sidecar.seed(operation, payload, id)
+        } else {
+            storage
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap()
+        }
     };
     let lookup = |namespace, key: &str| {
         let payload = json!({"namespace":namespace,"key":key});
-        storage
-            .query("record.get", payload.as_object(), None, None)
-            .unwrap()
+        if let Some(sidecar) = &sql {
+            sidecar.query_fixture("record.get", payload)
+        } else {
+            storage
+                .query("record.get", payload.as_object(), None, None)
+                .unwrap()
+        }
     };
 
     let task = "legacy_published_research";

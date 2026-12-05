@@ -1484,8 +1484,11 @@ Swarm sessions and background commands live in the process that runs their
 conversation, which in the split deployment is the resident execution host,
 not the API process that serves these routes. The snapshot is therefore the
 union of the API's own view and the execution host's, read through the private
-execution control (`lib/tasks_pkg/command_control_runtime.py`,
-`contracts/command_control_v1.json`); swarm status, abort and agent stop reach
+Rust `background_activity` command control operation
+(`contracts/command_control_v1.json`). The API reads its in-process commands
+and the resident snapshot, retaining one command per ID. The command handoff
+captures the conversation identity from the owned Turn so activity stays
+attached after the Turn settles. Swarm status, abort and agent stop reach
 the session the same way, the local process first. When the execution host
 does not confirm, each of these routes answers 503: an unconfirmed view is
 never reported as empty, a live swarm never as unknown, and a control never as

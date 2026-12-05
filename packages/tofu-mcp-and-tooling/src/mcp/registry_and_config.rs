@@ -33,7 +33,20 @@ pub fn op_builtin_catalog(payload: &Value) -> RpcResult<Value> {
         .and_then(Value::as_str)
         .unwrap_or("");
     let mut entries: Vec<Value> = serde_json::from_str(CATALOG_JSON).unwrap_or_default();
-    if !github_batch_path.is_empty() {
+    if github_batch_path.is_empty() {
+        // The external batch tool is not bundled or published; without an
+        // owner-supplied path its launch argument is unresolvable, so do not
+        // offer a catalog card that can only fail.
+        entries.retain(|entry| {
+            !entry
+                .get("args")
+                .and_then(Value::as_array)
+                .is_some_and(|args| {
+                    args.iter()
+                        .any(|arg| arg.as_str() == Some("__GITHUB_BATCH_PATH__"))
+                })
+        });
+    } else {
         for entry in &mut entries {
             if let Some(args) = entry.get_mut("args").and_then(Value::as_array_mut) {
                 for arg in args.iter_mut() {
@@ -284,18 +297,43 @@ struct MigrationRule {
     new_args: &'static [&'static str],
 }
 
+/// The maintained upstream Overleaf server. The repository-local Python
+/// wrapper that added paper-build MCP tools was retired with the Python tree;
+/// `tofu-paper` keeps the host-side selection, capability and chunk ops.
+const OVERLEAF_LAUNCH_ARGS: &[&str] = &[
+    "--exclude-newer-package",
+    "overleaf-mcp-plus=false",
+    "--from",
+    "overleaf-mcp-plus[compile]==0.3.2",
+    "overleaf-mcp",
+];
+
 const OVERLEAF_RULES: &[MigrationRule] = &[
+    // Configs created by an earlier migration point at the retired local
+    // wrapper; repair those before matching the upstream launch shapes.
+    MigrationRule {
+        match_command: "tofu-overleaf-mcp",
+        match_args: None,
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
+    },
+    MigrationRule {
+        match_command: "tofu-overleaf-mcp",
+        match_args: Some(&[]),
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
+    },
     MigrationRule {
         match_command: "overleaf-mcp",
         match_args: None,
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "overleaf-mcp",
         match_args: Some(&[]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
@@ -306,14 +344,14 @@ const OVERLEAF_RULES: &[MigrationRule] = &[
             "mcp<2",
             "overleaf-mcp",
         ]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
         match_args: Some(&["--from", "overleaf-mcp-plus[compile]", "overleaf-mcp"]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
@@ -322,8 +360,8 @@ const OVERLEAF_RULES: &[MigrationRule] = &[
             "overleaf-mcp-plus[compile]>=0.1.3",
             "overleaf-mcp",
         ]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
@@ -332,8 +370,8 @@ const OVERLEAF_RULES: &[MigrationRule] = &[
             "overleaf-mcp-plus[compile]==0.3.0",
             "overleaf-mcp",
         ]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
@@ -344,8 +382,8 @@ const OVERLEAF_RULES: &[MigrationRule] = &[
             "overleaf-mcp-plus[compile]==0.3.0",
             "overleaf-mcp",
         ]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
@@ -356,8 +394,8 @@ const OVERLEAF_RULES: &[MigrationRule] = &[
             "overleaf-mcp-plus[compile]==0.3.1",
             "overleaf-mcp",
         ]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
     MigrationRule {
         match_command: "uvx",
@@ -366,8 +404,8 @@ const OVERLEAF_RULES: &[MigrationRule] = &[
             "overleaf-mcp-plus[compile]==0.3.1",
             "overleaf-mcp",
         ]),
-        new_command: "tofu-overleaf-mcp",
-        new_args: &[],
+        new_command: "uvx",
+        new_args: OVERLEAF_LAUNCH_ARGS,
     },
 ];
 

@@ -20,6 +20,7 @@ use crate::{Cancellation, StorageError, StorageResult};
 
 const COMPACTION_RESPONSE_NAMESPACE: &str = "conversation.manual_compaction.response.v1";
 const COMPACTION_REQUEST_PREFIX: &str = "manual-compact-";
+const SCHEDULED_COMPACTION_NAMESPACE: &str = "conversation.working_view_compaction.v1";
 
 fn wire_contract() -> &'static (String, usize) {
     static CONTRACT: OnceLock<(String, usize)> = OnceLock::new();
@@ -450,6 +451,36 @@ fn project_mailbox_transport(
             valid.then_some("command")
         }
         _ => None,
+    }
+}
+
+fn scheduled_compaction_kind(owner: u64, operation: &str, payload: &Map<String, Value>) -> Option<&'static str> {
+    let conversation = payload.get("conversation_id")?.as_str()?;
+    if conversation.is_empty()
+        || conversation.chars().count() > 256
+        || payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("key")?.as_str()? != format!("{owner}:{:x}", Sha256::digest(conversation.as_bytes()))
+    {
+        return None;
+    }
+    if operation == "record.get" {
+        return Some("query");
+    }
+    let version = payload.get("expected_version")?.as_u64()?;
+    let marker = match operation {
+        "record.put" if version == 0 => payload.get("value")?.as_object()?,
+        "record.delete" if version > 0 => payload.get("expected_value")?.as_object()?,
+        _ => return None,
+    };
+    let request = marker.get("requestId")?.as_str()?;
+    if marker.get("owner").and_then(Value::as_u64) == Some(owner)
+        && marker.get("conversationId").and_then(Value::as_str) == Some(conversation)
+        && (1..=128).contains(&request.len())
+        && request.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Some("command")
+    } else {
+        None
     }
 }
 
@@ -1368,8 +1399,20 @@ impl SessionTransport for SqlSession {
                 "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
                 _ => false,
             };
+        let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
+            && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
+        {
+            let Some(kind) = scheduled_compaction_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Scheduled compaction record escaped the configured owner"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
         let kind = if automation_kind.is_some() {
             automation_kind
+        } else if scheduled_compaction.is_some() {
+            scheduled_compaction
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || account_patch.is_some() {
@@ -1494,7 +1537,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1530,6 +1573,7 @@ impl SessionTransport for SqlSession {
             || ((paper_library_read(operation) || paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && scheduled_compaction.is_none()
                 && automation_kind.is_none()
                 && mailbox_transport.is_none()
                 && device_wait_kind.is_none()

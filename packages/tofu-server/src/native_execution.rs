@@ -1928,7 +1928,10 @@ mod tests {
         use http_body_util::BodyExt;
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, http::header::HeaderValue::from_static("application/json"));
-        for _ in 0..400 {
+        // This canary launches the installed compiler and waits for durable
+        // settlement, including a cold toolchain and filesystem reads.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
             let response = routes
                 .handle(
                     &Method::GET,
@@ -1941,14 +1944,19 @@ mod tests {
                 )
                 .await
                 .expect("status route must be handled");
+            let status = response.status();
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(status, http::StatusCode::OK, "paper task {task_id}: {body}");
             if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
                 return body["data"].clone();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "paper task {task_id} did not settle: {body}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        panic!("paper task {task_id} did not settle");
     }
 
     struct RejectingLauncher;

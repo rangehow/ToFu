@@ -13,7 +13,9 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report;
 use tofu_db::router_report_notice;
-use tofu_db::live_guidance::{SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE};
+use tofu_db::live_guidance::{
+    SQLITE_COORDINATOR_CAPABILITY, SQLITE_COORDINATOR_SCOPE, SQLITE_MANAGED_CAPABILITY, SQLITE_MANAGED_SCOPE,
+};
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -99,6 +101,7 @@ impl SessionConnector for SqlConnector {
             assignment_publication: false,
             coordinator_report_publication: false,
             coordinator_live_guidance: false,
+            managed_live_guidance: false,
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
@@ -109,7 +112,9 @@ impl SessionConnector for SqlConnector {
             consultation_dispatch: false,
             manual_compaction: false,
             billing_read: false,
+            wallet_ledger_read: false,
             admin_user_read: false,
+            admin_user_directory: false,
             admin_user_patch: false,
             desktop_pairing: false,
             desktop_device_waits: false,
@@ -171,6 +176,8 @@ impl SessionConnector for SqlConnector {
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
         session.coordinator_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
             && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
+        session.managed_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
+            && health[SQLITE_MANAGED_CAPABILITY] == 1;
         session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
@@ -189,7 +196,11 @@ impl SessionConnector for SqlConnector {
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
+        session.wallet_ledger_read = self.backend == "sqlite"
+            && health[tofu_db::account_read::WALLET_LEDGER_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_directory = self.backend == "sqlite"
+            && health[tofu_db::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.manual_compaction =
@@ -250,6 +261,7 @@ struct SqlSession {
     assignment_publication: bool,
     coordinator_report_publication: bool,
     coordinator_live_guidance: bool,
+    managed_live_guidance: bool,
     router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
@@ -260,7 +272,9 @@ struct SqlSession {
     consultation_dispatch: bool,
     manual_compaction: bool,
     billing_read: bool,
+    wallet_ledger_read: bool,
     admin_user_read: bool,
+    admin_user_directory: bool,
     admin_user_patch: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
@@ -473,7 +487,7 @@ fn coordinator_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> b
         })
 }
 
-fn coordinator_live_guidance(owner: u64, payload: &Map<String, Value>) -> bool {
+fn attended_live_guidance(owner: u64, payload: &Map<String, Value>) -> bool {
     let Some(answer) = payload.get("human_guidance_answer").and_then(Value::as_object) else {
         return false;
     };
@@ -1089,18 +1103,24 @@ impl SessionTransport for SqlSession {
             None
         };
         use tofu_db::account_read::{
-            AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
-            PAYMENT_LIST, REDEEM_CODE_LIST,
+            AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
+            LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
         };
         let billing_read = matches!(operation, PAYMENT_LIST | REDEEM_CODE_LIST);
-        let admin_user_read = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
-        let scoped_read = billing_read || admin_user_read;
-        let account_selector_read = operation == PAYMENT_LIST || admin_user_read;
+        let admin_user_directory = operation == ADMIN_USER_LIST;
+        let admin_user_detail = operation == ADMIN_USER_GET && payload.contains_key(ADMIN_USER_SCOPE_FIELD);
+        let admin_user_read = admin_user_detail || admin_user_directory;
+        let wallet_ledger_read = matches!(operation, WALLET_GET | LEDGER_LIST)
+            && payload.contains_key(BILLING_SCOPE_FIELD);
+        let scoped_read = billing_read || wallet_ledger_read || admin_user_read;
+        let account_selector_read = operation == PAYMENT_LIST || wallet_ledger_read || admin_user_detail;
         if scoped_read {
             let (available, scope_field) = if admin_user_read {
-                (self.admin_user_read, ADMIN_USER_SCOPE_FIELD)
+                let available = if admin_user_directory { self.admin_user_directory } else { self.admin_user_read };
+                (available, ADMIN_USER_SCOPE_FIELD)
             } else {
-                (self.billing_read, BILLING_SCOPE_FIELD)
+                let available = if wallet_ledger_read { self.wallet_ledger_read } else { self.billing_read };
+                (available, BILLING_SCOPE_FIELD)
             };
             if !available {
                 return Ok(refusal("database_unsupported", "SQL Sidecar account read is unavailable"));
@@ -1111,14 +1131,17 @@ impl SessionTransport for SqlSession {
                 scope.owner_user_id == self.owner && scope.permits(operation)
             });
             let allowed_fields: &[&str] = match operation {
+                WALLET_GET => &["user_id", BILLING_SCOPE_FIELD],
+                LEDGER_LIST => &["user_id", "limit", "offset", "kinds", BILLING_SCOPE_FIELD],
                 PAYMENT_LIST => &["user_id", "provider", "status", "limit", "offset", BILLING_SCOPE_FIELD],
                 REDEEM_CODE_LIST => &["user_id", "batch", "status", "limit", "offset", BILLING_SCOPE_FIELD],
+                ADMIN_USER_LIST => &["user_id", "limit", "offset", "status", ADMIN_USER_SCOPE_FIELD],
                 _ => &["user_id", ADMIN_USER_SCOPE_FIELD],
             };
             let valid_selector = if account_selector_read {
                 payload.get("user_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
             } else {
-                // StorageV2Client supplies the configured numeric owner for redemption codes.
+                // Directory and redemption reads carry the configured numeric requester.
                 payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             };
             if !valid_scope || !valid_selector || !payload.keys().all(|key| allowed_fields.contains(&key.as_str())) {
@@ -1699,8 +1722,13 @@ impl SessionTransport for SqlSession {
                 "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
                 _ => false,
             };
-        let live_guidance = operation == "turn.projection.update" && self.coordinator_live_guidance
-            && coordinator_live_guidance(self.owner, payload);
+        let live_guidance = (operation == "turn.projection.update"
+            && attended_live_guidance(self.owner, payload))
+            .then(|| match (self.managed_live_guidance, self.coordinator_live_guidance) {
+                (true, _) => Some(SQLITE_MANAGED_SCOPE),
+                (false, true) => Some(SQLITE_COORDINATOR_SCOPE),
+                _ => None,
+            }).flatten();
         let coordinator_report_publication = operation == coordinator_report::PUBLISH_OPERATION;
         if coordinator_report_publication {
             if !self.coordinator_report_publication {
@@ -1759,7 +1787,7 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_patch.is_some() || report_read_update || report_link_create || live_guidance {
+            || account_patch.is_some() || report_read_update || report_link_create || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
@@ -1893,7 +1921,7 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation kind mismatch",
             ));
         }
-        let wallet = !admin_user_read && matches!(
+        let wallet = !scoped_read && matches!(
             operation,
             "tenant.user.get"
                 | "billing.wallet.get"
@@ -2015,8 +2043,8 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
-        if live_guidance {
-            body.insert(SQLITE_COORDINATOR_SCOPE.into(), Value::Bool(true));
+        if let Some(scope) = live_guidance {
+            body.insert(scope.into(), Value::Bool(true));
         }
         if automation_kind.is_some() {
             body.remove(automation::TENANT_PROOF);

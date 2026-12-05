@@ -26,11 +26,25 @@ approval bound to this actor and invocation. Each successful `apply` advances at
 most one stage. `status` observes provider state and reconciles lost write
 receipts by exact operation and resource identity. It never repeats a provider write.
 
+## MCP
+
+An embedding passes its trusted `mcp::McpBinding` to `mcp::serve_stdio`.
+The binding shares the SDK's actor, repository, provider resolvers and exact
+approval policy. MCP exposes the tool families with configured resolvers.
+The connection joins in-flight calls before running the binding's cleanup.
+
+## Docker
+
+Use `docker::DockerProvider` with `docker::DockerCli` to select an explicit
+local Docker socket. The embedding supplies the native process worker,
+cancellation and the shared network readiness port. The provider checks the
+approved build context and verifies owner and operation labels on readback.
+
 ## Linux batch execution
 
-`tofu-job-runner` reads job-runner v1 or v2 input from standard input. It
-executes the specified argv with the shared Rust process supervisor, waits for
-the job's descendants to exit, and returns a typed exit and output receipt.
+`tofu-job-runner SPEC.json [--workdir DIRECTORY]` reads a job specification file.
+It executes the specified argv with the shared Rust process supervisor, waits
+for the job's descendants to exit and prints a typed exit and output receipt.
 Embeddings use `jobs::JobService` with an owned `JobProviders` resolver to
 plan, submit, inspect, reconcile and cancel batch jobs. On Linux, `collect`
 streams successful job outputs into the actor's project after sealing them
@@ -46,5 +60,4 @@ ownership and approved job limits.
 Run the SDK, storage and runner suites with the existing
 `make test-environment-runner` target. The
 [migration ledger](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json)
-records the status of the retired Docker/private providers and
-MCP launcher.
+records the status of private provider adapters and Tofu host tooling.

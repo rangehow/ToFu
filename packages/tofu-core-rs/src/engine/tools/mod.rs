@@ -120,6 +120,7 @@ pub struct ProductionToolPort {
     #[cfg(target_os = "linux")]
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
+    managed_owner_guidance: bool,
     coordinator_report: Option<coordinator_report::Binding>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
@@ -178,6 +179,7 @@ impl ProductionToolPort {
             #[cfg(target_os = "linux")]
             swarm_sessions: None,
             guidance_turn_id: None,
+            managed_owner_guidance: false,
             coordinator_report: None,
             device_wait: None,
             timer_creation: None,

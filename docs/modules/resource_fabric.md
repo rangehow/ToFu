@@ -214,8 +214,13 @@ approved route with unknown or stale evidence. The node checks its local
 declaration or current pairing's delegation before reading the page with
 its outbound route. A serving node reporting a DNS or
 TCP connection failure lets Home select another currently authorized node
-for the same URL. Home attempts each provider at most once per read. Older
-nodes return a generic failure, which ends placement.
+for the same URL. Home also changes providers if the previous node goes
+offline before its poll claims the queued read. It uses the existing desktop
+liveness window and withdraws the command under the same lock used to
+deliver it. If the delivery deadline expires, the same withdrawal can
+prove that the command was never claimed. Home attempts each provider at
+most once per read. A claimed command without a definitive connection
+failure receipt ends placement.
 
 Public reads use credential-free HTTP(S) GET requests. Eligible URLs contain
 no query, fragment, or credentials. A page share covers one canonical URL.
@@ -392,8 +397,8 @@ advertising fresh reachable evidence for the precise ID and URL. The node
 checks its current local offer again before dispatch. The relay makes one
 HTTP GET using the provider's outbound policy. It sends no caller headers,
 request body, query, or credentials and follows no redirects. The stream
-uses the same credential-bound transfer and terminal receipt as public
-downloads. This path requires a personal Linux Home with a POSIX provider
+uses the same credential-bound transfer, provider withdrawal before pickup,
+and terminal receipt as public downloads. This path requires a personal Linux Home with a POSIX provider
 that supports the named service feature. The review can replace the approved
 endpoint and providers for the same ID without changing callers' address.
 Revoke it by ID in chat, or withdraw the exact node offer with
@@ -904,7 +909,7 @@ compact JSON bytes to the saved request when it selects a node and protocol.
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
 
-### Reading node observations in chat
+### Reading node observations
 
 **Problem.** Registered resources could be found by name or address, but a
 conversation still needed separate calls or shell probes to inspect the
@@ -915,6 +920,16 @@ Use a registered node ID or name, or a workspace name, ID, or binding
 address to follow its current node. Omit the selector for the cluster view.
 Request any combination of `compute`, `storage`, `runtime`, and `network`
 to keep the response to the evidence needed for the task.
+
+The resource center opens the same view for a registered workspace binding,
+an accelerator’s node, or a node in Topology. Reading the inventory or
+expanding an entry does not sample hardware. Selecting **View observations**
+calls the owner-scoped GET `/api/v4/resources/observations` with one
+`node` or `workspace` selector. The view displays the resolved node,
+connection state, report time, and staleness independently. Workspaces with
+several bindings let the user inspect each exact address. Available storage
+is labeled with its volume or node scope. The view closes and cancels its
+browser request when the user leaves the resource center.
 
 Paired and SSH nodes return Home's latest accepted reports with their
 sample time, source, freshness, and separate connection state. Home

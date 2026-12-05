@@ -4,8 +4,8 @@ Problem: simulation, backtest and advanced risk reports independently computed
 maximum drawdown. Backtest and risk reporting also repeated adjacent returns
 and sample variance, despite having different surrounding policies.
 
-Decision: `tofu_trading/performance_metrics.py` owns the identical arithmetic.
-This standard-library-only leaf has explicit input series, no I/O, no retained
+Decision: Rust `src/metrics.rs` owns the shared arithmetic for the native plugin.
+This leaf has explicit input series, no I/O, no retained
 state and no mutation. Existing report entry points retain admission, rates,
 annualization, downstream metrics, rounding and output shapes.
 
@@ -35,7 +35,7 @@ report engine would hide distinct policies behind unrelated switches. Supplying
 configured capital to drawdown would introduce an unobserved peak. Persistent
 caching could hide changed histories. None is needed for shared arithmetic.
 
-Verification starts with `tests/test_performance_metric_policies.py`, then the
-quantitative parity, fee, simulation and full plugin suites. Frozen-source
-comparisons cover full payloads, warnings, errors and unchanged inputs; timings
-cover complete report calls, not just the helper.
+The native suite exercises first-occurrence tie handling, sample moments,
+nonpositive previous equity and invalid input. Run `make test-trading`.
+The remaining report entry-point and rendering cases are tracked in the
+retired-test coverage ledger.

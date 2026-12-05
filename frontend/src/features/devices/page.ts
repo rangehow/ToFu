@@ -2,9 +2,8 @@
  * owner), the fleet grouped by kind with plain-language capability sentences, and the topology explainer.
  * Detail and onboarding open as a drawer and a wizard over the list.
  *
- * Everything shown is the shared store's projection; the page never fetches by itself, so it updates exactly
- * when the Home reports a change or the push channel reconnects. Stable control keys let focus survive
- * an update. Entry point: mountDevicesPage. Dependencies: the devices store, ui kit, i18n.
+ * Inventory follows the shared store. Scoped observation reads happen on demand and are canceled when
+ * their dialog closes. Stable control keys let focus survive an update. Entry point: mountDevicesPage. Dependencies: the devices store, ui kit, i18n.
  */
 import { t } from '../../i18n';
 import {
@@ -22,6 +21,7 @@ import {
 } from './model';
 import { renderTopology } from './topology';
 import { renderResourceCatalog, type ResourceCatalogSelection, type ResourceCatalogState } from './resource_catalog';
+import { openResourceObservations, type OpenResourceObservations } from './resource_observations';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
 
@@ -156,6 +156,18 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     (target ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
   };
 
+  let closeObservations: (() => void) | undefined;
+  const loadObservations = store.client.resourceObservations;
+  const observe: OpenResourceObservations | undefined = loadObservations && ((scope, focusKey) => {
+    closeObservations?.();
+    const close = openResourceObservations(loadObservations, scope, () => {
+      if (closeObservations !== close) return;
+      closeObservations = undefined;
+      if (!disposed) focus(focusKey);
+    });
+    closeObservations = close;
+  });
+
   const prepareReview = async (request: DiscoveredResourceReview, focusKey: string) => {
     const prepare = ports.prepareResourceReview;
     if (disposed || catalogState.reviewing || !prepare) return;
@@ -196,7 +208,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     const center = fabric?.resource_center;
     const ask = ports.askResources;
     if (fabric?.available && center && ask) {
-      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange);
+      const panel = renderFabricPanel(fabric, store, fabricState, () => render(store.snapshot()), ports.openResourceChange, observe);
       if (panel) advanced.append(panel);
       connections.append(pair, ...banners(snapshot), fleetSection(snapshot));
       const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
@@ -206,7 +218,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
         ? (request: DiscoveredResourceReview, key: string) => void prepareReview(request, key)
         : undefined;
       page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
-        renderResourceCatalog(center, catalogState, ask, review), connections, advanced);
+        renderResourceCatalog(center, catalogState, ask, review, observe), connections, advanced);
       if (focusKey) {
         focus(focusKey);
         const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
@@ -548,6 +560,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     focus,
     dispose() {
       disposed = true;
+      closeObservations?.();
       closeFilter?.();
       unsubscribe();
       unsubscribeRelay();

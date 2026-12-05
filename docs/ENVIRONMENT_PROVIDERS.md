@@ -23,7 +23,8 @@ so receipt replay cannot make two independent claims succeed. Storage refuses
 an exact checkpoint whose contents require credential redaction, preserving the
 plan and admission seals. `MemoryRepository` covers transient embeddings.
 
-The Linux `tofu-job-runner` executes job-runner v1 and v2 contracts. Run
+The Linux `tofu-job-runner SPEC.json [--workdir DIRECTORY]` executes a job
+specification file through the shared process supervisor. Run
 `make test-environment-runner` for the native SDK, both storage authorities and
 process supervision receipts. An owned `jobs::JobProviders` resolver supplies
 `JobService` with provider admission, submission, status, reconciliation,
@@ -34,6 +35,19 @@ and only explicit cancellation progress can obtain a provider write claim.
 Linux collection requires a proven zero exit and seals all declared files
 under the approved aggregate byte limit before publishing the complete
 directory into the actor's project.
+
+Native deployments can embed `mcp::serve_stdio` with an explicit
+`mcp::McpBinding`. Tool schemas and plan validation are shared with the SDK.
+The connection exposes the configured environment and compute tool families.
+Writes require the binding's exact-argument approval callback. Connection
+shutdown drains any provider calls already in progress before cleanup.
+
+The Linux reference `docker::DockerProvider` drives the configured local
+daemon through the shared process worker. It creates the Dockerfile beside
+the verified context so the generated recipe does not change the approved
+context bytes. Reconciliation reads the resource's existing owner and
+operation labels after a lost response. A service workspace reaches ready
+after the deployment's network port verifies the published loopback endpoint.
 
 The following historical deployment and compute
 sections preserve the behavior contract for adapters still in the migration

@@ -14,6 +14,8 @@ mod workspace_file;
 #[cfg(target_os = "linux")]
 mod workspace_remote_write;
 mod workspace_lease;
+#[cfg(target_os = "linux")]
+mod placement;
 
 use super::{
     ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,

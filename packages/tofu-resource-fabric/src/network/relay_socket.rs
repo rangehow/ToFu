@@ -1,6 +1,7 @@
 //! Framing for the private Home resource connection.
 
 use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, MAX_REPLY_BYTES};
+use crate::placement_advice::AdviceRequest;
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
@@ -18,6 +19,7 @@ pub const WORKSPACE_EXEC_STOP: u8 = 1;
 pub const PUBLIC_STREAM_FRAME: u8 = 2;
 pub const WORKSPACE_UPLOAD_FRAME: u8 = 3;
 pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
+pub const PLACEMENT_FRAME: u8 = 5;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -186,6 +188,23 @@ pub fn request_workspace_read(
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
+}
+
+/// Ask the same authenticated Home that admits workspace commands for placement advice.
+pub fn request_placement(
+    mut stream: UnixStream,
+    owner: u64,
+    request: &AdviceRequest,
+) -> io::Result<crate::error::Result<serde_json::Value>> {
+    let mut payload = vec![PLACEMENT_FRAME];
+    serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
+    send(&mut stream, owner, &payload)?;
+    let mut reply = Vec::new();
+    stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut reply)?;
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&reply).map_err(io::Error::other)
 }
 
 pub fn request_workspace_exec(

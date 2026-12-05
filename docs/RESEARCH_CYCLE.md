@@ -176,6 +176,12 @@ Read `GET /api/v4/research/workspace?direction=...&history_cursor=0`, then use
 workspace revision and page hash; run IDs are scoped to that page. Cursors must
 match reachable page boundaries, so orphan or foreign-owner pages are excluded.
 
+The Rust workspace read returns the acknowledged revision and normalized
+readiness on SQLite and TofuDB. It verifies the observation head and scoped
+receipt-page heads before returning them. A workspace with a live receipt
+progress pointer requires its index verifier and returns a typed unavailable
+response until that verifier is connected.
+
 Alternatives: raising the document ceiling was rejected because it couples
 history to model context and resident memory; scanning all history on each save
 was rejected because cost grows with lifetime. Selecting only the working window

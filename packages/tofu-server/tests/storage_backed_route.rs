@@ -84,6 +84,8 @@ mod timer_sqlite;
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]
 mod scheduler_creator_view;
+#[path = "support/research_workspace_history.rs"]
+mod research_workspace_history;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

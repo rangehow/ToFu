@@ -16,11 +16,13 @@
 //! `tofu-xtask retired-tests [--git]` verifies the deleted-Python-test
 //! coverage ledger and, with `--git`, recomputes its owner inventory from the
 //! boundary commit.
+//! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 
 mod api_v1;
 mod events;
 mod json;
 mod names;
+mod native_proof;
 mod output;
 mod python;
 mod retired_tests;
@@ -64,8 +66,7 @@ fn contract_outputs(root: &Path) -> Result<Vec<Output>, String> {
     Ok(outputs)
 }
 
-fn parse_args() -> Result<(Command, PathBuf), String> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
+fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
     let mut check = false;
     let mut git = false;
     let mut root: Option<PathBuf> = None;
@@ -96,7 +97,7 @@ fn parse_args() -> Result<(Command, PathBuf), String> {
         }
         _ => {
             return Err(
-                "usage: tofu-xtask contracts [--check] | retired-tests [--git] [--root DIR]".into(),
+                "usage: tofu-xtask contracts [--check] | retired-tests [--git] [--root DIR] | native-proof <engine-wire|sql-wire>".into(),
             )
         }
     };
@@ -105,7 +106,14 @@ fn parse_args() -> Result<(Command, PathBuf), String> {
 }
 
 fn run() -> Result<ExitCode, String> {
-    let (command, root) = parse_args()?;
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|arg| arg == "native-proof") {
+        return native_proof::run(
+            &args[1..],
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."),
+        );
+    }
+    let (command, root) = parse_args(&args)?;
     let check = match command {
         Command::RetiredTests { git } => {
             return match retired_tests::verify(&root, git) {

@@ -940,7 +940,7 @@ fn change_schema() -> Value {
         "rollback_model_endpoint",
         "deploy_oci_service",
     ];
-    json!({
+    let mut schema = json!({
         "type": "object",
         "properties": {
             "operation": {"type": "string", "enum": operations},
@@ -974,8 +974,6 @@ fn change_schema() -> Value {
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
             "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
             "service_id":{"type":"string","description":"The stable ID of the service to share, revoke, or move. share_named_service also accepts its tofu://service address."},
-            "consumer":{"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."},
-            "grant":{"type":"string","description":"Approval snapshot from extend_named_service_access review_request."},
             "offer":{
                 "type":"object",
                 "description":"In share_named_service, select a node and protocol from discoveries when one service name has several destinations. If that node and protocol still have several endpoints, include the exact selected endpoint.",
@@ -1030,7 +1028,11 @@ fn change_schema() -> Value {
         },
         "required": ["operation"],
         "additionalProperties": false
-    })
+    });
+    let properties = &mut schema["properties"];
+    properties["consumer"] = json!({"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."});
+    properties["grant"] = json!({"type":"string","description":"Approval snapshot from extend_named_service_access review_request."});
+    schema
 }
 
 fn draft_error(message: &str) -> ToolRun {

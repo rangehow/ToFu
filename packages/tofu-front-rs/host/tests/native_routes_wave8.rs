@@ -1448,13 +1448,20 @@ async fn direct_chat_uses_the_wire_model_of_a_free_structured_selection() {
     assert!(stream.contains("Wave8!"), "{stream}");
     assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
 
-    store.model_routing_doc.lock().unwrap().as_mut().unwrap()["offerings"][0]["actual_pricing"]["input"] = json!(1);
-    let refused = routes.handle(
-        &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request,
-        Some(&owner), "direct-paid-structured",
-    ).await.unwrap();
-    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+    for billable_field in ["input", "cache_read"] {
+        {
+            let mut catalog = store.model_routing_doc.lock().unwrap();
+            let price = &mut catalog.as_mut().unwrap()["offerings"][0]["actual_pricing"];
+            price["input"] = json!(0);
+            price[billable_field] = json!(1);
+        }
+        let refused = routes.handle(
+            &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
+            Some(&owner), "direct-paid-structured",
+        ).await.unwrap();
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[tokio::test]

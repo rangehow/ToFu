@@ -2097,44 +2097,41 @@ async fn read_task_event_page(
     }
 
     let mut projected = project_bounded_replay_payload(&replay);
-    if snapshot.is_terminal()
-        && projected
-            .get("caught_up")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        let full_snap = if needs_terminal_payload {
-            let retired_conv =
-                snapshot.status == RECOVERY_RETIRED_STATUS && !snapshot.conv_id.is_empty();
-            let owner = snapshot.user_id;
-            let bounds = (snapshot.retained_count, base_cursor, boundary);
-            let full_owned =
-                match owned_task_replay_record(routes, task_id, owner, true, retired_conv).await {
-                    Ok(Some(res)) => res,
-                    _ => {
-                        return Some(v4_problem(
-                            method,
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "internal_error",
-                            "Internal server error",
-                            "Internal server error",
-                            path,
-                            request_id,
-                        ));
-                    }
-                };
-            let Ok(full_snap) =
-                DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
-            else {
-                return None;
+    let terminal_caught_up = snapshot.is_terminal()
+        && projected.get("caught_up").and_then(Value::as_bool).unwrap_or(false);
+    if terminal_caught_up && !needs_terminal_payload {
+        let enriched = enrich_terminal_replay(&snapshot, &replay);
+        projected = project_bounded_replay_payload(&enriched);
+    }
+    if terminal_caught_up && needs_terminal_payload {
+        let retired_conv =
+            snapshot.status == RECOVERY_RETIRED_STATUS && !snapshot.conv_id.is_empty();
+        let owner = snapshot.user_id;
+        let bounds = (snapshot.retained_count, base_cursor, boundary);
+        let full_owned =
+            match owned_task_replay_record(routes, task_id, owner, true, retired_conv).await {
+                Ok(Some(res)) => res,
+                _ => {
+                    return Some(v4_problem(
+                        method,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal_error",
+                        "Internal server error",
+                        "Internal server error",
+                        path,
+                        request_id,
+                    ));
+                }
             };
-            if retired_conv {
-                apply_turn_projection(routes, full_snap).await
-            } else {
-                full_snap
-            }
+        let Ok(full_snap) =
+            DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
+        else {
+            return None;
+        };
+        let full_snap = if retired_conv {
+            apply_turn_projection(routes, full_snap).await
         } else {
-            snapshot
+            full_snap
         };
         let enriched = enrich_terminal_replay(&full_snap, &replay);
         projected = project_bounded_replay_payload(&enriched);

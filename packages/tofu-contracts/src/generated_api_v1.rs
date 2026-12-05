@@ -20484,6 +20484,13 @@ pub struct DesktopBorrowPublicPageRequest {
     pub node_id: String,
     #[serde(rename = "url")]
     pub url: String,
+    /// Use an authorized public export for an explicit command binding. The requesting node can also serve the request when covered by the approved paired-node audience.
+    #[serde(
+        rename = "shared_export",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub shared_export: Option<bool>,
 }
 
 /// `200` JSON response of `POST /api/desktop/public-page`.

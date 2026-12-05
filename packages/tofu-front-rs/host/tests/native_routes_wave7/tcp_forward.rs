@@ -537,7 +537,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     replacement_server.abort();
 }
 
-async fn fixture_change(
+pub(super) async fn fixture_change(
     address: std::net::SocketAddr,
     owner: &[(&str, &str)],
     body: serde_json::Value,
@@ -556,7 +556,7 @@ async fn fixture_change(
     draft
 }
 
-async fn workspace_placement(
+pub(super) async fn workspace_placement(
     data: &std::path::Path, input: Value,
 ) -> tofu_resource_fabric::error::Result<Value> {
     use tofu_resource_fabric::{network::relay_socket, placement_advice::AdviceRequest};
@@ -568,7 +568,7 @@ async fn workspace_placement(
     }).await.unwrap()
 }
 
-async fn workspace_command(
+pub(super) async fn workspace_command(
     data: &std::path::Path,
     inputs: &Value,
     command: &str,

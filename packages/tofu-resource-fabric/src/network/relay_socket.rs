@@ -20,6 +20,7 @@ pub const PUBLIC_STREAM_FRAME: u8 = 2;
 pub const WORKSPACE_UPLOAD_FRAME: u8 = 3;
 pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
 pub const PLACEMENT_FRAME: u8 = 5;
+pub const COMMAND_WEB_CHECK_FRAME: u8 = 6;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -177,6 +178,27 @@ pub fn validate_command_tcp_ids(service_ids: &[crate::ServiceId]) -> io::Result<
         ));
     }
     Ok(())
+}
+
+pub fn check_command_web(
+    mut control: UnixStream,
+    owner: u64,
+    pages: &std::collections::BTreeSet<&str>,
+) -> io::Result<()> {
+    let mut payload = vec![COMMAND_WEB_CHECK_FRAME];
+    serde_json::to_writer(&mut payload, pages).map_err(io::Error::other)?;
+    send(&mut control, owner, &payload)?;
+    let mut status = [0];
+    control.read_exact(&mut status)?;
+    match status[0] {
+        0 => Ok(()),
+        1 => {
+            let mut message = String::new();
+            control.take(u16::MAX.into()).read_to_string(&mut message)?;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 pub fn request_workspace_file(

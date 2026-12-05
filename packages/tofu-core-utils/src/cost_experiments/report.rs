@@ -3,81 +3,13 @@
 use serde_json::{json, Map, Value};
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
-use crate::experiments::{builtins, contracts, decision, service};
-use crate::server_config::static_document;
+use crate::experiments::{builtins, decision, service};
 
-use super::{aggregate, config, outcome, repository, storage_protocol_error};
+use super::config::{context_cost_spec, normalize_config, shipped_spec};
+use super::{aggregate, outcome, repository, storage_protocol_error};
 
 // Public report row cap from docs/contracts/API_CONTRACT.md.
 const ROW_CAP: usize = 5_000;
-
-fn shipped_spec() -> &'static Value {
-    &static_document()["default_cost_experiment"]["spec"]
-}
-
-fn context_cost_spec(parameters: &Value) -> CoreUtilsResult<Value> {
-    let raw = builtins::build_context_cost_raw_spec(parameters)?;
-    let prepared = contracts::prepare_spec_resolution(&raw)?;
-    // The shipped spec pins the provider fingerprints used in existing outcomes.
-    // Configuration changes allocation and analysis settings, not the providers.
-    let native = shipped_spec();
-    let arms = raw["arms"]
-        .as_array()
-        .ok_or_else(|| CoreUtilsError::value_error("context-cost specification has no arms"))?;
-    let installed = native["arms"]
-        .as_array()
-        .ok_or_else(|| CoreUtilsError::value_error("context-cost providers are unavailable"))?;
-    let resolved_arms = arms
-        .iter()
-        .map(|arm| {
-            let mut resolved = installed
-                .iter()
-                .find(|candidate| {
-                    candidate["id"] == arm["id"]
-                        && candidate["strategy"]["pluginId"] == arm["strategy"]["pluginId"]
-                        && candidate["strategy"]["strategyId"] == arm["strategy"]["strategyId"]
-                        && candidate["strategy"]["pluginVersion"]
-                            == arm["strategy"]["pluginVersion"]
-                })
-                .cloned()
-                .ok_or_else(|| {
-                    CoreUtilsError::value_error("context-cost strategy is unavailable")
-                })?;
-            resolved["allocationBps"] = arm["allocationBps"].clone();
-            resolved["strategy"]["config"] = arm["strategy"]["config"].clone();
-            Ok(resolved)
-        })
-        .collect::<CoreUtilsResult<Vec<_>>>()?;
-    contracts::finalize_spec_resolution(&json!({
-        "prepared": prepared,
-        "resolvedArms": resolved_arms,
-        "resolvedMetrics": native["metrics"],
-        "resolvedAnalyzer": native["analyzer"],
-    }))
-}
-
-fn normalize(raw: &Value) -> CoreUtilsResult<Value> {
-    let parsed = config::op_normalize_config_parse(&json!({"raw": raw}))?;
-    let current = context_cost_spec(&json!({
-        "experiment_id": parsed["experiment_id"],
-        "traffic_percent": parsed["traffic_percent"],
-        "treatment_percent": parsed["treatment_percent"],
-        "minimum_sample_size": parsed["min_sample_size"],
-    }))?;
-    let persisted = if parsed["needs_validate_spec"] == true {
-        contracts::validate_resolved_spec(&raw["spec"], None).map(Some)
-    } else {
-        Ok(None)
-    };
-    let invalid = persisted.is_err();
-    let normalized = config::op_normalize_config_finalize(&json!({
-        "parsed": parsed,
-        "current_spec": current,
-        "persisted_spec": persisted.unwrap_or_default(),
-        "persisted_spec_invalid": invalid,
-    }))?;
-    Ok(normalized["config"].clone())
-}
 
 /// Walk one owner and one experiment through the durable outcome cursor.
 /// Storage is supplied by the caller, so report assembly cannot select a backend.
@@ -96,7 +28,7 @@ pub struct CostExperimentReport {
 
 impl CostExperimentReport {
     pub fn new(raw_config: &Value, days: i64, now_ms: i64, owner: i64) -> CoreUtilsResult<Self> {
-        let config = normalize(raw_config)?;
+        let config = normalize_config(raw_config, false)?;
         let cutoff_ms = config["started_at_ms"]
             .as_i64()
             .filter(|&started| started > 0)

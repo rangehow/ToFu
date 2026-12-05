@@ -432,6 +432,86 @@ fn verify_working_fact_criteria(address: SocketAddr) {
     }
 }
 
+fn verify_review_fact_bindings(address: SocketAddr) {
+    let endpoint = "/api/v4/conversations/owner-conversation/working-facts";
+    let post = |path, body: &Value, status| {
+        json_response(
+            &request_with_body(address, "POST", path, None, &body.to_string()),
+            status,
+        )
+    };
+    let aggregate = json_response(&get(address, endpoint), 200);
+    let fact = aggregate["data"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["sources"][0]["kind"] == "artifact")
+        .unwrap();
+    let binding = json!({"id":fact["id"],"revision":fact["revision"]});
+    let reviews = [
+        "/api/v4/artifacts/owner-artifact/review",
+        "/api/v4/conversations/owner-conversation/turns/owner-source/review",
+    ];
+
+    for review in reviews {
+        let current = json_response(&get(address, review), 200);
+        let view = &current["data"];
+        let criterion = &view["criteria"][0];
+        let mut decision = json!({
+            "action":"decision","requirementsRevision":view["requirementsRevision"],
+            "decisionsRevision":view["decisionsRevision"],"criterionId":criterion["id"],
+            "criterionDigest":criterion["digest"],"verdict":"pass",
+            "note":"Compared the output with the quoted fact",
+            "factBindings":[binding],
+        });
+        if review.contains("/artifacts/") {
+            decision["artifactDigest"] = view["artifactDigest"].clone();
+        } else {
+            decision["outputBindings"] = json!([{
+                "id":"answer","version":view["outputs"][0]["version"],
+            }]);
+        }
+        let mut stale = decision.clone();
+        stale["factBindings"][0]["revision"] = json!(99);
+        post(review, &stale, 409);
+        let mut duplicate = decision.clone();
+        duplicate["factBindings"] = json!([binding, binding]);
+        post(review, &duplicate, 400);
+
+        let approved = post(review, &decision, 200);
+        assert_eq!(approved["data"]["status"], "accepted");
+        let accepted = &approved["data"]["criteria"][0];
+        assert_eq!(
+            accepted["evidence"]["factBindings"][0]["text"],
+            fact["text"]
+        );
+        assert_eq!(accepted["factDependencies"][0]["status"], "current");
+        decision["decisionsRevision"] = approved["data"]["decisionsRevision"].clone();
+        decision.as_object_mut().unwrap().remove("factBindings");
+        post(review, &decision, 400);
+    }
+
+    post(
+        endpoint,
+        &json!({
+            "action":"correct","id":fact["id"],"revision":aggregate["data"]["revision"],
+            "text":"Corrected by the owner","note":"Review basis changed",
+        }),
+        200,
+    );
+    for review in reviews {
+        let current = json_response(&get(address, review), 200);
+        assert_eq!(current["data"]["status"], "pending");
+        let criterion = &current["data"]["criteria"][0];
+        assert_eq!(criterion["state"], "stale");
+        assert_eq!(criterion["factDependencies"][0]["status"], "changed");
+        assert_eq!(
+            criterion["evidence"]["factBindings"][0]["text"],
+            fact["text"]
+        );
+    }
+}
+
 #[cfg(unix)]
 fn seed_legacy_file_fact(root: &Path, storage: &StorageV2Client) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -551,6 +631,7 @@ fn verify_reads(
     );
     verify_working_fact_citation(server.address);
     verify_working_fact_criteria(server.address);
+    verify_review_fact_bindings(server.address);
     #[cfg(unix)]
     verify_legacy_file_fact(server.address, &sealed_file);
     let private_files = json_response(

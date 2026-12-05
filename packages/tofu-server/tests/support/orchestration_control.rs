@@ -722,12 +722,24 @@ fn native_orchestration_sibling_inner_forks_replay_in_authored_arm_order() {
     verify_parallel_control(false, ForkLayout::Siblings);
 }
 
+#[test]
+fn sqlite_orchestration_sequential_inner_forks_replay_within_one_arm() {
+    verify_parallel_control(true, ForkLayout::InnerSequence);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_sequential_inner_forks_replay_within_one_arm() {
+    verify_parallel_control(false, ForkLayout::InnerSequence);
+}
+
 #[derive(PartialEq, Eq)]
 enum ForkLayout {
     Single,
     Sequential,
     Nested,
     Siblings,
+    InnerSequence,
 }
 
 fn enclose_second_fork(definition: &mut Value) {
@@ -744,7 +756,10 @@ fn enclose_second_fork(definition: &mut Value) {
 
 fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
     let multiple = layout != ForkLayout::Single;
-    let enclosed = matches!(layout, ForkLayout::Nested | ForkLayout::Siblings);
+    let enclosed = matches!(
+        layout,
+        ForkLayout::Nested | ForkLayout::Siblings | ForkLayout::InnerSequence
+    );
     let root = scratch("orchestration-parallel-control");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -807,7 +822,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
             enclose_second_fork(&mut definition);
         }
         let mut forks = vec![("z-fork", 3), ("fork", 2)];
-        if layout == ForkLayout::Siblings {
+        if matches!(layout, ForkLayout::Siblings | ForkLayout::InnerSequence) {
             definition["name"] = json!("Independent nested regions in sibling arms");
             definition["nodes"].as_array_mut().unwrap().extend([
                 json!({"id":"m-fork","type":"control","kind":"parallel"}),
@@ -826,6 +841,18 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
                 edges.push(json!({"from":arm,"to":"m-join"}));
             }
             edges.push(json!({"from":"m-join","to":"z-join"}));
+            if layout == ForkLayout::InnerSequence {
+                definition["name"] = json!("Sequential nested regions in the same arm");
+                let edges = definition["edges"].as_array_mut().unwrap();
+                edges
+                    .iter_mut()
+                    .find(|edge| edge["from"] == "z-middle")
+                    .unwrap()["to"] = json!("z-join");
+                edges
+                    .iter_mut()
+                    .find(|edge| edge["from"] == "join")
+                    .unwrap()["to"] = json!("m-fork");
+            }
             forks.push(("m-fork", 3));
         }
         forks
@@ -837,6 +864,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
         ForkLayout::Sequential => 12,
         ForkLayout::Nested => 6,
         ForkLayout::Siblings => 9,
+        ForkLayout::InnerSequence => 15,
     };
     let post = |path: &str, graph: &Value, input: &str| {
         request_with_body(
@@ -917,6 +945,20 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
         if layout == ForkLayout::Siblings {
             edges.swap(arms[0], arms[1]);
             reordered_forks.swap(1, 2);
+        } else if layout == ForkLayout::InnerSequence {
+            edges
+                .iter_mut()
+                .find(|edge| edge["from"] == "z-right")
+                .unwrap()["to"] = json!("m-fork");
+            edges
+                .iter_mut()
+                .find(|edge| edge["from"] == "m-join")
+                .unwrap()["to"] = json!("fork");
+            edges
+                .iter_mut()
+                .find(|edge| edge["from"] == "join")
+                .unwrap()["to"] = json!("z-join");
+            reordered_forks.swap(1, 2);
         } else {
             edges.swap(arms[0], arms[2]);
         }
@@ -930,14 +972,19 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
 
     let mut effect = definition.clone();
     effect["nodes"][2] = json!({"id":"left","type":"role","role":"worker"});
+    let removed_join = if layout == ForkLayout::InnerSequence {
+        "m-join"
+    } else {
+        "join"
+    };
     let mut without_join = definition.clone();
     without_join["nodes"]
         .as_array_mut()
         .unwrap()
-        .retain(|node| node["id"] != "join");
+        .retain(|node| node["id"] != removed_join);
     let edges = without_join["edges"].as_array_mut().unwrap();
-    edges.retain(|edge| edge["from"] != "join");
-    for edge in edges.iter_mut().filter(|edge| edge["to"] == "join") {
+    edges.retain(|edge| edge["from"] != removed_join);
+    for edge in edges.iter_mut().filter(|edge| edge["to"] == removed_join) {
         edge["to"] = if enclosed {
             json!("z-join")
         } else {
@@ -992,28 +1039,35 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
             );
         }
     }
-    if layout == ForkLayout::Siblings {
-        for (entry, join) in [("join", "z-join"), ("left", "join")] {
-            let mut outside_scope = definition.clone();
-            let edges = outside_scope["edges"].as_array_mut().unwrap();
-            edges
-                .iter_mut()
-                .find(|edge| edge["from"] == "z-middle")
-                .unwrap()["to"] = json!("z-join");
-            edges.iter_mut().find(|edge| edge["from"] == entry).unwrap()["to"] = json!("m-fork");
-            edges
-                .iter_mut()
-                .find(|edge| edge["from"] == "m-join")
-                .unwrap()["to"] = json!(join);
-            assert_eq!(
-                json_response(
-                    &post("/api/v4/orchestrations/validate", &outside_scope, ""),
-                    200
-                )["data"]["valid"],
-                true
-            );
-            unsupported.push(outside_scope);
-        }
+    if layout == ForkLayout::InnerSequence {
+        // Move the second fork before the first join, making it a third-level fork.
+        let mut deeper = definition.clone();
+        let edges = deeper["edges"].as_array_mut().unwrap();
+        edges
+            .iter_mut()
+            .find(|edge| edge["from"] == "left")
+            .unwrap()["to"] = json!("m-fork");
+        edges
+            .iter_mut()
+            .find(|edge| edge["from"] == "join")
+            .unwrap()["to"] = json!("z-join");
+        edges
+            .iter_mut()
+            .find(|edge| edge["from"] == "m-join")
+            .unwrap()["to"] = json!("join");
+        assert_eq!(
+            json_response(&post("/api/v4/orchestrations/validate", &deeper, ""), 200)["data"]
+                ["valid"],
+            true
+        );
+        assert_eq!(
+            json_response(
+                &post("/api/v4/orchestrations/validate", &unsupported[1], ""),
+                200,
+            )["data"]["valid"],
+            true
+        );
+        unsupported.push(deeper);
     }
     for graph in &unsupported {
         for path in [LIVE, DURABLE] {
@@ -1062,6 +1116,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
     }
     wrong_output["completed_control_flow"]["final"] = match layout {
         ForkLayout::Siblings => json!(["shared context"; 48].join("\n\n")),
+        ForkLayout::InnerSequence => json!(["shared context"; 9].join("\n\n")),
         ForkLayout::Nested => json!(["shared context"; 12].join("\n\n")),
         _ => json!("shared context"),
     };

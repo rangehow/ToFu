@@ -105,6 +105,7 @@ pub mod swarm;
 pub mod tasks;
 pub mod translate;
 pub mod translate_agents_ext;
+mod review_fact_bindings;
 pub mod turn_review;
 pub mod update;
 pub mod uploads;
@@ -334,6 +335,7 @@ pub struct NativeRoutes {
     slide_template_import: Option<Arc<slides::TemplateImport>>,
     slide_page_inventory: Option<Arc<slides::PageInventory>>,
     slide_page_html: Option<Arc<slides::PageHtml>>,
+    slide_page_patch: Option<Arc<slides::PatchPage>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
@@ -453,6 +455,7 @@ impl NativeRoutes {
             slide_template_import: None,
             slide_page_inventory: None,
             slide_page_html: None,
+            slide_page_patch: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             dispatch_effects: None,
@@ -541,6 +544,13 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("slide page renderer attaches before routes are shared")
             .slide_page_html = Some(render);
+        self
+    }
+
+    pub fn with_slide_page_patch(mut self: Arc<Self>, patch: Arc<slides::PatchPage>) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("slide page writer attaches before routes are shared")
+            .slide_page_patch = Some(patch);
         self
     }
 
@@ -2110,6 +2120,14 @@ where
 {
     let lock = file_mutex_for(path);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    #[cfg(unix)]
+    let _server_config_lock = if path.file_name().is_some_and(|name| name == "server_config.json") {
+        Some(tofu_core_utils::server_config::lock::acquire(path)
+            .map_err(|error| JsonFileError::Io(error.to_string()))?)
+    } else {
+        None
+    };
+
     // The operator CLI and the MCP child can transact these stores
     // independently of the API process.
     let mcp_settings = path.parent().and_then(Path::file_name)

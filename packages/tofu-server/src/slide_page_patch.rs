@@ -1,0 +1,307 @@
+//! Serialize owner-authorized editor edits and atomically publish source,
+//! preview and editable PPTX together at the existing deck path.
+
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use fs2::FileExt;
+use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags, CWD};
+use serde_json::{json, Value};
+use std::{
+    fs::{self, DirBuilder, File, Permissions},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tofu_browser::pdf_print::{managed_chromium, pdf_print};
+use tofu_front_host::routes::slides::{job_owner, PagePatch};
+use tofu_media_studio::slides::{
+    export_pptx::write_pptx_package,
+    ooxml::{atomic_write_bytes, parse_zip_directory},
+    patch::apply_ops,
+    pptd::validate_deck,
+    pptx_qa::inspect_pptx_package,
+};
+
+use crate::slide_page_inventory::{owned_deck, render_editor_html, rendered_page, DeckSnapshot};
+
+const MAX_DECK_VERSIONS: usize = 12;
+
+pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
+    let deck = owned_deck(&request.workdir).map_err(|_| io::ErrorKind::PermissionDenied)?;
+    let workdir = deck.parent().ok_or(io::ErrorKind::InvalidData)?;
+    if workdir != request.workdir.canonicalize()? || deck.file_name() != Some("deck".as_ref()) {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let lock = File::from(open(
+        workdir.join(".deck-edit.lock"),
+        OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    FileExt::lock_exclusive(&lock)?;
+
+    let job_path = workdir.join("job.json");
+    let job_witness = owned_job(&job_path, request.owner_user_id)?;
+    let live_deck = fs::symlink_metadata(&deck)?;
+    if !live_deck.is_dir() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+
+    let transaction = tempfile::tempdir_in(workdir)?;
+    let staged = transaction.path().join("deck");
+    clone_deck(&deck, &staged)?;
+    let snapshot = DeckSnapshot::open(staged.clone())?;
+    let Some((target, original)) = snapshot.page(request.page)? else {
+        return Ok(rejected("page is outside the presentation", &Value::Null));
+    };
+    let root = path_text(&staged)?;
+    let change = apply_ops(root, &original, &request.operations);
+    if change["errors"]
+        .as_array()
+        .is_some_and(|errors| !errors.is_empty())
+    {
+        return Ok(json!({"ok":false,"errors":change["errors"],"changes":change["changes"]}));
+    }
+
+    let mut pages = Vec::with_capacity(snapshot.len());
+    let mut sources = vec![staged.join("deck.pptd")];
+    for number in 1..=snapshot.len() {
+        let (path, page) = snapshot
+            .page(number as u32)?
+            .ok_or(io::ErrorKind::InvalidData)?;
+        if sources.contains(&path) {
+            return Ok(rejected(
+                "presentation contains repeated page sources",
+                &change["changes"],
+            ));
+        }
+        let mut page = rendered_page(if path == target {
+            &change["raw"]
+        } else {
+            &page
+        })?;
+        if page["background"].is_null() {
+            page["background"] = json!({"type":"solid","color":"#FFFFFF"});
+        }
+        page["path"] = json!(path
+            .strip_prefix(&staged)
+            .map_err(|_| io::ErrorKind::InvalidData)?);
+        pages.push(page);
+        sources.push(path);
+    }
+    let mut payload = json!({
+        "width":snapshot.size[0], "height":snapshot.size[1], "size":snapshot.size,
+        "root":root, "theme":snapshot.theme, "pages":pages,
+    });
+    let findings = validate_deck(&payload);
+    if !findings.is_empty() {
+        let errors: Vec<_> = findings
+            .iter()
+            .take(8)
+            .map(|finding| format!("validation: {finding}"))
+            .collect();
+        return Ok(json!({"ok":false,"errors":errors,"changes":change["changes"]}));
+    }
+
+    let Some(output) = editable_pptx(&staged)? else {
+        return Ok(rejected(
+            "this deck requires a different editable PPTX export",
+            &change["changes"],
+        ));
+    };
+    if output.is_file() {
+        let source = fs::read(&output)?;
+        let entries = parse_zip_directory(&source).map_err(|_| io::ErrorKind::InvalidData)?;
+        if entries
+            .iter()
+            .any(|entry| entry.name.starts_with("ppt/fonts/"))
+        {
+            return Ok(rejected(
+                "this edit needs embedded font export",
+                &change["changes"],
+            ));
+        }
+    }
+    let Some(chromium) = managed_chromium(&request.project_root) else {
+        return Ok(rejected(
+            "the isolated slide preview renderer is unavailable",
+            &change["changes"],
+        ));
+    };
+    let html = render_editor_html(
+        &staged,
+        snapshot.size,
+        &payload["theme"],
+        payload["pages"][request.page as usize - 1].clone(),
+    )?;
+    let (capture, _cancel) = pdf_print();
+    let width = u32::try_from(snapshot.size[0]).map_err(|_| io::ErrorKind::InvalidData)?;
+    let height = u32::try_from(snapshot.size[1]).map_err(|_| io::ErrorKind::InvalidData)?;
+    let Ok(image) = capture.capture_editor_slide(&chromium, html, width, height) else {
+        return Ok(rejected(
+            "slide preview could not be rendered",
+            &change["changes"],
+        ));
+    };
+    let preview = staged
+        .join("preview/pages")
+        .join(format!("{:02}.png", request.page));
+    let png = STANDARD
+        .decode(image.png_base64)
+        .map_err(|_| io::ErrorKind::InvalidData)?;
+    write_synced(&preview, &png)?;
+
+    let output_text = path_text(&output)?;
+    let expected_pages = snapshot.len();
+    let output_permissions = publication_permissions(&output)?;
+    if write_pptx_package(&json!({"out_path":output_text,"deck":payload.take()})).is_err()
+        || inspect_pptx_package(output_text, Some(expected_pages))["ok"] != true
+    {
+        return Ok(rejected("editable PPTX export failed", &change["changes"]));
+    }
+    snapshot_deck(&staged, &sources, request.page)?;
+    let source = serde_yaml::to_string(&change["raw"]).map_err(io::Error::other)?;
+    write_synced(&target, source.as_bytes())?;
+    sync_directories(&staged)?;
+
+    let current_deck = fs::symlink_metadata(&deck)?;
+    if owned_job(&job_path, request.owner_user_id)? != job_witness
+        || !current_deck.is_dir()
+        || (current_deck.dev(), current_deck.ino()) != (live_deck.dev(), live_deck.ino())
+    {
+        return Ok(rejected(
+            "slide deck changed while the edit was prepared",
+            &change["changes"],
+        ));
+    }
+    fs::set_permissions(&output, output_permissions)?;
+    File::open(&output)?.sync_all()?;
+    renameat_with(CWD, &staged, CWD, &deck, RenameFlags::EXCHANGE)?;
+    File::open(transaction.path())?.sync_all()?;
+    File::open(workdir)?.sync_all()?;
+    Ok(json!({"ok":true,"changes":change["changes"],"errors":[],"layout_checked":false}))
+}
+
+fn owned_job(path: &Path, owner_user_id: i64) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let bytes = fs::read(path)?;
+    let job: Value = serde_json::from_slice(&bytes)?;
+    if job_owner(job.get("user_id")) != owner_user_id || job["state"] == "running" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(bytes)
+}
+
+fn rejected(message: &str, changes: &Value) -> Value {
+    json!({"ok":false,"errors":[message],"changes":changes.as_array().map(Vec::as_slice).unwrap_or(&[])})
+}
+
+fn path_text(path: &Path) -> io::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+}
+
+fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let permissions = publication_permissions(path)?;
+    atomic_write_bytes(path, bytes).map_err(io::Error::other)?;
+    fs::set_permissions(path, permissions)?;
+    File::open(path)?.sync_all()
+}
+
+fn publication_permissions(path: &Path) -> io::Result<Permissions> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Permissions::from_mode(0o600)),
+        Err(error) => Err(error),
+    }
+}
+
+fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
+    let permissions = fs::metadata(source)?.permissions();
+    DirBuilder::new()
+        .mode(permissions.mode() & 0o7777)
+        .create(dest)?;
+    fs::set_permissions(dest, permissions)?;
+    for item in fs::read_dir(source)? {
+        let item = item?;
+        let path = dest.join(item.file_name());
+        let kind = item.file_type()?;
+        if kind.is_dir() {
+            clone_deck(&item.path(), &path)?;
+        } else if kind.is_file() {
+            fs::hard_link(item.path(), path)?;
+        } else {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+    }
+    Ok(())
+}
+
+fn sync_directories(root: &Path) -> io::Result<()> {
+    for item in fs::read_dir(root)? {
+        let item = item?;
+        if item.file_type()?.is_dir() {
+            sync_directories(&item.path())?;
+        }
+    }
+    File::open(root)?.sync_all()
+}
+
+fn editable_pptx(deck: &Path) -> io::Result<Option<PathBuf>> {
+    let mut candidate = None;
+    for item in fs::read_dir(deck)? {
+        let item = item?;
+        let path = item.path();
+        if path.extension().is_some_and(|suffix| suffix == "pptx") {
+            if candidate.is_some() || !item.file_type()?.is_file() {
+                return Ok(None);
+            }
+            candidate = Some(path);
+        }
+    }
+    Ok(Some(candidate.unwrap_or_else(|| deck.join("deck.pptx"))))
+}
+
+fn snapshot_deck(deck: &Path, sources: &[PathBuf], page: u32) -> io::Result<()> {
+    let versions = deck.join(".versions");
+    let index = versions.join("versions.json");
+    let mut entries: Vec<Value> = if index.is_file() {
+        serde_json::from_slice(&fs::read(&index)?)?
+    } else {
+        Vec::new()
+    };
+    let greatest = entries
+        .iter()
+        .filter_map(|entry| entry["version"].as_u64())
+        .max()
+        .unwrap_or(0);
+    let version = greatest.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+    fs::create_dir_all(&versions)?;
+    let snapshot = versions.join(version.to_string());
+    fs::create_dir(&snapshot)?;
+    let mut files = Vec::with_capacity(sources.len());
+    for source in sources {
+        let relative = source
+            .strip_prefix(deck)
+            .map_err(|_| io::ErrorKind::InvalidData)?;
+        let copy = snapshot.join(relative);
+        fs::create_dir_all(copy.parent().ok_or(io::ErrorKind::InvalidData)?)?;
+        fs::hard_link(source, &copy)?;
+        files.push(path_text(relative)?);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    entries.push(json!({
+        "version":version,"op":"patch","summary":format!("editor page {page}"),
+        "files":files,"ts":now.as_secs_f64(),
+    }));
+    let stale = entries.len().saturating_sub(MAX_DECK_VERSIONS);
+    for entry in entries.drain(0..stale) {
+        if let Some(version) = entry["version"].as_u64() {
+            fs::remove_dir_all(versions.join(version.to_string()))?;
+        }
+    }
+    write_synced(&index, &serde_json::to_vec(&entries)?)
+}

@@ -4,6 +4,9 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::OnceLock;
 
+#[cfg(unix)]
+pub mod lock;
+
 pub fn static_document() -> &'static Value {
     static DOCUMENT: OnceLock<Value> = OnceLock::new();
     DOCUMENT.get_or_init(|| {

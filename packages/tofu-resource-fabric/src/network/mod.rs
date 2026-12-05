@@ -11,6 +11,8 @@ pub mod relay_socket;
 pub mod service_exports;
 pub mod tcp_service;
 pub mod topology;
+#[cfg(unix)]
+pub mod web_forward;
 
 pub use placement::{
     place_network, NetworkPlacementDecision, NetworkPlacementMode, NetworkPlacementRequest,

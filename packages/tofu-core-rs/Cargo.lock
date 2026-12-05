@@ -165,6 +165,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "bcrypt"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "abaf6da45c74385272ddf00e1ac074c7d8a6c1a1dda376902bd6a427522a8b2c"
+dependencies = [
+ "base64 0.22.1",
+ "blowfish",
+ "getrandom 0.3.4",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -217,6 +230,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "blowfish"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e412e2cd0f2b2d93e02543ceae7917b3c70331573df19ee046bcbc35e45e87d7"
+dependencies = [
+ "byteorder",
+ "cipher",
+]
+
+[[package]]
 name = "brotli"
 version = "9.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -242,6 +265,12 @@ name = "bumpalo"
 version = "3.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72f5acc6cb2ba439de613abc23857ec3d78374d8ed5ac84e9d11336e87da8649"
+
+[[package]]
+name = "byteorder"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -2458,6 +2487,7 @@ dependencies = [
 name = "tofu-front-host"
 version = "0.1.0"
 dependencies = [
+ "bcrypt",
  "bytes",
  "fs2",
  "hex",
@@ -2486,6 +2516,7 @@ dependencies = [
  "tofu-lib-tail",
  "tofu-licensing",
  "tofu-llm",
+ "tofu-mcp-and-tooling",
  "tofu-memory",
  "tofu-model-routing",
  "tofu-oauth",
@@ -2618,6 +2649,24 @@ dependencies = [
  "tokio",
  "tokio-util",
  "toml 0.9.12+spec-1.1.0",
+]
+
+[[package]]
+name = "tofu-mcp-and-tooling"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "fancy-regex",
+ "hex",
+ "indexmap",
+ "percent-encoding",
+ "regex",
+ "rustc-hash",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2823,6 +2872,7 @@ dependencies = [
  "base64 0.22.1",
  "fs2",
  "http",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -2880,6 +2930,7 @@ dependencies = [
  "rustls",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-business-domains",
  "tofu-contracts",
  "tofu-process-identity",
  "uuid",

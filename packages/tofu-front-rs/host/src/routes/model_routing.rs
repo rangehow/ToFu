@@ -4,10 +4,9 @@
 //! `lib/model_routing/{repository,probe_plan,domain}.py`):
 //! - `GET` / `HEAD` `/api/v4/providers`
 //! - `GET` / `HEAD` `/api/v4/providers/{provider_id}`
-//! - `GET` / `HEAD` `/api/v4/model-routing` (empty/unconfigured or clean
-//!   model-free authority natively; populated documents with catalog pricing /
-//!   reasoning-controls enrichment or legacy key hints fall through cleanly to
-//!   Python so derived pricing/reasoning projections stay 100% identical)
+//! - `GET` / `HEAD` `/api/v4/model-routing` (every stored authority, projected
+//!   through the `tofu-model-routing` domain owner: official catalog pricing,
+//!   release dates, media facts, and reasoning controls)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/diagnostic`
 //!
 //! Intentionally kept proxied to Python:
@@ -30,7 +29,7 @@ use crate::BoxBody;
 use http::header::{HeaderValue, RETRY_AFTER};
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const MODEL_ROUTING_CONTRACT_VERSION: &str = "tofu.model-routing/v2";
 const ENTITY_COLLECTIONS: [&str; 8] = [
@@ -140,6 +139,171 @@ fn empty_model_routing_document(revision: i64) -> Value {
     Value::Object(doc)
 }
 
+/// Projection inputs the retired Python read-boundary used to gather from
+/// `lib/model_info` and `lib/pricing`. The maintained data files and the
+/// embedded pricing tables stay the authorities; this only loads them.
+pub(crate) struct ProjectionInputs {
+    pub(crate) defaults: tofu_model_routing::model_defaults::ModelDefaultsTable,
+    pub(crate) official_pricing_rows: Map<String, Value>,
+    pub(crate) media_facts: BTreeMap<(String, String), Value>,
+}
+
+pub(crate) fn projection_inputs(routes: &NativeRoutes) -> ProjectionInputs {
+    let defaults = std::fs::read_to_string(
+        routes
+            .project_root()
+            .join("lib/model_info/model_inference_defaults.json"),
+    )
+    .ok()
+    .and_then(|text| tofu_model_routing::model_defaults::ModelDefaultsTable::parse(&text).ok())
+    .unwrap_or_default();
+
+    let official_pricing_rows = crate::routes::pricing::pricing_tables()
+        .get("model_pricing")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut media_facts = BTreeMap::new();
+    if let Some(rows) = std::fs::read_to_string(
+        routes
+            .project_root()
+            .join("lib/model_info/media_model_facts.json"),
+    )
+    .ok()
+    .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+    .and_then(|doc| doc.get("models").and_then(Value::as_array).cloned())
+    {
+        for row in rows.iter().filter_map(Value::as_object) {
+            let (Some(creator_id), Some(model_id)) = (
+                row.get("creator_id").and_then(Value::as_str),
+                row.get("model_id").and_then(Value::as_str),
+            ) else {
+                continue;
+            };
+            let mut facts = Map::new();
+            if let Some(pricing) = row.get("media_pricing") {
+                facts.insert("media_pricing".to_owned(), pricing.clone());
+            }
+            if let Some(profile) = row.get("media_profile") {
+                facts.insert("media_profile".to_owned(), profile.clone());
+            }
+            if !facts.is_empty() {
+                media_facts.insert(
+                    (creator_id.to_owned(), model_id.to_owned()),
+                    Value::Object(facts),
+                );
+            }
+        }
+    }
+
+    ProjectionInputs {
+        defaults,
+        official_pricing_rows,
+        media_facts,
+    }
+}
+
+/// Pricing rows for every model in the document. The embedded table is keyed
+/// by canonical model ids; a document may carry a dated pin (`-0902`) or the
+/// legacy `deepseek-v4-1-flash` spelling, so resolve each model through the
+/// shared `tofu-core-utils` lookup keys before projecting.
+pub(crate) fn pricing_rows_for(
+    document: &Map<String, Value>,
+    base: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut rows = base.clone();
+    let Some(models) = document.get("models").and_then(Value::as_array) else {
+        return rows;
+    };
+    for model in models.iter().filter_map(Value::as_object) {
+        let Some(model_id) = model.get("model_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if model_id.is_empty() || rows.contains_key(model_id) {
+            continue;
+        }
+        for key in tofu_core_utils::pricing::model_lookup_keys(model_id) {
+            if let Some(row) = base.get(&key) {
+                rows.insert(model_id.to_owned(), row.clone());
+                break;
+            }
+        }
+    }
+    rows
+}
+
+/// Release dates for every model in the document, from the maintained
+/// `tofu-mcp-and-tooling` model-info rules. The admission pass needs them even
+/// for models that already carry a `ready` registration state.
+pub(crate) fn release_dates_for(document: &Map<String, Value>) -> Map<String, Value> {
+    let mut dates = Map::new();
+    let Some(models) = document.get("models").and_then(Value::as_array) else {
+        return dates;
+    };
+    for model in models.iter().filter_map(Value::as_object) {
+        let Some(model_id) = model.get("model_id").and_then(Value::as_str) else {
+            continue;
+        };
+        if model_id.is_empty() || dates.contains_key(model_id) {
+            continue;
+        }
+        if let Ok(Value::String(date)) =
+            tofu_mcp_and_tooling::model_info::context_and_release::op_release_date(
+                &json!({"model": model_id}),
+            )
+        {
+            if !date.is_empty() {
+                dates.insert(model_id.to_owned(), Value::String(date));
+            }
+        }
+    }
+    dates
+}
+
+/// The read-boundary projection every stored model-routing authority receives.
+/// A document that no longer normalizes still gets the privacy projection:
+/// credentials and subscription-owned fields are never served raw.
+pub(crate) fn project_model_routing_document(
+    routes: &NativeRoutes,
+    document: &Map<String, Value>,
+) -> (Map<String, Value>, Vec<Value>) {
+    let raw = Value::Object(document.clone());
+    let inputs = projection_inputs(routes);
+    let release_dates = release_dates_for(document);
+    let pricing_rows = pricing_rows_for(document, &inputs.official_pricing_rows);
+    let projected = tofu_model_routing::registration::public_projection_document(
+        &raw,
+        &inputs.defaults,
+        &[],
+        &release_dates,
+        &pricing_rows,
+        &inputs.media_facts,
+    )
+    .unwrap_or_else(|_| {
+        tofu_model_routing::registration::project_normalized_document(
+            raw.clone(),
+            &release_dates,
+            &pricing_rows,
+            &inputs.media_facts,
+        )
+    });
+    let mut public_document = projected.as_object().cloned().unwrap_or_default();
+    public_document.remove("subscription_accounts");
+    public_document.remove("subscription_tiers");
+    let controls = tofu_model_routing::controls::reasoning_controls(
+        &raw,
+        &inputs.defaults,
+        &[],
+        &BTreeSet::new(),
+        false,
+        crate::routes::now_seconds(),
+    )
+    .map(|(rows, _resolved)| rows)
+    .unwrap_or_default();
+    (public_document, controls)
+}
+
 fn model_routing_unavailable_response(
     method: &Method,
     instance: &str,
@@ -175,7 +339,7 @@ pub(super) fn validate_stored_document(row: &Value) -> Option<(i64, &Map<String,
 }
 
 /// Mirror `lib/model_routing/probe_plan.py:provider_bundle`.
-fn provider_bundle(document: &Map<String, Value>, provider_id: &str) -> Option<Value> {
+pub(crate) fn provider_bundle(document: &Map<String, Value>, provider_id: &str) -> Option<Value> {
     let providers = document.get("providers")?.as_array()?;
     let provider = providers
         .iter()
@@ -312,42 +476,16 @@ async fn handle_get_model_routing(
         ));
     }
 
-    let (revision, doc) = validate_stored_document(&row)?;
-    let has_legacy_hint = doc
-        .get("credentials")
-        .and_then(Value::as_array)
-        .is_some_and(|creds| {
-            creds.iter().any(|c| {
-                c.get("key_hint")
-                    .and_then(Value::as_str)
-                    .is_some_and(|h| h.contains('\u{2026}'))
-                    && c.get("secret_reference")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-            })
-        });
-    let has_models = doc
-        .get("models")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
-    let has_offerings = doc
-        .get("offerings")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty());
-    if has_legacy_hint || has_models || has_offerings {
-        // Populated catalogs enrich models with `official_pricing` /
-        // `release_date` / `official_media_pricing` and compile
-        // `reasoning_controls`; proxy to Python for exact parity.
-        return None;
-    }
-
-    let mut public_doc = doc.clone();
-    public_doc.remove("subscription_accounts");
-    public_doc.remove("subscription_tiers");
+    let Some((revision, doc)) = validate_stored_document(&row) else {
+        return Some(model_routing_unavailable_response(
+            method, instance, request_id,
+        ));
+    };
+    let (public_doc, reasoning_controls) = project_model_routing_document(routes, doc);
     let data = json!({
         "metadata_inheritance_supported": true,
         "model_routing": Value::Object(public_doc),
-        "reasoning_controls": [],
+        "reasoning_controls": reasoning_controls,
         "revision": revision,
     });
     Some(v4_conditional_read_response(
@@ -675,5 +813,81 @@ mod tests {
         assert_eq!(bundle["offerings"].as_array().unwrap().len(), 1);
         assert_eq!(bundle["deployments"].as_array().unwrap().len(), 1);
         assert!(provider_bundle(doc.as_object().unwrap(), "missing").is_none());
+    }
+
+    /// Opt-in probe against one real `model_routing.get` row: the read
+    /// projection and the admission/commit preparation must both accept the
+    /// owner's current authority.
+    #[test]
+    #[ignore = "live probe: set TOFU_LIVE_MODEL_ROUTING and TOFU_PROJECT_ROOT"]
+    fn live_authority_projects_and_reprepares() {
+        let path = std::env::var("TOFU_LIVE_MODEL_ROUTING")
+            .expect("set TOFU_LIVE_MODEL_ROUTING to a model_routing.get JSON row");
+        let root = std::env::var("TOFU_PROJECT_ROOT")
+            .expect("set TOFU_PROJECT_ROOT to the checkout root");
+        let raw: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let document = raw["document"].as_object().unwrap().clone();
+        struct EmptyStore;
+        impl crate::routes::ApiStoragePort for EmptyStore {
+            fn query(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+            fn command(
+                &self,
+                _operation: &str,
+                _payload: &Map<String, Value>,
+                _command_id: Option<&str>,
+            ) -> Result<Value, crate::routes::RouteStorageError> {
+                Ok(Value::Null)
+            }
+        }
+        let routes = crate::routes::NativeRoutes::with_store(std::sync::Arc::new(EmptyStore))
+            .with_project_root(std::path::PathBuf::from(root));
+        let (public, controls) = project_model_routing_document(&routes, &document);
+        assert_eq!(public.get("subscription_accounts"), None);
+        assert_eq!(public.get("subscription_tiers"), None);
+        assert!(public["models"].as_array().unwrap().iter().any(|row| {
+            row.get("official_pricing").is_some()
+                || row.get("release_date").is_some()
+                || row.get("list_pricing").is_some()
+        }));
+        assert!(controls.iter().all(Value::is_object));
+
+        let inputs = projection_inputs(&routes);
+        let current = Value::Object(document.clone());
+        let release_dates = release_dates_for(&document);
+        let pricing_rows = pricing_rows_for(&document, &inputs.official_pricing_rows);
+        let pricing_model_ids: BTreeSet<String> = pricing_rows.keys().cloned().collect();
+        let retained = tofu_model_routing::subscriptions::retain_private_accounts(
+            &current, &current, false,
+        )
+        .unwrap();
+        let retained =
+            tofu_oauth::subscriptions::retain_private_tiers(&retained, &current, false).unwrap();
+        let mut admitted = tofu_model_routing::registration::prepare_registration_document(
+            &retained,
+            &current,
+            &inputs.defaults,
+            &[],
+            &release_dates,
+            &pricing_rows,
+            &pricing_model_ids,
+            &inputs.media_facts,
+            &BTreeSet::new(),
+        )
+        .unwrap();
+        tofu_model_routing::revocation::record_explicit_revocations(&current, &mut admitted)
+            .unwrap();
+        tofu_model_routing::domain::normalize_document(
+            &admitted,
+            Some(321),
+            &inputs.defaults,
+            &[],
+        )
+        .unwrap();
     }
 }

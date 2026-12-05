@@ -1,7 +1,7 @@
 //! Shared typed arguments and public tool output for owner-scoped timer controls.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const EVALUATION_JOB_KIND: &str = "timer-poll";
 pub const EVALUATION_JOB_PREFIX: &str = "timer-poll:";

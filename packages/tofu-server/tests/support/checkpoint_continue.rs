@@ -13,6 +13,38 @@ use tofu_core_rs::engine::storage_v2::{
 use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
+pub(super) fn wait_for_resident_attempt(
+    client: &StorageV2Client,
+    attempt_id: &str,
+    resident: &mut RunningServer,
+    log_path: &Path,
+) -> Value {
+    let start_deadline = Instant::now() + Duration::from_secs(25);
+    let mut settlement_deadline = None;
+    loop {
+        let state = read_attempt(client, client.owner_id(), attempt_id, false).unwrap();
+        if state["status"] == "completed" {
+            return state;
+        }
+        // The process may start before its storage watch and work claim are ready.
+        let (phase, deadline) = if state["startedAt"].as_u64().is_some() {
+            let deadline = settlement_deadline
+                .get_or_insert_with(|| Instant::now() + Duration::from_secs(20));
+            ("settlement", *deadline)
+        } else {
+            ("resident start", start_deadline)
+        };
+        assert!(
+            state["status"] != "failed"
+                && Instant::now() < deadline
+                && resident.child.try_wait().unwrap().is_none(),
+            "waiting for {phase}: attempt={state}\n{}",
+            std::fs::read_to_string(log_path).unwrap(),
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 #[test]
 #[ignore = "resident child fixture"]
 fn resident_child() {

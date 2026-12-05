@@ -198,6 +198,52 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             fs::read_to_string(writer.join("writer-note.txt")).unwrap(),
             "untracked writer work"
         );
+        let create_path = "/api/v4/project/integration/create";
+        let fresh = json!({"path":checkout,"workId":"fresh-writer","title":"New workspace"});
+        let created = http.request("POST", create_path, token, Some(fresh.clone()), 200);
+        let created_path = Path::new(created["data"]["workspacePath"].as_str().unwrap());
+        assert!(created_path.starts_with(root.join("data/integration/worktrees")));
+        assert_eq!(created["data"]["baseSha"], candidate);
+        assert_eq!(created["data"]["managed"], true);
+        assert_eq!(
+            fs::read_to_string(created_path.join("reviewed.txt")).unwrap(),
+            "First candidate\n"
+        );
+        assert_eq!(
+            http.request("POST", create_path, token, Some(fresh), 200)["data"],
+            created["data"]
+        );
+
+        // Simulate an exit after Git materialized the writer and before storage accepted it.
+        let recover_key = format!("{:x}", sha2::Sha256::digest(b"recover-writer"));
+        let intent = tofu_project::git_lanes_engine::create_integration_writer(
+            &checkout,
+            &root.join("data/integration/worktrees"),
+            OWNER_ID as i64,
+            &format!("recover-writer-{}", &recover_key[..10]),
+        )
+        .unwrap();
+        let recovered_path = intent.checkout.clone();
+        fs::write(
+            recovered_path.join("preserved.txt"),
+            "working bytes before registration",
+        )
+        .unwrap();
+        drop(intent);
+        let recovered = http.request(
+            "POST",
+            create_path,
+            token,
+            Some(json!({
+                "path":checkout,"workId":"recover-writer","title":"Recovered workspace",
+            })),
+            200,
+        );
+        assert_eq!(recovered["data"]["workspacePath"], json!(recovered_path));
+        assert_eq!(
+            fs::read_to_string(recovered_path.join("preserved.txt")).unwrap(),
+            "working bytes before registration"
+        );
         drop(http);
         drop(client);
         drop(sidecar);

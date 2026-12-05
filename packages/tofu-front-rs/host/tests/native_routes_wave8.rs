@@ -2209,3 +2209,6 @@ async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
     );
     assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
 }
+
+#[path = "native_routes_wave8/paper_stop.rs"]
+mod paper_stop;

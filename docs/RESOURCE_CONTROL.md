@@ -978,6 +978,50 @@ making shared caches read-only (uv needs a writable cache for every build, and
 changing permissions would affect unrelated users); deleting or pruning the
 shared cache (destroying other tasks' warm state).
 
+**The Rust resident engine owns command scratch (2026-12-05).** Problem: after
+the Python retirement, `tofu-engine serve` ran `run_command` with the caller's
+inherited environment. Rust tests and build scripts selected `/tmp` and
+`/dev/shm` themselves, and no Rust owner reclaimed those directories; one
+host accumulated 953 GiB under `/tmp` and filled `/dev/shm` (RAM) in a day.
+Decision: the engine's tool host owns scratch, not the caller's environment.
+- Every `run_command` child gets `TMPDIR`, `TMP` and `TEMP` under
+  `<data-root>/scratch/engine-<pid>-<start-ticks>/<12-hex task digest>`
+  (`$TOFU_LOCAL_DIR/scratch` when the existing local-directory override is
+  set).
+  The digest is over owner, Turn attempt and workspace; the short name keeps
+  Unix-domain sockets under Chromium and Python multiprocessing below
+  `sun_path`'s 108-byte limit.
+- The values are applied after a model-supplied `env` map, so a tool call
+  cannot redirect build output back to `/tmp` or `/dev/shm`.
+- A lease holds an exclusive `flock` for the life of the tool host. It is
+  removed when the host drops if the Turn has no live foreground or background
+  command; a registered background command keeps it until a later sweep sees
+  its `TMPDIR` in `/proc/<pid>/environ`.
+- A sweep runs when the engine opens (reclaims engine directories whose
+  kernel process identity is quiescent and that no process references) and
+  before every new lease (reclaims unlocked task directories that no process
+  references). Elapsed time alone never deletes a live owner's scratch.
+- `tofu-manager` also performs a migration-only, detached pass over the host's
+  legacy roots: this user's top-level `tofu-*` directories in `/dev/shm`
+  (2 h grace) and `/tmp`/`/var/tmp` (12 h grace) are removed only when they
+  carry a Cargo `CACHEDIR.TAG` (at the top or in an immediate target child)
+  or a `tempfile` suffix, contain no `.git`/`.repository` worktree within
+  three levels, are not a `tofu-<uid>-*` placement root or alert state
+  directory, and no process references them. This pass exists for directories
+  created before the managed root; it adds no operator knob.
+- If the managed root cannot be created, `run_command` refuses with
+  `managed scratch unavailable: <reason>`; it never silently falls back to
+  the inherited `/tmp`.
+
+Alternatives rejected: a per-command scratch directory (multi-command work
+loses its files); trusting a caller/agent `TMPDIR` (the original leak);
+age-only deletion of live scratch (deletes a running session's bundles);
+one shared Cargo target directory (concurrent builds serialize on Cargo's
+lock). Specifications: `packages/tofu-core-rs/src/engine/scratch.rs` and
+`packages/tofu-core-rs/src/engine/tools/mod.rs` unit tests,
+`packages/tofu-process-identity/src/path_reference.rs`, and
+`packages/tofu-manager/src/scratch_retention.rs`.
+
 **Deleting a build target skips the undo trash (2026-11-16).** Problem: the
 recoverable-delete shim moved every `rm` operand into `<checkout>/.tofu_trash`,
 which only its 7-day TTL or the checkout's retirement empties; removing Cargo

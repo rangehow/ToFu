@@ -669,7 +669,7 @@ async fn handle_update_lifecycle(
             request_id,
         ));
     }
-    let Some(port) = routes.restart_supervisor_port else {
+    let Some(port) = routes.restart_supervisor_port() else {
         return Some(v4_problem_with_code(
             method,
             StatusCode::SERVICE_UNAVAILABLE,

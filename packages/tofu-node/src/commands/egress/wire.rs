@@ -498,8 +498,9 @@ pub(crate) fn send_interactive(
     headers: &[(String, String)],
     input: &mut dyn Read,
     options: &Options,
+    on_socket: &mut dyn FnMut(&TcpStream),
 ) -> Result<Response, Error> {
-    send_body("PUT", url, headers, RequestBody::Stream(input), options, &mut |_| {})
+    send_body("PUT", url, headers, RequestBody::Stream(input), options, on_socket)
 }
 
 fn send_body(

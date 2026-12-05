@@ -316,6 +316,7 @@ mod tests {
         assert_eq!(scoped_routes, [
             ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
             ("POST", "/api/desktop/public-page", true),
+            ("POST", "/api/desktop/tcp-forward", true),
             ("PUT", "/api/desktop/workspace-stream/<transfer_id>", true),
         ]);
     }

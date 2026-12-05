@@ -1226,6 +1226,12 @@ pub enum TransactionIrStep {
         committed_at_ms: u64,
         slot: usize,
     },
+    ProjectModelSettlement {
+        project: String,
+        settlement: tofu_contracts::project_model_settlement::ModelSettlement,
+        committed_at_ms: u64,
+        slot: usize,
+    },
     VersionedDocumentDelete {
         key: EntityKey,
         namespace: String,
@@ -2514,6 +2520,20 @@ impl TransactionIr {
                     }
                     *initialized = true;
                     literal_bytes = literal_bytes.checked_add(project.len())
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::ProjectModelSettlement { project, settlement, committed_at_ms, slot } => {
+                    let initialized = initialized_slots.get_or_insert(*slot);
+                    if *initialized || project.trim().is_empty() || project.contains('\0')
+                        || project.chars().count() > crate::generated_project_dispatch_storage::PROJECT_PATH_CHARACTERS
+                        || !settlement.valid() || *committed_at_ms == 0
+                    {
+                        return Err(invalid_input("Invalid project model settlement step"));
+                    }
+                    *initialized = true;
+                    let bytes = serde_json::to_vec(settlement).map_err(io::Error::other)?;
+                    literal_bytes = literal_bytes.checked_add(project.len())
+                        .and_then(|count| count.checked_add(bytes.len()))
                         .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
                 }
                 TransactionIrStep::RecentProjectTouch {
@@ -6069,6 +6089,7 @@ impl TransactionIr {
                             | TransactionIrStep::EntityDelete { .. }
                             | TransactionIrStep::VersionedDocumentPut { .. }
                             | TransactionIrStep::ProjectDispatchCutover { .. }
+                            | TransactionIrStep::ProjectModelSettlement { .. }
                             | TransactionIrStep::VersionedDocumentDelete { .. }
                             | TransactionIrStep::RecentProjectTouch { .. }
                             | TransactionIrStep::RecentProjectTouchMany { .. }
@@ -6638,6 +6659,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TurnAttemptClaim { .. }
                 | TransactionIrStep::TurnAttemptBind { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
+                | TransactionIrStep::ProjectModelSettlement { .. }
                 | TransactionIrStep::TurnEventsList { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
                 | TransactionIrStep::TurnSyncSnapshot { .. }
@@ -8899,6 +8921,11 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::ProjectDispatchCutover { project, committed_at_ms, slot } => {
                 slots[*slot] = Some(Some(crate::project_dispatch_cutover::advance(
                     database, &mut transaction, project, *committed_at_ms,
+                )?));
+            }
+            TransactionIrStep::ProjectModelSettlement { project, settlement, committed_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::turn::project_birth::settle_model_request(
+                    database, &mut transaction, project, settlement, *committed_at_ms,
                 )?));
             }
             TransactionIrStep::VersionedDocumentGet {

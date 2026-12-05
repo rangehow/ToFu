@@ -1323,7 +1323,7 @@ mod tests {
         let cwd = "tofu://workspace/project/files/subdir";
         let call = ToolCall {
             id: "work".into(), name: "run_command".into(),
-            arguments: json!({"cwd":cwd,"command":"pwd","timeout_seconds":15}).to_string(),
+            arguments: json!({"cwd":cwd,"command":"pwd","timeout_seconds":15,"services":{"DB_ADDR":"tofu://service/db"}}).to_string(),
         };
         let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
         let cancel = CancelToken::new();
@@ -1343,6 +1343,7 @@ mod tests {
             assert_eq!(request.uri, cwd);
             assert_eq!(request.command, "pwd");
             assert_eq!(request.timeout_seconds, Some(15.0));
+            assert_eq!(serde_json::to_value(request.services).unwrap(), json!({"DB_ADDR":"db"}));
             stream.write_all(br#"{"state":"finished","node":"paired","output":{"stdout":"/srv/project/subdir\n","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false}}"#).unwrap();
         });
         assert!(matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }

@@ -6179,24 +6179,17 @@ fn compile_research(
                         return Err(invalid.clone());
                     }
                     let analysis = if action == "analyze" {
-                        let evidence = owner.get("evidence").and_then(Value::as_object).ok_or_else(|| invalid.clone())?;
-                        let request_digest = required_text(evidence, "request_digest", 64)?;
-                        let experiment_task = required_text(evidence, "experiment_task", 160)?;
-                        let run_id = required_text(evidence, "run_id", 96)?;
-                        if request_digest.len() != 64 || !request_digest.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-                            || !experiment_task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
-                            || terminal["result"]["action"] != "analyze"
+                        let evidence = owner.get("evidence")
+                            .and_then(crate::research::AnalysisEvidence::parse)
+                            .ok_or_else(|| invalid.clone())?;
+                        if terminal["result"]["action"] != "analyze"
                             || !terminal["result"]["tool_receipts"].as_array().is_some_and(Vec::is_empty)
                             || !terminal["result"]["usage_snapshot"].is_object()
                             || terminal["result"]["usage_snapshot"] != terminal["usage_snapshot"]
                         {
                             return Err(invalid.clone());
                         }
-                        Some(crate::research::AnalysisEvidence {
-                            request_digest:request_digest.to_owned(),
-                            experiment_task:experiment_task.to_owned(),
-                            run_id:run_id.to_owned(),
-                        })
+                        Some(evidence)
                     } else {
                         None
                     };

@@ -1408,7 +1408,7 @@ async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
 }
 
 #[tokio::test]
-async fn direct_chat_uses_the_wire_model_of_a_free_structured_selection() {
+async fn direct_chat_uses_the_owned_wire_model_for_names_objects_and_defaults() {
     use http_body_util::BodyExt;
 
     let tmp = new_temp_dir("direct-canonical-selection");
@@ -1434,19 +1434,25 @@ async fn direct_chat_uses_the_wire_model_of_a_free_structured_selection() {
     let owner = make_principal(1, "direct-structured-key", &["chat"]);
     let mut headers = HeaderMap::new();
     headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
-    let request = Bytes::from_static(br#"{"model":{"creator_id":"local","model_id":"mock-gpt"},"messages":[{"role":"user","content":"stream"}]}"#);
-    let reply = routes.handle(
-        &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
-        Some(&owner), "direct-free-structured",
-    ).await.unwrap();
-    assert_eq!(reply.status(), StatusCode::OK);
-    assert!(!reply.headers().contains_key("x-tofu-task-id"));
-    let wire = tokio::time::timeout(std::time::Duration::from_secs(5), reply.into_body().collect())
-        .await.unwrap().unwrap().to_bytes();
-    let stream = String::from_utf8_lossy(&wire);
-    assert_eq!(exchange.request.lock().unwrap().as_ref().unwrap()["model"], "wire-mock-gpt");
-    assert!(stream.contains("Wave8!"), "{stream}");
-    assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
+    let requests = [
+        Bytes::from_static(br#"{"model":{"creator_id":"local","model_id":"mock-gpt"},"messages":[{"role":"user","content":"stream"}]}"#),
+        Bytes::from_static(br#"{"model":"mock-gpt","messages":[{"role":"user","content":"stream"}]}"#),
+        Bytes::from_static(br#"{"messages":[{"role":"user","content":"stream"}]}"#),
+    ];
+    for request in &requests {
+        let reply = routes.handle(
+            &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
+            Some(&owner), "direct-free-canonical",
+        ).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK, "{request:?}");
+        assert!(!reply.headers().contains_key("x-tofu-task-id"));
+        let wire = tokio::time::timeout(std::time::Duration::from_secs(5), reply.into_body().collect())
+            .await.unwrap().unwrap().to_bytes();
+        let stream = String::from_utf8_lossy(&wire);
+        assert_eq!(exchange.request.lock().unwrap().as_ref().unwrap()["model"], "wire-mock-gpt");
+        assert!(stream.contains("Wave8!"), "{stream}");
+        assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
+    }
 
     for billable_field in ["input", "cache_read"] {
         {
@@ -1455,12 +1461,14 @@ async fn direct_chat_uses_the_wire_model_of_a_free_structured_selection() {
             price["input"] = json!(0);
             price[billable_field] = json!(1);
         }
-        let refused = routes.handle(
-            &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
-            Some(&owner), "direct-paid-structured",
-        ).await.unwrap();
-        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+        for request in &requests {
+            let refused = routes.handle(
+                &Method::POST, "/api/v4/chat/stream-direct", None, &headers, request.clone(),
+                Some(&owner), "direct-paid-canonical",
+            ).await.unwrap();
+            assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(exchange.calls.load(Ordering::SeqCst), requests.len());
+        }
     }
 }
 

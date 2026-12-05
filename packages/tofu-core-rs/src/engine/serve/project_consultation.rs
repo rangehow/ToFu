@@ -5,7 +5,9 @@ use crate::engine::context::estimate_messages_tokens;
 use crate::engine::ports::{ProviderPort, ProviderRequest, StreamItem, ToolPort};
 use crate::engine::types::{EffectClass, ProviderOutcome, ToolCall, ToolRun};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tofu_contracts::project_dispatch::DispatchDocument;
+use tofu_contracts::project_model_settlement::{
+    ModelSettlement, WorkerClaim as SettlementClaim, FIELD,
+};
 
 pub(super) const MARKER: &str = "_projectConsultationV1";
 
@@ -14,6 +16,9 @@ pub(super) struct Admission<'a> {
     owner: u64,
     project: &'a str,
     assignment: &'a str,
+    conversation: &'a str,
+    turn: &'a str,
+    attempt: &'a str,
     model: &'a str,
     pub(super) brief: &'a str,
     event: &'a Value,
@@ -37,6 +42,7 @@ impl<'a> Admission<'a> {
         let cap = reservation["tokens"].as_u64()?;
         let deadline = reservation["deadline"].as_f64()?;
         if marker["owner"] != owner
+            || reservation["transactionalSettlement"] != true
             || event["root_task_id"] != task
             || event["attempt_task_id"] != task
             || event["attempt_ordinal"] != 1
@@ -54,6 +60,9 @@ impl<'a> Admission<'a> {
             owner,
             project: marker["projectPath"].as_str()?,
             assignment: marker["assignmentId"].as_str()?,
+            conversation: start["conversationId"].as_str()?,
+            turn: start["turnId"].as_str()?,
+            attempt: start["attemptId"].as_str()?,
             model: config["model"].as_str()?,
             brief: reservation["brief"].as_str()?,
             event,
@@ -72,46 +81,29 @@ impl<'a> Admission<'a> {
     }
 
     fn settle(&self, used: Option<u64>) -> Result<(), String> {
-        let hashed = format!("{:x}", Sha256::digest(self.assignment.as_bytes()));
-        let requests = [self.assignment, hashed.as_str()].map(|id| {
-            let query = json!({"user_id":self.owner,"project_path":self.project,"collection":"assignments","id":id});
-            ("project.dispatch.get".to_owned(), query.as_object().cloned())
-        });
-        let [direct, segmented] = self.client.query_many(&requests, None).try_into()
-            .map_err(|_| "incomplete project assignment reads")?;
-        let mut document = DispatchDocument::resolve_envelopes(
-            self.assignment, &hashed,
-            direct.map_err(|error: tofu_storage_client::StorageError| error.code)?,
-            segmented.map_err(|error: tofu_storage_client::StorageError| error.code)?,
-        )
-        .map_err(|_| "project assignment identity changed before settlement")?
-        .ok_or("project assignment version missing")?;
-        if document.record()["modelAttempts"] != json!([self.event]) {
-            return Err("project model intent changed before settlement".into());
-        }
-        let mut event = self.event.clone();
-        event["phase"] = json!("settled");
-        event["usage_complete"] = json!(used.is_some());
-        event["reported_tokens"] = json!(used.unwrap_or(0));
-        event["account_observed_tokens"] = json!(used.unwrap_or(0));
-        document.record_mut()["modelAttempts"] = json!([event]);
-        let patch = json!({
-            "user_id":self.owner,"project_path":self.project,
-            "changes":[{"collection":"assignments","id":document.storage_id,
-                "expected_version":document.version,"value":document.stored_value()}]
-        });
         let task = self.event["root_task_id"]
             .as_str()
             .ok_or("project task missing")?;
-        self.client
+        let request = json!({"user_id":self.owner,"project_path":self.project,(FIELD):ModelSettlement {
+            assignment_id:self.assignment.to_owned(), conversation_id:self.conversation.to_owned(),
+            turn_id:self.turn.to_owned(), attempt_id:self.attempt.to_owned(), task_id:task.to_owned(),
+            worker_claim:SettlementClaim {worker_id:self.claim.worker_id.clone(),fencing_token:self.claim.fencing_token},
+            intent:self.event.clone(), used_tokens:used,
+        }});
+        let response = self
+            .client
             .command(
                 "project.dispatch.commit",
-                patch.as_object(),
+                request.as_object(),
                 Some(&format!("project-model-settle:{task}")),
                 None,
             )
             .map_err(|error| error.code)?;
-        Ok(())
+        if response["ok"] == true {
+            Ok(())
+        } else {
+            Err("Project model settlement was not acknowledged".into())
+        }
     }
 }
 
@@ -149,13 +141,20 @@ impl ProviderPort for SingleCall<'_> {
             };
         }
         let task = admission.event["root_task_id"].as_str().unwrap_or("");
-        if !verify_worker_claim_state(admission.client, task, admission.claim, now_unix_ms())
-            .is_ok_and(|state| state["ok"] == true && !worker_cancellation_requested(&state))
-            || cancel.is_cancelled()
-        {
+        let Ok(proof) =
+            verify_worker_claim_state(admission.client, task, admission.claim, now_unix_ms())
+        else {
             return ProviderOutcome::Internal {
                 detail: "Project consultation lost its worker publication fence".into(),
             };
+        };
+        if proof["ok"] != true {
+            return ProviderOutcome::Internal {
+                detail: "Project consultation lost its worker publication fence".into(),
+            };
+        }
+        if worker_cancellation_requested(&proof) || cancel.is_cancelled() {
+            return unspent_cancellation(admission);
         }
         if admission.output_cap() == 0 {
             return ProviderOutcome::Internal {
@@ -171,9 +170,7 @@ impl ProviderPort for SingleCall<'_> {
             .filter(|delay| !delay.is_zero())
         else {
             cancel.cancel("project_dispatch_deadline");
-            return ProviderOutcome::Cancelled {
-                partial_text: String::new(),
-            };
+            return unspent_cancellation(admission);
         };
         let result = thread::scope(|scope| {
             let (done, stop) = std::sync::mpsc::channel::<()>();
@@ -214,6 +211,17 @@ impl ProviderPort for SingleCall<'_> {
             }
             _ => result,
         }
+    }
+}
+
+fn unspent_cancellation(admission: &Admission<'_>) -> ProviderOutcome {
+    match admission.settle(Some(0)) {
+        Ok(()) => ProviderOutcome::Cancelled {
+            partial_text: String::new(),
+        },
+        Err(error) => ProviderOutcome::Internal {
+            detail: format!("Project model settlement failed: {error}"),
+        },
     }
 }
 

@@ -1,4 +1,4 @@
-//! Settle a retained analysis answer that cites an independently settled experiment.
+//! Settle a retained analysis answer that cites independently settled experiments.
 
 use std::collections::HashSet;
 
@@ -13,8 +13,7 @@ use crate::json_util::canonical_digest;
 
 pub struct AnalysisSettlement {
     pub result: Value,
-    pub experiment_task: String,
-    pub run_id: String,
+    pub sources: Vec<Value>,
 }
 
 /// Consider only completed runs whose own workspace record retained successful receipts.
@@ -58,7 +57,7 @@ fn source_references(run: &Value) -> impl Iterator<Item = &str> {
 }
 
 /// Uses the existing analysis claim cleaner and accepts no new tool receipts.
-/// Each accepted claim reference belongs to the one proven source run.
+/// Each accepted claim reference belongs to a proven source run.
 pub fn prepare_analysis_settlement(
     journal: &ManuscriptJournal<'_>,
     owner_id: u64,
@@ -90,11 +89,19 @@ pub fn prepare_analysis_settlement(
         .flat_map(source_references)
         .filter(|reference| cited_sources.contains(reference))
         .collect();
+    let mut allowed = HashSet::new();
+    let mut sources = Vec::new();
     for run in candidate_runs(workspace) {
+        let refs: HashSet<_> = source_references(run).map(str::to_owned).collect();
+        if !refs.iter().any(|reference| {
+            cited_run_refs.contains(reference.as_str()) && !allowed.contains(reference)
+        }) {
+            continue;
+        }
         let experiment_task = run["task_id"].as_str().expect("candidate run has a task");
         let canonical_run = normalize_run_evidence(&json!([run]))
             .map_err(ManuscriptResumeError::InvalidManuscript)?;
-        let verified = experiments.iter().any(|row| {
+        let verified = experiments.iter().find(|row| {
             let terminal = &row["value"];
             row["version"] == 1
                 && terminal["schema_version"] == 1
@@ -110,33 +117,36 @@ pub fn prepare_analysis_settlement(
                 && normalize_run_evidence(&terminal["result"]["workspace"]["runs"])
                     .is_ok_and(|runs| runs.contains(&canonical_run[0]))
         });
-        if !verified {
-            continue;
-        }
-        let refs: HashSet<_> = source_references(run).map(str::to_owned).collect();
-        if !cited_run_refs
+        let Some(verified) = verified else { continue };
+        let run_id = run["id"].as_str().ok_or(Unsupported)?;
+        if sources
             .iter()
-            .all(|reference| refs.contains(*reference))
+            .any(|source: &Value| source["run_id"] == run_id)
         {
-            continue;
+            return Err(Unsupported);
         }
-        let claims = sanitize_claims(&proposal["claims"], &[], &refs);
-        if !claims.iter().any(|claim| {
-            claim["evidence_refs"]
-                .as_array()
-                .is_some_and(|refs| !refs.is_empty())
-        }) {
-            continue;
-        }
-        let cleaned = json!({"summary":proposal["summary"],"claims":claims});
-        let result =
-            prepare_verified_update("analyze", workspace, &cleaned, &answer, task_id, now)?;
-        let run_id = run["id"].as_str().ok_or(Unsupported)?.to_owned();
-        return Ok(AnalysisSettlement {
-            result,
-            experiment_task: experiment_task.to_owned(),
-            run_id,
-        });
+        allowed.extend(refs);
+        sources.push(json!({
+            "experiment_task":experiment_task,
+            "run_id":run_id,
+            "terminal_digest":verified["value"]["result_digest"],
+        }));
     }
-    Err(Unsupported)
+    if !cited_run_refs
+        .iter()
+        .all(|reference| allowed.contains(*reference))
+    {
+        return Err(Unsupported);
+    }
+    let claims = sanitize_claims(&proposal["claims"], &[], &allowed);
+    if !claims.iter().any(|claim| {
+        claim["evidence_refs"]
+            .as_array()
+            .is_some_and(|refs| !refs.is_empty())
+    }) {
+        return Err(Unsupported);
+    }
+    let cleaned = json!({"summary":proposal["summary"],"claims":claims});
+    let result = prepare_verified_update("analyze", workspace, &cleaned, &answer, task_id, now)?;
+    Ok(AnalysisSettlement { result, sources })
 }

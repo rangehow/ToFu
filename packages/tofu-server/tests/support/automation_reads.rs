@@ -39,7 +39,12 @@ fn sqlite_lists_owned_automation_projects_and_reads_their_details() {
         |_, _| {},
     );
     let fetch = |path: &str, status| {
-        knowledge_batch_upload::json_response(&get(server.address, path), status)
+        let body = knowledge_batch_upload::json_response(&get(server.address, path), status);
+        if status == 200 {
+            body["data"].clone()
+        } else {
+            body
+        }
     };
     let projects = "/api/v4/automations/projects";
     let first = fetch(&format!("{projects}?limit=1"), 200);

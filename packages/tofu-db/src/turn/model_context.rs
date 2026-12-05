@@ -94,7 +94,7 @@ impl ContinuePlanRequest {
         {
             return Err(typed_conflict(TurnConflictKind::ProjectionStale));
         }
-        let (id, current) =
+        let (id, current, _) =
             attempt_source(database, transaction, public, self.projection_revision)?;
         let status = current
             .as_ref()

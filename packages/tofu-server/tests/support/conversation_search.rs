@@ -157,7 +157,7 @@ fn sqlite_sync_snapshot_returns_owned_turns_and_missing_conversations() {
     );
     let connection = root.join("storage-connection.json");
     let server = start_server_at_connection(root, owner, |_, _| {});
-    let fetch = |suffix, status| {
+    let fetch = |suffix: &str, status| {
         json_response(
             &get(server.address, &format!("/api/v4/conversations/{suffix}")),
             status,

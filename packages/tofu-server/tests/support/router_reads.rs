@@ -86,7 +86,7 @@ fn sqlite_router_reads_filter_exact_partitions() {
         }),
         |_, _| {},
     );
-    let fetch = |suffix, status| {
+    let fetch = |suffix: &str, status| {
         let body = json_response(
             &get(server.address, &format!("/api/v4/router/{suffix}")),
             status,

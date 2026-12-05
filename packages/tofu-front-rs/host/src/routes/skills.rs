@@ -22,7 +22,6 @@ use crate::auth::AuthContext;
 use crate::routes::memory::{
     coerce_str_list, has_pending_legacy_migration, has_pending_server_legacy_migration,
     memory_fs_mutex, parse_frontmatter, py_title_case, value_as_py_str, which_binary,
-    FrontmatterOutcome,
 };
 use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
@@ -608,10 +607,7 @@ fn read_skill_package_record_with_metadata(
         (meta.into_iter().collect(), body)
     };
     let (mut meta, body) = match metadata {
-        SkillMetadataRead::Standard => match parse_frontmatter(&text) {
-            FrontmatterOutcome::Parsed(m, b) => (m, b),
-            FrontmatterOutcome::NeedsYamlFallback => parse_native(),
-        },
+        SkillMetadataRead::Standard => parse_frontmatter(&text).into_parts(),
         SkillMetadataRead::MemoryToggle => parse_native(),
     };
 

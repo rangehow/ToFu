@@ -462,6 +462,21 @@ Each call settles once. Side-effect retries require idempotency, call IDs remain
 **Well-formed result text.** Problem: producers can hand over unpaired UTF-16 surrogates. pymupdf4llm table extraction of an arXiv PDF clipped a Mathematical Alphanumeric letter to its high half (TB2.1 Tofu r1, constraints-scheduling); JSON `\udXXX` escapes and JavaScript string slicing do the same. UTF-8 cannot encode them, so sizing the program input crashed the turn (`program_results.retain_program_result`), and the store wire, artifact repository and provider request encoder all refuse them: a settled tool message holding one would fail every later model request of the conversation. Decision: `lib/tools/result_value.py::well_formed_text` is the one repair. Each unpaired code unit becomes U+FFFD, as `String.prototype.toWellFormed` does; a pair split across two code points is rejoined; clean text is returned unchanged, ASCII without a scan. `ResultPart` (text and metadata strings) and `TrustedResultText` apply it at construction, so canonical evidence and every settled model projection stay encodable whichever producer built them. The JavaScript bridge applies it to guest strings ([gateway contract](../contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md#isolated-full-javascript-adapter)). Coverage is unchanged, since an unpaired surrogate encodes no character, and repositories keep refusing invalid text. Alternatives rejected: a try/except at each strict encoder (program retention, artifact chunks, store wire, provider request and more; any new encoder would reopen the crash); refusing or degrading a whole result for one invalid code unit; escaping it as visible `\udXXX` text, which forges content the producer never emitted. Verify `tests/tools/test_well_formed_result_text.py`.
 ## MCP boundary
 
+The native `POST /api/v4/mcp/connect` accepts a single explicit server
+name. The API sends only the name and the authenticated storage scope
+to the current execution incarnation. That resident reads the caller's
+enabled row from `config/mcp_servers/<owner>.json` and confirms the normal
+MCP handshake and tool inventory before returning success. Two requests
+for the same configuration share one live session. A changed live
+configuration needs explicit lifecycle management before it can replace
+the current session. Configuration credentials stay inside the resident
+and its MCP child.
+
+The cached Research capability inventory uses the same live bridge.
+The catalog read only inspects the cache. An explicit connect to a
+disabled entry returns a conflict. The separate connect-all operation
+remains unavailable when the owner has enabled entries.
+
 ### Antigravity account and prompt
 
 **Settings → Subscription Login → Antigravity** owns the subscription account: it signs in the official [Antigravity ACP CLI](https://antigravity.google/docs/ide/extensions/acp), verifies the CLI's Google session by opening one authenticated ACP session, records a non-secret local-CLI binding, and states that quota is readable only in `agy /usage`. The one-off text prompt is a capability and now lives at **Settings → MCP → Antigravity**; neither surface creates a Gemini model-provider route. The opt-in MCP connector below remains available for chat integrations that explicitly need a model-called tool.

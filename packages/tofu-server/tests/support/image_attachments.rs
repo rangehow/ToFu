@@ -5,6 +5,8 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 const PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDAT\x78\xda\x63\x64\xf8\x0f\0\x01\x05\x01\x01\x27\x18\xe3\x66\0\0\0\0IEND\xae\x42\x60\x82";
+const REPLACEMENT_PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAARdEVYdFRpdGxlAFJlcGxhY2VtZW50rVYY/QAAAABJRU5ErkJggg==";
 
 #[test]
 fn native_image_turn_retains_owned_knowledge_source_in_tofu_db() {
@@ -111,7 +113,15 @@ fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Val
     assert_eq!(retry["data"]["attempt"], admitted["data"]["attempt"]);
     let delete = format!("/api/v4/media/attachments/{id}?draft=1");
     assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 409 "));
-    assert_resident_image_requests(server, root, connection, &admitted["data"]);
+    let mut replacement = PNG_BYTES[..PNG_BYTES.len() - 12].to_vec();
+    replacement.extend_from_slice(b"\0\0\0\x11tEXtTitle\0Replacement\xadV\x18\xfd");
+    replacement.extend_from_slice(&PNG_BYTES[PNG_BYTES.len() - 12..]);
+    let replacement = upload(&replacement, 200);
+    let replacement_id = replacement["data"]["attachment"]["attachmentId"].as_str().unwrap();
+    assert_ne!(replacement_id, id);
+    assert_resident_image_requests(server, root, connection, &admitted["data"], replacement_id);
+    let delete = format!("/api/v4/media/attachments/{replacement_id}?draft=1");
+    assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 409 "));
 }
 
 fn assert_resident_image_requests(
@@ -119,6 +129,7 @@ fn assert_resident_image_requests(
     root: &Path,
     connection: &Value,
     admitted: &Value,
+    replacement_id: &str,
 ) {
     let storage_config = root.join("resident-storage.json");
     std::fs::write(&storage_config, connection.to_string()).unwrap();
@@ -127,7 +138,7 @@ fn assert_resident_image_requests(
     let address = listener.local_addr().unwrap();
     let (sent, received) = mpsc::channel();
     let provider = thread::spawn(move || {
-        for _ in 0..2 {
+        for _ in 0..4 {
             let (socket, _) = listener.accept().unwrap();
             socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
             let mut wire = BufReader::new(socket);
@@ -171,8 +182,10 @@ fn assert_resident_image_requests(
         stderr: Arc::new(Mutex::new(String::new())),
     };
     let turn = admitted["turn"]["turnId"].as_str().unwrap();
+    let submitted_turn = admitted["submittedTurn"]["turnId"].as_str().unwrap();
+    let attempt_path = format!("/api/v4/conversations/owned-image/turns/{turn}/attempts");
     let mut attempt = admitted["attempt"]["attemptId"].as_str().unwrap().to_owned();
-    for index in 0..2 {
+    for index in 0..4 {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             let state = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, &attempt, false).unwrap();
@@ -190,16 +203,47 @@ fn assert_resident_image_requests(
         let user = request["messages"].as_array().unwrap().iter()
             .find(|entry| entry["role"] == "user").unwrap();
         let image = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG_BASE64}")}});
-        assert_eq!(user["content"], json!([image, image]));
+        let expected = match index {
+            2 => json!([{"type":"image_url","image_url":{"url":format!("data:image/png;base64,{REPLACEMENT_PNG_BASE64}")}}]),
+            3 => json!("Edited without images"),
+            _ => json!([image, image]),
+        };
+        assert_eq!(user["content"], expected);
         assert!(!request.to_string().contains("file:///forged.png"));
-        if index == 0 {
+        if index < 3 {
             let previous = tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, "owned-image", turn).unwrap();
+            let mut command = json!({
+                "commandId":format!("image-regenerate-{index}"),"operation":"regenerate",
+                "config":{"model":"gpt-4.1"},
+                "expectedProjectionRevision":previous["projectionRevision"],
+            });
+            if index > 0 {
+                let submitted = tofu_core_rs::engine::storage_v2::read_turn_record(
+                    &client, 1, "owned-image", submitted_turn,
+                ).unwrap();
+                command["expectedInputProjectionRevision"] = submitted["projectionRevision"].clone();
+                command["inputUpdate"] = if index == 1 {
+                    json!({"content":"","images":[{"kind":"image","attachmentId":replacement_id,
+                        "sourceUrl":"file:///forged.png","imageDigest":"forged"}]})
+                } else {
+                    json!({"content":"Edited without images","images":[]})
+                };
+                if index == 1 {
+                    let mut missing = command.clone();
+                    missing["commandId"] = json!("missing-edit-image");
+                    missing["inputUpdate"]["images"][0]["attachmentId"] = json!("missing-image");
+                    let response = request_with_body(server.address, "POST", &attempt_path, None, &missing.to_string());
+                    assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+                    let mut stale = command.clone();
+                    stale["commandId"] = json!("stale-edit-image");
+                    stale["expectedInputProjectionRevision"] = json!(0);
+                    let response = request_with_body(server.address, "POST", &attempt_path, None, &stale.to_string());
+                    assert!(response.starts_with("HTTP/1.1 409 "), "{response}");
+                }
+            }
             let reply = request_with_body(server.address, "POST",
-                &format!("/api/v4/conversations/owned-image/turns/{turn}/attempts"), None,
-                &json!({
-                    "commandId":"image-regenerate","operation":"regenerate","config":{"model":"gpt-4.1"},
-                    "expectedProjectionRevision":previous["projectionRevision"],
-                }).to_string(),
+                &attempt_path, None,
+                &command.to_string(),
             );
             assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
             let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();

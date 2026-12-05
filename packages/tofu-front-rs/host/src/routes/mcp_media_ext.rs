@@ -97,6 +97,13 @@ fn load_owner_mcp_config(routes: &NativeRoutes, owner: i64) -> Map<String, Value
     Map::new()
 }
 
+fn mcp_connect_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    crate::routes::v4_problem_with_code(
+        method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+        "The resident MCP owner could not confirm a connection.", path, request_id,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -118,29 +125,32 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
-            let target = parsed
-                .get("server")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            let cfg = load_owner_mcp_config(routes, owner);
+            let target = match parsed.get("server") {
+                Some(Value::String(name)) => name.trim(),
+                None => "",
+                _ => return Some(v4_bad_request(method, "The MCP server name must be a string.", path, request_id)),
+            };
             if !target.is_empty() {
-                if !cfg.contains_key(target) {
-                    return Some(v4_not_found(
-                        method,
-                        &format!("Server \"{target}\" not in config"),
-                        path,
-                        request_id,
-                    ));
-                }
-                return None;
+                let (Some(principal), Some(port)) = (principal, routes.task_execution()) else {
+                    return Some(mcp_connect_unavailable(method, path, request_id));
+                };
+                let principal = principal.clone();
+                let port = port.clone();
+                let target = target.to_owned();
+                let result = tokio::task::spawn_blocking(move || port.connect_configured_mcp(&principal, &target)).await;
+                return Some(match result {
+                    Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                    Ok(Err(error)) => crate::routes::v4_problem(
+                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    ),
+                    Err(_) => mcp_connect_unavailable(method, path, request_id),
+                });
             }
-            let any_enabled = cfg.values().any(|v| {
-                v.as_object()
-                    .and_then(|o| o.get("enabled"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true)
-            });
+            let Some(cfg) = crate::routes::mcp::load_config(routes, owner) else {
+                return Some(mcp_connect_unavailable(method, path, request_id));
+            };
+            let any_enabled = crate::routes::mcp::has_any_enabled_server(&cfg)
+                || crate::routes::mcp::has_any_enabled_server(&load_owner_mcp_config(routes, owner));
             if !any_enabled && !routes.has_execution_activity() {
                 return Some(v4_json_response(
                     method,
@@ -153,7 +163,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            Some(mcp_connect_unavailable(method, path, request_id))
         }
         McpMediaExtRoute::McpDisconnect => {
             let parsed = match parse_json_body(body, headers, false, false, Some(&["server"])) {

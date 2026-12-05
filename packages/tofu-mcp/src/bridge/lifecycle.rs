@@ -345,6 +345,28 @@ impl Bridge {
         Ok(tools)
     }
 
+    /// Ensure a saved configuration has one live connection in this bridge.
+    pub(crate) async fn connect_saved_server(&self, name: &str, config: Value) -> Value {
+        let lock = self.reconnect_lock(name);
+        let _guard = lock.lock().await;
+        {
+            let state = self.lock();
+            if let Some(handle) = state.servers.get(name).filter(|handle| {
+                handle.session.as_ref().is_some_and(|session| !session.is_transport_closed())
+            }) {
+                if handle.config != config {
+                    return json!({"error":"mcp_connect_config_changed"});
+                }
+                let tools = handle.tools.iter().filter_map(|tool| tool["name"].as_str());
+                return json!({"tools":tools.collect::<Vec<_>>(),"reused":true});
+            }
+        }
+        match self.connect_server(name, config).await {
+            Ok(tools) => json!({"tools":tools,"reused":false}),
+            Err(_) => json!({"error":"mcp_connect_failed"}),
+        }
+    }
+
     /// `_disconnect_one`: close one transport (bounded). `forget` drops the
     /// breaker and stored configuration (explicit user removal);
     /// `preserve_catalog` keeps the handle and catalog (idle parking).

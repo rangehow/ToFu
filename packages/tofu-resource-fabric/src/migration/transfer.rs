@@ -11,7 +11,7 @@ use crate::{
         TransportError,
     },
     workspace_file::{validate_limit, WorkspaceReadOperation},
-    workspace_mutation::{apply_remote_mutation, seal_remote_mutation, MutationTicket, RemoteMutation},
+    workspace_mutation::{apply_remote_mutation, apply_remote_upload, seal_remote_mutation, MutationTicket, RemoteMutation, RemoteUpload},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
@@ -31,6 +31,7 @@ enum Operation {
     Read,
     List,
     Mutate,
+    UploadFile,
     SealMutation,
 }
 
@@ -43,6 +44,7 @@ impl Operation {
             Self::Read => "read",
             Self::List => "list",
             Self::Mutate => "mutate",
+            Self::UploadFile => "upload-file",
             Self::SealMutation => "seal-mutation",
         }
     }
@@ -87,6 +89,14 @@ impl SshWorkspaceConnection {
         request.ticket.validate()?;
         let data = serde_json::to_vec(request).map_err(io::Error::other)?;
         let mut command = remote_with_operand(&self.0, Operation::Mutate, root, Some(data))?;
+        command.stdin(Stdio::piped()).stdout(Stdio::piped());
+        Ok(command)
+    }
+
+    pub fn upload_command(&self, root: &Path, request: &RemoteUpload) -> io::Result<Command> {
+        request.mutation.ticket.validate()?;
+        let data = serde_json::to_vec(request).map_err(io::Error::other)?;
+        let mut command = remote_with_operand(&self.0, Operation::UploadFile, root, Some(data))?;
         command.stdin(Stdio::piped()).stdout(Stdio::piped());
         Ok(command)
     }
@@ -340,7 +350,7 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
             let expected = parse_version(&decode(version)?)?;
             import_tree(root, &expected, input)?
         }
-        (b"mutate" | b"seal-mutation", [operand]) => {
+        (b"mutate" | b"upload-file" | b"seal-mutation", [operand]) => {
             let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
                 .ok_or_else(|| io::Error::other("The SSH account has no absolute home directory."))?;
             let directory = Path::new(&home).join(".tofu-workspace-mutations");
@@ -349,6 +359,9 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
                 let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
                 let operation = serde_json::from_reader(BufReader::new(input)).map_err(|_| bad_request())?;
                 apply_remote_mutation(&directory, root, &request, operation).map_err(io::Error::other)?
+            } else if op == b"upload-file" {
+                let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
+                apply_remote_upload(&directory, root, request, BufReader::new(input))?
             } else {
                 let ticket = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
                 seal_remote_mutation(&directory, &ticket)?

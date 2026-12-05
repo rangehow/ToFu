@@ -155,7 +155,7 @@ fn required_tier(cmd_type: &str, params: Option<&Map<String, Value>>) -> Option<
         | "project_read_files"
         | "project_grep_search"
         | "project_find_files" => Some("read"),
-        "desktop_write_file" | "desktop_move_file" | "project_write_file"
+        "desktop_write_file" | "desktop_move_file" | "project_write_file" | "resource_workspace_upload_file"
         | "project_apply_diff" | "project_edit_file" => Some("write"),
         "desktop_run_command"
         | "desktop_open_file"

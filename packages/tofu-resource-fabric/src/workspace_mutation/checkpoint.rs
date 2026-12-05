@@ -1,13 +1,13 @@
 //! The provider's per-binding high-water mark. It is written before touching
 //! user files and never expires while the registered provider identity exists.
 
-use super::{FileMutation, MutationReceipt, MutationTicket, RemoteMutation};
+use super::{FileMutation, MutationReceipt, MutationTicket, RemoteMutation, RemoteUpload};
 use crate::workspace_execution::{CommandOutput, WorkspaceExecResult};
 use rustix::fs::{flock, open, openat, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::Path,
 };
@@ -135,21 +135,33 @@ pub fn apply_remote_mutation(
     request: &RemoteMutation,
     operation: FileMutation,
 ) -> io::Result<MutationReceipt> {
-    update(
-        directory,
-        &request.ticket,
-        MutationReceipt::Unknown,
-        Some(|| {
-            Ok(
-                match crate::migration::mutate_file(root, &request.relative, operation) {
-                    Ok(summary) => MutationReceipt::Applied { summary },
-                    Err(error) => MutationReceipt::Refused {
-                        detail: error.to_string(),
-                    },
-                },
-            )
-        }),
-    )
+    apply_file_effect(directory, &request.ticket, || {
+        crate::migration::mutate_file(root, &request.relative, operation)
+    })
+}
+
+pub fn apply_remote_upload(
+    directory: &Path,
+    root: &Path,
+    request: RemoteUpload,
+    input: impl Read,
+) -> io::Result<MutationReceipt> {
+    apply_file_effect(directory, &request.mutation.ticket, || {
+        crate::migration::upload_file(root, &request.mutation.relative, request.file, input)
+    })
+}
+
+fn apply_file_effect(
+    directory: &Path,
+    ticket: &MutationTicket,
+    apply: impl FnOnce() -> io::Result<String>,
+) -> io::Result<MutationReceipt> {
+    update(directory, ticket, MutationReceipt::Unknown, Some(|| {
+        Ok(match apply() {
+            Ok(summary) => MutationReceipt::Applied { summary },
+            Err(error) => MutationReceipt::Refused { detail: error.to_string() },
+        })
+    }))
 }
 
 /// Wait for an entered attempt or atomically fence a request not yet received.

@@ -7,10 +7,14 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
-use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP};
+use tofu_resource_fabric::network::relay_socket::{
+    socket_address, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
+    WORKSPACE_UPLOAD_FRAME,
+};
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
-use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
+use tofu_resource_fabric::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
+use http_body_util::BodyExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -55,8 +59,10 @@ impl Drop for Listener {
 
 enum Request {
     PublicPage(PublicPage),
+    PublicStream(PublicPage),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
+    Upload(WorkspaceUploadRequest),
     Execute(WorkspaceExecRequest),
 }
 
@@ -75,6 +81,14 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     }
     let mut bytes = vec![0; size];
     stream.read_exact(&mut bytes).await?;
+    if bytes.first() == Some(&PUBLIC_STREAM_FRAME) {
+        let url = std::str::from_utf8(&bytes[1..]).map_err(io::Error::other)?;
+        return PublicPage::parse(url).map(Request::PublicStream)
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into());
+    }
+    if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
+        return serde_json::from_slice(&bytes[1..]).map(Request::Upload).map_err(io::Error::other);
+    }
     if bytes.first() == Some(&WORKSPACE_EXEC_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Execute).map_err(io::Error::other);
     }
@@ -110,6 +124,30 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 let _ = stream.write_all(&bytes).await;
             }
         }
+        Request::PublicStream(page) => {
+            let (mut incoming, mut outgoing) = stream.into_split();
+            let send = async {
+                let Some(mut body) = routes.open_shared_public_page(owner, &page).await? else {
+                    return outgoing.write_u8(0).await;
+                };
+                outgoing.write_u8(1).await?;
+                while let Some(frame) = body.frame().await {
+                    let frame = frame.map_err(io::Error::other)?;
+                    if let Ok(bytes) = frame.into_data() {
+                        if !bytes.is_empty() {
+                            let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+                            outgoing.write_u32(length).await?;
+                            outgoing.write_all(&bytes).await?;
+                        }
+                    }
+                }
+                outgoing.write_u32(0).await
+            };
+            tokio::select! {
+                _ = send => {},
+                _ = incoming.read_u8() => {},
+            }
+        }
         Request::Workspace(request) => {
             let read = routes.read_workspace(owner, "", request);
             let reply = tokio::select! {
@@ -140,14 +178,12 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             // Once admitted, keep the binding lease through the commit even
             // if the caller disconnects while waiting for the result.
             let result = routes.mutate_workspace(owner, request).await;
-            let (status, message) = match result {
-                Ok(receipt) => (0, receipt),
-                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => (2, error.to_string()),
-                Err(error) => (1, error.to_string()),
-            };
-            if stream.write_u8(status).await.is_ok() {
-                let _ = stream.write_all(message.as_bytes()).await;
-            }
+            let _ = mutation_reply(&mut stream, result).await;
+        }
+        Request::Upload(request) => {
+            let (incoming, mut outgoing) = stream.into_split();
+            let result = routes.upload_workspace(owner, request, incoming).await;
+            let _ = mutation_reply(&mut outgoing, result).await;
         }
         Request::Execute(request) => {
             let (stop, signal) = tokio::sync::watch::channel(false);
@@ -175,4 +211,18 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             }
         }
     }
+}
+
+
+async fn mutation_reply(
+    output: &mut (impl tokio::io::AsyncWrite + Unpin),
+    result: io::Result<String>,
+) -> io::Result<()> {
+    let (status, message) = match result {
+        Ok(receipt) => (0, receipt),
+        Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => (2, error.to_string()),
+        Err(error) => (1, error.to_string()),
+    };
+    output.write_u8(status).await?;
+    output.write_all(message.as_bytes()).await
 }

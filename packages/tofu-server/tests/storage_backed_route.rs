@@ -76,6 +76,8 @@ mod swarm_dispatch;
 mod swarm_dependency;
 #[path = "support/router_reads.rs"]
 mod router_reads;
+#[path = "support/coordinator_report_publication.rs"]
+mod coordinator_report_publication;
 #[path = "support/myday_sqlite.rs"]
 mod myday_sqlite;
 #[path = "support/myday_linked.rs"]

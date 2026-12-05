@@ -1,0 +1,173 @@
+//! The resident Coordinator must publish through the same authority the browser reads.
+#![cfg(target_os = "linux")]
+use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
+use super::knowledge_batch_upload::json_response;
+use super::manual_compaction_sql::Sidecar;
+use super::swarm_dispatch::{connect, connect_authority, launch_server, read_request, send, MODEL};
+use super::*;
+
+const CONVERSATION: &str = "native-coordinator-report-publication";
+const TITLE: &str = "Verified project checkpoint";
+const MESSAGE: &str = "The staged prototype passed the scoped verification.";
+const CALL: &str = "publish-report-fixture";
+
+#[test]
+fn sqlite_coordinator_tool_publishes_a_visible_report() {
+    verify(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_tool_publishes_a_visible_report() {
+    verify(false);
+}
+
+fn verify(sqlite: bool) {
+    let root = scratch("coordinator-report-publication");
+    let sql = sqlite.then(|| Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let (connection, client) = if let Some(sql) = &sql {
+        let config = json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1});
+        let client = connect_authority(&root, &config);
+        (config, client)
+    } else {
+        connect(&root, native.as_ref().unwrap())
+    };
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    let project = project.to_str().unwrap();
+    let seed = |operation, payload: Value, command| {
+        if let Some(sql) = &sql {
+            sql.seed(operation, payload, command)
+        } else {
+            client
+                .command(operation, payload.as_object(), Some(command), None)
+                .unwrap()
+        }
+    };
+    seed(
+        "conversation.create",
+        json!({
+            "conv_id":CONVERSATION,"user_id":1,"settings":{"projectPath":project},
+        }),
+        "report-coordinator-conversation",
+    );
+    let binding = tofu_project::dispatch_repo_ext::seg_key(project);
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","key":format!("1:{binding}"),
+            "user_id":1,"expected_version":0,"value":{
+                "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+            },
+        }),
+        "report-coordinator-binding",
+    );
+
+    let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = provider.local_addr().unwrap();
+    let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
+    catalog["document"]["models"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+        "input":0,"output":0,"cache_read":0,"cache_write":0,
+        "currency":"USD","unit":"per_million_tokens",
+    });
+    client
+        .command(
+            "model_routing.commit",
+            catalog.as_object(),
+            Some("report-local-model"),
+            None,
+        )
+        .unwrap();
+    let initial = launch_server(&root, &connection, false);
+    let path = format!("/api/v4/conversations/{CONVERSATION}/turns");
+    let submitted = json_response(&request_with_body(
+        initial.address, "POST", &path, None,
+        &json!({"commandId":"report-coordinator-turn","message":"Publish the verified checkpoint.",
+            "config":{"model":MODEL}}).to_string(),
+    ), 200);
+    let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    drop(initial);
+
+    let state = root.join("data/execution-service.json");
+    let log = root.join("resident-report.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.clone(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log);
+    let api = launch_server(&root, &connection, true);
+    let (offer, observed) = mpsc::channel();
+    let responder = thread::spawn(move || {
+        let receive = || {
+            let (socket, _) = provider.accept().unwrap();
+            socket
+                .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+                .unwrap();
+            let mut wire = BufReader::new(socket);
+            let request = read_request(&mut wire);
+            (wire, request)
+        };
+        let (mut wire, _) = receive();
+        let arguments = json!({"title":TITLE,"message":MESSAGE,"kind":"progress"});
+        send(
+            &mut wire,
+            json!({"tool_calls":[{"index":0,"id":CALL,"type":"function",
+            "function":{"name":"report_to_user","arguments":arguments.to_string()}}]}),
+            "tool_calls",
+        );
+        let (mut wire, request) = receive();
+        let receipt = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|message| message["role"] == "tool" && message["tool_call_id"] == CALL)
+            .map(|message| message["content"].clone());
+        send(
+            &mut wire,
+            json!({"content":"Project checkpoint recorded.\n[END_TURN: done]"}),
+            "stop",
+        );
+        offer.send(receipt).unwrap();
+    });
+    let receipt = observed
+        .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
+    responder.join().unwrap();
+    let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+    let reports = json_response(
+        &get(
+            api.address,
+            &format!("/api/v4/project/coordination/reports?path={encoded}"),
+        ),
+        200,
+    );
+    assert_eq!(
+        reports["data"]["latest"]["title"], TITLE,
+        "receipt={receipt:?}, reports={reports}"
+    );
+    assert_eq!(
+        reports["data"]["latest"]["content"],
+        format!("{TITLE}\n\n{MESSAGE}")
+    );
+    assert_eq!(reports["data"]["unread"], true);
+    wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+}

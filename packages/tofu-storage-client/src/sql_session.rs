@@ -666,15 +666,16 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let scheduler_read = matches!(
-            operation,
-            "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log"
-        );
-        if scheduler_read
+        let scheduler_kind = match operation {
+            "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
+            "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),
+            _ => None,
+        };
+        if scheduler_kind.is_some()
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
-            return Ok(refusal("database_forbidden", "Scheduled task query escaped the configured owner"));
+            return Ok(refusal("database_forbidden", "Scheduled task request escaped the configured owner"));
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
@@ -765,7 +766,9 @@ impl SessionTransport for SqlSession {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
         } else if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
-        } else if research_index || coordination_bindings || scheduler_read || desktop_read == Some(true) {
+        } else if scheduler_kind.is_some() {
+            scheduler_kind
+        } else if research_index || coordination_bindings || desktop_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind

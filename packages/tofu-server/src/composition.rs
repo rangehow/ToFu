@@ -56,6 +56,7 @@ pub struct Composition {
     pub storage_owner_id: Option<u64>,
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
+    timer_routes: Arc<NativeRoutes>,
     _storage: OpenedStorage,
 }
 
@@ -204,7 +205,7 @@ pub fn compose_with_resident(
         .with_auth(Arc::new(AuthGate::new(storage::auth_owner(
             &storage, owner_id,
         ))))
-        .with_native_routes(routes)
+        .with_native_routes(Arc::clone(&routes))
         .with_request_gate(ExecutionGate::new(Arc::clone(&execution_port)));
     if let Some(sse) = conversation_sse {
         host = host.with_conversation_sse(sse);
@@ -224,11 +225,32 @@ pub fn compose_with_resident(
         storage_owner_id: config.storage.as_ref().map(|storage| storage.owner_id),
         conversation_sse: storage.client.is_some(),
         log_file: None,
+        timer_routes: routes,
         _storage: storage,
     })
 }
 
 impl Composition {
+    pub(crate) async fn recover_saved_ready_timers(
+        &self,
+        logger: &crate::logging::Logger,
+        is_stopping: impl Fn() -> bool,
+    ) {
+        let Some(owner) = self.storage_owner_id.filter(|_| self._storage.client.is_some()) else {
+            return;
+        };
+        let report_error = |code: &str| {
+            logger.warn("server.timer_recovery", &[("code", code.to_owned())]);
+        };
+        match tofu_front_host::routes::scheduler::recover_saved_ready_timers(
+            &self.timer_routes, owner, &is_stopping, report_error,
+        ).await {
+            Ok(()) if !is_stopping() => logger.info("server.timer_recovery.completed", &[]),
+            Ok(()) => {}
+            Err(error) => report_error(&error.code),
+        }
+    }
+
     pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {
         self._storage.client.clone()
     }

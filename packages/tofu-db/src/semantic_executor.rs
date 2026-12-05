@@ -7749,14 +7749,28 @@ fn compile_timer(
         "timer.get" => crate::timer::Request::Get {
             timer_id: timer_id(&payload)?,
         },
-        "timer.list" => crate::timer::Request::List {
-            limit: usize::try_from(optional_nonnegative_integer(&payload, "limit", 50)?)
+        "timer.list" => {
+            let limit = usize::try_from(optional_nonnegative_integer(&payload, "limit", 50)?)
                 .ok()
                 .filter(|limit| {
                     (1..=crate::generated_tofudb_ir::MAX_TIMER_LIST_ROWS).contains(limit)
                 })
-                .ok_or(SemanticExecutionError::InvalidPayload)?,
-        },
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            if payload.get("recovery_page").and_then(Value::as_bool) == Some(true) {
+                let before = match payload.get("before") {
+                    None => None,
+                    Some(value) => {
+                        let cursor = value.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+                        let created_at = cursor.get("created_at").and_then(Value::as_str)
+                            .ok_or(SemanticExecutionError::InvalidPayload)?;
+                        Some((created_at.to_owned(), timer_id(cursor)?))
+                    }
+                };
+                crate::timer::Request::ListActivePage { limit, before }
+            } else {
+                crate::timer::Request::List { limit }
+            }
+        }
         "timer.history" => crate::timer::Request::History,
         "timer.active.list_all" => crate::timer::Request::ActiveListAll {
             limit: usize::try_from(optional_nonnegative_integer(&payload, "limit", 200)?)

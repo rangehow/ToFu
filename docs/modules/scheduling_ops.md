@@ -38,7 +38,9 @@ their resident execution path.
 
 The SQLite owner session also reads scheduled-task lists, details and
 proactive poll history under the configured owner. The proactive summary
-uses the same owned task query.
+uses the same owned task query. Manual scheduled-agent delivery commits its
+Turn, worker job and execution count together through that session. A busy
+target leaves the scheduled task unchanged.
 
 The SQLite owner session exposes list, summary, status with poll history,
 cancellation, and explicit trigger through the timer authority. The session
@@ -362,6 +364,8 @@ Restart must neither lose a durable timer nor execute one occurrence twice; proc
 Timer Watchers register every accepted live watcher without process/owner count admission quotas. `TOFU_TIMER_LIVE_CAP` and `TOFU_TIMER_RESUME_CAP` are retired. Startup recovery uses the internal active feed with limit=0 (all rows through native index pages) and starts every eligible definition; declared positive query limits still select bounded projections. Cross-replica leases and local duplicate registration retain single ownership. Actual thread-start failure rolls back local registration/lease and reports startup failure; tool creation keeps its existing durable cancellation rollback. Native total/active counts remain exact integrity observations and migration no longer refuses definition 513. Waiting watchers share one lazy event loop; blocking storage/model calls use demand workers with no active ceiling or retained idle workers. Cancel wakes waits. Shutdown joins physical calls and releases leases before task quiescence, HTTP/runtime-store closure; failed joins keep dependencies live. Gates include `tests/scheduler/test_timer_wait_runtime.py` (32 blocked peers plus healthy work, stop/cancellation drain) and 512 waiting watchers sharing one thread.
 
 Clock jobs use `schedule_create` (cron/`once:`); readiness waiters use `timer_create` (single-shot continuation, no cron). Schemas remain within 600/450/1000 combined tokens. Timer creation is resident/direct-call under routed exposure, Tool Search and programmatic compaction; other scheduler tools remain searchable. SQL/native admission accepts predicate-only watchers, and native `max_polls=0` preserves unlimited checks. Human-only restart/redeploy waits remain forbidden. A continuation or `current` agent job targets only a conversation whose turn the creating task owns (`completion_conversation_id`): child invocations, conversation-less tasks and headless requests are not offered `timer_create` and are refused both with a typed error (task engine, "Background command delivery owner").
+
+Rust server startup recovers already recorded `ready` verdicts for the selected storage owner on SQLite and native TofuDB. It pages the owner's active timers and shares the manual check's configuration and atomic continuation delivery. An occupied conversation leaves its timer active for a later check or restart. Fresh readiness evaluation and continuous watcher registration still require a resident watcher.
 
 **Problem:** equal command output can hide model recovery or semantic changes; negative agreement does not validate a future positive edge. **Decision:** predicates use zero LLM calls; hybrid/semantic watchers retain verification and require JSON booleans. Cancellation fences model/tool boundaries; the shared no-progress guard stops repeated tool/result loops. **Alternatives rejected:** permanent output caching and promotion after three negative agreements can miss or falsely accept readiness; code-only errors never acquire an ungrounded model fallback.
 

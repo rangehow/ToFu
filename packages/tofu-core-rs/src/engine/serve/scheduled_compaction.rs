@@ -12,7 +12,7 @@ use crate::engine::context::{can_schedule_summary, ContextBudgetConfig, Schedule
 use crate::engine::ports::ProviderPort;
 use crate::engine::provider_routing::ModelRoutingStore;
 use crate::engine::resident::ActiveTurnRegistry;
-use crate::engine::storage_v2::{StorageIdentity, WorkerClaim};
+use crate::engine::storage_v2::{read_turn_record, verify_worker_claim_state, StorageIdentity, WorkerClaim};
 use crate::engine::types::Message;
 
 pub(super) struct Quote {
@@ -67,7 +67,7 @@ impl ScheduledSummarySource for Scope<'_> {
             && can_schedule_summary(&quote.budget, messages)
         {
             self.registry.begin_compaction_retry(
-                &self.identity.task_id, &self.identity.attempt_id, &quote.tenant, quote.revision,
+                self.identity, self.worker, &quote.tenant, quote.revision,
             );
         }
     }
@@ -125,15 +125,11 @@ pub(super) struct Marker {
 
 impl Marker {
     pub(super) fn read(client: &StorageV2Client, identity: &StorageIdentity) -> Option<Self> {
-        Self::read_owned(client, identity.owner_user_id, &identity.conversation_id)
-    }
-
-    fn read_owned(client: &StorageV2Client, owner: u64, conversation: &str) -> Option<Self> {
-        let owner = i64::try_from(owner).ok()?;
-        let key = scheduled_compaction_key(conversation, owner);
+        let owner = i64::try_from(identity.owner_user_id).ok()?;
+        let key = scheduled_compaction_key(&identity.conversation_id, owner);
         let selector = json!({
             "namespace":NAMESPACE, "key":key, "user_id":owner,
-            "conversation_id":conversation,
+            "conversation_id":identity.conversation_id,
         });
         let row = client
             .query("record.get", selector.as_object(), None, None)
@@ -142,7 +138,7 @@ impl Marker {
         let request = value["requestId"].as_str()?;
         let version = row["version"].as_u64().filter(|version| *version > 0)?;
         if value["owner"] != owner
-            || value["conversationId"] != conversation
+            || value["conversationId"] != identity.conversation_id
             || request.is_empty()
             || request.len() > 128
             || !request
@@ -201,20 +197,26 @@ impl Marker {
     }
 }
 
-pub(super) fn verify_hint(
-    client: &StorageV2Client,
-    owner: u64,
+pub(in crate::engine) fn verify_hint(
+    client: &Arc<StorageV2Client>,
+    identity: &StorageIdentity,
+    worker: &WorkerClaim,
     tenant: &str,
-    conversation: &str,
     marker: &str,
     catalog_revision: u64,
 ) -> bool {
-    Marker::read_owned(client, owner, conversation).is_some_and(|record| {
+    Marker::read(client, identity).is_some_and(|record| {
         record.request_id == marker && record.value[CLAIM].is_null()
-            && client.get_authority(owner, tenant).ok().flatten().is_some_and(|catalog| {
-                catalog["revision"].as_u64() == Some(catalog_revision)
+    }) && client.get_authority(identity.owner_user_id, tenant).ok().flatten()
+        .is_some_and(|catalog| catalog["revision"].as_u64() == Some(catalog_revision))
+        && read_turn_record(client, identity.owner_user_id, &identity.conversation_id, &identity.turn_id)
+            .is_ok_and(|turn| {
+                turn["currentAttemptId"] == identity.attempt_id
+                    && turn["laneId"] == "main"
+                    && turn["status"] == "running"
             })
-    })
+        && verify_worker_claim_state(client, &identity.task_id, worker, super::now_unix_ms())
+            .is_ok_and(|state| state["ok"] == true && !super::worker_cancellation_requested(&state))
 }
 
 fn command_id(action: &str, payload: &Value) -> String {

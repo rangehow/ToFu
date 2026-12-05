@@ -9125,7 +9125,7 @@ async fn schedule_compaction_or_get_pending(
             "appliesAt": if attached { "next_model_call" } else { "next_reply" },
         }), request_id)
     };
-    let existing_response = |row: &Value| -> Option<Response<BoxBody>> {
+    let existing_marker = |row: &Value| -> Option<(String, i64, Option<String>)> {
         let marker = row.get("value")?;
         if row["version"].as_u64().is_none_or(|version| version == 0)
             || marker["owner"].as_i64() != Some(owner_id)
@@ -9146,7 +9146,7 @@ async fn schedule_compaction_or_get_pending(
         request_id,
     );
     let respond_existing = |row: Value| async move {
-        match existing_response(&row) {
+        match existing_marker(&row) {
             Some((id, requested_at, reason)) => response(id, requested_at, reason, true).await,
             None => conflict(),
         }

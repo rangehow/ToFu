@@ -38,7 +38,7 @@ use tofu_storage_client::{StorageBackend, StorageObserver, StorageV2Client};
 use super::cancel::CancelToken;
 use super::client_tool_handoff::{self, ClientToolOutcome, ClientToolReply, PendingClientTool};
 use super::steer::{INJECTION_PREVIEW_CHARS, MAX_STEER_TEXT_CHARS, STEER_BLOCK_PREFIX};
-use super::storage_v2::{dispatch_attempt_worker, read_attempt};
+use super::storage_v2::{dispatch_attempt_worker, read_attempt, StorageIdentity, WorkerClaim};
 use crate::pyjson::py_prefix;
 use std::process::Child;
 
@@ -727,8 +727,10 @@ struct ActiveTurnEntry {
     compaction_retry: Option<CompactionRetry>,
 }
 
+#[derive(Clone)]
 struct CompactionRetry {
     generation: Arc<()>,
+    worker: WorkerClaim,
     tenant: String,
     catalog_revision: u64,
     request_id: Option<String>,
@@ -1322,17 +1324,18 @@ impl ActiveTurnRegistry {
 
     pub(super) fn begin_compaction_retry(
         &self,
-        task: &str,
-        attempt: &str,
+        identity: &StorageIdentity,
+        worker: &WorkerClaim,
         tenant: &str,
         catalog_revision: u64,
     ) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = turns.get_mut(task).filter(|turn| {
-            turn.attempt_id == attempt && !turn.cancel.is_cancelled()
+        if let Some(entry) = turns.get_mut(&identity.task_id).filter(|turn| {
+            turn.attempt_id == identity.attempt_id && !turn.cancel.is_cancelled()
         }) {
             entry.compaction_retry = Some(CompactionRetry {
                 generation: Arc::new(()),
+                worker: worker.clone(),
                 tenant: tenant.to_owned(),
                 catalog_revision,
                 request_id: None,
@@ -1352,9 +1355,9 @@ impl ActiveTurnRegistry {
         tenant: &str,
         conversation: &str,
         request_id: &str,
-        verify: impl FnOnce(u64) -> bool,
+        verify: impl FnOnce(&StorageIdentity, &WorkerClaim, u64) -> bool,
     ) -> Option<String> {
-        let (task, attempt, generation, revision) = {
+        let (identity, snapshot) = {
             let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
             let mut candidates = turns.values().filter_map(|entry| {
                 let retry = entry.compaction_retry.as_ref()?;
@@ -1368,21 +1371,31 @@ impl ActiveTurnRegistry {
             if candidates.next().is_some() {
                 return None;
             }
-            (entry.task_id.clone(), entry.attempt_id.clone(), Arc::clone(&retry.generation), retry.catalog_revision)
+            (
+                StorageIdentity {
+                    owner_user_id: owner,
+                    conversation_id: conversation.to_owned(),
+                    task_id: entry.task_id.clone(),
+                    turn_id: entry.turn_id.clone(),
+                    attempt_id: entry.attempt_id.clone(),
+                },
+                retry.clone(),
+            )
         };
-        if !verify(revision) {
+        if !verify(&identity, &snapshot.worker, snapshot.catalog_revision) {
             return None;
         }
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = turns.get_mut(&task).filter(|entry| {
-            entry.attempt_id == attempt && !entry.cancel.is_cancelled()
+        let entry = turns.get_mut(&identity.task_id).filter(|entry| {
+            entry.attempt_id == identity.attempt_id && !entry.cancel.is_cancelled()
         })?;
-        let retry = entry.compaction_retry.as_mut().filter(|retry| Arc::ptr_eq(&retry.generation, &generation))?;
+        let retry = entry.compaction_retry.as_mut()
+            .filter(|retry| Arc::ptr_eq(&retry.generation, &snapshot.generation))?;
         if retry.request_id.as_deref().is_some_and(|id| id != request_id) {
             return None;
         }
         retry.request_id = Some(request_id.to_owned());
-        Some(attempt)
+        Some(identity.attempt_id)
     }
 
     /// List live Turns belonging strictly to `owner_user_id`.
@@ -2383,9 +2396,9 @@ impl ControlHandler for ResidentControlHandler {
                     return Ok(Value::Null);
                 };
                 Ok(self.registry.attach_scheduled_compaction(
-                    request.owner_id, tenant, conversation, marker, |revision| {
+                    request.owner_id, tenant, conversation, marker, |identity, worker, revision| {
                         super::serve::verify_scheduled_compaction_hint(
-                            client, request.owner_id, tenant, conversation, marker, revision,
+                            client, identity, worker, tenant, marker, revision,
                         )
                     },
                 ).map_or(Value::Null, |attempt| json!({"requestId": marker, "attemptId": attempt})))

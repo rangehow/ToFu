@@ -975,7 +975,7 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
     );
     if !exists {
         let mut preview = Obj::new();
-        preview.insert("text".into(), Value::String(steer_text.chars().take(1200).collect()));
+        preview.insert("text".into(), Value::String(steer_text.chars().take(tofu_contracts::turn_steer::PREVIEW_CHARS).collect()));
         if !images.is_empty() {
             preview.insert("images".into(), Value::Array(images));
         }

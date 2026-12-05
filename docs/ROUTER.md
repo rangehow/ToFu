@@ -463,9 +463,12 @@ and the job outcome together. Its deterministic identity preserves the
 original Router relay key across retries and reopens. A missing report or a
 replaced destination settles without adding a notice. Scope excludes the
 Router home and Watchdog, and publication requires an existing owned Router.
-This text-only phase creates no model Attempt or channel delivery. Active
-steering, idle model wake, attachments and question relays are separate
-capabilities.
+When that Router has one bound, running main Attempt with a current Worker
+lease, the same transaction commits a nonhuman steer if the exact notice fits
+the steer preview. The running Attempt can include it in its next provider
+request. The accepted provider round is the authority for consumption.
+Longer notices remain available as complete passive Turns. Idle model wake,
+attachments and question relays remain separate capabilities.
 
 **Historical delivery.** `CoordinatorReports._deliver` called `relay_project_report`
 after the report Turn and attention pointer commit and before the publication

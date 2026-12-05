@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::coordinator_report::{is_report_turn, ReportScope, WorkerClaim};
+use crate::coordinator_report::{is_report_turn, ReportScope, WorkerClaim, ATTEMPT_SCOPE};
 
 pub const ATTEMPT_DESTINATION: &str = "_coordinatorReportDestination";
 pub const JOB_KIND: &str = "router-report-notice";
@@ -94,6 +94,10 @@ impl Reservation {
         )
     }
 
+    pub fn matches_running_router(&self, config: &Value) -> bool {
+        config.get(ATTEMPT_SCOPE) == Some(&json!(self.destination))
+    }
+
     /// The notice body is derived from the stored source Turn, never from a job argument.
     pub fn notice_projection(&self, turn: &Value) -> Option<Value> {
         if !is_report_turn(turn)
@@ -122,6 +126,20 @@ impl Reservation {
             "initiator":"peer","sourceConversationId":self.source.coordinator_id,
         }}))
     }
+}
+
+/// A nonhuman steer has no authored full-text fallback. At the preview
+/// boundary the resident must treat such a body as potentially incomplete.
+pub fn exact_steer_text(projection: &Value) -> Option<&str> {
+    let text = projection["content"].as_str()?;
+    (text.chars().nth(crate::turn_steer::PREVIEW_CHARS - 1).is_none()).then_some(text)
+}
+
+pub fn matches_attempt_job(payload: &Value, conversation: &str, turn: &str, attempt: &str) -> bool {
+    payload["contract"] == "tofu.conversation-attempt-job/v1"
+        && payload["conversationId"] == conversation
+        && payload["turnId"] == turn
+        && payload["attemptId"] == attempt
 }
 
 /// Match compact JSON identities stored by the original Router relay.

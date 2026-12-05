@@ -14172,6 +14172,12 @@ pub struct ResourceChangeData {
     #[serde(rename = "can_confirm")]
     pub can_confirm: bool,
     #[serde(
+        rename = "workspace_execution_review",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_execution_review: Option<ResourceChangeDataWorkspaceExecutionReview>,
+    #[serde(
         rename = "workspace_move_review",
         default,
         skip_serializing_if = "Option::is_none"
@@ -14200,6 +14206,18 @@ pub enum ResourceChangeDataState {
     ColabOffered,
     #[serde(rename = "colab_failed")]
     ColabFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceChangeDataWorkspaceExecutionReview {
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    #[serde(rename = "path")]
+    pub path: String,
+    /// Existing writable logical workspace bindings at the reviewed root.
+    #[serde(rename = "addresses")]
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

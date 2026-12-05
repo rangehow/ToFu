@@ -7149,6 +7149,7 @@
   "devicesPage.change.workspaceSource": "Source resource",
   "devicesPage.change.workspaceTarget": "Target resource",
   "devicesPage.change.workspaceBytes": "Verified data size",
+  "devicesPage.change.workspaceExecutionReview": "Command execution will be available within the existing write permissions for this directory.",
   "devicesPage.change.workspaceMoveId": "Move receipt",
   "devicesPage.change.workspaceMoveRegisterDestination": "The destination directory will be registered with read and write access when the binding switches.",
   "devicesPage.change.workspaceMoveReview": "Switch the workspace binding after verifying the copy. The source files are retained.",

@@ -581,10 +581,30 @@ primary binding or the sole binding. An explicit alias selects its
 binding, and workspace names with multiple matches require an ID or URI.
 The `cwd`-only form still accepts a `tofu://workspace/…` directory address.
 Both forms resolve the live binding on a Linux Home or a paired Linux node.
-To include execution in a workspace review, set `workspace_exec` with
-`workspace_write` in `register_workspace`. For an existing writable
-registration, the same review extends its write grants to execution at their
-current scope. The current directory must have both `workspace.exec` and
+To include execution in a new workspace review, set `workspace_exec` with
+`workspace_write` in `register_workspace`. For an existing workspace, ask in
+chat to enable execution by its name, ID or binding address.
+`resource_change` uses `enable_workspace_execution` and follows the current
+binding. When no primary or sole binding exists, supply its alias.
+The approval shows the reviewed node and directory and the writable binding
+addresses it affects. An exact directory-based execution upgrade uses the
+same address evidence. If that request matches multiple writable bindings,
+the review shows them together and omits a default address.
+
+**Problem.** An execution upgrade could show a newly derived registration
+address after a move even though the current workspace kept its original ID.
+
+**Decision.** Save the actual binding addresses from the reviewed resource
+configuration revision. Confirmation rechecks the reviewed storage identity and
+adds execution to the active write grants without changing their scope or expiry.
+Replaying the same tool call returns the saved review. A changed configuration
+revision requires a fresh review.
+
+**Alternatives considered.** Deriving the address from the new directory
+would lose the workspace's identity. Resolving the address again every time
+the review opens would let another move change the subject of the approval.
+
+The current directory must have both `workspace.exec` and
 `workspace.write` grants and a writable root. Paired workspaces also require
 the node's `workspace_exec` feature and the Home device's execution ceiling.
 Each target resource supplies its own grants after a migration.

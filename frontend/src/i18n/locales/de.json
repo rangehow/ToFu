@@ -7149,6 +7149,7 @@
   "devicesPage.change.workspaceSource": "Quellressource",
   "devicesPage.change.workspaceTarget": "Zielressource",
   "devicesPage.change.workspaceBytes": "Geprüfte Datengröße",
+  "devicesPage.change.workspaceExecutionReview": "Befehle können im Rahmen der bestehenden Schreibrechte für dieses Verzeichnis ausgeführt werden.",
   "devicesPage.change.workspaceMoveId": "Verschiebungsbeleg",
   "devicesPage.change.workspaceMoveRegisterDestination": "Beim Wechsel der Zuordnung wird das Zielverzeichnis mit Lese- und Schreibzugriff registriert.",
   "devicesPage.change.workspaceMoveReview": "Die Zuordnung wird nach Prüfung der Kopie gewechselt. Die Quelldateien bleiben erhalten.",

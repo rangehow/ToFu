@@ -227,6 +227,11 @@ pub(in crate::routes::devices) async fn create(
             }
         }
     };
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let workspace_execution_review = match intent.review_workspace_execution(&config, now) {
+        Ok(review) => review,
+        Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
     let suffix = match random_hex(16) {
         Ok(suffix) => suffix,
         Err(message) => {
@@ -241,6 +246,7 @@ pub(in crate::routes::devices) async fn create(
         intent,
         workspace_move_review,
         paired_workspace_review,
+        workspace_execution_review,
         named_service_request,
         settlement: Settlement::AwaitingConfirmation,
     };
@@ -458,20 +464,21 @@ pub(in crate::routes::devices) async fn confirm(
         record.settlement = if revision != record.base_revision {
             Settlement::RevisionChanged { revision }
         } else {
-            if let ChangeIntent::RegisterWorkspace {
-                workspace_root,
-                workspace_write,
-                native: Some(share),
-                ..
-            } = &record.intent
-            {
-                match super::verify_native_workspace(routes, owner, share, workspace_root.trim(), *workspace_write).await {
+            let workspace = if let Some(review) = &record.workspace_execution_review {
+                Some((review.path.as_str(), review.native_share(), true))
+            } else if let ChangeIntent::RegisterWorkspace { workspace_root, workspace_write, native, .. } = &record.intent {
+                Some((workspace_root.trim(), native.clone(), *workspace_write))
+            } else {
+                None
+            };
+            if let Some((workspace_root, Some(share), write)) = workspace.as_ref() {
+                match super::verify_native_workspace(routes, owner, share, workspace_root, *write).await {
                     Ok(Ok(())) => {},
                     Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
                     Err(error) => return storage(error),
                 }
-            } else if let ChangeIntent::RegisterWorkspace { workspace_root, .. } = &record.intent {
-                let root = workspace_root.trim().to_owned();
+            } else if let Some((workspace_root, None, _)) = workspace {
+                let root = workspace_root.to_owned();
                 let data = routes.data_dir();
                 let verified = tokio::task::spawn_blocking(move || {
                     let path = std::path::Path::new(&root);
@@ -549,6 +556,8 @@ pub(in crate::routes::devices) async fn confirm(
                     Ok(result) => result,
                     Err(error) => return storage(error),
                 }
+            } else if let Some(review) = &record.workspace_execution_review {
+                review.apply(existing, crate::routes::now_millis() as f64 / 1000.0)
             } else {
                 record.intent.next_config(existing, &default_trust_file)
             };

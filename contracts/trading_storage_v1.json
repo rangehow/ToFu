@@ -949,5 +949,29 @@
     "trading_trade_queue",
     "trading_transactions",
     "trading_user_config"
+  ],
+  "ownedRuntimeTables": [
+    {
+      "table": "trading_replay_runs",
+      "columns": [
+        "run_id",
+        "state"
+      ],
+      "primaryKey": [
+        "run_id"
+      ]
+    },
+    {
+      "table": "trading_replay_steps",
+      "columns": [
+        "run_id",
+        "date",
+        "receipt"
+      ],
+      "primaryKey": [
+        "run_id",
+        "date"
+      ]
+    }
   ]
 }

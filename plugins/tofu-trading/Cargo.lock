@@ -1876,6 +1876,7 @@ dependencies = [
  "chrono",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "tofu-db",
  "tofu-sql-authority",

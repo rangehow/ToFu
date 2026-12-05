@@ -150,6 +150,12 @@ pub(super) fn admit(
     }
 }
 
+pub(in crate::engine) fn wake_command_id(attempt: &Value) -> Option<&str> {
+    attempt["commandId"]
+        .as_str()
+        .filter(|id| id.starts_with(COMMAND_PREFIX))
+}
+
 /// Include the owner-scoped durable evidence in the model request without
 /// publishing the complete command logs as a user transcript message.
 pub(in crate::engine) fn add_receipt_messages(
@@ -159,10 +165,7 @@ pub(in crate::engine) fn add_receipt_messages(
     config: &Map<String, Value>,
     messages: &mut Vec<Message>,
 ) -> StorageResult<()> {
-    let Some(id) = attempt["commandId"]
-        .as_str()
-        .filter(|id| id.starts_with(COMMAND_PREFIX))
-    else {
+    let Some(id) = wake_command_id(attempt) else {
         return Ok(());
     };
     let Some(ids) = config.get(RECEIPT_IDS).and_then(Value::as_array) else {

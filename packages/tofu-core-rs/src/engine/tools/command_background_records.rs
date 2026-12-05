@@ -25,6 +25,8 @@ use tofu_tasks_core::runtime_and_workspace::{
 const FORMAT: &str = "tofu.native-background/v1";
 const RECORD: &str = "record.json";
 const WAKE_READY: &str = "wake_ready.json";
+const STOP_READY: &str = "stop_ready";
+const STOP_REQUESTED: &str = "stop_requested";
 
 fn records_root(data_root: &Path) -> PathBuf {
     data_root.join("background_commands")
@@ -68,6 +70,10 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn supervisor_identity(&self) -> &Value {
+        &self.source.child
+    }
+
     pub(super) fn started_at_ms(&self) -> u64 {
         self.source.started_at_ms
     }
@@ -124,14 +130,31 @@ impl Record {
         );
         // The parent writes the byte only after recording this exact child identity.
         // EOF before that bar prevents the user's command from entering at all.
+        let temporary_exit = shlex_quote(&temporary_exit);
+        let exit = shlex_quote(&exit);
+        let ready = shlex_quote(&path_text(STOP_READY)?);
+        let requested = shlex_quote(&path_text(STOP_REQUESTED)?);
+        let grace = super::command::REAP_GRACE_MS as f64 / 1000.0;
+        // The supervisor itself anchors its process group throughout escalation.
+        // The resident sends USR1 only through the verified supervisor's pidfd.
         Ok(format!(
-            "IFS= read -r tofu_launch || exit 125\nunset tofu_launch\nexec </dev/null\n{wrapped} && /bin/mv {} {}",
-            shlex_quote(&temporary_exit),
-            shlex_quote(&exit),
+            "IFS= read -r tofu_launch || exit 125\nunset tofu_launch\nexec </dev/null\n\
+             tofu_stop() {{\n  trap '' TERM USR1\n  : > {requested}\n  kill -s TERM 0\n  /bin/sleep {grace}\n  kill -s KILL 0\n}}\n\
+             trap tofu_stop USR1\n( {wrapped} && /bin/mv {temporary_exit} {exit} ) &\n\
+             tofu_child=$!\n: > {ready}\nwait \"$tofu_child\"\ntofu_result=$?\ntrap '' USR1\nexit \"$tofu_result\"",
         ))
     }
 
     pub(super) fn arm(&mut self, pid: u32) -> io::Result<()> {
+        let group = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+        if group <= 1
+            || unsafe { libc::getsid(group) } != group
+            || unsafe { libc::getpgid(group) } != group
+        {
+            return Err(io::Error::other(
+                "the background supervisor has no private process group",
+            ));
+        }
         self.source.child = checkpoint_writer::capture_pid(pid)
             .ok_or_else(|| io::Error::other("cannot identify the background command child"))?;
         replace_json_atomically(&self.path.join(RECORD), &self.source)?;
@@ -202,6 +225,7 @@ impl Record {
         }
         let code = self.logged_exit();
         let signal = observed.and_then(|status| status.signal());
+        let interrupted = code.is_none() && self.path.join(STOP_REQUESTED).is_file();
         // The wrapper returns the status of writing its sentinel. Only the
         // sentinel records the command's exit code. A locally reaped signal
         // is also evidence; an absent sentinel after restart is not.
@@ -214,7 +238,7 @@ impl Record {
         let payload = match fs::read(self.path.join("completion.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if code.is_none() && signal.is_none() {
+                if code.is_none() && signal.is_none() && !interrupted {
                     return Ok(());
                 }
                 // Completion can race a timeout near the sentinel rename.
@@ -222,7 +246,7 @@ impl Record {
                     exit_code: code,
                     signal: if code.is_some() { None } else { signal },
                     timed_out: code.is_none() && timed_out,
-                    cancelled: false,
+                    cancelled: interrupted,
                     backgrounded: false,
                     background_command_id: None,
                     error_kind: None,
@@ -279,6 +303,50 @@ impl Drop for Record {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+pub(super) fn request_stop(
+    data_root: &Path,
+    storage: &StorageV2Client,
+    conversation: &str,
+    command_id: &str,
+    identity: &Value,
+) -> io::Result<bool> {
+    if !is_background_command_id(&Value::String(command_id.to_owned())) {
+        return Ok(false);
+    }
+    let path = records_root(data_root).join(command_id);
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(false);
+    }
+    let source = match fs::read(path.join(RECORD)) {
+        Ok(bytes) => serde_json::from_slice::<Source>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if source.format != FORMAT
+        || source.backend != backend_label(storage)
+        || source.owner_user_id != storage.owner_id()
+        || source.tenant_id != storage.tenant_id()
+        || source.conversation != conversation
+        || source.command_id != command_id
+        || &source.child != identity
+    {
+        return Ok(false);
+    }
+    let record = Record {
+        path,
+        source,
+        armed: true,
+    };
+    if record.logged_exit().is_some()
+        || record.wake_ready()
+        || record.path.join("completion.json").is_file()
+        || !record.path.join(STOP_READY).is_file()
+    {
+        return Ok(false);
+    }
+    checkpoint_writer::request_supervisor_stop(identity)
 }
 
 fn owned_records(root: &Path, storage: &StorageV2Client) -> Vec<Record> {
@@ -420,6 +488,7 @@ impl Record {
             &self.source.command,
             pid,
             self.source.started_at_ms,
+            identity,
         )
     }
 

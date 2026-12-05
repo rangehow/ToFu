@@ -94,6 +94,56 @@ pub fn quiescent(identity: &Value) -> Result<bool, Error> {
     quiescent_with(identity, true)
 }
 
+/// Notify the exact Linux command supervisor named by a captured identity.
+/// The descriptor pins the process across verification and notification.
+#[cfg(target_os = "linux")]
+pub fn request_supervisor_stop(identity: &Value) -> io::Result<bool> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let Some(pid) = identity["pid"]
+        .as_u64()
+        .and_then(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 0)
+    else {
+        return Ok(false);
+    };
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+    if fd < 0 {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        };
+    }
+    // SAFETY: pidfd_open returned a newly owned descriptor.
+    let process = unsafe { OwnedFd::from_raw_fd(fd as libc::c_int) };
+    if capture_pid(pid as u32).as_ref() != Some(identity)
+        || unsafe { libc::getsid(pid) } != pid
+        || unsafe { libc::getpgid(pid) } != pid
+    {
+        return Ok(false);
+    }
+    let result = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            process.as_raw_fd(),
+            libc::SIGUSR1,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if result == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
 /// Adapt the historical Research action owner to the same local kernel proof.
 /// Identities outside the original hostname, boot and PID namespace are left
 /// to the owner of their retirement evidence.

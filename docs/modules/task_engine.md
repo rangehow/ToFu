@@ -443,7 +443,16 @@ resident registry after verifying each record's owner, tenant and live kernel
 identity. The activity row carries the original conversation, start time and
 PID. Receipt publication may continue after the row leaves activity.
 Stopping the replacement resident releases its observation and leaves the
-external process running.
+external process running. The owning saved conversation can use the existing
+`kill` tool for an explicit command launched with the native stop handler.
+The resident verifies the active handle against the owner, tenant,
+conversation and full process identity of its launch record. It notifies
+the supervisor through a Linux pidfd. The supervisor signals its own private
+process group with TERM and escalates to KILL after the existing grace
+period. The durable interruption receipt can retain available output when
+the command's exit code is unavailable. Older launch records continue to
+support activity and completion recovery until their commands finish.
+[Linux pidfd signal semantics](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected
@@ -453,8 +462,8 @@ the idle lane and queued human work in the transaction that creates the Turn
 and its worker job. The resident supplies the owned durable receipt bodies to
 the model and cleans up the launch journals after admission. Passive receipt
 consumption acknowledgements, the specialized project-dispatch continuation,
-restored kill controls, registered-workspace detachment, and
-pull-only delivery for child invocations remain migration gaps.
+termination of manual handoffs and older launch records, registered-workspace
+detachment, and pull-only delivery for child invocations remain migration gaps.
 
 The Rust API forwards swarm abort and agent stop to the configured resident
 execution process after checking the caller's `agents:swarm` scope. A missing

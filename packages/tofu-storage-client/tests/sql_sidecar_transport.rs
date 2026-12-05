@@ -79,6 +79,40 @@ fn command(client: &StorageV2Client, operation: &str, id: &str, body: Value) -> 
 }
 
 #[test]
+fn workspace_write_tickets_use_owner_scoped_sidecar_cas() {
+    let sidecar = Sidecar::start();
+    let owner = sidecar.client("sqlite", TOKEN, 11);
+    let other = sidecar.client("sqlite", TOKEN, 12);
+    let fabric: Value =
+        serde_json::from_str(include_str!("../../../contracts/resource_fabric_v1.schema.json")).unwrap();
+    let namespace = &fabric["x-tofu-storage-records"]["workspace_write"];
+    let key = "11:project:files";
+    let scope = json!({"namespace":namespace,"key":key,"user_id":11});
+    assert!(query(&owner, "record.get", scope.clone()).is_null());
+
+    let mut reserve = scope.clone();
+    reserve["expected_version"] = json!(0);
+    reserve["value"] = json!({
+        "stream":"a".repeat(32),"sequence":1,
+        "pending":{"transport":"native","node":"paired","tenant":"","credential_id":"bridge"},
+    });
+    assert_eq!(command(&owner, "record.put", "workspace-reserve", reserve.clone())["version"], 1);
+    assert_eq!(query(&owner, "record.get", scope.clone())["value"], reserve["value"]);
+
+    let mut clear = reserve.clone();
+    clear["expected_version"] = json!(1);
+    clear["value"]["pending"] = Value::Null;
+    let mut spoof = clear.clone();
+    spoof["user_id"] = json!(12);
+    let error = other.command("record.put", spoof.as_object(), Some("workspace-spoof"), None).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
+    assert_eq!(command(&owner, "record.put", "workspace-clear", clear.clone())["version"], 2);
+    let stale = owner.command("record.put", reserve.as_object(), Some("workspace-stale"), None).unwrap_err();
+    assert_eq!(stale.code, "database_conflict");
+    assert_eq!(query(&owner, "record.get", scope)["value"], clear["value"]);
+}
+
+#[test]
 fn authenticates_a_real_sidecar_and_reuses_typed_owner_commands() {
     let sidecar = Sidecar::start();
     let owner = sidecar.client("sqlite", TOKEN, 11);

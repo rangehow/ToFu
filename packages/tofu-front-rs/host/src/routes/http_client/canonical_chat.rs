@@ -14,6 +14,7 @@ pub(super) enum RoutePolicy {
     Owned,
     FreeLocal,
     ExplicitZeroLocal,
+    ExplicitZeroOwned,
     PaidLocal,
 }
 
@@ -28,8 +29,8 @@ pub(super) async fn resolve(
     policy: RoutePolicy,
     capability: &str,
 ) -> Result<ResolvedProviderTarget, String> {
-    let local_only = policy != RoutePolicy::Owned;
-    let free_only = matches!(policy, RoutePolicy::FreeLocal | RoutePolicy::ExplicitZeroLocal);
+    let local_only = !matches!(policy, RoutePolicy::Owned | RoutePolicy::ExplicitZeroOwned);
+    let free_only = matches!(policy, RoutePolicy::FreeLocal | RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned);
     let model = requested_model
         .map(str::trim)
         .filter(|name| !name.is_empty());
@@ -124,13 +125,13 @@ pub(super) async fn resolve(
                 }
             }
             let candidate = candidate.to_json();
-            if matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::PaidLocal) {
+            if matches!(policy, RoutePolicy::ExplicitZeroLocal | RoutePolicy::ExplicitZeroOwned | RoutePolicy::PaidLocal) {
                 let Some(rates) = tofu_contracts::direct_model_pricing::usd_rates(
                     &candidate["offering"]["actual_pricing"],
                 ) else {
                     continue;
                 };
-                if (rates == [0.0; 4]) != (policy == RoutePolicy::ExplicitZeroLocal) {
+                if (rates == [0.0; 4]) != (policy != RoutePolicy::PaidLocal) {
                     continue;
                 }
             }

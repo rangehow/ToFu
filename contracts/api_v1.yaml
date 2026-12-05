@@ -39692,6 +39692,28 @@ paths:
                       variant: {type: string}
                       accelerator: {type: string}
                       shape: {type: string}
+              - type: object
+                required: [operation, workspace_id, target_resource_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_workspace}
+                  workspace_id: {type: string}
+                  alias: {type: string}
+                  target_resource_id: {type: string}
+              - type: object
+                required: [operation, selection]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_workspace}
+                  selection:
+                    type: object
+                    required: [workspace, destination_node]
+                    additionalProperties: false
+                    properties:
+                      workspace: {type: string, description: "Registered workspace name, ID, or logical binding address."}
+                      destination_node: {type: string, description: Registered destination node name or ID.}
+                      destination_path: {type: string, description: Exact registered destination directory when needed to select a root.}
+                      alias: {type: string, description: Workspace binding alias when the workspace has several bindings.}
       responses:
         '201':
           description: Resource change with its approval and settlement state
@@ -95657,6 +95679,14 @@ components:
         minAndroidBuild:
           type: integer
           minimum: 1
+    WorkspaceMoveReviewRoot:
+      type: object
+      additionalProperties: false
+      required: [node, name, path]
+      properties:
+        node: {type: string}
+        name: {type: string}
+        path: {type: string}
     ResourceChangeData:
       type: object
       required: [id, state, base_revision, preview, can_confirm]
@@ -95668,6 +95698,15 @@ components:
         revision: {type: [integer, 'null']}
         preview: {type: object}
         can_confirm: {type: boolean}
+        workspace_move_review:
+          type: object
+          additionalProperties: false
+          required: [workspace_name, address, source, destination]
+          properties:
+            workspace_name: {type: string}
+            address: {type: string}
+            source: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
+            destination: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
         colab:
           type: object
           required: [spec]

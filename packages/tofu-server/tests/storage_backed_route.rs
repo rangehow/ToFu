@@ -90,6 +90,8 @@ mod paper_library_reads;
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]
 mod paper_podcast_reads;
+#[path = "support/desktop_device_wait_list.rs"]
+mod desktop_device_wait_list;
 #[path = "support/paper_podcast_script.rs"]
 mod paper_podcast_script;
 #[path = "support/paper_shelf_pdfs.rs"]

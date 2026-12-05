@@ -537,6 +537,12 @@ export interface ResourceChange {
     after: { id: string; target: { endpoint: string; readiness: string } };
   };
   service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
+  workspace_move_review?: {
+    workspace_name: string;
+    address: string;
+    source: { node: string; name: string; path: string };
+    destination: { node: string; name: string; path: string };
+  };
   workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
     version: { sha256: string; files: number; bytes: number }; reason?: string | null };
   can_confirm: boolean;

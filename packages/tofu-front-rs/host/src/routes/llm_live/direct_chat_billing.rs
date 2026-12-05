@@ -61,23 +61,26 @@ pub(super) fn prepare(
 }
 
 
-pub(super) fn sqlite_headless_birth(
-    owner: i64, auth: &AuthContext, headers: &HeaderMap,
+pub(super) fn scoped_headless_birth(
+    owner: i64, auth: &AuthContext, headers: &HeaderMap, storage_tenant: Option<u64>,
 ) -> Result<(String, String), TaskExecutionFailure> {
     let nonce = crate::routes::random_hex(16).map_err(|_| unavailable())?;
     let key = request_identity(headers, &nonce)?;
-    let scope = json!(["headless-client-tools", owner, auth.account_user_id, auth.key_id, key]);
-    let digest = sha256_hex(scope.to_string().as_bytes());
+    let mut scope = vec![json!("headless-client-tools"), json!(owner), json!(auth.account_user_id), json!(auth.key_id), json!(key)];
+    if let Some(tenant) = storage_tenant {
+        scope.push(json!(tenant));
+    }
+    let digest = sha256_hex(Value::Array(scope).to_string().as_bytes());
     Ok((format!("{TASK_PREFIX}{}", &digest[..24]), nonce))
 }
 
 pub(super) fn paid_headless_route(
     routes: &NativeRoutes, auth: &AuthContext, owner: i64, target: &ResolvedProviderTarget,
-    offer: &PaidChatRoute, output_tokens: u64,
+    offer: &PaidChatRoute, output_tokens: u64, storage_tenant: Option<u64>,
 ) -> Option<PaidRoute> {
     let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)?;
     Some(PaidRoute {
-        owner, wallet: auth.account_user_id.clone(),
+        owner, wallet: auth.account_user_id.clone(), storage_tenant,
         price: price_witness(routes, "", target, offer, output_tokens),
     })
 }

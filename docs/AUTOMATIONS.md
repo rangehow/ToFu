@@ -388,6 +388,10 @@ Publish/pause/retire use revisions/request IDs; manual admission owns human
 origin/time, freezes the revision and recovers the first event on concurrent retry.
 History hydrates at most eight runs through a definition-scoped descending index.
 Responses omit private grants, principals, fences and worker IDs.
+Project and definition lists and details use the authenticated owner and tenant
+through the selected SQLite or TofuDB authority. The owner can read saved
+drafts before publication. Foreign project and definition IDs return 404 from
+the detail routes.
 Project rules use the installed owned-binding resolver; missing/retired bindings
 are 404. An explicitly unavailable injected resolver remains 503.
 This API creates no pool/timer. Settings UI remains separate work;

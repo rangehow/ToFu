@@ -8,11 +8,11 @@ use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
 
-pub(super) enum SqliteChatMode {
+pub(super) enum TaskJournalMode {
     Blocking,
     Streaming,
     FreeAgent,
-    ClientTools { birth_nonce: Option<String>, replay_digest: Option<String> },
+    ClientTools { birth_nonce: Option<String>, replay_digest: Option<String>, tofudb_tenant: Option<u64> },
 }
 
 pub(crate) struct TaskJournal {
@@ -49,21 +49,32 @@ impl TaskJournal {
         }
     }
 
-    pub(super) fn scope_sqlite_completion(&mut self, mode: SqliteChatMode) {
-        self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+    pub(super) fn configure_headless(&mut self, mode: TaskJournalMode) {
+        if !matches!(&mode, TaskJournalMode::ClientTools { tofudb_tenant: Some(_), .. }) {
+            self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+        }
         match mode {
-            SqliteChatMode::Blocking => {}
-            SqliteChatMode::Streaming => {
+            TaskJournalMode::Blocking => {}
+            TaskJournalMode::Streaming => {
                 self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
             }
-            SqliteChatMode::ClientTools { birth_nonce, replay_digest } => {
+            TaskJournalMode::ClientTools { birth_nonce, replay_digest, tofudb_tenant } => {
                 self.birth_nonce = birth_nonce;
                 if let Some(digest) = replay_digest {
                     self.set_metadata(super::client_task::REPLAY_DIGEST, json!(digest));
                 }
-                self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
+                if let Some(tenant) = tofudb_tenant {
+                    self.set_metadata(headless_client_sqlite::STORAGE_TENANT_METADATA, json!(tenant));
+                    // TofuDB acknowledges a byte-identical record before version
+                    // checking. Only this contender may win the task birth.
+                    if let Some(nonce) = &self.birth_nonce {
+                        self.set_metadata("_headlessBirthNonce", json!(nonce));
+                    }
+                } else {
+                    self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
+                }
             }
-            SqliteChatMode::FreeAgent => {
+            TaskJournalMode::FreeAgent => {
                 self.record[headless_completion_sqlite::FREE_AGENT_RECORD_SCOPE] = json!(true);
             }
         }

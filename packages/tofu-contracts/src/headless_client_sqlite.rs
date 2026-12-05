@@ -1,16 +1,18 @@
-//! Owner-only SQLite writes for standalone client-tool Headless Sessions.
+//! Owner-only SQLite writes and the shared standalone Headless wallet binding.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 pub const CAPABILITY: &str = "ownerScopedHeadlessClientTools";
 pub const PAID_CONTEXT: &str = "paidHeadlessRoute";
+pub const STORAGE_TENANT_METADATA: &str = "_headlessStorageTenant";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaidRoute {
     pub owner: u64,
     pub wallet: String,
+    pub storage_tenant: Option<u64>,
     pub price: super::direct_model_pricing::DirectModelPriceWitness,
 }
 
@@ -28,11 +30,21 @@ pub fn is_task_id(id: &str) -> bool {
     })
 }
 
-pub fn owns_record(record: &Value, task: &str, owner: u64) -> bool {
+fn owns_standalone_task(record: &Value, task: &str, owner: u64) -> bool {
     is_task_id(task)
         && record["task_id"] == task
         && record["user_id"].as_u64() == Some(owner)
         && record["conv_id"] == ""
+}
+
+pub fn owns_tofudb_record(record: &Value, task: &str, owner: u64, tenant: u64) -> bool {
+    owns_standalone_task(record, task, owner)
+        && record["metadata"][STORAGE_TENANT_METADATA].as_u64() == Some(tenant)
+        && record.get(RECORD_SCOPE).is_none()
+}
+
+pub fn owns_record(record: &Value, task: &str, owner: u64) -> bool {
+    owns_standalone_task(record, task, owner)
         && record[RECORD_SCOPE] == true
         && record[super::headless_completion_sqlite::RECORD_SCOPE] == true
 }

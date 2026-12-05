@@ -221,6 +221,10 @@ pub trait ApiStoragePort: Send + Sync {
         None
     }
 
+    fn bound_tofudb_tenant(&self) -> Option<u64> {
+        None
+    }
+
     fn query(
         &self,
         operation: &str,
@@ -247,6 +251,14 @@ impl ApiStoragePort for StorageV2ApiPort {
 
     fn bound_tenant_id(&self) -> Option<u64> {
         self.client.tenant_id()
+    }
+
+    fn bound_tofudb_tenant(&self) -> Option<u64> {
+        if self.client.backend() == tofu_storage_client::StorageBackend::TofuDb {
+            self.client.tenant_id()
+        } else {
+            None
+        }
     }
 
     fn query(
@@ -334,6 +346,10 @@ impl RouteStore {
 
     fn bound_sqlite_owner(&self) -> Option<u64> {
         self.0.bound_sqlite_owner()
+    }
+
+    fn bound_tofudb_tenant(&self) -> Option<u64> {
+        self.0.bound_tofudb_tenant()
     }
 
     async fn query(
@@ -1173,8 +1189,7 @@ impl NativeRoutes {
         let tenant_labeled = principal.is_some_and(|auth| auth.tenant_id.is_some());
         if orchestrations_ext::task_alias_id(path).is_some_and(|task| {
             orchestrations_ext::hides_text_role_task_alias(&task, tenant_labeled)
-                || (tenant_labeled && self.route_store().bound_sqlite_owner().is_some()
-                    && tofu_contracts::headless_client_sqlite::is_task_id(&task))
+                || (tenant_labeled && tofu_contracts::headless_client_sqlite::is_task_id(&task))
         }) {
             return Some(v4_not_found(method, "Task not found", path, request_id));
         }

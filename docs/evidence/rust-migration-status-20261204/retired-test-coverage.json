@@ -101,7 +101,7 @@
       "functions": 108,
       "decision": "gap",
       "suites": [],
-      "note": "The native SDK and composed storage tests cover environment planning, exact approval, CAS stage claims and read-only recovery against SQLite and TofuDB. The native job runner covers process supervision, and JobService drives batch submission, status, cancellation, and sealed output collection. Native ZIP staging verifies owned source archives. The native MCP embedding serves actor-bound SDK tools and joins in-flight work. Provider implementations and deployment/tool registration remain open."
+      "note": "The native SDK and composed storage tests cover environment planning, exact approval, CAS stage claims and read-only recovery against SQLite and TofuDB. The native job runner covers process supervision, and JobService drives batch submission, status, cancellation, and sealed output collection. Native ZIP staging verifies owned source archives. The native MCP embedding serves actor-bound SDK tools and joins in-flight work. The Docker adapter has snapshot, command and reconciliation coverage. Private providers, host registration and live deployment acceptance remain open."
     },
     {
       "owner": "packages/tofu-harness-py",

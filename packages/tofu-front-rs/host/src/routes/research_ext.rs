@@ -18,6 +18,8 @@ use serde_json::Value;
 mod manuscript_resume;
 mod published_resume;
 
+pub(super) use published_resume::survey_resume_ready;
+
 const RUNS_NAMESPACE: &str = "research.runs.v1";
 
 enum ResearchExtRoute {

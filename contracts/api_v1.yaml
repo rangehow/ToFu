@@ -13836,6 +13836,7 @@ paths:
       description: An owned native run with a settled Survey synthesis includes survey_evidence in its detail.
         Its semantic_assessment_pending status accompanies matching gap digests and original source span references.
         Earlier pending candidates can have an empty references list.
+        Native Survey detail reports resumable when a scoped resident can queue an unwritten phase with no existing job.
       parameters:
       - name: task_id
         in: path

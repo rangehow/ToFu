@@ -45,12 +45,12 @@ authority.
 
 | Concern | Authority |
 |---|---|
-| Node identity, pairing, confirmation, credentials | `lib/desktop/node_registry.py`, `lib/desktop/pairing.py`, `contracts/desktop_node_registry_v1.schema.json` |
-| Node communication, command journal, at-most-once side effects, protocol negotiation | `lib/desktop/bridge.py`, `packages/tofu-node/`, `contracts/desktop_bridge_v3.schema.json`, `contracts/desktop_node_v1.schema.json` |
+| Node identity, pairing, confirmation, credentials | `packages/tofu-front-rs/host/src/routes/devices.rs`, `contracts/desktop_node_registry_v1.schema.json` |
+| Node communication, command journal, at-most-once side effects, protocol negotiation | `packages/tofu-desktop/`, `packages/tofu-node/`, `contracts/desktop_bridge_v3.schema.json`, `contracts/desktop_node_v1.schema.json` |
 | Native Rust node auto-discovery (7-dimension manifest & delta) | `packages/tofu-node/src/inventory/{mod,hardware,runtime,network,resources}.rs` |
 | Model registration, credentials, candidate routing, connection `location` | `lib/model_routing/`, `contracts/model_routing_v2.schema.json` |
-| Outbound HTTP transport, proxies, route health observations | `lib/http_transport/`, `lib/network_routes.py` (`export_fabric_observations`) |
-| Task lifecycle, Turns, distributed workspace tool routing, approvals | `lib/tasks_pkg/`, `lib/agent_core/`, `lib/desktop/remote.py`, `lib/tasks_pkg/handlers/project.py` |
+| Outbound HTTP transport, proxies, route health observations | [Outbound network authority](../NETWORK.md) |
+| Turn execution, resource discovery in chat, approvals | `packages/tofu-execution-host/`, `packages/tofu-core-rs/src/engine/tools/resource_tools.rs`, `packages/tofu-front-rs/host/src/routes/devices/fabric/changes_api.rs` |
 | Resource Fabric 2.0 Rust authority (inventory, 7-dim manifest/delta, Network Fabric, Resource Graph, 5D joint placement, `tofu://` resolution, SSH execution & discovery, service topology, version & receipt decisions) | `packages/tofu-resource-fabric/` (`tofu-fabric`) and the 8 schemas in `contracts/{resource_fabric_v1,distributed_workspace_v1,service_resource_v1,node_manifest_v1,network_observation_v1,network_service_export_v1,resource_capability_v1,resource_graph_v1}.schema.json` |
 | Native Fabric HTTP boundary and owner-scoped configuration CAS | `packages/tofu-front-rs/host/src/routes/devices/fabric.rs` |
 | Resource Center 2.0 UI & chat execution-location pill | `frontend/src/features/devices/fabric_panel.ts`, `frontend/src/features/devices/drawer.ts`, `frontend/src/runtime/sections/ui/tool_rounds.js` |
@@ -201,45 +201,47 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   probes only explicitly registered targets — never scans LAN/subnet ranges.
 ### Shared public webpage reads
 
-**Problem.** A paired node could report that it could reach an endpoint, but
-the ordinary conversation had no way to read the page through that node.
+**Problem.** A paired node may have a working route to a public site when
+Home cannot connect. When resources and authorization are expressed per
+page, every new path on the site requires a separate approval.
 
-**Decision.** On Linux Home, `web_fetch` and its `fetch_url` alias use the
-ordinary connection first. After a DNS or TCP connection failure, they
-may dispatch one credential-free GET through an authorized, connected native
-node. Home uses the existing network placement authority and paired desktop
-command queue. Each request checks the current Home grant, device ceiling,
-node credential, fresh reachable observation, and the node's own declaration
-of the same URL. The paired process checks its local export and egress switch
-before opening the connection. Home rejects cross-owner requests on the
-process-local socket and accepts the current execution process. Normal extraction, cancellation, and redirect validation
-also apply to replies from a paired node.
+**Decision.** On Linux Home, `web_fetch` and `fetch_url` try the ordinary
+connection first. After a DNS or TCP connection failure, Resource Fabric
+selects one eligible paired node. Its grant, current credential, egress
+ceiling, live connection, and matching reachability evidence must support the
+request. The node also checks its current local declaration before reading
+the page with its existing outbound route.
 
-A public web share covers an exact HTTP(S) URL with no query, fragment, or
-credentials. On the paired node, run `tofu node config share-page <URL>`.
-This declares the URL and the node probes it automatically. The node and
-Home egress switches still apply. In the normal conversation, ask Tofu to
-share that URL. The `resource_change` tool returns a review link. One Home
-confirmation grants access through the live, eligible nodes that already
-offer the same URL. It writes explicit provider grants to the existing
-`network_exports` authority. Subsequent web reads only need the URL.
+Public reads use credential-free HTTP(S) GET requests. Eligible URLs contain
+no query, fragment, or credentials. A page share covers one canonical URL.
+A site share covers an HTTP origin defined by scheme, host, and effective
+port. Its root probe has a distinct target identity from a page probe at the
+same URL. A recorded denial for a requested page still applies to a site
+route for that page. A received HTTP response ends route selection. A
+redirect is admitted and authorized independently at its new destination.
 
-Ask in chat to withdraw the URL to revoke the Home grants in one review.
-The node operator can also run `tofu node config unshare-page <URL>`.
-The paired connection advertises the `fabric_public_page` feature in its
-poll. The current execution authority exposes this path to personal Home
-conversations on Linux. Managed tenant-bound execution requires a tenant
-identity at the process boundary.
+On the paired node, use `tofu node config share-site <URL>` or
+`tofu node config share-page <URL>` to advertise the scope. The node probes
+the declaration automatically. In ordinary chat, ask Tofu to share the
+site or page using its URL. The `resource_change` review displays the scope
+and its canonical URL. One confirmation creates provider grants for the
+connected eligible nodes that already offer that scope. Reading a page
+then needs only its URL. The resource center shows the site origin and
+current evidence in the network view.
 
-Once an HTTP response is available, its result takes precedence over any
-alternative path. A redirect re-enters ordinary URL admission and receives
-a separate authorization if it also needs a relay. Responses use the existing
-buffered Desktop result envelope and report truncation.
+The owner can revoke the same scope through chat. A node can withdraw its
+advertisement with `tofu node config unshare-site <URL>` or
+`tofu node config unshare-page <URL>`. Page and site grants settle
+independently. Site commands use the paired protocol's `fabric_public_site`
+capability. Page commands retain `fabric_public_page`. The current
+process-local relay accepts the owner and execution process of a personal
+Linux Home. Tenant-bound execution requires a tenant identity at that
+boundary. The existing buffered Desktop response limit applies.
 
-Alternative designs considered included an origin-wide proxy, transferring
-the task to the node, and selecting a route in the conversation before each
-fetch. Exact-page sharing avoids forwarding task payloads or requiring
-explicit node selection for routine reads.
+An origin-wide tunnel would admit additional methods and payloads. The
+chosen scope describes public reads and keeps the destination explicit.
+Selecting a node in chat for every read would also duplicate the existing
+routing authority.
 
 ## Unified Resource Graph & 5D joint scheduling
 
@@ -286,21 +288,12 @@ tofu://home/workspace/<resource>/<relative>
   control bytes are refused before lookup.
 - Identical absolute paths on unrelated nodes are distinct files unless both
   bindings declare the same `filesystem_id` (shared NFS/DolphinFS mount).
-- **Live Home wiring**:
-  - `lib/desktop/remote.py` recognizes `workspace:<id>` project bindings alongside
-    existing single-device `remote:<agent_id>` bindings.
-  - `lib/tasks_pkg/handlers/project.py` (`_execute_distributed_workspace_tool`)
-    routes `read_files`, `list_dir`, `write_file`, `search_files`, `grep_search`,
-    `find_files`, and `run_command` through Rust `resolve` + `place` across Local,
-    Native (`desktop_bridge`), and SSH (`tofu-fabric ssh-exec`), enforcing cached
-    file-version checks on writes and surfacing `version_unknown` reconciliation
-    honestly.
-  - Every executed distributed-workspace tool round stamps `meta.executionLocation`
-    (`{nodeId, nodeName, accessKind, alias, workspaceId}`) so
-    `frontend/src/runtime/sections/ui/tool_rounds.js` displays an inline execution
-    location pill (`Server B · ssh:`) in chat.
-  - `lib/tasks_pkg/context_composer/_providers.py` injects a compact Resource
-    Fabric summary (nodes, models, workspaces, reachability) into agent context.
+- **Native Home operations**. The resource change routes register Home and
+  paired roots and run approved workspace migrations. Chat can look up
+  registered workspaces and request placement advice from the same inventory.
+  The `tofu://` resolver and planner are library and `tofu-fabric` CLI entry
+  points. Ordinary file and command tools need execution bindings to use
+  resolved workspace locations automatically.
 
 ## SSH adapter & agentless discovery
 

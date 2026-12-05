@@ -78,6 +78,9 @@ fn columns() -> String {
 }
 
 fn timer_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(transport) = payload.get("model_transport") {
+        return model_transport::recover(session, payload, transport);
+    }
     use tofu_contracts::timer_management::{
         matches_timer_creator_evidence, permits_timer_creator_evidence, CREATOR_EVIDENCE_NAMESPACE,
     };
@@ -554,16 +557,16 @@ fn admit_priced_evaluation(
     }
     let lookup = json!({"owner_user_id":owner,"tenant_id":""});
     let catalog = (super::registry()["model_routing.get"].handler)(session, lookup.as_object().unwrap())?;
-    let Some(held) = price.verified_hold(&catalog, owner as u64) else {
+    let Some(terms) = price.verified_terms(&catalog, owner as u64) else {
         return fail("database_forbidden", "Timer model price changed or is unavailable");
     };
-    if !super::billing::apply_model_check_hold(session, payer, &admission.worker_claim, held)? {
+    if !super::billing::apply_model_check_hold(session, payer, &admission.worker_claim, &terms)? {
         return Ok(json!({"outcome":"insufficient_funds"}));
     }
     if !super::worker_jobs::admit_timer_evaluation(session, owner, timer, admission)? {
         return fail("database_conflict", "Timer wallet hold lost its evaluation fence");
     }
-    Ok(json!({"outcome":"admitted","held_micro":held}))
+    Ok(json!({"outcome":"admitted","held_micro":terms.held_micro}))
 }
 
 fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) -> OpResult<Value> {

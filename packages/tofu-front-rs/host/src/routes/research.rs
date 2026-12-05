@@ -17,7 +17,7 @@ use crate::auth::AuthContext;
 use crate::routes::{
     percent_decode_segment, query_param, require_owner_id, sha256_hex,
     v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -1957,32 +1957,24 @@ pub(crate) async fn handle(
             Some(response)
         }
         ResearchRoute::Capabilities => {
-            if routes.has_recent_mcp_activity() {
-                return None;
-            }
-            if crate::routes::mcp::owner_has_enabled_servers(routes, owner_id)? {
-                return None;
-            }
-            // Mirrors `lib/research/capabilities.py:build_capability_catalog` when 0 MCP tools are connected:
-            // fingerprint = sha256(b"[]").hexdigest() = 4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945
-            let catalog = json!({
-                "contract_version": "tofu.research-capabilities/v1",
-                "capabilities": [
-                    {"id": "literature.search", "write": false},
-                    {"id": "literature.read", "write": false},
-                    {"id": "literature.citations", "write": false},
-                    {"id": "experiment.execute", "write": true},
-                    {"id": "experiment.status", "write": false},
-                    {"id": "experiment.artifacts", "write": false},
-                    {"id": "compute.submit", "write": true},
-                    {"id": "compute.status", "write": false},
-                    {"id": "evaluation.run", "write": true},
-                    {"id": "figure.render", "write": true},
-                    {"id": "publication.push", "write": true},
-                ],
-                "tools": [],
-                "fingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-            });
+            let enabled = crate::routes::mcp::owner_has_enabled_servers(routes, owner_id);
+            let rows = match (enabled, principal, routes.task_execution()) {
+                (Some(false), _, _) => Some(Vec::new()),
+                (Some(true), Some(principal), Some(port)) => {
+                    let principal = principal.clone();
+                    let port = port.clone();
+                    tokio::task::spawn_blocking(move || port.mcp_catalog_snapshot(&principal))
+                        .await.ok().flatten()
+                }
+                _ => None,
+            };
+            let Some(rows) = rows else {
+                return Some(v4_problem_with_code(
+                    method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+                    "The owner MCP catalog is unavailable.", path, request_id,
+                ));
+            };
+            let catalog = tofu_research::research::discovery_lit::build_capability_catalog_from_rows(&rows);
             Some(v4_conditional_read_response(
                 method,
                 headers,

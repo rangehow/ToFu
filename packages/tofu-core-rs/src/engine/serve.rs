@@ -2718,9 +2718,17 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             specs.retain(|spec| !super::tools::web::is_search_spec(spec));
         }
     } else if ctx.mcp_client.is_some() || ctx.web_config.search_endpoint.is_some() {
+        let fetch_enabled = !attempt_config
+            .get("disabledTools")
+            .or_else(|| attempt_config.get("disabled_tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == "web_fetch" || name == "fetch_url"));
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
             super::tools::web::advertise_search(specs);
+            if fetch_enabled {
+                super::tools::web::advertise_fetch(specs);
+            }
         }
     }
 
@@ -3472,6 +3480,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
     if let Some(ref mcp) = mcp_client {
+        handler.bind_mcp_catalog(Arc::clone(mcp));
         let probe = Arc::clone(mcp);
         let bound_owner = authority.owner_user_id;
         handler.bind_github_account_probe(Arc::new(move |owner, mut params| {

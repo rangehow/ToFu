@@ -76,10 +76,10 @@ function sampleFabric(): FabricSnapshot {
           runtimes: ['python 3.12', 'cuda 12.4', 'docker 27.0'],
           reachability: [
             { target: 'registered:internal-api', state: 'reachable', evidence_source: 'real_request', observed_at: 1000 },
-            { target: 'registered:github', state: 'unavailable', evidence_source: 'probe', observed_at: 1000 },
+            { target: 'public-site:https://docs.example.test/', state: 'unavailable', evidence_source: 'probe', observed_at: 1000 },
           ],
           shared_resources: [
-            { export_id: 'exp-gh', provider_node_id: 'overseas-b', target: 'registered:github', bridge_kind: 'service_relay', authorized: true },
+            { export_id: 'exp-gh', provider_node_id: 'overseas-b', target: 'public-site:https://docs.example.test/', bridge_kind: 'service_relay', authorized: true },
           ],
           discovery_state: 'complete',
         },
@@ -115,20 +115,20 @@ function sampleFabric(): FabricSnapshot {
       ],
       reachability_matrix: {
         generated_at: 1000,
-        targets: ['registered:internal-api', 'registered:github'],
+        targets: ['registered:internal-api', 'public-site:https://docs.example.test/'],
         rows: [
           {
             node_id: 'gpu-01',
             online: true,
             cells: [
               { target: 'registered:internal-api', state: 'reachable', evidence_source: 'real_request', observed_at: 1000 },
-              { target: 'registered:github', state: 'unavailable', evidence_source: 'probe', observed_at: 1000 },
+              { target: 'public-site:https://docs.example.test/', state: 'unavailable', evidence_source: 'probe', observed_at: 1000 },
             ],
           },
         ],
       },
       network_exports: [
-        { export_id: 'exp-gh', provider_node_id: 'overseas-b', target: 'registered:github', bridge_kind: 'service_relay', authorized: true },
+        { export_id: 'exp-gh', provider_node_id: 'overseas-b', target: 'public-site:https://docs.example.test/', bridge_kind: 'service_relay', authorized: true },
       ],
     },
   };
@@ -184,6 +184,8 @@ describe('Resource Center 2.0 panel', () => {
 
     container.querySelector<HTMLButtonElement>('[data-fabric-tab="network"]')!.click();
     expect(container.querySelector('.devices-fabric__matrix')).not.toBeNull();
+    expect(container.textContent).toContain('https://docs.example.test/');
+    expect(container.textContent).not.toContain('public-site:');
     expect(container.textContent).toContain('backend-api');
     expect(container.textContent).toContain('inference-api');
   });

@@ -196,8 +196,10 @@ it('prepares the exact model connection review before confirming the switch', as
 it.each([
   ['share_public_page', 'devicesPage.change.sharePublicPageReview'],
   ['revoke_public_page', 'devicesPage.change.revokePublicPageReview'],
-] as const)('shows the exact public page for %s before approval', async (operation, description) => {
-  const endpoint = 'https://pages.example.test/article';
+  ['share_public_site', 'devicesPage.change.sharePublicSiteReview'],
+  ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview'],
+] as const)('shows the public web scope for %s before approval', async (operation, description) => {
+  const endpoint = operation.endsWith('_site') ? 'https://pages.example.test/' : 'https://pages.example.test/article';
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,

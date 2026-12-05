@@ -39529,7 +39529,7 @@ paths:
                 required: [operation, endpoint]
                 additionalProperties: false
                 properties:
-                  operation: {enum: [share_public_page, revoke_public_page]}
+                  operation: {enum: [share_public_page, revoke_public_page, share_public_site, revoke_public_site]}
                   endpoint: {type: string, format: uri}
               - type: object
                 required: [operation]

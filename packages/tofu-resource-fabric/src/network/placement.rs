@@ -71,7 +71,9 @@ pub fn place_network(
     request: &NetworkPlacementRequest,
     now: f64,
 ) -> Result<NetworkPlacementDecision> {
-    place_network_with_exports(inventory, request, now, |_| true)
+    place_network_with_exports(inventory, request, now, |export| {
+        export.target == request.target
+    })
 }
 
 pub(super) fn place_network_with_exports(
@@ -174,10 +176,7 @@ pub(super) fn place_network_with_exports(
     // 3 & 4. Authorized single-hop Service Relay / Task-scoped Egress / Network Gateway.
     let mut candidates: Vec<(u8, u8, usize, f64, NetworkPlacementDecision)> = Vec::new();
     for export in &inventory.network_exports {
-        if export.target != request.target
-            || export.protocol != request.protocol
-            || !allow_export(export)
-        {
+        if export.protocol != request.protocol || !allow_export(export) {
             continue;
         }
         if export.provider_node_id == request.consumer_node_id {
@@ -219,7 +218,14 @@ pub(super) fn place_network_with_exports(
             continue;
         }
         // Check provider node online and its reachability to target.
-        let provider_state = topology.state(&export.provider_node_id, &request.target, now);
+        let mut provider_state = topology.state(&export.provider_node_id, &export.target, now);
+        // A broader export cannot bypass a denial specific to the requested page.
+        if export.target != request.target {
+            let requested_state = topology.state(&export.provider_node_id, &request.target, now);
+            if requested_state.is_non_bypassable_denial() {
+                provider_state = requested_state;
+            }
+        }
         if provider_state == ReachabilityState::PolicyDenied {
             policy_blocked = true;
             reasons.push(format!(
@@ -268,7 +274,7 @@ pub(super) fn place_network_with_exports(
             .position(|node| node == &export.provider_node_id)
             .unwrap_or(usize::MAX);
         let latency = topology
-            .observation(&export.provider_node_id, &request.target)
+            .observation(&export.provider_node_id, &export.target)
             .and_then(|obs| obs.latency_ms)
             .unwrap_or(f64::INFINITY);
 

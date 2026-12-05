@@ -3,6 +3,16 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
+use std::{collections::HashMap, io::BufRead};
+use tofu_core_rs::engine::{
+    cancel::CancelToken,
+    ports::ProviderRequest,
+    provider_routing::{ResolvedProviderRoute, RouteLookup, StorageProviderResolver},
+    provider_wire::{
+        Http1LoopbackTransport, ResilientStreamingProvider, RetryBackoffConfig, WireEndpointTarget,
+    },
+    types::{Message as ProviderMessage, ProviderOutcome, Role},
+};
 use tofu_execution_host::direct_billing::{DirectRequestBilling, DirectRequestRecovery};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
@@ -79,13 +89,15 @@ fn exercise(sqlite: bool) {
         );
         assert_eq!(result["owner_user_id"], expected);
     }
+    let provider_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}/v1", provider_listener.local_addr().unwrap());
     let catalog = json!({
         "contract_version":"tofu.model-routing/v2","revision":1,
         "creators":[{"creator_id":"local","name":"Local"}],
         "models":[{"creator_id":"local","model_id":"timer-poll","display_name":"Timer","capabilities":["text"],"context_window":16384}],
         "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
         "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
-        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":"http://localhost:1/v1","protocol":"local_serve","priority":1,"enabled":true}],
+        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,"protocol":"local_serve","priority":1,"enabled":true}],
         "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"timer-poll"}]},"quota_policy":{}}],
         "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"timer-poll"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
             "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,"output":0,"cache_read":0,"cache_write":0}}],
@@ -119,13 +131,16 @@ fn exercise(sqlite: bool) {
         }),
         "model-only-timer",
     );
-    let server = start_server_at_connection(root, connection, |_, command| {
-        command
-            .env("TOFU_PROCESS_ROLE", "api")
-            .env("TOFU_AUTH_MODE", "multi-user")
-            .env("TOFUDB_OWNER_ID", owner.to_string())
-            .env("TOFU_RELAY_BILLING", "true");
-    });
+    let start_api = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env("TOFUDB_OWNER_ID", owner.to_string())
+                .env("TOFU_RELAY_BILLING", "true");
+        })
+    };
+    let mut server = start_api();
     let check = request_with_body(
         server.address,
         "POST",
@@ -429,9 +444,13 @@ fn exercise(sqlite: bool) {
         }),
         "transport-fixture-credit",
     );
-    for (timer, entered) in [
-        ("attempted-model-poll", true),
-        ("unstarted-model-poll", false),
+    for (timer, provider_usage) in [
+        ("attempted-model-poll", Some(json!(null))),
+        ("unstarted-model-poll", None),
+        (
+            "complete-model-poll",
+            Some(json!({"prompt_tokens":10,"completion_tokens":2})),
+        ),
     ] {
         let task = format!("timer-poll:{owner}:0:{timer}");
         let request = format!("timer-model-check:{owner}:0:{timer}");
@@ -479,23 +498,68 @@ fn exercise(sqlite: bool) {
         )
         .unwrap();
         assert_eq!(paid["held_micro"], held);
-        let transport = |action: &str, invocation: &str| {
+        let operation = |action: &str, evidence: Option<&Value>, evaluation: &Value| {
+            let mut transport = json!({"action":action,"evaluation":evaluation});
+            if let Some(evidence) = evidence {
+                transport["observation"] = evidence.clone();
+            }
+            json!({"timer_id":timer,"user_id":owner,"model_transport":transport})
+        };
+        let transport = |action: &str, invocation: &str, evidence: Option<&Value>| {
             command(
                 "timer.update",
-                json!({
-                    "timer_id":timer,"user_id":owner,"model_transport":{"action":action,"evaluation":evaluation},
-                }),
+                operation(action, evidence, &evaluation),
                 &format!("{invocation}:{timer}"),
             )
         };
+        let recover = |claim: &Value| {
+            client.query(
+                "timer.get",
+                operation("recover_observation", None, claim).as_object(),
+                None,
+                None,
+            )
+        };
         let after_hold = balance();
-        if entered {
-            assert_eq!(transport("begin", "enter").unwrap()["outcome"], "entered");
+        assert_eq!(recover(&evaluation).unwrap()["outcome"], "no_observation");
+        let response = if let Some(usage) = &provider_usage {
             assert_eq!(
-                transport("begin", "enter-again").unwrap()["outcome"],
+                transport("begin", "enter", None).unwrap()["outcome"],
+                "entered"
+            );
+            assert_eq!(
+                transport("begin", "enter-again", None).unwrap()["outcome"],
                 "already_entered"
             );
-        }
+            let mut lookup = RouteLookup::for_model(owner, "local/timer-poll");
+            lookup.preferred_provider_id = Some("ollama".to_owned());
+            lookup.offering_id = Some("local".to_owned());
+            lookup.deployment_id = Some("local".to_owned());
+            let route = StorageProviderResolver::for_storage_client(
+                client.clone(),
+                root.join("data/config"),
+            )
+            .resolve(&lookup)
+            .unwrap();
+            assert_eq!(route.revision, 1);
+            assert_eq!(route.base_url, base_url);
+            assert_eq!(
+                Some(route.logical_model_id.as_str()),
+                payer["price"]["model"].as_str()
+            );
+            assert_eq!(
+                Some(route.provider_id.as_str()),
+                payer["price"]["provider"].as_str()
+            );
+            Some(read_provider_response(
+                provider_listener.try_clone().unwrap(),
+                route,
+                payer["price"]["output_tokens"].as_u64().unwrap(),
+                usage.clone(),
+            ))
+        } else {
+            None
+        };
         let cancel = request_with_body(
             server.address,
             "POST",
@@ -513,22 +577,60 @@ fn exercise(sqlite: bool) {
             &format!("cancel-without-transport:{timer}"),
         )
         .is_err());
-        let settled = transport("cancel_unstarted", "cancel-transport").unwrap();
+        let valid_usage = provider_usage.as_ref().is_some_and(Value::is_object);
+        if let Some(evidence) = &response {
+            let receipt = transport("observe", "observe", Some(evidence));
+            if valid_usage {
+                assert_eq!(receipt.unwrap()["outcome"], "observed");
+                assert_eq!(
+                    transport("observe", "observe-again", Some(evidence)).unwrap()["outcome"],
+                    "observed"
+                );
+                let mut altered = evidence.clone();
+                altered["text"] = json!("different observation for same provider request");
+                assert!(transport("observe", "observe-altered", Some(&altered)).is_err());
+                let mut wrong_claim = evaluation.clone();
+                wrong_claim["worker_claim"]["worker_id"] = json!("different-worker");
+                assert!(recover(&wrong_claim).is_err());
+            } else {
+                assert!(receipt.is_err());
+                assert_eq!(recover(&evaluation).unwrap()["outcome"], "no_observation");
+            }
+        }
+        let settled = transport("cancel_unstarted", "cancel-transport", None).unwrap();
         let billing = DirectRequestBilling::new(&client, owner, wallet, &request, held);
-        if entered {
-            assert_eq!(settled["outcome"], "pending_usage");
+        if provider_usage.is_some() {
+            assert_eq!(
+                settled["outcome"],
+                if valid_usage {
+                    "usage_recorded"
+                } else {
+                    "pending_usage"
+                }
+            );
             assert_eq!(
                 billing.recover().unwrap(),
                 DirectRequestRecovery::PendingUsage
             );
             assert_eq!(balance(), after_hold);
+            if !valid_usage {
+                assert_eq!(
+                    transport("settle_observation", "settle-missing-usage", None).unwrap(),
+                    json!({"outcome":"pending_usage"}),
+                );
+                assert_eq!(
+                    billing.recover().unwrap(),
+                    DirectRequestRecovery::PendingUsage
+                );
+                assert_eq!(balance(), after_hold);
+            }
         } else {
             assert_eq!(settled["outcome"], "cancelled_unstarted");
             assert_eq!(
-                transport("cancel_unstarted", "cancel-transport").unwrap(),
+                transport("cancel_unstarted", "cancel-transport", None).unwrap(),
                 settled
             );
-            assert!(transport("begin", "enter-after-cancel").is_err());
+            assert!(transport("begin", "enter-after-cancel", None).is_err());
             assert_eq!(
                 billing.recover().unwrap(),
                 DirectRequestRecovery::Settled { cost_micro: 0 }
@@ -541,5 +643,186 @@ fn exercise(sqlite: bool) {
             query("timer.get", json!({"timer_id":timer,"user_id":owner}))["poll_count"],
             0
         );
+        if valid_usage {
+            let mut replacement = catalog.clone();
+            replacement["revision"] = json!(2);
+            replacement["offerings"][0]["actual_pricing"]["input"] = json!(100);
+            let changed = seed(
+                "model_routing.commit",
+                json!({
+                    "owner_user_id":owner,"tenant_id":"","expected_revision":1,"document":replacement,
+                    "updated_at":12.0,
+                }),
+                "change-priced-timer-offer-after-entry",
+            );
+            assert_eq!(changed["revision"], 2);
+            drop(server);
+            server = start_api();
+            assert_eq!(
+                recover(&evaluation).unwrap(),
+                json!({"outcome":"observed","observation":response}),
+            );
+            let mut different_worker = evaluation.clone();
+            different_worker["worker_claim"]["worker_id"] = json!("different-worker");
+            assert!(command(
+                "timer.update",
+                operation("settle_observation", None, &different_worker),
+                "settle-wrong-worker",
+            )
+            .is_err());
+            assert_eq!(balance(), after_hold);
+            let cost = json!({"outcome":"settled","cost_micro":12});
+            assert_eq!(
+                transport("settle_observation", "settle-complete", None).unwrap(),
+                cost
+            );
+            assert_eq!(
+                transport("settle_observation", "settle-complete", None).unwrap(),
+                cost
+            );
+            assert_eq!(
+                transport("settle_observation", "settle-replay", None).unwrap(),
+                cost
+            );
+            let invoice = query(
+                "billing.ledger.find",
+                json!({
+                    "user_id":wallet,"kind":"request_invoice","ref_type":"reserve","ref_id":request,
+                }),
+            );
+            let invoice: Value = serde_json::from_str(invoice["note"].as_str().unwrap()).unwrap();
+            assert_eq!(invoice["quotes"][0]["snapshot"]["rates"]["input"], 1.0);
+            assert_eq!(
+                invoice["quotes"][0]["usage"],
+                response.as_ref().unwrap()["usage"]
+            );
+            assert_eq!(balance(), after_hold + held - 12);
+            assert_eq!(
+                billing.recover().unwrap(),
+                DirectRequestRecovery::Settled { cost_micro: 12 }
+            );
+            let timer_state = query("timer.get", json!({"timer_id":timer,"user_id":owner}));
+            assert_eq!(timer_state["status"], "cancelled");
+            assert_eq!(timer_state["poll_count"], 0);
+            assert!(timer_state["execution_task_id"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty());
+            assert_eq!(
+                query("worker_job.get", json!({"task_id":task,"user_id":owner}))["status"],
+                "cancelled"
+            );
+            assert_eq!(
+                provider_listener.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            let cancelled = request_with_body(
+                server.address,
+                "POST",
+                &format!("/api/v4/timer/{timer}/check"),
+                Some(token),
+                "{}",
+            );
+            assert_eq!(json_response(&cancelled, 409)["code"], "timer_inactive");
+        }
+    }
+}
+
+fn read_provider_response(
+    listener: TcpListener,
+    route: ResolvedProviderRoute,
+    max_tokens: u64,
+    usage: Value,
+) -> Value {
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = thread::spawn(move || {
+        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+        let socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => {
+                    panic!("Timer model fixture did not accept a provider request: {error}")
+                }
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        loop {
+            line.clear();
+            assert!(reader.read_line(&mut line).unwrap() != 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut bytes = vec![0; length.unwrap()];
+        reader.read_exact(&mut bytes).unwrap();
+        let request: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(request["model"], "timer-wire");
+        assert_eq!(request["stream_options"]["include_usage"], true);
+        let chunk = json!({
+            "choices":[{"index":0,"delta":{"content":"{\"ready\":true}"},"finish_reason":"stop"}],
+            "usage":usage,
+        });
+        let stream = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+        write!(reader.get_mut(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+            stream.len()).unwrap();
+    });
+    let model = route.logical_model_id.clone();
+    let mut target = WireEndpointTarget::from_resolved(route, max_tokens);
+    target.max_tokens = max_tokens;
+    let provider = ResilientStreamingProvider {
+        routes: HashMap::from([(model.clone(), vec![target])]),
+        transport: Http1LoopbackTransport::new(address).unwrap(),
+        retry: RetryBackoffConfig::default(),
+        temperature: None,
+        tools: None,
+        reasoning: None,
+        lineage: "timer-model-receipt-fixture".into(),
+        working_dir: String::new(),
+        trace_id: "timer-model-observation".into(),
+        sleep_fn: None,
+        circuit_breaker: None,
+    };
+    let (outcome, attempts) = provider.stream_metered_chat_with_stats(
+        &ProviderRequest {
+            model,
+            messages: vec![ProviderMessage::text(Role::User, "Check readiness")],
+            round: 1,
+        },
+        &CancelToken::new(),
+    );
+    endpoint.join().unwrap();
+    assert_eq!(attempts, 1);
+    match outcome {
+        ProviderOutcome::Completed {
+            text,
+            tool_calls,
+            finish_reason,
+            usage,
+        } => {
+            assert!(tool_calls.is_empty());
+            json!({"text":text,"finish_reason":finish_reason,"usage":usage})
+        }
+        outcome => panic!("Unexpected timer fixture outcome: {outcome:?}"),
     }
 }

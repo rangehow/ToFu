@@ -1081,7 +1081,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
-        let revoked = workspace_placement(&directory.0, json!({"network":public_file})).await.unwrap();
+        let revoked = workspace_placement(&directory.0, json!({
+            "workspace":"Resource downloads", "network":public_file,
+        })).await.unwrap();
         assert_eq!(revoked["network"]["reason"], "share_missing");
         let refused = workspace_command(&directory.0, &inputs, "touch unexpected-execution").await;
         assert!(matches!(refused, WorkspaceExecReply::Refused { approval: None, service_reviews, .. }

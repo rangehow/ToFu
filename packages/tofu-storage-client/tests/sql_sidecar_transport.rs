@@ -698,3 +698,18 @@ fn paper_build_task_checkpoints_are_owner_scoped_and_compare_and_set() {
     assert_eq!(stale.code, "database_conflict");
     assert_eq!(query(&owner, "record.get", key)["value"], write["value"]);
 }
+
+#[test]
+fn sqlite_trading_manifest_lookup_is_read_only_and_bound_to_the_configured_owner() {
+    use tofu_storage_client::contract::{trading_storage_manifest, TRADING_MANIFEST_GET};
+    let sidecar = Sidecar::start();
+    let storage = sidecar.client("sqlite", TOKEN, 11);
+    let manifest = trading_storage_manifest();
+    let scope = json!({"namespace":manifest["namespace"]});
+    assert!(query(&storage, TRADING_MANIFEST_GET, scope.clone()).is_null());
+    let wrong_owner = json!({"namespace":manifest["namespace"],"user_id":12});
+    let error = storage.query(TRADING_MANIFEST_GET, wrong_owner.as_object(), None, None).unwrap_err();
+    assert_eq!(error.code, "database_forbidden");
+    command(&storage, "plugin.register", "register-trading-manifest-fixture", json!({"manifest":manifest}));
+    assert_eq!(query(&storage, TRADING_MANIFEST_GET, scope)["namespace"], manifest["namespace"]);
+}

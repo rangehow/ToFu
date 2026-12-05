@@ -458,6 +458,77 @@ fn trading_cli_runs_and_replays_an_owned_scenario_without_emitting_twice() {
 }
 
 #[test]
+fn trading_operator_cancels_an_owned_replay_with_an_inflight_day() {
+    let root = tempfile::tempdir().unwrap();
+    sqlite(root.path(), |port| {
+        let repository =
+            TradingRepository::register(client(StorageBackend::Sqlite, port, OWNER, None)).unwrap();
+        let storage = root.path().join("storage.json");
+        let (market, config) = replay_input();
+        let run_id = Uuid::from_u128(220);
+        let fees = FeeBook::cost_free();
+        let mut session =
+            ReplaySession::open(&repository, run_id, &market, config.clone()).unwrap();
+        let date_one = session
+            .settle_day(date(5), Uuid::from_u128(221), &fees, |_| {
+                Ok(vec![decision(Intent::Buy { amount: 300.0 })])
+            })
+            .unwrap();
+        let use_owner =
+            |owner| {
+                std::fs::write(&storage, json!({
+            "backend":"sqlite", "protocol":"storage.v1", "host":"127.0.0.1", "port":port,
+            "owner_user_id":owner, "token":TOKEN,
+        }).to_string()).unwrap()
+            };
+        let command = |action: &str| {
+            std::process::Command::new(env!("CARGO_BIN_EXE_tofu-trading"))
+                .arg(action)
+                .arg(&storage)
+                .arg(run_id.to_string())
+                .output()
+                .unwrap()
+        };
+
+        use_owner(OWNER + 1);
+        let denied = command("cancel");
+        assert!(!denied.status.success());
+        assert!(String::from_utf8_lossy(&denied.stderr).contains("unavailable"));
+        assert_eq!(
+            tofu_trading::session::read_replay_status(&repository, run_id).unwrap(),
+            Some(Status::Running)
+        );
+        use_owner(OWNER);
+        let unsettled = session.settle_day(date(8), Uuid::from_u128(222), &fees, |_| {
+            let cancelled = command("cancel");
+            assert!(
+                cancelled.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cancelled.stderr)
+            );
+            assert_eq!(
+                serde_json::from_slice::<Value>(&cancelled.stdout).unwrap()["status"],
+                "cancelled"
+            );
+            Ok(Vec::new())
+        });
+        assert!(
+            matches!(unsettled, Err(SessionError::Storage(RepositoryError::Storage(error)))
+            if error.code == "database_conflict")
+        );
+        let reopened = ReplaySession::open(&repository, run_id, &market, config).unwrap();
+        assert_eq!(reopened.status(), Status::Cancelled);
+        assert_eq!(reopened.read_step(date(5)).unwrap(), Some(date_one));
+        assert!(reopened.read_step(date(8)).unwrap().is_none());
+        let cancelled_again = command("cancel");
+        assert!(cancelled_again.status.success());
+        let status = command("status");
+        assert!(status.status.success());
+        assert_eq!(cancelled_again.stdout, status.stdout);
+    });
+}
+
+#[test]
 fn tofudb_reads_legacy_rows_and_reopens_cas_writes() {
     let root = tempfile::tempdir().unwrap();
     drop(AuthorityDatabase::initialize(root.path()).unwrap());

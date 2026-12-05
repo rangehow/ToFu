@@ -454,6 +454,7 @@ pub fn environment_operations_manifest() -> &'static serde_json::Value {
     })
 }
 
+pub const TRADING_MANIFEST_GET: &str = "plugin.manifest.get";
 pub const TRADING_GET: &str = "plugin.tofu.trading.get_row";
 pub const TRADING_LIST: &str = "plugin.tofu.trading.list_rows";
 pub const TRADING_PUT: &str = "plugin.tofu.trading.put_row";

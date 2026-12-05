@@ -464,13 +464,17 @@ original Router relay key across retries and reopens. A missing report or a
 replaced destination settles without adding a notice. Scope excludes the
 Router home and Watchdog, and publication requires an existing owned Router.
 When that Router has one bound, running main Attempt with a current Worker
-lease, the same transaction commits a nonhuman steer if the exact notice fits
-the steer preview. The running Attempt can include it in its next provider
-request. The accepted provider round is the authority for consumption. The
-steer adds one bounded entry to the existing Turn projection under the same
-retention policy (942 JSON bytes in each backend fixture). Longer notices remain
-available as complete passive Turns. Idle model wake, attachments and question
-relays remain separate capabilities.
+lease, the same transaction commits a nonhuman steer. The running Attempt
+can include it in its next provider request. For a long report, the steer
+stores the preview and a digest of the exact notice. The resident loads the
+full body from the same conversation only when its source, identity, preview
+and digest match. The dedicated report block keeps older residents from
+consuming a preview. Missing or changed evidence leaves the steer pending. The
+accepted provider round is the authority for consumption. The steer adds one
+bounded entry to the existing Turn projection under the same retention policy.
+Both backend fixtures used about 1 KiB for the short report and 3.1 KB for the
+long report with a multibyte preview. Idle model wake,
+attachments and question relays remain separate capabilities.
 
 **Historical delivery.** `CoordinatorReports._deliver` called `relay_project_report`
 after the report Turn and attention pointer commit and before the publication

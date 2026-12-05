@@ -1235,6 +1235,22 @@ impl DurableStore for StorageV2DurableStore {
         }
     }
 
+    fn read_router_report_steer(
+        &self,
+        witness: &tofu_contracts::router_report_notice::SteerWitness,
+        command: &str,
+        preview: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if self.worker_claim.is_none() || self.flow_root_attempt_id.is_some() {
+            return Ok(None);
+        }
+        let conversation = &self.identity.conversation_id;
+        let turn = read_turn_record(&self.client, self.identity.owner_user_id, conversation, command)?;
+        Ok(witness.resolve(&turn, command, conversation, preview, |text| {
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        }).map(str::to_owned))
+    }
+
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
         self.requeue.confirm(&self.identity, steers)?;
         if self.worker_claim.is_none()

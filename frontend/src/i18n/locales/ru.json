@@ -7461,5 +7461,13 @@
   "devicesPage.resources.homeCommandTcp": "TCP из команд Home",
   "devicesPage.resources.pairedTcp": "TCP с разрешённых узлов",
   "devicesPage.resources.onlineProviders": "Узлов в сети · {n}",
-  "devicesPage.resources.chatAboutAddress": "Помоги мне использовать общий сетевой ресурс {address}."
+  "devicesPage.resources.chatAboutAddress": "Помоги мне использовать общий сетевой ресурс {address}.",
+  "trading.portfolio": "Позиции",
+  "trading.availableCash": "Доступные средства",
+  "trading.asset": "Актив",
+  "trading.shares": "Количество",
+  "trading.buyPrice": "Цена покупки",
+  "trading.buyDate": "Дата покупки",
+  "trading.note": "Примечание",
+  "trading.empty": "Нет позиций"
 }

@@ -7461,5 +7461,13 @@
   "devicesPage.resources.homeCommandTcp": "TCP aus Home-Befehlen",
   "devicesPage.resources.pairedTcp": "TCP von freigegebenen Knoten",
   "devicesPage.resources.onlineProviders": "Online-Anbieterknoten · {n}",
-  "devicesPage.resources.chatAboutAddress": "Hilf mir, die freigegebene Netzwerkressource {address} zu nutzen."
+  "devicesPage.resources.chatAboutAddress": "Hilf mir, die freigegebene Netzwerkressource {address} zu nutzen.",
+  "trading.portfolio": "Bestände",
+  "trading.availableCash": "Verfügbares Guthaben",
+  "trading.asset": "Anlage",
+  "trading.shares": "Anteile",
+  "trading.buyPrice": "Kaufpreis",
+  "trading.buyDate": "Kaufdatum",
+  "trading.note": "Notiz",
+  "trading.empty": "Keine Bestände"
 }

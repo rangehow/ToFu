@@ -77,6 +77,7 @@ impl ProductionToolPort {
             use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
                 command_services::CommandServices, network::relay_socket::{self, WorkspaceDispatch},
+                placement_advice::WorkspaceCandidates,
                 workspace::{WorkspaceSelector, WORKSPACE_URI_PREFIX},
                 workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest},
             };
@@ -97,7 +98,21 @@ impl ProductionToolPort {
                 Ok(services) => services,
                 Err(error) => return refuse(&error.to_string()),
             };
-            let (uri, selection) = if let Some(workspace) = args.get("workspace") {
+            let candidates = args.get("workspace_candidates").map(|raw| {
+                serde_json::from_value::<WorkspaceCandidates>(raw.clone())
+            }).transpose();
+            let candidates = match candidates {
+                Ok(candidates) => candidates,
+                Err(_) => return refuse("Use workspace_candidates with a list of registered workspaces or the value registered."),
+            };
+            let expose_reviews = self.exposes_resource_reviews()
+                && candidates.as_ref().is_none_or(WorkspaceCandidates::allows_review);
+            let (uri, selection) = if candidates.is_some() {
+                if args.get("workspace").is_some() || args.get("cwd").is_some() {
+                    return refuse("Use workspace_candidates in place of workspace and cwd.");
+                }
+                (String::new(), None)
+            } else if let Some(workspace) = args.get("workspace") {
                 let Some(workspace) = workspace.as_str() else {
                     return refuse("Provide the registered workspace name, ID, or address as a string.");
                 };
@@ -114,14 +129,21 @@ impl ProductionToolPort {
             } else {
                 return refuse("Toolchain requirements apply to registered workspace commands.");
             };
-            let runtimes = match args.get("runtimes").map(|raw| serde_json::from_value(raw.clone())).transpose() {
+            let runtimes: std::collections::BTreeSet<String> = match args.get("runtimes").map(|raw| serde_json::from_value(raw.clone())).transpose() {
                 Ok(value) => value.unwrap_or_default(),
                 Err(_) => return refuse("Provide runtimes as a list of toolchain names."),
+            };
+            let home_runtime_path = if candidates.is_some() && !runtimes.is_empty() {
+                args["env"]["PATH"].as_str().map(str::to_owned).or_else(|| std::env::var("PATH").ok())
+            } else {
+                None
             };
             let request = WorkspaceExecRequest {
                 services,
                 uri,
                 selection,
+                workspace_candidates: candidates,
+                home_runtime_path,
                 runtimes,
                 command: command.into(),
                 home_only,
@@ -166,12 +188,19 @@ impl ProductionToolPort {
                         Ok(scratch) => scratch,
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
                     };
-                    return super::command::tool_run_command_with_background(
+                    let workspace = directory.workspace_address().map(str::to_owned);
+                    let run = super::command::tool_run_command_with_background(
                         super::command::CommandDirectory::Approved { directory, runtimes: &request.runtimes },
                         self.owner_user_id, &self.task_id, tool_call_id, self.registry.clone(),
                         self.default_command_timeout, scratch, Some(endpoint), self.web_config.timeout,
-                        args, cancel, background, self.exposes_resource_reviews(),
+                        args, cancel, background, expose_reviews,
                     );
+                    return match (workspace, run) {
+                        (Some(address), ToolRun::Finished { output, is_error }) => ToolRun::Finished {
+                            output: format!("Node: home\nWorkspace: {address}\n{output}"), is_error,
+                        },
+                        (_, run) => run,
+                    };
                 }
                 Ok(WorkspaceDispatch::Remote(reply)) => Ok(reply),
                 Err(error) => Err(error),
@@ -181,7 +210,7 @@ impl ProductionToolPort {
                     ToolRun::Cancelled { entered: true }
                 }
                 Ok(WorkspaceExecReply::Stopped { entered }) => ToolRun::Cancelled { entered },
-                Ok(WorkspaceExecReply::Finished { node, output }) => {
+                Ok(WorkspaceExecReply::Finished { node, output, workspace }) => {
                     let mut stderr = output.stderr;
                     if output.truncated {
                         stderr.push_str("\n[Node output truncated]\n");
@@ -198,14 +227,17 @@ impl ProductionToolPort {
                         backgrounded: false,
                         background_command_id: None,
                         error_kind: output.error.as_ref().map(|_| "node_command_failed".into()),
-                        stdout: format!("Node: {node}\n{}", output.stdout),
+                        stdout: match workspace {
+                            Some(address) => format!("Node: {node}\nWorkspace: {address}\n{}", output.stdout),
+                            None => format!("Node: {node}\n{}", output.stdout),
+                        },
                         stderr,
                         pid: None,
                     };
                     ToolRun::Finished { output: result.format_tool_output(command), is_error: result.is_error() }
                 }
                 Ok(WorkspaceExecReply::Refused { approval, service_reviews, .. })
-                    if (approval.is_some() || !service_reviews.is_empty()) && self.exposes_resource_reviews() =>
+                    if (approval.is_some() || !service_reviews.is_empty()) && expose_reviews =>
                 {
                     if cancel.is_cancelled() {
                         return ToolRun::Cancelled { entered: false };
@@ -219,6 +251,9 @@ impl ProductionToolPort {
                     refuse(&format!("Workspace command was refused: {detail}"))
                 }
                 Ok(WorkspaceExecReply::Unknown { detail }) => ToolRun::LostAfterEntry { detail },
+                Err(_) if request.workspace_candidates.is_some() => ToolRun::LostAfterEntry {
+                    detail: "The command has no confirmed result from Home. Inspect the candidate workspaces before repeating it.".into(),
+                },
                 Err(_) => ToolRun::LostAfterEntry {
                     detail: format!("The command in {} has no confirmed result. Inspect the workspace before repeating it.",
                         request.selection.as_ref().map_or(request.uri.as_str(), |selection| selection.workspace.as_str())),

@@ -877,23 +877,53 @@ impl TaskExecutionPort for NativeExecution {
         Ok(json!({"servers":servers,"total_tools":total_tools,"execution":execution}))
     }
 
-    fn disconnect_configured_mcp(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {
+    fn disconnect_configured_mcp(&self, principal: &AuthContext, server: Option<&str>) -> Result<Value, TaskExecutionFailure> {
         let unavailable = || TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
             "MCP runtime unavailable", "The resident MCP owner could not confirm disconnection.",
         );
         let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
+        let params = match server {
+            Some(server) => json!({"tenantId":tenant,"server":server}),
+            None => json!({"tenantId":tenant}),
+        };
         let result = CommandControlClient::call(
-            &endpoint, "mcp_disconnect_configured", "", owner,
-            json!({"tenantId":tenant,"server":server}), None,
+            &endpoint, "mcp_disconnect_configured", "", owner, params, None,
         ).map_err(|_| unavailable())?;
-        if result["disconnected"] != Value::Bool(true) {
-            return Err(unavailable());
+        if let Some(server) = server {
+            if result["disconnected"] != Value::Bool(true) {
+                return Err(unavailable());
+            }
+            return Ok(json!({
+                "message": format!("Disconnected from \"{server}\""),
+                "execution": {"state":"disconnected"},
+            }));
         }
-        Ok(json!({
-            "message": format!("Disconnected from \"{server}\""),
-            "execution": {"state":"disconnected"},
-        }))
+        if result["error"] == "mcp_config_unavailable" {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE, "mcp_config_unavailable",
+                "MCP settings unavailable", "The owner's saved MCP servers could not be read.",
+            ));
+        }
+        let settled: std::collections::BTreeMap<String, bool> =
+            serde_json::from_value(result["disconnections"].clone()).map_err(|_| unavailable())?;
+        let saved_settings_unavailable = result["saved_settings"] == "unavailable";
+        let message = match (settled.values().all(|closed| *closed), saved_settings_unavailable) {
+            (true, false) => "All MCP servers disconnected",
+            (true, true) => "MCP sessions disconnected. The saved Settings list is unavailable.",
+            (false, _) => "Some MCP sessions could not be confirmed closed",
+        };
+        let execution: serde_json::Map<_, _> = settled.into_iter().map(|(name, closed)| {
+            let state = if closed { "disconnected" } else { "unavailable" };
+            (name, json!({"state":state}))
+        }).collect();
+        let mut receipt = json!({
+            "message": message, "execution": execution,
+        });
+        if saved_settings_unavailable {
+            receipt["saved_settings"] = json!("unavailable");
+        }
+        Ok(receipt)
     }
 
     fn supports_durable_research_review(&self, owner: i64) -> bool {

@@ -67,6 +67,24 @@ struct NativeNetworkLaunch {
     storage_config: Option<PathBuf>,
 }
 
+fn read_saved_server_rows(launch: &NativeNetworkLaunch) -> Option<serde_json::Map<String, Value>> {
+    let path = launch.config_dir.join("mcp_servers").join(format!("{}.json", launch.owner));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    match options.open(path) {
+        Ok(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()) => {
+            serde_json::from_reader(file).ok()
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(serde_json::Map::new()),
+        _ => None,
+    }
+}
+
 fn saved_server_enabled(row: &Value) -> Option<bool> {
     let config = row.as_object()?;
     config.get("enabled").map_or(Some(true), Value::as_bool)
@@ -405,26 +423,8 @@ impl McpHostClient {
             .as_ref()
             .filter(|launch| launch.owner == owner)
             .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
-        let path = launch
-            .config_dir
-            .join("mcp_servers")
-            .join(format!("{owner}.json"));
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        }
-        let rows: serde_json::Map<String, Value> = match options.open(path) {
-            Ok(file) if file.metadata().is_ok_and(|metadata| metadata.is_file()) => {
-                let Ok(rows) = serde_json::from_reader(file) else {
-                    return Ok(json!({"error":"mcp_config_unavailable"}));
-                };
-                rows
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::Map::new(),
-            _ => return Ok(json!({"error":"mcp_config_unavailable"})),
+        let Some(rows) = read_saved_server_rows(launch) else {
+            return Ok(json!({"error":"mcp_config_unavailable"}));
         };
         let (method, params) = if let Some(name) = name {
             let Some(row) = rows.get(name) else {
@@ -469,24 +469,38 @@ impl McpHostClient {
     pub(crate) fn disconnect_configured(
         &self,
         owner: u64,
-        name: &str,
+        name: Option<&str>,
         budget: Duration,
     ) -> Result<Value, McpCallError> {
-        if !self.has_native_network(owner) {
-            return Err(McpCallError::new("unavailable", "Owner MCP host is unavailable"));
-        }
         let deadline = Instant::now() + budget;
+        let launch = self.native_network.as_ref().filter(|launch| launch.owner == owner)
+            .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
+        let (method, params, already_closed, saved_settings_loaded) = if let Some(name) = name {
+            ("disconnect_saved_server", json!({"owner_user_id":owner,"name":name}), json!({"disconnected":true}), true)
+        } else {
+            let rows = read_saved_server_rows(launch);
+            let saved_settings_loaded = rows.is_some();
+            let names: Vec<_> = rows.unwrap_or_default().into_iter().map(|(name, _)| name)
+                .filter(|name| !name.is_empty() && name.trim() == name)
+                .collect();
+            let closed: serde_json::Map<_, _> = names.iter()
+                .map(|name| (name.clone(), Value::Bool(true)))
+                .collect();
+            ("disconnect_saved_servers", json!({"owner_user_id":owner,"names":names}), json!({"disconnections":closed}), saved_settings_loaded)
+        };
         let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let Some(process) = process else {
-            return Ok(json!({"disconnected":true}));
+            return Ok(if saved_settings_loaded {
+                already_closed
+            } else {
+                json!({"error":"mcp_config_unavailable"})
+            });
         };
-        self.request_on_process(
-            &process,
-            "disconnect_saved_server",
-            json!({"owner_user_id":owner,"name":name}),
-            None,
-            Some(deadline),
-        )
+        let mut receipt = self.request_on_process(&process, method, params, None, Some(deadline))?;
+        if !saved_settings_loaded && receipt.is_object() {
+            receipt["saved_settings"] = json!("unavailable");
+        }
+        Ok(receipt)
     }
 
     fn request_on_process(

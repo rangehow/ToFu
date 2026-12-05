@@ -3,6 +3,56 @@ use super::knowledge_batch_upload::json_response;
 use super::*;
 
 #[test]
+fn flat_memory_writes_preserve_explicit_invocation_policy() {
+    const ITEM: &str = "/api/v4/memory/legacy-tool-policy";
+    const MARKDOWN: &str = concat!(
+        "---\n",
+        "name: Legacy policy\n",
+        "enabled: true\n",
+        "allow_implicit_invocation: false\n",
+        "requires_tools: [legacy_fixture_tool]\n",
+        "homepage: https://example.invalid/docs\n",
+        "---\n",
+        "Native fixture body.\n",
+    );
+    let authority = fake_authority();
+    let server = start_server_with("native-flat-memory-policy", authority.port, |root, _| {
+        let global = root.join("data/memories/global");
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("legacy-tool-policy.md"), MARKDOWN).unwrap();
+    });
+    let check_policy = |expected_enabled| {
+        let row = json_response(&get(server.address, ITEM), 200);
+        let row = &row["data"];
+        assert_eq!(row["enabled"], expected_enabled);
+        assert_eq!(row["allow_implicit_invocation"], false);
+        assert_eq!(row["requires_tools"], json!(["legacy_fixture_tool"]));
+        assert_eq!(row["homepage"], "https://example.invalid/docs");
+    };
+    check_policy(true);
+
+    let edit = request_with_body(
+        server.address,
+        "PUT",
+        ITEM,
+        None,
+        r#"{"description":"Edited fixture"}"#,
+    );
+    json_response(&edit, 200);
+    check_policy(true);
+
+    let toggle = request_with_body(
+        server.address,
+        "POST",
+        &format!("{ITEM}/toggle"),
+        None,
+        r#"{"enabled":false}"#,
+    );
+    json_response(&toggle, 200);
+    check_policy(false);
+}
+
+#[test]
 fn lists_reads_and_toggles_flat_memory_with_nested_yaml() {
     const ITEM: &str = "/api/v4/memory/nested-metadata";
     const MARKDOWN: &str = "\

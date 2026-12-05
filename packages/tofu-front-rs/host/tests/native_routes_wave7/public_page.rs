@@ -995,7 +995,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
         let refused = workspace_command(&directory.0, &named_inputs, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail }
+        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
             if detail.contains("is not approved for commands")));
         assert!(!replacement_root.join("unexpected-execution").exists());
     }
@@ -1009,7 +1009,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
         let refused = workspace_command(&directory.0, &inputs, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail }
+        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
             if detail.contains("No authorized webpage route")));
         assert!(!provider_root.join("unexpected-execution").exists());
         let (mut child, loopback) = web_forward.take().unwrap();

@@ -96,15 +96,16 @@ pub(super) fn archive_native_agent(
     let owner = tx.owner_user_id();
     let run = identity["run_id"].as_str().ok_or_else(|| invalid_data("missing Swarm run"))?;
     let swarm = identity["swarm_key"].as_str().ok_or_else(|| invalid_data("missing Swarm key"))?;
-    let agents = load_agents(database, tx, swarm)?;
-    let [agent] = agents.as_slice() else {
-        return Err(conflict("Native Swarm archive requires the exact accepted agent"));
-    };
-    if agent["agent_id"] != agent_id
-        || !matches!(agent["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+    let core = read_agent_core(database, tx, swarm, agent_id)?
+        .ok_or_else(|| conflict("Native Swarm archive requires the exact agent core"))?;
+    let state = read_agent_state(database, tx, swarm, agent_id)?
+        .ok_or_else(|| conflict("Native Swarm archive requires the exact agent state"))?;
+    if core.swarm_key != swarm || core.agent_id != agent_id
+        || !matches!(state.status.as_str(), "completed" | "failed" | "cancelled")
     {
         return Err(conflict("Native Swarm archive requires a terminal accepted agent"));
     }
+    let agent = project_agent(&core, &state);
     let value = json!({
         "format":RUN_RESULT_FORMAT,"ownerId":owner,"tenantId":identity["tenant_id"],
         "swarmRunId":run,"swarmKey":swarm,"conversationId":identity["conversation_id"],
@@ -112,6 +113,46 @@ pub(super) fn archive_native_agent(
         "status":agent["status"],"result":archive_result(&agent["result"], agent["rounds_used"].as_u64().unwrap_or(0)),
     });
     record_put(database, tx, RUN_RESULT_NAMESPACE, &run_result_key(owner, run, agent_id), &value, 0, now_ms)
+}
+
+pub(super) fn native_live_roster(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    identity: &Value,
+) -> io::Result<Vec<Value>> {
+    let swarm = identity["swarm_key"].as_str().ok_or_else(|| invalid_data("missing Swarm key"))?;
+    let header = session_header(database, tx, swarm)?;
+    let header = header.filter(|header| header_matches(Some(header), identity))
+        .ok_or_else(|| conflict("Native Swarm has no exact roster"))?;
+    let specs = header.document.specs.as_array()
+        .ok_or_else(|| invalid_data("Native Swarm roster is malformed"))?;
+    specs.iter().map(|spec| {
+        let agent_id = spec["id"].as_str().ok_or_else(|| invalid_data("Swarm roster agent is malformed"))?;
+        let state = read_agent_state(database, tx, swarm, agent_id)?
+            .ok_or_else(|| conflict("Native Swarm roster agent is missing"))?;
+        Ok(json!({"agent_id":agent_id,"role":spec["role"],"status":state.status}))
+    }).collect()
+}
+
+/// Called after exactly one fenced Worker reached its terminal transition in
+/// the same transaction. The exact receipt avoids rescanning the other jobs.
+pub(super) fn finish_native_member(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    identity: &Value,
+) -> io::Result<bool> {
+    let owner = tx.owner_user_id();
+    let run = identity["run_id"].as_str().ok_or_else(|| invalid_data("missing Swarm run"))?;
+    let receipt = lifecycle_row(database, tx, run, Some(owner))?
+        .filter(|receipt| receipt_current(receipt, identity))
+        .ok_or_else(|| conflict("Native Swarm has no exact active receipt"))?;
+    let expected = receipt["roster"].as_array()
+        .ok_or_else(|| invalid_data("Native Swarm roster is malformed"))?.len() as u64;
+    let completed = receipt.get("native_terminal_workers").map_or(Some(0), Value::as_u64)
+        .and_then(|count| count.checked_add(1)).filter(|count| *count <= expected)
+        .ok_or_else(|| conflict("Native Swarm terminal Worker count is inconsistent"))?;
+    update_lifecycle(database, tx, &receipt_with(&receipt, "native_terminal_workers", json!(completed)))?;
+    Ok(completed == expected)
 }
 
 fn record_read(

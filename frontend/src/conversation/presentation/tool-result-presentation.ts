@@ -16,6 +16,7 @@ import { renderSendAgentMessageHtml } from './send-agent-message-presentation';
 import { renderToolArtifactHeaderHtml, renderToolArtifactRequestHtml } from './tool-artifact-presentation';
 import { toolFailureText } from './tool-failure-presentation';
 import { toolEffectOutcome } from './tool-effect-presentation';
+import { workspaceExecutionApprovalAddress } from './workspace-execution-approval';
 import { renderRepoMapHeaderHtml } from './tool-repo-map-presentation';
 import { resolveToolResultText, toolResultSurfacePolicy } from './tool-result-surfaces';
 import type { Translator } from '../../i18n';
@@ -1169,9 +1170,13 @@ export function createToolResultPresentation(
     const awaitScopeBadgeHtml = renderAwaitScopeBadgeHtml(round, translate);
     const queryHtml = renderRepoMapHeaderHtml(round, translate) || header.queryHtml;
     const effectOutcome = toolEffectOutcome(round.executionEffect, stringField(round, 'status'));
+    const workspaceApproval = workspaceExecutionApprovalAddress(
+      round.toolName, stringField(round, 'status'), round.executionEffect, round.toolContent,
+    );
     // An unknown effect is named by the header chip and explained by the
     // effect notice; a reason line here would only repeat the chip.
-    const failure = failed && effectOutcome === 'not_started'
+    const failure = workspaceApproval ? translate('tool.workspaceExecutionApprovalRequired')
+      : failed && effectOutcome === 'not_started'
       ? toolFailureText(authoritative.text, translate('tool.notStartedTip'))
       : failed && effectOutcome ? ''
       : failed && header.failureText ? header.failureText
@@ -1180,6 +1185,8 @@ export function createToolResultPresentation(
     )) : '';
     const failureHtml = failure
       ? `<span class="ptool-artifact-failure ptool-error-reason"${effectOutcome ? ` data-tool-effect-outcome="${effectOutcome}"` : ''}>${escapeHtmlText(failure)}</span>` : '';
+    const reviewHtml = workspaceApproval
+      ? `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-workspace-execution-review="${escapeHtmlText(workspaceApproval)}">${escapeHtmlText(translate('devicesPage.change.review'))}</button>` : '';
     const openingHtml = `<details class="ptool-result-block"${failed ? ' data-tool-failure-evidence="collapsed"' : ''}${isDeferred ? ' data-lazy-tool-result=""' : ''} data-tool-result-authority="${
       authoritative.source
     }" data-rn="${escapeHtmlText(round.roundNum)}">
@@ -1191,6 +1198,7 @@ export function createToolResultPresentation(
          ${header.repairedBadgeHtml || ''}
          ${header.badgeHtml}
          ${awaitScopeBadgeHtml}
+         ${reviewHtml}
          ${header.rightControlsHtml || ''}
        </summary>${requestHtml}`;
     // The mounted renderer requests a summary-only first paint. Avoid JSON

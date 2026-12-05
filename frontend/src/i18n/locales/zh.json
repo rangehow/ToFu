@@ -4831,6 +4831,7 @@
   "tool.agentMessageUnavailable": "未保留消息正文。",
   "tool.agentMessageErrorUnavailable": "未保留错误详情。重试前请核对原运行的回执，并复用不变的幂等键。",
   "tool.notStarted": "未启动",
+  "tool.workspaceExecutionApprovalRequired": "在此工作区运行命令需要审批。",
   "tool.notStartedTip": "工具尚未启动，请展开详情查看原因。",
   "tool.failed": "失败",
   "tool.effectUnknown": "操作结果未知",

@@ -1498,6 +1498,40 @@ impl SwarmSessionRegistry {
             .insert((session.owner_user_id, session.swarm_id.clone()), session);
     }
 
+    pub(crate) fn register_native_member(&self, mut session: SwarmSessionState, agent_id: &str) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (session.owner_user_id, session.swarm_id.clone());
+        let Some(current) = sessions.get_mut(&key).filter(|entry| entry.swarm_run_id == session.swarm_run_id) else {
+            sessions.insert(key, session);
+            return;
+        };
+        for alias in session.task_aliases {
+            if !current.task_aliases.contains(&alias) {
+                current.task_aliases.push(alias);
+            }
+        }
+        if let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) {
+            let member = session.agents.remove(index);
+            if current.terminated {
+                member.cancel.cancel("swarm_abort");
+            } else if let Some(previous) = current.agents.iter_mut().find(|agent| agent.agent_id == agent_id) {
+                *previous = member;
+            }
+        }
+    }
+
+    pub(crate) fn settle_native_member(
+        &self, owner_user_id: u64, swarm_id: &str, run: &str, agent_id: &str, status: &str,
+    ) {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(agent) = sessions.get_mut(&(owner_user_id, swarm_id.to_owned()))
+            .filter(|session| session.swarm_run_id == run)
+            .and_then(|session| session.agents.iter_mut().find(|agent| agent.agent_id == agent_id))
+        {
+            agent.status = status.to_owned();
+        }
+    }
+
     pub fn unregister(&self, owner_user_id: u64, swarm_id: &str) -> bool {
         self.sessions
             .lock()

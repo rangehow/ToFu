@@ -600,8 +600,10 @@ fn project_coordination_read_scope(
     let namespace = payload.get("namespace")?;
     let contract = crate::contract::project_coordination();
     let progress = &contract["taskProgress"];
-    let report_links = &contract["reporting"]["linkNamespace"];
+    let reporting = &contract["reporting"];
+    let report_links = &reporting["linkNamespace"];
     let head = namespace == &progress["namespace"]
+        || namespace == &reporting["headNamespace"]
         || namespace == crate::contract::project_shared_files_namespace();
     if !head && namespace != &progress["historyNamespace"] && namespace != report_links {
         return None;
@@ -1429,7 +1431,8 @@ impl SessionTransport for SqlSession {
         .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
         let conversation_attempt_timing_list = self.conversation_attempt_timing_list
             && operation == "turn.timing_trace.list"
-            && payload.get("include_request_counts") == Some(&Value::Bool(true))
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.get("include_request_counts").is_none_or(Value::is_boolean)
             && payload.keys().all(|key| matches!(
                 key.as_str(),
                 "conversation_id" | "user_id" | "limit" | "before_created_at" | "include_request_counts"
@@ -1469,6 +1472,17 @@ impl SessionTransport for SqlSession {
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
         }
+        let tool_archive_kind = if payload.contains_key(tofu_db::tool_archive_records::CONVERSATION) {
+            let Some(scope) = tofu_db::tool_archive_records::scope(
+                self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+            ) else {
+                return Ok(refusal("database_forbidden", "Tool archive escaped its configured scope"));
+            };
+            Some(scope.kind)
+        } else {
+            None
+        };
+        let tool_archive = tool_archive_kind.is_some();
         let working_facts_kind = if tofu_db::working_facts_records::owns(payload) {
             let Some((kind, _)) = tofu_db::working_facts_records::sqlite_scope(
                 self.owner, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
@@ -1548,6 +1562,8 @@ impl SessionTransport for SqlSession {
             scheduled_compaction
         } else if working_facts_kind.is_some() {
             working_facts_kind
+        } else if tool_archive {
+            tool_archive_kind
         } else if acceptance_kind.is_some() {
             acceptance_kind
         } else if mailbox_transport.is_some() {
@@ -1702,7 +1718,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1755,6 +1771,7 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && working_facts_kind.is_none()
+                && !tool_archive
                 && acceptance_kind.is_none()
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)

@@ -446,10 +446,16 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             use std::io::Write;
             use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
             let cwd = "tofu://workspace/fixture-project/files/";
+            let plan = super::tcp_forward::workspace_placement(&data, json!({
+                "workspace":cwd, "execute":true, "runtimes":["git"],
+            })).await.unwrap();
+            assert_eq!(plan["execution"]["state"], "approval_required");
+            assert!(plan["execution"].get("run_command").is_none());
+            let request = &plan["execution"]["review_request"];
             let WorkspaceExecReply::Refused { approval: Some(approval), .. } =
                 run_fixture_workspace(data.clone(), cwd, "pwd").await
             else { panic!("Expected an execution review after migration."); };
-            let request = &approval.refusal()["review_request"];
+            assert_eq!(&approval.refusal()["review_request"], request);
             assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":cwd}));
             let mut execution_grant = adopt.clone();
             execution_grant["paired_workspace"]["workspace_exec"] = json!(true);

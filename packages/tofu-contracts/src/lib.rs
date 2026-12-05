@@ -55,4 +55,5 @@ pub mod swarm_native_dispatch;
 pub mod timer_management;
 pub mod utc;
 pub mod wire;
+pub mod tool_archive_records;
 pub mod working_facts_records;

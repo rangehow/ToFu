@@ -4124,6 +4124,12 @@ fn compile_record(
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
     use tofu_contracts::working_facts_records as facts;
+    if payload.contains_key(crate::tool_archive_records::CONVERSATION)
+        && crate::tool_archive_records::scope(admitted.request.owner_id, admitted.operation.name, &payload,
+            |bytes| format!("{:x}", Sha256::digest(bytes))).is_none()
+    {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     let working_fact_admission = facts::worker_admission(&payload)
         .map_err(|_| SemanticExecutionError::InvalidPayload)?;
     if working_fact_admission.is_some() && admitted.operation.name != "record.put" {

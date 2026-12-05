@@ -23,6 +23,8 @@ pub(super) mod command_background;
 pub(super) mod command_background_records;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_wake;
+#[cfg(target_os = "linux")]
+pub(super) mod command_background_wait;
 pub(super) mod command_services;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
@@ -630,6 +632,13 @@ impl ToolPort for ProductionToolPort {
         call.name != "read_files"
             || serde_json::from_str::<Value>(&call.arguments)
                 .is_ok_and(|args| args["bind_sources"] != true)
+    }
+
+    fn stage_offloaded_result(&self, round: u32, call: &ToolCall, artifact: &str, body: &str, preview: &str) {
+        #[cfg(unix)]
+        if let Some(scope) = &self.working_files {
+            scope.tools.attach_archive(round, call, artifact, body, preview);
+        }
     }
 
     fn committed_result(&self, event: &Value, sequence: Option<u64>, cancel: &CancelToken) {

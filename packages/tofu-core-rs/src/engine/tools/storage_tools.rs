@@ -1680,11 +1680,15 @@ pub fn tool_read_artifact(
             is_error: true,
         };
     };
-    let storage_key = artifact_record_key(ctx, key);
-    let payload = json!({ "namespace": ARTIFACT_NAMESPACE, "key": storage_key });
-    match ctx
-        .client
-        .query("record.get", payload.as_object(), None, None)
+    let payload = if !ctx.conversation_id.is_empty() && tofu_contracts::tool_archive_records::is_native_id(key) {
+        tofu_contracts::tool_archive_records::request(ctx.owner_user_id, ctx.conversation_id, key)
+    } else {
+        Map::from_iter([
+            ("namespace".into(), ARTIFACT_NAMESPACE.into()),
+            ("key".into(), artifact_record_key(ctx, key).into()),
+        ])
+    };
+    match ctx.client.query("record.get", Some(&payload), None, None)
     {
         Ok(row) if row.is_null() => ToolRun::Finished {
             output: format!("Error: artifact {key:?} not found"),

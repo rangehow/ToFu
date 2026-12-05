@@ -210,6 +210,17 @@ pub struct McpSettingsToolCount {
 }
 
 /// The resident execution owner's route-facing operations.
+/// Owner-scoped local host build delegated to the server's paper compiler.
+#[derive(Clone, Debug)]
+pub struct LocalPaperBuildExecutionRequest {
+    pub owner_user_id: i64,
+    pub conversation_id: String,
+    pub project_root: String,
+    pub main_file: String,
+    pub engine: String,
+    pub label: String,
+}
+
 /// Owner-scoped Overleaf build delegated to the resident execution host.
 #[derive(Clone, Debug)]
 pub struct PaperBuildExecutionRequest {
@@ -250,6 +261,18 @@ pub trait TaskExecutionPort: Send + Sync {
 
     fn mcp_settings_snapshot(&self, _principal: &AuthContext) -> Result<Option<McpSettingsSnapshot>, TaskExecutionFailure> {
         Ok(None)
+    }
+
+    fn run_local_paper_build(
+        &self,
+        _request: &LocalPaperBuildExecutionRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "paper_runtime_unavailable",
+            "Paper build runtime unavailable",
+            "The local paper compiler is unavailable.",
+        ))
     }
 
     fn run_paper_build(
@@ -382,7 +405,7 @@ pub trait TaskExecutionPort: Send + Sync {
 
     /// Confirm the resident owner's signal against a swarm or an exact live agent.
     fn control_swarm(
-        &self, _owner: i64, _swarm: &str, _agent: Option<&str>,
+        &self, _principal: &AuthContext, _swarm: &str, _agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,

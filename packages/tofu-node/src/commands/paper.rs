@@ -376,5 +376,73 @@ fn make_writable(path: &Path) {
     }
 }
 
+/// Result of one explicit-root host build. Artifact bytes are copied out of the
+/// private snapshot before its temporary directory is removed.
+pub struct ExplicitBuildResult {
+    pub receipt: Value,
+    pub artifacts: Vec<(String, Vec<u8>)>,
+}
+
+/// Compile an already-authorized project root with the same hardened snapshot,
+/// latexmk policy and receipt validation the desktop worker uses.
+///
+/// The caller owns project-root authorization; this entry point never consults
+/// the node's share-root configuration.
+pub fn build_project_explicit(
+    project_root: &Path,
+    main_file: &str,
+    owner_user_id: i64,
+    document_id: &str,
+    build_id: &str,
+    engine: &str,
+) -> Result<ExplicitBuildResult, String> {
+    let cancel: Cancel = &|| false;
+    let _direct = process::DirectMode::enter();
+    let fault = |fault: Fault| fault.python_text();
+    let project = sources::canonical(project_root).map_err(|error| error.to_string())?;
+    let main = sources::contained_path(&project, Path::new(main_file)).map_err(fault)?;
+    let temporary = TemporaryDirectory::create(None).map_err(fault)?;
+    let snapshot = sources::snapshot_sources(
+        &project,
+        &main,
+        &temporary.path.join("sources"),
+        cancel,
+    )
+    .map_err(fault)?;
+    let identity = compiler::Identity {
+        owner_user_id,
+        document_id: document_id.to_owned(),
+        build_id: build_id.to_owned(),
+        engine: engine.to_owned(),
+    };
+    let build = compiler::compile_snapshot(
+        &snapshot,
+        &temporary.path.join("build"),
+        &identity,
+        cancel,
+    )
+    .map_err(fault)?;
+    let mut artifacts = Vec::new();
+    for row in build
+        .receipt
+        .get("artifacts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let name = row["name"].as_str().unwrap_or("");
+        let path = build.directory.join(name);
+        if &compiler::artifact_metadata(&path).map_err(fault)? != row {
+            return Err("artifact_changed: Paper artifact changed before transfer".into());
+        }
+        let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+        artifacts.push((name.to_owned(), bytes));
+    }
+    Ok(ExplicitBuildResult {
+        receipt: Value::Object(build.receipt),
+        artifacts,
+    })
+}
+
 #[cfg(test)]
 mod tests;

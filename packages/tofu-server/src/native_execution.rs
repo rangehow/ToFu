@@ -17,6 +17,7 @@ use std::time::SystemTime;
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
+use sha2::Digest as _;
 use tofu_core_rs::engine::provider_wire::StreamingTransportPort;
 use tofu_execution_host::engine::{
     ActiveTurnRegistry, CommandControlClient, ControlEndpoint, PendingHumanGateRegistry,
@@ -28,10 +29,12 @@ use tofu_execution_host::{
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
-    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand,
-    PaperBuildExecutionRequest, TaskExecutionFailure, TaskExecutionPort,
-    MAX_HUMAN_GATE_REQUEST_ID_LENGTH, MAX_HUMAN_GATE_RESPONSE_LENGTH,
+    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole,
+    LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
+    TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
+use tofu_paper::paper_build::{retain_paper_build, PaperBuildStore};
 
 use tofu_mcp::network::native::NativeNetworkBinding;
 
@@ -48,6 +51,16 @@ pub struct NativeExecution {
     resident_control: Option<PathBuf>,
     compaction_storage: Option<(Arc<tofu_storage_client::StorageV2Client>, PathBuf)>,
     compaction_network: Mutex<Option<Arc<NativeNetworkBinding>>>,
+}
+
+struct StoragePaperStore<'a>(&'a tofu_storage_client::StorageV2Client);
+
+impl PaperBuildStore for StoragePaperStore<'_> {
+    fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
+        self.0
+            .command(operation, payload.as_object(), None, None)
+            .map_err(|error| format!("{error:?}"))
+    }
 }
 
 impl NativeExecution {
@@ -619,9 +632,13 @@ impl NativeExecution {
                 "Execution host unavailable", "The swarm execution owner is unavailable.",
             ));
         }
+        let mut params = json!({});
+        if let Some((storage, _)) = &self.compaction_storage {
+            params["tenantId"] = json!(storage.tenant_id());
+        }
         match agent {
             None => {
-                if self.remote_control("swarm_abort", owner, swarm, json!({}), "aborted")?.is_none() {
+                if self.remote_control("swarm_abort", owner, swarm, params, "aborted")?.is_none() {
                     return Err(TaskExecutionFailure::new(
                         StatusCode::NOT_FOUND, "not_found", "Swarm not found", "Swarm not found",
                     ));
@@ -629,8 +646,9 @@ impl NativeExecution {
                 Ok(json!({"message": "Swarm abort requested"}))
             }
             Some(agent) => {
+                params["agent_id"] = json!(agent);
                 let result = self.remote_control(
-                    "swarm_agent_stop", owner, swarm, json!({"agent_id":agent}), "stopped",
+                    "swarm_agent_stop", owner, swarm, params, "stopped",
                 )?.ok_or_else(|| TaskExecutionFailure::new(
                     StatusCode::NOT_FOUND, "swarm_agent_not_found", "Swarm agent not found",
                     "No live swarm agent with this run and agent ID",
@@ -706,6 +724,177 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn run_local_paper_build(
+        &self,
+        request: &LocalPaperBuildExecutionRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "paper_runtime_unavailable",
+                "Paper build runtime unavailable",
+                "The local paper compiler is unavailable.",
+            )
+        };
+        let (storage, _) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
+        if request.owner_user_id <= 0
+            || storage.owner_id() != request.owner_user_id as u64
+        {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::FORBIDDEN,
+                "forbidden",
+                "Permission denied",
+                "The paper build belongs to another owner.",
+            ));
+        }
+        let client = storage.as_ref();
+        let source = json!({
+            "source": "local",
+            "project_root": request.project_root.clone(),
+            "path": request.main_file.clone(),
+            "main_file": request.main_file.clone(),
+            "label": if request.label.is_empty() { "Local paper" } else { &request.label },
+        });
+        let registered = client
+            .command(
+                "paper.document.register",
+                Some(
+                    &json!({"user_id": request.owner_user_id, "source": source})
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+                None,
+                None,
+            )
+            .map_err(|error| {
+                TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "paper_build_unavailable",
+                    "Paper build unavailable",
+                    format!("register: {error:?}"),
+                )
+            })?;
+        let document_id = registered["document_id"]
+            .as_str()
+            .ok_or_else(unavailable)?
+            .to_owned();
+        let request_key = format!(
+            "{:x}",
+            sha2::Sha256::digest(
+                format!("{}:{}", request.conversation_id, document_id).as_bytes()
+            )
+        );
+        let requested = client
+            .command(
+                "paper.document.request",
+                Some(
+                    &json!({
+                        "user_id": request.owner_user_id,
+                        "document_id": document_id,
+                        "conversation_id": request.conversation_id,
+                        "request_key": request_key,
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+                None,
+                None,
+            )
+            .map_err(|error| {
+                TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "paper_build_unavailable",
+                    "Paper build unavailable",
+                    format!("request: {error:?}"),
+                )
+            })?;
+        let generation = requested["generation"].as_u64().ok_or_else(unavailable)?;
+        let build_id = uuid::Uuid::new_v4().simple().to_string();
+        let engine = if request.engine.trim().is_empty() {
+            "auto"
+        } else {
+            request.engine.as_str()
+        };
+        let result = match tofu_node::commands::paper::build_project_explicit(
+            std::path::Path::new(&request.project_root),
+            &request.main_file,
+            request.owner_user_id,
+            &document_id,
+            &build_id,
+            engine,
+        ) {
+            Ok(result) => result,
+            Err(error) => {
+                let _ = client.command(
+                    "paper.document.abandon",
+                    Some(
+                        &json!({
+                            "user_id": request.owner_user_id,
+                            "document_id": document_id,
+                            "generation": generation,
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    ),
+                    None,
+                    None,
+                );
+                return Err(TaskExecutionFailure::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "paper_build_failed",
+                    "Paper build failed",
+                    error,
+                ));
+            }
+        };
+        let mut receipt = result.receipt;
+        receipt["target"] = json!("host");
+        let store = StoragePaperStore(client);
+        let retained = match retain_paper_build(
+            &store,
+            request.owner_user_id as u64,
+            &document_id,
+            generation,
+            &receipt,
+            &result.artifacts,
+        ) {
+            Ok(retained) => retained,
+            Err(error) => {
+                let _ = client.command(
+                    "paper.document.abandon",
+                    Some(
+                        &json!({
+                            "user_id": request.owner_user_id,
+                            "document_id": document_id,
+                            "generation": generation,
+                        })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                    ),
+                    None,
+                    None,
+                );
+                return Err(TaskExecutionFailure::new(
+                    StatusCode::BAD_GATEWAY,
+                    "paper_build_unavailable",
+                    "Paper build unavailable",
+                    error.message.clone(),
+                ));
+            }
+        };
+        Ok(json!({
+            "receipt": receipt,
+            "document_id": document_id,
+            "generation": generation,
+            "published": retained["published"].as_bool().unwrap_or(false),
+            "artifacts": result.artifacts.into_iter().map(|(name, _)| name).collect::<Vec<_>>(),
+        }))
+    }
+
     fn run_paper_build(
         &self,
         request: &PaperBuildExecutionRequest,
@@ -1202,10 +1391,20 @@ impl TaskExecutionPort for NativeExecution {
     }
 
     fn control_swarm(
-        &self, owner: i64, swarm: &str, agent: Option<&str>,
+        &self, principal: &AuthContext, swarm: &str, agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
-        let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
+        let owner = principal.owner_user_id.and_then(|owner| u64::try_from(owner).ok())
+            .filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let tenant = self.compaction_storage.as_ref().and_then(|(storage, _)| storage.tenant_id());
+        if !Self::control_tenant_matches(principal, tenant) {
+            let (code, title, detail) = if agent.is_some() {
+                ("swarm_agent_not_found", "Swarm agent not found", "No live swarm agent with this run and agent ID")
+            } else {
+                ("not_found", "Swarm not found", "Swarm not found")
+            };
+            return Err(TaskExecutionFailure::new(StatusCode::NOT_FOUND, code, title, detail));
+        }
         self.send_swarm_control(owner, swarm, agent)
     }
 
@@ -2125,19 +2324,20 @@ mod tests {
         }
         let stop_path = "/api/v4/swarm/runs/swarm-exact/agents/member/stop";
         let public_abort_path = "/api/v4/agents/swarm/abort/parent-task";
-        for (path, owner, scope, expected) in [
-            (stop_path, 7, "chat", StatusCode::FORBIDDEN),
-            (stop_path, 9, "agents:swarm", StatusCode::NOT_FOUND),
-            (stop_path, 7, "agents:swarm", StatusCode::OK),
-            (stop_path, 7, "agents:swarm", StatusCode::CONFLICT),
-            (public_abort_path, 7, "agents:swarm", StatusCode::OK),
-            ("/api/v4/swarm/abort/parent-task", 7, "agents:swarm", StatusCode::SERVICE_UNAVAILABLE),
+        for (path, owner, tenant, scope, expected) in [
+            (stop_path, 7, None, "chat", StatusCode::FORBIDDEN),
+            (stop_path, 7, Some("19"), "agents:swarm", StatusCode::NOT_FOUND),
+            (stop_path, 9, None, "agents:swarm", StatusCode::NOT_FOUND),
+            (stop_path, 7, None, "agents:swarm", StatusCode::OK),
+            (stop_path, 7, None, "agents:swarm", StatusCode::CONFLICT),
+            (public_abort_path, 7, None, "agents:swarm", StatusCode::OK),
+            ("/api/v4/swarm/abort/parent-task", 7, None, "agents:swarm", StatusCode::SERVICE_UNAVAILABLE),
         ] {
             let principal = tofu_front_host::auth::AuthContext {
                 key_id: format!("k-{owner}"), name: "swarm control".into(),
                 scopes: [scope].into_iter().map(str::to_owned).collect(),
                 rate_limit_rpm: 0, rate_limit_tpd: 0, via_open_mode: false,
-                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: None,
+                owner_user_id: Some(owner), account_user_id: String::new(), tenant_id: tenant.map(str::to_owned),
             }.validate().unwrap();
             let response = routes.handle(
                 &Method::POST, path, None, &headers, Default::default(), Some(&principal), "swarm-test",
@@ -2413,6 +2613,133 @@ done
         control.close();
         drop(client);
         drop(mcp);
+        drop(lease);
+        worker.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn local_paper_build_route_compiles_and_retains_through_tofudb() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::net::UnixStream;
+        use http::header::{HeaderValue, CONTENT_TYPE};
+        use http::{HeaderMap, Method, StatusCode};
+        use http_body_util::BodyExt;
+        use tofu_db::daemon::{serve_supervised, DaemonConfig};
+        use tofu_db::engine::Engine;
+        use tofu_front_host::auth::AuthContext;
+        use tofu_front_host::routes::NativeRoutes;
+        use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+        const SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("paper");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("main.tex"),
+            "\\documentclass{article}\n\\begin{document}\nHello local paper.\n\\end{document}\n",
+        )
+        .unwrap();
+        let db_dir = root.path().join("tofudb");
+        drop(Engine::initialize(&db_dir).unwrap());
+        let config = DaemonConfig::new(&db_dir, 7, Some(1), &mut SECRET.to_vec()).unwrap();
+        let (lease, reader) = UnixStream::pair().unwrap();
+        let (ready, mut writer) = UnixStream::pair().unwrap();
+        let worker = std::thread::spawn(move || {
+            serve_supervised(config, reader, &mut writer).unwrap();
+        });
+        let mut line = String::new();
+        BufReader::new(ready).read_line(&mut line).unwrap();
+        let readiness: Value = serde_json::from_str(&line).unwrap();
+        let port = readiness["port"].as_u64().unwrap() as u16;
+        let client = Arc::new(
+            StorageV2Client::new(ClientConfig::new(
+                "127.0.0.1",
+                port,
+                SECRET,
+                7,
+                Some(1),
+            ))
+            .unwrap(),
+        );
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
+            .command(
+                "conversation.create",
+                Some(
+                    &json!({
+                        "conv_id": "conv-local",
+                        "user_id": 7,
+                        "settings": {"projectPath": project.to_string_lossy()},
+                    })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+                ),
+                Some("seed-local-conversation"),
+                None,
+            )
+            .unwrap();
+
+        let host = Arc::new(NativeExecutionHost::new(Arc::new(RejectingLauncher)));
+        let execution = Arc::new(
+            NativeExecution::new(host)
+                .with_compaction_storage(Some(Arc::clone(&client)), root.path().join("config")),
+        );
+        let routes = NativeRoutes::with_storage_client(Arc::clone(&client))
+            .with_task_execution(Arc::clone(&execution) as Arc<dyn TaskExecutionPort>);
+        let principal = AuthContext {
+            key_id: "fixture".into(),
+            name: "fixture".into(),
+            scopes: ["tasks"].into_iter().map(str::to_owned).collect(),
+            rate_limit_rpm: 0,
+            rate_limit_tpd: 0,
+            via_open_mode: false,
+            owner_user_id: Some(7),
+            account_user_id: "7".into(),
+            tenant_id: None,
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        let response = routes
+            .handle(
+                &Method::POST,
+                "/api/v4/paper/builds",
+                None,
+                &headers,
+                bytes::Bytes::from(
+                    json!({
+                        "source": "local",
+                        "conv_id": "conv-local",
+                        "request_id": "req-local",
+                        "subscriber_id": "sub-local",
+                        "project_root": project.to_string_lossy(),
+                        "main_file": "main.tex",
+                    })
+                    .to_string(),
+                ),
+                Some(&principal),
+                "paper-local-e2e",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["data"]["published"], true, "{body}");
+        assert_eq!(body["data"]["receipt"]["target"], "host", "{body}");
+        assert_eq!(body["data"]["receipt"]["status"], "success", "{body}");
+        let document_id = body["data"]["document_id"].as_str().unwrap();
+        let payload = json!({"user_id": 7, "document_id": document_id})
+            .as_object()
+            .cloned()
+            .unwrap();
+        let document = client
+            .query("paper.document.get", Some(&payload), None, None)
+            .unwrap();
+        assert_eq!(document["receipt"]["status"], "success");
+        assert_eq!(document["receipt"]["target"], "host");
+
+        drop(client);
         drop(lease);
         worker.join().unwrap();
     }

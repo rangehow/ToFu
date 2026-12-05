@@ -1170,7 +1170,7 @@ export function createToolResultPresentation(
     const awaitScopeBadgeHtml = renderAwaitScopeBadgeHtml(round, translate);
     const queryHtml = renderRepoMapHeaderHtml(round, translate) || header.queryHtml;
     const effectOutcome = toolEffectOutcome(round.executionEffect, stringField(round, 'status'));
-    const workspaceApproval = workspaceExecutionApprovalAddress(
+    const workspaceApproval = isDeferred ? null : workspaceExecutionApprovalAddress(
       round.toolName, stringField(round, 'status'), round.executionEffect, round.toolContent,
     );
     // An unknown effect is named by the header chip and explained by the

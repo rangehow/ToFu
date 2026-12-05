@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! Static ELF and NDK `llvm-readelf` checks for Android `libproot.so` and
-//! `libproot-loader.so` (`android/native/check_proot.py`).
+//! `libproot-loader.so`, called by the Android native build and ops CLI.
 
 use base64::Engine as _;
 use regex::Regex;
@@ -9,6 +9,7 @@ use sha2::{Digest as _, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 use crate::error::{RpcError, RpcResult};
@@ -18,6 +19,94 @@ use super::req_str;
 pub const PAGE_SIZE_16K: u64 = 0x4000;
 pub const INTERPRETER: &str = "/system/bin/linker64";
 pub const ANDROID_SYSTEM_LIBRARIES: &[&str] = &["libc.so", "libdl.so", "libm.so", "liblog.so"];
+const PROOT_LIBRARIES: &[&str] = &["libproot.so", "libproot-loader.so"];
+const READELF_VIEWS: &[(&str, &str)] = &[
+    ("header", "-hW"),
+    ("segments", "-lW"),
+    ("dynamic", "-dW"),
+    ("notes", "-nW"),
+    ("versions", "-VW"),
+];
+
+/// Inspect the built Android package with the readelf shipped in the pinned NDK.
+pub fn check_proot_package(
+    native_dir: &Path,
+    build_dir: &Path,
+    sdk: Option<&Path>,
+) -> RpcResult<Value> {
+    let pins_path = native_dir.join("pins.env");
+    let gradle = native_dir.join("../app/build.gradle.kts");
+    let as_text = |path: &Path| {
+        fs::read_to_string(path)
+            .map_err(|error| RpcError::os_error(format!("reading {}: {error}", path.display())))
+    };
+    let pins = op_read_pins_env(&json!({"text": as_text(&pins_path)?}))?;
+    let pins = pins.as_object().expect("pin parser returns an object");
+    let ndk = pins
+        .get("NDK_VERSION")
+        .and_then(Value::as_str)
+        .filter(|version| {
+            !version.is_empty()
+                && version
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        })
+        .ok_or_else(|| RpcError::value_error("NDK_VERSION must be a pinned version"))?;
+    let sdk = sdk.ok_or_else(|| {
+        RpcError::value_error(format!(
+            "set ANDROID_HOME to the Android SDK that holds ndk/{ndk}"
+        ))
+    })?;
+    let readelf = sdk
+        .join("ndk")
+        .join(ndk)
+        .join("toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf");
+    let min_sdk =
+        op_app_min_sdk(&json!({"text":as_text(&gradle)?,"path":gradle.to_string_lossy()}))?;
+    let min_sdk = min_sdk
+        .as_u64()
+        .and_then(|value| u32::try_from(value).ok())
+        .ok_or_else(|| RpcError::value_error("minSdk is outside the Android API number range"))?;
+    let libs = build_dir.join("jniLibs/arm64-v8a");
+    let mut views_by_lib = Map::new();
+    for &name in PROOT_LIBRARIES {
+        let path = libs.join(name);
+        if path.is_file() {
+            let mut views = Map::new();
+            for &(view, flag) in READELF_VIEWS {
+                let result = Command::new(&readelf)
+                    .arg(flag)
+                    .arg(&path)
+                    .env("LC_ALL", "C")
+                    .stdin(Stdio::null())
+                    .output()
+                    .map_err(|error| {
+                        RpcError::os_error(format!("running {}: {error}", readelf.display()))
+                    })?;
+                if !result.status.success() {
+                    return Err(RpcError::runtime_error(format!(
+                        "llvm-readelf {flag} failed for {} ({}): {}",
+                        path.display(),
+                        result.status,
+                        String::from_utf8_lossy(&result.stderr).trim()
+                    )));
+                }
+                let stdout = String::from_utf8(result.stdout).map_err(|_| {
+                    RpcError::value_error(format!("llvm-readelf output is not UTF-8 for {name}"))
+                })?;
+                views.insert(view.into(), json!(stdout));
+            }
+            views_by_lib.insert(name.into(), Value::Object(views));
+        }
+    }
+    format_proot_report(
+        &libs,
+        &native_dir.join("licenses"),
+        min_sdk,
+        pins,
+        &views_by_lib,
+    )
+}
 
 fn re_min_sdk() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
@@ -415,7 +504,16 @@ pub fn op_format_proot_report(payload: &Value) -> RpcResult<Value> {
         .get("views_by_lib")
         .and_then(Value::as_object)
         .ok_or_else(|| RpcError::type_error("views_by_lib must be an object"))?;
+    format_proot_report(libs_dir, licenses_dir, min_sdk, pins, views_by_lib)
+}
 
+fn format_proot_report(
+    libs_dir: &Path,
+    licenses_dir: &Path,
+    min_sdk: u32,
+    pins: &Map<String, Value>,
+    views_by_lib: &Map<String, Value>,
+) -> RpcResult<Value> {
     let unbundle_loader_dir = pins
         .get("PROOT_UNBUNDLE_LOADER")
         .and_then(Value::as_str)
@@ -428,7 +526,7 @@ pub fn op_format_proot_report(payload: &Value) -> RpcResult<Value> {
     let mut lines: Vec<String> = Vec::new();
     let mut failed = false;
 
-    for name in ["libproot.so", "libproot-loader.so"] {
+    for &name in PROOT_LIBRARIES {
         let path = libs_dir.join(name);
         if !path.is_file() {
             lines.push(format!("FAIL {name}: missing {}", path.display()));
@@ -524,6 +622,16 @@ mod tests {
         })
     }
 
+    fn sample_loader_views(proot: &Value) -> Value {
+        json!({
+            "header": proot["header"].as_str().unwrap().replace("DYN (Shared object file)", "EXEC (Executable file)"),
+            "segments": "  LOAD           0x000000 0x0000000000200000 0x0000000000200000 0x000120 0x000120 R   0x4000\n  LOAD           0x004000 0x0000005400000000 0x0000005400000000 0x000400 0x000400 R E 0x4000\n",
+            "dynamic": "",
+            "notes": "",
+            "versions": "",
+        })
+    }
+
     #[test]
     fn shippable_proot_and_loader_pass() {
         let views = sample_proot_views();
@@ -538,17 +646,89 @@ mod tests {
         .unwrap();
         assert_eq!(probs, json!([]));
 
-        let loader_views = json!({
-            "header": views["header"].as_str().unwrap().replace("DYN (Shared object file)", "EXEC (Executable file)"),
-            "segments": "  LOAD           0x000000 0x0000000000200000 0x0000000000200000 0x000120 0x000120 R   0x4000\n  LOAD           0x004000 0x0000005400000000 0x0000005400000000 0x000400 0x000400 R E 0x4000\n",
-            "dynamic": "",
-            "notes": "",
-            "versions": "",
-        });
+        let loader_views = sample_loader_views(&views);
         assert_eq!(
             op_loader_problems(&json!({"views": loader_views})).unwrap(),
             json!([])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_verification_reads_pinned_tools_and_refuses_failed_checks() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = Fixture(std::env::temp_dir().join(format!("tofu-proot {id}")));
+        let native = root.0.join("native");
+        let app = root.0.join("app");
+        let sdk = root.0.join("sdk");
+        let bin = sdk.join("ndk/27.3.13750724/toolchains/llvm/prebuilt/linux-x86_64/bin");
+        let build = root.0.join("build");
+        let libs = build.join("jniLibs/arm64-v8a");
+        for directory in [&native.join("licenses"), &app, &bin, &libs] {
+            fs::create_dir_all(directory).unwrap();
+        }
+        let license = b"fixture GPL text";
+        let digest = hex::encode(Sha256::digest(license));
+        fs::write(native.join("pins.env"), format!(
+            "NDK_VERSION=27.3.13750724\nPROOT_UNBUNDLE_LOADER=/PROOT_LOADER-unset\nGPL3_SHA256={digest}\n"
+        )).unwrap();
+        fs::write(native.join("licenses/GPL-3.0.txt"), license).unwrap();
+        for name in ["proot-COPYING", "talloc-LICENSE"] {
+            fs::write(native.join("licenses").join(name), b"fixture license").unwrap();
+        }
+        fs::write(app.join("build.gradle.kts"), b"    minSdk = 26\n").unwrap();
+        fs::write(
+            libs.join("libproot.so"),
+            b"\x7fELF...PROOT_LOADER\0.../PROOT_LOADER-unset/loader\0...",
+        )
+        .unwrap();
+        fs::write(libs.join("libproot-loader.so"), b"\x7fELF fixture").unwrap();
+        let elf = bin.join("llvm-readelf");
+        fs::write(&elf, b"#!/bin/sh\nset -eu\ncat -- \"$2.${1#-}\"\n").unwrap();
+        fs::set_permissions(&elf, fs::Permissions::from_mode(0o700)).unwrap();
+        let proot = sample_proot_views();
+        for (name, views) in [
+            ("libproot.so", proot.clone()),
+            ("libproot-loader.so", sample_loader_views(&proot)),
+        ] {
+            for &(view, flag) in READELF_VIEWS {
+                let flag = flag.trim_start_matches('-');
+                fs::write(
+                    libs.join(format!("{name}.{flag}")),
+                    views[view].as_str().unwrap(),
+                )
+                .unwrap();
+            }
+        }
+        let report = check_proot_package(&native, &build, Some(&sdk)).unwrap();
+        assert_eq!(report["exit_code"], 0, "{report}");
+
+        fs::write(libs.join("libproot.so.VW"), b"Name: GLIBC_2.17").unwrap();
+        let report = check_proot_package(&native, &build, Some(&sdk)).unwrap();
+        assert_eq!(report["exit_code"], 1);
+        assert!(report["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|line| { line.as_str().unwrap().contains("glibc") }));
+        fs::remove_file(libs.join("libproot.so.VW")).unwrap();
+        assert!(check_proot_package(&native, &build, Some(&sdk))
+            .unwrap_err()
+            .message
+            .contains("llvm-readelf -VW failed"));
     }
 
     #[test]

@@ -60,6 +60,8 @@ mod scheduled_compaction;
 mod compaction_working_view;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
+#[path = "support/orchestration_historical_layout.rs"]
+mod orchestration_historical_layout;
 #[path = "support/automation_reads.rs"]
 mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]
@@ -169,6 +171,9 @@ mod password_session;
 #[cfg(unix)]
 #[path = "support/antigravity_status.rs"]
 mod antigravity_status;
+#[cfg(unix)]
+#[path = "support/antigravity_verify.rs"]
+mod antigravity_verify;
 #[path = "support/automation_project_put.rs"]
 mod automation_project_put;
 #[path = "support/automation_action_approval.rs"]

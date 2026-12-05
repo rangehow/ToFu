@@ -1879,13 +1879,14 @@ mod tests {
         assert!(fs::read_to_string(held.join("descriptors")).unwrap().contains("binding.lock"));
         assert!(!outside.join("value").exists());
         assert!(!default.join("value").exists());
+        // Release the fixture relay’s copy before checking the command-owned lease.
+        peer.join().unwrap();
         let lock = fs::File::options().read(true).write(true).open(lock_path).unwrap();
         assert!(lock.try_lock().is_err(), "The running command lost its migration lease.");
         cancel.cancel("user_stop");
         assert!(matches!(runner.join().unwrap(), ToolRun::Cancelled { entered: true }));
         lock.try_lock().unwrap();
         assert!(!held.join("expected-stop").exists());
-        peer.join().unwrap();
         fs::remove_dir_all(home).unwrap();
     }
 

@@ -64,13 +64,13 @@ fn find_antigravity_cli() -> Option<PathBuf> {
     None
 }
 
-fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
+pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
     data_dir
         .join("runtime-catalog-cache")
         .join(format!("antigravity_u{PERSONAL_USER_ID}.json"))
 }
 
-fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
     ctx.owner_user_id == Some(PERSONAL_USER_ID)
         && ctx.tenant_id.is_none()
         && cfg!(unix)
@@ -121,12 +121,24 @@ pub(super) async fn antigravity_runtime_catalog(
         "label": "Antigravity (CLI)",
         "brand": "antigravity",
         "connected": true,
+        // Native Turn admission currently declines external runtime requests.
+        "availability": "no_route",
         "refreshing": models.is_empty(),
         "models": models,
     }))
 }
 
-fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
+#[derive(Clone, Copy)]
+pub(super) enum AntigravityCliOperation {
+    Probe,
+    Logout,
+}
+
+fn run_antigravity_cli_at(
+    executable: &Path,
+    data_dir: &Path,
+    operation: AntigravityCliOperation,
+) -> Value {
     let Some(executable) = executable.to_str() else {
         return json!({"state":"unavailable"});
     };
@@ -147,6 +159,12 @@ fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
     }) else {
         return json!({"state":"unavailable"});
     };
+    if matches!(operation, AntigravityCliOperation::Logout) {
+        return match runtime.logout() {
+            Ok(()) => json!({"state":"login_required"}),
+            Err(_) => json!({"state":"unavailable"}),
+        };
+    }
     let probe = runtime.probe();
     let mut status = json!({"state":probe.state});
     if status["state"] == "ready" {
@@ -162,6 +180,19 @@ fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
         }
     }
     status
+}
+
+pub(super) async fn run_antigravity_cli(
+    routes: &NativeRoutes,
+    operation: AntigravityCliOperation,
+) -> Value {
+    let data_dir = routes.data_dir().to_path_buf();
+    tokio::task::spawn_blocking(move || match find_antigravity_cli() {
+        Some(executable) => run_antigravity_cli_at(&executable, &data_dir, operation),
+        None => json!({"state": "missing_cli"}),
+    })
+    .await
+    .unwrap_or_else(|_| json!({"state":"unavailable"}))
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -221,11 +252,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let data_dir = routes.data_dir().to_path_buf();
-        let status = tokio::task::spawn_blocking(move || match find_antigravity_cli() {
-            Some(executable) => antigravity_status(&executable, &data_dir),
-            None => json!({"state": "missing_cli"}),
-        }).await.unwrap_or_else(|_| json!({"state":"unavailable"}));
+        let status = run_antigravity_cli(routes, AntigravityCliOperation::Probe).await;
         return Some(v4_conditional_read_response(
             method,
             headers,

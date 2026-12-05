@@ -8,8 +8,8 @@ use crate::engine::types::ToolRun;
 use serde_json::{json, Map, Value};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
-    change_key, select_paired_node, ChangeIntent, ChangeRecord, DraftRequest, NamedServiceMoveRequest,
-    PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
+    change_key, select_paired_node, valid_change_id, ChangeIntent, ChangeRecord, DraftRequest,
+    NamedServiceMoveRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 use tofu_resource_fabric::{
     inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
@@ -18,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -51,6 +51,7 @@ fn query_schema() -> Value {
         "type": "object",
         "properties": {
             "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
+            "review_id": {"type": "string", "description": "Exact rch- ID from the resource approval. Reads the saved preview and settlement. Use by itself."},
             "placement": placement_advice::schema(),
             "observations": tofu_resource_fabric::observations::schema(),
             "discoveries": {"type":"boolean","description":"Find directories and named services advertised by paired nodes. Returns registration identities and protocols without requiring an endpoint or granting access."},
@@ -598,6 +599,15 @@ pub(super) fn query(
     if let Err(error) = ctx.verify_owner() {
         return error;
     }
+    if let Some(input) = args.get("review_id") {
+        if args.as_object().is_none_or(|fields| fields.len() != 1) {
+            return draft_error("Use review_id by itself to read a resource approval.");
+        }
+        let Some(id) = input.as_str().filter(|id| valid_change_id(id)) else {
+            return draft_error("Use the exact rch- ID from the resource approval.");
+        };
+        return read_review(ctx, id);
+    }
     if let Some(input) = args.get("observations") {
         if args.get("placement").is_some() || args["shared_roots_on"].as_str().is_some()
             || args["service_offers"] == true || args["http_offers"] == true || args["discoveries"] == true
@@ -1042,13 +1052,36 @@ fn draft_error(message: &str) -> ToolRun {
     }
 }
 
-fn draft_result(record: &ChangeRecord) -> ToolRun {
+fn read_review(ctx: &StorageToolContext<'_>, id: &str) -> ToolRun {
+    let read = json!({
+        "namespace": NAMESPACE, "key": change_key(ctx.owner_user_id, id),
+        "user_id": ctx.owner_user_id,
+    });
+    let row = match ctx.client.query("record.get", read.as_object(), None, None) {
+        Ok(row) => row,
+        Err(error) => return storage_err_run("resource_query", error),
+    };
+    let Ok(record) = serde_json::from_value::<ChangeRecord>(row["value"].clone()) else {
+        return draft_error("Resource review not found.");
+    };
+    if record.owner != ctx.owner_user_id || record.id != id || record.base_revision < 0
+        || !row["version"].as_i64().is_some_and(|version| version > 0)
+    {
+        return draft_error("Resource review not found.");
+    }
+    review_result(&record, Some("saved_resource_review"))
+}
+
+fn review_result(record: &ChangeRecord, evidence: Option<&str>) -> ToolRun {
     match record.view(false) {
         Ok(mut view) => {
             if record.intent.uses_model_routing() {
                 view.as_object_mut().expect("resource view object").remove("model_endpoint");
             }
             view["review_url"] = json!(format!("#/devices/changes/{}", record.id));
+            if let Some(evidence) = evidence {
+                view["evidence"] = json!(evidence);
+            }
             ToolRun::Finished {
                 output: view.to_string(),
                 is_error: false,
@@ -1108,7 +1141,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         if record.owner != ctx.owner_user_id || !same_request || record.id != id {
             return draft_error("The recorded draft belongs to a different resource change.");
         }
-        return draft_result(&record);
+        return review_result(&record, None);
     }
     let (base_revision, config) = if !request.needs_config() {
         (0, Value::Null)
@@ -1254,7 +1287,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         .client
         .command("record.put", write.as_object(), Some(&command), None)
     {
-        Ok(_) => draft_result(&record),
+        Ok(_) => review_result(&record, None),
         Err(error) => storage_err_run("resource_change", error),
     }
 }

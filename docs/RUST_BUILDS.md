@@ -42,7 +42,9 @@ requests, one Coordinator request and both durable Worker outcomes.
 When replaying a pinned `storage_backed_route` executable, set
 `TOFU_SERVER_CERTIFICATION_BIN` to the frozen `tofu-server` path alongside the
 existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.
-Record the executables' hashes before and after the run.
+Record the executables' hashes before and after the run. Browser certification
+fixtures pin the discovered managed Chromium in their scratch cache before
+starting servers with isolated home directories.
 
 The owning crates define the executable specifications. The source-bound local
 runner lives in `packages/tofu-xtask/src/native_proof.rs`.

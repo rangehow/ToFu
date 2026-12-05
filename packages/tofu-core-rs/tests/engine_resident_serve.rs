@@ -6786,10 +6786,10 @@ fn exercise_fenced_project_consultation(
     let project = "/project";
     let mut conversations = vec![
         "lead", "consult", "rejected", "revoked", "dependent", "after-review-changed",
-        "after-withdrawal", "queued-before-withdrawal",
+        "after-withdrawal", "queued-before-withdrawal", "linked-rework",
     ];
     if sql_backend.is_some() {
-        conversations.extend(["busy", "unsupported", "undersized", "browser-grant", "browser-batch-one", "browser-batch-two"]);
+        conversations.extend(["busy", "unsupported", "undersized", "browser-grant", "browser-batch-one", "browser-batch-two", "browser-rework"]);
     }
     for id in conversations {
         client.command("conversation.create", json!({
@@ -6804,6 +6804,7 @@ fn exercise_fenced_project_consultation(
     let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
     let batch_id = repo_batch_identity("project.dispatch.v1", &key, SQL_PROJECT_BATCH_COMMAND).unwrap();
     let browser_grant = repo_command_identity("project.dispatch.v1", &key, "browser-grant").unwrap();
+    let browser_rework = repo_command_identity("project.dispatch.v1", &key, "browser-rework").unwrap();
     let browser_batch = repo_batch_identity("project.dispatch.v1", &key, "browser-batch").unwrap();
     let browser_workers: Vec<_> = (0..2).map(|ordinal| repo_batch_assignment_id(&browser_batch, ordinal).unwrap()).collect();
     put_binding(json!({
@@ -6913,7 +6914,7 @@ fn exercise_fenced_project_consultation(
         }).as_object(), Some(command_id), None).unwrap();
     };
     append_grants(0, "copied", changes, "project-grants");
-    let new_documents: std::collections::HashSet<_> = std::iter::once(browser_grant.clone())
+    let new_documents: std::collections::HashSet<_> = [browser_grant.clone(), browser_rework.clone()].into_iter()
         .chain(browser_workers.iter().cloned()).collect();
     let read_assignment = move |storage: &StorageV2Client, id: &str| {
         let wrapped = id == "consult" || new_documents.contains(id);
@@ -6963,6 +6964,7 @@ fn exercise_fenced_project_consultation(
     let provider_rejected_brief = rejected_brief.clone();
     let provider_rejected_assignment = rejected_assignment.clone();
     let browser_grant_id = browser_grant.clone();
+    let browser_rework_id = browser_rework.clone();
     let browser_worker_ids = browser_workers.clone();
     let read_intent = read_assignment.clone();
     let provider = MockHttpServer::start(move |mut socket| {
@@ -6976,6 +6978,8 @@ fn exercise_fenced_project_consultation(
             provider_rejected_assignment.as_str()
         } else if brief == "browser-grant" {
             &browser_grant_id
+        } else if brief == "browser-rework" {
+            &browser_rework_id
         } else if brief.ends_with("\nbrowser-batch-one") {
             &browser_worker_ids[0]
         } else if brief.ends_with("\nbrowser-batch-two") {
@@ -7117,7 +7121,13 @@ fn exercise_fenced_project_consultation(
         request["dependencies"] = json!([dependency]);
         assignment(id, request)
     };
-    append_grants(2, "ready", vec![dependency_grant("dependent"), dependency_grant("after-review-changed")], "dependent-grants");
+    let mut rework = request("linked-rework");
+    rework["reworkOf"] = dependency.clone();
+    append_grants(2, "ready", vec![
+        dependency_grant("dependent"),
+        dependency_grant("after-review-changed"),
+        assignment("linked-rework", rework),
+    ], "dependent-grants");
     let birth = |id: &str, nonce: &str| {
         client.command("turn.create_pair", json!({
             "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
@@ -7208,7 +7218,41 @@ fn exercise_fenced_project_consultation(
 
     let staged = birth("after-review-changed", "birth-before-review-changes").unwrap();
     let attempt = &staged["projectExecution"]["attemptId"];
+    let head_identity = json!({"user_id":OWNER_ID,"project_path":project,"collection":"head","id":"root"});
+    let before_link = client.query("project.dispatch.get", head_identity.as_object(), None, None).unwrap();
+    let mut next_head = before_link["value"]["state"].clone();
+    let sequence = next_head["nextSequence"].as_u64().unwrap() + 1;
+    next_head["nextSequence"] = json!(sequence);
+    next_head["counts"]["assignments"] = json!(next_head["counts"]["assignments"].as_u64().unwrap() + 1);
+    let mut denied = request("linked-rework");
+    denied["reworkOf"] = dependency.clone();
+    let denied = assignment("unreviewed-linked-grant", denied);
+    let changes = tofu_project::dispatch_repo_ext::seg_build_changes(
+        "assignments", &denied["value"], sequence as i64, 0, true, &json!({}),
+    );
+    assert!(client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":before_link["version"],
+        "head":next_head,"changes":changes,"verify_linked_rework":true,
+    }).as_object(), Some("unreviewed-linked-grant"), None).is_err());
+    assert_eq!(client.query("project.dispatch.get", head_identity.as_object(), None, None).unwrap(), before_link);
+    assert!(client.query("project.dispatch.get", json!({
+        "user_id":OWNER_ID,"project_path":project,"collection":"assignments",
+        "id":seg_key("unreviewed-linked-grant"),
+    }).as_object(), None, None).unwrap().is_null());
+
+    assert!(birth("linked-rework", "linked-rework-before-review").is_err());
+    assert!(read_assignment(&client, "linked-rework")["value"]["execution"].is_null());
     review("consult", "rework", revision, "request-prerequisite-rework");
+    let rework = birth("linked-rework", "linked-rework-after-review").unwrap();
+    let rework_attempt = &rework["projectExecution"]["attemptId"];
+    enqueue("linked-rework", rework_attempt, "enqueue-linked-rework").unwrap();
+    let linked_task = format!("conversation-attempt:{}", rework_attempt.as_str().unwrap());
+    let linked = wait_until("exact reviewed rework reaches the resident", || {
+        let job = read_worker_job(&client, &linked_task);
+        matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+    });
+    assert_eq!(linked["status"], "succeeded", "{linked}");
+    assert_eq!(calls.lock().unwrap().iter().filter(|prompt| *prompt == "linked-rework").count(), 1);
     enqueue("after-review-changed", attempt, "enqueue-after-rework").unwrap();
     let task = format!("conversation-attempt:{}", attempt.as_str().unwrap());
     let completed = wait_until("born worker retains its prerequisite", || {
@@ -7340,6 +7384,39 @@ fn exercise_fenced_project_consultation(
             assert_eq!(done["value"]["modelAttempts"][0]["reported_tokens"], 16);
             assert_eq!(done["segmented"]["record"]["id"], *id);
         }
+
+        let predecessor = read_assignment(&client, &browser_grant);
+        let predecessor_task = format!("conversation-attempt:{}",
+            predecessor["value"]["execution"]["attemptId"].as_str().unwrap());
+        let finished = wait_until("browser rework predecessor has a completed Turn", || {
+            let job = read_worker_job(&client, &predecessor_task);
+            matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+        });
+        assert_eq!(finished["status"], "succeeded", "{finished}");
+        let predecessor_turn = client.query("turn.get", json!({
+            "user_id":OWNER_ID,"conversation_id":"browser-grant",
+            "turn_id":predecessor["value"]["execution"]["turnId"],
+        }).as_object(), None, None).unwrap();
+        let result_revision = tofu_contracts::project_dispatch::result_revision(&predecessor_turn).unwrap();
+        let mut rework = request("browser-rework");
+        rework["reworkOf"] = json!({"assignmentId":browser_grant,"grantRevision":1,"resultRevision":result_revision});
+        post(single, "browser-rework", rework.clone(), 409);
+        assert!(read_assignment(&client, &browser_rework).is_null());
+        let review_path = "/api/v4/project/coordination/assignments/review";
+        http.request("POST", review_path, SQL_PROJECT_TOKEN, Some(json!({
+            "projectPath":project,"assignmentId":browser_grant,"expectedRevision":1,
+            "decision":"rework","note":"","resultRevision":result_revision,
+        })), 200);
+        let admitted = post(single, "browser-rework", rework.clone(), 200);
+        let replay = post(single, "browser-rework", rework, 200);
+        assert_eq!(admitted["data"]["assignmentId"], browser_rework);
+        assert_eq!(admitted["data"]["execution"]["attemptId"], replay["data"]["execution"]["attemptId"]);
+        let done = wait_until("HTTP-authenticated linked rework settles", || {
+            let row = read_assignment(&client, &browser_rework);
+            (row["value"]["modelAttempts"][0]["phase"] == "settled").then_some(row)
+        });
+        assert_eq!(done["value"]["modelAttempts"].as_array().unwrap().len(), 1);
+        assert_eq!(done["value"]["modelAttempts"][0]["reported_tokens"], 16);
     }
     child.terminate_and_expect_clean_exit();
     drop(provider);

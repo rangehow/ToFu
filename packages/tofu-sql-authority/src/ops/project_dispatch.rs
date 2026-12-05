@@ -393,6 +393,12 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     {
         return Err(invalid_message("Dispatch commit needs both expected_revision and head, or neither").into());
     }
+    let verify_linked_rework = match payload.get("verify_linked_rework") {
+        None => false,
+        Some(Value::Bool(true)) if !headless => true,
+        _ => return Err(invalid_message("Invalid linked rework witness").into()),
+    };
+    let mut linked_rework_rows = 0;
     let mut size = 0usize;
     let mut expected = 0i64;
     let mut head = &Value::Null;
@@ -408,6 +414,13 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         let collection = collection(change)?;
         let identity = identity(get(change, "id"), false)?;
         let child_key = format!("{key}:{collection}:{identity}");
+        if verify_linked_rework && collection == "assignments" && change.get("expected_version").and_then(Value::as_u64) == Some(0) {
+            let assignment = &get(change, "value")["record"];
+            if !assignment["request"]["reworkOf"].is_null() {
+                super::turns::project_birth::verify_linked_rework(session, owner, &project, &key, assignment)?;
+                linked_rework_rows += 1;
+            }
+        }
         if seen.contains(&child_key) {
             return Err(invalid_message("Duplicate dispatch document identity").into());
         }
@@ -437,6 +450,9 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         });
     }
 
+    if verify_linked_rework && linked_rework_rows == 0 {
+        return Err(invalid_message("Missing linked rework witness").into());
+    }
     let empty_witnesses = Value::Array(Vec::new());
     require_turn_witnesses(session, owner, payload.get("turn_witnesses").unwrap_or(&empty_witnesses))?;
 

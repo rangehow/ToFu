@@ -219,7 +219,7 @@ pub fn notice(
         let title = &head["commitments"][index]["title"];
         let date = format_utc_iso8601((due_at / 1000) as i64);
         lines.push(format!(
-            "- {} — due {date}",
+            "- \"{}\" — due {date}",
             title.as_str().unwrap_or_default()
         ));
         entries.push(json!({"title":title,"dueAt":due_at}));

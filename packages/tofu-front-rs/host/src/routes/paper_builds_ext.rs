@@ -6,16 +6,19 @@
 //! - `POST` `/api/v4/paper/documents/source/edit`
 //! - `POST` `/api/v4/paper/documents/overleaf/select`
 //! - `POST` `/api/v4/paper/documents/arxiv/import`
-//! - `POST` `/api/v4/paper/builds`
+//! - `POST` `/api/v4/paper/builds` (admits a durable task and returns its id)
+//! - `GET` `/api/v4/paper/builds/tasks/{task_id}` (task status/receipt)
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/detach`
 //! - `POST` `/api/v4/paper/builds/tasks/{task_id}/renew`
+
+use std::sync::Arc;
 
 use crate::auth::AuthContext;
 use crate::routes::execution::PaperBuildExecutionRequest;
 use crate::routes::{
-    is_strict_int, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
-    v4_forbidden, v4_json_response, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
-    NativeRoutes,
+    is_strict_int, now_millis, parse_json_body, percent_decode_segment, require_owner_id,
+    v4_bad_request, v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -29,11 +32,21 @@ enum PaperBuildExtRoute {
     OverleafSelect,
     ArxivImport,
     BuildStart,
+    BuildStatus(String),
     BuildDetach(String),
     BuildRenew(String),
 }
 
 fn match_route(method: &Method, path: &str) -> Option<PaperBuildExtRoute> {
+    if *method == Method::GET {
+        let rest = path.strip_prefix("/api/v4/paper/builds/tasks/")?;
+        if rest.is_empty() || rest.contains('/') {
+            return None;
+        }
+        return Some(PaperBuildExtRoute::BuildStatus(percent_decode_segment(
+            rest,
+        )?));
+    }
     if *method != Method::POST {
         return None;
     }
@@ -62,7 +75,128 @@ fn match_route(method: &Method, path: &str) -> Option<PaperBuildExtRoute> {
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
-    match_route(method, path).is_some()
+    *method == Method::POST && match_route(method, path).is_some()
+}
+
+const PAPER_TASK_NAMESPACE: &str = "paper.build.task.v1";
+
+enum BuildExecution {
+    Overleaf(crate::routes::execution::PaperBuildExecutionRequest),
+    Local(crate::routes::execution::LocalPaperBuildExecutionRequest),
+}
+
+fn task_key(owner: i64, task_id: &str) -> String {
+    format!("{owner}:{task_id}")
+}
+
+fn record_payload(owner: i64, task_id: &str) -> Map<String, Value> {
+    json!({"namespace": PAPER_TASK_NAMESPACE, "key": task_key(owner, task_id)})
+        .as_object()
+        .cloned()
+        .unwrap()
+}
+
+fn save_task(store: &Arc<dyn crate::routes::ApiStoragePort>, owner: i64, value: &Value) {
+    let key = task_key(owner, value["task_id"].as_str().unwrap_or(""));
+    let current = store.query(
+        "record.get",
+        &json!({"namespace": PAPER_TASK_NAMESPACE, "key": key})
+            .as_object()
+            .cloned()
+            .unwrap(),
+    );
+    let version = current
+        .ok()
+        .filter(|value| !value.is_null())
+        .and_then(|value| value["version"].as_i64())
+        .unwrap_or(0);
+    let payload = json!({
+        "namespace": PAPER_TASK_NAMESPACE,
+        "key": key,
+        "expected_version": version,
+        "value": value,
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let _ = store.command("record.put", &payload, None);
+}
+
+async fn schedule_build(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    subscriber_id: String,
+    conversation_id: String,
+    execution: BuildExecution,
+) -> Result<Value, Response<BoxBody>> {
+    let Some(port) = routes.task_execution().cloned() else {
+        return Err(v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "paper_runtime_unavailable",
+            "The resident paper build owner is unavailable",
+            path,
+            request_id,
+        ));
+    };
+    static TASK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let task_id = format!(
+        "pb-{}-{}",
+        now_millis(),
+        TASK_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let now = now_millis();
+    let initial = json!({
+        "task_id": task_id,
+        "owner_user_id": owner,
+        "conversation_id": conversation_id,
+        "subscriber_id": subscriber_id,
+        "status": "queued",
+        "instance": routes.paper_build_instance,
+        "created_at_ms": now,
+        "updated_at_ms": now,
+        "detached": false,
+        "receipt": Value::Null,
+        "document_id": Value::Null,
+        "build_id": Value::Null,
+        "error": Value::Null,
+    });
+    let store = Arc::clone(&routes.store.0);
+    save_task(&store, owner, &initial);
+    let background = Arc::clone(&store);
+    let task = task_id.clone();
+    std::thread::spawn(move || {
+        let result = match execution {
+            BuildExecution::Overleaf(request) => port.run_paper_build(&request),
+            BuildExecution::Local(request) => port.run_local_paper_build(&request),
+        };
+        let mut record = initial;
+        record["updated_at_ms"] = json!(now_millis());
+        match result {
+            Ok(value) => {
+                record["status"] = json!("done");
+                record["receipt"] = value["receipt"].clone();
+                record["document_id"] = value["document_id"].clone();
+                record["build_id"] = value["receipt"]["build_id"].clone();
+                record["published"] = value["published"].clone();
+            }
+            Err(failure) => {
+                record["status"] = json!("error");
+                record["error"] = json!(failure.detail);
+            }
+        }
+        record["task_id"] = json!(task);
+        save_task(&background, owner, &record);
+    });
+    Ok(json!({
+        "task_id": task_id,
+        "subscriber_id": subscriber_id,
+        "status": "queued",
+        "detached": false,
+    }))
 }
 
 #[allow(clippy::result_large_err)]
@@ -321,6 +455,43 @@ pub(crate) async fn handle(
             }
             None
         }
+        PaperBuildExtRoute::BuildStatus(task_id) => {
+            let record = match routes
+                .query("record.get", record_payload(owner, &task_id))
+                .await
+            {
+                Ok(value) => value,
+                Err(error) => {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "paper_runtime_unavailable",
+                        &format!("The paper task store is unavailable: {error:?}"),
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            if record.is_null() || record["value"]["owner_user_id"].as_i64() != Some(owner) {
+                return Some(v4_not_found(
+                    method,
+                    "Paper build task not found",
+                    path,
+                    request_id,
+                ));
+            }
+            let mut value = record["value"].clone();
+            if value["instance"].as_str() != Some(routes.paper_build_instance.as_str())
+                && matches!(value["status"].as_str(), Some("queued" | "running"))
+            {
+                value["status"] = json!("error");
+                value["error"] = json!("interrupted by restart");
+                value["detached"] = json!(true);
+                value["updated_at_ms"] = json!(now_millis());
+                save_task(&routes.store.0, owner, &value);
+            }
+            return Some(v4_json_response(method, StatusCode::OK, &value, request_id));
+        }
         PaperBuildExtRoute::BuildStart => {
             let parsed = match parse_json_body(
                 body,
@@ -466,16 +637,6 @@ pub(crate) async fn handle(
                         }
                     },
                 };
-                let Some(port) = routes.task_execution().cloned() else {
-                    return Some(v4_problem_with_code(
-                        method,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "paper_runtime_unavailable",
-                        "The local paper build owner is unavailable",
-                        path,
-                        request_id,
-                    ));
-                };
                 let execution = crate::routes::execution::LocalPaperBuildExecutionRequest {
                     owner_user_id: owner,
                     conversation_id: conv_id.to_owned(),
@@ -486,39 +647,23 @@ pub(crate) async fn handle(
                         .to_owned(),
                     label: "Local paper".to_owned(),
                 };
-                let result =
-                    tokio::task::spawn_blocking(move || port.run_local_paper_build(&execution))
-                        .await;
-                return Some(match result {
-                    Ok(Ok(value)) => v4_json_response(
-                        method,
-                        StatusCode::OK,
-                        &json!({
-                            "task_id": value["receipt"]["build_id"],
-                            "document_id": value["document_id"],
-                            "build_id": value["receipt"]["build_id"],
-                            "status": value["receipt"]["status"],
-                            "published": value["published"],
-                            "receipt": value["receipt"],
-                        }),
-                        request_id,
-                    ),
-                    Ok(Err(failure)) => v4_problem_with_code(
-                        method,
-                        failure.status,
-                        &failure.code,
-                        &failure.detail,
-                        path,
-                        request_id,
-                    ),
-                    Err(_) => v4_problem_with_code(
-                        method,
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "paper_runtime_unavailable",
-                        "The local paper build task did not complete",
-                        path,
-                        request_id,
-                    ),
+                let subscriber = non_empty_str(&parsed, "subscriber_id")
+                    .unwrap_or_default()
+                    .to_owned();
+                let scheduled = schedule_build(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    owner,
+                    subscriber,
+                    conv_id.to_owned(),
+                    BuildExecution::Local(execution),
+                )
+                .await;
+                return Some(match scheduled {
+                    Ok(value) => v4_json_response(method, StatusCode::OK, &value, request_id),
+                    Err(response) => response,
                 });
             }
             if source != "overleaf" {
@@ -593,16 +738,6 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let Some(port) = routes.task_execution().cloned() else {
-                return Some(v4_problem_with_code(
-                    method,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "paper_runtime_unavailable",
-                    "The resident paper build owner is unavailable",
-                    path,
-                    request_id,
-                ));
-            };
             let execution = PaperBuildExecutionRequest {
                 owner_user_id: owner,
                 conversation_id: non_empty_str(&parsed, "conv_id")
@@ -612,47 +747,35 @@ pub(crate) async fn handle(
                 mcp_server: mcp_server.to_owned(),
                 main_file: main_file.to_owned(),
             };
-            let result = tokio::task::spawn_blocking(move || port.run_paper_build(&execution))
-                .await;
-            match result {
-                Ok(Ok(value)) => Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({
-                        "task_id": value["receipt"]["build_id"],
-                        "document_id": value["document_id"],
-                        "build_id": value["receipt"]["build_id"],
-                        "status": value["receipt"]["status"],
-                        "published": value["published"],
-                        "receipt": value["receipt"],
-                    }),
-                    request_id,
-                )),
-                Ok(Err(failure)) => Some(v4_problem_with_code(
-                    method,
-                    failure.status,
-                    &failure.code,
-                    &failure.detail,
-                    path,
-                    request_id,
-                )),
-                Err(_) => Some(v4_problem_with_code(
-                    method,
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "paper_runtime_unavailable",
-                    "The resident paper build task did not complete",
-                    path,
-                    request_id,
-                )),
-            }
+            let subscriber = non_empty_str(&parsed, "subscriber_id")
+                .unwrap_or_default()
+                .to_owned();
+            let conversation = non_empty_str(&parsed, "conv_id")
+                .unwrap_or_default()
+                .to_owned();
+            let scheduled = schedule_build(
+                routes,
+                method,
+                path,
+                request_id,
+                owner,
+                subscriber,
+                conversation,
+                BuildExecution::Overleaf(execution),
+            )
+            .await;
+            Some(match scheduled {
+                Ok(value) => v4_json_response(method, StatusCode::OK, &value, request_id),
+                Err(response) => response,
+            })
         }
-        PaperBuildExtRoute::BuildDetach(_task_id) => {
+        PaperBuildExtRoute::BuildDetach(task_id) => {
             let parsed =
                 match parse_json_body(body, headers, false, false, Some(&["subscriber_id"])) {
                     Ok(m) => m,
                     Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
                 };
-            if non_empty_str(&parsed, "subscriber_id").is_none() {
+            let Some(subscriber) = non_empty_str(&parsed, "subscriber_id") else {
                 return Some(v4_problem_with_code(
                     method,
                     StatusCode::BAD_REQUEST,
@@ -661,24 +784,46 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ));
+            };
+            let record = match routes.query("record.get", record_payload(owner, &task_id)).await {
+                Ok(value) => value,
+                Err(_) => {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "paper_runtime_unavailable",
+                        "The paper task store is unavailable",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            if record.is_null() || record["value"]["subscriber_id"].as_str() != Some(subscriber) {
+                return Some(v4_not_found(
+                    method,
+                    "Paper build task not found",
+                    path,
+                    request_id,
+                ));
             }
-            if routes.has_execution_activity() {
-                return None;
-            }
+            let mut value = record["value"].clone();
+            value["detached"] = json!(true);
+            value["updated_at_ms"] = json!(now_millis());
+            save_task(&routes.store.0, owner, &value);
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
-                &json!({ "detached": false }),
+                &json!({"detached": true, "task_id": task_id, "status": value["status"]}),
                 request_id,
             ))
         }
-        PaperBuildExtRoute::BuildRenew(_task_id) => {
+        PaperBuildExtRoute::BuildRenew(task_id) => {
             let parsed =
                 match parse_json_body(body, headers, false, false, Some(&["subscriber_id"])) {
                     Ok(m) => m,
                     Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
                 };
-            if non_empty_str(&parsed, "subscriber_id").is_none() {
+            let Some(subscriber) = non_empty_str(&parsed, "subscriber_id") else {
                 return Some(v4_problem_with_code(
                     method,
                     StatusCode::BAD_REQUEST,
@@ -687,14 +832,37 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ));
+            };
+            let record = match routes.query("record.get", record_payload(owner, &task_id)).await {
+                Ok(value) => value,
+                Err(_) => {
+                    return Some(v4_problem_with_code(
+                        method,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "paper_runtime_unavailable",
+                        "The paper task store is unavailable",
+                        path,
+                        request_id,
+                    ));
+                }
+            };
+            if record.is_null() || record["value"]["subscriber_id"].as_str() != Some(subscriber) {
+                return Some(v4_not_found(
+                    method,
+                    "Paper build task not found",
+                    path,
+                    request_id,
+                ));
             }
-            if routes.has_execution_activity() {
-                return None;
-            }
+            let mut value = record["value"].clone();
+            let expires_at_ms = now_millis() + 240_000;
+            value["expires_at_ms"] = json!(expires_at_ms);
+            value["updated_at_ms"] = json!(now_millis());
+            save_task(&routes.store.0, owner, &value);
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
-                &json!({ "renewed": false }),
+                &json!({"renewed": true, "task_id": task_id, "expires_at_ms": expires_at_ms}),
                 request_id,
             ))
         }

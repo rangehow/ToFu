@@ -1908,6 +1908,39 @@ mod tests {
         StartRequest, TaskControl,
     };
 
+    async fn wait_paper_task(
+        routes: &tofu_front_host::routes::NativeRoutes,
+        principal: &tofu_front_host::auth::AuthContext,
+        task_id: &str,
+    ) -> Value {
+        use http::header::CONTENT_TYPE;
+        use http::{HeaderMap, Method};
+        use http_body_util::BodyExt;
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, http::header::HeaderValue::from_static("application/json"));
+        for _ in 0..400 {
+            let response = routes
+                .handle(
+                    &Method::GET,
+                    &format!("/api/v4/paper/builds/tasks/{task_id}"),
+                    None,
+                    &headers,
+                    bytes::Bytes::new(),
+                    Some(principal),
+                    "paper-task-status",
+                )
+                .await
+                .expect("status route must be handled");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
+                return body["data"].clone();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("paper task {task_id} did not settle");
+    }
+
     struct RejectingLauncher;
 
     impl SessionLauncher for RejectingLauncher {
@@ -2589,9 +2622,11 @@ done
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["data"]["published"], true, "{body}");
-        assert_eq!(body["data"]["receipt"]["status"], "success", "{body}");
-        let document_id = body["data"]["document_id"].as_str().unwrap();
+        let task_id = body["data"]["task_id"].as_str().unwrap();
+        let task = wait_paper_task(&routes, &principal, task_id).await;
+        assert_eq!(task["published"], true, "{task}");
+        assert_eq!(task["receipt"]["status"], "success", "{task}");
+        let document_id = task["document_id"].as_str().unwrap();
         let payload = json!({"user_id": 7, "document_id": document_id})
             .as_object()
             .cloned()
@@ -2599,7 +2634,7 @@ done
         let document = client
             .query("paper.document.get", Some(&payload), None, None)
             .unwrap();
-        assert_eq!(document["receipt"]["build_id"], body["data"]["build_id"]);
+        assert_eq!(document["receipt"]["build_id"], task["build_id"]);
         assert_eq!(document["receipt"]["status"], "success");
         let current_payload = json!({"user_id": 7, "conversation_id": "conv-paper"})
             .as_object()
@@ -2608,7 +2643,7 @@ done
         let current = client
             .query("paper.document.current", Some(&current_payload), None, None)
             .unwrap();
-        assert_eq!(current["receipt"]["build_id"], body["data"]["build_id"]);
+        assert_eq!(current["receipt"]["build_id"], task["build_id"]);
 
         control.close();
         drop(client);
@@ -2725,10 +2760,12 @@ done
         assert_eq!(response.status(), StatusCode::OK);
         let body = response.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["data"]["published"], true, "{body}");
-        assert_eq!(body["data"]["receipt"]["target"], "host", "{body}");
-        assert_eq!(body["data"]["receipt"]["status"], "success", "{body}");
-        let document_id = body["data"]["document_id"].as_str().unwrap();
+        let task_id = body["data"]["task_id"].as_str().unwrap();
+        let task = wait_paper_task(&routes, &principal, task_id).await;
+        assert_eq!(task["published"], true, "{task}");
+        assert_eq!(task["receipt"]["target"], "host", "{task}");
+        assert_eq!(task["receipt"]["status"], "success", "{task}");
+        let document_id = task["document_id"].as_str().unwrap();
         let payload = json!({"user_id": 7, "document_id": document_id})
             .as_object()
             .cloned()

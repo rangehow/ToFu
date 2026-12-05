@@ -15,7 +15,7 @@ pub(super) const TOOL: &str = "spawn_agents";
 
 pub(super) fn specification() -> Value {
     json!({"type":"function","function":{
-        "name":TOOL,"description":"Run local text agents in the background. A two-agent roster can name one prerequisite.",
+        "name":TOOL,"description":"Run local text agents in the background. A roster can share one prerequisite.",
         "parameters":{"type":"object","additionalProperties":false,"required":["agents"],"properties":{
             "agents":{"type":"array","minItems":1,"items":{
                 "type":"object","additionalProperties":false,"required":["agent_id","role","objective"],

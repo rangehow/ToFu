@@ -948,6 +948,36 @@ pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpRe
             return fail("database_forbidden", "Coordinator report acknowledgement changed stored evidence");
         }
     }
+    if let Some(flag) = payload.get(coordinator_report::create_link_flag()) {
+        let owner = payload.get("user_id").and_then(Value::as_u64).unwrap_or(0);
+        if flag != &Value::Bool(true)
+            || owner == 0
+            || !coordinator_report::owned_link_create(owner, payload, |scope| {
+                format!("{:x}", Sha256::digest(scope.as_bytes()))
+            })
+        {
+            return fail("database_forbidden", "Invalid Coordinator report link");
+        }
+        let project = value["projectPath"].as_str().expect("validated project path");
+        let binding_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+        let binding = record_get_value(session, "project.coordination.binding.v1", &binding_key)?;
+        if binding["value"]["user_id"].as_u64() != Some(owner)
+            || binding["value"]["projectPath"] != value["projectPath"]
+            || binding["value"]["conversationId"] != value["coordinatorId"]
+        {
+            return fail("database_forbidden", "Coordinator report link requires the current binding");
+        }
+        let turn_query = json!({
+            "user_id": owner, "conversation_id": value["coordinatorId"],
+            "turn_id": value["reportTurnId"], "include_projection": false,
+        });
+        let turn = crate::ops::turns::read::turn_get(
+            session, turn_query.as_object().expect("Turn query object"),
+        )?;
+        if !coordinator_report::is_report_turn(&turn) {
+            return fail("database_forbidden", "Coordinator report link requires an owned report Turn");
+        }
+    }
     let version = actual + 1;
     session.execute(UPSERT_RECORD_SQL, &params![&namespace, &key, encoded, version, now])?;
     Ok(json!({"key": key, "version": version, "updated_at_ms": now}))

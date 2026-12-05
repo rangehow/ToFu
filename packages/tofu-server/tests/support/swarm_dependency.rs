@@ -12,7 +12,8 @@ use super::*;
 use tofu_storage_client::StorageV2Client;
 
 const PREREQUISITE: &str = "Check the prerequisite and report its synthetic outcome.";
-const DEPENDENT: &str = "Read the exact reported prerequisite, then reply.";
+const SECOND: &str = "Read the exact reported prerequisite, then reply.";
+const THIRD: &str = "Use the verified prerequisite, then return the third worker answer.";
 const CALL: &str = "one-swarmed-dependency";
 
 #[derive(Clone, Copy, Debug)]
@@ -23,6 +24,7 @@ enum Predecessor {
     RunStop,
     LostStream,
     LostResident,
+    LateArchiveConflict,
 }
 
 impl Predecessor {
@@ -30,12 +32,18 @@ impl Predecessor {
         match self {
             Self::ConfirmedSuccess => "completed",
             Self::AgentStop | Self::RunStop => "cancelled",
-            Self::ConfirmedFailure | Self::LostStream | Self::LostResident => "failed",
+            Self::ConfirmedFailure
+            | Self::LostStream
+            | Self::LostResident
+            | Self::LateArchiveConflict => "failed",
         }
     }
 
     fn releases(self) -> bool {
-        !matches!(self, Self::LostStream | Self::LostResident | Self::RunStop)
+        !matches!(
+            self,
+            Self::LostStream | Self::LostResident | Self::RunStop | Self::LateArchiveConflict
+        )
     }
 }
 
@@ -48,7 +56,7 @@ fn sqlite_swarm_releases_only_confirmed_prerequisites() {
         Predecessor::RunStop,
         Predecessor::LostStream,
     ] {
-        exercise(true, predecessor);
+        exercise(true, predecessor, &[("second", SECOND)]);
     }
 }
 
@@ -62,22 +70,56 @@ fn tofudb_swarm_releases_only_confirmed_prerequisites() {
         Predecessor::RunStop,
         Predecessor::LostStream,
     ] {
-        exercise(false, predecessor);
+        exercise(false, predecessor, &[("second", SECOND)]);
     }
 }
 
 #[test]
 fn sqlite_swarm_restart_does_not_replay_an_unconfirmed_prerequisite() {
-    exercise(true, Predecessor::LostResident);
+    exercise(true, Predecessor::LostResident, &[("second", SECOND)]);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_restart_does_not_replay_an_unconfirmed_prerequisite() {
-    exercise(false, Predecessor::LostResident);
+    exercise(false, Predecessor::LostResident, &[("second", SECOND)]);
 }
 
-fn exercise(sqlite: bool, predecessor: Predecessor) {
+#[test]
+fn sqlite_swarm_releases_and_recovers_the_same_root_fanout() {
+    verify_fanout(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_releases_and_recovers_the_same_root_fanout() {
+    verify_fanout(false);
+}
+
+#[test]
+fn sqlite_swarm_fanout_rolls_back_both_successors_on_late_archive_conflict() {
+    exercise(
+        true,
+        Predecessor::LateArchiveConflict,
+        &[("second", SECOND), ("third", THIRD)],
+    );
+}
+
+fn verify_fanout(sqlite: bool) {
+    let successors = &[("second", SECOND), ("third", THIRD)];
+    exercise(sqlite, Predecessor::ConfirmedSuccess, successors);
+    exercise(sqlite, Predecessor::LostResident, successors);
+}
+
+fn dependent_answer(agent: &str) -> String {
+    format!("{agent} received the exact prerequisite archive.")
+}
+
+fn exercise(
+    sqlite: bool,
+    predecessor: Predecessor,
+    successors: &'static [(&'static str, &'static str)],
+) {
     let root = scratch("swarm-native-dependency");
     let mut sql = sqlite.then(|| Sidecar::start(&root));
     let mut native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -153,7 +195,11 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
     let responder = thread::spawn(move || {
         let mut prerequisite = Some(proceed);
         let mut handlers = Vec::new();
-        for _ in 0..(3 + usize::from(predecessor.releases())) {
+        for _ in 0..(3 + if predecessor.releases() {
+            successors.len()
+        } else {
+            0
+        }) {
             let (socket, _) = provider.accept().unwrap();
             socket
                 .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
@@ -165,7 +211,10 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                 .iter()
                 .filter_map(|message| message["content"].as_str())
                 .find(|content| {
-                    content.starts_with(PREREQUISITE) || content.starts_with(DEPENDENT)
+                    content.starts_with(PREREQUISITE)
+                        || successors
+                            .iter()
+                            .any(|(_, objective)| content.starts_with(objective))
                 });
             if child == Some(PREREQUISITE) {
                 let proceed = prerequisite
@@ -196,12 +245,19 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                                 ),
                             }
                         }
-                        Predecessor::LostStream | Predecessor::LostResident => {}
+                        Predecessor::LostStream
+                        | Predecessor::LostResident
+                        | Predecessor::LateArchiveConflict => {}
                     }
                 }));
             } else if let Some(content) = child {
+                let (agent, objective) = successors
+                    .iter()
+                    .copied()
+                    .find(|(_, objective)| content.starts_with(objective))
+                    .unwrap();
                 let evidence = content
-                    .strip_prefix(DEPENDENT)
+                    .strip_prefix(objective)
                     .and_then(|rest| rest.strip_prefix("\n\nResults from prerequisite tasks:\n"))
                     .unwrap();
                 let evidence: Value = serde_json::from_str(evidence).unwrap();
@@ -215,10 +271,10 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                 } else {
                     assert!(evidence["result"]["error_message"].is_string());
                 }
-                published.send(("dependent", evidence)).unwrap();
+                published.send(("dependent", json!(agent))).unwrap();
                 send(
                     &mut wire,
-                    json!({"content":"The dependent received the exact known outcome."}),
+                    json!({"content":dependent_answer(agent)}),
                     "stop",
                 );
             } else if let Some(receipt) = messages
@@ -246,10 +302,14 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                         && tool["function"]["parameters"]["properties"]["agents"]["items"]
                             ["properties"]["depends_on"]["type"]
                             == "array"));
-                let agents = json!({"agents":[
-                    {"agent_id":"second","role":"analyst","objective":DEPENDENT,"depends_on":["first"]},
-                    {"agent_id":"first","role":"researcher","objective":PREREQUISITE},
-                ]});
+                let mut agents: Vec<Value> = successors.iter().map(|(agent, objective)|
+                    json!({"agent_id":agent,"role":"analyst","objective":objective,"depends_on":["first"]})
+                ).collect();
+                agents.insert(
+                    1,
+                    json!({"agent_id":"first","role":"researcher","objective":PREREQUISITE}),
+                );
+                let agents = json!({"agents":agents});
                 send(
                     &mut wire,
                     json!({"tool_calls":[{"index":0,"id":CALL,"type":"function",
@@ -305,14 +365,22 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
             )
             .unwrap()
     };
-    assert!(
-        worker(&client, "second").is_null(),
-        "A dependent cannot have a claimable job before the prerequisite settles"
+    assert_eq!(
+        receipt["spawned"].as_array().unwrap().len(),
+        successors.len() + 1
     );
+    for (agent, _) in successors {
+        assert!(
+            worker(&client, *agent).is_null(),
+            "{agent} has a claimable job before the prerequisite settles"
+        );
+    }
     let status_path = format!("/api/v4/swarm/status/{SWARM}?run={run}");
     let live = json_response(&get(api.address, &status_path), 200);
     assert_eq!(member_status(&live["data"], "first"), Some("running"));
-    assert_eq!(member_status(&live["data"], "second"), Some("pending"));
+    for (agent, _) in successors {
+        assert_eq!(member_status(&live["data"], agent), Some("pending"));
+    }
     if matches!(predecessor, Predecessor::AgentStop) {
         let stop_path = format!("/api/v4/swarm/runs/{run}/agents/first/stop");
         let stop = json_response(
@@ -329,7 +397,55 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
         );
         assert_eq!(abort["data"]["message"], "Swarm abort requested");
     }
-    let lost_resident = matches!(predecessor, Predecessor::LostResident);
+    let late_conflict = matches!(predecessor, Predecessor::LateArchiveConflict);
+    if late_conflict {
+        let key = tofu_storage_client::swarm_archive::key(1, run, "third");
+        let sidecar = sql.as_ref().unwrap();
+        sidecar.execute_fixture_sql(&format!(
+            "CREATE TRIGGER fixture_final_successor_conflict BEFORE INSERT ON storage_records \
+             WHEN NEW.namespace='swarm.run_results.v1' AND NEW.record_key='{key}' \
+             BEGIN SELECT RAISE(ABORT, 'fixture final successor archive conflict'); END"
+        ));
+        release.send(()).unwrap();
+        let expected = format!("native Swarm worker {} did not settle", task("first"));
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+        loop {
+            let diagnostic = std::fs::read_to_string(&log_path).unwrap();
+            if diagnostic.contains(&expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Missing late settlement refusal: {diagnostic}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        assert_eq!(worker(&client, "first")["status"], "running");
+        for (agent, _) in successors {
+            assert!(
+                worker(&client, *agent).is_null(),
+                "staged Worker {agent} escaped rollback"
+            );
+        }
+        for agent in ["first", "second", "third"] {
+            let record = client
+                .query(
+                    "record.get",
+                    json!({
+                        "namespace":"swarm.run_results.v1","user_id":1,
+                        "key":tofu_storage_client::swarm_archive::key(1, run, agent),
+                    })
+                    .as_object(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            assert!(record.is_null(), "staged archive {agent} escaped rollback");
+        }
+        sidecar.execute_fixture_sql("DROP TRIGGER fixture_final_successor_conflict");
+    }
+    let lost_resident = late_conflict || matches!(predecessor, Predecessor::LostResident);
     if lost_resident {
         wait_for_resident_attempt(&client, attempt, &mut resident, &log_path);
         drop(resident);
@@ -343,9 +459,26 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
         resident = make_resident();
         api = launch_server(&root, &config, true);
     }
-    release.send(()).unwrap();
+    if !late_conflict {
+        release.send(()).unwrap();
+    }
     if predecessor.releases() {
-        assert_eq!(observe().0, "dependent");
+        let mut observed = std::collections::BTreeSet::new();
+        for _ in successors {
+            let (kind, agent) = observe();
+            assert_eq!(kind, "dependent");
+            assert!(
+                observed.insert(agent.as_str().unwrap().to_owned()),
+                "duplicate dependent {agent}"
+            );
+        }
+        assert_eq!(
+            observed,
+            successors
+                .iter()
+                .map(|(agent, _)| agent.to_string())
+                .collect()
+        );
     }
     let provider = responder.join().unwrap();
     wait_for_resident_attempt(&client, attempt, &mut resident, &log_path);
@@ -357,14 +490,16 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                 member_status(&status["data"], "first"),
                 Some(predecessor.final_status())
             );
-            assert_eq!(
-                member_status(&status["data"], "second"),
-                Some(if predecessor.releases() {
-                    "completed"
-                } else {
-                    "cancelled"
-                })
-            );
+            for (agent, _) in successors {
+                assert_eq!(
+                    member_status(&status["data"], agent),
+                    Some(if predecessor.releases() {
+                        "completed"
+                    } else {
+                        "cancelled"
+                    })
+                );
+            }
             break;
         }
         assert!(Instant::now() < until, "{predecessor:?}: {status}");
@@ -379,7 +514,6 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
     let native = (!sqlite).then(|| serve_native_authority_for_owner(&root, 1, false));
     let (_, client) = connection(sql.as_ref(), native.as_ref());
     let first = worker(&client, "first");
-    let second = worker(&client, "second");
     assert_eq!(first["attempt"], if lost_resident { 2 } else { 1 });
     assert_eq!(first["resultRef"], run);
     provider.set_nonblocking(true).unwrap();
@@ -388,21 +522,24 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
         "The resident made a model call beyond the observed workers"
     );
 
-    assert_eq!(
-        second["attempt"],
-        if predecessor.releases() { 1 } else { 0 }
-    );
-    let (_, archived) = read_member_archive(&client, run, "second");
-    if predecessor.releases() {
+    for (agent, _) in successors {
+        let successor = worker(&client, *agent);
         assert_eq!(
-            archived["value"]["result"]["final_answer"],
-            "The dependent received the exact known outcome."
+            successor["attempt"],
+            if predecessor.releases() { 1 } else { 0 }
         );
-    } else {
-        assert_eq!(
-            archived["value"]["result"]["recovery_reason"],
-            "swarm_dependency_not_released"
-        );
-        assert_eq!(second["cancelReason"], "swarm_dependency_not_released");
+        let (_, archived) = read_member_archive(&client, run, agent);
+        if predecessor.releases() {
+            assert_eq!(
+                archived["value"]["result"]["final_answer"],
+                dependent_answer(agent)
+            );
+        } else {
+            assert_eq!(
+                archived["value"]["result"]["recovery_reason"],
+                "swarm_dependency_not_released"
+            );
+            assert_eq!(successor["cancelReason"], "swarm_dependency_not_released");
+        }
     }
 }

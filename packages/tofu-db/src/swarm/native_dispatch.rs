@@ -140,18 +140,14 @@ pub(super) fn launch(
     let mut jobs = Vec::with_capacity(plans.len());
     let mut spawned = Vec::with_capacity(plans.len());
     let group = plans.len() > 1;
+    let dependents: Vec<_> = plans.iter().filter(|plan| !plan.depends_on.is_empty()).collect();
     for plan in &plans {
         write_worker(database, tx, request, &identity, plan, "pending", json!({}))?;
         let worker_task = task_id(&run_digest, &plan.agent_id, group);
         spawned.push(json!({"agent_id":plan.agent_id,"role":plan.role,"status":"pending","task_id":worker_task}));
         if plan.depends_on.is_empty() {
             let mut payload = worker_payload(&identity, plan, &caller);
-            if let Some(dependent) = plans
-                .iter()
-                .find(|dependent| dependent.depends_on.as_slice() == [plan.agent_id.as_str()])
-            {
-                payload["dependent"] = serde_json::to_value(dependent)?;
-            }
+            NativeSwarmLaunch::freeze_dependents(&mut payload, &dependents)?;
             jobs.push(enqueue_member(database, tx, &worker_task, payload, at_ms)?);
         }
     }
@@ -486,10 +482,9 @@ pub(super) fn worker_complete(
     }
     lifecycle::archive_native_agent(database, tx, identity, &launch.agent_id, request.now_ms)?;
     let mut terminated = lifecycle::finish_native_member(database, tx, identity)?;
-    if let Some(frozen) = job["payload"].get("dependent") {
-        let dependent: NativeSwarmLaunch = serde_json::from_value(frozen.clone())
-            .map_err(|_| invalid_data("Missing frozen Swarm dependent"))?;
-        if terminated || !dependent.is_direct_dependent_of(&launch) {
+    let dependents = launch.frozen_dependents(&job["payload"]).map_err(invalid_data)?;
+    if !dependents.is_empty() {
+        if terminated {
             return Err(conflict("Swarm dependent differs from the frozen edge"));
         }
         let caller = job["payload"]["caller_task_id"]
@@ -497,15 +492,8 @@ pub(super) fn worker_complete(
             .ok_or_else(|| invalid_data("Missing Swarm caller"))?;
         let digest =
             native_run_digest(run).ok_or_else(|| invalid_data("Missing native Swarm run"))?;
-        let task = self::task_id(digest, &dependent.agent_id, true);
         let archive =
             lifecycle::native_dependency_archive(database, tx, identity, &launch.agent_id)?;
-        let mut payload = worker_payload(identity, &dependent, caller);
-        payload["prerequisite"] = dependency_proof(&archive, &launch.agent_id)?;
-        let accepted = enqueue_member(database, tx, &task, payload, request.now_ms)?;
-        if accepted["status"] != "queued" || accepted["attempt"] != 0 {
-            return Err(conflict("Swarm dependent admission was already entered"));
-        }
         let owner = tx.owner_user_id();
         let parent_job = worker_job::get(database, tx, caller, owner)?
             .map(|raw| serde_json::from_slice::<Value>(&raw)).transpose()?;
@@ -514,44 +502,55 @@ pub(super) fn worker_complete(
                 && parent["cancelRequestedAtMs"] == 0
                 && parent["payload"]["attemptId"] == launch.attempt_id
         });
-        if !parent_open || matches!(
+        let block = !parent_open || matches!(
             result["recovery_reason"].as_str(),
             Some(MODEL_OUTCOME_UNCONFIRMED | RUN_CANCELLED)
-        ) {
-            let cancellation: Value = serde_json::from_slice(
-                &worker_job::request_cancel(
+        );
+        let prerequisite = dependency_proof(&archive, &launch.agent_id)?;
+        for dependent in dependents {
+            let task = self::task_id(digest, &dependent.agent_id, true);
+            let mut payload = worker_payload(identity, &dependent, caller);
+            payload["prerequisite"] = prerequisite.clone();
+            let accepted = enqueue_member(database, tx, &task, payload, request.now_ms)?;
+            if accepted["status"] != "queued" || accepted["attempt"] != 0 {
+                return Err(conflict("Swarm dependent admission was already entered"));
+            }
+            if block {
+                let cancellation: Value = serde_json::from_slice(
+                    &worker_job::request_cancel(
+                        database,
+                        tx,
+                        &task,
+                        owner,
+                        request.now_ms,
+                        DEPENDENCY_NOT_RELEASED,
+                    )?
+                    .ok_or_else(|| conflict("Swarm blocked Worker disappeared"))?,
+                )?;
+                if !unentered_dependency(&cancellation["job"]) {
+                    return Err(conflict("Swarm blocked Worker did not settle before entry"));
+                }
+                write_worker(
                     database,
                     tx,
-                    &task,
-                    owner,
+                    request,
+                    identity,
+                    &dependent,
+                    "cancelled",
+                    json!({
+                        "recovery_reason":DEPENDENCY_NOT_RELEASED,
+                        "error_message":"The Swarm prerequisite could not authorize dependent execution",
+                    }),
+                )?;
+                lifecycle::archive_native_agent(
+                    database,
+                    tx,
+                    identity,
+                    &dependent.agent_id,
                     request.now_ms,
-                    DEPENDENCY_NOT_RELEASED,
-                )?
-                .ok_or_else(|| conflict("Swarm blocked Worker disappeared"))?,
-            )?;
-            if !unentered_dependency(&cancellation["job"]) {
-                return Err(conflict("Swarm blocked Worker did not settle before entry"));
+                )?;
+                terminated = lifecycle::finish_native_member(database, tx, identity)?;
             }
-            write_worker(
-                database,
-                tx,
-                request,
-                identity,
-                &dependent,
-                "cancelled",
-                json!({
-                    "recovery_reason":DEPENDENCY_NOT_RELEASED,
-                    "error_message":"The Swarm prerequisite could not authorize dependent execution",
-                }),
-            )?;
-            lifecycle::archive_native_agent(
-                database,
-                tx,
-                identity,
-                &dependent.agent_id,
-                request.now_ms,
-            )?;
-            terminated = lifecycle::finish_native_member(database, tx, identity)?;
         }
     }
     if terminated {

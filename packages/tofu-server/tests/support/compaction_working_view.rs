@@ -12,6 +12,8 @@ enum ModelQuote {
     TrustedAutomatic,
     Free,
     FreeDuringActiveRetry,
+    FreeDuringEmptyStop,
+    RepeatedEmptyStop,
     RepricedDuringActiveRetry,
     Paid,
     PaidBeyondWindow { scheduled: bool },
@@ -46,6 +48,26 @@ fn native_scheduled_compaction_applies_to_the_active_text_reply_retry() {
 #[test]
 fn sqlite_scheduled_compaction_applies_to_the_active_text_reply_retry() {
     exercise_compaction_view(true, ModelQuote::FreeDuringActiveRetry, false);
+}
+
+#[test]
+fn native_scheduled_compaction_applies_before_same_round_empty_stop_retry() {
+    exercise_compaction_view(false, ModelQuote::FreeDuringEmptyStop, false);
+}
+
+#[test]
+fn sqlite_scheduled_compaction_applies_before_same_round_empty_stop_retry() {
+    exercise_compaction_view(true, ModelQuote::FreeDuringEmptyStop, false);
+}
+
+#[test]
+fn native_resident_compaction_bounds_complete_empty_stop_retries() {
+    exercise_compaction_view(false, ModelQuote::RepeatedEmptyStop, false);
+}
+
+#[test]
+fn sqlite_resident_compaction_bounds_complete_empty_stop_retries() {
+    exercise_compaction_view(true, ModelQuote::RepeatedEmptyStop, false);
 }
 
 #[test]
@@ -119,12 +141,17 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => Some(1),
         ModelQuote::Free
         | ModelQuote::FreeDuringActiveRetry
+        | ModelQuote::FreeDuringEmptyStop
+        | ModelQuote::RepeatedEmptyStop
         | ModelQuote::RepricedDuringActiveRetry
         | ModelQuote::ToolSchemasFillWindow { .. } => Some(0),
     };
     let reprice_during_wire = matches!(model_quote, ModelQuote::RepricedDuringActiveRetry);
-    let schedule_during_wire =
-        reprice_during_wire || matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
+    let empty_stop = matches!(model_quote, ModelQuote::FreeDuringEmptyStop);
+    let repeated_empty_stop = matches!(model_quote, ModelQuote::RepeatedEmptyStop);
+    let schedule_during_wire = reprice_during_wire
+        || empty_stop
+        || matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
     let scheduled_unavailable = reprice_during_wire || matches!(model_quote, ModelQuote::Paid);
     let ordinary_automatic = matches!(model_quote, ModelQuote::PaidBeyondWindow { .. });
     let tool_schema_floor = matches!(model_quote, ModelQuote::ToolSchemasFillWindow { .. });
@@ -132,6 +159,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         model_quote,
         ModelQuote::ToolSchemasFillWindow { scheduled: false }
             | ModelQuote::PaidBeyondWindow { scheduled: false }
+            | ModelQuote::RepeatedEmptyStop
     );
     let registered_capacity = if tool_schema_floor {
         8000
@@ -345,9 +373,13 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let (release_first_wire, wait_for_first_wire_release) = mpsc::channel();
     let rejected_wire = tool_schema_floor.then(|| listener.try_clone().unwrap());
     let (sender, requests) = mpsc::channel();
+    use tofu_core_rs::engine::fallback::{
+        auto_turn_backoff_seconds, AUTO_TURN_RETRY_MAX, EMPTY_STOP_RETRY_MAX,
+    };
+    let bounded_empty_requests = (1 + EMPTY_STOP_RETRY_MAX + AUTO_TURN_RETRY_MAX) as usize;
     let serving = (!tool_schema_floor).then(|| thread::spawn(move || {
         let mut replies = 0;
-        let mut drop_initial_stream = schedule_during_wire;
+        let mut interrupt_initial_reply = schedule_during_wire;
         loop {
             let (stream, _) = listener.accept().unwrap();
             stream
@@ -371,12 +403,25 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             let summary_request =
                 request_contains(&payload, "Summarize the following conversation segment:");
             sender.send(payload).unwrap();
-            if std::mem::take(&mut drop_initial_stream) {
+            if repeated_empty_stop || std::mem::take(&mut interrupt_initial_reply) {
+                if !repeated_empty_stop {
                 notify_first_wire.send(()).unwrap();
                 wait_for_first_wire_release.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
-                let event = json!({"choices":[{"index":0,"delta":{"content":"Discard the incomplete reply"},"finish_reason":null}]});
-                let partial = format!("data: {event}\n\n");
-                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{partial}", partial.len()).unwrap();
+                }
+                let sse = if empty_stop || repeated_empty_stop {
+                    let event = json!({"choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]});
+                    format!("data: {event}\n\ndata: [DONE]\n\n")
+                } else {
+                    let event = json!({"choices":[{"index":0,"delta":{"content":"Discard the incomplete reply"},"finish_reason":null}]});
+                    format!("data: {event}\n\n")
+                };
+                write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}", sse.len()).unwrap();
+                if repeated_empty_stop {
+                    replies += 1;
+                    if replies == bounded_empty_requests {
+                        break;
+                    }
+                }
                 continue;
             }
             let text = if summary_request {
@@ -460,8 +505,17 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     } else {
         scheduled_request
     };
-    if let Some(wire) = rejected_wire {
-        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    if tool_schema_floor || repeated_empty_stop {
+        let retry_time = if repeated_empty_stop {
+            Duration::from_secs_f64(
+                (1..=AUTO_TURN_RETRY_MAX)
+                    .map(auto_turn_backoff_seconds)
+                    .sum(),
+            )
+        } else {
+            Duration::ZERO
+        };
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT + retry_time;
         let selector = json!({"user_id":owner, "conversation_id":CONVERSATION,
             "turn_id":pair["turn"]["turnId"]});
         loop {
@@ -469,7 +523,14 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
                 .query("turn.get", selector.as_object(), None, None)
                 .unwrap();
             if turn["status"] == "failed" {
-                assert_eq!(turn["settlement"]["finishReason"], "context_limit");
+                assert_eq!(
+                    turn["settlement"]["finishReason"],
+                    if repeated_empty_stop {
+                        "error"
+                    } else {
+                        "context_limit"
+                    }
+                );
                 break;
             }
             assert!(
@@ -478,11 +539,27 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             );
             thread::sleep(Duration::from_millis(20));
         }
-        wire.set_nonblocking(true).unwrap();
-        assert_eq!(
-            wire.accept().unwrap_err().kind(),
-            std::io::ErrorKind::WouldBlock
-        );
+        if let Some(wire) = rejected_wire {
+            wire.set_nonblocking(true).unwrap();
+            assert_eq!(
+                wire.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        } else {
+            serving.unwrap().join().unwrap();
+            assert_eq!(requests.try_iter().count(), bounded_empty_requests);
+            assert!(authority
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(operation, payload)| {
+                    operation == "turn.event.record"
+                        && payload["attempt_id"] == attempt
+                        && payload["terminal"] == true
+                        && payload["task_event"]["event"]["error"]["kind"] == "abnormal_stop"
+                }));
+        }
         let marker = read_marker();
         if let Some(id) = scheduled_request {
             assert_eq!(marker["version"], 1);
@@ -494,6 +571,29 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     }
     let serving = serving.unwrap();
     wait_for_resident_attempt(&client, attempt, &mut worker, &log_path);
+    if empty_stop {
+        let seen = authority.seen.lock().unwrap();
+        let rounds: std::collections::BTreeSet<_> = seen
+            .iter()
+            .filter(|(operation, _)| {
+                matches!(
+                    operation.as_str(),
+                    "turn.event.record" | "turn.event.record_batch"
+                )
+            })
+            .flat_map(|(_, payload)| {
+                payload["entries"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or(std::slice::from_ref(payload))
+            })
+            .filter(|entry| entry["attempt_id"] == attempt)
+            .map(|entry| &entry["task_event"]["event"])
+            .filter(|event| event["type"] == "round_start")
+            .filter_map(|event| event["roundNum"].as_u64())
+            .collect();
+        assert_eq!(rounds, std::collections::BTreeSet::from([1]));
+    }
     let checkpoint = client
         .query(
             "model_continuation.get",

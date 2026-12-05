@@ -87,6 +87,6 @@ jobs:
           cargo fetch --locked --manifest-path packages/tofu-xtask/Cargo.toml
           cargo fetch --locked --manifest-path packages/tofu-tasks-runtime/Cargo.toml
       - run: npm ci
-      - run: make contracts-check test-frontend
+      - run: make contracts-check test-frontend test-sdk
         env:
           TOFU_CHROMIUM: /usr/bin/google-chrome

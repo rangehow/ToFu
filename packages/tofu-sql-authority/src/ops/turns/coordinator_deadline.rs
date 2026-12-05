@@ -100,15 +100,11 @@ pub(crate) fn deliver(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
             return defer(session, &delivery, &claimed, now_ms);
         }
         let (command, input) = deadline::notice(&head, &due, scope.owner, conversation, digest);
-        let identifier = |part| format!("{command}:{part}");
         let pair = json!({
             "user_id":owner,"conversation_id":conversation,"command_id":command,
             "dispatch_mode":"conversation_executor","dispatch_worker":true,
             "dispatch_principal":job.principal(None),"input_actor":"virtual_user",
-            "input_projection":input,"input_presentation_id":identifier("input"),
-            "output_presentation_id":identifier("output"),"output_kind":"commitment_due_reply",
-            "input_turn_id":identifier("in"),"output_turn_id":identifier("out"),
-            "output_attempt_id":identifier("attempt"),"config":job.reply_config(),
+            "input_projection":input,"config":job.reply_config(),
             "require_lane_idle":true,"reject_if_human_queued":true,
             "conversation_defaults":{"allowCreate":false},
         });

@@ -3138,7 +3138,11 @@ uses an owner-bound system identity with no tools or delegation rights. A busy
 lane defers this delivery to the next scheduler minute. Busy steers, open
 request continuation and startup recovery of retained rows still await native
 delivery support. A new assignment blocker requires the assignment evidence
-reader. A retained board without indexed task
+reader. Each owned binding and due minute retains one scheduler row and one
+Worker record. A representative reservation for `/fixture/project` with the
+37-character Coordinator identifier encodes as 228 JSON bytes, excluding the
+existing Worker envelope and indexes. Terminal records use the existing Worker
+retention behavior. A retained board without indexed task
 identities stays readable and awaits transcript-based history restoration before
 editing. Coordinator `todo_write` and the tool-round checklist projection still
 use their existing Rust runtime paths.

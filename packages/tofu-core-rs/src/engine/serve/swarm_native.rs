@@ -150,7 +150,19 @@ impl LaunchPort {
         let mut request = serde_json::to_value(&launch).expect("Swarm launch is serializable");
         request["save_mode"] = json!(LAUNCH_MODE);
         let command_id = format!("swarm-native:{}:{}", self.attempt_id, call.id);
-        match self.client.command("swarm.session.save",request.as_object(),Some(&command_id),None) {
+        let committed = self.client.command(
+            "swarm.session.save",
+            request.as_object(),
+            Some(&command_id),
+            None,
+        );
+        if let Err(error) = &committed {
+            eprintln!(
+                "tofu-engine serve: native Swarm admission did not confirm: code={} wire_code={} not_dispatched={}",
+                error.code, error.wire_code, error.request_not_dispatched
+            );
+        }
+        match committed {
             Ok(receipt) if receipt["admitted"] == true => ToolRun::Finished {
                 output:json!({"ok":true,"swarm_key":receipt["identity"]["swarm_key"],
                     "swarm_run_id":receipt["identity"]["run_id"],"task_id":receipt["job"]["taskId"],

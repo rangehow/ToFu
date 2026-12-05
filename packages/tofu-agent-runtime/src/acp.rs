@@ -193,6 +193,32 @@ impl AcpRuntime {
         }
     }
 
+    /// Send a single attended text prompt in a fresh session using the CLI's
+    /// current model, with separate bounds for setup and the entire operation.
+    pub fn prompt_once(
+        &mut self,
+        text: String,
+        connect_deadline: Instant,
+        deadline: Instant,
+    ) -> Result<(RuntimeTurnResult, Vec<RuntimeModel>), RuntimeError> {
+        let workspace = self.workspace();
+        let request = TurnRequest {
+            text,
+            model: String::new(),
+            workspace: workspace.clone(),
+            approval_policy: "never".into(),
+            metadata: BTreeMap::new(),
+        };
+        request.validate()?;
+        let session = self.with_request_deadline(connect_deadline.min(deadline), |runtime| {
+            runtime.open_session("", &workspace, &BTreeMap::new())
+        })?;
+        let result = self.with_request_deadline(deadline, |runtime| {
+            runtime.run_turn(&session, &request, &mut |_| {})
+        })?;
+        Ok((result, self.models.clone()))
+    }
+
     fn with_request_deadline<T>(
         &mut self,
         deadline: Instant,
@@ -656,12 +682,13 @@ impl AcpRuntime {
             .process
             .as_ref()
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
-        let result = match process.request_streaming(
+        let result = match process.request_streaming_with_deadline(
             "session/prompt",
             json!({
                 "sessionId": session.external_session_id,
                 "prompt": [{"type": "text", "text": request.text}],
             }),
+            self.request_deadline,
             &mut |message| match message {
                 Incoming::Notification(value) => notification(
                     &value,

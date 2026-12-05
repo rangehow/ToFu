@@ -28,12 +28,13 @@
                 <th scope="col" data-i18n="trading.buyPrice">买入价</th>
                 <th scope="col" data-i18n="trading.buyDate">买入日期</th>
                 <th scope="col" data-i18n="trading.note">备注</th>
+                <th scope="col" data-i18n="trading.holdingActions">操作</th>
               </tr>
             </thead>
             <tbody id="tradingPortfolioRows"></tbody>
           </table>
         </div>
-        <details class="trading-holding-editor">
+        <details class="trading-holding-editor" id="tradingHoldingEditor">
           <summary class="ui-disclosure" data-i18n="trading.addHolding">新增持仓</summary>
           <form id="tradingAddHolding" class="trading-holding-form">
             <label><span data-i18n="trading.asset">标的</span><input name="symbol" type="text" required></label>
@@ -43,6 +44,7 @@
             <label><span data-i18n="trading.buyDate">买入日期</span><input name="buy_date" type="date"></label>
             <label><span data-i18n="trading.note">备注</span><input name="note" type="text"></label>
             <button type="submit" data-i18n="editMsg.save">保存</button>
+            <button id="tradingCancelHoldingEdit" type="button" data-i18n="editMsg.cancel" hidden>取消</button>
           </form>
         </details>
       </div>

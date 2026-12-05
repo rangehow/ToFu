@@ -24,13 +24,16 @@ use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tofu_agent_runtime::{acp::AcpRuntime, process::CancelHandle, RuntimeBinding};
+use tofu_agent_runtime::{
+    acp::AcpRuntime, process::CancelHandle, RuntimeBinding, RuntimeError, TurnStatus,
+};
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
 // Settings handshake and logout request deadlines in docs/modules/auth_providers_billing.md.
 const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const ANTIGRAVITY_LOGIN_TIMEOUT: Duration = Duration::from_secs(300);
+const ANTIGRAVITY_PROMPT_TIMEOUT: Duration = Duration::from_secs(300);
 const ANTIGRAVITY_PERSONAL_LOGIN: &str = "oauth-personal";
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_LEGACY_STORE_BYTES: usize = 1024 * 1024;
@@ -130,11 +133,11 @@ pub(super) async fn antigravity_runtime_catalog(
     }))
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum AntigravityCliOperation {
     Probe,
     Logout,
     Login,
+    Prompt(String),
 }
 
 #[derive(Default)]
@@ -162,7 +165,7 @@ fn run_antigravity_cli_at(
     executable: &Path,
     data_dir: &Path,
     operation: AntigravityCliOperation,
-    login_request: Option<Arc<Mutex<CliRequest>>>,
+    cancellable_request: Option<Arc<Mutex<CliRequest>>>,
 ) -> Value {
     let Some(executable) = executable.to_str() else {
         return json!({"state":"unavailable"});
@@ -197,7 +200,7 @@ fn run_antigravity_cli_at(
     }) else {
         return json!({"state":"unavailable"});
     };
-    let mut runtime = if let Some(request) = login_request {
+    let mut runtime = if let Some(request) = cancellable_request {
         runtime.observe_cancellation(move |handle| {
             let mut pending = request.lock().unwrap_or_else(|error| error.into_inner());
             match *pending {
@@ -215,6 +218,27 @@ fn run_antigravity_cli_at(
             Err(_) => json!({"state":"unavailable"}),
         };
     }
+    if let AntigravityCliOperation::Prompt(text) = operation {
+        let now = Instant::now();
+        return match runtime.prompt_once(
+            text,
+            now + ANTIGRAVITY_ACP_CONNECT_TIMEOUT,
+            now + ANTIGRAVITY_PROMPT_TIMEOUT,
+        ) {
+            Ok((result, models))
+                if result.status == TurnStatus::Completed && !result.text.is_empty() =>
+            {
+                let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(models));
+                let mut status = json!({"state":"ready","text":result.text});
+                if !models.is_empty() {
+                    status["models"] = json!(models);
+                }
+                status
+            }
+            Err(RuntimeError::AuthRequired { .. }) => antigravity_sign_in_state(&runtime),
+            _ => json!({"state":"unavailable"}),
+        };
+    }
     let probe = if login {
         runtime.authenticate_and_probe(
             ANTIGRAVITY_PERSONAL_LOGIN,
@@ -224,12 +248,10 @@ fn run_antigravity_cli_at(
     } else {
         runtime.probe_until(Instant::now() + ANTIGRAVITY_ACP_CONNECT_TIMEOUT)
     };
-    let mut status = json!({"state":probe.state});
-    if status["state"] == "login_required"
-        && runtime.offers_agent_authentication(ANTIGRAVITY_PERSONAL_LOGIN)
-    {
-        status["browser_login_available"] = json!(true);
+    if probe.state == "login_required" {
+        return antigravity_sign_in_state(&runtime);
     }
+    let mut status = json!({"state":probe.state});
     if status["state"] == "ready" {
         let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(probe.models));
         if !models.is_empty() {
@@ -247,16 +269,28 @@ fn run_antigravity_cli_at(
     status
 }
 
+fn antigravity_sign_in_state(runtime: &AcpRuntime) -> Value {
+    let mut status = json!({"state":"login_required"});
+    if runtime.offers_agent_authentication(ANTIGRAVITY_PERSONAL_LOGIN) {
+        status["browser_login_available"] = json!(true);
+    }
+    status
+}
+
 pub(super) async fn run_antigravity_cli(
     routes: &NativeRoutes,
     operation: AntigravityCliOperation,
 ) -> Value {
     let data_dir = routes.data_dir().to_path_buf();
-    let cancel = matches!(operation, AntigravityCliOperation::Login).then(CancelCliOnDrop::default);
-    let login_request = cancel.as_ref().map(|cancel| Arc::clone(&cancel.0));
+    let cancel = matches!(
+        operation,
+        AntigravityCliOperation::Login | AntigravityCliOperation::Prompt(_)
+    )
+    .then(CancelCliOnDrop::default);
+    let cancellable_request = cancel.as_ref().map(|cancel| Arc::clone(&cancel.0));
     tokio::task::spawn_blocking(move || match find_antigravity_cli() {
         Some(executable) => {
-            run_antigravity_cli_at(&executable, &data_dir, operation, login_request)
+            run_antigravity_cli_at(&executable, &data_dir, operation, cancellable_request)
         }
         None => json!({"state": "missing_cli"}),
     })

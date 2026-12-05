@@ -7484,5 +7484,7 @@
   "trading.sell": "Vente",
   "trading.transactionsEmpty": "Aucune transaction",
   "trading.addHolding": "Ajouter une position",
-  "trading.assetName": "Nom de l’actif"
+  "trading.assetName": "Nom de l’actif",
+  "trading.holdingActions": "Actions",
+  "trading.confirmRemoveHolding": "Retirer cette position et enregistrer une vente dans le journal ?"
 }

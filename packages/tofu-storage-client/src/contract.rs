@@ -27,6 +27,26 @@ pub(crate) fn router_namespaces() -> &'static Value {
     })["namespaces"]
 }
 
+pub(crate) fn project_coordination() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str(include_str!(
+            "../../../contracts/project_coordination_v1.schema.json"
+        ))
+        .expect("Project coordination contract")
+    })
+}
+
+pub(crate) fn project_shared_files_namespace() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../contracts/project_shared_files_v1.schema.json"
+        ))
+        .expect("Project shared files contract")
+    })["namespace"]
+}
+
 pub(crate) fn research_budget() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     CONTRACT.get_or_init(|| {

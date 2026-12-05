@@ -491,6 +491,63 @@ fn coordination_binding_list(owner: u64, payload: &Map<String, Value>) -> bool {
         })
 }
 
+fn project_coordination_read_scope(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<bool> {
+    let namespace = payload.get("namespace")?;
+    let contract = crate::contract::project_coordination();
+    let progress = &contract["taskProgress"];
+    let report_links = &contract["reporting"]["linkNamespace"];
+    let head = namespace == &progress["namespace"]
+        || namespace == crate::contract::project_shared_files_namespace();
+    if !head && namespace != &progress["historyNamespace"] && namespace != report_links {
+        return None;
+    }
+    if !matches!(
+        (head, operation),
+        (true, "record.get") | (false, "record.list")
+    ) {
+        return None;
+    }
+    let owner_prefix = format!("{owner}:");
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let digest = |text: &str| {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let scoped = if head {
+        text("key")
+            .and_then(|key| key.strip_prefix(&owner_prefix))
+            .is_some_and(digest)
+    } else {
+        text("prefix").is_some_and(|prefix| {
+            prefix
+                .strip_prefix(&owner_prefix)
+                .and_then(|suffix| suffix.strip_suffix(':'))
+                .is_some_and(digest)
+                && ["after_key", "before_key"].into_iter().all(|field| {
+                    payload.get(field).is_none_or(|value| {
+                        value.as_str().is_some_and(|key| {
+                            key.is_empty()
+                                || key
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|tail| !tail.is_empty())
+                        })
+                    })
+                })
+        })
+    };
+    Some(
+        scoped
+            && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+            && payload.get("tenant_id").is_none_or(|tenant| tenant == ""),
+    )
+}
+
 const MYDAY_GOAL_NAMESPACE: &str = "myday.goal.v1";
 
 
@@ -980,6 +1037,10 @@ impl SessionTransport for SqlSession {
         if coordination_bindings && !coordination_binding_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Coordination binding list escaped the configured owner"));
         }
+        let project_coordination_read = project_coordination_read_scope(self.owner, operation, payload);
+        if project_coordination_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Project coordination read escaped the configured owner"));
+        }
         let desktop_read = desktop_read_scope(self.owner, operation, payload);
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
@@ -1295,7 +1356,7 @@ impl SessionTransport for SqlSession {
         } else if scheduler_kind.is_some() {
             scheduler_kind
         } else if research_index || coordination_bindings || desktop_read == Some(true)
-            || router_read == Some(true) {
+            || router_read == Some(true) || project_coordination_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind
@@ -1447,6 +1508,7 @@ impl SessionTransport for SqlSession {
                 && !ui_language_record
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)
+                && project_coordination_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload)
                 && !research_action_resume_record(self.owner, payload))
@@ -1688,6 +1750,56 @@ impl SessionTransport for SqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_coordination_reads_require_a_single_owned_record_partition() {
+        let digest = "a".repeat(64);
+        for namespace in [
+            &crate::contract::project_coordination()["taskProgress"]["namespace"],
+            crate::contract::project_shared_files_namespace(),
+        ] {
+            let request = |owner: u64, key: String| json!({
+                "namespace": namespace, "user_id": owner, "key": key
+            });
+            for (user, key, expected) in [
+                (7, format!("7:{digest}"), true),
+                (8, format!("7:{digest}"), false),
+                (7, format!("8:{digest}"), false),
+                (7, "7:".to_owned(), false),
+            ] {
+                let request = request(user, key);
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.get", request.as_object().unwrap()),
+                    Some(expected)
+                );
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.put", request.as_object().unwrap()),
+                    None
+                );
+            }
+        }
+        for namespace in [
+            &crate::contract::project_coordination()["taskProgress"]["historyNamespace"],
+            &crate::contract::project_coordination()["reporting"]["linkNamespace"],
+        ] {
+            let owned = format!("7:{digest}:");
+            for (prefix, cursor, tenant, expected) in [
+                (owned.clone(), format!("{owned}item"), "", true),
+                (owned.clone(), format!("8:{digest}:item"), "", false),
+                ("7:".into(), format!("{owned}item"), "", false),
+                (owned.clone(), format!("{owned}item"), "foreign", false),
+            ] {
+                let request = json!({
+                    "namespace": namespace, "user_id": 7, "prefix": prefix,
+                    "after_key": cursor, "tenant_id": tenant
+                });
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.list", request.as_object().unwrap()),
+                    Some(expected)
+                );
+            }
+        }
+    }
 
     #[test]
     fn project_mailbox_transport_admits_only_the_bound_owner_and_append_slots() {

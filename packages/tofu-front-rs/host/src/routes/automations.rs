@@ -25,7 +25,6 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
-use tofu_storage_client::automation_records::{is_valid_entity_id, owner_prefix};
 
 const ACTIONS_CONTRACT_JSON: &str =
     include_str!("../../../../../contracts/automation_actions_v1.json");
@@ -312,12 +311,26 @@ fn scope_from_principal(principal: Option<&AuthContext>) -> Option<Scope> {
     let owner_id = require_owner_id(principal)?;
     let tenant_str = tenant_id_str(principal);
     let tenant_opt = (!tenant_str.is_empty()).then_some(tenant_str.clone());
-    let prefix = owner_prefix(u64::try_from(owner_id).ok()?, &tenant_str);
+    let digest = sha256_hex(tenant_str.as_bytes());
+    let prefix = format!("{owner_id}:{}:", &digest[..32]);
     Some(Scope {
         owner_id,
         tenant_opt,
         prefix,
     })
+}
+
+fn is_valid_entity_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 160 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn is_valid_history_cursor(cursor: &str) -> bool {

@@ -23,16 +23,6 @@ const EXECUTION_IDENTITY: &str =
 const WORKER_JOB_LIFECYCLE: &str = include_str!("../../../contracts/worker_job_lifecycle_v1.json");
 const TOOL_RESULT_QUERY: &str = include_str!("../../../contracts/tool_result_query_v1.json");
 
-pub(crate) fn automation_namespaces() -> &'static Value {
-    static CONTRACT: OnceLock<Value> = OnceLock::new();
-    &CONTRACT.get_or_init(|| {
-        serde_json::from_str::<Value>(include_str!(
-            "../../../contracts/automation_storage_v1.schema.json"
-        ))
-        .expect("Automation storage contract")
-    })["x-namespaces"]
-}
-
 pub(crate) fn router_namespaces() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     &CONTRACT.get_or_init(|| {

@@ -933,10 +933,6 @@ impl SessionTransport for SqlSession {
                 ));
             }
         }
-        let automation_read = crate::automation_records::sqlite_read_scope(self.owner, operation, payload);
-        if automation_read == Some(false) {
-            return Ok(refusal("database_forbidden", "Automation read escaped the configured owner"));
-        }
         if matches!(operation, "turn.sync.changes" | "turn.sync.page" | "turn.sync.round_directory" | "turn.sync.snapshot")
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
@@ -1083,7 +1079,7 @@ impl SessionTransport for SqlSession {
         } else if scheduler_kind.is_some() {
             scheduler_kind
         } else if research_index || coordination_bindings || desktop_read == Some(true)
-            || automation_read == Some(true) || router_read == Some(true) {
+            || router_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind
@@ -1208,7 +1204,6 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && !(role_record && role_operation.is_some())
-                && automation_read != Some(true)
                 && router_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload))

@@ -69,23 +69,23 @@ fn sqlite_lists_owned_automation_projects_and_reads_their_details() {
     for (operation, payload) in [
         (
             "record.get",
-            json!({"namespace":namespace, "user_id":1, "key":foreign_key}),
+            json!({"namespace":namespace, "user_id":1, "automation_tenant":"", "key":foreign_key}),
         ),
         (
             "record.list",
-            json!({"namespace":namespace, "user_id":1, "prefix":prefix(2)}),
+            json!({"namespace":namespace, "user_id":1, "automation_tenant":"", "prefix":prefix(2)}),
         ),
         (
             "record.list",
-            json!({"namespace":namespace, "user_id":1, "prefix":prefix(1), "after_key":foreign_key}),
+            json!({"namespace":namespace, "user_id":1, "automation_tenant":"", "prefix":prefix(1), "after_key":foreign_key}),
         ),
         (
             "record.list",
-            json!({"namespace":namespace, "user_id":1, "prefix":prefix(1), "before_key":foreign_key}),
+            json!({"namespace":namespace, "user_id":1, "automation_tenant":"", "prefix":prefix(1), "before_key":foreign_key}),
         ),
         (
             "record.list",
-            json!({"namespace":namespace, "user_id":1, "prefix":prefix(1), "tenant_id":"foreign"}),
+            json!({"namespace":namespace, "user_id":1, "prefix":prefix(1), "automation_tenant":"foreign"}),
         ),
     ] {
         let error = storage

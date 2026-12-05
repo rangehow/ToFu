@@ -354,10 +354,8 @@ and unknown-write reconciliation. Owned time publication is installed; skills/Ag
 
 ## Authenticated management
 
-The Rust front host serves `/api/v4/automations`.
-The definitions and project reads use the same owner and tenant key partition on
-TofuDB and SQLite. The SQLite bridge admits exact owned keys, list prefixes,
-and forward cursors for these reads. The [management schema](../contracts/automation_management_v1.schema.json)
+`routes/api_v1/automations.py` is projected into `/api/v4/automations` by the
+shared release boundary. The [management schema](../contracts/automation_management_v1.schema.json)
 owns public requests/DTOs; generated browser types and `api/automations.ts`
 consume it. Closed credentials admit management and catalogue action scopes;
 read/manage/execute are checked before application work.

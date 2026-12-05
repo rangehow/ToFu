@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet};
 
 pub(crate) const MAX_REVIEW_REQUEST_BYTES: usize = 1_048_576;
 pub(crate) const MAX_REVIEW_RECORD_BYTES: usize = 8 * 1024 * 1024;
-const TURN_REVIEW_NAMESPACE: &str = "turn_review_v1";
+use tofu_contracts::acceptance_records::{self, TURN as TURN_REVIEW_NAMESPACE};
 const REVIEW_SOURCE_CONFIG_KEY: &str = "_reviewSource";
 
 const TURN_COMMAND_FIELDS: &[&str] = &[
@@ -52,16 +52,21 @@ pub(crate) fn canonical_digest(value: &Value) -> String {
     sha256_hex(compact.as_bytes())
 }
 
+pub(crate) struct ReviewRecordKey {
+    digest: String,
+    scope: Value,
+}
+
 pub(crate) fn review_record_key(
     owner: i64,
     tenant_id: Option<&str>,
     kind: &str,
     target: &Value,
-) -> String {
-    let tenant_val = tenant_id
-        .map(|t| Value::String(t.to_owned()))
-        .unwrap_or(Value::Null);
-    canonical_digest(&json!([owner, tenant_val, kind, target]))
+) -> ReviewRecordKey {
+    ReviewRecordKey {
+        digest: acceptance_records::key(owner as u64, tenant_id, kind, target, sha256_hex),
+        scope: json!({"kind":kind,"target":target,"tenant":tenant_id}),
+    }
 }
 
 pub(crate) fn is_valid_criterion_id(id: &str) -> bool {
@@ -107,14 +112,15 @@ pub(crate) fn command_has_fact_bindings(body: &Map<String, Value>) -> bool {
 pub(crate) async fn read_review_record(
     routes: &NativeRoutes,
     namespace: &'static str,
-    key: &str,
+    key: &ReviewRecordKey,
     owner: i64,
     tenant_id: Option<&str>,
 ) -> Result<(Map<String, Value>, i64), ReviewError> {
     let mut payload = Map::new();
     payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
-    payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    payload.insert("key".to_owned(), Value::String(key.digest.clone()));
     payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(acceptance_records::SCOPE.into(), key.scope.clone());
     let row = routes
         .query("record.get", payload)
         .await
@@ -144,7 +150,7 @@ pub(crate) async fn put_review_record(
     routes: &NativeRoutes,
     namespace: &'static str,
     operation_prefix: &str,
-    key: &str,
+    key: &ReviewRecordKey,
     owner: i64,
     tenant_id: Option<&str>,
     mut value: Map<String, Value>,
@@ -157,7 +163,7 @@ pub(crate) async fn put_review_record(
             .map(|t| Value::String(t.to_owned()))
             .unwrap_or(Value::Null),
     );
-    let commit = canonical_digest(&json!([key, revision, Value::Object(value.clone())]));
+    let commit = canonical_digest(&json!([key.digest, revision, Value::Object(value.clone())]));
     value.insert("_commitDigest".to_owned(), Value::String(commit.clone()));
     let encoded_len = serde_json::to_string(&Value::Object(value.clone()))
         .map(|s| s.len())
@@ -170,8 +176,9 @@ pub(crate) async fn put_review_record(
 
     let mut payload = Map::new();
     payload.insert("namespace".to_owned(), Value::String(namespace.to_owned()));
-    payload.insert("key".to_owned(), Value::String(key.to_owned()));
+    payload.insert("key".to_owned(), Value::String(key.digest.clone()));
     payload.insert("user_id".to_owned(), Value::from(owner));
+    payload.insert(acceptance_records::SCOPE.into(), key.scope.clone());
     payload.insert("value".to_owned(), Value::Object(value));
     payload.insert("expected_version".to_owned(), Value::from(revision));
     let cmd_id = format!("{operation_prefix}:{commit}");
@@ -561,6 +568,27 @@ async fn load_owned_artifact_meta(
         return Err(ReviewError::NotFound("not_found".to_owned()));
     }
     Ok(meta)
+}
+
+/// Requirement evidence never reads decisions, facts, or artifact output bodies.
+pub(crate) async fn read_turn_criteria(
+    routes: &NativeRoutes,
+    conversation: &str,
+    turn_id: &str,
+    owner: i64,
+    tenant: Option<&str>,
+) -> Result<Value, ReviewError> {
+    let turn = load_owned_ordinary_turn(routes, conversation, turn_id, owner).await?;
+    if turn.get("turnId").and_then(Value::as_str) != Some(turn_id)
+        || turn.get("conversationId").and_then(Value::as_str) != Some(conversation)
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    let record_turn_id = resolve_record_turn_id(routes, &turn, owner).await?;
+    let key = review_record_key(owner, tenant, "requirements", &json!([conversation, record_turn_id]));
+    let (requirements, revision) =
+        read_review_record(routes, TURN_REVIEW_NAMESPACE, &key, owner, tenant).await?;
+    Ok(project_criteria(&requirements, revision))
 }
 
 async fn build_turn_review_view(

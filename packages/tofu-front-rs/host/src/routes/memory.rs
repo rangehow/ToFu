@@ -7,9 +7,8 @@
 //! - `POST` `/api/v4/memory/merge`
 //! - `GET` / `HEAD` / `POST` `/api/v4/memory/actions/clear`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts`
-//! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact-only record &
-//!   owner decisions `confirm`/`correct`/`retract`; falls through if external
-//!   file/tool/artifact/criterion sources are cited)
+//! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact, artifact and
+//!   criterion sources, plus owner decisions `confirm`/`correct`/`retract`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts/consumers`
 //!
 //! Intentionally kept proxied to Python:
@@ -29,14 +28,17 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[path = "memory/working_fact_sources.rs"]
+mod working_fact_sources;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use working_fact_sources::QuotedSources;
 
-const WORKING_FACTS_NAMESPACE: &str = "working_facts_v1";
-const WORKING_FACT_CONSUMERS_NAMESPACE: &str = "working_fact_consumers_v1";
+use tofu_contracts::working_facts_records;
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
 const WORKING_FACT_CONSUMERS_COVERAGE: &str = "admitted_working_fact_context_since_enablement";
 const WORKING_FACT_CONSUMERS_SEMANTICS: &str =
@@ -262,34 +264,13 @@ pub(crate) async fn handle(
 // ── Working Facts (100% storage-backed) ───────────────────────────────
 
 fn working_facts_key(owner: i64, tenant: Option<&str>, conv_id: &str) -> String {
-    let tenant_val = tenant
-        .map(|s| Value::String(s.to_owned()))
-        .unwrap_or(Value::Null);
-    let tuple = Value::Array(vec![
-        Value::from(owner),
-        tenant_val,
-        Value::String(conv_id.to_owned()),
-    ]);
-    let canonical = serde_json::to_string(&tuple).unwrap_or_else(|_| "[]".to_owned());
-    sha256_hex(canonical.as_bytes())
+    working_facts_records::key(owner as u64, tenant, conv_id, sha256_hex)
 }
 
-fn project_fact_only_graph(facts_map: &Map<String, Value>) -> Option<Vec<Value>> {
-    // Reject cyclic or external-source active facts cleanly (proxy fallback
-    // handles live file/tool/artifact/criterion resolution in Python).
-    for fact in facts_map.values() {
-        let obj = fact.as_object()?;
-        let active = obj.get("active").and_then(Value::as_bool)?;
-        if active {
-            let sources = obj.get("sources").and_then(Value::as_array)?;
-            for source in sources {
-                if source.get("kind").and_then(Value::as_str) != Some("fact") {
-                    return None;
-                }
-            }
-        }
-    }
-
+fn project_fact_graph(
+    facts_map: &Map<String, Value>,
+    quoted: &QuotedSources,
+) -> Option<Vec<Value>> {
     // Acyclicity check mirroring `lib/memory/working_facts/service.py:_assert_acyclic`.
     let mut visited: HashSet<&str> = HashSet::new();
     let mut visiting: HashSet<&str> = HashSet::new();
@@ -335,6 +316,7 @@ fn project_fact_only_graph(facts_map: &Map<String, Value>) -> Option<Vec<Value>>
     fn project_one(
         id: &str,
         facts: &Map<String, Value>,
+        quoted: &QuotedSources,
         memo: &mut HashMap<String, Value>,
     ) -> Option<Value> {
         if let Some(cached) = memo.get(id) {
@@ -346,6 +328,15 @@ fn project_fact_only_graph(facts_map: &Map<String, Value>) -> Option<Vec<Value>>
         let mut reasons: BTreeSet<String> = BTreeSet::new();
         if active {
             for source in fact.get("sources")?.as_array()? {
+                let source_kind = source["kind"].as_str()?;
+                if source_kind != "fact" {
+                    let (state, reason) = quoted.state(source);
+                    states.push(state.to_owned());
+                    if !reason.is_empty() {
+                        reasons.insert(reason.to_owned());
+                    }
+                    continue;
+                }
                 let dep_id = source.get("id")?.as_str()?;
                 let Some(dep) = facts.get(dep_id).and_then(Value::as_object) else {
                     states.push("unavailable".to_owned());
@@ -357,7 +348,7 @@ fn project_fact_only_graph(facts_map: &Map<String, Value>) -> Option<Vec<Value>>
                     reasons.insert("dependency_version_changed".to_owned());
                     continue;
                 }
-                let dep_view = project_one(dep_id, facts, memo)?;
+                let dep_view = project_one(dep_id, facts, quoted, memo)?;
                 let dep_status = dep_view.get("status")?.as_str()?;
                 states.push(dep_status.to_owned());
                 if !matches!(dep_status, "observed" | "owner_asserted") {
@@ -366,19 +357,7 @@ fn project_fact_only_graph(facts_map: &Map<String, Value>) -> Option<Vec<Value>>
             }
         }
         let kind = fact.get("kind")?.as_str()?;
-        let status = if !active {
-            "withdrawn"
-        } else if states.iter().any(|s| s == "unavailable") {
-            "unavailable"
-        } else if states.iter().any(|s| s == "stale" || s == "withdrawn") {
-            "stale"
-        } else if kind == "derived" || states.iter().any(|s| s == "needs_review") {
-            "needs_review"
-        } else if kind == "observation" {
-            "observed"
-        } else {
-            "owner_asserted"
-        };
+        let status = tofu_memory::working_facts::derive_fact_status(active, kind, &states);
         let mut projected = fact.clone();
         projected.insert("status".to_owned(), Value::String(status.to_owned()));
         projected.insert(
@@ -396,7 +375,7 @@ fn project_fact_only_graph(facts_map: &Map<String, Value>) -> Option<Vec<Value>>
 
     let mut out = Vec::with_capacity(facts_map.len());
     for key in facts_map.keys() {
-        out.push(project_one(key, facts_map, &mut memo)?);
+        out.push(project_one(key, facts_map, quoted, &mut memo)?);
     }
     Some(out)
 }
@@ -433,9 +412,10 @@ async fn handle_read_working_facts(
     let mut rec_payload = Map::new();
     rec_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     rec_payload.insert("key".to_owned(), Value::String(key));
+    rec_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     rec_payload.insert("user_id".to_owned(), Value::from(owner_id));
 
     let row = match routes.query("record.get", rec_payload).await {
@@ -473,7 +453,11 @@ async fn handle_read_working_facts(
         .get("facts")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let projected_facts = project_fact_only_graph(facts_map)?;
+    let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, facts_map, &[]).await {
+        Ok(sources) => sources,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let projected_facts = project_fact_graph(facts_map, &quoted)?;
     let data = json!({
         "conversationId": conv_id,
         "facts": projected_facts,
@@ -494,23 +478,6 @@ fn canonical_digest(value: &Value) -> String {
 
 fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-fn has_only_fact_sources(facts_map: &Map<String, Value>) -> bool {
-    for fact in facts_map.values() {
-        let Some(obj) = fact.as_object() else {
-            return false;
-        };
-        let Some(sources) = obj.get("sources").and_then(Value::as_array) else {
-            return false;
-        };
-        for source in sources {
-            if source.get("kind").and_then(Value::as_str) != Some("fact") {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn is_acyclic_facts(facts_map: &Map<String, Value>) -> Result<(), &'static str> {
@@ -704,11 +671,18 @@ async fn handle_update_working_facts(
                 ));
             };
             let skind = sobj.get("kind").and_then(Value::as_str);
-            if matches!(
-                skind,
-                Some("artifact" | "criterion" | "file" | "tool_result")
-            ) {
-                // External witnesses require Python's SourceResolver.
+            if matches!(skind, Some("artifact" | "criterion")) {
+                if !working_fact_sources::valid_source(source) {
+                    return Some(v4_bad_request(
+                        method,
+                        "Invalid quoted working fact source",
+                        path,
+                        request_id,
+                    ));
+                }
+                continue;
+            }
+            if matches!(skind, Some("file" | "tool_result")) {
                 return None;
             }
             if skind != Some("fact") || sobj.len() != 3 {
@@ -830,9 +804,10 @@ async fn handle_update_working_facts(
     let mut get_payload = Map::new();
     get_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     get_payload.insert("key".to_owned(), Value::String(key.clone()));
+    get_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     get_payload.insert("user_id".to_owned(), Value::from(owner_id));
     let row = match routes.query("record.get", get_payload).await {
         Ok(val) => val,
@@ -861,27 +836,11 @@ async fn handle_update_working_facts(
         (value_obj.clone(), rev)
     };
 
-    // Fall through if the stored document has external-source facts or seals.
     let existing_facts = document
         .get("facts")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
-    if !has_only_fact_sources(&existing_facts) {
-        return None;
-    }
-    if document
-        .get("_fileSources")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-        || document
-            .get("_toolSources")
-            .and_then(Value::as_object)
-            .is_some_and(|m| !m.is_empty())
-    {
-        return None;
-    }
-
     if current_revision != expected_revision {
         return Some(v4_conflict(
             method,
@@ -894,6 +853,16 @@ async fn handle_update_working_facts(
     let subject_id = principal_subject_id(principal, owner_id);
     let now = now_millis();
     let mut facts_map = existing_facts;
+    let proposed = parsed
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let quoted =
+        match QuotedSources::load(routes, owner_id, tenant, conv_id, &facts_map, proposed).await {
+            Ok(sources) => sources,
+            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
 
     let target_id: String = if action == "record" {
         let supplied_id = parsed.get("id").and_then(Value::as_str);
@@ -933,7 +902,7 @@ async fn handle_update_working_facts(
             ));
         }
         // Project existing facts to evaluate fact-source bindings.
-        let projected_existing = project_fact_only_graph(&facts_map)?;
+        let projected_existing = project_fact_graph(&facts_map, &quoted)?;
         let projected_by_id: HashMap<String, Value> = projected_existing
             .into_iter()
             .filter_map(|v| {
@@ -944,6 +913,31 @@ async fn handle_update_working_facts(
         let sources = parsed.get("sources")?.as_array()?;
         let mut binding_states: Vec<(String, String)> = Vec::with_capacity(sources.len());
         for source in sources {
+            if matches!(source["kind"].as_str(), Some("artifact" | "criterion")) {
+                let (state, _) = quoted.state(source);
+                if state != "observed" {
+                    return Some(v4_conflict(
+                        method,
+                        "A source changed or is unavailable; acquire its current version",
+                        path,
+                        request_id,
+                    ));
+                }
+                let Some(quote) = quoted.quote(source) else {
+                    return Some(v4_bad_request(
+                        method,
+                        if source["kind"] == "criterion" {
+                            "A criterion source must quote its exact current text"
+                        } else {
+                            "Artifact quote was not found in the exact source version"
+                        },
+                        path,
+                        request_id,
+                    ));
+                };
+                binding_states.push((state.to_owned(), quote.to_owned()));
+                continue;
+            }
             let dep_id = source.get("id")?.as_str()?;
             let dep_ver = source.get("version")?;
             let Some(dep_raw) = facts_map.get(dep_id).and_then(Value::as_object) else {
@@ -1036,7 +1030,7 @@ async fn handle_update_working_facts(
             return Some(v4_not_found(method, "not_found", path, request_id));
         }
         if action == "confirm" {
-            let projected_before = project_fact_only_graph(&facts_map)?;
+            let projected_before = project_fact_graph(&facts_map, &quoted)?;
             let status_before = projected_before
                 .iter()
                 .find(|v| v.get("id").and_then(Value::as_str) == Some(identifier.as_str()))
@@ -1086,10 +1080,8 @@ async fn handle_update_working_facts(
     };
 
     document.insert("facts".to_owned(), Value::Object(facts_map.clone()));
-    document.insert("_fileSources".to_owned(), Value::Object(Map::new()));
-    if document.contains_key("_toolSources") {
-        document.insert("_toolSources".to_owned(), Value::Object(Map::new()));
-    }
+    tofu_memory::working_facts::prune_seals(&mut document, "file", "_fileSources");
+    tofu_memory::working_facts::prune_seals(&mut document, "tool_result", "_toolSources");
     document.insert("owner".to_owned(), Value::from(owner_id));
     document.insert(
         "tenant".to_owned(),
@@ -1126,9 +1118,10 @@ async fn handle_update_working_facts(
     let mut put_payload = Map::new();
     put_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     put_payload.insert("key".to_owned(), Value::String(key));
+    put_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     put_payload.insert("user_id".to_owned(), Value::from(owner_id));
     put_payload.insert("value".to_owned(), Value::Object(document));
     put_payload.insert(
@@ -1155,7 +1148,7 @@ async fn handle_update_working_facts(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
 
-    let projected_after = project_fact_only_graph(&facts_map)?;
+    let projected_after = project_fact_graph(&facts_map, &quoted)?;
     let selected: Vec<Value> = projected_after
         .into_iter()
         .filter(|v| v.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
@@ -1266,7 +1259,7 @@ async fn handle_read_working_fact_consumers(
     let mut list_payload = Map::new();
     list_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACT_CONSUMERS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::CONSUMERS.to_owned()),
     );
     list_payload.insert("prefix".to_owned(), Value::String(prefix.clone()));
     list_payload.insert(
@@ -1278,6 +1271,7 @@ async fn handle_read_working_fact_consumers(
         }),
     );
     list_payload.insert("limit".to_owned(), Value::from((page_size + 1) as i64));
+    list_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     list_payload.insert("user_id".to_owned(), Value::from(owner_id));
     let rows = match routes.query("record.list", list_payload).await {
         Ok(Value::Array(items)) => items,
@@ -1289,9 +1283,10 @@ async fn handle_read_working_fact_consumers(
     let mut facts_payload = Map::new();
     facts_payload.insert(
         "namespace".to_owned(),
-        Value::String(WORKING_FACTS_NAMESPACE.to_owned()),
+        Value::String(working_facts_records::FACTS.to_owned()),
     );
     facts_payload.insert("key".to_owned(), Value::String(scope_key));
+    facts_payload.insert(working_facts_records::CONVERSATION.into(), json!(conv_id));
     facts_payload.insert("user_id".to_owned(), Value::from(owner_id));
     let facts_row = match routes.query("record.get", facts_payload).await {
         Ok(val) => val,
@@ -1320,7 +1315,11 @@ async fn handle_read_working_fact_consumers(
             .get("facts")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
-        let projected = project_fact_only_graph(fmap)?;
+        let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, fmap, &[]).await {
+            Ok(sources) => sources,
+            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+        let projected = project_fact_graph(fmap, &quoted)?;
         let by_id: HashMap<String, Value> = projected
             .into_iter()
             .filter_map(|v| Some((v.get("id")?.as_str()?.to_owned(), v)))

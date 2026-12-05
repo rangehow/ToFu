@@ -4,6 +4,7 @@
 //! contract named in its header; edit the contract and regenerate, never the
 //! module. `wire` holds the hand-written serde helpers those modules share.
 
+pub mod acceptance_records;
 pub mod account_patch;
 pub mod account_read;
 pub mod automation_agent;
@@ -51,3 +52,4 @@ pub mod scheduler_run_history;
 pub mod timer_management;
 pub mod utc;
 pub mod wire;
+pub mod working_facts_records;

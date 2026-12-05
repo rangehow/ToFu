@@ -141,6 +141,65 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     Ok(())
 }
 
+pub(crate) fn authorize_working_facts(
+    session: &Session<'_>,
+    operation: &str,
+    payload: &Payload,
+) -> OpResult<()> {
+    use tofu_contracts::working_facts_records;
+    if !working_facts_records::owns(payload) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some((_, conversation)) = working_facts_records::sqlite_scope(
+        owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+    ) else {
+        return fail("database_forbidden", "Working facts record escaped its owner or conversation");
+    };
+    if session.fetch_one(
+        "SELECT 1 FROM storage_conversations WHERE id = ? AND user_id = ?",
+        &params![conversation, owner],
+    )?.is_none() {
+        return fail("database_not_found", "Working facts conversation is unavailable");
+    }
+    Ok(())
+}
+
+pub(crate) fn authorize_acceptance(
+    session: &Session<'_>,
+    operation: &str,
+    payload: &Payload,
+) -> OpResult<()> {
+    use tofu_contracts::acceptance_records::{self, Target};
+    if !acceptance_records::owns(payload) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some((_, target)) = acceptance_records::sqlite_scope(
+        owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+    ) else {
+        return fail("database_forbidden", "Review record escaped its owner or target");
+    };
+    let owned = match target {
+        Target::Artifact(artifact) => {
+            let lookup = json!({"artifact_id":artifact,"user_id":owner,"include_content":false});
+            let meta = crate::ops::artifacts::artifact_get(session, lookup.as_object().expect("artifact lookup"))?;
+            meta["id"] == artifact && meta["source"] != "response_asset"
+        }
+        Target::Turn { conversation, turn } => {
+            session.fetch_one(
+                "SELECT 1 FROM storage_conversation_turns WHERE user_id=? AND conversation_id=? \
+                 AND turn_id=? AND actor='assistant' AND lane_id='main'",
+                &params![owner, conversation, turn],
+            )?.is_some()
+        }
+    };
+    if !owned {
+        return fail("database_not_found", "Review target is unavailable");
+    }
+    Ok(())
+}
+
 pub fn record_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     use crate::ops::workflows::text_role;
     if eq_str(map_get(payload, "namespace"), "task_results") {

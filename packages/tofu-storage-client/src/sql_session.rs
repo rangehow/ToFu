@@ -1652,7 +1652,7 @@ impl SessionTransport for SqlSession {
             && payload.get("dispatch_principal").is_some_and(Value::is_object)
             && match payload.get("operation").and_then(Value::as_str) {
                 Some("regenerate") => true,
-                Some("continue") => payload.get("config")
+                Some("continue" | "checkpoint_resume") => payload.get("config")
                     .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
                     .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
                     .is_some_and(|scope| {

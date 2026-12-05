@@ -22,6 +22,7 @@ const CONVERSATION: &str = "coordinator-native-attempts";
 const MESSAGE: &str = "Continue with the checked project result.";
 const TOOL_RESULT: &str = "The owned project result was already recorded.";
 const EFFECT: &str = "coordinator-fixture-read";
+const UNPUBLISHED_DRAFT: &str = "Discard the unpublished Coordinator draft.";
 
 #[test]
 fn sqlite_bound_coordinator_continue() {
@@ -45,7 +46,20 @@ fn tofudb_bound_coordinator_regenerate() {
     verify_attempt(false, "regenerate");
 }
 
+#[test]
+fn sqlite_bound_coordinator_checkpoint_resume() {
+    verify_attempt(true, "checkpoint_resume");
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_bound_coordinator_checkpoint_resume() {
+    verify_attempt(false, "checkpoint_resume");
+}
+
 fn verify_attempt(sqlite: bool, operation: &str) {
+    let rewinding = operation == "checkpoint_resume";
+    let continuing = operation != "regenerate";
     let root = scratch("bound-coordinator-attempt");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -133,7 +147,7 @@ fn verify_attempt(sqlite: bool, operation: &str) {
     });
     let source = read_attempt(&client, 1, &identity.attempt_id, true).unwrap();
     assert_eq!(source["config"]["_coordinatorReportScope"], scope);
-    let revision = interrupt_with_checkpoint(&client, &identity);
+    let revision = interrupt_with_checkpoint(&client, &identity, rewinding);
     let metadata = client
         .query(
             "conversation.get",
@@ -188,7 +202,7 @@ fn verify_attempt(sqlite: bool, operation: &str) {
         "commandId":format!("coordinator-{operation}"),"operation":operation,
         "expectedProjectionRevision":revision,"config":{"model":MODEL},
     });
-    if operation == "continue" {
+    if continuing {
         body["resumeAnchor"] = json!({});
     }
     let post_attempt = |request: &Value| {
@@ -210,7 +224,7 @@ fn verify_attempt(sqlite: bool, operation: &str) {
     assert_ne!(next, identity.attempt_id);
     let successor = read_attempt(&client, 1, next, true).unwrap();
     assert_eq!(successor["config"]["_coordinatorReportScope"], scope);
-    if operation == "continue" {
+    if continuing {
         assert_eq!(
             successor["config"]["_resumeSource"]["attemptId"],
             identity.attempt_id
@@ -220,11 +234,21 @@ fn verify_attempt(sqlite: bool, operation: &str) {
             format!("ckpt-{}", identity.attempt_id)
         );
     }
+    if rewinding {
+        assert_eq!(
+            accepted["data"]["attempt"]["resumeAnchor"]["keptToolRounds"],
+            1
+        );
+        let projection = &accepted["data"]["turn"]["projection"];
+        assert_eq!(projection["content"], "");
+        assert_eq!(projection["toolRounds"][0]["toolCallId"], "retained");
+        assert_eq!(projection["rolledBack"][0]["content"], UNPUBLISHED_DRAFT);
+    }
     assert_eq!(
         json_response(&post_attempt(&body), 200)["data"]["attempt"]["attemptId"],
         next
     );
-    run_successor(&client, &root, provider, next, operation == "continue");
+    run_successor(&client, &root, provider, next, continuing);
     let final_turn = read_turn_record(&client, 1, CONVERSATION, &identity.turn_id).unwrap();
     assert_eq!(final_turn["currentAttemptId"], next);
     assert_eq!(final_turn["status"], "completed");
@@ -303,6 +327,9 @@ fn run_successor(
         .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
     let messages = request["messages"].as_array().unwrap();
+    assert!(!messages.iter().any(|message| message["content"]
+        .as_str()
+        .is_some_and(|content| content.contains(UNPUBLISHED_DRAFT))));
     assert!(messages
         .iter()
         .any(|message| message["role"] == "user" && message["content"] == MESSAGE));
@@ -328,6 +355,7 @@ fn run_successor(
 fn interrupt_with_checkpoint(
     client: &Arc<tofu_storage_client::StorageV2Client>,
     id: &StorageIdentity,
+    rewinding: bool,
 ) -> u64 {
     let now = || {
         std::time::SystemTime::now()
@@ -427,6 +455,28 @@ fn interrupt_with_checkpoint(
     )
     .unwrap();
     durable.save_checkpoint(&checkpoint).unwrap();
+    if rewinding {
+        let receipt = TurnUsageTotals::default().record_round(
+            2,
+            MODEL,
+            "R2",
+            &json!({"prompt_tokens":15,"completion_tokens":5}),
+        );
+        durable
+            .record_events(&[
+                emitter.emit("round_start", json!({"roundNum":2})).unwrap(),
+                emitter
+                    .emit("delta", json!({"content":UNPUBLISHED_DRAFT}))
+                    .unwrap(),
+                emitter.emit("round_usage", receipt).unwrap(),
+                emitter
+                    .emit("round_end", json!({"roundNum":2,"reason":"complete"}))
+                    .unwrap(),
+            ])
+            .unwrap();
+        let draft = durable.read_turn().unwrap();
+        assert_eq!(draft["projection"]["content"], UNPUBLISHED_DRAFT);
+    }
     assert!(
         !read_checkpoint_archive(client, 1, CONVERSATION, &archive_id)
             .unwrap()

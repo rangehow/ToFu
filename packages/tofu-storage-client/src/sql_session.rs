@@ -3,6 +3,7 @@
 
 mod automation;
 mod environments;
+mod trading;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -118,6 +119,7 @@ impl SessionConnector for SqlConnector {
             admin_user_read: false,
             admin_user_directory: false,
             admin_user_patch: false,
+            admin_user_key_mint: false,
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
@@ -207,6 +209,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] == 1;
         session.admin_user_patch = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
+        session.admin_user_key_mint = self.backend == "sqlite"
+            && health[tofu_db::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -281,6 +285,7 @@ struct SqlSession {
     admin_user_read: bool,
     admin_user_directory: bool,
     admin_user_patch: bool,
+    admin_user_key_mint: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
@@ -1088,7 +1093,10 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
-        use tofu_db::account_patch::{AccountPatch, ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD};
+        use tofu_db::account_patch::{
+            AccountPatch, AdminUserKeyMint, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
+            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
+        };
         let account_patch = if operation == ADMIN_USER_PATCH {
             if !self.admin_user_patch {
                 return Ok(refusal("database_unsupported", "SQL Sidecar administrator account patch is unavailable"));
@@ -1107,6 +1115,25 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
+        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT && payload.contains_key("actor") {
+            if !self.admin_user_key_mint {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator user key issuance is unavailable"));
+            }
+            if command_id.is_none() {
+                return Ok(refusal("database_protocol_error", "Administrator user key issuance requires a command receipt"));
+            }
+            let mint: AdminUserKeyMint = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(mint) => mint,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator user key request")),
+            };
+            if mint.sqlite_actor_owner() != Some(self.owner) {
+                return Ok(refusal("database_forbidden", "Administrator user key issuance escaped the configured SQLite scope"));
+            }
+            Some(mint)
+        } else {
+            None
+        };
+        let admin_account_command = account_patch.is_some() || admin_user_key_mint.is_some();
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
@@ -1361,12 +1388,14 @@ impl SessionTransport for SqlSession {
             _ => None,
         };
         if owned_credential_operation.is_some()
+            && admin_user_key_mint.is_none()
             && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
         }
         if operation == "credential.create"
+            && admin_user_key_mint.is_none()
             && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
                 || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
         {
@@ -1806,7 +1835,7 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_patch.is_some() || report_read_update || report_link_create || live_guidance.is_some() {
+            || admin_account_command || report_read_update || report_link_create || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
@@ -1902,6 +1931,12 @@ impl SessionTransport for SqlSession {
                 return Ok(refusal("database_forbidden", "Environment storage request escaped its configured scope"));
             }
         };
+        let kind = match trading::operation_kind(self.owner, operation, payload) {
+            Ok(trading) => trading.or(kind),
+            Err(()) => {
+                return Ok(refusal("database_forbidden", "Trading storage request escaped its configured owner"));
+            }
+        };
         let swarm_session_read = matches!(operation, "swarm.session.get" | "swarm.agents.page");
         let swarm_archive_read =
             operation == "record.get" && owned_swarm_run_result(self.owner, payload);
@@ -1986,7 +2021,7 @@ impl SessionTransport for SqlSession {
         }
         // This command already bound the credential owner to this connection.
         // Its separately signed account selectors belong to the target.
-        let unscoped_owner = account_patch.is_none()
+        let unscoped_owner = !admin_account_command
             && (payload
                 .get("owner_user_id")
                 .is_some_and(|id| id.as_u64() != Some(self.owner))
@@ -2131,7 +2166,7 @@ impl SessionTransport for SqlSession {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
         if !timer_watch && !conversation_watch && !swarm_watch && !wallet && !scoped_read
-            && account_patch.is_none() && !coordinator_report_publication
+            && !admin_account_command && !coordinator_report_publication
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -2148,16 +2183,23 @@ impl SessionTransport for SqlSession {
                 Sha256::digest(id.as_bytes())
             )
         });
-        if let (Some(patch), Some(receipt)) = (account_patch, receipt.as_deref()) {
+        let admin_proof = receipt.as_deref().and_then(|receipt| {
+            if let Some(patch) = account_patch {
+                Some((ADMIN_USER_PATCH_PROOF_FIELD, patch.sqlite_proof_message(receipt)))
+            } else {
+                admin_user_key_mint.map(|mint| {
+                    (ADMIN_USER_KEY_MINT_PROOF_FIELD, mint.sqlite_proof_message(receipt))
+                })
+            }
+        });
+        if let Some((field, message)) = admin_proof {
             use hmac::{Hmac, Mac};
-            use sha2::Sha256;
 
-            let message = patch.sqlite_proof_message(receipt)
-                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            let message = message.map_err(|error| TransportError::Protocol(error.to_string()))?;
             let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
                 .map_err(|error| TransportError::Protocol(error.to_string()))?;
             mac.update(&message);
-            body.insert(ADMIN_USER_PATCH_PROOF_FIELD.into(), Value::String(format!("{:x}", mac.finalize().into_bytes())));
+            body.insert(field.into(), Value::String(format!("{:x}", mac.finalize().into_bytes())));
         }
         let request_id = uuid::Uuid::new_v4().to_string();
         // One contiguous write carries the length prefix and body together.

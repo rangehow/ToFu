@@ -540,6 +540,17 @@ fn health_matches_generation(health: &Value, expected_fp: &str) -> bool {
     }
 }
 
+fn reload_fingerprint_for_manager<'a>(health: &'a Value, expected: &'a str) -> &'a str {
+    if health["protocolVersion"] == 1 && health["implementation"] == "rust" {
+        if let Some(legacy) = health["sourceFingerprint"].as_str().filter(|value| {
+            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+        }) {
+            return legacy;
+        }
+    }
+    expected
+}
+
 fn ensure_manager_ready(
     config: &CtlConfig,
     timeout_secs: f64,
@@ -548,6 +559,9 @@ fn ensure_manager_ready(
     let project = config.canonical_project();
     let project_text = project.to_string_lossy().into_owned();
     let expected_fp = fingerprint::supervisor_source_fingerprint(&project);
+    if expected_fp.is_empty() {
+        return Err(EnsureError::Unavailable("could not read the native manager source inputs".into()));
+    }
 
     if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
         if health_matches_generation(&health, &expected_fp) {
@@ -556,7 +570,7 @@ fn ensure_manager_ready(
         // Manager is running an older generation: trigger in-place reload and poll.
         let reload_body = json!({
             "projectPath": project_text,
-            "expectedFingerprint": expected_fp,
+            "expectedFingerprint": reload_fingerprint_for_manager(&health, &expected_fp),
             "source": config.source,
         });
         let reload_resp = http_client::post_json(

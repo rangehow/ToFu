@@ -303,14 +303,19 @@ pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if !eq_str(&projection, "full") && !eq_str(&projection, REQUEST_INSPECTOR_PROJECTION) {
         return protocol("Invalid event payload_projection");
     }
+    use tofu_contracts::conversation_task_read::{
+        NATIVE_EVENTS_SCOPE, NATIVE_ROUND_RECEIPTS_SCOPE, ROUND_RECEIPT_TYPES,
+    };
     let task_id = required_text_512(payload, "task_id")?;
-    if !may_read_attempt_events(
-        session,
-        payload,
-        &task_id,
-        tofu_contracts::conversation_task_read::NATIVE_EVENTS_SCOPE,
-        &["after_sequence", "limit"],
-    )? {
+    let (scope, page_fields): (&str, &[&str]) = if payload.contains_key(NATIVE_ROUND_RECEIPTS_SCOPE) {
+        if payload.get("types") != Some(&json!(ROUND_RECEIPT_TYPES)) {
+            return protocol("Native conversation Attempt round reads require exact receipt types");
+        }
+        (NATIVE_ROUND_RECEIPTS_SCOPE, &["after_sequence", "limit", "types"])
+    } else {
+        (NATIVE_EVENTS_SCOPE, &["after_sequence", "limit"])
+    };
+    if !may_read_attempt_events(session, payload, &task_id, scope, page_fields)? {
         return Ok(json!([]));
     }
     let after = integer(payload, "after_sequence", Some(-1), Some(-1), None)?;

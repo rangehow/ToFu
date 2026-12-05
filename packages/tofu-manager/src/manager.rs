@@ -53,7 +53,7 @@ const LOG_MAINTENANCE_SECONDS: f64 = 900.0;
 const CLEAN_WORKER_EXIT_REASONS: [&str; 4] = ["manual", "signal", "restart", "memory_recycle"];
 const RESTART_IN_PROGRESS: [&str; 3] = ["started", "retrying", "deferred"];
 const WORKER_BUDGET_STATUS_KEYS: [&str; 2] = ["TOFU_MAX_INFLIGHT_TASKS", "TOFU_AGENT_WORKERS"];
-const RESOURCE_BUDGET_POLICY_ENV: &str = "TOFU_RESOURCE_BUDGET_POLICY_VERSION";
+use resource_policy::RESOURCE_BUDGET_POLICY_ENV;
 const RESOURCE_BUDGET_AUTOMATIC_ENV: &str = "TOFU_RESOURCE_BUDGET_AUTOMATIC_DEFAULTS";
 const RETAINED_ENGINE_ENVIRONMENT: &str = "TOFU_STORAGE_RETAINED_ENGINE_SHA256";
 const SOURCE_CHANGED_BEFORE_BOOT: &str = "source_changed_before_boot";

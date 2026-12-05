@@ -58,6 +58,10 @@ fn usage() -> ! {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 2 && args[1] == "source-fingerprint" {
+        println!("{}", tofu_manager::fingerprint::installed_source_fingerprint());
+        return;
+    }
     if args.get(1).map(String::as_str) == Some("probe-library") {
         let Some(path) = args.get(2) else {
             eprintln!("usage: tofu-manager probe-library PATH");
@@ -126,7 +130,7 @@ fn main() {
         slog!(Info, "Received signal {signal} — shutting down supervisor.");
     }
     slog!(Info, "Supervisor stopped.");
-    if let Some(request) = server.reload_request() {
+    if let Some((request, image)) = server.pending_exec() {
         slog!(
             Warning,
             "Re-executing Supervisor for source generation {} (source={}).",
@@ -138,7 +142,8 @@ fn main() {
         );
         server.prepare_exec();
         use std::os::unix::process::CommandExt;
-        let error = std::process::Command::new(&server.executable)
+        let error = std::process::Command::new(&image)
+            .arg0(&server.executable)
             .args(&args[1..])
             .exec();
         slog!(Error, "re-exec failed: {error}");

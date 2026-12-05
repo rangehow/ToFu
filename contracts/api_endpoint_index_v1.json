@@ -12732,6 +12732,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/holdings",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained trading holdings and cash",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/replays/<run_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",

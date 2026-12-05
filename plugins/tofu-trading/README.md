@@ -30,6 +30,7 @@ come from the same configured storage authority and enter the run fingerprint.
 tofu-trading run STORAGE.json SCENARIO.json
 tofu-trading status STORAGE.json RUN_ID
 tofu-trading day STORAGE.json RUN_ID YYYY-MM-DD
+tofu-trading cancel STORAGE.json RUN_ID
 ```
 
 Use **交易** in the application header or open `/trading.html` to view a run.
@@ -39,8 +40,17 @@ status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
 
-Running the same scenario again resumes accepted work. The stored run identity
-binds the configuration, market bars, fees and decisions, so changed inputs
+Open **持仓** on the same page to read saved positions and available cash.
+`GET /api/v4/trading/holdings` projects the owner’s book records in purchase
+date order. The row IDs are decimal strings, and purchase prices are the
+recorded book amounts. The page loads the portfolio on demand.
+
+Running the same scenario again resumes accepted work. The cancel command acts
+on the current owner and run ID. Accepted days stay readable. Any unsettled day
+must still pass the checkpoint version fence before publication. A completed
+run keeps its terminal result.
+
+The stored run identity binds the configuration, market bars, fees and decisions, so changed inputs
 require a new run ID. See [simulation](docs/SIMULATION.md) and
 [performance metrics](docs/METRICS.md) for the accounting rules.
 

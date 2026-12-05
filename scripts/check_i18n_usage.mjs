@@ -13,6 +13,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readI18nCatalog } from './gen_i18n_contract.mjs';
+import { frontendI18nHtmlFiles, i18nDataAttributes as dataAttributePattern } from './i18n_html_templates.mjs';
 
 const require = createRequire(import.meta.url);
 const ts = require('typescript');
@@ -42,7 +43,6 @@ const copyCalls = new Set([
   'createDisclosureSummary', 'createTextNode', 'append', 'prepend', 'replaceChildren', 'before', 'after',
 ]);
 const letterPattern = /\p{L}/u;
-const dataAttributePattern = /data-i18n(?:-html|-placeholder|-title)?\s*=\s*["']([^"']+)["']/g;
 const sourceExtensions = new Set(['.ts', '.js']);
 
 function relativeToRepository(value) {
@@ -234,24 +234,6 @@ export function inspectLiteralCopy(filePath, source, problems) {
   visit(sourceFile);
 }
 
-async function optionalHtmlFiles() {
-  const files = [path.join(repositoryRoot, 'index.html'), path.join(repositoryRoot, 'static/admin.html')];
-  const htmlDirectories = [
-    path.join(repositoryRoot, 'static/settings_panels'),
-    path.join(repositoryRoot, 'frontend/src/application-shell/fragments'),
-  ];
-  for (const directory of htmlDirectories) {
-    try {
-      for (const name of await fs.readdir(directory)) {
-        if (name.endsWith('.html')) files.push(path.join(directory, name));
-      }
-    } catch (error) {
-      if (!error || error.code !== 'ENOENT') throw error;
-    }
-  }
-  return files.sort();
-}
-
 export async function checkI18nUsage() {
   const catalog = await readI18nCatalog();
   const definedKeys = new Set(catalog.keys);
@@ -269,7 +251,7 @@ export async function checkI18nUsage() {
     const filePath = path.join(repositoryRoot, relative);
     inspectLiteralCopy(filePath, await fs.readFile(filePath, 'utf8'), problems);
   }
-  for (const filePath of await optionalHtmlFiles()) {
+  for (const filePath of await frontendI18nHtmlFiles(repositoryRoot)) {
     try {
       inspectDataAttributes(
         filePath, await fs.readFile(filePath, 'utf8'), definedKeys, problems,

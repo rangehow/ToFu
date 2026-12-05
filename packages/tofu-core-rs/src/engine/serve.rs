@@ -1296,6 +1296,15 @@ impl DurableStore for ResidentDurableStore {
         Ok(combined)
     }
 
+    fn read_router_report_steer(
+        &self,
+        witness: &tofu_contracts::router_report_notice::SteerWitness,
+        command: &str,
+        preview: &str,
+    ) -> Result<Option<String>, StoreError> {
+        self.inner.read_router_report_steer(witness, command, preview)
+    }
+
     fn confirm_steers(&self, steers: &[Value]) -> Result<(), StoreError> {
         let delivered_ids: HashSet<&str> = steers
             .iter()

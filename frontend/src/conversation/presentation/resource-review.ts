@@ -1,14 +1,13 @@
 /** Read reviewed resource intents from Home tool results and delegated clicks. */
 import { toolEffectOutcome } from './tool-effect-presentation';
-import type { ResourceChangeRequest, ServiceAccessReviewRequest } from '../../features/devices/model';
+import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest } from '../../features/devices/model';
 
-export type ToolResourceReviewRequest = Extract<ResourceChangeRequest,
-  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }> | ServiceAccessReviewRequest;
+export type ToolResourceReviewRequest = CommandAccessPrerequisiteRequest | CommandAccessReviewRequest;
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'
   | 'tool.namedServiceShareApprovalRequired' | 'tool.namedServiceConsumerApprovalRequired';
-type ToolResourceReview = { request: ToolResourceReviewRequest; label: ReviewLabel };
+type ToolResourceReview = { request: CommandAccessPrerequisiteRequest; label: ReviewLabel };
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -32,7 +31,7 @@ function isNamedServiceAddress(value: unknown): value is string {
     && !['.', '..'].includes(value.slice('tofu://service/'.length));
 }
 
-function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
+function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null {
   if (!value || typeof value !== 'object') return null;
   const request = value as Record<string, unknown>;
   if (request.operation === 'enable_workspace_execution' && isWorkspaceBindingAddress(request.workspace)) {
@@ -62,7 +61,18 @@ function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
 
 export function parseToolResourceReviewRequest(encoded: string | undefined): ToolResourceReviewRequest | null {
   if (!encoded) return null;
-  try { return reviewRequest(JSON.parse(encoded)); } catch { return null; }
+  try {
+    const value = JSON.parse(encoded);
+    if (value?.operation === 'approve_command_access') {
+      if (!Array.isArray(value.changes) || value.changes.length < 2) return null;
+      const changes = value.changes.map(reviewRequest);
+      if (!changes.every((request: CommandAccessPrerequisiteRequest | null) => request !== null)) return null;
+      return { operation: 'approve_command_access', changes };
+    }
+    return reviewRequest(value);
+  } catch {
+    return null;
+  }
 }
 
 function networkReview(value: unknown): ToolResourceReview | null {

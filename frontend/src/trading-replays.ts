@@ -4,6 +4,7 @@ import './styles/application/42-trading-replays.css';
 import { readBrowserStorage } from './core/browser-storage';
 import { _applyI18n, ready, t } from './i18n';
 import { createPluginHost, type PluginHostV1 } from './plugins/ports';
+import { mountTradingHoldings } from './trading-holdings';
 
 const STATUS_LABEL = {
   running: 'projectCoordination.status.running',
@@ -12,6 +13,7 @@ const STATUS_LABEL = {
 } as const;
 
 export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void {
+  mountTradingHoldings(root, host);
   const form = root.querySelector<HTMLFormElement>('#tradingReplayQuery');
   const run = form?.querySelector<HTMLInputElement>('[name="run"]');
   const date = form?.querySelector<HTMLInputElement>('[name="date"]');

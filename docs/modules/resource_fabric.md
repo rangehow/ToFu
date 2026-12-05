@@ -1080,9 +1080,8 @@ each URL again outside the command plan.
 every distinct URL in `placement.services`. Missing page or paired-audience
 approvals appear in `execution.service_reviews`, one intent per exact URL.
 The response can include the workspace execution review alongside them.
-Ordinary chat shows the pending reviews together. The model can pass each
-intent to `resource_change`. The plan supplies `execution.run_command`
-after all prerequisites are satisfied. An unavailable provider, explicit
+Ordinary chat projects those prerequisites into a review action. The plan
+supplies `execution.run_command` after all prerequisites are satisfied. An unavailable provider, explicit
 denial, or failed toolchain check remains a refusal. Command admission and
 each read recheck current permissions before using a route.
 
@@ -1090,9 +1089,31 @@ When `run_command` is requested directly, the authenticated Home can send
 the same page reviews as a typed refusal before the command starts. Paired
 workspace commands and Home commands share the public route check. The Home
 service control returns these reviews before binding any command listeners.
-Ordinary chat opens the existing approval dialog from that refusal. The
-owner confirms each change before a later command attempt can use its route.
+Ordinary chat opens the existing approval dialog from that refusal.
 Plain refusal text and received command output carry no review authority.
+
+**Problem.** A task's workspace and network prerequisites could be known
+together while each required a separate review and configuration revision.
+
+**Decision.** A tool result with multiple verified access prerequisites offers
+one owner review. The review shows every work directory, exact page or
+service endpoint, and its requested audience. The draft route accepts
+`approve_command_access` with the prerequisite requests from planning or
+admission. It resolves them at one configuration revision. The owner must
+acknowledge any included grant that follows future delegated web providers.
+Confirmation runs each original grant check, then publishes the combined
+configuration through one replayable CAS. A failed check leaves every grant
+as it was. These drafts only grant command prerequisites. Ordinary chat
+offers them directly from the tool result.
+
+The paired-node regression checks three prerequisites with one draft record
+and one published configuration revision, including a lost apply receipt.
+Applying uses the existing pending configuration copy and command ID.
+
+**Alternatives considered.** Confirming separate drafts from one button could
+partially authorize a command after a late validation error. An atomic group
+can use the shared configuration authority because every included grant
+belongs to that authority.
 
 **Alternatives considered.** Asking the model to query each network target
 separately repeats placement and leaves earlier results tied to an older

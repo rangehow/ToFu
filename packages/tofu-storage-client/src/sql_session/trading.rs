@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 
 use crate::contract::{
     trading_key_in_owner_scope, trading_market_archive, trading_owner_prefix, trading_storage_manifest, TRADING_BATCH, TRADING_GET,
-    TRADING_LIST, TRADING_PUT,
+    TRADING_LIST, TRADING_MANIFEST_GET, TRADING_PUT,
 };
 
 pub(super) fn operation_kind(
@@ -28,6 +28,13 @@ pub(super) fn operation_kind(
     }
 
     match operation {
+        TRADING_MANIFEST_GET if payload.get("namespace") == trading_storage_manifest().get("namespace") => {
+            if payload.len() == 2 && payload.get("user_id").and_then(Value::as_u64) == Some(owner) {
+                Ok(Some("query"))
+            } else {
+                Err(())
+            }
+        }
         TRADING_GET => match payload.get("key").and_then(Value::as_str) {
             Some(key) if trading_key_in_owner_scope(owner, key) => Ok(Some("query")),
             _ => Err(()),

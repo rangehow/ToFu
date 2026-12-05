@@ -7461,5 +7461,13 @@
   "devicesPage.resources.homeCommandTcp": "TCP from Home commands",
   "devicesPage.resources.pairedTcp": "TCP from approved peers",
   "devicesPage.resources.onlineProviders": "Online providers · {n}",
-  "devicesPage.resources.chatAboutAddress": "Help me use the shared network resource {address}."
+  "devicesPage.resources.chatAboutAddress": "Help me use the shared network resource {address}.",
+  "trading.portfolio": "Holdings",
+  "trading.availableCash": "Available cash",
+  "trading.asset": "Asset",
+  "trading.shares": "Shares",
+  "trading.buyPrice": "Purchase price",
+  "trading.buyDate": "Purchase date",
+  "trading.note": "Note",
+  "trading.empty": "No holdings"
 }

@@ -2126,6 +2126,11 @@ fn compile_turn(
     }
     if admitted.operation.name == "turn.attempt.dispatch_worker" {
         let attempt_id = required_text(&payload, "attempt_id", 128)?.to_owned();
+        let automation_agent = payload
+            .get(tofu_contracts::automation_agent::QUEUE_FIELD)
+            .map(|value| serde_json::from_value(value.clone())
+                .map_err(|_| SemanticExecutionError::InvalidPayload))
+            .transpose()?;
         let project_assignment = payload.get("project_assignment").map(|_| {
             required_text(&payload, "project_assignment", 128).map(str::to_owned)
         }).transpose()?;
@@ -2142,14 +2147,17 @@ fn compile_turn(
             Some(Value::Bool(true)) if project_assignment.is_some() => true,
             _ => return Err(SemanticExecutionError::InvalidPayload),
         };
-        if project_assignment.is_some() && project_scope_change_id.is_some() {
+        if usize::from(automation_agent.is_some())
+            + usize::from(project_assignment.is_some())
+            + usize::from(project_scope_change_id.is_some()) > 1
+        {
             return Err(SemanticExecutionError::InvalidPayload);
         }
         let priority = optional_nonnegative_integer(&payload, "priority", 100)?;
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
         }
-        let now_ms = if project_assignment.is_some() || project_scope_change_id.is_some() {
+        let now_ms = if automation_agent.is_some() || project_assignment.is_some() || project_scope_change_id.is_some() {
             if payload.contains_key("now_ms") {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -2165,6 +2173,7 @@ fn compile_turn(
             steps: vec![TransactionIrStep::TurnAttemptDispatchWorker {
                 request: crate::turn::AttemptDispatchWorkerRequest {
                     attempt_id,
+                    automation_agent,
                     project_assignment,
                     cancel_staged_project_assignment,
                     project_scope_change_id,
@@ -2707,7 +2716,31 @@ fn compile_turn(
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
+            use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
+            let automation_agent: Option<QueueClaim> = payload.get(QUEUE_FIELD)
+                .map(|value| serde_json::from_value(value.clone()).map_err(|_| SemanticExecutionError::InvalidPayload))
+                .transpose()?;
+            let binding: Option<AttemptBinding> = config.get(ATTEMPT_FIELD)
+                .map(|value| serde_json::from_value(value.clone()).map_err(|_| SemanticExecutionError::InvalidPayload))
+                .transpose()?;
+            if automation_agent.is_some() != binding.is_some()
+                || binding.as_ref().is_some_and(|binding| !binding.matches_objective(
+                    input_projection.get("content").unwrap_or(&Value::Null),
+                    |bytes| format!("{:x}", Sha256::digest(bytes)),
+                ))
+                || (automation_agent.is_some() && (!dispatch_worker
+                    || project_birth.is_some() || input_actor != "virtual_user"
+                    || !payload.contains_key("dispatch_principal")))
+            {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let ids = binding.map(|binding| binding.attempt_ids(|bytes| format!("{:x}", Sha256::digest(bytes))));
             let dispatch_principal = payload.get("dispatch_principal").map(|raw| {
+                if automation_agent.is_some() {
+                    let principal = raw.as_object().ok_or(SemanticExecutionError::InvalidPayload)?;
+                    let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
+                    return Ok((raw.clone(), tenant_label));
+                }
                 if !dispatch_worker || project_birth.is_some() || input_actor != "human" {
                     return Err(SemanticExecutionError::InvalidPayload);
                 }
@@ -2719,6 +2752,7 @@ fn compile_turn(
             (
                 vec![TransactionIrStep::TurnCreatePair {
                     request: Box::new(crate::turn::CreatePairRequest {
+                        automation_agent,
                         require_new_conversation: match payload.get("require_new_conversation") {
                             None | Some(Value::Null) => false,
                             Some(Value::Bool(value)) => *value,
@@ -2767,10 +2801,10 @@ fn compile_turn(
                         reject_if_human_queued: payload
                             .get("reject_if_human_queued")
                             .is_some_and(|value| !is_python_falsy_json(value)),
-                        input_turn_id: Uuid::new_v4().to_string(),
-                        output_turn_id: Uuid::new_v4().to_string(),
+                        input_turn_id: ids.as_ref().map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.input_turn.clone()),
+                        output_turn_id: ids.as_ref().map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.output_turn.clone()),
                         input_attempt_id,
-                        output_attempt_id: Uuid::new_v4().to_string(),
+                        output_attempt_id: ids.map_or_else(|| Uuid::new_v4().to_string(), |ids| ids.attempt),
                         queue_binding,
                         created_at_ms: logical_now,
                         committed_at_ms: now_unix_ms,

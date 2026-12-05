@@ -1,0 +1,455 @@
+//! Execute a frozen Agent step through the ordinary resident Turn worker.
+
+use super::*;
+use crate::engine::context::estimate_messages_tokens;
+use crate::engine::ports::{ProviderRequest, StreamItem};
+use crate::engine::types::{Message, ProviderOutcome};
+use tofu_contracts::automation_agent::{
+    child_principal, new_conversation_id, AgentBudget, AttemptBinding, AttemptIds, QueueClaim,
+    ACTION, ATTEMPT_FIELD, BUDGET_FIELD, QUEUE_FIELD,
+};
+use tofu_contracts::conversation_dispatch::protected;
+use tofu_contracts::project_dispatch::result_revision;
+
+pub(super) fn active_step(run: &Value) -> Option<&str> {
+    run["snapshot"]["steps"]
+        .as_array()?
+        .iter()
+        .find_map(|step| {
+            let id = step["id"].as_str()?;
+            (step["action"] == ACTION
+                && matches!(
+                    run["steps"][id]["status"].as_str(),
+                    Some("dispatching" | "waiting_agent" | "reconciliation_required")
+                ))
+            .then_some(id)
+        })
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+pub(super) fn progress(
+    controller: &Run<'_>,
+    run: &Value,
+    step: &str,
+    cancel: &CancelToken,
+) -> Result<Option<Value>, String> {
+    let now = now_secs();
+    let expired = run["deadlineAt"]
+        .as_f64()
+        .is_some_and(|deadline| now >= deadline);
+    let withdrawn = expired || run["status"] == "cancelling" || cancel.is_cancelled();
+    if withdrawn && run["status"] != "cancelling" {
+        let reason = if expired {
+            "deadline_exceeded"
+        } else {
+            "worker_cancelled"
+        };
+        return request_cancel_op(&json!({"run":run,"reason":reason,"now":now}))
+            .map(Some)
+            .map_err(|error| error.message);
+    }
+    let state = &run["steps"][step];
+    let args = &state["arguments"];
+    let owner = controller.ctx.owner_user_id;
+    let effect = state["effectKey"]
+        .as_str()
+        .ok_or("Automation Agent effect identity missing")?;
+    let create = args["conversationPolicy"] == "new";
+    let conversation = if create {
+        new_conversation_id(&controller.key, effect, digest)
+    } else {
+        args["conversationId"]
+            .as_str()
+            .ok_or("Automation reuse requires a conversation")?
+            .into()
+    };
+    let binding = AttemptBinding::from_step(&controller.key, run, step, &conversation, digest)
+        .ok_or("Automation Agent binding is malformed")?;
+    let ids = binding.attempt_ids(digest);
+    let attempt_query = json!({
+        "user_id":owner,"attempt_id":ids.attempt,"include_execution_config":true,
+    });
+    let mut attempt = controller.query("turn.attempt.get", attempt_query.clone())?;
+    let change = |output: Value| {
+        if state["output"] == output {
+            return Ok(None);
+        }
+        record_output_op(&json!({
+            "run":run,"step_id":step,"fence":controller.fence,"now":now,"output":output,
+        }))
+        .map(Some)
+        .map_err(|error| error.message)
+    };
+    let fail = |code: &str, message: &str| {
+        record_failure_op(&json!({
+            "run":run,"step_id":step,"fence":controller.fence,"now":now,
+            "error":{"code":code,"message":message},
+        }))
+        .map(Some)
+        .map_err(|error| error.message)
+    };
+    if attempt.is_null() {
+        if withdrawn {
+            return fail(
+                "agent_cancelled_before_entry",
+                "The automation Agent was withdrawn before entry",
+            );
+        }
+        if !args["skillSnapshotId"].is_null() || !args["targetMcpIds"].is_null() {
+            return fail(
+                "agent_dependencies_unavailable",
+                "The requested skill snapshot or MCP binding has no native execution admission",
+            );
+        }
+        let conversation_state = if create {
+            Value::Null
+        } else {
+            let reply = controller.ctx.client.query(
+                "conversation.get",
+                json!({"user_id":owner,"conv_id":conversation,"derive_messages":false}).as_object(),
+                None,
+                None,
+            );
+            match reply {
+                Ok(reply) if !reply.is_null() => reply,
+                Ok(_) => {
+                    return fail(
+                        "agent_conversation_unavailable",
+                        "The selected conversation is unavailable",
+                    )
+                }
+                Err(error) if error.code == "database_not_found" => {
+                    return fail(
+                        "agent_conversation_unavailable",
+                        "The selected conversation is unavailable",
+                    );
+                }
+                Err(error) => return Err(error.message),
+            }
+        };
+        let settings = conversation_state
+            .get("settings")
+            .or_else(|| conversation_state["metadata"].get("settings"))
+            .and_then(Value::as_object);
+        if settings.is_some_and(|settings| protected(&conversation, settings))
+            || conversation_state["metadata"]
+                .as_object()
+                .is_some_and(|metadata| protected(&conversation, metadata))
+        {
+            return fail(
+                "agent_conversation_owned_elsewhere",
+                "The conversation requires its declared execution owner",
+            );
+        }
+        if !create && conversation_state["metadata"]["rev"].as_u64().is_none() {
+            return fail(
+                "agent_conversation_unavailable",
+                "The selected conversation has no verified revision",
+            );
+        }
+        let claim = QueueClaim {
+            worker_id: controller.claim.worker_id.clone(),
+            fencing_token: controller.claim.fencing_token,
+        };
+        let principal = child_principal(run, owner, controller.tenant)
+            .ok_or("Automation Agent principal is malformed")?;
+        let model = settings
+            .and_then(|settings| settings.get("model"))
+            .and_then(Value::as_str)
+            .filter(|model| !model.trim().is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                use tofu_core_utils::server_config::{default_conversation_model, read_saved};
+                default_conversation_model(&read_saved(&controller.ctx.data_root.join("config")))
+            });
+        if model.is_empty() {
+            return fail(
+                "agent_model_unavailable",
+                "The automation requires a configured conversation model",
+            );
+        }
+        let objective = args["objective"]
+            .as_str()
+            .ok_or("Automation Agent objective is missing")?;
+        let budget = match remaining_budget(controller, run) {
+            Ok(budget) if budget.tokens > 0 => budget,
+            _ => {
+                return fail(
+                    "agent_budget_unavailable",
+                    "The automation has no confirmed remaining token allowance",
+                )
+            }
+        };
+        let payload = json!({
+            "user_id":owner,"conversation_id":conversation,"command_id":ids.attempt,
+            "input_actor":"virtual_user","input_projection":{"role":"user","content":objective},
+            "require_new_conversation":create,"require_lane_idle":true,"reject_if_human_queued":true,
+            "expected_conversation_revision":conversation_state["metadata"]["rev"],
+            "conversation_defaults":{"allowCreate":create,"title":"Automation","settings":{"model":model}},
+            "dispatch_mode":"conversation_executor","dispatch_worker":true,"dispatch_principal":principal,
+            "config":{"model":model,"tools":[],"streamingToolExec":false,"autoTurnRetryMax":0,
+                (ATTEMPT_FIELD):binding,(BUDGET_FIELD):budget},
+            (QUEUE_FIELD):claim,
+        });
+        match controller
+            .ctx
+            .client
+            .command("turn.create_pair", payload.as_object(), None, None)
+        {
+            Ok(saved) if saved["aborted"] == true => {
+                return fail(
+                    "agent_conversation_stopped",
+                    "The conversation stopped before Agent entry",
+                );
+            }
+            Ok(saved) if saved["attempt"]["attemptId"] == ids.attempt => {}
+            Ok(_) => return Err("Automation Agent birth returned a different Attempt".into()),
+            Err(error)
+                if matches!(
+                    error.code.as_str(),
+                    "database_conflict"
+                        | "turn_in_progress"
+                        | "turn_lane_advanced"
+                        | "turn_superseded_by_human"
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(error) => return Err(error.message),
+        }
+        attempt = controller.query("turn.attempt.get", attempt_query)?;
+    }
+    observe_child(controller, &binding, &ids, &attempt, withdrawn)?.map_or(Ok(None), change)
+}
+
+fn remaining_budget(controller: &Run<'_>, run: &Value) -> Result<AgentBudget, String> {
+    let owner = controller.ctx.owner_user_id;
+    let mut tokens = run["snapshot"]["policy"]["maxModelTokens"]
+        .as_u64()
+        .ok_or("Automation model allowance is missing")?;
+    for step in run["snapshot"]["steps"]
+        .as_array()
+        .ok_or("Automation steps missing")?
+    {
+        let id = step["id"]
+            .as_str()
+            .ok_or("Automation step identity missing")?;
+        let state = &run["steps"][id];
+        if step["action"] != ACTION || state["status"] != "succeeded" {
+            continue;
+        }
+        let child = &state["output"];
+        let conversation = child["conversationId"]
+            .as_str()
+            .ok_or("Agent conversation missing")?;
+        let turn_id = child["turnId"].as_str().ok_or("Agent Turn missing")?;
+        let result = read_turn_record(&controller.ctx.client, owner, conversation, turn_id)
+            .map_err(|error| error.message)?;
+        if result["currentAttemptId"] != child["attemptId"] || result["status"] != "completed" {
+            return Err("Previous automation Agent usage is unavailable".into());
+        }
+        let used = result["settlement"]["usage"]["totalTokens"]
+            .as_u64()
+            .ok_or("Previous automation Agent usage is unavailable")?;
+        tokens = tokens.saturating_sub(used);
+    }
+    let deadline = run["deadlineAt"]
+        .as_f64()
+        .ok_or("Automation deadline is missing")?;
+    Ok(AgentBudget {
+        tokens,
+        deadline_ms: (deadline * 1000.0).floor() as u64,
+    })
+}
+
+pub(in crate::engine::serve) struct AgentProvider<'a> {
+    inner: &'a ResidentStreamingProvider,
+    budget: AgentBudget,
+    entered: AtomicBool,
+}
+
+impl<'a> AgentProvider<'a> {
+    pub(in crate::engine::serve) fn new(
+        inner: &'a ResidentStreamingProvider,
+        budget: AgentBudget,
+    ) -> Self {
+        Self {
+            inner,
+            budget,
+            entered: AtomicBool::new(false),
+        }
+    }
+}
+
+impl ProviderPort for AgentProvider<'_> {
+    fn stream(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+    ) -> ProviderOutcome {
+        let remaining = self.budget.deadline_ms.saturating_sub(now_unix_ms());
+        if request.round != 1 || self.entered.swap(true, Ordering::AcqRel) {
+            return ProviderOutcome::Internal {
+                detail: "The automation Agent has already entered its model exchange".into(),
+            };
+        }
+        if cancel.is_cancelled() || remaining == 0 {
+            return ProviderOutcome::Cancelled {
+                partial_text: String::new(),
+            };
+        }
+        if request
+            .messages
+            .iter()
+            .any(|message| !message.images.is_empty() || !message.videos.is_empty())
+        {
+            return ProviderOutcome::Internal {
+                detail: "The automation Agent requires a metered text conversation".into(),
+            };
+        }
+        let framing =
+            estimate_messages_tokens(&[Message::text(crate::engine::types::Role::User, "")]);
+        let input = request.messages.iter().fold(0u64, |total, message| {
+            let calls = message
+                .tool_calls
+                .iter()
+                .map(|call| call.id.len() + call.name.len() + call.arguments.len())
+                .sum::<usize>();
+            let characters = message.content.len()
+                + calls
+                + message.tool_call_id.as_ref().map_or(0, String::len);
+            total
+                .saturating_add(characters as u64)
+                .saturating_add(framing)
+        });
+        let output = self.budget.tokens.saturating_sub(input);
+        if output == 0 {
+            return ProviderOutcome::Internal {
+                detail: "The automation Agent input exceeds its token allowance".into(),
+            };
+        }
+        let result = thread::scope(|scope| {
+            let (done, wait) = std::sync::mpsc::channel::<()>();
+            let deadline = cancel.clone();
+            scope.spawn(move || {
+                if wait.recv_timeout(Duration::from_millis(remaining))
+                    == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                {
+                    deadline.cancel("automation_agent_deadline");
+                }
+            });
+            let result = self
+                .inner
+                .stream_metered_chat_with_cap(
+                    request,
+                    &mut |item| {
+                        if !matches!(item, StreamItem::ToolCall(_)) {
+                            on_item(item);
+                        }
+                    },
+                    cancel,
+                    output,
+                )
+                .0;
+            drop(done);
+            result
+        });
+        match &result {
+            ProviderOutcome::Completed {
+                usage, tool_calls, ..
+            } if !tool_calls.is_empty()
+                || usage["total_tokens"]
+                    .as_u64()
+                    .is_none_or(|used| used > self.budget.tokens) =>
+            {
+                ProviderOutcome::Internal {
+                    detail: "The automation Agent returned tools or unconfirmed token use".into(),
+                }
+            }
+            _ => result,
+        }
+    }
+}
+
+fn observe_child(
+    controller: &Run<'_>,
+    binding: &AttemptBinding,
+    ids: &AttemptIds,
+    attempt: &Value,
+    withdrawn: bool,
+) -> Result<Option<Value>, String> {
+    let owner = controller.ctx.owner_user_id;
+    let task = format!("conversation-attempt:{}", ids.attempt);
+    if attempt["attemptId"] != ids.attempt
+        || attempt["turnId"] != ids.output_turn
+        || attempt["conversationId"] != binding.conversation_id
+        || attempt["taskId"] != task
+        || attempt["config"][ATTEMPT_FIELD] != json!(binding)
+    {
+        return Err("Automation Agent Attempt differs from its durable binding".into());
+    }
+    let job = controller.query("worker_job.get", json!({"user_id":owner,"task_id":task}))?;
+    if job["taskId"] != task
+        || job["tenantId"] != controller.tenant
+        || job["payload"]["attemptId"] != ids.attempt
+        || job["payload"]["turnId"] != ids.output_turn
+        || job["payload"]["conversationId"] != binding.conversation_id
+    {
+        return Err("Automation Agent job differs from its accepted Attempt".into());
+    }
+    let mut result = json!({
+        "conversationId":binding.conversation_id,"turnId":ids.output_turn,
+        "attemptId":ids.attempt,"taskId":task,
+    });
+    let status = match attempt["status"].as_str() {
+        Some("completed") => {
+            let turn = read_turn_record(
+                &controller.ctx.client,
+                owner,
+                &binding.conversation_id,
+                &ids.output_turn,
+            )
+            .map_err(|error| error.message)?;
+            if turn["currentAttemptId"] != ids.attempt {
+                return Err("Automation Agent result no longer matches its Turn".into());
+            }
+            let revision =
+                result_revision(&turn).ok_or("Automation Agent result revision is missing")?;
+            result["resultRef"] = json!(format!("turn:{}:{revision}", ids.output_turn));
+            "done"
+        }
+        Some("failed") => "failed",
+        Some("cancelled" | "interrupted") if withdrawn => "cancelled",
+        Some("cancelled" | "interrupted") => "failed",
+        _ if job["status"] == "failed" => "failed",
+        _ if job["status"] == "cancelled" => "cancelled",
+        _ => {
+            if withdrawn && !worker_cancellation_requested(&job) {
+                let payload = json!({
+                    "user_id":owner,"task_id":task,"now_ms":now_unix_ms(),"reason":"automation_agent_withdrawn",
+                });
+                controller
+                    .ctx
+                    .client
+                    .command(
+                        "worker_job.request_cancel",
+                        payload.as_object(),
+                        Some(&format!("automation-agent-withdraw:{}", ids.attempt)),
+                        None,
+                    )
+                    .map_err(|error| error.message)?;
+            }
+            if attempt["status"] == "pending" {
+                "queued"
+            } else {
+                "running"
+            }
+        }
+    };
+    result["status"] = json!(status);
+    Ok(Some(result))
+}

@@ -223,8 +223,10 @@ non-budgeted discovery record whose five workflow stages and durable
 publication acknowledgement are already checkpointed. It reconstructs the
 terminal result and usage from the frozen artifacts, then updates the run and
 its list index together through storage CAS. A retry returns the same task
-identity with a deduplication receipt. Workflows with unfinished model-backed
-stages and budgeted discovery still require their native execution owner.
+identity with a deduplication receipt. This also recovers a legacy run still
+marked running when its publication checkpoint was saved before the terminal
+record write. Workflows with unfinished model-backed stages and budgeted
+discovery still require their native execution owner.
 
 When harvest, survey, ideation and evaluation are checkpointed, record resume
 can run the deterministic publication stage. Both storage authorities commit the

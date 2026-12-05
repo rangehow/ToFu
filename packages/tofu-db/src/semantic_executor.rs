@@ -4051,9 +4051,9 @@ fn research_resume_index(
     let expected_protocol = if budgeted && payload.contains_key("publication_pair") {
         tofu_contracts::research_discovery::publication_protocol()
     } else if payload.contains_key("publication_pair") {
-        "research-published-resume/v2"
+        tofu_contracts::research_discovery::legacy_publication_protocol()
     } else {
-        "research-published-resume/v1"
+        tofu_contracts::research_discovery::acknowledged_publication_protocol()
     };
     let created_at = record
         .get("created_at")
@@ -4667,7 +4667,7 @@ fn compile_record(
     }
     let command_effects = if admitted.operation.name == "record.put"
         && payload.get("expected_version").and_then(Value::as_str)
-            == Some("research-published-resume/v2")
+            == Some(tofu_contracts::research_discovery::legacy_publication_protocol())
     {
         let mut replay = payload.clone();
         let artifacts = canonical_json(

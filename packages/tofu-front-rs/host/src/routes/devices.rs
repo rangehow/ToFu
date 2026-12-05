@@ -68,7 +68,7 @@ const DEVICE_WAIT_PENDING_NAMESPACE: &str = "desktop.device_wait.pending.v1";
 const BRIDGE_SCOPE: &str = "agents:bridge";
 const TOKEN_PREFIX_DISPLAY_LEN: usize = 16;
 const LIVENESS_WINDOW_S: i64 = 15;
-const RECORD_LIST_LIMIT: i64 = 1000;
+use tofu_contracts::desktop_pairing::DESKTOP_RECORD_LIST_LIMIT as RECORD_LIST_LIMIT;
 const DEVICE_WAIT_PAGE_ROWS: usize = 32;
 const DIAG_LIST_LIMIT: usize = 20;
 const DIAG_MAX_CHARS: usize = 200_000;

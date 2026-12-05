@@ -1259,6 +1259,7 @@ fn timer_evaluation_job(
     transaction: &mut AuthorityTransaction,
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    cancelled: bool,
 ) -> io::Result<Job> {
     use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
 
@@ -1271,7 +1272,7 @@ fn timer_evaluation_job(
         || job.payload["timerId"] != timer
         || job.payload["pollCount"] != admission.poll_count
         || job.payload["payer"] != json!(&admission.payer)
-        || job.cancel_requested_at_ms > 0
+        || (job.cancel_requested_at_ms > 0) != cancelled
         || !live_claim_matches(
             database,
             &job,
@@ -1291,7 +1292,7 @@ pub(crate) fn admit_timer_evaluation(
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
 ) -> io::Result<bool> {
-    let mut job = timer_evaluation_job(database, transaction, timer, admission)?;
+    let mut job = timer_evaluation_job(database, transaction, timer, admission, false)?;
     if job.replay_cursor != 0 {
         return Ok(false);
     }
@@ -1306,7 +1307,17 @@ pub(crate) fn timer_evaluation_cursor(
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
 ) -> io::Result<u64> {
-    Ok(timer_evaluation_job(database, transaction, timer, admission)?.replay_cursor)
+    Ok(timer_evaluation_job(database, transaction, timer, admission, false)?.replay_cursor)
+}
+
+pub(crate) fn timer_model_transport_cursor(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    cancelled: bool,
+) -> io::Result<u64> {
+    Ok(timer_evaluation_job(database, transaction, timer, admission, cancelled)?.replay_cursor)
 }
 
 pub(crate) fn settle_timer_evaluation(
@@ -1317,7 +1328,7 @@ pub(crate) fn settle_timer_evaluation(
     result_ref: &str,
     now_ms: u64,
 ) -> io::Result<()> {
-    let job = timer_evaluation_job(database, transaction, timer, admission)?;
+    let job = timer_evaluation_job(database, transaction, timer, admission, false)?;
     let claim = &admission.worker_claim;
     if job.replay_cursor != claim.fencing_token {
         return Err(crate::semantic_executor::conflict_fence("Worker did not admit this timer evaluation"));
@@ -1822,6 +1833,9 @@ pub(crate) fn complete(
             || !crate::timer::cancelled_evaluation_frontier(database, transaction, timer, count)?
         {
             return stale();
+        }
+        if job.replay_cursor != 0 && job.payload["payer"]["price"].is_object() {
+            return Err(invalid_input("Priced timer cancellation requires its transport receipt"));
         }
         // Keep the worker's current fence until it acknowledges cancellation.
         // complete_job rechecks that fence, removes the lease and keeps the poll cursor.

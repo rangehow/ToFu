@@ -458,7 +458,13 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
 }
 
+#[path = "timer_transport.rs"]
+mod model_transport;
+
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(transport) = payload.get("model_transport") {
+        return model_transport::execute(session, payload, transport);
+    }
     if let Some(check) = payload.get("literal_check") {
         return timer_literal_check(session, payload, check);
     }

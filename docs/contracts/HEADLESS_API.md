@@ -177,7 +177,10 @@ through the canonical routing catalog. It resolves the bound credential,
 deployment headers and provider wire model before dispatch. SQLite supports
 standalone blocking requests with no conversation label when its sidecar
 advertises the checkpoint capability. Admission and terminal settlement each
-commit the owned task row and its event together. A completed task's Proof
+commit the owned task row and its event together. Blocking completions and
+blocking Agent calls require the provider's terminal completion evidence. An
+upstream success status with a missing completion reason or an error payload
+returns 502 and records a terminal task error. A completed task's Proof
 and event replay remain available to its owner after an API restart. With the
 SQLite streaming capability, the same standalone task journal also tracks an
 OpenAI provider stream. Its ordered deltas and terminal event remain replayable
@@ -841,8 +844,8 @@ material through the same configured `data_dir/config` directory as the HTTP
 model-routing owner. Static asset placement and the execution workspace do
 not select the key directory.
 
-SQLite supports standalone blocking text requests for explicitly free local
-inference. The structured model selection must resolve in the owner's catalog
+TofuDB and SQLite support standalone blocking text requests for explicitly free
+local inference. The structured model selection must resolve in the owner's catalog
 to a loopback connection with a local identity and explicit zero USD rates for
 input, output, cache reads, and cache writes. The request accepts text messages,
 optional generation settings, and an empty or absent tools array. The task uses
@@ -880,7 +883,10 @@ The response always carries `task_id` so callers can switch to
 `trajectory_format` + `trajectory` fields (no nested envelope).
 
 Set `"async": true` or send `Prefer: respond-async` to receive HTTP 202 with
-`Location` and `X-Tofu-Task-Id` instead of waiting for the terminal result.
+`Location` and `X-Tofu-Task-Id` instead of waiting for the terminal result. The
+asynchronous direct Agent uses the same terminal evidence as blocking requests.
+An accepted task records an error event if the provider responds without a
+terminal completion.
 SDK streaming uses that handle and reconnects to the existing task stream; it
 does not resubmit the agent request after a transport loss.
 

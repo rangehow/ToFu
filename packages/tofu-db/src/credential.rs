@@ -596,14 +596,39 @@ fn validated(
     if all.0.secret_hash != secret_hash {
         return Err(invalid_data("credential secret target differs"));
     }
-    if all.2.disabled
-        || all.2.revoked_at.is_some()
-        || all.2.expires_at.is_some_and(|expiry| expiry <= now)
-        || !account_active(database, transaction, &all.0)?
-    {
+    if !credential_is_active(database, transaction, &all.0, &all.2, now)? {
         return Ok(None);
     }
     Ok(Some(all))
+}
+
+fn credential_is_active(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    core: &Core,
+    state: &State,
+    now: f64,
+) -> io::Result<bool> {
+    Ok(!state.disabled
+        && state.revoked_at.is_none()
+        && state.expires_at.is_none_or(|expiry| expiry > now)
+        && account_active(database, transaction, core)?)
+}
+
+pub(crate) fn authorizes_admin_account_patch(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    owner_user_id: u64,
+    credential_id: &str,
+    now: f64,
+) -> io::Result<bool> {
+    let Some((core, settings, state)) = read_all(database, transaction, credential_id)? else {
+        return Ok(false);
+    };
+    Ok(core.owner_user_id == owner_user_id
+        && core.tenant_id.is_empty()
+        && settings.scopes.iter().any(|scope| scope == "admin")
+        && credential_is_active(database, transaction, &core, &state, now)?)
 }
 pub(crate) fn validate(
     database: &AuthorityDatabase,

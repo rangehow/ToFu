@@ -651,30 +651,21 @@ impl ApiStoragePort for MockApiStore {
                 records.insert((ns, key), (value, next_ver));
                 Ok(json!({"version": next_ver}))
             }
-            "tenant.user.set_role" => {
-                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
-                let role = payload
-                    .get("role")
-                    .and_then(Value::as_str)
-                    .unwrap_or("user");
+            tofu_contracts::account_patch::ADMIN_USER_PATCH => {
+                use tofu_contracts::account_patch::AccountPatch;
+                let patch: AccountPatch = serde_json::from_value(Value::Object(payload.clone())).unwrap();
+                assert!(patch.valid());
                 let mut users = self.tenant_users.lock().unwrap();
-                let Some(row) = users.get_mut(uid) else {
+                let Some(row) = users.get_mut(&patch.user_id) else {
                     return Ok(Value::Null);
                 };
-                row["role"] = Value::String(role.to_owned());
-                Ok(row.clone())
-            }
-            "tenant.user.set_status" => {
-                let uid = payload.get("user_id").and_then(Value::as_str).unwrap_or("");
-                let status = payload
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("active");
-                let mut users = self.tenant_users.lock().unwrap();
-                let Some(row) = users.get_mut(uid) else {
-                    return Ok(Value::Null);
-                };
-                row["status"] = Value::String(status.to_owned());
+                assert_eq!(row["owner_user_id"], patch.target_owner_user_id);
+                if let Some(role) = patch.role {
+                    row["role"] = Value::String(role);
+                }
+                if let Some(status) = patch.status {
+                    row["status"] = Value::String(status);
+                }
                 Ok(row.clone())
             }
             "credential.create" => {

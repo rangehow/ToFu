@@ -299,7 +299,7 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     if reserved_task_kinds().contains(&kind) {
         return fail("database_protocol_error", "Automation jobs require their atomic owner");
     }
-    if kind == tofu_contracts::integration_execution::JOB_KIND {
+    if kind == tofu_contracts::integration_execution::JOB_KIND || kind == tofu_contracts::assignment_publication::JOB_KIND {
         return fail("database_protocol_error", "Integration jobs require a checkpoint submission");
     }
     worker_job_enqueue_owned(session, payload)

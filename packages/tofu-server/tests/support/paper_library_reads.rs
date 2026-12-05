@@ -132,7 +132,8 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
         assert_eq!(refusal.code, "database_forbidden");
     }
 
-    let editable = format!("{LIBRARY}/editable-paper");
+    let editable_id = "纸".repeat(80);
+    let editable = format!("{LIBRARY}/{}", "%E7%BA%B8".repeat(80));
     let put =
         |body: Value| request_with_body(server.address, "PUT", &editable, None, &body.to_string());
     let view = || json_response(&get(server.address, &editable), 200)["data"]["paper"].clone();
@@ -143,7 +144,7 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
         })),
         200,
     );
-    assert_eq!(original["data"]["id"], "editable-paper");
+    assert_eq!(original["data"]["id"], editable_id);
     let saved = view();
     assert_eq!(saved["createdAt"], 42);
     assert_eq!(saved["parsedText"], "Retained text");
@@ -163,7 +164,7 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
             ),
             (
                 "paper.library.delete",
-                json!({"user_id":1,"id":"editable-paper","tenant_id":"foreign"}),
+                json!({"user_id":1,"id":editable_id,"tenant_id":"foreign"}),
             ),
         ] {
             let error = client

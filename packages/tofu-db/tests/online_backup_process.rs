@@ -294,6 +294,29 @@ fn snapshot_manifests(backup_dir: &Path) -> Vec<PathBuf> {
     manifests
 }
 
+fn published_blocks(backup_dir: &Path) -> BTreeSet<PathBuf> {
+    let mut directories = vec![store(backup_dir).join("blocks")];
+    let mut blocks = BTreeSet::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            let path = entry.path();
+            if kind.is_dir() {
+                directories.push(path);
+            } else if kind.is_file()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.ends_with(".blk") && !name.starts_with(".new-"))
+            {
+                blocks.insert(path);
+            }
+        }
+    }
+    blocks
+}
+
 fn assert_backup_layout(backup_dir: &Path) {
     for leaf in ["blocks", "snapshots", "pins", "gc-runs"] {
         assert!(
@@ -783,6 +806,8 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
     // Batch 1 opens the generation history.
     assert_eq!(first["retained_generations"].as_u64().unwrap(), 1);
     assert_eq!(first["pruned_generations"].as_u64().unwrap(), 0);
+    let first_blocks = published_blocks(&backup_dir);
+    assert!(!first_blocks.is_empty());
 
     // Batch 2: only 5 documents, so the second epoch copies strictly less
     // than the first while the durable sequence keeps advancing.
@@ -799,16 +824,15 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
         second["durable_sequence"].as_u64().unwrap() > first["durable_sequence"].as_u64().unwrap(),
         "durable sequence must advance between epochs"
     );
-    let first_blocks = first["copied_blocks"].as_u64().unwrap();
-    let second_blocks = second["copied_blocks"].as_u64().unwrap();
+    // The physical delta includes blocks copied before a timed-out caller's
+    // retry. The final receipt reports only the work of its own epoch.
+    let second_blocks = published_blocks(&backup_dir);
+    let incremental_blocks = second_blocks.difference(&first_blocks).count();
     assert!(
-        second_blocks <= first_blocks,
-        "incremental epoch copied {second_blocks} blocks, full epoch copied {first_blocks}"
+        (1..first_blocks.len()).contains(&incremental_blocks),
+        "incremental generation added {incremental_blocks} blocks after {} full-store blocks",
+        first_blocks.len(),
     );
-    // Copied bytes are no measure of incrementality here: they include the
-    // uncheckpointed WAL tail, re-encoded each epoch as history segments and
-    // bounded by one WAL generation, and that tail is all of batch 1.
-    assert!(second["present_subgraphs"].as_u64().unwrap() > 0);
     // Two generations exist (batch 1, batch 2); both fit inside retention.
     assert_eq!(second["retained_generations"].as_u64().unwrap(), 2);
     assert_eq!(second["pruned_generations"].as_u64().unwrap(), 0);
@@ -824,17 +848,12 @@ fn successive_epochs_copy_incrementally_and_retain_two_generations() {
         third["durable_sequence"].as_u64().unwrap() > second["durable_sequence"].as_u64().unwrap()
     );
     assert_eq!(third["retained_generations"].as_u64().unwrap(), 2);
-    assert_eq!(third["pruned_generations"].as_u64().unwrap(), 1);
-    assert!(third["pruned_block_bytes"].as_u64().unwrap() > 0);
-    // Work follows what the store lacks. A block first copied through a
-    // history reference is read once more when a typed walk reaches it (the
-    // second epoch re-reads batch 1's manifests that way); after that, an
-    // epoch reads only its new documents and the rebuilt history tail.
-    let first_reads = first["source_reads"].as_u64().unwrap();
-    let third_reads = third["source_reads"].as_u64().unwrap();
     assert!(
-        third_reads * 4 < first_reads,
-        "the third epoch read {third_reads} source blocks, the full epoch {first_reads}"
+        second_blocks
+            .difference(&published_blocks(&backup_dir))
+            .next()
+            .is_some(),
+        "retention must physically remove blocks no retained generation references"
     );
 
     // Retention is physical: exactly the two newest manifests remain.

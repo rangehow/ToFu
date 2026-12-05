@@ -1,15 +1,17 @@
-//! Explicit local command detachment and publication to the owner's saved conversation.
+//! Explicit local detachment and publication to the owner's saved conversation.
 
 use std::process::{Child, ExitStatus};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::json;
+use serde_json::{json, Value};
 use tofu_storage_client::{StorageBackend, StorageV2Client};
 use tofu_tasks_handlers::handlers::gateway_project::build_background_completion_envelope;
 
 use super::command::{CommandOutcome, CommandSpec};
+#[cfg(target_os = "linux")]
+use super::command_background_records::Record;
 use super::command_services::CommandServiceLease;
 use super::ProductionToolPort;
 use crate::engine::cancel::CancelToken;
@@ -29,6 +31,8 @@ pub(super) fn missing_destination() -> ToolRun {
 pub(super) struct Delivery {
     storage: Arc<StorageV2Client>,
     conversation: String,
+    #[cfg(target_os = "linux")]
+    data_root: std::path::PathBuf,
 }
 
 impl Delivery {
@@ -36,7 +40,7 @@ impl Delivery {
         if cancel.is_cancelled() {
             return Err(ToolRun::Cancelled { entered: false });
         }
-        if !port.command_background
+        if port.command_background_root.is_none()
             || port.conversation_id.is_empty()
             || !port.registry.as_ref().is_some_and(|registry| {
                 registry.owns_active_conversation(
@@ -76,6 +80,74 @@ impl Delivery {
         Ok(Self {
             storage: Arc::clone(storage),
             conversation: port.conversation_id.clone(),
+            #[cfg(target_os = "linux")]
+            data_root: port.command_background_root.as_ref().expect("admitted root").clone(),
+        })
+    }
+
+    pub(super) fn prepare(self, command: &str) -> std::io::Result<Prepared> {
+        let command_id = format!("bg_{}", crate::round::random_hex(6));
+        #[cfg(target_os = "linux")]
+        let (record, shell) = {
+            let record = Record::create(
+                &self.data_root, &self.storage, &self.conversation, &command_id, command,
+            )?;
+            let shell = record.shell()?;
+            (record, shell)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let shell = command.to_owned();
+        Ok(Prepared {
+            delivery: self,
+            command_id,
+            shell,
+            #[cfg(target_os = "linux")]
+            record,
+        })
+    }
+}
+
+pub(super) struct Prepared {
+    delivery: Delivery,
+    command_id: String,
+    shell: String,
+    #[cfg(target_os = "linux")]
+    record: Record,
+}
+
+impl Prepared {
+    pub(super) fn shell(&self) -> &str {
+        &self.shell
+    }
+
+    pub(super) fn uses_launch_gate(&self) -> bool {
+        cfg!(target_os = "linux")
+    }
+
+    fn release(self, child: &mut Child, spec: &CommandSpec) -> std::io::Result<Completion> {
+        #[cfg(target_os = "linux")]
+        let record = {
+            use std::io::Write;
+            let mut gate = child.stdin.take()
+                .ok_or_else(|| std::io::Error::other("background command launch gate is unavailable"))?;
+            let mut record = self.record;
+            record.arm(child.id())?;
+            if let Err(error) = gate.write_all(b"start\n") {
+                record.discard();
+                return Err(error);
+            }
+            record
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = child;
+        Ok(Completion {
+            delivery: self.delivery,
+            command_id: self.command_id,
+            #[cfg(not(target_os = "linux"))]
+            command: spec.command.clone(),
+            deadline: spec.timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
+            #[cfg(target_os = "linux")]
+            record,
         })
     }
 
@@ -89,9 +161,10 @@ impl Delivery {
         services: Option<CommandServiceLease>,
     ) -> CommandOutcome {
         let pid = child.id();
-        let command_id = format!("bg_{}", crate::round::random_hex(6));
-        let conversation = self.conversation.clone();
+        let command_id = self.command_id.clone();
+        let conversation = self.delivery.conversation.clone();
         let mut child = Some(child);
+        let mut launch_error = None;
         let accepted = !cancel.is_cancelled()
             && spec.registry.as_ref().is_some_and(|registry| {
                 registry.register_direct_background_command(
@@ -99,10 +172,17 @@ impl Delivery {
                     &spec.task_id,
                     &conversation,
                     || {
-                        BackgroundCommandHandle::spawn_tracker_with_completion(
+                        let completion = match self.release(child.as_mut().expect("untracked child"), spec) {
+                            Ok(completion) => completion,
+                            Err(error) => {
+                                launch_error = Some(error);
+                                return None;
+                            }
+                        };
+                        Some(BackgroundCommandHandle::spawn_tracker_with_completion(
                             spec.owner_user_id,
                             spec.task_id.clone(),
-                            self.conversation.clone(),
+                            conversation.clone(),
                             command_id.clone(),
                             spec.command.clone(),
                             pid,
@@ -110,15 +190,8 @@ impl Delivery {
                             stdout,
                             stderr,
                             services,
-                            Some(Completion {
-                                delivery: self,
-                                command_id: command_id.clone(),
-                                command: spec.command.clone(),
-                                deadline: spec
-                                    .timeout
-                                    .and_then(|timeout| Instant::now().checked_add(timeout)),
-                            }),
-                        )
+                            Some(completion),
+                        ))
                     },
                 )
             });
@@ -129,12 +202,16 @@ impl Delivery {
             exit_code: None,
             signal: None,
             timed_out: false,
-            cancelled: !accepted,
+            cancelled: !accepted && launch_error.is_none(),
             backgrounded: accepted,
             background_command_id: accepted.then_some(command_id),
-            error_kind: (!accepted).then(|| "cancelled".into()),
+            error_kind: (!accepted).then(|| if launch_error.is_some() {
+                "background_launch_failed".into()
+            } else {
+                "cancelled".into()
+            }),
             stdout: String::new(),
-            stderr: String::new(),
+            stderr: launch_error.map(|error| format!("Error starting durable background command: {error}")).unwrap_or_default(),
             pid: Some(pid),
         }
     }
@@ -143,8 +220,11 @@ impl Delivery {
 pub(in crate::engine) struct Completion {
     delivery: Delivery,
     command_id: String,
+    #[cfg(not(target_os = "linux"))]
     command: String,
     deadline: Option<Instant>,
+    #[cfg(target_os = "linux")]
+    record: Record,
 }
 
 impl Completion {
@@ -162,18 +242,21 @@ impl Completion {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::engine) fn publish(
-        self,
-        status: Option<ExitStatus>,
-        timed_out: bool,
-        stdout: String,
-        stderr: String,
+        self, status: Option<ExitStatus>, timed_out: bool, _stdout: String, _stderr: String,
+    ) {
+        if let Err(error) = self.record.publish(&self.delivery.storage, status, timed_out) {
+            eprintln!("background command {} completion publication failed ({error})", self.command_id);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub(in crate::engine) fn publish(
+        self, status: Option<ExitStatus>, timed_out: bool, stdout: String, stderr: String,
     ) {
         let Some(status) = status else {
-            eprintln!(
-                "background command {} could not establish a subprocess exit",
-                self.command_id
-            );
+            eprintln!("background command {} could not establish a subprocess exit", self.command_id);
             return;
         };
         #[cfg(unix)]
@@ -183,13 +266,8 @@ impl Completion {
         };
         #[cfg(not(unix))]
         let signal = None;
-        let exit_code = status.code();
-        let mut status_fields = json!({"timedOut":timed_out});
-        if let Some(code) = exit_code {
-            status_fields["exitCode"] = json!(code);
-        }
-        let result = CommandOutcome {
-            exit_code,
+        let outcome = CommandOutcome {
+            exit_code: status.code(),
             signal,
             timed_out,
             cancelled: false,
@@ -199,42 +277,52 @@ impl Completion {
             stdout,
             stderr,
             pid: None,
-        }
-        .format_tool_output(&self.command);
-        let envelope = build_background_completion_envelope(
-            &self.command_id,
-            &self.command,
-            &result,
-            &status_fields,
+        };
+        let payload = receipt_payload(
+            self.delivery.storage.owner_id(), &self.delivery.conversation, &self.command_id,
+            &self.command, &outcome, crate::engine::resident::now_unix_ms(),
         );
-        let timestamp = crate::engine::resident::now_unix_ms();
-        let payload = json!({
-            "conv_id": self.delivery.conversation,
-            "user_id": self.delivery.storage.owner_id(),
-            "queue_id": format!("background:{}", self.command_id),
-            "kind": "background_receipt",
-            "priority": 80,
-            "message": {
-                "text": envelope["payload"],
-                "_backgroundCommand": self.command_id,
-                "_backgroundCommandCompletion": envelope["record"],
-                "timestamp": timestamp,
-            },
-            "config": {},
-            "created_at_ms": timestamp,
-        });
-        let id = payload["queue_id"].as_str();
-        if let Err(error) =
-            self.delivery
-                .storage
-                .command("queue.enqueue", payload.as_object(), id, None)
-        {
-            eprintln!(
-                "background command {} completion publication failed ({})",
-                self.command_id, error.code
-            );
+        if let Err(error) = publish_receipt(&self.delivery.storage, &payload) {
+            eprintln!("background command {} completion publication failed ({})", self.command_id, error.code);
         }
     }
+}
+
+pub(super) fn receipt_payload(
+    owner_user_id: u64,
+    conversation: &str,
+    command_id: &str,
+    command: &str,
+    outcome: &CommandOutcome,
+    timestamp: u64,
+) -> Value {
+    let mut status_fields = json!({"timedOut":outcome.timed_out});
+    if let Some(code) = outcome.exit_code {
+        status_fields["exitCode"] = json!(code);
+    }
+    let result = outcome.format_tool_output(command);
+    let envelope = build_background_completion_envelope(command_id, command, &result, &status_fields);
+    json!({
+        "conv_id": conversation,
+        "user_id": owner_user_id,
+        "queue_id": format!("background:{command_id}"),
+        "kind": "background_receipt",
+        "priority": 80,
+        "message": {
+            "text": envelope["payload"],
+            "_backgroundCommand": command_id,
+            "_backgroundCommandCompletion": envelope["record"],
+            "timestamp": timestamp,
+        },
+        "config": {},
+        "created_at_ms": timestamp,
+    })
+}
+
+pub(super) fn publish_receipt(
+    storage: &StorageV2Client, payload: &Value,
+) -> tofu_storage_client::StorageResult<Value> {
+    storage.command("queue.enqueue", payload.as_object(), payload["queue_id"].as_str(), None)
 }
 
 fn terminate(child: &mut Child) -> std::io::Result<ExitStatus> {

@@ -64,12 +64,19 @@ fn process_stat(raw: &str) -> io::Result<(&str, u64, u64)> {
 }
 
 pub fn capture() -> Option<Value> {
+    capture_pid(std::process::id())
+}
+
+/// Capture a local child identity before releasing its execution gate.
+pub fn capture_pid(pid: u32) -> Option<Value> {
     #[cfg(target_os = "linux")]
     {
-        let (boot, namespace) = kernel_scope().ok()?;
-        let raw = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let pid = raw.split_whitespace().next()?.parse::<u32>().ok()?;
         if pid == 0 {
+            return None;
+        }
+        let (boot, namespace) = kernel_scope().ok()?;
+        let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        if raw.split_whitespace().next()?.parse::<u32>().ok()? != pid {
             return None;
         }
         let (_, _, start) = process_stat(&raw).ok()?;
@@ -78,6 +85,7 @@ pub fn capture() -> Option<Value> {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = pid;
         None
     }
 }

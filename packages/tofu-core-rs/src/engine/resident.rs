@@ -864,7 +864,7 @@ impl ActiveTurnRegistry {
 
     pub(super) fn register_direct_background_command(
         &self, owner: u64, task: &str, conversation: &str,
-        launch_tracker: impl FnOnce() -> Arc<BackgroundCommandHandle>,
+        launch_tracker: impl FnOnce() -> Option<Arc<BackgroundCommandHandle>>,
     ) -> bool {
         let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         if !turns.get(task).is_some_and(|turn| {
@@ -873,7 +873,8 @@ impl ActiveTurnRegistry {
         }) {
             return false;
         }
-        self.register_background_command(launch_tracker());
+        let Some(handle) = launch_tracker() else { return false };
+        self.register_background_command(handle);
         true
     }
 

@@ -65,8 +65,7 @@ When the article leads to relevant publisher pages with weak link labels,
 search can read the best matching publisher page and discover links in its
 paragraphs or list items. Destination origin and query scope are checked
 again. The receipt identifies the source URL and the link's surrounding
-statement. When a passage addresses every query term, the result retains links
-from such passages. A single publisher page read can connect a named person,
+statement. The result retains links from passages that cover the most query terms. A single publisher page read can connect a named person,
 project or organization to its official document.
 
 A scoped EUR-Lex query about one numbered act and its legal text

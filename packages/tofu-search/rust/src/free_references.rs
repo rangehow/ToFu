@@ -195,7 +195,7 @@ pub(crate) fn publisher_navigation_rows(
     let dom = parse(html);
     let root = dom.find_named(ROOT, "main").unwrap_or(ROOT);
     let terms = crate::lexical::subject_terms(query);
-    let mut has_complete_passage = false;
+    let mut best_passage_coverage = 0;
     let mut rows = Vec::new();
     for link in dom.find_all_named(root, "a") {
         if dom.has_ancestor_named(link, &["nav", "header", "footer", "aside"]) {
@@ -228,10 +228,10 @@ pub(crate) fn publisher_navigation_rows(
                 let passage = dom.get_text(node, " ", true);
                 if !passage.is_empty() {
                     let passage_terms = crate::lexical::tokenize(&passage).into_iter().collect();
-                    let complete = terms.is_subset(&passage_terms);
-                    has_complete_passage |= complete;
+                    let coverage = terms.intersection(&passage_terms).count();
+                    best_passage_coverage = best_passage_coverage.max(coverage);
                     rows.push((
-                        complete,
+                        coverage,
                         score,
                         EngineRow {
                             title,
@@ -250,7 +250,7 @@ pub(crate) fn publisher_navigation_rows(
     rows.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut seen = std::collections::HashSet::new();
     rows.into_iter()
-        .filter(|(complete, _, _)| *complete || !has_complete_passage)
+        .filter(|(coverage, _, _)| *coverage == best_passage_coverage)
         .map(|(_, _, row)| row)
         .filter(|row| seen.insert(row.url.clone()))
         .take(limit)
@@ -437,7 +437,7 @@ mod tests {
 
     #[test]
     fn discovers_a_related_original_page_through_a_scoped_publisher_paragraph() {
-        let query = "Aurora II Riley Nestor site:observatory.example";
+        let query = "Aurora II Riley Nestor crew site:observatory.example";
         let plan = plan_query(query, "en");
         let html = r##"<main>
             <nav><p><a href="/missions/spam">Aurora II Riley Nestor</a></p></nav>

@@ -3120,6 +3120,23 @@ project Coordinator: an idle one gets a notice Turn whose executor starts, a
 busy one a durable steer that its next round boundary hands to the model
 (liveness evidence 2026-11-10).
 
+#### Native Coordinator board writes
+
+The bound resident's `update_task_progress` reads the current board, applies
+exact-title changes, and requires a complete observed board before replacement.
+The selected native authority verifies the owned main Attempt, live Worker
+lease, binding revision and head version inside the same transaction. It writes
+the board and task history together, including the previous binding's last
+committed history delta if a rebind replaces the head. A repeated command
+receipt and a verified no-op create no new board revision.
+
+The Rust writer keeps previously recorded commitments. Creating or rescheduling
+an open deadline requires the deadline wake owner, and a new assignment blocker
+requires the assignment evidence reader. A retained board without indexed task
+identities stays readable and awaits transcript-based history restoration before
+editing. Coordinator `todo_write` and the tool-round checklist projection still
+use their existing Rust runtime paths.
+
 ### Task history (owner request 2026-11-11)
 
 Problem: every board write replaces the board, so a task a later board omits

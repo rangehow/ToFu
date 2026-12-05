@@ -37,6 +37,7 @@ pub mod orchestration_role_chain;
 pub mod orchestration_subflow;
 pub mod pending_guidance;
 pub mod project_dispatch;
+pub mod coordinator_board;
 pub mod coordinator_report;
 pub mod coordinator_report_files;
 pub mod project_file_completion;

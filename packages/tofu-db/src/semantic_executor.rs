@@ -4123,6 +4123,26 @@ fn compile_record(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
+    if payload.contains_key(tofu_contracts::coordinator_board::WRITE) {
+        if admitted.operation.name != "record.put" {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+        let write = tofu_contracts::coordinator_board::from_payload(&payload, |input| {
+            format!("{:x}", Sha256::digest(input.as_bytes()))
+        }).ok_or(SemanticExecutionError::InvalidPayload)?;
+        if write.scope.owner != admitted.request.owner_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
+        return Ok(TransactionIr {
+            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            owner_user_id: write.scope.owner,
+            operation: admitted.operation.name.to_owned(),
+            operation_kind: admitted.operation.kind,
+            steps: vec![TransactionIrStep::CoordinatorBoard { write, updated_at_ms: now_unix_ms.max(1), slot: 0 }],
+            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+        });
+    }
     use tofu_contracts::working_facts_records as facts;
     if payload.contains_key(crate::tool_archive_records::CONVERSATION)
         && crate::tool_archive_records::scope(admitted.request.owner_id, admitted.operation.name, &payload,

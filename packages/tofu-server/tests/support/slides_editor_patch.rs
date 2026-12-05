@@ -78,6 +78,12 @@ fn verify_patch(root: PathBuf, owner: Value, other: Value) {
     let manifest_text = std::fs::read_to_string(&manifest).unwrap();
     std::fs::write(&manifest, format!("{manifest_text}\ntheme:\n  textStyles:\n    bignum: {{fontSize: 48}}\n    body: {{fontSize: 24}}\n")).unwrap();
     let source_page = deck.join("pages/03.page");
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&deck, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&source_page, std::fs::Permissions::from_mode(0o640)).unwrap();
+    }
     let original = std::fs::read(&source_page).unwrap();
     let server = start_server_at_connection(root.clone(), owner, |_, command| {
         command.env("TOFU_AUTH_MODE", "multi-user");
@@ -139,6 +145,22 @@ fn verify_patch(root: PathBuf, owner: Value, other: Value) {
     let timeline = std::fs::read(&index).unwrap();
     let snapshots: Value = serde_json::from_slice(&timeline).unwrap();
     assert_eq!(snapshots.as_array().unwrap().len(), 2);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&deck).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&source_page)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o640
+        );
+    }
 
     std::fs::write(deck.join("media/invalid.png"), b"not a PNG").unwrap();
     let persisted = std::fs::read(&source_page).unwrap();

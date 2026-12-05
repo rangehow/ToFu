@@ -6,9 +6,9 @@ use fs2::FileExt;
 use rustix::fs::{open, renameat_with, Mode, OFlags, RenameFlags, CWD};
 use serde_json::{json, Value};
 use std::{
-    fs::{self, File},
+    fs::{self, DirBuilder, File, Permissions},
     io,
-    os::unix::fs::MetadataExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -152,6 +152,7 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
 
     let output_text = path_text(&output)?;
     let expected_pages = snapshot.len();
+    let output_permissions = publication_permissions(&output)?;
     if write_pptx_package(&json!({"out_path":output_text,"deck":payload.take()})).is_err()
         || inspect_pptx_package(output_text, Some(expected_pages))["ok"] != true
     {
@@ -172,6 +173,8 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
             &change["changes"],
         ));
     }
+    fs::set_permissions(&output, output_permissions)?;
+    File::open(&output)?.sync_all()?;
     renameat_with(CWD, &staged, CWD, &deck, RenameFlags::EXCHANGE)?;
     File::open(transaction.path())?.sync_all()?;
     File::open(workdir)?.sync_all()?;
@@ -200,11 +203,26 @@ fn path_text(path: &Path) -> io::Result<&str> {
 }
 
 fn write_synced(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    atomic_write_bytes(path, bytes).map_err(io::Error::other)
+    let permissions = publication_permissions(path)?;
+    atomic_write_bytes(path, bytes).map_err(io::Error::other)?;
+    fs::set_permissions(path, permissions)?;
+    File::open(path)?.sync_all()
+}
+
+fn publication_permissions(path: &Path) -> io::Result<Permissions> {
+    match fs::metadata(path) {
+        Ok(metadata) => Ok(metadata.permissions()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Permissions::from_mode(0o600)),
+        Err(error) => Err(error),
+    }
 }
 
 fn clone_deck(source: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir(dest)?;
+    let permissions = fs::metadata(source)?.permissions();
+    DirBuilder::new()
+        .mode(permissions.mode() & 0o7777)
+        .create(dest)?;
+    fs::set_permissions(dest, permissions)?;
     for item in fs::read_dir(source)? {
         let item = item?;
         let path = dest.join(item.file_name());

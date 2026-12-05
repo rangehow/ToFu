@@ -15,6 +15,14 @@ under `/api/v4/licensing/admin` require the `admin` scope before entering
 the Rust licensing handlers. The OpenAPI operation records in
 `contracts/api_v1.yaml` supply this policy to the front host.
 
+The native historical trading replay reads are
+`GET /api/v4/trading/replays/{run_id}` and
+`GET /api/v4/trading/replays/{run_id}/days/{date}`.
+The generated route policy requires `tasks`. The handler checks the
+`agents:trading` capability and the authenticated owner before querying the
+selected storage authority. It returns the retained status or the accepted
+day receipt through the standard v4 envelope.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore

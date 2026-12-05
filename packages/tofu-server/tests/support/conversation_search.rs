@@ -42,8 +42,8 @@ fn public_conversation_search_from_sqlite() {
                 .env("TOFU_AUTH_MODE", "multi-user");
         },
     );
-    verify_hit(server.address, None, "owned-transcript");
-    verify_hit(other.address, Some(OTHER_KEY), "foreign-transcript");
+    verify_hit(server.address, None, "owned-transcript", false);
+    verify_hit(other.address, Some(OTHER_KEY), "foreign-transcript", false);
     let response = get(server.address, &format!("{SEARCH}?q=foreignonly"));
     let data = json_response(&response, 200)["data"].clone();
     assert_eq!(data["coverage"], "ready");
@@ -68,7 +68,7 @@ fn public_conversation_search_from_tofu_db() {
         "saffrontrail appears in this conversation",
     );
     let server = start_server_at_connection(root, connection, |_, _| {});
-    verify_hit(server.address, None, "owned-transcript");
+    verify_hit(server.address, None, "owned-transcript", true);
 }
 
 fn seed(root: &Path, connection: &Value, owner: u64, conversation: &str, text: &str) {
@@ -90,22 +90,36 @@ fn seed(root: &Path, connection: &Value, owner: u64, conversation: &str, text: &
     assert_eq!(turn["turn"]["turnId"], turn_id);
 }
 
-fn verify_hit(address: SocketAddr, authorization: Option<&str>, conversation: &str) {
+fn verify_hit(
+    address: SocketAddr,
+    authorization: Option<&str>,
+    conversation: &str,
+    deferred_native_projection: bool,
+) {
     let path = format!("{SEARCH}?q={QUERY}");
     let deadline = Instant::now() + Duration::from_secs(15);
     let data = loop {
         let response = request_with_token(address, "GET", &path, authorization);
-        let data = json_response(&response, 200)["data"].clone();
-        if data["coverage"] == "ready"
-            && data["items"]
-                .as_array()
-                .is_some_and(|items| !items.is_empty())
-        {
-            break data;
+        if deferred_native_projection && response.starts_with("HTTP/1.1 503 ") {
+            // Standalone TofuDB publishes storage readiness while its
+            // configured search projection is still opening in the background.
+            let problem = json_response(&response, 503);
+            assert_eq!(problem["code"], "service_unavailable", "{response}");
+            assert_eq!(problem["detail"], "database_unavailable", "{response}");
+            assert_eq!(problem["instance"], SEARCH, "{response}");
+        } else {
+            let data = json_response(&response, 200)["data"].clone();
+            if data["coverage"] == "ready"
+                && data["items"]
+                    .as_array()
+                    .is_some_and(|items| !items.is_empty())
+            {
+                break data;
+            }
         }
         assert!(
             Instant::now() < deadline,
-            "search never published its Turn: {data}"
+            "search never published its Turn: {response}"
         );
         thread::sleep(Duration::from_millis(25));
     };

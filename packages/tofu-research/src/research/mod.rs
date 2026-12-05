@@ -9,6 +9,7 @@ pub mod execution_observation;
 pub mod manuscript_resume;
 pub mod observation_audit;
 pub mod program;
+pub mod protocol_draft;
 pub mod published_resume;
 pub mod quality_eval;
 pub mod records_action;

@@ -6345,7 +6345,7 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
     assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
     let runs = app.request("GET", path, token, None, 200);
     let runs = runs["data"]["runs"].as_array().unwrap();
-    assert_eq!(runs.len(), 3);
+    assert_eq!(runs.len(), 4);
     let calls_before_stop = calls.load(Ordering::SeqCst);
     replacement.terminate_and_expect_clean_exit();
     let unavailable = app.request("POST", path, token, Some(json!({

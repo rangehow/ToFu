@@ -166,14 +166,12 @@ fn verify(sqlite: bool) {
             None,
         )
         .unwrap();
-    let expected = tofu_channels_router::router::relay_forwarding::dispatch_relay(
-        "command_id",
-        &json!({
-            "prefix":"router-relay:","identity":[1,SOURCE,report_id],
-        }),
-    )
-    .unwrap();
-    let command_id = expected["command_id"].as_str().unwrap();
+    // The legacy command hashes compact ASCII JSON. These fixture identities
+    // contain only ASCII, so no separate production renderer is needed here.
+    let command_id = format!(
+        "router-relay:{}",
+        digest(&json!([1, SOURCE, report_id]).to_string())
+    );
     let held = json!({
         "namespace":"router.proactive.held.v1","key":format!("1:{}", &digest(&format!("report:{command_id}"))[..32]),"user_id":1,
     });

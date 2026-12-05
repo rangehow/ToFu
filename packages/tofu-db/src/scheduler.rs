@@ -1363,10 +1363,14 @@ pub(crate) fn settle_current_execution(
         {
             return Err(invalid_data("scheduler execution index witness differs"));
         }
-        if now.is_none() && document["last_execution_status"] != "running" {
+        let was_running = document["last_execution_status"] == "running";
+        if now.is_none() && !was_running {
             continue;
         }
         document.insert("last_execution_status".into(), json!(status));
+        if was_running && now.is_none() {
+            run_history::record_completed_attempt(database, transaction, task_id, &document)?;
+        }
         if let Some(now) = now {
             document.insert("updated_at".into(), json!(now));
         }
@@ -1752,7 +1756,7 @@ pub(crate) fn execute(
                 .ok_or_else(|| invalid_data("scheduler fail count is malformed"))?
                 .checked_add(i64::from(!success))
                 .ok_or_else(|| invalid_data("scheduler fail count overflows"))?;
-            run_history::record_result(database, transaction, &document, run_count, now, *success, result)?;
+            run_history::record_result(database, transaction, &document, now, *success, result)?;
             document.insert("last_run".to_owned(), json!(now));
             document.insert("last_result".to_owned(), json!(result));
             document.insert(

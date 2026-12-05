@@ -53,6 +53,8 @@ mod desktop_device_wait_tests;
 
 #[path = "support/timer_creation.rs"]
 mod timer_creation_tests;
+#[path = "support/scheduled_agent_history.rs"]
+mod scheduled_agent_history;
 
 #[path = "support/current_task_read.rs"]
 mod current_task_read_tests;

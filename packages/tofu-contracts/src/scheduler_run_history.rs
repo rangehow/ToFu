@@ -52,3 +52,31 @@ pub fn last_recorded_run(task: &Map<String, Value>) -> Option<Value> {
         task.get("last_result").and_then(Value::as_str).unwrap_or_default(),
     ))
 }
+
+/// The current agent attempt on a task row, including its exact execution ID.
+pub fn last_agent_attempt(task: &Map<String, Value>) -> Option<Value> {
+    if task.get("execution_count")?.as_i64()? <= 0 {
+        return None;
+    }
+    let time = task.get("last_execution_at")?.as_str()?;
+    let execution_id = task.get("last_execution_task_id")?.as_str()?;
+    if time.trim().is_empty() || execution_id.trim().is_empty() {
+        return None;
+    }
+    let status = task.get("last_execution_status")?.as_str()?;
+    let mut entry = json!({
+        "task_id": task.get("id")?.as_str()?,
+        "user_id": task.get("user_id")?.as_u64()?,
+        "task_name": task.get("name").and_then(Value::as_str).unwrap_or_default(),
+        "time": time,
+        "execution_task_id": execution_id,
+        "status": status,
+    });
+    match status {
+        "ok" => entry["success"] = json!(true),
+        "error" => entry["success"] = json!(false),
+        "running" => {}
+        _ => return None,
+    }
+    Some(entry)
+}

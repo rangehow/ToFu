@@ -29,7 +29,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
-mod workspace_read;
+pub(super) mod workspace_read;
 
 const DIRECTION_NS: &str = "tofu-research-direction:v1:";
 const PART_CHARS: usize = 30_000;

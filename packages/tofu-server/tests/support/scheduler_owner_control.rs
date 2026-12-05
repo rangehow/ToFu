@@ -111,8 +111,8 @@ fn exercise(
     });
     if let Some(sidecar) = sqlite {
         sidecar.execute_fixture_sql(
-            "CREATE TRIGGER abort_fixture_scheduler_result BEFORE UPDATE OF run_count ON storage_scheduled_tasks
-             WHEN NEW.id='project' AND NEW.run_count > OLD.run_count
+            "CREATE TRIGGER abort_fixture_scheduler_result BEFORE INSERT ON storage_scheduled_task_run_history
+             WHEN NEW.task_id='project' AND NEW.run_number > 1
              BEGIN SELECT RAISE(ABORT, 'scheduled result fixture fault'); END",
         );
         assert!(sidecar

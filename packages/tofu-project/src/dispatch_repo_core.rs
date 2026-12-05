@@ -2258,67 +2258,10 @@ pub fn repo_request_publication_apply(
     subject_id: &str,
     now: f64,
 ) -> ProjectResult<Value> {
-    let mode = assignment
-        .get("request")
-        .and_then(|r| r.get("profile"))
-        .and_then(|p| p.get("mode"))
-        .and_then(Value::as_str);
-    let revoked = assignment
-        .get("grant")
-        .and_then(|g| g.get("revoked"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let grant_rev = assignment
-        .get("grant")
-        .and_then(|g| g.get("revision"))
-        .and_then(Value::as_i64);
-    let exec_present = assignment.get("execution").is_some_and(|e| !e.is_null());
-    let rev_note = assignment
-        .get("review")
-        .and_then(|r| r.get("note"))
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let expected_review = json!({
-        "decision": "accept",
-        "note": rev_note,
-        "resultRevision": result_revision,
-    });
-    if mode != Some("files")
-        || revoked
-        || grant_rev != Some(expected_revision)
-        || !exec_present
-        || assignment.get("review") != Some(&expected_review)
-    {
-        return Err(ProjectError::ProjectDispatch(
-            "Publication requires an accepted exact completed file-task result".into(),
-        ));
-    }
-    let mut updated = assignment.clone();
-    if let Some(old) = updated.get("publication").filter(|p| !p.is_null()) {
-        if old.get("resultRevision").and_then(Value::as_i64) != Some(result_revision)
-            || old.get("grantRevision").and_then(Value::as_i64) != Some(expected_revision)
-            || old.get("checkpointSha").and_then(Value::as_str) != Some(expected_checkpoint_sha)
-            || old.get("subject").and_then(Value::as_str) != Some(subject_id)
-        {
-            return Err(ProjectError::ProjectDispatch(
-                "Publication authorization is immutable".into(),
-            ));
-        }
-        return Ok(updated);
-    }
-    if let Some(obj) = updated.as_object_mut() {
-        obj.insert(
-            "publication".into(),
-            json!({
-                "resultRevision": result_revision,
-                "grantRevision": expected_revision,
-                "checkpointSha": expected_checkpoint_sha,
-                "subject": subject_id,
-                "requestedAt": now,
-            }),
-        );
-    }
-    Ok(updated)
+    tofu_contracts::assignment_publication::authorize_file_publication(
+        assignment, expected_revision, result_revision, expected_checkpoint_sha, subject_id, now,
+    )
+    .map_err(ProjectError::project_dispatch)
 }
 
 #[cfg(test)]

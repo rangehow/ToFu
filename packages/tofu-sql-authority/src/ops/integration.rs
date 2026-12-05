@@ -13,6 +13,8 @@ use crate::params;
 use crate::payload::{char_len, Payload};
 use crate::session::{Row, Session, SqlValue};
 
+mod assignment;
+
 pub fn register(registry: &mut Registry) {
     add(registry, "integration.workspace.register", OperationSpec::command(true, register_workspace));
     add(registry, "integration.workspace.get", OperationSpec::query(get_workspace));
@@ -366,7 +368,10 @@ fn register_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     let workspace_path = text(payload, "workspace_path", 4096, true)?;
     let base_sha = text(payload, "base_sha", 200, true)?;
     let origin_json = text(payload, "origin_json", 4000, false)?;
-    if origin_document(&SqlValue::from(origin_json.clone())).contains_key(EXECUTION_FIELD) {
+    let supplied_origin = origin_document(&SqlValue::from(origin_json.clone()));
+    if supplied_origin.contains_key(EXECUTION_FIELD)
+        || supplied_origin.contains_key(tofu_contracts::assignment_publication::WORKSPACE_PUBLICATION_FIELD)
+    {
         return Err(protocol("Integration execution metadata is reserved"));
     }
     let Some(Value::Bool(managed)) = payload.get("managed") else {
@@ -395,9 +400,11 @@ fn register_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         }
     }
     if let Some(existing) = &existing {
-        if delivery_denied(&origin_document(existing.get("origin_json"))) {
+        let origin = origin_document(existing.get("origin_json"));
+        if delivery_denied(&origin) {
             return Err(conflict("Task delivery has been revoked"));
         }
+        require_unpinned_workspace(existing)?;
         if matches!(existing.text("state").as_str(), "ready" | "integrating" | "merged" | "discarded") {
             return Err(conflict("This task already has an immutable or terminal integration record"));
         }
@@ -510,6 +517,7 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    require_unpinned_workspace(&row)?;
     if let Some(witness) = payload.get("workspace_witness") {
         if witness != &row_document(&row)? {
             return Err(conflict("Integration workspace changed during the operation"));
@@ -555,12 +563,16 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
 
 /// `_submit_checkpoint`.
 fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(tofu_contracts::assignment_publication::SUBMISSION_FIELD) {
+        return assignment::submit(session, payload);
+    }
     let user_id = integer(payload, "user_id", 1)?;
     let project_root = text(payload, "project_root", 4096, true)?;
     let task_id = text(payload, "task_id", 512, true)?;
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    require_unpinned_workspace(&row)?;
     if delivery_denied(&origin_document(row.get("origin_json"))) {
         return Err(conflict("Task delivery has been revoked"));
     }
@@ -603,6 +615,7 @@ fn retry_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    require_unpinned_workspace(&row)?;
     if delivery_denied(&origin_document(row.get("origin_json"))) {
         return Err(conflict("Task delivery has been revoked"));
     }
@@ -710,6 +723,9 @@ fn peek_ready(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 /// `_claim_next`.
 fn claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(tofu_contracts::assignment_publication::PROGRESS_FIELD) {
+        return assignment::advance(session, payload);
+    }
     if let Some(advance) = payload.get("native_advance") {
         return advance_owned(session, payload, advance);
     }
@@ -961,6 +977,7 @@ fn discard(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    require_unpinned_workspace(&row)?;
     if let Some(witness) = payload.get("workspace_witness") {
         if witness != &row_document(&row)? && row.text("state") != "discarded" {
             return Err(conflict("Integration workspace changed during the operation"));
@@ -990,6 +1007,14 @@ fn discard(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     Ok(json!({"ok": true, "changed": changed == 1}))
 }
 
+fn require_unpinned_workspace(row: &Row) -> OpResult<()> {
+    let origin = Value::Object(origin_document(row.get("origin_json")));
+    if tofu_contracts::assignment_publication::workspace_is_pinned(&origin) {
+        return Err(conflict("The workspace checkpoint is pinned by assignment publication"));
+    }
+    Ok(())
+}
+
 /// `_set_meta`: merge origin metadata; the delivery receipt changes only as
 /// `_delivery_patch` admits.
 fn set_meta(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -1005,12 +1030,16 @@ fn set_meta(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if patch.get("delivery").is_some_and(|delivery| !delivery.is_object()) {
         return Err(protocol("delivery must be a JSON object"));
     }
-    if patch.contains_key(EXECUTION_FIELD) {
+    let publication = tofu_contracts::assignment_publication::WORKSPACE_PUBLICATION_FIELD;
+    if patch.contains_key(EXECUTION_FIELD) || patch.contains_key(publication) {
         return Err(protocol("Integration execution metadata is reserved"));
     }
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     let mut merged = origin_document(row.get("origin_json"));
+    if patch.contains_key("delivery") && merged.get(publication).is_some_and(|value| value["phase"] == "applying") {
+        return Err(conflict("An authorized worktree publication is applying"));
+    }
     if let Some(Value::Object(proposed)) = patch.get("delivery").cloned() {
         match delivery_patch(merged.get("delivery"), proposed) {
             None => {

@@ -93,7 +93,17 @@ its bound credentials without a cache-invalidation race.
 
 The native administrator account PATCH validates every supplied role and
 status before it accesses the identity authority. An invalid field returns
-HTTP 400 and leaves both account fields unchanged.
+HTTP 400 and leaves both account fields unchanged. A valid change binds the
+target account and numeric owner to one identity command and one durable
+receipt. The authority updates only the supplied fields, including any
+status index changes, in one transaction. Replaying the same command returns
+its original receipt.
+
+The authority checks the administrator credential's live scope, active
+account and owner. The SQLite transport signs the command and receipt ID
+with the existing private storage connection token. It accepts the
+configured owner in the default tenant and requires a credential. TofuDB
+also preserves the existing authenticated personal open-mode authority.
 
 ### Trusted front door peer
 

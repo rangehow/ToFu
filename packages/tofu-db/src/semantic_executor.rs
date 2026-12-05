@@ -10441,6 +10441,7 @@ fn compile_worker_job(
             if crate::generated_tofudb_ir::AUTOMATION_RESERVED_WORKER_TASK_KINDS
                 .contains(&task_kind.as_str())
                 || task_kind == tofu_contracts::integration_execution::JOB_KIND
+                || task_kind == tofu_contracts::assignment_publication::JOB_KIND
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -11167,6 +11168,25 @@ fn compile_tenant_user(
                 TransactionIrResult::SlotOrLiteral {
                     slot: 0,
                     missing: Vec::new(),
+                },
+            )
+        }
+        tofu_contracts::account_patch::ADMIN_USER_PATCH => {
+            let request: tofu_contracts::account_patch::AccountPatch =
+                serde_json::from_value(Value::Object(payload.clone()))
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !request.valid() {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            (
+                vec![TransactionIrStep::TenantUserPatch {
+                    request,
+                    authority_now_ms,
+                    slot: 0,
+                }],
+                TransactionIrResult::SlotOrLiteral {
+                    slot: 0,
+                    missing: b"null".to_vec(),
                 },
             )
         }

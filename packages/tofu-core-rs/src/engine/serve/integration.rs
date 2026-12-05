@@ -56,7 +56,7 @@ pub(super) fn execute(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerC
         Ok(status) => worker.finish(job, status),
         Err(error) => {
             eprintln!("tofu-engine serve: project integration {id}: {error}");
-            worker.defer(job);
+            defer_claimed_effect(ctx, job, claim);
         }
     }
 }
@@ -272,7 +272,7 @@ impl IntegrationWorker<'_> {
     fn finish(&self, job: &Value, status: &str) {
         let id = &self.execution.job_id;
         let Ok(state) = self.claim_state() else {
-            self.defer(job);
+            defer_claimed_effect(self.ctx, job, self.claim);
             return;
         };
         let status = if worker_cancellation_requested(&state) {
@@ -286,42 +286,40 @@ impl IntegrationWorker<'_> {
             json!({})
         };
         if finish_worker_job(&self.ctx.client, id, self.claim, status, error).is_none() {
-            self.defer(job);
+            defer_claimed_effect(self.ctx, job, self.claim);
         }
     }
+}
 
-    fn defer(&self, job: &Value) {
-        loop {
-            let now = now_unix_ms();
-            let args = json!({
-                "task_id":self.execution.job_id,"worker_id":self.claim.worker_id,
-                "fencing_token":self.claim.fencing_token,"now_ms":now,
-                "available_at_ms":now.saturating_add(FAILURE_BACKOFF_MS),
-                "replay_cursor":job["replayCursor"],
-                "observed_cancel_sequence":job["cancelSequence"],
-                "observed_wake_sequence":job["wakeSequence"],
-            });
-            let command = format!(
-                "integration-defer:{}:{}:{now}",
-                self.execution.job_id, self.claim.fencing_token
-            );
-            match self.ctx.client.command(
-                "worker_job.defer",
-                args.as_object(),
-                Some(&command),
-                None,
-            ) {
-                Ok(_) => break,
-                Err(error) if error.retryable && !self.ctx.shutdown.load(Ordering::SeqCst) => {
-                    thread::sleep(Duration::from_millis(FAILURE_BACKOFF_MS));
-                }
-                Err(error) => {
-                    eprintln!(
-                        "tofu-engine serve: could not defer integration {}: {}",
-                        self.execution.job_id, error.code
-                    );
-                    break;
-                }
+pub(super) fn defer_claimed_effect(ctx: &ServeContext, job: &Value, claim: &WorkerClaim) {
+    let Some(id) = job["taskId"].as_str() else {
+        return;
+    };
+    loop {
+        let now = now_unix_ms();
+        let args = json!({
+            "task_id":id,"worker_id":claim.worker_id,
+            "fencing_token":claim.fencing_token,"now_ms":now,
+            "available_at_ms":now.saturating_add(FAILURE_BACKOFF_MS),
+            "replay_cursor":job["replayCursor"],
+            "observed_cancel_sequence":job["cancelSequence"],
+            "observed_wake_sequence":job["wakeSequence"],
+        });
+        let command = format!("integration-defer:{}:{}:{now}", id, claim.fencing_token);
+        match ctx
+            .client
+            .command("worker_job.defer", args.as_object(), Some(&command), None)
+        {
+            Ok(_) => break,
+            Err(error) if error.retryable && !ctx.shutdown.load(Ordering::SeqCst) => {
+                thread::sleep(Duration::from_millis(FAILURE_BACKOFF_MS));
+            }
+            Err(error) => {
+                eprintln!(
+                    "tofu-engine serve: could not defer integration {}: {}",
+                    id, error.code
+                );
+                break;
             }
         }
     }

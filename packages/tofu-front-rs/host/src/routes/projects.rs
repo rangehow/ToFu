@@ -60,6 +60,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 
+mod scope_change_history;
+
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
 const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
 const REPORT_LINK_NAMESPACE: &str = "project.coordinator.report_links.v1";
@@ -1881,7 +1883,7 @@ fn valid_project_message(msg: &Value) -> bool {
     let _ = id;
     if !matches!(
         m.get("state").and_then(Value::as_str),
-        Some("submitted" | "acquired" | "delivered" | "rejected" | "deferred" | "superseded")
+        Some("submitted" | "input_confirmed" | "acquired" | "delivered" | "rejected" | "deferred" | "superseded")
     ) {
         return false;
     }
@@ -5960,41 +5962,12 @@ async fn handle_coordination_scope_changes(
         return Some(v4_bad_request(method, "path is required", path, request_id));
     }
 
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(DISPATCH_LEGACY_NAMESPACE.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(dispatch_project_key(owner, &project)),
-    );
-    match routes.query("record.get", gp).await {
-        Ok(Value::Null) => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({"scopeChanges": []}),
-            request_id,
-        )),
-        Ok(Value::Object(row)) => {
-            let has_changes = row
-                .get("value")
-                .and_then(|v| v.get("scopeChanges"))
-                .and_then(Value::as_array)
-                .is_some_and(|a| !a.is_empty());
-            if has_changes {
-                None
-            } else {
-                Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"scopeChanges": []}),
-                    request_id,
-                ))
-            }
-        }
-        Ok(_) => None,
-        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
+    let tenant = principal.and_then(|auth| auth.tenant_id.as_deref());
+    match scope_change_history::read(
+        routes, owner, tenant, &project, q.get("commandId").map(String::as_str),
+    ).await {
+        Ok(data) => Some(v4_conditional_read_response(method, headers, &data, request_id)),
+        Err(error) => Some(project_error_response(method, path, request_id, error)),
     }
 }
 

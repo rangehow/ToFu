@@ -7,50 +7,82 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 
 const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
+
+enum ModelQuote {
+    TrustedAutomatic,
+    Free,
+    Paid,
+    ToolSchemasFillWindow,
+}
+
 #[test]
 fn native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(false, None, false);
+    exercise_compaction_view(false, ModelQuote::TrustedAutomatic, false);
 }
 
 #[test]
 fn sqlite_native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(true, None, false);
+    exercise_compaction_view(true, ModelQuote::TrustedAutomatic, false);
 }
 
 #[test]
 fn native_scheduled_compaction_consumes_the_registered_free_route() {
-    exercise_compaction_view(false, Some(0), false);
+    exercise_compaction_view(false, ModelQuote::Free, false);
 }
 
 #[test]
 fn sqlite_scheduled_compaction_consumes_the_registered_free_route() {
-    exercise_compaction_view(true, Some(0), false);
+    exercise_compaction_view(true, ModelQuote::Free, false);
 }
 
 #[test]
 fn native_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
-    exercise_compaction_view(false, Some(1), false);
+    exercise_compaction_view(false, ModelQuote::Paid, false);
 }
 
 #[test]
 fn sqlite_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
-    exercise_compaction_view(true, Some(1), false);
+    exercise_compaction_view(true, ModelQuote::Paid, false);
+}
+
+#[test]
+fn native_scheduled_compaction_keeps_the_normal_reply_when_tool_schemas_fill_the_window() {
+    exercise_compaction_view(false, ModelQuote::ToolSchemasFillWindow, false);
+}
+
+#[test]
+fn sqlite_scheduled_compaction_keeps_the_normal_reply_when_tool_schemas_fill_the_window() {
+    exercise_compaction_view(true, ModelQuote::ToolSchemasFillWindow, false);
 }
 
 #[test]
 fn native_scheduled_compaction_retires_after_cold_restart_without_another_summary() {
-    exercise_compaction_view(false, Some(0), true);
+    exercise_compaction_view(false, ModelQuote::Free, true);
 }
 
 #[test]
 fn sqlite_scheduled_compaction_retires_after_cold_restart_without_another_summary() {
-    exercise_compaction_view(true, Some(0), true);
+    exercise_compaction_view(true, ModelQuote::Free, true);
 }
 
-fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>, drop_retirement: bool) {
+fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retirement: bool) {
     let root = scratch("compaction-working-view");
     let owner = 2;
     let ordinary_reply = "Reply after the compaction opportunity";
+    let scheduled_price = match model_quote {
+        ModelQuote::TrustedAutomatic => None,
+        ModelQuote::Paid => Some(1),
+        ModelQuote::Free | ModelQuote::ToolSchemasFillWindow => Some(0),
+    };
+    let scheduled_unavailable = matches!(
+        model_quote,
+        ModelQuote::Paid | ModelQuote::ToolSchemasFillWindow
+    );
+    let registered_capacity = if matches!(model_quote, ModelQuote::ToolSchemasFillWindow) {
+        8000
+    } else {
+        16000
+    };
     let model = if scheduled_price.is_some() {
         "registered-reply"
     } else {
@@ -125,7 +157,7 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>, drop_ret
                 "enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],
                     "models":[{"creator_id":"local","model_id":model}]},"quota_policy":{}}],
             "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed",
-                "model":{"creator_id":"local","model_id":model},"capabilities":["text"],"context_window":8000,
+                "model":{"creator_id":"local","model_id":model},"capabilities":["text"],"context_window":registered_capacity,
                 "enabled":true,"stale":false,"priority":1,"actual_pricing":{"currency":"USD",
                     "unit":"per_million_tokens","input":0,"output":0,"cache_read":0,"cache_write":price}}],
             "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local",
@@ -161,7 +193,7 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>, drop_ret
         let content = if index == 0 && scheduled_price.is_none() {
             format!("{source} {index}: {}", "settled evidence ".repeat(2500))
         } else if index == 1 && scheduled_price.is_some() {
-            format!("Old assistant detail: {}", "settled evidence ".repeat(700))
+            format!("Old assistant detail: {}", "settled evidence ".repeat(1400))
         } else {
             format!("{source} {index}")
         };
@@ -286,7 +318,7 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>, drop_ret
             write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",sse.len()).unwrap();
             if !summary_request {
                 replies += 1;
-                if replies == if scheduled_price == Some(1) { 1 } else { 2 } {
+                if replies == if scheduled_unavailable { 1 } else { 2 } {
                     break;
                 }
             }
@@ -345,7 +377,7 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>, drop_ret
             None,
         )
         .unwrap();
-    if scheduled_price == Some(1) {
+    if scheduled_unavailable {
         serving.join().unwrap();
         let observed: Vec<_> = requests.try_iter().collect();
         assert_eq!(observed.len(), 1);

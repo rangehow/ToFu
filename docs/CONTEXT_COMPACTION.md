@@ -253,10 +253,11 @@ the historical user carrier preserves the opening request as evidence.
 The stored terminal working view carries the request ID. Only then can the
 resident retire the same version and value of the marker. If retirement
 fails, a later reply carrying that durable view can retry the deletion
-without another summary. A declined summary keeps the marker and ordinary
-admission uses the original view. Paid or unpriced routes require a separate
-metered authorization for an extra exchange. Waking an existing reply and
-handling schedules for other history forms remain separate migration work.
+without another summary. A declined summary or a window filled by tool
+schemas keeps the marker and preserves ordinary reply admission. Paid or
+unpriced routes require a separate metered authorization for an extra
+exchange. Waking an existing reply and handling schedules for other history
+forms remain separate migration work.
 
 **Alternatives rejected:** keeping the 409 (the owner of a busy Router can
 never compact); stopping or waiting for the running reply (loses or delays work

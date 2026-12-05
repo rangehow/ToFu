@@ -384,9 +384,17 @@ pub fn enforce_context_before_round(
         tool_schema_tokens: cfg.tool_schema_tokens,
     };
 
+    let original_view = || ContextEnforcement::Admitted {
+        compacted: false,
+        events: Vec::new(),
+    };
     let admission = admit(measured, &budget);
     if let Admission::Refuse(refusal) = admission {
-        return ContextEnforcement::Refused(refusal);
+        return if scheduled.is_some() {
+            original_view()
+        } else {
+            ContextEnforcement::Refused(refusal)
+        };
     }
     if cancel.is_cancelled()
         && (scheduled.is_some() || matches!(admission, Admission::CompactionRequired { .. }))
@@ -408,8 +416,8 @@ pub fn enforce_context_before_round(
             .then_some((candidate, prompt))
     });
     let Some((candidate, prompt)) = candidate else {
-        return if matches!(admission, Admission::Admit) {
-            ContextEnforcement::Admitted { compacted: false, events: Vec::new() }
+        return if scheduled.is_some() || matches!(admission, Admission::Admit) {
+            original_view()
         } else {
             ContextEnforcement::Refused(Refusal::StillOverCeiling {
                 total_tokens: tokens_before, hard_ceiling: budget.hard_ceiling,
@@ -523,6 +531,11 @@ pub fn enforce_context_before_round(
                 tool_schema_tokens: cfg.tool_schema_tokens,
             };
 
+            // A scheduled summary is optional. Its quote does not change
+            // ordinary reply admission if no working view was adopted.
+            if scheduled.is_some() && adoption_res != CompactionResult::Adopted {
+                return ContextEnforcement::Admitted { compacted: false, events };
+            }
             match admit_after_compaction(after_measured, &budget, &adoption_res) {
                 Admission::Admit => {
                     if adoption_res == CompactionResult::Adopted {

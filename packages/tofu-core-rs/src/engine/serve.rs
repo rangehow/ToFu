@@ -2012,10 +2012,11 @@ fn build_provider_with_scheduled_budget(
         if let [route] = resolved_list.as_slice() {
             if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
                 let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
-                scheduled_budget = route.scheduled_summary_context(output).map(|window| {
+                scheduled_budget = route.scheduled_summary_context(output).and_then(|window| {
                     let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
                     budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
-                    budget
+                    let ceiling = super::compaction::AdmissionBudget::resolve(window, output).hard_ceiling;
+                    (budget.tool_schema_tokens < ceiling).then_some(budget)
                 });
             }
         }
@@ -3367,6 +3368,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     task_id.to_owned(),
                                 );
                                 let scheduled_provider = scheduled_budget.as_ref().and_then(|_| {
+                                    if runtime_opts.context_budget.is_some() {
+                                        return None;
+                                    }
                                     let [target] = provider.routes.get(&model)?.as_slice() else {
                                         return None;
                                     };

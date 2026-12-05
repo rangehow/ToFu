@@ -1,7 +1,7 @@
 //! Deliver durable waits on an accepted desktop connection observation.
 
 use serde_json::{json, Value};
-use tofu_contracts::desktop_device_waits::{self as waits, DELIVER, PENDING, WAITS};
+use tofu_contracts::desktop_device_waits::{self as waits, DELIVER, OBSERVE, PENDING, WAITS};
 
 use super::{integrity_err, NativeRoutes, RouteStorageError, DEVICE_WAIT_PAGE_ROWS};
 use crate::routes::sha256_hex;
@@ -42,6 +42,34 @@ pub(super) async fn deliver_observation(
     }
     let observation_ms = (observed_at * 1000.0) as u64;
     let connected_ms = (connected_at * 1000.0) as u64;
+    let positive = routes
+        .command(
+            "credential.touch",
+            json!({
+                "owner_user_id":owner,OBSERVE:{
+                    "agentId":node_id,"credentialId":credential_id,"tenantLabel":tenant,
+                    "connectionEpoch":epoch,"connectedAt":connected_ms,"observedAt":observation_ms,
+                },
+            })
+            .as_object()
+            .expect("desktop observation is an object")
+            .clone(),
+            None,
+        )
+        .await?;
+    if positive["observed"] != true {
+        return Ok(());
+    }
+    let after_observation = if positive["newConnection"] == true {
+        None
+    } else {
+        Some(
+            positive["previousObservedAt"]
+                .as_u64()
+                .ok_or_else(|| integrity_err("Desktop observation has no preceding witness"))?,
+        )
+    };
+
     // Native registered waits bind to the wire node ID, while the command
     // registry uses the composite owner/tenant/node/credential hash.
     let digest = sha256_hex(format!("id:{node_id}").as_bytes());
@@ -79,6 +107,22 @@ pub(super) async fn deliver_observation(
                 ));
             }
             after = key.to_owned();
+            if let Some(after_observation) = after_observation {
+                let row = routes.query("record.get", json!({
+                    "namespace":WAITS,"user_id":owner,"tenant_id":tenant,
+                    "key":format!("{owner}:{}", record["waitId"].as_str().expect("verified pointer")),
+                }).as_object().expect("wake index lookup is an object").clone()).await?;
+                // A new wait can commit after a poll was accepted but before
+                // that older observation is published. A subsequent accepted
+                // heartbeat closes the gap without retrying already busy waits.
+                if row["value"]["state"] != "pending"
+                    || !row["value"]["createdAt"].as_u64().is_some_and(|created| {
+                        created > after_observation && created <= observation_ms
+                    })
+                {
+                    continue;
+                }
+            }
             let payload = json!({
                 "namespace":WAITS,"user_id":owner,
                 DELIVER:{

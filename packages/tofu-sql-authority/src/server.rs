@@ -451,6 +451,7 @@ impl Server {
                         health["ownerScopedDesktopDeviceWaits"] = json!(1);
                         health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);
                         health["ownerScopedDesktopDeviceWaitDelivery"] = json!(1);
+                        health["ownerScopedDesktopConnectionObservation"] = json!(1);
                         health["ownerScopedDesktopConfirmation"] = json!(1);
                         health["ownerScopedDesktopDefaults"] = json!(1);
                         health["ownerScopedDesktopReplacement"] = json!(1);
@@ -528,7 +529,8 @@ impl Server {
         }
         let device_wait = payload.get(tofu_contracts::desktop_device_waits::NATIVE_SCOPE) == Some(&Value::Bool(true));
         if (payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER)
-            || payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER)) && !device_wait {
+            || payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER)
+            || payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE)) && !device_wait {
             return Err(StorageError::new("database_forbidden", "Native desktop wait mutation requires its owner scope"));
         }
         if device_wait && self.backend.backend_name() != "sqlite" {
@@ -548,7 +550,9 @@ impl Server {
             if operation == "record.device_policy_commit" && payload.contains_key("owner_user_id") {
                 crate::ops::desktop_pairing::authorize_device_policy(session, payload)?;
             }
-            let result = if device_wait {
+            let result = if device_wait && operation == "credential.touch" {
+                crate::ops::desktop_device_waits::observe(session, payload)?
+            } else if device_wait {
                 crate::ops::desktop_device_waits::execute(session, &operation, payload)?
             } else {
                 (spec.handler)(session, payload)?

@@ -1970,16 +1970,23 @@ done
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = format!("http://{}", listener.local_addr().unwrap());
         let page = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 4096];
-            let _ = socket.read(&mut buffer);
-            let html = "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                html.len(),
-                html
-            );
-            socket.write_all(response.as_bytes()).unwrap();
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 4096];
+                let read = socket.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let html = if request.starts_with("GET /candidate ") {
+                    "<html><body><article><h1>Candidate fact</h1><p>The candidate value is 7 units.</p></article></body></html>"
+                } else {
+                    "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                socket.write_all(response.as_bytes()).unwrap();
+            }
         });
 
         let workspace = temp_workspace("managed-evidence");
@@ -1992,7 +1999,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9][0-9]*\).*/\1/')
   case "$line" in
     *'"method":"native_web_search"'*)
-      printf '{{"id":%s,"result":{{"output":"search receipt","is_error":false,"results":[{{"title":"Official fact","url":"{address}/doc","published":"2026-01-02"}}]}}}}\n' "$id";;
+      printf '{{"id":%s,"result":{{"output":"search receipt","is_error":false,"results":[{{"title":"Official fact","url":"{address}/doc","published":"2026-01-02"}}],"unverified":[{{"title":"Candidate fact","url":"{address}/candidate"}}]}}}}\n' "$id";;
     *) printf '{{"id":%s,"error":{{"kind":"invalid","message":"wrong request"}}}}\n' "$id";;
   esac
 done
@@ -2035,6 +2042,8 @@ done
             "{output}"
         );
         assert!(output.contains(&format!("{address}/doc")), "{output}");
+        assert!(output.contains("Source: search"), "{output}");
+        assert!(output.contains("Read 2 source page(s)"), "{output}");
         client.close();
         fs::remove_dir_all(workspace).unwrap();
     }

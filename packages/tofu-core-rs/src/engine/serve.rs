@@ -1455,6 +1455,7 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    coordinator_report_files_available: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
     worker_id: String,
@@ -2818,7 +2819,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = !restricted_project
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
-    let coordinator_report = if ctx.coordinator_report_available
+    let mut coordinator_report = if ctx.coordinator_report_available
         && conversation_input_allowed
         && !attended_checkpoint
     {
@@ -2826,6 +2827,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             .and_then(|scope| serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone()).ok())
             .filter(|scope| scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id)
             .map(|scope| super::tools::coordinator_report::Binding {
+                accepts_files: false,
                 scope,
                 turn_id: turn_id.to_owned(),
                 attempt_id: attempt_id.to_owned(),
@@ -2867,12 +2869,6 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         specs.retain(|spec| spec["function"]["name"] != super::tools::coordinator_report::NAME);
     }
-    if coordinator_report.is_some() {
-        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
-            specs.push(super::tools::coordinator_report::specification().clone());
-        }
-    }
-
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
     let background_poll_allowed = conversation_input_allowed && !conversation_id.is_empty()
@@ -2961,6 +2957,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             attempt["createdAt"].as_u64(),
         ))
         .flatten();
+    if let Some(binding) = coordinator_report.as_mut() {
+        binding.accepts_files = ctx.coordinator_report_files_available && response_publication.is_some();
+        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
+            specs.push(super::tools::coordinator_report::specification(binding.accepts_files).clone());
+        }
+    }
     if response_publication.is_some() {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
@@ -4191,6 +4193,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         native_swarm,
         automation_execution,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
+        coordinator_report_files_available: storage_health[tofu_contracts::coordinator_report::FILES_CAPABILITY] == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),

@@ -500,6 +500,29 @@ async fn build_inventory(
     }))
 }
 
+#[cfg(target_os = "linux")]
+impl NativeRoutes {
+    pub(crate) async fn observe_resources(
+        &self, owner: i64, request: tofu_resource_fabric::observations::ObservationRequest,
+    ) -> tofu_resource_fabric::error::Result<Value> {
+        use tofu_resource_fabric::{error::{codes, FabricError}, observations::Dimension};
+
+        let unavailable = || FabricError::new(codes::NO_CANDIDATE, "The Home resource inventory is unavailable.");
+        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+        let inventory = build_inventory(self, owner, &config).await
+            .map_err(|_| unavailable())?.map_err(|detail| unavailable().with_reason(detail))?;
+        let selected = request.select(&inventory)?;
+        let local = if selected.includes_node(&inventory.home.node_id)
+            && [Dimension::Compute, Dimension::Storage, Dimension::Runtime].into_iter().any(|dimension| selected.wants(dimension))
+        {
+            Some(crate::routes::local_serve::observe_home_resources(&selected, &self.data_dir()).await)
+        } else {
+            None
+        };
+        selected.project(&inventory, now_millis() as f64 / 1000.0, local)
+    }
+}
+
 fn snapshot(config: &Map<String, Value>, rev: i64, inventory: &Inventory) -> Result<Value, String> {
     let now = now_millis() as f64 / 1000.0;
     let graph = ResourceGraph::project(inventory, now).map_err(|error| error.message)?;

@@ -377,7 +377,7 @@ fn artifact_document(row: &Row, content: bool) -> OpResult<Value> {
 }
 
 /// `_artifact_create`.
-fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn artifact_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = integer(payload, "user_id", None, Some(1), None)?;
     let artifact_id = required_text(payload, "artifact_id", 256)?;
     let conv_id = required_text(payload, "conv_id", 512)?;

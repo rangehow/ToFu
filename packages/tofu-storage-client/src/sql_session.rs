@@ -299,6 +299,7 @@ fn supported_kind(
         | "model_routing.get"
         | "model_routing.secret.get"
         | "turn.get"
+        | "turn.sync.snapshot"
         | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
@@ -840,6 +841,12 @@ impl SessionTransport for SqlSession {
         let automation_read = crate::automation_records::sqlite_read_scope(self.owner, operation, payload);
         if automation_read == Some(false) {
             return Ok(refusal("database_forbidden", "Automation read escaped the configured owner"));
+        }
+        if operation == "turn.sync.snapshot"
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Conversation snapshot escaped the configured owner"));
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);

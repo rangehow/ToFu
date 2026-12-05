@@ -136,3 +136,60 @@ fn verify_hit(
     assert_eq!(hit["conversation"]["id"], conversation);
     assert!(hit["conversation"].get("messages").is_none());
 }
+
+#[test]
+fn sqlite_sync_snapshot_returns_owned_turns_and_missing_conversations() {
+    let root = scratch("conversation-sync-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let owner = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let mut foreign = owner.clone();
+    foreign["ownerId"] = json!(2);
+    seed(&root, &owner, 1, "owned-sync", "first owned message");
+    seed(
+        &root,
+        &foreign,
+        2,
+        "foreign-sync",
+        "private foreign message",
+    );
+    let connection = root.join("storage-connection.json");
+    let server = start_server_at_connection(root, owner, |_, _| {});
+    let fetch = |suffix, status| {
+        json_response(
+            &get(server.address, &format!("/api/v4/conversations/{suffix}")),
+            status,
+        )
+    };
+    let full = fetch("owned-sync/sync", 200);
+    assert_eq!(full["contract"], "tofu.conversation-sync.snapshot/v1");
+    assert_eq!(full["scope"]["ownerId"], 1);
+    assert_eq!(full["conversationId"], "owned-sync");
+    assert!(full["cursor"].as_str().is_some_and(|s| !s.is_empty()));
+    assert_eq!(full["turns"].as_array().unwrap().len(), 1);
+    assert_eq!(full["turns"][0]["turnId"], "owned-sync-message");
+
+    let bounded = fetch(
+        "owned-sync/sync?turnWindow=tail-96&windowLimit=1&artifactHint=has-any",
+        200,
+    );
+    assert_eq!(bounded["turns"], full["turns"]);
+    assert_eq!(bounded["turnWindow"]["totalTurns"], 1);
+    assert_eq!(bounded["hasArtifacts"], false);
+    fetch("missing-sync/sync", 404);
+    fetch("foreign-sync/sync", 404);
+
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    for payload in [
+        json!({"conversation_id":"foreign-sync", "user_id":2}),
+        json!({"conversation_id":"owned-sync", "user_id":1, "tenant_id":"another-tenant"}),
+        json!({"conversation_id":"owned-sync"}),
+    ] {
+        let error = storage
+            .query("turn.sync.snapshot", payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden", "{payload}");
+    }
+}

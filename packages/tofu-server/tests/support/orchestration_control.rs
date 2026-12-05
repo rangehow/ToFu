@@ -677,3 +677,179 @@ fn verify_inline_branch(sqlite: bool) {
     let runs = json_response(&get(server.address, DURABLE), 200);
     assert_eq!(runs["data"]["runs"].as_array().unwrap().len(), 3);
 }
+
+#[test]
+fn sqlite_orchestration_parallel_control_retains_branch_context() {
+    verify_parallel_control(true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_parallel_control_retains_branch_context() {
+    verify_parallel_control(false);
+}
+
+fn verify_parallel_control(sqlite: bool) {
+    let root = scratch("orchestration-parallel-control");
+    let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let connection = if let Some(sql) = &sql {
+        json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+    } else {
+        json!({"host":"127.0.0.1","port":native.as_ref().unwrap().address.port(),
+            "token":TOKEN,"tenantId":1,"ownerId":1})
+    };
+    let start = |root, connection| {
+        start_server_at_connection(root, connection, |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env_remove("TOFU_PROJECT_PATH");
+        })
+    };
+    let server = start(root.clone(), connection.clone());
+    let definition = json!({
+        "schema":"tofu.orchestration/v1","name":"Pure fork with common barrier",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"seeded context"}},
+            {"id":"fork","type":"control","kind":"parallel"},
+            {"id":"left","type":"control","kind":"barrier"},
+            {"id":"right","type":"control","kind":"barrier"},
+            {"id":"join","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[
+            {"from":"start","to":"fork"},
+            {"from":"fork","to":"left"},{"from":"fork","to":"right"},
+            {"from":"left","to":"join"},{"from":"right","to":"join"},
+            {"from":"join","to":"stop"}
+        ]
+    });
+    let post = |path, graph: &Value, input| {
+        request_with_body(
+            server.address,
+            "POST",
+            path,
+            None,
+            &json!({"definition":graph,"input":input}).to_string(),
+        )
+    };
+    let verify = |input, expected: &str| {
+        let live = post(LIVE, &definition, input);
+        let durable = post(DURABLE, &definition, input);
+        assert!(
+            live.starts_with("HTTP/1.1 200 ") && durable.starts_with("HTTP/1.1 201 "),
+            "ephemeral start {live}\ndurable start {durable}"
+        );
+        let live = json_response(&live, 200);
+        let run = json_response(&durable, 201);
+        let live_id = live["data"]["start"]["id"].as_str().unwrap();
+        let run_id = run["data"]["start"]["id"].as_str().unwrap();
+        let live = json_response(&get(server.address, &format!("{LIVE}/poll/{live_id}")), 200);
+        let persisted = json_response(
+            &get(server.address, &format!("{DURABLE}/{run_id}/events")),
+            200,
+        );
+        assert_eq!(persisted["data"]["run"]["final"], expected);
+        assert_eq!(live["data"]["result"]["final"], expected);
+        for page in [&live["data"], &persisted["data"]] {
+            assert_eq!(page["status"], "done");
+            let events = page["events"].as_array().unwrap();
+            let timeline = events
+                .iter()
+                .filter_map(|event| event["type"].as_str())
+                .filter(|kind| {
+                    matches!(
+                        *kind,
+                        "flow_start" | "parallel_start" | "flow_complete" | "step_start"
+                    )
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(timeline, ["flow_start", "parallel_start", "flow_complete"]);
+            let fork = events
+                .iter()
+                .find(|event| event["type"] == "parallel_start")
+                .unwrap();
+            assert_eq!(fork["node_id"], "fork");
+            assert_eq!(fork["branches"], 2);
+        }
+        (run_id.to_owned(), persisted["data"].clone())
+    };
+
+    let expected = "shared context\n\nshared context\n\nshared context";
+    let (run_id, persisted) = verify("shared context", expected);
+    verify(" ", "seeded context\n\nseeded context\n\nseeded context");
+
+    let mut effect = definition.clone();
+    effect["nodes"][2] = json!({"id":"left","type":"role","role":"worker"});
+    let mut without_join = definition.clone();
+    without_join["nodes"].as_array_mut().unwrap().remove(4);
+    without_join["edges"][3]["to"] = json!("stop");
+    without_join["edges"][4]["to"] = json!("stop");
+    without_join["edges"].as_array_mut().unwrap().pop();
+    for graph in [&effect, &without_join] {
+        for path in [LIVE, DURABLE] {
+            assert_eq!(
+                json_response(&post(path, graph, "shared context"), 501)["code"],
+                "execution_operation_unsupported"
+            );
+        }
+    }
+
+    let wrong_output = json!({
+        "run_id":"parallel-wrong-output","user_id":1,"tenant_id":"","input":"shared context",
+        "completed_control_flow":{
+            "definition":definition,"final":"shared context","events":[
+                {"type":"execution_journal_start"},{"type":"execution_journal_ready"},
+                {"type":"flow_start","name":definition["name"],"nodes":6},
+                {"type":"parallel_start","node_id":"fork","branches":2},
+                {"type":"flow_complete","lifecycle_status":"done","ok":true,"agents_run":0}
+            ]
+        }
+    });
+    let mut missing_fork = wrong_output.clone();
+    missing_fork["run_id"] = json!("parallel-omitted-fork");
+    missing_fork["completed_control_flow"]["final"] = json!(expected);
+    missing_fork["completed_control_flow"]["events"]
+        .as_array_mut()
+        .unwrap()
+        .remove(3);
+    for proof in [wrong_output, missing_fork] {
+        let command_id = proof["run_id"].as_str().unwrap().to_owned();
+        if let Some(sql) = &sql {
+            let error = sql
+                .try_seed("orchestration.run.create", proof, &command_id)
+                .unwrap_err();
+            assert!(
+                error
+                    .message
+                    .contains("completed control flow requires its ordered events"),
+                "{error:?}"
+            );
+        } else {
+            let config = read_connection_file(&root.join("storage-connection.json")).unwrap();
+            let client = StorageV2Client::new(config).unwrap();
+            client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+            let error = client
+                .command(
+                    "orchestration.run.create",
+                    proof.as_object(),
+                    Some(&command_id),
+                    None,
+                )
+                .unwrap_err();
+            assert_eq!(error.code, "database_protocol_error");
+        }
+    }
+    let runs = json_response(&get(server.address, DURABLE), 200);
+    assert_eq!(runs["data"]["runs"].as_array().unwrap().len(), 2);
+
+    drop(server);
+    let server = start(root, connection);
+    let reopened = json_response(
+        &get(server.address, &format!("{DURABLE}/{run_id}/events")),
+        200,
+    );
+    assert_eq!(reopened["data"]["events"], persisted["events"]);
+    assert_eq!(reopened["data"]["run"]["final"], expected);
+}

@@ -1,0 +1,150 @@
+//! Shared proof of one deterministic fork/join with passive control branches.
+//!
+//! The execution planner and durable completion authorities use the same
+//! authored topology, start context, merge semantics, and replay event.
+
+use std::collections::{HashMap, HashSet};
+
+use serde_json::{json, Map, Value};
+
+pub struct ParallelControl<'a> {
+    pub start_id: &'a str,
+    pub join_id: &'a str,
+    pub branches: Vec<&'a str>,
+    fork_id: &'a str,
+    start: &'a Value,
+}
+
+impl ParallelControl<'_> {
+    pub fn event(&self) -> Value {
+        json!({"type":"parallel_start","node_id":self.fork_id,"branches":self.branches.len()})
+    }
+
+    pub fn final_context(&self, input: &str) -> String {
+        let context = start_context(input, self.start);
+        // A walk through passive barriers returns the input context. The
+        // historic join merges each such output, including repeated bytes.
+        merge_outputs(context, std::iter::repeat_n(context, self.branches.len()))
+    }
+
+    pub fn matches_final(&self, input: &str, stored: &str) -> bool {
+        let context = start_context(input, self.start);
+        merged_parts(context, std::iter::repeat_n(context, self.branches.len()))
+            .try_fold(stored, |rest, part| rest.strip_prefix(part))
+            == Some("")
+    }
+}
+
+pub fn start_context<'a>(input: &'a str, start: &'a Value) -> &'a str {
+    if input.trim().is_empty() {
+        if let Some(seed) = start["params"]["seed"]
+            .as_str()
+            .filter(|seed| !seed.trim().is_empty())
+        {
+            return seed;
+        }
+    }
+    input
+}
+
+pub fn merge_outputs<'a>(context: &'a str, outputs: impl IntoIterator<Item = &'a str>) -> String {
+    merged_parts(context, outputs).collect()
+}
+
+fn merged_parts<'a>(
+    context: &'a str,
+    outputs: impl IntoIterator<Item = &'a str>,
+) -> impl Iterator<Item = &'a str> {
+    let mut empty = context.is_empty();
+    std::iter::once(context).chain(outputs.into_iter().flat_map(move |output| {
+        let separator = if empty { "" } else { "\n\n" };
+        empty &= output.is_empty();
+        [separator, output]
+    }))
+}
+
+pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a>> {
+    let mut by_id = HashMap::new();
+    let (mut start, mut fork, mut stop) = (None, None, None);
+    for node in definition.get("nodes")?.as_array()? {
+        let id = node["id"].as_str().filter(|id| !id.is_empty())?;
+        if node["type"] != "control" || by_id.insert(id, node).is_some() {
+            return None;
+        }
+        match node["kind"].as_str()? {
+            "start" if start.replace(id).is_none() => {}
+            "parallel" if fork.replace(id).is_none() => {}
+            "stop" if stop.replace(id).is_none() => {}
+            "barrier" => {}
+            _ => return None,
+        }
+    }
+    let (start, fork, stop) = (start?, fork?, stop?);
+    let mut edges = HashSet::new();
+    let mut forward: HashMap<&str, Vec<&str>> = HashMap::new();
+    for edge in definition.get("edges")?.as_array()? {
+        let (from, to) = (edge["from"].as_str()?, edge["to"].as_str()?);
+        if !by_id.contains_key(from) || !by_id.contains_key(to) || !edges.insert((from, to)) {
+            return None;
+        }
+        forward.entry(from).or_default().push(to);
+    }
+    let branches = forward.get(fork)?;
+    if branches.len() < 2 || forward.contains_key(stop) {
+        return None;
+    }
+
+    let path_to = |mut id: &'a str, target| {
+        let mut path = Vec::new();
+        let mut seen = HashSet::new();
+        while seen.insert(id) {
+            path.push(id);
+            if id == target {
+                return Some(path);
+            }
+            let [next] = forward.get(id)?.as_slice() else {
+                return None;
+            };
+            id = next;
+        }
+        None
+    };
+    let prefix = path_to(start, fork)?;
+    let paths = branches
+        .iter()
+        .map(|entry| path_to(entry, stop))
+        .collect::<Option<Vec<_>>>()?;
+    let (first, rest) = paths.split_first()?;
+    let join = first
+        .iter()
+        .copied()
+        .find(|id| rest.iter().all(|path| path.contains(id)))?;
+    // All paths are linear barrier chains, so this is also the nearest
+    // reachable common barrier in the engine's first-branch ordering.
+    if by_id.get(join)?["kind"] != "barrier" {
+        return None;
+    }
+    let mut visited: HashSet<_> = prefix.into_iter().collect();
+    for path in &paths {
+        for id in path.iter().copied().take_while(|id| *id != join) {
+            if !visited.insert(id) {
+                return None;
+            }
+        }
+    }
+    for id in path_to(join, stop)? {
+        if !visited.insert(id) {
+            return None;
+        }
+    }
+    if visited.len() != by_id.len() {
+        return None;
+    }
+    Some(ParallelControl {
+        start_id: start,
+        join_id: join,
+        branches: branches.clone(),
+        fork_id: fork,
+        start: by_id[start],
+    })
+}

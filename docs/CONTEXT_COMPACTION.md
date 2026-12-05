@@ -250,14 +250,23 @@ on the selected Offering. The summary uses that deployment once without tool
 declarations. The existing manual preservation budget keeps recent Turns and
 the historical user carrier preserves the opening request as evidence.
 
+The same resident also checks a pending marker before a whole-round retry
+when an incomplete text stream was discarded. This path keeps the current
+Attempt and excludes injected steering, accepted Tool calls and thinking or
+working-fact input from the abandoned stream. The Worker rechecks the exact
+catalog revision before claiming the marker so an earlier zero quote cannot
+authorize a summary after a pricing update. The scheduling acknowledgment
+still reports `next_reply` because the running stream may finish without a
+retry.
+
 The stored terminal working view carries the request ID. Only then can the
 resident retire the same version and value of the marker. If retirement
 fails, a later reply carrying that durable view can retry the deletion
 without another summary. A declined summary or a window filled by tool
 schemas keeps the marker and preserves ordinary reply admission. Paid or
 unpriced routes require a separate metered authorization for an extra
-exchange. Waking an existing reply and handling schedules for other history
-forms remain separate migration work.
+exchange. Later model rounds after tool calls and other history forms remain
+separate migration work.
 
 **Alternatives rejected:** keeping the 409 (the owner of a busy Router can
 never compact); stopping or waiting for the running reply (loses or delays work

@@ -12,6 +12,7 @@ fn automation_model_actions_reuse_scoped_attempts_on_both_authorities() {
 fn exercise_agent(sqlite: bool) {
     const TOKEN: &str = "tofu_live_automation_agent_fixture";
     const OBJECTIVE: &str = "Answer the owner's approved automation prompt";
+    const ARTIFACT: &str = "verified-automation-artifact";
     let root = unique_test_dir("automation-agent");
     let storage = root.join("storage.json");
     let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
@@ -57,6 +58,8 @@ fn exercise_agent(sqlite: bool) {
     let observed = Arc::clone(&calls);
     let agent_caps = Arc::new(Mutex::new(Vec::new()));
     let observed_caps = Arc::clone(&agent_caps);
+    let (artifact_ready, allow_reply) = mpsc::channel();
+    let allow_reply = Mutex::new(allow_reply);
     let provider = MockHttpServer::start(move |mut socket| {
         let request = read_http_post_json(&mut socket);
         let message = request["messages"].as_array().unwrap().last().unwrap();
@@ -89,7 +92,13 @@ fn exercise_agent(sqlite: bool) {
             }
         };
         assert!(request["tools"].is_null() || request["tools"] == json!([]));
-        observed.fetch_add(1, Ordering::SeqCst);
+        if observed.fetch_add(1, Ordering::SeqCst) == 0 {
+            allow_reply
+                .lock()
+                .unwrap()
+                .recv_timeout(WATCHDOG)
+                .expect("artifact lineage fixture");
+        }
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &sse_text(response)).unwrap();
         sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
@@ -146,9 +155,18 @@ fn exercise_agent(sqlite: bool) {
         })
     };
     let agent_steps = |arguments: Value| json!([{"id":"agent","action":"agent.run","after":[],"arguments":arguments}]);
+    let verification_steps = |producer: Value| {
+        json!([
+            {"id":"agent","action":"agent.run","after":[],"arguments":producer},
+            {"id":"verify","action":"result.verify","after":["agent"],"arguments":{
+                "resultRef":{"$source":{"from":"steps/agent","pointer":"/resultRef"}},
+                "checks":[{"id":ARTIFACT,"kind":"artifact"}],
+            }},
+        ])
+    };
     let (runs, trigger, id) = publish(
         "native-agent-new",
-        agent_steps(json!({"objective":OBJECTIVE,"conversationPolicy":"new"})),
+        verification_steps(json!({"objective":OBJECTIVE,"conversationPolicy":"new"})),
         512,
     );
     let _child = ResidentChild::spawn(
@@ -159,7 +177,48 @@ fn exercise_agent(sqlite: bool) {
         "automation-agent-resident",
         engine_log.clone(),
     );
+    let producing = wait_until("owned automation producer", || {
+        let current = app.request("GET", &runs, TOKEN, None, 200);
+        let run = current["data"]["items"]
+            .as_array()?
+            .iter()
+            .find(|run| run["id"] == id)?;
+        let output = &run["steps"]["agent"]["output"];
+        (output["taskId"].is_string() && output["conversationId"].is_string())
+            .then(|| output.clone())
+    });
+    let fixture = json!({
+        "user_id":OWNER_ID,"artifact_id":ARTIFACT,"conv_id":producing["conversationId"],
+        "task_id":producing["taskId"],"source":"automation_fixture","format":"markdown",
+        "title":"Automation artifact","content":"Verified artifact body","created_at":now_unix_ms(),
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "artifact.create", ARTIFACT, fixture);
+    } else {
+        client
+            .command("artifact.create", fixture.as_object(), Some(ARTIFACT), None)
+            .unwrap();
+    }
+    let artifact = client
+        .query(
+            "artifact.get",
+            json!({"user_id":OWNER_ID,"artifact_id":ARTIFACT}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(artifact["id"], ARTIFACT);
+    artifact_ready.send(()).unwrap();
     let finished = wait_for_run(&runs, &id);
+    assert_eq!(
+        finished["steps"]["verify"]["output"]["passed"], true,
+        "{finished}"
+    );
+    assert!(
+        finished["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
+            .as_str()
+            .is_some_and(|id| id.starts_with("artifact:"))
+    );
     assert_eq!(
         finished["status"],
         "succeeded",
@@ -365,4 +424,26 @@ fn exercise_agent(sqlite: bool) {
     let missing = wait_for_run(&missing_runs, &missing_id);
     assert_eq!(missing["steps"]["flow"]["error"]["code"], "flow_definition_unavailable", "{missing}");
     assert_eq!(calls.load(Ordering::SeqCst), 6);
+
+    let (wrong_runs, _, wrong_id) = publish(
+        "native-agent-wrong-artifact",
+        verification_steps(
+            json!({"objective":OBJECTIVE,"conversationPolicy":"reuse","conversationId":conversation}),
+        ),
+        512,
+    );
+    let wrong = wait_for_run(&wrong_runs, &wrong_id);
+    assert_eq!(wrong["steps"]["agent"]["status"], "succeeded", "{wrong}");
+    assert_eq!(
+        wrong["steps"]["verify"]["error"]["code"], "verification_failed",
+        "{wrong}"
+    );
+    assert_eq!(
+        wrong["steps"]["verify"]["output"]["checks"][0]["passed"],
+        false
+    );
+    assert!(wrong["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
+        .as_str()
+        .is_some_and(|reference| reference.starts_with("artifact-check:")));
+    assert_eq!(calls.load(Ordering::SeqCst), 7);
 }

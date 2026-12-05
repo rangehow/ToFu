@@ -95,8 +95,12 @@ impl ContextBudgetConfig {
 pub struct ScheduledSummary<'a> {
     pub budget: ContextBudgetConfig,
     pub provider: &'a dyn ProviderPort,
-    pub request_id: &'a str,
+    pub request_id: String,
     pub attempt_id: &'a str,
+}
+
+pub trait ScheduledSummarySource: Send + Sync {
+    fn claim(&self) -> Option<ScheduledSummary<'_>>;
 }
 
 /// Calibrated fast token estimator (CJK ~1.5 tokens/char, ASCII ~0.25 tokens/char).

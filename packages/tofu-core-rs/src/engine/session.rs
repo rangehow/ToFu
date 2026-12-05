@@ -33,7 +33,7 @@ use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
 use super::context::{
     enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
-    ContextBudgetConfig, ContextEnforcement, ScheduledSummary, DEFAULT_MAX_INLINE_TOOL_CHARS,
+    ContextBudgetConfig, ContextEnforcement, ScheduledSummarySource, DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
 use super::events::Emitter;
@@ -96,8 +96,8 @@ pub struct Ports<'a> {
 pub struct RuntimeOptions<'a> {
     /// Automatic context budget enforcement & L2 summary compaction.
     pub context_budget: Option<ContextBudgetConfig>,
-    /// Fenced owner's first-round summary using an exact zero-cost exchange.
-    pub scheduled_summary: Option<ScheduledSummary<'a>>,
+    /// Fenced owner's summary at an eligible plain-text model boundary.
+    pub scheduled_summary: Option<&'a dyn ScheduledSummarySource>,
     /// Durable artifact offloader for oversized tool results (`tool_compacted`).
     pub artifact_offloader: Option<&'a dyn ArtifactOffloadPort>,
     /// Repair & schema-validate malformed tool arguments before effect entry.
@@ -172,7 +172,7 @@ enum RoundEnd {
     },
     /// The stream ended without a provider finish: resend the identical
     /// request in a new round.
-    Resend,
+    Resend { text_only: bool },
     /// A whole-turn re-run (`turn_retry`) after `backoff_s`.
     RetryTurn {
         backoff_s: f64,
@@ -289,19 +289,23 @@ pub fn run_with_runtime(
 impl Loop<'_> {
     fn drive(&mut self) {
         let mut round: u32 = 0;
+        let mut canonical_text_retry = true;
+        let mut applied_scheduled_request = None;
         loop {
             round += 1;
             if self.cancel.is_cancelled() {
                 return self.settle_stopped("");
             }
-            if let Err(error) = self.inject_round_steers() {
-                return self.settle_storage_failure(&error);
+            match self.inject_round_steers() {
+                Ok(steered) => canonical_text_retry &= !steered,
+                Err(error) => return self.settle_storage_failure(&error),
             }
             let mut compacted = false;
-            let mut applied_scheduled_request = None;
-            let scheduled = self.runtime.scheduled_summary.as_ref().filter(|_| round == 1);
+            let scheduled = self.runtime.scheduled_summary
+                .filter(|_| canonical_text_retry && applied_scheduled_request.is_none())
+                .and_then(ScheduledSummarySource::claim);
             let budgets = [
-                scheduled.map(|summary| (&summary.budget, Some(summary))),
+                scheduled.as_ref().map(|summary| (&summary.budget, Some(summary))),
                 self.runtime.context_budget.as_ref().map(|budget| (budget, None)),
             ];
             for (budget_cfg, scheduled) in budgets.into_iter().flatten() {
@@ -338,7 +342,9 @@ impl Loop<'_> {
                         }
                         self.flush_events();
                         if adopted {
-                            applied_scheduled_request = scheduled.map(|summary| summary.request_id);
+                            if let Some(summary) = scheduled {
+                                applied_scheduled_request = Some(summary.request_id.clone());
+                            }
                             break;
                         }
                     }
@@ -366,10 +372,12 @@ impl Loop<'_> {
                     kind,
                     detail,
                 } => return self.settle_failed(round, &finish_reason, &kind, &detail),
-                RoundEnd::Resend => {
+                RoundEnd::Resend { text_only } => {
+                    canonical_text_retry &= text_only;
                     self.emit("round_end", json!({"roundNum": round, "reason": "resend"}));
                 }
                 RoundEnd::RetryTurn { backoff_s, kind } => {
+                    canonical_text_retry = false;
                     self.emit("round_end", json!({"roundNum": round, "reason": "error"}));
                     self.emit(
                         "retry_reset",
@@ -408,6 +416,7 @@ impl Loop<'_> {
                             round_num: i64::from(round),
                         });
                         if let StallDecision::Nudge(nudge) = decision {
+                            canonical_text_retry = false;
                             self.stall_nudges += 1;
                             self.trace.messages.push(nudge.assistant);
                             self.trace.messages.push(nudge.nudge);
@@ -430,7 +439,10 @@ impl Loop<'_> {
                             });
                             let answer = format!("{}{text}", self.live_text);
                             self.trace.content = delivered_answer(&answer).into_owned();
-                            if round == 1 && finish_reason == "stop" && confirmed.is_empty()
+                            let publishes_scheduled_retry = canonical_text_retry
+                                && applied_scheduled_request.is_some();
+                            if (round == 1 || publishes_scheduled_retry)
+                                && finish_reason == "stop" && confirmed.is_empty()
                                 && pre_executed.is_empty()
                             {
                                 self.ports.store.stage_completed_model_view(
@@ -438,8 +450,8 @@ impl Loop<'_> {
                                     self.fallback.model_for_request(false),
                                     &self.trace.content,
                                     &self.trace.messages,
-                                    compacted,
-                                    applied_scheduled_request,
+                                    compacted || publishes_scheduled_retry,
+                                    applied_scheduled_request.as_deref(),
                                 );
                             }
                             return self.settle_done(round, &finish_reason);
@@ -447,6 +459,7 @@ impl Loop<'_> {
                         self.flush_events();
                         continue;
                     }
+                    canonical_text_retry = false;
                     self.trace.messages.push(Message {
                         images: Vec::new(),
                         videos: Vec::new(),
@@ -467,11 +480,12 @@ impl Loop<'_> {
         }
     }
 
-    fn inject_round_steers(&mut self) -> Result<(), StoreError> {
+    fn inject_round_steers(&mut self) -> Result<bool, StoreError> {
         let records = self.retry_transient(|store| store.take_steers())?;
         let items = take_steers(&records, Vec::new(), &self.ledger);
+        let steered = !items.is_empty();
         inject_steers(&mut self.trace.messages, items, &mut self.ledger);
-        Ok(())
+        Ok(steered)
     }
 
     fn request_round(&mut self, round: u32) -> RoundEnd {
@@ -511,6 +525,7 @@ impl Loop<'_> {
             // Everything emitted so far is durable before the paid request.
             self.flush_events();
             let mut streamed = String::new();
+            let mut streamed_thinking = false;
             let mut announced: Vec<ToolCall> = Vec::new();
             let provider = self.ports.provider;
             let tools = self.ports.tools;
@@ -538,6 +553,7 @@ impl Loop<'_> {
                         }
                         StreamItem::Thinking(thinking) => {
                             if !thinking.is_empty() {
+                                streamed_thinking = true;
                                 self.emit("delta", json!({"thinking": thinking}));
                                 self.flush_events();
                             }
@@ -621,7 +637,12 @@ impl Loop<'_> {
             }
             if let ProviderOutcome::Dropped { .. } = outcome {
                 self.reset_live_text(round, &streamed);
-                return RoundEnd::Resend;
+                return RoundEnd::Resend {
+                    text_only: attempt == 0
+                        && announced.is_empty()
+                        && !streamed_thinking
+                        && fact_input.is_none(),
+                };
             }
             match self.fallback.on_outcome(python_round, &outcome) {
                 FallbackDecision::Accept { .. } => {

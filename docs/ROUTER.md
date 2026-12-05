@@ -3202,6 +3202,9 @@ target execution authority. See
   The directory also reads the latest Coordinator report for the current
   binding and returns its title, kind, Turn ID, creation time and unread state.
   Both authorities use the existing report head and owned Turn metadata.
+  The board summary and commitment counts come from the existing progress head
+  for that binding revision. An open commitment appears overdue here after its
+  due time has passed and a wake has been recorded.
 - Browser (R8): `frontend/src/features/global-router.ts` renders the main
   coordinator card (总负责人 / Main coordinator) with the project coordinator
   card's classes into `#globalRouterEntry`, the leader slot just above

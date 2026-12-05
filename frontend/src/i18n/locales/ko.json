@@ -5957,6 +5957,8 @@
   "tool.hallucinatedTip": "모델이 이번 턴에 존재하지 않는 도구를 호출했습니다. 호출은 거부되었으며 실행되지 않았습니다.",
   "tool.noContent": "반환된 내용이 없습니다.",
   "tool.notStarted": "시작 안 됨",
+  "tool.publicWebShareApprovalRequired": "이 공개 페이지를 공유하려면 승인이 필요합니다.",
+  "tool.publicWebAudienceApprovalRequired": "페어링된 네트워크에서 이 공개 페이지를 사용하려면 승인이 필요합니다.",
   "tool.workspaceExecutionApprovalRequired": "이 작업 공간에서 명령을 실행하려면 승인이 필요합니다.",
   "tool.notStartedTip": "도구가 시작되지 않았습니다. 세부 정보를 펼쳐 원인을 확인하세요.",
   "tool.outsideWorkspaceItem": "거부됨 — 작업 영역 외부에 있음(전체 사유는 툴팁 참고).",

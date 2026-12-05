@@ -11,7 +11,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Python `http.client` limits on one header line and the header count.
-pub(crate) const MAX_HEADER_LINE: usize = 65536;
+use tofu_resource_fabric::network::public_page::MAX_HEADER_LINE;
 const MAX_HEADERS: usize = 100;
 
 /// A parsed URL with Python `urlparse` host semantics (userinfo stripped,

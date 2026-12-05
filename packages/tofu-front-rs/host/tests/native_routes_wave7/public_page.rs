@@ -571,6 +571,8 @@ async fn approved_site_adopts_a_later_delegated_provider() {
 }
 
 async fn exercise_download(named: bool, delegated: bool, follows_delegation: bool) {
+    use super::tcp_forward::{fixture_change, workspace_command, workspace_placement};
+    use tofu_resource_fabric::workspace_execution::WorkspaceExecReply;
     use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
@@ -628,7 +630,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
                 proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
                 proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
                 downloads += 1;
-                if downloads == 2 + usize::from(follows_delegation) { break; }
+                if downloads == 2 + 2 * usize::from(follows_delegation) { break; }
             }
         }
     });
@@ -648,7 +650,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         (json!({
             "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
             "ceilings":{
-                "file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false},
+                "file-provider":{"write":follows_delegation,"exec":follows_delegation,"gui":false,"egress":true,"codex_login":false},
                 "file-replacement":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}
             }
         }), 1),
@@ -684,6 +686,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let server = tokio::spawn(async move { let _ = serve(listener, host, stopped).await; });
 
     let provider_config = directory.0.join("provider.json");
+    let provider_root = directory.0.join("workspace");
     let offer = if named { service.target().to_owned() } else { format!("public-site:{site}") };
     let mut local_provider = json!({
         "agent_id":"file-provider",
@@ -695,6 +698,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "service_id":"files", "target":offer,
             "protocol":"http", "bridge_kind":"service_relay"
         }]});
+    }
+    if follows_delegation {
+        std::fs::create_dir(&provider_root).unwrap();
+        local_provider["share_roots"] = json!([{"name":"files","path":provider_root,"filesystem_id":"fixture-files"}]);
     }
     std::fs::write(&provider_config, local_provider.to_string()).unwrap();
     let change_delegation = |action: &'static str| {
@@ -713,6 +720,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
         Command::new(&binary)
             .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
+            .args(follows_delegation.then_some("--allow-write"))
+            .args(follows_delegation.then_some("--allow-exec"))
             .env("TOFU_DESKTOP_CONFIG", &provider_config)
             .env("http_proxy", &proxy_url).env("no_proxy", "127.0.0.1")
             .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
@@ -880,6 +889,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let home_data = directory.0.clone();
     let (length, from_home) = tokio::task::spawn_blocking(move || {
         use std::io::Read;
+        if follows_delegation {
+            let check = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
+            relay_socket::check_command_web(check, 1, &[public_file].into()).unwrap();
+        }
         let stream = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
         let (head, mut body) = if named {
             let id = ServiceId::parse("files").unwrap();
@@ -895,9 +908,30 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }).await.unwrap();
     assert_eq!(length, Some(bytes.len() as u64));
     assert_eq!(from_home, bytes);
+    let inputs = json!({"workspace":"Resource downloads", "services":{"DOWNLOAD_URL":public_file}});
     if follows_delegation {
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(snapshot["data"]["rev"], receipt["data"]["revision"]);
+        fixture_change(address, &admin, json!({
+            "operation":"register_workspace","name":"Resource downloads","workspace_root":provider_root,
+            "workspace_write":true,"workspace_exec":true,
+            "native":{"node_id":"file-provider","root_id":"file-provider.files","filesystem_id":"fixture-files"}
+        })).await;
+        let mut plan_input = inputs.clone();
+        plan_input["execute"] = true.into();
+        let plan = workspace_placement(&directory.0, plan_input).await.unwrap();
+        assert_eq!(plan["execution"]["node"], "file-provider");
+        assert_eq!(plan["execution"]["run_command"]["services"], inputs["services"]);
+        let result = workspace_command(&directory.0, &inputs,
+            r#"curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" && printf '%s' "$DOWNLOAD_URL""#).await;
+        let WorkspaceExecReply::Finished { node, output } = result else {
+            panic!("Could not read the shared file in its serving workspace: {result:?}");
+        };
+        assert_eq!(node.as_str(), "file-provider");
+        assert_eq!(output.exit_code, Some(0), "{output:?}");
+        assert_eq!(std::fs::read(provider_root.join("shared.bin")).unwrap(), bytes);
+        let port = output.stdout.strip_prefix("http://").unwrap().split('/').next().unwrap();
+        assert!(tokio::net::TcpStream::connect(port).await.is_err());
         let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
         let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
         let candidates = shared["providers"].as_array().unwrap();
@@ -933,6 +967,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
+        let refused = workspace_command(&directory.0, &inputs, "touch unexpected-execution").await;
+        assert!(matches!(refused, WorkspaceExecReply::Refused { detail }
+            if detail.contains("No authorized webpage route")));
+        assert!(!provider_root.join("unexpected-execution").exists());
         let (mut child, loopback) = web_forward.take().unwrap();
         let (status, body) = read_forwarded_public_file(loopback).await;
         assert_eq!(status, 404);

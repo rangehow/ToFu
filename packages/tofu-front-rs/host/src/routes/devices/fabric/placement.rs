@@ -39,13 +39,14 @@ impl NativeRoutes {
                 )
                 .await
                 .map_err(command_refusal)?;
-            if !command.services.is_empty() {
+            let tcp = command.services.service_ids();
+            if !tcp.is_empty() {
                 self.check_tcp_service_placement(
                     owner,
                     &link,
                     &target.node_id,
                     &config,
-                    &command.services.service_ids(),
+                    &tcp,
                 )
                 .await?;
             }

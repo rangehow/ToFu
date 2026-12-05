@@ -105,14 +105,27 @@ impl NativeRoutes {
             .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
             .ok_or_else(unavailable_node)?;
         if !services.is_empty() {
-            if !self.desktop_commands.workspace_command_services_available(&link) {
+            let has_web = services.web().next().is_some();
+            let minimum = if has_web {
+                tofu_resource_fabric::native_workspace::EXEC_SERVICES_WEB_VERSION
+            } else {
+                1
+            };
+            if !self.desktop_commands.workspace_command_services_available(&link, minimum) {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    "The paired workspace node needs the command TCP service feature.",
+                    if has_web { "The paired workspace node needs the command web service feature." }
+                    else { "The paired workspace node needs the command TCP service feature." },
                 ));
             }
-            let services = services.service_ids();
-            super::tcp::authorize_command_services(config, &node, &services)?;
+            let tcp = services.service_ids();
+            if !tcp.is_empty() {
+                super::tcp::authorize_command_services(config, &node, &tcp)?;
+            }
+            if has_web {
+                let pages = services.web().map(|(_, page)| page.clone()).collect();
+                self.check_command_web(owner, Some((&node, &link.credential)), pages).await?;
+            }
         }
         Ok((path, link))
     }
@@ -136,8 +149,9 @@ impl NativeRoutes {
         ).await?;
         let node = path.node_id.clone();
         check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
-        if selection.is_some() && !request.services.is_empty() {
-            self.check_tcp_service_placement(owner, &link, &node, &config, &request.services.service_ids())
+        let tcp = request.services.service_ids();
+        if selection.is_some() && !tcp.is_empty() {
+            self.check_tcp_service_placement(owner, &link, &node, &config, &tcp)
                 .await.map_err(io::Error::other)?;
         }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;

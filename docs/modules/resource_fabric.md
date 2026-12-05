@@ -591,15 +591,30 @@ execution approved by the node and its Home device ceiling. Each target
 resource supplies its own grants after a migration.
 
 A command can declare toolchains in `runtimes`, such as `["git", "cargo"]`.
-Home verifies the current selected node's reported toolchains while holding
-the workspace lease and before reserving a command on the node. A command
-sent by workspace name can also require named TCP services in the same
-call. Home checks for eligible authorized routes for the selected node
-before execution. An execution requirement can return a refusal before the
-command enters. The existing relay rechecks credentials and grants when
-opening each connection. This removes the separate placement call for
-ordinary task execution. Read-only planning remains available and its
-returned command arguments retain the required toolchain names.
+Home verifies the selected node's reported toolchains while holding the
+workspace lease and before reserving a command. A command sent by workspace
+name can also require named TCP services in the same call.
+
+`run_command.services` accepts approved public HTTP(S) URLs on a Linux Home
+and on paired Linux workspaces. For example, map `DOWNLOAD_URL` to
+`https://example.com/archive.tar.gz` and run `curl --fail "$DOWNLOAD_URL"`.
+ToFu provides a temporary local GET URL for the approved origin. One
+listener serves all bindings to that origin for the life of the command.
+TCP service addresses continue to provide a local `host:port`.
+
+Home checks that the command's consumer has an eligible authorized web
+route before starting the command. A workspace uses the paired-node
+audience and requires version 2 of `workspace_exec_services`. If it runs
+on the serving node, an explicit binding can use that node under the same
+paired-node grant. Every actual read resolves the current export and checks
+authorization again. The listener and local sockets close on command exit
+or stop. Read-only placement can check the requirements and return the
+same command arguments, including their logical addresses and toolchains.
+
+**Alternatives considered.** Starting a separate forward process for each
+command would leave scripts responsible for picking a pairing and managing
+its lifetime. Per-origin listeners reuse the same approved web reader as the
+CLI. The binding applies to the declaring command and its local clients.
 
 The node opens the registered directory without following symlinks and runs
 the command under its existing project command guard and process supervisor.

@@ -15,8 +15,10 @@ cargo build --locked --offline --bin tofu-trading
 
 Run from a manager-issued storage connection file for the replay owner. Pass a
 JSON scenario with a UUID `run_id`, replay `config`, dated `bars`, and optional
-`decisions` and fee policy. The plugin emits a receipt only after its checkpoint
-and trading day commit together.
+`decisions` keyed by decision date and a fee policy. The runner emits one JSON
+line per newly settled day after the checkpoint and receipt commit together,
+followed by a run status line. The status and day commands read the accepted
+records without reopening the scenario.
 
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json

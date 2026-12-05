@@ -19,7 +19,7 @@ use tofu_resource_fabric::{changes, domain::Inventory, ServiceId};
 use tofu_resource_fabric::network::{
     http_service::{self, HttpService},
     public_page::{
-        place_public_page_for, public_web_shares, PeerPageRequest, PublicPage, PublicPageReply,
+        public_web_shares, PeerPageRequest, PublicPage, PublicPageReply, PublicWebPlacement,
         PublicWebScope, DELEGATION_FEATURE, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
     },
     NetworkServiceExport,
@@ -29,7 +29,7 @@ use tofu_resource_fabric::{
     changes::{public_web_approval, DelegatedPublicWebGrant, PublicWebApproval, PublicWebReview, PublicWebReviewReason},
     error::{codes, FabricError},
     network::{NetworkTopology, ReachabilityState},
-    network::public_page::{PublicWebRead, PublicWebShare},
+    network::public_page::{place_public_page_for, PublicWebRead, PublicWebShare},
     workspace_execution::CommandServiceReviews,
 };
 
@@ -40,6 +40,13 @@ struct WebRead {
     prefers_stream: bool,
     shared_export: bool,
     owner_review: bool,
+}
+
+impl WebRead {
+    #[cfg(target_os = "linux")]
+    fn command(shared_export: bool) -> Self {
+        Self { prefers_stream: true, shared_export, owner_review: false }
+    }
 }
 
 struct SelectedWebProvider {
@@ -87,15 +94,7 @@ impl NativeRoutes {
         inventory: Option<&Inventory>,
     ) -> std::io::Result<Vec<PublicWebReview>> {
         let pages: BTreeMap<_, _> = pages.into_iter().map(|page| (page.target().to_owned(), page)).collect();
-        let mut missing = Vec::new();
-        for page in pages.into_values() {
-            if self.command_web_provider_in_config(owner, source, &page, config).await
-                .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
-                .is_none()
-            {
-                missing.push(page);
-            }
-        }
+        let missing = self.missing_command_web_pages(owner, source, pages.into_values().collect(), config).await?;
         if missing.is_empty() {
             return Ok(Vec::new());
         }
@@ -166,25 +165,50 @@ impl NativeRoutes {
         }
         let (config, _) = load_config(self, owner).await
             .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
-        let mut checked = BTreeSet::new();
-        for page in pages {
-            if checked.insert(page.target().to_owned()) {
-                self.command_web_provider_in_config(owner, source, &page, &config).await
-                    .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
-                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                        format!("No authorized webpage route is available to the command for {}.", page.target())))?;
-            }
+        if let Some(page) = self.missing_command_web_pages(owner, source, pages, &config).await?.first() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("No authorized webpage route is available to the command for {}.", page.target()),
+            ));
         }
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn missing_command_web_pages(
+        &self,
+        owner: i64,
+        source: Option<(&NodeId, &str)>,
+        pages: Vec<PublicPage>,
+        config: &Map<String, Value>,
+    ) -> std::io::Result<Vec<PublicPage>> {
+        if pages.is_empty() {
+            return Ok(pages);
+        }
+        let read = WebRead::command(source.is_some());
+        let Some((inventory, bindings)) = self.public_web_inventory(
+            owner, "", source, &pages, read, &BTreeSet::new(), config,
+        ).await.map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))? else {
+            return Ok(pages);
+        };
+        let now = now_millis() as f64 / 1000.0;
+        let Ok(placement) = PublicWebPlacement::new(&inventory, now) else {
+            return Ok(pages);
+        };
+        let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
+        let mut checked = BTreeSet::new();
+        Ok(pages.into_iter().filter(|page| {
+            checked.insert(page.target().to_owned())
+                && self.select_public_web_route(&placement, &bindings, consumer, page, read).is_none()
+        }).collect())
     }
 
     #[cfg(target_os = "linux")]
     pub(super) async fn command_web_provider_in_config(
         &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage, config: &Map<String, Value>,
     ) -> Result<Option<NodeId>, RouteStorageError> {
-        self.select_public_web_provider(owner, "", source, page, WebRead {
-            prefers_stream: true, shared_export: source.is_some(), owner_review: false,
-        }, &BTreeSet::new(), config).await.map(|provider| provider.map(|provider| provider.node))
+        self.select_public_web_provider(owner, "", source, page, WebRead::command(source.is_some()),
+            &BTreeSet::new(), config).await.map(|provider| provider.map(|provider| provider.node))
     }
 
     async fn read_public_web_for(
@@ -285,17 +309,79 @@ impl NativeRoutes {
         failed: &BTreeSet<NodeId>,
         config: &Map<String, Value>,
     ) -> Result<Option<SelectedWebProvider>, RouteStorageError> {
+        let Some((inventory, mut bindings)) = self.public_web_inventory(
+            owner, tenant, source, std::slice::from_ref(page), read, failed, config,
+        ).await? else {
+            return Ok(None);
+        };
+        let now = now_millis() as f64 / 1000.0;
+        let Ok(placement) = PublicWebPlacement::new(&inventory, now) else {
+            return Ok(None);
+        };
+        let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
+        let Some((node, scope, delegated)) = self.select_public_web_route(
+            &placement, &bindings, consumer, page, read,
+        ) else {
+            return Ok(None);
+        };
+        let Some((binding, credential)) = bindings.remove(&node) else {
+            return Ok(None);
+        };
+        let stream = read.prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
+        Ok(Some(SelectedWebProvider { binding, node, credential, scope, stream, delegated }))
+    }
+
+    fn select_public_web_route(
+        &self,
+        placement: &PublicWebPlacement<'_>,
+        bindings: &LiveBindings,
+        consumer: &NodeId,
+        page: &PublicPage,
+        read: WebRead,
+    ) -> Option<(NodeId, PublicWebScope, bool)> {
+        let select = |stream: bool| {
+            placement.place_for(
+                consumer,
+                page,
+                |provider, scope, delegated| {
+                    bindings.get(provider).is_some_and(|(binding, _)| {
+                        self.desktop_commands.public_web_scope_available(binding, scope)
+                            && (!delegated || self.desktop_commands.web_feature_available(binding, DELEGATION_FEATURE))
+                            && (!stream || self.desktop_commands.public_web_stream_available(binding))
+                    })
+                },
+                read.shared_export,
+            ).ok()
+        };
+        let (decision, scope, delegated) = read.prefers_stream.then(|| select(true)).flatten()
+            .or_else(|| select(false))?;
+        Some((decision.provider_node_id, scope, delegated))
+    }
+
+    /// Project only the scopes requested by this read or admission. Pages
+    /// covered by the same site share use one projection of that site's grant.
+    async fn public_web_inventory(
+        &self,
+        owner: i64,
+        tenant: &str,
+        source: Option<(&NodeId, &str)>,
+        pages: &[PublicPage],
+        read: WebRead,
+        failed: &BTreeSet<NodeId>,
+        config: &Map<String, Value>,
+    ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
         if owner <= 0 {
             return Ok(None);
         }
         let exports: Vec<NetworkServiceExport> =
             registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
-        let scopes: Vec<_> = public_web_shares(page).collect();
+        let scopes: BTreeMap<_, _> = pages.iter().flat_map(public_web_shares)
+            .map(|scope| (scope.target().to_owned(), scope)).collect();
         let mut exports: Vec<_> = exports
             .into_iter()
             .filter(|export| {
                 !failed.contains(&export.provider_node_id)
-                    && scopes.iter().any(|scope| scope.matches_export(export))
+                    && scopes.get(&export.target).is_some_and(|scope| scope.matches_export(export))
                     && source.is_none_or(|(id, _)| {
                         export.allows_consumer(id)
                             && (read.shared_export || export.provider_node_id != *id)
@@ -307,15 +393,16 @@ impl NativeRoutes {
             if !tenant.is_empty() || (source.is_some() && !grant.paired_nodes) {
                 return None;
             }
-            scopes.iter().find(|scope| scope.target() == grant.target).map(|scope| (grant, scope))
+            scopes.get(&grant.target).map(|scope| (grant, scope))
         }).collect();
-        let projected = if scopes_following_delegation.is_empty() {
+        if scopes_following_delegation.is_empty() {
             if exports.is_empty() {
                 return Ok(None);
             }
-            self.egress_provider_inventory(owner, tenant, source, exports).await?
+            self.egress_provider_inventory(owner, tenant, source, exports).await
         } else {
             let home = NodeId::parse("home").expect("stable Home identity");
+            let pinned_nodes: BTreeSet<_> = exports.iter().map(|export| export.provider_node_id.clone()).collect();
             let mut providers = Vec::new();
             for (binding, manifest, credential) in available_web_providers(self, owner, tenant).await? {
                 let node = &manifest.node.id;
@@ -324,7 +411,6 @@ impl NativeRoutes {
                 {
                     continue;
                 }
-                let pinned = exports.iter().any(|export| &export.provider_node_id == node);
                 let before = exports.len();
                 if self.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
                     for (grant, scope) in &scopes_following_delegation {
@@ -333,42 +419,12 @@ impl NativeRoutes {
                         }
                     }
                 }
-                if pinned || exports.len() > before {
+                if pinned_nodes.contains(node) || exports.len() > before {
                     providers.push((binding, manifest, credential));
                 }
             }
-            self.egress_inventory_from_live(owner, source, exports, providers).await?
-        };
-        let Some((inventory, mut bindings)) = projected else {
-            return Ok(None);
-        };
-        let now = now_millis() as f64 / 1000.0;
-        let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
-        let select = |stream: bool| {
-            place_public_page_for(
-                &inventory,
-                consumer,
-                page,
-                |provider, scope, delegated| {
-                    bindings.get(provider).is_some_and(|(binding, _)| {
-                        self.desktop_commands.public_web_scope_available(binding, scope)
-                            && (!delegated || self.desktop_commands.web_feature_available(binding, DELEGATION_FEATURE))
-                            && (!stream || self.desktop_commands.public_web_stream_available(binding))
-                    })
-                },
-                read.shared_export, now,
-            )
-        };
-        let selected = read.prefers_stream.then(|| select(true).ok()).flatten()
-            .or_else(|| select(false).ok());
-        let Some((decision, scope, delegated)) = selected else {
-            return Ok(None);
-        };
-        let Some((binding, credential)) = bindings.remove(&decision.provider_node_id) else {
-            return Ok(None);
-        };
-        let stream = read.prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
-        Ok(Some(SelectedWebProvider { binding, node: decision.provider_node_id, credential, scope, stream, delegated }))
+            self.egress_inventory_from_live(owner, source, exports, providers).await
+        }
     }
 
     pub(super) async fn egress_provider_inventory(
@@ -504,8 +560,16 @@ impl NativeRoutes {
         id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>,
     ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
         let (config, _) = load_config(self, owner).await?;
+        self.select_http_service_in_config(owner, tenant, source, id, shared_export, failed, &config).await
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn select_http_service_in_config(
+        &self, owner: i64, tenant: &str, source: Option<(&NodeId, &str)>,
+        id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>, config: &Map<String, Value>,
+    ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
         let exports: Vec<NetworkServiceExport> =
-            registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
+            registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
         let candidates = exports.into_iter().filter(|export| {
             !failed.contains(&export.provider_node_id)
                 && HttpService::from_export(export).is_some_and(|service| service.id() == id)

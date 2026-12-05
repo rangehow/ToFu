@@ -40,7 +40,7 @@ use crate::pyjson::{compact, py_prefix};
 pub use tofu_contracts::turn_steer::BLOCK_PREFIX as STEER_BLOCK_PREFIX;
 /// `committed_steers.INJECTION_PREVIEW_CHARS`: both storage authorities store
 /// a steer record's preview as `text[:1200]`.
-pub const INJECTION_PREVIEW_CHARS: usize = 1200;
+pub use tofu_contracts::turn_steer::PREVIEW_CHARS as INJECTION_PREVIEW_CHARS;
 /// `_committedSteer` partial note (`committed_steers._PARTIAL_NOTE`).
 pub const PARTIAL_NOTE: &str = "\n[Steered from another server process: only the stored preview of this nonhuman text reached you, so it may be cut off.]";
 /// The receipt bound: `RECEIPT_COMPRESSION_THRESHOLD_BYTES` of

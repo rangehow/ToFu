@@ -2,15 +2,16 @@
 //! registered, authorized one-hop provider when Home cannot connect.
 
 use super::placement::{
-    place_network_with_exports, NetworkPlacementDecision, NetworkPlacementRequest, PlacementPaths,
+    place_network_in_topology, NetworkPlacementDecision, NetworkPlacementRequest, PlacementPaths,
 };
 use super::service_exports::{BridgeKind, DataClassification, NetworkServiceExport};
+use super::topology::NetworkTopology;
 use crate::discovery::NodeManifest;
 use crate::domain::Inventory;
 use crate::error::{codes, FabricError, Result};
 use crate::ids::NodeId;
 use serde::{Deserialize, Serialize};
-use std::net::IpAddr;
+use std::{collections::BTreeMap, net::IpAddr};
 use url::{Host, Url};
 
 pub const FEATURE: &str = "fabric_public_page";
@@ -278,56 +279,100 @@ pub fn place_public_page_for(
     shared_export: bool,
     now: f64,
 ) -> Result<(NetworkPlacementDecision, PublicWebScope, bool)> {
-    let request = NetworkPlacementRequest {
-        task_id: None,
-        task_scope: None,
-        consumer_node_id: consumer.clone(),
-        home_id: None,
-        target: page.target().into(),
-        protocol: page.protocol().into(),
-        configured_proxy_available: false,
-        data_classification: DataClassification::Public,
-        requires_source_egress: false,
-        preferred_provider_nodes: Vec::new(),
-        excluded_provider_nodes: if shared_export { Default::default() } else { [consumer.clone()].into() },
-    };
-    let shares: Vec<_> = public_web_shares(page).collect();
-    let decision = place_network_with_exports(
-        inventory,
-        &request,
-        now,
-        if shared_export { PlacementPaths::ApprovedRelay } else { PlacementPaths::Ordinary },
-        |export| shares.iter().any(|share| share.delegates_export(export)),
-        |export| {
+    PublicWebPlacement::new(inventory, now)?
+        .place_for(consumer, page, provider_supports_scope, shared_export)
+}
+
+/// An observed provider view shared by the public pages in one admission.
+pub struct PublicWebPlacement<'a> {
+    inventory: &'a Inventory,
+    topology: NetworkTopology,
+    exports_by_target: BTreeMap<&'a str, Vec<&'a NetworkServiceExport>>,
+    now: f64,
+}
+
+impl<'a> PublicWebPlacement<'a> {
+    pub fn new(inventory: &'a Inventory, now: f64) -> Result<Self> {
+        let mut exports_by_target: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for export in &inventory.network_exports {
+            exports_by_target
+                .entry(export.target.as_str())
+                .or_default()
+                .push(export);
+        }
+        Ok(Self {
+            inventory,
+            topology: NetworkTopology::build(inventory, now)?,
+            exports_by_target,
+            now,
+        })
+    }
+
+    pub fn place_for(
+        &self,
+        consumer: &NodeId,
+        page: &PublicPage,
+        provider_supports_scope: impl Fn(&NodeId, PublicWebScope, bool) -> bool,
+        shared_export: bool,
+    ) -> Result<(NetworkPlacementDecision, PublicWebScope, bool)> {
+        let inventory = self.inventory;
+        let now = self.now;
+        let (paths, excluded_provider_nodes) = if shared_export {
+            (PlacementPaths::ApprovedRelay, Default::default())
+        } else {
+            (PlacementPaths::Ordinary, [consumer.clone()].into())
+        };
+        let request = NetworkPlacementRequest {
+            task_id: None,
+            task_scope: None,
+            consumer_node_id: consumer.clone(),
+            home_id: None,
+            target: page.target().into(),
+            protocol: page.protocol().into(),
+            configured_proxy_available: false,
+            data_classification: DataClassification::Public,
+            requires_source_egress: false,
+            preferred_provider_nodes: Vec::new(),
+            excluded_provider_nodes,
+        };
+        let shares: Vec<_> = public_web_shares(page).collect();
+        let scoped_exports = || {
+            shares.iter().flat_map(|share| {
+                self.exports_by_target.get(share.target()).into_iter().flatten().copied()
+            })
+        };
+        let eligible_exports = scoped_exports().filter(|export| {
             export.data_policy.allowed_environments.is_empty()
                 && shares.iter().any(|share| {
                     let delegated = share.delegates_export(export);
                     share.matches_export(export)
-                        && provider_supports_scope(
-                            &export.provider_node_id,
-                            share.scope(),
-                            delegated,
-                        )
+                        && provider_supports_scope(&export.provider_node_id, share.scope(), delegated)
                         && (delegated
-                            || inventory
-                                .manifest(&export.provider_node_id)
+                            || inventory.manifest(&export.provider_node_id)
                                 .is_some_and(|manifest| share.is_declared_by(manifest, now)))
                 })
-        },
-    )?;
-    let (scope, delegated) = inventory
-        .network_exports
-        .iter()
-        .find_map(|export| {
-            (decision.export_id.as_deref() == Some(export.id.as_str()))
-                .then(|| shares.iter().find(|share| share.matches_export(export)))
-                .flatten()
-                .map(|share| (share.scope(), share.delegates_export(export)))
-        })
-        .ok_or_else(|| {
-            FabricError::new(codes::INVALID, "web placement requires an approved export")
-        })?;
-    Ok((decision, scope, delegated))
+        });
+        let decision = place_network_in_topology(
+            inventory,
+            &self.topology,
+            &request,
+            now,
+            paths,
+            |export| shares.iter().any(|share| share.delegates_export(export)),
+            eligible_exports,
+        )?;
+        let (scope, delegated) = scoped_exports()
+            .find_map(|export| {
+                (decision.export_id.as_deref() == Some(export.id.as_str()))
+                    .then(|| shares.iter().find(|share| share.matches_export(export)))
+                    .flatten()
+                    .map(|share| (share.scope(), share.delegates_export(export)))
+            })
+            .ok_or_else(|| {
+                FabricError::new(codes::INVALID, "web placement requires an approved export")
+            })?;
+        Ok((decision, scope, delegated))
+    }
 }
 
 pub const PEER_PAGE_PATH: &str = "/api/desktop/public-page";

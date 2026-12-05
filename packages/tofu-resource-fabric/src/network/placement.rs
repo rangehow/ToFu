@@ -95,6 +95,28 @@ pub(super) fn place_network_with_exports(
     may_attempt_without_evidence: impl Fn(&NetworkServiceExport) -> bool,
     allow_export: impl Fn(&NetworkServiceExport) -> bool,
 ) -> Result<NetworkPlacementDecision> {
+    let topology = NetworkTopology::build(inventory, now)?;
+    place_network_in_topology(
+        inventory,
+        &topology,
+        request,
+        now,
+        paths,
+        may_attempt_without_evidence,
+        inventory.network_exports.iter()
+            .filter(|export| export.protocol == request.protocol && allow_export(export)),
+    )
+}
+
+pub(super) fn place_network_in_topology<'a>(
+    inventory: &Inventory,
+    topology: &NetworkTopology,
+    request: &NetworkPlacementRequest,
+    now: f64,
+    paths: PlacementPaths,
+    may_attempt_without_evidence: impl Fn(&NetworkServiceExport) -> bool,
+    exports: impl Iterator<Item = &'a NetworkServiceExport>,
+) -> Result<NetworkPlacementDecision> {
     if request.target.is_empty() || request.protocol.is_empty() {
         return Err(FabricError::new(
             codes::INVALID,
@@ -111,7 +133,6 @@ pub(super) fn place_network_with_exports(
             ),
         ));
     }
-    let topology = NetworkTopology::build(inventory, now)?;
     let mut reasons = Vec::new();
     let mut data_residency_blocked = false;
     let mut policy_blocked = false;
@@ -190,8 +211,8 @@ pub(super) fn place_network_with_exports(
 
     // 3 & 4. Authorized single-hop Service Relay / Task-scoped Egress / Network Gateway.
     let mut candidates: Vec<(u8, u8, usize, f64, NetworkPlacementDecision)> = Vec::new();
-    for export in &inventory.network_exports {
-        if export.protocol != request.protocol || !allow_export(export) {
+    for export in exports {
+        if export.protocol != request.protocol {
             continue;
         }
         if paths == PlacementPaths::Ordinary && export.provider_node_id == request.consumer_node_id

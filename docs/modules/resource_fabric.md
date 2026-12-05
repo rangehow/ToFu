@@ -1011,6 +1011,23 @@ For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named HTTP or TCP service has an eligible route for the selected command node.
 
+**Problem.** Commands with several public URLs repeated live pairing, device
+policy and provider manifest reads for each distinct URL.
+
+**Decision.** Each command admission projects the requested page and site
+grants into one live provider view and builds its reachability index once.
+URLs covered by the same site share use one projection of that grant. Each URL
+still checks its own permissions and route evidence, and a missing approval
+produces the same page review. The native paired-node fixture checks two
+authorized URLs and two missing scopes with two node registry scans. One scan
+loads workspace placement and one loads web providers. Actual reads and
+later admissions recheck current authorization. The projection creates no
+durable rows and performs no outbound probes.
+
+**Alternatives considered.** Caching providers across commands would need
+invalidation for pairing, presence, device policy and grants. Treating a whole
+command as one destination would hide per-page policy and approval decisions.
+
 **Problem.** A command using an offered but unapproved named service got a
 permission error. The caller had to discover the offer and prepare a second
 request with the same service ID.
@@ -1030,6 +1047,30 @@ command attempt.
 **Alternatives considered.** Choosing among several endpoints could share
 a different service than the caller expected. Reopening a review for every
 unavailable or audience-restricted grant would hide the actual refusal.
+
+**Problem.** A registered named service may be approved for Home while a
+command is placed on a paired node that has no access to it. Re-sharing
+the service could change its endpoint, providers, or other consumers.
+
+**Decision.** If current Home command grants identify one exact HTTP or TCP
+endpoint, a placement or command refusal may offer access for the requesting
+paired node. The Home checks the proposed grant against ordinary live placement
+in memory. An existing consumer policy denial, unavailable route, or ambiguous
+endpoint leaves the original refusal in place. The advice names the service
+and recipient and carries a digest of the reviewed grants. The owner review
+shows the retained endpoint and providers. Approval verifies the pairing,
+the reviewed grant and current placement again, then adds one consumer to
+the same eligible exports by the existing config revision check. Other
+audiences, expiration and data policy are preserved.
+
+The extension updates only the affected export rows. Adding `tcp-consumer`
+in the loopback fixture grows the compact JSON configuration by 15 bytes
+per affected export. The existing review record holds the digest and the
+preview. No new grant table, per-use row, or background probe is introduced.
+
+**Alternatives considered.** Extending the paired-network audience would
+grant unrelated nodes access. Resolving the service again from advertisements
+could let a different endpoint take the place of the reviewed grant.
 
 **Problem.** Public URLs in command service bindings used a separate
 refusal path. A preflight could discover a missing share only by checking

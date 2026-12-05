@@ -1480,6 +1480,26 @@ pub(crate) fn require_router_notice_job(
     Ok(job.response())
 }
 
+/// Pin the destination incarnation without accepting its lease from the relay caller.
+pub(crate) fn has_live_router_attempt_job(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    task_id: &str,
+    conversation: &str,
+    turn: &str,
+    attempt: &str,
+) -> io::Result<bool> {
+    let Some(job) = read_job(database, tx, task_id)? else { return Ok(false) };
+    Ok(job.user_id == tx.owner_user_id()
+        && job.tenant_id == tx.tenant_id().to_string()
+        && job.task_kind == "conversation-attempt"
+        && tofu_contracts::router_report_notice::matches_attempt_job(&job.payload, conversation, turn, attempt)
+        && job.cancel_requested_at_ms == 0
+        && !job.claim_owner.is_empty()
+        && job.fencing_token > 0
+        && live_claim_matches(database, &job, &job.claim_owner, job.fencing_token, database.worker_lease_now_ms()?))
+}
+
 pub(crate) fn require_research_harvest_claim(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

@@ -287,6 +287,17 @@ fn read_document(
     read_document_for_owner(database, tx, timer_id, tx.owner_user_id())
 }
 
+pub(crate) fn cancelled_evaluation_frontier(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    count: i64,
+) -> io::Result<bool> {
+    Ok(read_document(database, tx, timer_id)?.is_some_and(|timer| {
+        timer["status"] == "cancelled" && timer["poll_count"] == count
+    }))
+}
+
 fn put_document(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
@@ -1070,6 +1081,11 @@ pub(crate) fn execute(
             };
             if text_field(&document, "status")? != "active" {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
+            }
+            if let Some(count) = document["poll_count"].as_i64() {
+                crate::worker_job::request_timer_evaluation_cancel(
+                    database, tx, timer_id, count, *updated_at_ms,
+                )?;
             }
             delete_indexes(database, tx, &document)?;
             document.insert("status".to_owned(), json!("cancelled"));

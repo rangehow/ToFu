@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 pub const EVALUATION_JOB_KIND: &str = "timer-poll";
 pub const EVALUATION_JOB_PREFIX: &str = "timer-poll:";
 pub const EVALUATION_WORKER_LEASE_MS: u64 = 60_000;
+pub const EVALUATION_CANCEL_REASON: &str = "Timer cancelled";
 pub const CREATE_NAME: &str = "timer_create";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -194,6 +195,16 @@ impl EvaluationAdmission {
 
 pub fn evaluation_job_id(owner: u64, timer: &str, committed_polls: i64) -> String {
     format!("{EVALUATION_JOB_PREFIX}{owner}:{committed_polls}:{timer}")
+}
+
+pub fn evaluation_job_identity<'a>(
+    owner: u64,
+    task: &str,
+    payload: &'a Value,
+) -> Option<(&'a str, i64)> {
+    let timer = payload["timerId"].as_str().filter(|id| !id.is_empty())?;
+    let count = payload["pollCount"].as_i64().filter(|count| *count >= 0)?;
+    (evaluation_job_id(owner, timer, count) == task).then_some((timer, count))
 }
 
 /// Legacy poll IDs include the timer ID when it fits. The ledger already

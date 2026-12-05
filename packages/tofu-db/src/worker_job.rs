@@ -1341,6 +1341,27 @@ pub(crate) fn timer_evaluation_admitted(
     }))
 }
 
+pub(crate) fn request_timer_evaluation_cancel(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    count: i64,
+    now_ms: u64,
+) -> io::Result<()> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, evaluation_job_identity, EVALUATION_CANCEL_REASON, EVALUATION_JOB_KIND,
+    };
+    let owner = transaction.owner_user_id();
+    let task = evaluation_job_id(owner, timer, count);
+    if read_job(database, transaction, &task)?.is_some_and(|job| {
+        job.user_id == owner && job.task_kind == EVALUATION_JOB_KIND
+            && evaluation_job_identity(owner, &task, &job.payload) == Some((timer, count))
+    }) {
+        request_cancel(database, transaction, &task, owner, now_ms, EVALUATION_CANCEL_REASON)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn require_research_harvest_claim(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -1770,7 +1791,30 @@ pub(crate) fn complete(
         return Err(invalid_input("orchestration role chain jobs finish with graph settlement"));
     }
     if request.task_id.starts_with(tofu_contracts::timer_management::EVALUATION_JOB_PREFIX) {
-        return Err(invalid_input("Timer evaluation jobs finish with their poll ledger"));
+        use tofu_contracts::timer_management::{evaluation_job_identity, EVALUATION_JOB_KIND};
+
+        if request.terminal_status != "cancelled" || !request.result_ref.is_empty()
+            || request.error != json!({})
+        {
+            return Err(invalid_input("Timer evaluation jobs finish with their poll ledger"));
+        }
+        let owner = transaction.owner_user_id();
+        let stale = || Ok(br#"{"ok":false,"error":"stale_fence_or_cancelled"}"#.to_vec());
+        let Some(job) = read_job(database, transaction, request.task_id)? else {
+            return stale();
+        };
+        let Some((timer, count)) = evaluation_job_identity(owner, request.task_id, &job.payload) else {
+            return stale();
+        };
+        if job.user_id != owner || job.task_kind != EVALUATION_JOB_KIND
+            || job.cancel_requested_at_ms == 0 || request.replay_cursor > job.replay_cursor
+            || !crate::timer::cancelled_evaluation_frontier(database, transaction, timer, count)?
+        {
+            return stale();
+        }
+        // Keep the worker's current fence until it acknowledges cancellation.
+        // complete_job rechecks that fence, removes the lease and keeps the poll cursor.
+        return complete_job(database, transaction, request);
     }
     complete_job(database, transaction, request)
 }

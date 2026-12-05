@@ -897,6 +897,32 @@ pub(crate) fn timer_evaluation_admitted(
         && col_int(&row, "replay_cursor")? != 0)
 }
 
+pub(crate) fn request_timer_evaluation_cancel(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    count: i64,
+) -> OpResult<()> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, evaluation_job_identity, EVALUATION_CANCEL_REASON, EVALUATION_JOB_KIND,
+    };
+    let task = evaluation_job_id(owner as u64, timer, count);
+    session.lock_key("worker_job", &task);
+    let Some(row) = scoped_job_row(session, &task, Some(owner), true)? else {
+        return Ok(());
+    };
+    let job = job_document(&row)?;
+    if job["taskKind"] == EVALUATION_JOB_KIND
+        && evaluation_job_identity(owner as u64, &task, &job["payload"]) == Some((timer, count))
+    {
+        let request = json!({
+            "task_id":task,"user_id":owner,"now_ms":wall_ms(),"reason":EVALUATION_CANCEL_REASON,
+        });
+        worker_job_request_cancel(session, request.as_object().unwrap())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let user_id = job_owner(payload)?;
@@ -970,11 +996,44 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
     }) {
         return fail("database_protocol_error", "Orchestration role chain jobs finish with graph settlement");
     }
-    if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| {
-        task.starts_with(tofu_contracts::timer_management::EVALUATION_JOB_PREFIX)
-    }) {
+    use tofu_contracts::timer_management::EVALUATION_JOB_PREFIX;
+    if payload.get("task_id").and_then(Value::as_str)
+        .is_some_and(|task| task.starts_with(EVALUATION_JOB_PREFIX))
+    {
+        return complete_timer_evaluation_cancellation(session, payload);
+    }
+    complete_job(session, payload)
+}
+
+fn complete_timer_evaluation_cancellation(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{evaluation_job_identity, EVALUATION_JOB_KIND};
+
+    let task = required_text(payload, "task_id", 256)?;
+    if payload.get("terminal_status") != Some(&json!("cancelled"))
+        || !optional_text(payload, "result_ref", 1024)?.is_empty()
+        || payload.get("error").is_some_and(|value| value != &json!({}))
+    {
         return fail("database_protocol_error", "Timer evaluation jobs finish with their poll ledger");
     }
+    let owner = job_owner(payload)?;
+    let stale = || Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));
+    // Timer cancellation and result publication both lock the timer before its
+    // Worker. This first read only identifies which timer to lock.
+    let Some(row) = scoped_job_row(session, &task, Some(owner), false)? else {
+        return stale();
+    };
+    let job = job_document(&row)?;
+    let Some((timer, count)) = evaluation_job_identity(owner as u64, &task, &job["payload"]) else {
+        return stale();
+    };
+    if job["taskKind"] != EVALUATION_JOB_KIND || job["cancelRequestedAtMs"] == 0
+        || integer(payload, "replay_cursor", Some(0), Some(0), None)?
+            > col_int(&row, "replay_cursor")?
+        || !super::timers::cancelled_evaluation_frontier(session, owner, timer, count)?
+    {
+        return stale();
+    }
+    // The existing completion transaction verifies the live owner and fence.
     complete_job(session, payload)
 }
 

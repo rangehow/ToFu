@@ -1192,7 +1192,12 @@ export function createToolResultPresentation(
       `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-resource-review="${escapeHtmlText(JSON.stringify(request))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
     const reviewHtml = review && !grouped ? reviewButton(review.request) : '';
     const reviewListHtml = grouped ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight">${reviews.map(({ request, label }) => {
-      const address = request.operation === 'enable_workspace_execution' ? request.workspace : request.endpoint;
+      let address: string;
+      switch (request.operation) {
+        case 'enable_workspace_execution': address = request.workspace; break;
+        case 'share_named_service': address = request.service_id; break;
+        case 'share_public_page': address = request.endpoint; break;
+      }
       const reason = translate(label);
       return `<div class="ui-row ui-row--between ui-row--wrap"><span>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></span>${reviewButton(request, `${translate('devicesPage.change.review')} · ${address}`)}</div>`;
     }).join('')}</div>` : '';

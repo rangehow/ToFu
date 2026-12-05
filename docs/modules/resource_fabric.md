@@ -1009,7 +1009,27 @@ site from an individual page query would enlarge the scope of that request.
 
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
-named TCP service has an eligible route for the selected command node.
+named HTTP or TCP service has an eligible route for the selected command node.
+
+**Problem.** A command using an offered but unapproved named service got a
+permission error. The caller had to discover the offer and prepare a second
+request with the same service ID.
+
+**Decision.** Read-only placement and command admission can return a named
+service review for an unambiguous offer only when a current paired provider
+advertises usable reachability and supports the required transport. It uses
+the same `share_named_service` review as the resource catalog. The advice
+carries the logical address and the current command audience. The exact
+endpoint appears in the owner confirmation. A separate `placement.network`
+query for that address can return the same review. Commands with both
+named service and public page dependencies return the pending reviews
+together before opening listeners or launching a command. Current grants,
+provider readiness and paired tool features are checked again on a later
+command attempt.
+
+**Alternatives considered.** Choosing among several endpoints could share
+a different service than the caller expected. Reopening a review for every
+unavailable or audience-restricted grant would hide the actual refusal.
 
 **Problem.** Public URLs in command service bindings used a separate
 refusal path. A preflight could discover a missing share only by checking

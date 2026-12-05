@@ -211,6 +211,7 @@ async fn schedule_build(
         .await
         .map_err(|_| paper_task_storage_problem(method, path, request_id))?;
     let store = routes.store_arc();
+    let settlements = routes.paper_build_settlements();
     let task = task_id.clone();
     std::thread::spawn(move || {
         let result = match execution {
@@ -238,6 +239,7 @@ async fn schedule_build(
         }) {
             eprintln!("Paper build task {task} could not settle: {}", error.code);
         }
+        settlements.notify_one();
     });
     Ok(json!({
         "task_id": task_id,

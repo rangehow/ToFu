@@ -816,6 +816,11 @@ Authorization: Bearer tofu_live_…
 }
 ```
 
+In the native server, headless routing and credential redaction resolve key
+material through the same configured `data_dir/config` directory as the HTTP
+model-routing owner. Static asset placement and the execution workspace do
+not select the key directory.
+
 The owner routing aggregate resolves eligible Deployments, credentials, and
 failover candidates. Each request gets a bounded route group whose slots are
 disposed on terminal completion, including async and disconnected streaming

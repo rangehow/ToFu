@@ -121,6 +121,13 @@ the report keeps descriptive counts and marks the decision invalid. A failed
 storage request or malformed page produces an HTTP error, preserving the
 distinction between a verified empty cohort and an unavailable report.
 
+The `/api/v4/server-config` settings routes use the same Rust config
+normalizer as the report. The save operation validates immutable fields
+against the fresh file under the settings writer lock before applying other
+fields in the submitted document. The server supplies the lifecycle timestamps
+when it starts or seals an experiment. Repeating the same save preserves the
+stored config and sealed experiment IDs remain closed.
+
 Provider metadata, never callbacks, is discoverable at
 `GET /api/v1/experiments/capabilities`.
 

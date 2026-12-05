@@ -123,7 +123,7 @@ fn request_page(input: impl Read, pinned: &PublicPage, authority: &str) -> Resul
             break;
         }
         let (name, value) = line.split_once(':').ok_or(BAD_REQUEST)?;
-        let value = value.trim();
+        let value = value.trim_ascii();
         match name.to_ascii_lowercase().as_str() {
             "host" if !host_seen && local(value) => host_seen = true,
             "host" | "transfer-encoding" | "upgrade" => return Err(BAD_REQUEST),
@@ -225,7 +225,7 @@ mod tests {
     fn the_listener_only_accepts_an_origin_form_get_on_its_loopback_address() {
         let authority = "127.0.0.1:4444";
         let page = PublicPage::parse("https://docs.example:8443/chapter/intro").unwrap();
-        let parse = |line, headers| {
+        let parse = |line: &str, headers: &str| {
             let request = format!("{line} HTTP/1.1\r\n{headers}\r\n\r\n");
             request_page(request.as_bytes(), &page, authority)
         };

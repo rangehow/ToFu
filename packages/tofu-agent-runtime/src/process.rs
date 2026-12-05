@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
@@ -33,12 +33,17 @@ pub struct CancelHandle {
     next_id: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
     jsonrpc: Option<String>,
+    lifetime_cancelled: Arc<AtomicBool>,
+    one_shot: bool,
 }
 
 impl CancelHandle {
     /// Wake the active request and signal the turn loop to send its native
     /// interrupt/cancel. Safe to call from a control request on another thread.
     pub fn request_cancel(&self) {
+        if self.one_shot {
+            self.lifetime_cancelled.store(true, Ordering::SeqCst);
+        }
         let _ = self.cancel_tx.try_send(Incoming::Cancelled);
         self.approvals.cancel_all();
         let mut pending = self
@@ -60,24 +65,58 @@ impl CancelHandle {
     /// concurrent control operations such as `turn/steer` while `run_turn`
     /// owns the turn loop on another thread.
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        self.request_with_deadline(method, params, None)
+    }
+
+    fn request_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value, RuntimeError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(RuntimeError::unavailable("agent_cli_closed"));
         }
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (sender, receiver) = mpsc::channel();
-        self.pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .insert(id, sender);
-        write_message(
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|error| error.into_inner());
+            if self.lifetime_cancelled.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Cancelled);
+            }
+            pending.insert(id, sender);
+        }
+        let result = write_message(
             &self.stdin,
             self.jsonrpc.as_deref(),
             serde_json::json!({"id": id, "method": method, "params": params}),
-        )?;
-        match receiver.recv() {
-            Ok(value) => value,
-            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        )
+        .and_then(|()| match deadline {
+            Some(deadline) => {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(value) => value,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Err(RuntimeError::unavailable("agent_cli_request_timeout"))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(RuntimeError::unavailable("agent_cli_closed"))
+                    }
+                }
+            }
+            None => receiver
+                .recv()
+                .unwrap_or_else(|_| Err(RuntimeError::unavailable("agent_cli_closed"))),
+        });
+        if result.is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
         }
+        result
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
@@ -129,6 +168,7 @@ pub struct JsonLineProcess {
     streaming: Arc<Mutex<Option<u64>>>,
     next_id: Arc<AtomicU64>,
     cancel_requested: AtomicBool,
+    lifetime_cancelled: Arc<AtomicBool>,
     closed: Arc<AtomicBool>,
     approvals: Arc<ApprovalBroker>,
     reader: Option<JoinHandle<()>>,
@@ -208,6 +248,7 @@ impl JsonLineProcess {
             streaming,
             next_id: Arc::new(AtomicU64::new(0)),
             cancel_requested: AtomicBool::new(false),
+            lifetime_cancelled: Arc::new(AtomicBool::new(false)),
             closed,
             approvals,
             reader: Some(reader),
@@ -241,11 +282,28 @@ impl JsonLineProcess {
             next_id: Arc::clone(&self.next_id),
             closed: Arc::clone(&self.closed),
             jsonrpc: self.jsonrpc.clone(),
+            lifetime_cancelled: Arc::clone(&self.lifetime_cancelled),
+            one_shot: false,
         }
+    }
+
+    /// Cancel a fresh runtime for the rest of its lifetime, including pre-prompt requests.
+    pub(crate) fn lifetime_cancel_handle(&self) -> CancelHandle {
+        CancelHandle { one_shot: true, ..self.cancel_handle() }
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
         self.cancel_handle().request(method, params)
+    }
+
+    /// Limit the response wait and discard any late reply to the expired request.
+    pub fn request_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, RuntimeError> {
+        self.cancel_handle().request_with_deadline(method, params, Some(deadline))
     }
 
     /// One request whose intermediate notifications are delivered to the
@@ -274,6 +332,9 @@ impl JsonLineProcess {
             *streaming = Some(id);
         }
         let result = (|| {
+            if self.lifetime_cancelled.load(Ordering::SeqCst) {
+                return Err(RuntimeError::Cancelled);
+            }
             self.write_message(serde_json::json!({
                 "id": id, "method": method, "params": params
             }))?;
@@ -305,6 +366,9 @@ impl JsonLineProcess {
     }
 
     pub fn next_message(&self) -> Result<Incoming, RuntimeError> {
+        if self.lifetime_cancelled.load(Ordering::SeqCst) {
+            return Err(RuntimeError::Cancelled);
+        }
         if self.closed.load(Ordering::SeqCst) {
             return Err(RuntimeError::unavailable("agent_cli_closed"));
         }

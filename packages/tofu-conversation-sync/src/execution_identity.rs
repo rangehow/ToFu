@@ -220,6 +220,12 @@ pub fn capability_applicable(action: &str, config: &Map<String, Value>) -> bool 
     true
 }
 
+pub enum CapabilityIssuance<'a> {
+    None,
+    Applicable,
+    Only(&'a str),
+}
+
 /// Build the captured execution identity config from validated principal payload.
 #[allow(clippy::too_many_arguments)]
 pub fn capture_execution_identity(
@@ -230,7 +236,7 @@ pub fn capture_execution_identity(
     subject_id: &str,
     tenant_id: Option<&str>,
     principal_scopes: &[String],
-    issue_capabilities: bool,
+    issuance: CapabilityIssuance<'_>,
 ) -> Result<Map<String, Value>, String> {
     if !contract.supported_kinds.contains(principal_kind) {
         return Err("Nonhuman conversation execution requires trusted grant admission".to_owned());
@@ -252,7 +258,7 @@ pub fn capture_execution_identity(
     envelope.insert("principal".to_owned(), frozen_principal);
     envelope.insert("attended".to_owned(), Value::Bool(true));
 
-    if issue_capabilities {
+    if !matches!(issuance, CapabilityIssuance::None) {
         let has_scope = |needed: &str| -> bool {
             principal_scopes
                 .iter()
@@ -262,7 +268,12 @@ pub fn capture_execution_identity(
             .capability_grants
             .iter()
             .filter_map(|(action, scope)| {
-                if has_scope(scope) && capability_applicable(action, &accepted) {
+                let selected = match issuance {
+                    CapabilityIssuance::None => false,
+                    CapabilityIssuance::Applicable => true,
+                    CapabilityIssuance::Only(allowed) => action == allowed,
+                };
+                if selected && has_scope(scope) && capability_applicable(action, &accepted) {
                     Some(action.clone())
                 } else {
                     None
@@ -706,7 +717,7 @@ mod tests {
             "user:7",
             Some("t1"),
             &["agents:scheduler".to_owned()],
-            true,
+            CapabilityIssuance::Applicable,
         )
         .unwrap();
         assert!(!captured.contains_key("_turnOwnerUserId"));

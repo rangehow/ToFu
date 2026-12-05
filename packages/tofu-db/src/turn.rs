@@ -14287,6 +14287,11 @@ pub(crate) fn attempt_create(
     let current_revision = request.expected_projection_revision;
     let (current_attempt_id, current_attempt, source_config) =
         attempt_source(database, transaction, &public, current_revision)?;
+    if source_config.as_ref().is_some_and(|source| !source["externalRuntime"].is_null())
+        || !request.config["externalRuntime"].is_null()
+    {
+        return Err(conflict("External-runtime Turns need a new interactive dispatch"));
+    }
     if let Some(scope) = tofu_contracts::coordinator_report::successor_scope(
         source_config.as_ref(),
         &request.config,

@@ -24,9 +24,11 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
 mod draft;
+mod named_service;
 mod paired_workspace;
 
 pub use draft::DraftRequest;
+pub use named_service::{named_service_offers, NamedServiceRequest};
 pub use paired_workspace::{PairedWorkspaceRequest, PairedWorkspaceReview};
 
 const REGISTERED_WORKSPACE_ALIAS: &str = "files";
@@ -170,6 +172,8 @@ pub struct ChangeRecord {
     pub workspace_move_review: Option<WorkspaceMoveReview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paired_workspace_review: Option<PairedWorkspaceReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_service_request: Option<NamedServiceRequest>,
     pub settlement: Settlement,
 }
 

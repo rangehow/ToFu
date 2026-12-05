@@ -612,7 +612,7 @@ pub(super) async fn offered_providers(
         }).collect())
 }
 
-async fn available_web_providers(
+pub(super) async fn available_web_providers(
     routes: &NativeRoutes,
     owner: i64,
     tenant: &str,

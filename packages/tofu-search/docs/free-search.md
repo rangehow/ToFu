@@ -33,6 +33,9 @@ listed record in the documented public board feed. Reads for the same board shar
 one feed response within a batch. Each tool result gives the input posting and
 the API evidence URL with that posting's fields and description. An explicit
 positive site scope for a known Ashby board also searches its published index.
+An internship query excludes records whose published employment type is
+different. Candidate snippets include an original matching description line
+when available.
 Feed failures, incomplete feeds and missing records leave the original page read
 available. Greenhouse's public job detail JSON is projected as readable text with
 its original posting URL and location fields. Focused posting excerpts retain the

@@ -108,6 +108,7 @@ impl SessionConnector for SqlConnector {
             desktop_replacement: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
+            blocking_chat_completion: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -173,6 +174,8 @@ impl SessionConnector for SqlConnector {
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
+        session.blocking_chat_completion = self.backend == "sqlite"
+            && health[tofu_db::headless_completion_sqlite::CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -220,6 +223,7 @@ struct SqlSession {
     desktop_replacement: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
+    blocking_chat_completion: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -812,6 +816,15 @@ impl SessionTransport for SqlSession {
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
+        use tofu_db::headless_completion_sqlite as blocking_chat;
+        let blocking_chat_checkpoint = operation == "task_results.checkpoint"
+            && payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
+        if blocking_chat_checkpoint && !blocking_chat::checkpoint(payload, self.owner) {
+            return Ok(refusal("database_forbidden", "Invalid owner-scoped blocking completion checkpoint"));
+        }
+        let blocking_chat_replay = self.blocking_chat_completion
+            && operation == "task_results.replay_get"
+            && blocking_chat::replay(payload);
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
@@ -1154,6 +1167,10 @@ impl SessionTransport for SqlSession {
             )
         {
             Some("command")
+        } else if blocking_chat_checkpoint && self.blocking_chat_completion {
+            Some("command")
+        } else if blocking_chat_replay {
+            Some("query")
         } else if role_operation.is_some() {
             role_operation
         } else {
@@ -1285,6 +1302,9 @@ impl SessionTransport for SqlSession {
         }
         if timer_watch {
             body.remove("timer_schedule");
+        }
+        if blocking_chat_replay {
+            body.insert(blocking_chat::REPLAY_SCOPE.into(), Value::Bool(true));
         }
         if let Some(scope) = conversation_attempt_scope {
             body.insert(scope.into(), Value::Bool(true));

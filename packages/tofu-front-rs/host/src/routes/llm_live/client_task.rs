@@ -126,6 +126,7 @@ pub(super) async fn start(
         model,
         &messages,
         provider_id,
+        false,
     )
     .await
     {

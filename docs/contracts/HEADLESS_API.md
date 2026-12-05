@@ -172,6 +172,15 @@ available via `config`, except the lanes that need a saved conversation
 (background commands, timers, local sub-agents; see "No saved
 conversation" below).
 
+The native blocking provider completion selects the configured owner model
+through the canonical routing catalog. It resolves the bound credential,
+deployment headers and provider wire model before dispatch. SQLite supports
+standalone blocking requests with no conversation label when its sidecar
+advertises the checkpoint capability. Admission and terminal settlement each
+commit the owned task row and its event together. A completed task's Proof
+remains available to its owner after an API restart. SQLite streaming and
+conversation-bound compatibility requests require separate storage support.
+
 **Body**
 
 ```jsonc

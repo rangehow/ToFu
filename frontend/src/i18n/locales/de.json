@@ -7432,5 +7432,13 @@
   "convTools.footerAllEnabled": "Alle Werkzeuge sind aktiviert · mit /tools oder /mcp schnell öffnen",
   "convTools.toastDisabled": "{name} in dieser Unterhaltung deaktiviert (präfixstabil)",
   "convTools.toastEnabled": "{name} in dieser Unterhaltung wiederhergestellt",
-  "convTools.toastRestoredAll": "Alle Werkzeuge dieser Unterhaltung wurden wiederhergestellt"
+  "convTools.toastRestoredAll": "Alle Werkzeuge dieser Unterhaltung wurden wiederhergestellt",
+  "devicesPage.resources.publicPage": "Freigegebene Seite",
+  "devicesPage.resources.publicSite": "Freigegebene Website",
+  "devicesPage.resources.homeWebRead": "Webzugriff von Home",
+  "devicesPage.resources.pairedWebRead": "Webzugriff von freigegebenen Knoten",
+  "devicesPage.resources.homeCommandTcp": "TCP aus Home-Befehlen",
+  "devicesPage.resources.pairedTcp": "TCP von freigegebenen Knoten",
+  "devicesPage.resources.onlineProviders": "Online-Anbieterknoten · {n}",
+  "devicesPage.resources.chatAboutAddress": "Hilf mir, die freigegebene Netzwerkressource {address} zu nutzen."
 }

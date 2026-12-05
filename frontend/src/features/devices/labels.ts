@@ -1,6 +1,6 @@
 /** Localized labels of the devices vocabulary: one literal i18n key per value, so the catalog gate sees each. */
 import { t } from '../../i18n';
-import { ageParts, isGeneratedName, type CapabilityReason, type DefaultKind, type DeviceKind, type DeviceRow, type DeviceState, type Tier } from './model';
+import { ageParts, isGeneratedName, type CapabilityReason, type DefaultKind, type FabricReachabilityState, type DeviceKind, type DeviceRow, type DeviceState, type Tier } from './model';
 
 /** What the owner calls this kind of device when it has no meaningful name. */
 export function roleLabel(kind: DeviceKind): string {
@@ -113,5 +113,29 @@ export function ageLabel(thenMs: number, nowMs: number): string {
     case 'm': return t('devicesPage.age.minutes', { n });
     case 'h': return t('devicesPage.age.hours', { n });
     case 'd': return t('devicesPage.age.days', { n });
+  }
+}
+
+export function reachabilityBadgeClass(state: FabricReachabilityState): string {
+  switch (state) {
+    case 'reachable': return 'ui-badge ui-badge--success';
+    case 'degraded':
+    case 'auth_required':
+    case 'stale': return 'ui-badge ui-badge--warning';
+    case 'unavailable':
+    case 'policy_denied': return 'ui-badge devices-fabric__badge--danger';
+    default: return 'ui-badge';
+  }
+}
+
+export function reachabilityLabel(state: FabricReachabilityState): string {
+  switch (state) {
+    case 'reachable': return t('devicesPage.fabric.reach.reachable');
+    case 'auth_required': return t('devicesPage.fabric.reach.authRequired');
+    case 'unavailable': return t('devicesPage.fabric.reach.unavailable');
+    case 'policy_denied': return t('devicesPage.fabric.reach.policyDenied');
+    case 'degraded': return t('devicesPage.fabric.reach.degraded');
+    case 'stale': return t('devicesPage.fabric.reach.stale');
+    default: return t('devicesPage.fabric.reach.unknown');
   }
 }

@@ -151,8 +151,11 @@ An empty/image-only request cannot reuse an older topic. Each selection resets h
 Project memories belong to the configured canonical project, not a task-owned execution checkout.
 Native flat memory reads parse nested YAML with the package metadata parser.
 Nested literal scalars retain paragraph breaks and their YAML trailing newlines.
-Edits and enable/disable writes preserve the stored metadata block. Merging
-sources with nested frontmatter returns a conflict before changing any source.
+Edits and enable/disable writes preserve the stored metadata block and explicit
+invocation policy, required tools and homepage. Merging flat sources retains
+their shared policy and any source's sensitive marking. An unconfigured source
+can merge with a configured one. Different explicit policies and unrecognized
+nested fields return a conflict before any source is changed.
 When workspace binding records `canonicalProjectPath` / `canonicalProjectPaths`, prefetch, search,
 CRUD and merge use those roots; file execution stays in the isolated checkout. Legacy configs
 without the canonical mapping retain their `projectPath` / `projectPaths` behavior. Existing

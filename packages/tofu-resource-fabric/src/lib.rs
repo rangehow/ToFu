@@ -35,6 +35,7 @@ pub mod graph;
 pub mod ids;
 pub mod inventory;
 pub mod joint_placement;
+pub mod toolchain_discovery;
 pub mod migration;
 pub mod model_cutover;
 pub mod native_workspace;

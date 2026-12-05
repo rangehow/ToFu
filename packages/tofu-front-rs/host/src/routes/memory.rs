@@ -1427,8 +1427,8 @@ fn is_executable_file(path: &Path) -> bool {
 enum FlatFileOutcome {
     Ok {
         record: Value,
-        metadata: Option<Value>,
-        nested_frontmatter: bool,
+        retained_frontmatter: BTreeMap<String, Value>,
+        unrecognized_nested_frontmatter: bool,
     },
     Skip,
 }
@@ -1448,6 +1448,16 @@ fn read_flat_memory_file(
     let Ok(text) = std::fs::read_to_string(filepath) else {
         return FlatFileOutcome::Skip;
     };
+    project_flat_memory_file(&text, filepath, scope, include_body, include_filepath)
+}
+
+fn project_flat_memory_file(
+    text: &str,
+    filepath: &Path,
+    scope: &str,
+    include_body: bool,
+    include_filepath: bool,
+) -> FlatFileOutcome {
     if !include_body && text.starts_with("---") {
         // Mirror `_read_memory_source(..., include_body=False)` frontmatter bound.
         if text.chars().count() > MEMORY_FRONTMATTER_READ_MAX_CHARS {
@@ -1460,7 +1470,7 @@ fn read_flat_memory_file(
             }
         }
     }
-    let parsed = parse_frontmatter(&text);
+    let parsed = parse_frontmatter(text);
     let nested_frontmatter = matches!(&parsed, FrontmatterOutcome::Nested(..));
     let (mut meta, body) = parsed.into_parts();
 
@@ -1700,10 +1710,30 @@ fn read_flat_memory_file(
         "ineligible_reasons".to_owned(),
         Value::Array(reasons.into_iter().map(Value::String).collect()),
     );
+    let unrecognized_nested_frontmatter = nested_frontmatter
+        && (meta.is_empty()
+            || meta.get("metadata").is_some_and(|value| !value.is_object())
+            || meta.keys().any(|key| {
+                !UPDATABLE_KEYS.contains(&key.as_str())
+                    && !matches!(
+                        key.as_str(),
+                        "metadata"
+                            | "allow_implicit_invocation"
+                            | "requires_tools"
+                            | "homepage"
+                            | "created"
+                            | "updated"
+                            | "provenance"
+                            | "recurrences"
+                    )
+            }));
     FlatFileOutcome::Ok {
         record: sort_json_value(&Value::Object(record)),
-        metadata: meta.remove("metadata"),
-        nested_frontmatter,
+        retained_frontmatter: ["metadata", "allow_implicit_invocation", "requires_tools", "homepage"]
+            .into_iter()
+            .filter_map(|key| meta.remove(key).map(|value| (key.to_owned(), value)))
+            .collect(),
+        unrecognized_nested_frontmatter,
     }
 }
 
@@ -2647,7 +2677,7 @@ fn is_active_lesson_map(mem: &Map<String, Value>) -> bool {
 
 fn serialize_memory_markdown(
     mem: &Map<String, Value>,
-    metadata: Option<&Value>,
+    retained_frontmatter: Option<&BTreeMap<String, Value>>,
 ) -> (String, String) {
     let stamp = utc_iso_secs_now();
     let mut lines: Vec<String> = Vec::with_capacity(16);
@@ -2715,9 +2745,35 @@ fn serialize_memory_markdown(
             push_entry(&mut lines, key, val);
         }
     }
-    if let Some(metadata) = metadata {
-        lines.push("metadata:".to_owned());
-        lines.push(format!("  {metadata}"));
+    if let Some(retained_frontmatter) = retained_frontmatter {
+        for (key, value) in retained_frontmatter {
+            match (key.as_str(), value) {
+                ("allow_implicit_invocation", Value::Bool(_)) => {
+                    push_entry(&mut lines, key, value);
+                }
+                ("homepage" | "requires_tools", Value::String(text))
+                    if !text.contains(['\r', '\n', '"']) =>
+                {
+                    lines.push(format!(r#"{key}: "{text}""#));
+                }
+                ("requires_tools", Value::Array(tools))
+                    if tools.iter().all(|tool| {
+                        tool.as_str().is_some_and(|name| {
+                            !name.is_empty()
+                                && name.trim() == name
+                                && !name.contains([',', '\r', '\n', '\'', '"'])
+                        })
+                    }) =>
+                {
+                    push_entry(&mut lines, key, value);
+                }
+                _ => {
+                    // An indented JSON value is valid YAML and preserves the parsed type.
+                    lines.push(format!("{key}:"));
+                    lines.push(format!("  {value}"));
+                }
+            }
+        }
     }
     lines.push("---".to_owned());
     let body = mem.get("body").and_then(Value::as_str).unwrap_or("");
@@ -2851,7 +2907,7 @@ enum LocatedMemory {
         filepath: PathBuf,
         scope: &'static str,
         record: Map<String, Value>,
-        metadata: Option<Value>,
+        retained_frontmatter: BTreeMap<String, Value>,
     },
     Package {
         directory: PathBuf,
@@ -2916,12 +2972,11 @@ fn locate_flat_memory_on_disk(
             continue;
         }
         return match read_flat_memory_file(&filepath, scope, true, false) {
-            // The merge creates a new document and removes the originals. Preserve
-            // the existing refusal for nested authoring until merge can retain it.
-            FlatFileOutcome::Ok { nested_frontmatter: true, .. }
+            // The merge replaces its sources and cannot discard unrecognized fields.
+            FlatFileOutcome::Ok { unrecognized_nested_frontmatter: true, .. }
                 if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
-            FlatFileOutcome::Ok { record: Value::Object(record), metadata, .. } => {
-                LocatedMemory::Flat { filepath, scope, record, metadata }
+            FlatFileOutcome::Ok { record: Value::Object(record), retained_frontmatter, .. } => {
+                LocatedMemory::Flat { filepath, scope, record, retained_frontmatter }
             }
             FlatFileOutcome::Ok { .. } | FlatFileOutcome::Skip
                 if lookup == FlatMemoryLookup::MergeSource => LocatedMemory::Fallback,
@@ -3189,14 +3244,14 @@ async fn handle_update_memory(
 
     let outcome = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let (filepath, scope, mut target, metadata) =
+        let (filepath, scope, mut target, retained_frontmatter) =
             match locate_flat_memory(&data_dir, &project_path, &id_clean) {
                 LocatedMemory::Flat {
                     filepath,
                     scope,
                     record,
-                    metadata,
-                } => (filepath, scope, record, metadata),
+                    retained_frontmatter,
+                } => (filepath, scope, record, retained_frontmatter),
                 LocatedMemory::Package { .. } => {
                     return UpdateOutcome::BadRequest(package_guard_message(&id_clean, "update"));
                 }
@@ -3214,7 +3269,7 @@ async fn handle_update_memory(
             let next_prov = edited_provenance(&target, &edit_prov);
             target.insert("provenance".to_owned(), Value::Object(next_prov));
         }
-        let (md, stamp) = serialize_memory_markdown(&target, metadata.as_ref());
+        let (md, stamp) = serialize_memory_markdown(&target, Some(&retained_frontmatter));
         target.insert("updated".to_owned(), Value::String(stamp));
         if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
             return UpdateOutcome::IoError(err.to_string());
@@ -3364,13 +3419,13 @@ async fn handle_toggle_memory(
         } else {
             locate_flat_memory(&data_dir, &project_path, &id_clean)
         };
-        let (filepath, scope, mut target, metadata) = match located {
+        let (filepath, scope, mut target, retained_frontmatter) = match located {
             LocatedMemory::Flat {
                 filepath,
                 scope,
                 record,
-                metadata,
-            } => (filepath, scope, record, metadata),
+                retained_frontmatter,
+            } => (filepath, scope, record, retained_frontmatter),
             LocatedMemory::Package { directory, scope } => {
                 return match skills::toggle_memory_skill_package(
                     &data_dir,
@@ -3401,7 +3456,7 @@ async fn handle_toggle_memory(
             .unwrap_or(true);
         let next_enabled = explicit_enabled.unwrap_or(!cur_enabled);
         target.insert("enabled".to_owned(), Value::Bool(next_enabled));
-        let (md, stamp) = serialize_memory_markdown(&target, metadata.as_ref());
+        let (md, stamp) = serialize_memory_markdown(&target, Some(&retained_frontmatter));
         target.insert("updated".to_owned(), Value::String(stamp));
         if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
             return ToggleOutcome::IoError(err.to_string());
@@ -3524,6 +3579,7 @@ async fn handle_merge_memories(
         Merged(Value),
         BadRequest(String),
         SourceUnavailable(String),
+        PolicyConflict(String),
         IoError(String),
     }
 
@@ -3539,6 +3595,9 @@ async fn handle_merge_memories(
         let mut missing = Vec::new();
         let mut unavailable = Vec::new();
         let mut package = None;
+        let mut merged_frontmatter = BTreeMap::new();
+        let mut policy_conflicts = BTreeSet::new();
+        let mut sensitive = false;
         for sid in &memory_ids {
             match locate_flat_memory_on_disk(
                 &data_dir,
@@ -3550,8 +3609,29 @@ async fn handle_merge_memories(
                     filepath,
                     scope,
                     record,
-                    ..
-                } => sources.push((sid.clone(), filepath, scope, record)),
+                    mut retained_frontmatter,
+                } => {
+                    sensitive |= record.get("sensitive").and_then(Value::as_bool) == Some(true);
+                    for key in ["requires_bins", "requires_env"] {
+                        if let Some(value) = record.get(key).filter(|v| json_is_truthy(Some(v))) {
+                            retained_frontmatter.insert(key.to_owned(), value.clone());
+                        }
+                    }
+                    if merged_frontmatter.is_empty() {
+                        merged_frontmatter = retained_frontmatter;
+                    } else if !retained_frontmatter.is_empty() {
+                        policy_conflicts.extend(
+                            merged_frontmatter
+                                .keys()
+                                .chain(retained_frontmatter.keys())
+                                .filter(|key| {
+                                    merged_frontmatter.get(*key) != retained_frontmatter.get(*key)
+                                })
+                                .cloned(),
+                        );
+                    }
+                    sources.push((sid.clone(), filepath, scope, record));
+                }
                 LocatedMemory::Package { .. } => {
                     package.get_or_insert(sid.as_str());
                 }
@@ -3570,6 +3650,12 @@ async fn handle_merge_memories(
         }
         if let Some(id) = package {
             return MergeOutcome::BadRequest(package_guard_message(id, "merge"));
+        }
+        if !policy_conflicts.is_empty() {
+            return MergeOutcome::PolicyConflict(format!(
+                "Merge sources disagree on: {}",
+                policy_conflicts.into_iter().collect::<Vec<_>>().join(", ")
+            ));
         }
         let merged_tags = match explicit_tags {
             Some(t) => t,
@@ -3623,8 +3709,30 @@ async fn handle_merge_memories(
             .to_owned();
         let (final_id, merged_path) = allocate_memory_id(&dirpath, &base_id);
         merged.insert("id".to_owned(), Value::String(final_id));
-        let (md, stamp) = serialize_memory_markdown(&merged, None);
+        merged.insert("sensitive".to_owned(), Value::Bool(sensitive));
+        let has_merge_policy = !merged_frontmatter.is_empty();
+        for key in ["requires_bins", "requires_env"] {
+            if let Some(value) = merged_frontmatter.remove(key) {
+                merged.insert(key.to_owned(), value);
+            }
+        }
+        let (md, stamp) = serialize_memory_markdown(&merged, Some(&merged_frontmatter));
         merged.insert("updated".to_owned(), Value::String(stamp));
+        if has_merge_policy {
+            if let FlatFileOutcome::Ok { record: Value::Object(projected), .. } =
+                project_flat_memory_file(&md, &merged_path, &scope, false, false)
+            {
+                for key in [
+                    "allow_implicit_invocation", "requires_tools", "requires_any_bins", "requires_os",
+                    "homepage", "primary_env", "install_specs", "always", "eligible",
+                    "ineligible_reasons",
+                ] {
+                    if let Some(value) = projected.get(key) {
+                        merged.insert(key.to_owned(), value.clone());
+                    }
+                }
+            }
+        }
         if let Err(err) = write_text_file_atomic(&merged_path, &md, false) {
             return MergeOutcome::IoError(err.to_string());
         }
@@ -3663,6 +3771,14 @@ async fn handle_merge_memories(
             method,
             StatusCode::CONFLICT,
             "memory_merge_source_unavailable",
+            &detail,
+            path,
+            request_id,
+        )),
+        MergeOutcome::PolicyConflict(detail) => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_merge_policy_conflict",
             &detail,
             path,
             request_id,

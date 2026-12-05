@@ -648,10 +648,25 @@ fn execute_prepared_command_with_background(
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
+        #[cfg(target_os = "linux")]
+        let workspace_lease = services.as_ref().and_then(|lease| lease.workspace.as_ref())
+            .map(|workspace| workspace.lease_raw_fd());
         // SAFETY: `apply_child_work_process_isolation` performs only
-        // async-signal-safe raw syscalls (`setsid`, `open`/`write`/`close`, `setpriority`).
+        // async-signal-safe syscalls, as does setting the selected flock fd's
+        // flags. The runner owns the descriptor throughout spawn.
         unsafe {
-            cmd.pre_exec(apply_child_work_process_isolation);
+            cmd.pre_exec(move || {
+                apply_child_work_process_isolation()?;
+                #[cfg(target_os = "linux")]
+                if let Some(lease) = workspace_lease {
+                    // The shell can outlive a failed runner. Its inherited
+                    // reference keeps cutover fenced in that interval.
+                    if libc::fcntl(lease, libc::F_SETFD, 0) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
         }
     }
 
@@ -947,6 +962,15 @@ pub(super) fn requested_timeout(args: &Value, default_timeout: Option<Duration>)
 }
 
 /// Dispatch a `run_command` tool call through `ToolPort`.
+pub(super) enum CommandDirectory<'a> {
+    Project(&'a Path),
+    #[cfg(target_os = "linux")]
+    Approved {
+        directory: tofu_resource_fabric::network::relay_socket::HomeWorkspaceCommand,
+        runtimes: &'a std::collections::BTreeSet<String>,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn tool_run_command(
     workspace: &Path,
@@ -962,14 +986,14 @@ pub fn tool_run_command(
     cancel: &CancelToken,
 ) -> ToolRun {
     tool_run_command_with_background(
-        workspace, owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
+        CommandDirectory::Project(workspace), owner_user_id, task_id, tool_call_id, registry, default_timeout, scratch_env,
         home_resources, resource_timeout, args, cancel, None,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn tool_run_command_with_background(
-    workspace: &Path,
+    directory: CommandDirectory<'_>,
     owner_user_id: u64,
     task_id: &str,
     tool_call_id: &str,
@@ -993,27 +1017,31 @@ pub(super) fn tool_run_command_with_background(
         };
     };
 
-    let cwd = match args
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        Some(rel) => match resolve_confined_path(workspace, rel) {
-            Ok(p) if p.is_dir() => p,
-            Ok(_) => {
-                return ToolRun::Finished {
-                    output: format!("Error: cwd {rel:?} is not a directory"),
-                    is_error: true,
-                };
-            }
-            Err(err) => {
-                return ToolRun::Finished {
-                    output: format!("Error: invalid cwd {rel:?}: {err}"),
-                    is_error: true,
-                };
-            }
+    let cwd = match &directory {
+        #[cfg(target_os = "linux")]
+        CommandDirectory::Approved { directory, .. } => directory.directory_path(),
+        CommandDirectory::Project(workspace) => match args
+            .get("cwd")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(rel) => match resolve_confined_path(workspace, rel) {
+                Ok(path) if path.is_dir() => path,
+                Ok(_) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: cwd {rel:?} is not a directory"),
+                        is_error: true,
+                    };
+                }
+                Err(err) => {
+                    return ToolRun::Finished {
+                        output: format!("Error: invalid cwd {rel:?}: {err}"),
+                        is_error: true,
+                    };
+                }
+            },
+            None => workspace.to_path_buf(),
         },
-        None => workspace.to_path_buf(),
     };
 
     let timeout = requested_timeout(args, default_timeout);
@@ -1040,6 +1068,20 @@ pub(super) fn tool_run_command_with_background(
         Ok(services) => services,
         Err(_) if cancel.is_cancelled() => return ToolRun::Cancelled { entered: false },
         Err(error) => return ToolRun::RefusedBeforeEntry { reason: error.to_string() },
+    };
+    #[cfg(target_os = "linux")]
+    let services = match directory {
+        CommandDirectory::Project(_) => services,
+        CommandDirectory::Approved { directory, runtimes } => {
+            if let Err(reason) = tofu_resource_fabric::toolchain_discovery::check_home(
+                runtimes, &cwd, extra_env.get("PATH").map(String::as_str),
+            ) {
+                return ToolRun::RefusedBeforeEntry { reason };
+            }
+            let mut lease = services.unwrap_or_default();
+            lease.workspace = Some(directory);
+            Some(lease)
+        }
     };
     let spec = CommandSpec {
         command: command.to_owned(),

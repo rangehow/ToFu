@@ -437,9 +437,9 @@ addresses on a personal Linux Home or a paired Linux workspace node.
 loopback `host:port` for the command's normal database client. A logical
 workspace keeps the same service address after a move. Home checks the
 audience for the workspace's current execution node before dispatching.
-Workspace commands use the paired-node audience and require the node's
-`workspace_exec_services` capability. Commands with no bindings can still
-run on nodes that only advertise `workspace_exec`.
+Paired workspace commands use the paired-node audience and require the
+node's `workspace_exec_services` capability. Commands without service
+bindings can still run on nodes that only advertise `workspace_exec`.
 
 The authenticated resident process binds one listener per unique service
 before launching the command. Each connection resolves current placement
@@ -580,19 +580,30 @@ logical workspace. Without a directory, Home selects the registered
 primary binding or the sole binding. An explicit alias selects its
 binding, and workspace names with multiple matches require an ID or URI.
 The `cwd`-only form still accepts a `tofu://workspace/…` directory address.
-Both forms resolve the live binding and dispatch to its paired Linux node
-advertising `workspace_exec`. To include execution in a
-workspace review, set `workspace_exec` with `workspace_write` in
-`register_workspace`. For an existing writable registration, the same
-review extends its write grants to execution at their current scope. The
-current directory must have both
-`workspace.exec` and `workspace.write` grants, a writable share, and
-execution approved by the node and its Home device ceiling. Each target
-resource supplies its own grants after a migration.
+Both forms resolve the live binding on a Linux Home or a paired Linux node.
+To include execution in a workspace review, set `workspace_exec` with
+`workspace_write` in `register_workspace`. For an existing writable
+registration, the same review extends its write grants to execution at their
+current scope. The current directory must have both `workspace.exec` and
+`workspace.write` grants and a writable root. Paired workspaces also require
+the node's `workspace_exec` feature and the Home device's execution ceiling.
+Each target resource supplies its own grants after a migration.
+
+For local execution, Home opens the approved directory without following
+symlinks and passes the opened directory and shared migration lease to the
+authenticated resident runner on the existing private Unix socket. The
+runner uses that directory with its normal command supervisor, including
+custom environment, cancellation, and background completion. The lease
+stays held until the command exits or stops, including after a Home restart.
+The selected child also inherits the lease so a failed runner cannot release
+it while that child is still using the binding. The transfer adds no durable
+command or lease records.
 
 A command can declare toolchains in `runtimes`, such as `["git", "cargo"]`.
-Home verifies the selected node's reported toolchains while holding the
-workspace lease and before reserving a command.
+For a paired workspace, Home verifies the selected node's reported
+toolchains before reserving a command. For a Home workspace, the resident
+checks the actual command's executable search path before starting it.
+Read-only placement uses Home's own search path for local toolchain advice.
 
 `run_command.services` accepts `tofu://service/<id>` and approved public
 HTTP(S) URLs on a Linux Home and on paired Linux workspaces. Home selects the
@@ -606,8 +617,9 @@ or public origin share a listener. If both HTTP and TCP are approved for the
 same ID and command audience, distinct service IDs are required.
 
 Home checks that the command's consumer has an eligible authorized web
-route before starting the command. A workspace uses the paired-node
-audience. Named HTTP requires version 3 of `workspace_exec_services`,
+route before starting the command. Local workspaces use the Home command
+audience and remote workspaces use the paired-node audience. On paired
+nodes, named HTTP requires version 3 of `workspace_exec_services`,
 public URLs require version 2, and TCP requires version 1. If it runs
 on the serving node, an explicit binding can use that node under the same
 paired-node grant. Every actual read resolves the current export and checks
@@ -623,8 +635,13 @@ each admitted command. The stable service ID follows endpoint moves and
 each new read checks the current grant. The binding applies to the
 declaring command and its local clients.
 
-The node opens the registered directory without following symlinks and runs
-the command under its existing project command guard and process supervisor.
+Giving the runner a filesystem path would let a path replacement redirect
+execution after admission. Executing in the API process would separate the
+command from its existing supervisor and stop controls. Transferring the
+opened descriptors keeps admission at Home and execution in the resident.
+
+On a paired workspace, the node opens the registered directory without
+following symlinks and uses its project command guard and process supervisor.
 The supervisor runs as the node account and reaps the command tree. The
 result identifies the serving node and reports stdout, stderr, exit status
 and timeout. Use `timeout_seconds` to give the supervisor a deadline.

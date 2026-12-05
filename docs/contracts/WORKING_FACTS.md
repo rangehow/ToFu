@@ -74,6 +74,9 @@ The SQLite transport recomputes the existing aggregate key and verifies the
 consumer cursor prefix from the configured owner and named conversation. The
 SQLite authority checks conversation ownership in the same transaction as the
 record operation. Existing keys and durable documents remain readable.
+Ordinary Turn admission records the authenticated API owner, tenant and
+conversation for subsequent resident tool calls. The database partition
+remains independently selected by the storage client.
 
 A resident proposal includes the issuing Turn and Attempt and its Worker claim.
 Both authorities recheck the live claim and current main-lane Attempt inside

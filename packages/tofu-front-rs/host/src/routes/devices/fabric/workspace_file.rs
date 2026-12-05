@@ -11,6 +11,7 @@ use tofu_resource_fabric::{
     command_services::CommandServices,
     joint_placement::check_runtime_requirements,
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
+    network::relay_socket::{HomeWorkspaceCommand, WorkspaceDispatch},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
     workspace::{logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath, WorkspaceSelector},
@@ -20,7 +21,36 @@ use tofu_resource_fabric::{
     AccessKind, Inventory, WorkspaceId,
 };
 
+pub(super) enum WorkspaceCommandTarget {
+    Local(ResolvedPath),
+    Paired {
+        path: ResolvedPath,
+        link: desktop_workspace::Link,
+        http: std::collections::BTreeSet<tofu_resource_fabric::ServiceId>,
+    },
+}
+
 impl NativeRoutes {
+    pub(super) async fn open_home_workspace(
+        &self, inventory: &Inventory, path: &ResolvedPath,
+    ) -> io::Result<OwnedFd> {
+        let root = inventory.resource(&path.resource_id)
+            .and_then(|(_, resource)| resource.workspace_root())
+            .ok_or_else(|| io::Error::other("The registered workspace inventory is unavailable."))?
+            .root.path.clone();
+        let data = self.data_dir();
+        let relative = path.relative.clone();
+        tokio::task::spawn_blocking(move || {
+            let root = Path::new(&root);
+            let protected = data.canonicalize()?;
+            if root.starts_with(&protected) || protected.starts_with(root) {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied,
+                    "The workspace directory overlaps Home server storage."));
+            }
+            tofu_resource_fabric::migration::open_workspace_directory(root, &relative)
+        }).await.map_err(io::Error::other)?
+    }
+
     async fn lease_registered_workspace(
         &self, owner: i64, uri: String, selection: Option<&WorkspaceSelector>, file_required: bool,
     ) -> io::Result<(WorkspaceId, String, OwnedFd, String)> {
@@ -80,8 +110,8 @@ impl NativeRoutes {
 
     pub(super) async fn workspace_command_target(
         &self, owner: i64, inventory: &Inventory, config: &serde_json::Map<String, serde_json::Value>,
-        uri: &str, services: &CommandServices, now: f64,
-    ) -> io::Result<(ResolvedPath, desktop_workspace::Link, std::collections::BTreeSet<tofu_resource_fabric::ServiceId>)> {
+        uri: &str, services: &CommandServices, now: f64, home_only: bool,
+    ) -> io::Result<WorkspaceCommandTarget> {
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let path = resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now)
             .map_err(io::Error::other)?;
@@ -89,6 +119,15 @@ impl NativeRoutes {
             .map_err(io::Error::other)?;
         if path.read_only {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The workspace binding is read-only."));
+        }
+        if path.node_id == inventory.home.node_id
+            && path.access.iter().any(|access| access.kind == AccessKind::Local)
+        {
+            return Ok(WorkspaceCommandTarget::Local(path));
+        }
+        if home_only {
+            return Err(io::Error::new(io::ErrorKind::Unsupported,
+                "Custom environment and direct background execution require a Home workspace."));
         }
         let unavailable_node = || io::Error::new(io::ErrorKind::NotConnected,
             "Run a registered workspace command on a paired Linux node with workspace execution enabled.");
@@ -129,13 +168,13 @@ impl NativeRoutes {
             }
             self.check_command_http(owner, consumer, http.clone()).await?;
         }
-        Ok((path, link, http))
+        Ok(WorkspaceCommandTarget::Paired { path, link, http })
     }
 
     pub(crate) async fn execute_workspace(
         &self, owner: i64, mut request: WorkspaceExecRequest,
         stop: tokio::sync::watch::Receiver<bool>,
-    ) -> io::Result<WorkspaceExecReply> {
+    ) -> io::Result<WorkspaceDispatch> {
         request.validate()?;
         let selection = request.selection.take();
         let (workspace, alias, lease, uri) = self
@@ -146,9 +185,20 @@ impl NativeRoutes {
         let inventory = build_inventory(self, owner, &config).await
             .map_err(|_| unavailable())?.map_err(io::Error::other)?;
         let now = now_millis() as f64 / 1000.0;
-        let (path, link, http) = self.workspace_command_target(
+        let target = self.workspace_command_target(
             owner, &inventory, &config, &request.uri, &request.services, now,
+            request.home_only,
         ).await?;
+        let (path, link, http) = match target {
+            WorkspaceCommandTarget::Local(path) => {
+                let directory = self.open_home_workspace(&inventory, &path).await?;
+                if *stop.borrow() {
+                    return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false }));
+                }
+                return Ok(WorkspaceDispatch::Local(HomeWorkspaceCommand::new(directory, lease)));
+            }
+            WorkspaceCommandTarget::Paired { path, link, http } => (path, link, http),
+        };
         request.services.resolve_http(&http)?;
         let node = path.node_id.clone();
         check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
@@ -163,19 +213,20 @@ impl NativeRoutes {
         let result = binding.execute(self, link, path, root, request, stop).await;
         drop(lease);
         let result = result?;
-        match (result.receipt, result.output) {
+        let reply = match (result.receipt, result.output) {
             (MutationReceipt::Applied { .. } | MutationReceipt::CommandFinished { .. }, Some(output)) => {
-                Ok(WorkspaceExecReply::Finished { node, output })
+                WorkspaceExecReply::Finished { node, output }
             }
             (MutationReceipt::CommandFinished { cancelled: true }, None) => {
-                Ok(WorkspaceExecReply::Stopped { entered: true })
+                WorkspaceExecReply::Stopped { entered: true }
             }
-            (MutationReceipt::Refused { detail }, _) => Ok(WorkspaceExecReply::Refused { detail }),
-            (MutationReceipt::NotStarted, _) => Ok(WorkspaceExecReply::Stopped { entered: false }),
-            _ => Ok(WorkspaceExecReply::Unknown {
+            (MutationReceipt::Refused { detail }, _) => WorkspaceExecReply::Refused { detail },
+            (MutationReceipt::NotStarted, _) => WorkspaceExecReply::Stopped { entered: false },
+            _ => WorkspaceExecReply::Unknown {
                 detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),
-            }),
-        }
+            },
+        };
+        Ok(WorkspaceDispatch::Remote(reply))
     }
 
     pub(crate) async fn mutate_workspace(

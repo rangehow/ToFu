@@ -133,7 +133,7 @@ impl AdmissionDraft {
             || ["attachments", "acceptance"].iter().any(|field| {
                 request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
             })
-            || tofu_contracts::project_dispatch::text_references(
+            || tofu_contracts::project_dispatch::dependency_references(
                 request, self.assignment["id"].as_str()?,
             ).is_none()
         {

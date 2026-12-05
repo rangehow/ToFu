@@ -12,6 +12,7 @@ fn native_file_grant_runs_only_approved_tools_and_publishes_after_review() {
 
 fn exercise_file_grant(sqlite: bool) {
     const BRIEF: &str = "Write and deliver the approved file";
+    const DOWNSTREAM: &str = "Read the delivered prerequisite result";
     const CONTENT: &str = "Native file-grant delivery\n";
     const TOKEN: &str = "tofu_live_native_file_grant_fixture";
     const ENDPOINT: &str = "/api/v4/project/coordination/assignments";
@@ -86,7 +87,7 @@ fn exercise_file_grant(sqlite: bool) {
         command("credential.create", "file-grant-owner", credential);
         command("record.put", "file-grant-binding", binding);
     }
-    for id in ["lead", "recipient"] {
+    for id in ["lead", "recipient", "downstream"] {
         command(
             "conversation.create",
             &format!("conv:{id}"),
@@ -110,24 +111,30 @@ fn exercise_file_grant(sqlite: bool) {
         let input = read_http_post_json(&mut socket);
         let call = calls.fetch_add(1, Ordering::SeqCst);
         let messages = input["messages"].as_array().unwrap();
-        assert_eq!(messages[0], json!({"role":"user","content":BRIEF}));
-        let tools = input["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0]["function"]["name"], "write_file");
-        let (chunk, finish) = if call == 0 {
-            assert_eq!(messages.len(), 1);
-            let args = json!({"path":"deliver.txt","content":CONTENT}).to_string();
-            (
-                sse_tool_call("file-write", "write_file", &args),
-                "tool_calls",
-            )
-        } else {
-            assert_eq!(call, 1);
-            assert!(messages.iter().any(
-                |message| message["role"] == "tool" && message["tool_call_id"] == "file-write"
-            ));
-            (sse_text("The approved file is ready"), "stop")
-        };
+        let (chunk, finish) =
+            if call == 2 {
+                assert_eq!(messages[0], json!({"role":"user","content":DOWNSTREAM}));
+                assert!(input["tools"].is_null() || input["tools"] == json!([]));
+                (sse_text("Prerequisite received"), "stop")
+            } else {
+                assert_eq!(messages[0], json!({"role":"user","content":BRIEF}));
+                let tools = input["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1);
+                assert_eq!(tools[0]["function"]["name"], "write_file");
+                if call == 0 {
+                    assert_eq!(messages.len(), 1);
+                    let args = json!({"path":"deliver.txt","content":CONTENT}).to_string();
+                    (
+                        sse_tool_call("file-write", "write_file", &args),
+                        "tool_calls",
+                    )
+                } else {
+                    assert_eq!(call, 1);
+                    assert!(messages.iter().any(|message| message["role"] == "tool"
+                        && message["tool_call_id"] == "file-write"));
+                    (sse_text("The approved file is ready"), "stop")
+                }
+            };
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &chunk).unwrap();
         sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
@@ -242,6 +249,41 @@ fn exercise_file_grant(sqlite: bool) {
     );
     assert!(!project.join("deliver.txt").exists());
 
+    let downstream_request = json!({
+        "projectPath":project,"coordinatorId":"lead","recipientId":"downstream",
+        "brief":DOWNSTREAM,"model":"gpt-4.1",
+        "authorizationSource":{"conversationId":"lead","turnId":"source",
+            "projectionRevision":source["turn"]["projectionRevision"]},
+        "budget":{"maxTokens":128,"maxModelRequests":1,"deadline":now_unix_ms() as f64 / 1000.0 + 180.0},
+        "dependencies":[{"assignmentId":id,"grantRevision":1,"resultRevision":result,
+            "checkpointSha":staged["checkpoint_sha"]}],
+    });
+    let grant_downstream = |key: &str, body: Value, status| {
+        http.request_with_auth(
+            "POST",
+            ENDPOINT,
+            &format!("Authorization: Bearer {TOKEN}\r\nIdempotency-Key: {key}"),
+            Some(body),
+            &[status],
+        )
+    };
+    let downstream = grant_downstream("downstream", downstream_request.clone(), 200);
+    assert_eq!(downstream["data"]["dispatch"], "deferred", "{downstream}");
+    assert_eq!(
+        downstream["data"]["dependencyStates"][0]["status"],
+        "waiting_review"
+    );
+    let downstream_id = downstream["data"]["assignmentId"].as_str().unwrap();
+    let dispatch_downstream = || {
+        http.dispatch(
+            TOKEN,
+            project.to_str().unwrap(),
+            "assignments",
+            downstream_id,
+            200,
+        )
+    };
+
     let publish_url = format!("{ENDPOINT}/publish");
     let publish = json!({"projectPath":project,"assignmentId":id,"expectedRevision":1,
         "resultRevision":result,"expectedCheckpointSha":staged["checkpoint_sha"]});
@@ -256,6 +298,13 @@ fn exercise_file_grant(sqlite: bool) {
         })),
         200,
     );
+    let waiting = dispatch_downstream();
+    assert_eq!(waiting["data"]["dispatch"], "deferred", "{waiting}");
+    assert_eq!(
+        waiting["data"]["dependencyStates"][0]["status"],
+        "waiting_delivery"
+    );
+    assert_eq!(observed.load(Ordering::SeqCst), 2);
     http.request("POST", &publish_url, TOKEN, Some(publish.clone()), 200);
     wait_until("reviewed file publication", || {
         let row = workspace();
@@ -268,6 +317,24 @@ fn exercise_file_grant(sqlite: bool) {
         fs::read_to_string(project.join("deliver.txt")).unwrap(),
         CONTENT
     );
+    let mut stale = downstream_request;
+    stale["dependencies"][0]["checkpointSha"] = json!("0".repeat(40));
+    let refused = grant_downstream("wrong-file-checkpoint", stale, 409);
+    assert_eq!(refused["code"], "project_dispatch_refused");
+    let admitted = dispatch_downstream();
+    assert_eq!(admitted["data"]["dispatch"], "accepted", "{admitted}");
+    assert_eq!(admitted["data"]["dependencyStates"][0]["status"], "ready");
+    let child_attempt = admitted["data"]["execution"]["attemptId"].as_str().unwrap();
+    let child_task = format!("conversation-attempt:{child_attempt}");
+    let child_terminal = wait_until("dependent assignment to settle", || {
+        let job = read_worker_job(&client, &child_task);
+        matches!(
+            job["status"].as_str(),
+            Some("failed" | "cancelled" | "succeeded")
+        )
+        .then_some(job)
+    });
+    assert_eq!(child_terminal["status"], "succeeded", "{child_terminal}");
     http.request("POST", &publish_url, TOKEN, Some(publish), 200);
-    assert_eq!(observed.load(Ordering::SeqCst), 2);
+    assert_eq!(observed.load(Ordering::SeqCst), 3);
 }

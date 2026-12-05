@@ -8360,9 +8360,16 @@ completed result and checkpoint enables publication. Direct candidate submission
 of the assignment workspace is rejected. The existing Git delivery owner applies
 the reviewed checkpoint and settles the publication receipt.
 
-Project-wide execution, delegated workers, attachments, acceptance checks and
-prerequisites requiring a file delivery receipt require separate admission
-evidence and can return `project_dispatch_scope_unavailable`.
+The `projectFileGrantDependencies` capability adds exact file prerequisite
+checks to the existing dependency graph. A downstream assignment waits for
+acceptance of the pinned result and the completed Git delivery receipt for the
+same checkpoint. Both authorities read the owned workspace and validate that
+evidence during downstream Attempt birth. Subsequent execution honors the
+consumed prerequisite and continues to check withdrawal and Stop.
+
+Project-wide execution, delegated workers, attachments and acceptance checks
+require separate admission evidence and can return
+`project_dispatch_scope_unavailable`.
 
 The route validates the authenticated chat owner, tenant, project binding,
 owned participants, source revision, and Stop records. TofuDB commits the Turn,

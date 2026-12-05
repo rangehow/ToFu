@@ -12889,6 +12889,7 @@
             response,
             json!({"version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION, "projectConsultationDispatch":1,"projectConsultationTextDependencies":1,
                 "projectFileGrantDispatch":1,
+                "projectFileGrantDependencies":1,
                 (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY):1,
                 (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY):1,
                 (tofu_contracts::project_dispatch_cutover::CAPABILITY):1,

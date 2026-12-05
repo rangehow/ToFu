@@ -70,87 +70,99 @@ pub(super) async fn deliver_observation(
         )
     };
 
-    // Native registered waits bind to the wire node ID, while the command
-    // registry uses the composite owner/tenant/node/credential hash.
-    let digest = sha256_hex(format!("id:{node_id}").as_bytes());
-    let device_key = &digest[..32];
-    let prefix = format!("{owner}:{device_key}:");
-    let mut after = String::new();
-    loop {
-        let page = routes
-            .query(
-                "record.list",
-                json!({
-                    "namespace":PENDING,"prefix":prefix,"after_key":after,
-                    "limit":DEVICE_WAIT_PAGE_ROWS,"user_id":owner,"tenant_id":tenant,
-                })
-                .as_object()
-                .expect("pending wait scan is an object")
-                .clone(),
-            )
-            .await?;
-        let rows = page
-            .as_array()
-            .filter(|rows| rows.len() <= DEVICE_WAIT_PAGE_ROWS)
-            .ok_or_else(|| integrity_err("Invalid desktop wake index page"))?;
-        for row in rows {
-            let record = &row["value"];
-            let key = row["key"]
-                .as_str()
-                .filter(|key| key.starts_with(&prefix) && *key > after.as_str())
-                .ok_or_else(|| integrity_err("Desktop wake index escaped its device cursor"))?;
-            if !waits::record_matches(owner, PENDING, key, record)
-                || record["deviceKey"] != device_key
-            {
-                return Err(integrity_err(
-                    "Desktop wake pointer escaped its owner and device",
-                ));
-            }
-            after = key.to_owned();
-            if let Some(after_observation) = after_observation {
-                let row = routes.query("record.get", json!({
+    // A previous authority returns only observation timing. Its registered
+    // waits use the same exact node index, but it cannot resolve selectors.
+    let exact_key = waits::lookup_key("id", node_id, sha256_hex);
+    let lookup_keys = if let Some(keys) = positive.get("lookupKeys") {
+        serde_json::from_value::<Vec<String>>(keys.clone())
+            .ok()
+            .filter(|keys| keys.first() == Some(&exact_key))
+            .ok_or_else(|| integrity_err("Invalid desktop wake lookup keys"))?
+    } else {
+        vec![exact_key]
+    };
+    let epoch = positive["connectionEpoch"].as_u64().unwrap_or(epoch);
+    let connected_ms = positive["connectedAt"].as_u64().unwrap_or(connected_ms);
+    for device_key in lookup_keys {
+        let prefix = format!("{owner}:{device_key}:");
+        let mut after = String::new();
+        loop {
+            let page = routes
+                .query(
+                    "record.list",
+                    json!({
+                        "namespace":PENDING,"prefix":prefix,"after_key":after,
+                        "limit":DEVICE_WAIT_PAGE_ROWS,"user_id":owner,"tenant_id":tenant,
+                    })
+                    .as_object()
+                    .expect("pending wait scan is an object")
+                    .clone(),
+                )
+                .await?;
+            let rows = page
+                .as_array()
+                .filter(|rows| rows.len() <= DEVICE_WAIT_PAGE_ROWS)
+                .ok_or_else(|| integrity_err("Invalid desktop wake index page"))?;
+            for row in rows {
+                let record = &row["value"];
+                let key = row["key"]
+                    .as_str()
+                    .filter(|key| key.starts_with(&prefix) && *key > after.as_str())
+                    .ok_or_else(|| integrity_err("Desktop wake index escaped its device cursor"))?;
+                if !waits::record_matches(owner, PENDING, key, record)
+                    || record["deviceKey"] != device_key
+                {
+                    return Err(integrity_err(
+                        "Desktop wake pointer escaped its owner and device",
+                    ));
+                }
+                after = key.to_owned();
+                if let Some(after_observation) = after_observation {
+                    let row = routes.query("record.get", json!({
                     "namespace":WAITS,"user_id":owner,"tenant_id":tenant,
                     "key":format!("{owner}:{}", record["waitId"].as_str().expect("verified pointer")),
                 }).as_object().expect("wake index lookup is an object").clone()).await?;
-                // A new wait can commit after a poll was accepted but before
-                // that older observation is published. A subsequent accepted
-                // heartbeat closes the gap without retrying already busy waits.
-                if row["value"]["state"] != "pending"
-                    || !row["value"]["createdAt"].as_u64().is_some_and(|created| {
-                        created > after_observation && created <= observation_ms
-                    })
+                    // A new wait can commit after a poll was accepted but before
+                    // that older observation is published. A subsequent accepted
+                    // heartbeat closes the gap without retrying already busy waits.
+                    if row["value"]["state"] != "pending"
+                        || !row["value"]["createdAt"].as_u64().is_some_and(|created| {
+                            created > after_observation && created <= observation_ms
+                        })
+                    {
+                        continue;
+                    }
+                }
+                let payload = json!({
+                    "namespace":WAITS,"user_id":owner,
+                    DELIVER:{
+                        "waitId":record["waitId"],"agentId":node_id,"credentialId":credential_id,
+                        "tenantLabel":tenant,"connectionEpoch":epoch,
+                        "connectedAt":connected_ms,"observedAt":observation_ms,
+                    },
+                });
+                // The authority assigns the stable per-wait Turn command. This
+                // receipt names this observation so a busy one can be tried at
+                // a later reconnect and an ambiguous response can be replayed.
+                let receipt = format!("device-wake:{}", sha256_hex(payload.to_string().as_bytes()));
+                if let Err(error) = routes
+                    .command(
+                        "record.put",
+                        payload
+                            .as_object()
+                            .expect("wake request is an object")
+                            .clone(),
+                        Some(receipt),
+                    )
+                    .await
                 {
-                    continue;
+                    eprintln!("Desktop wake delivery failed: {}", error.code);
                 }
             }
-            let payload = json!({
-                "namespace":WAITS,"user_id":owner,
-                DELIVER:{
-                    "waitId":record["waitId"],"agentId":node_id,"credentialId":credential_id,
-                    "tenantLabel":tenant,"connectionEpoch":epoch,
-                    "connectedAt":connected_ms,"observedAt":observation_ms,
-                },
-            });
-            // The authority assigns the stable per-wait Turn command. This
-            // receipt names this observation so a busy one can be tried at
-            // a later reconnect and an ambiguous response can be replayed.
-            let receipt = format!("device-wake:{}", sha256_hex(payload.to_string().as_bytes()));
-            if let Err(error) = routes
-                .command(
-                    "record.put",
-                    payload
-                        .as_object()
-                        .expect("wake request is an object")
-                        .clone(),
-                    Some(receipt),
-                )
-                .await
-            {
-                eprintln!("Desktop wake delivery failed: {}", error.code);
+            if rows.len() < DEVICE_WAIT_PAGE_ROWS {
+                break;
             }
         }
-        if rows.len() < DEVICE_WAIT_PAGE_ROWS {
-            return Ok(());
-        }
     }
+    Ok(())
 }

@@ -1392,6 +1392,7 @@ struct ServeContext {
     provider_base_url: Option<String>,
     research_harvest_available: bool,
     device_wait_available: bool,
+    device_wait_selector_available: bool,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
@@ -2807,6 +2808,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_pyhost(ctx.pyhost.clone());
     if device_wait_allowed {
         tools = tools.with_device_wait(super::tools::device_wait::Binding {
+            allow_selector: ctx.device_wait_selector_available,
             attempt:attempt_id.to_owned(),turn:turn_id.to_owned(),worker_claim:claim.to_json(),
         });
     }
@@ -3645,6 +3647,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         provider_base_url: config.provider_base_url.clone(),
         research_harvest_available,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
+        device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
         human_gates: Arc::clone(&handler.human_gates),

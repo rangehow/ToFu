@@ -40,19 +40,7 @@ const PROTOCOL_FEATURE_KEYS: &[&str] = &[
     "workspace_transfer",
 ];
 
-pub fn py_casefold(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        if ch == 'ß' {
-            out.push_str("ss");
-        } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-        }
-    }
-    out
-}
+pub use tofu_contracts::desktop_device_waits::fold_selector as py_casefold;
 
 pub fn py_single_quote_repr(s: &str) -> String {
     let use_double = s.contains('\'') && !s.contains('"');

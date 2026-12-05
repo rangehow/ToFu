@@ -1057,6 +1057,14 @@ current main-lane owner Turn with desktop access saved for the conversation
 and negotiated observation support. It resolves active registered device IDs
 and names, supplies the exact Attempt and worker claim to registration, and
 reports the stored wait (or the already-online outcome) to the model.
+When the selected storage authority advertises selector support, an unknown
+selector records a wait under its case-folded lookup key. An accepted v3 poll
+queries the exact node and selector keys derived from the active registry
+entry. The authority rechecks the current bridge credential, connection
+observation and registry name. It then binds the first eligible match and
+commits the Turn, worker job and wait receipt together. A busy conversation
+keeps the wait pending. If two devices already have the name, the model
+receives their IDs and can choose an exact device.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

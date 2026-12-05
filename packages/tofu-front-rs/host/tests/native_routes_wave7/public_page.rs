@@ -829,6 +829,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
     }
     if follows_delegation {
+        use tofu_resource_fabric::network::public_page::PublicWebRead;
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
             {"target":format!("public-site:{site}"), "paired_nodes":true}
@@ -847,6 +848,22 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let advice = workspace_placement(&directory.0, network).await.unwrap();
         assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"home",
             "provider":"file-provider", "target":public_file, "protocol":"http"}));
+        let pending = "http://pending-assets.example/file";
+        let placement = workspace_placement(&directory.0, json!({"network":pending})).await.unwrap();
+        let home_data = directory.0.clone();
+        let reviews = tokio::task::spawn_blocking(move || {
+            let pending = PublicPage::parse(pending).unwrap();
+            let socket = || relay_socket::connect(&home_data, Duration::from_secs(5)).unwrap();
+            let PublicWebRead::ApprovalRequired { review: preview } =
+                relay_socket::request_with_review(socket(), 1, &pending).unwrap()
+            else { panic!("The Home preview must offer the missing page approval"); };
+            let PublicWebRead::ApprovalRequired { review: download } =
+                relay_socket::request_public_stream_with_review(socket(), 1, &pending).unwrap()
+            else { panic!("The Home download must offer the same approval"); };
+            assert_eq!(preview, download);
+            preview
+        }).await.unwrap();
+        assert_eq!(reviews.advice(), placement["network"]);
         assert_eq!(heads.load(Ordering::SeqCst), 0);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
     }

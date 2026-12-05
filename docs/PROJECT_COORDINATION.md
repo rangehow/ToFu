@@ -4141,7 +4141,9 @@ reconnect therefore cannot reuse a read issued before it. Reconnect recovery
 entries remain joinable until they settle, so both surfaces share one recovery
 and its one trailing read rather than issuing two generations. A frame in the
 later epoch cannot receive a pre-frame result. Each caller keeps its own
-AbortSignal. Aborting rejects only that caller. The shared request aborts only
+AbortSignal. Concurrent reads in the same surface scope share one listener on
+its signal and remove it when their last read settles. Aborting rejects the
+subscribed callers in that scope. The shared request aborts only
 when its last caller aborts, and a request that every caller has left is never
 joined again. Joined callers receive one result object, which consumers treat
 as immutable; the specs serve frozen results.

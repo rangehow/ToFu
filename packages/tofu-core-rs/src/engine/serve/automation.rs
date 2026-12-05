@@ -7,8 +7,12 @@ mod clock;
 mod event;
 mod flow;
 mod responsibility;
+#[cfg(target_os = "linux")]
+mod skill_source;
+#[cfg(target_os = "linux")]
+mod skill_snapshots;
 mod verification;
-pub(super) use agent::AgentProvider;
+pub(super) use agent::{load_skill_material, AgentProvider};
 pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
 use tofu_business_domains::automations::{
@@ -128,6 +132,12 @@ fn run(
         if controller.complete_if_terminal(actual) {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(step) = skill_snapshots::pending_activation(actual) {
+            let settled = controller.perform(actual, step, cancel)?;
+            row = controller.advance(&row, settled)?;
+            continue;
+        }
         let progress = if responsibility::has_effect(actual) {
             Some(responsibility::progress(&controller, actual, cancel)?)
         } else if let Some(step) = agent::active_step(actual) {
@@ -165,12 +175,13 @@ fn run(
                 .and_then(|steps| steps.iter().find(|step| step["id"] == step_id))
                 .and_then(|step| step["action"].as_str())
                 .ok_or("Automation step is absent from the frozen definition")?;
-            if !matches!(
+            let supported = matches!(
                 action,
                 "task.show_time" | responsibility::ACTION | flow::ACTION | verification::ACTION
-            )
-                && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
-            {
+            ) || tofu_contracts::automation_agent::ConversationAction::from_name(action).is_some();
+            #[cfg(target_os = "linux")]
+            let supported = supported || matches!(action, skill_snapshots::CHECK | skill_snapshots::ACTIVATE);
+            if !supported {
                 return controller.defer(actual);
             }
         }
@@ -190,7 +201,7 @@ fn run(
         {
             continue;
         }
-        let settled = controller.perform(&row["value"], step_id)?;
+        let settled = controller.perform(&row["value"], step_id, cancel)?;
         row = controller.advance(&row, settled)?;
     }
     Ok(())
@@ -224,7 +235,7 @@ impl Run<'_> {
         Ok(saved)
     }
 
-    fn perform(&self, run: &Value, step_id: &str) -> Result<Value, String> {
+    fn perform(&self, run: &Value, step_id: &str, cancel: &CancelToken) -> Result<Value, String> {
         let step = run["snapshot"]["steps"]
             .as_array()
             .and_then(|steps| steps.iter().find(|step| step["id"] == step_id))
@@ -238,6 +249,10 @@ impl Run<'_> {
             }))
             .map_err(|error| error.message),
             verification::ACTION => verification::execute(self, run, step_id),
+            #[cfg(target_os = "linux")]
+            skill_snapshots::CHECK => skill_source::check(self, run, step_id, cancel),
+            #[cfg(target_os = "linux")]
+            skill_snapshots::ACTIVATE => skill_snapshots::activate(self, run, step_id),
             _ => Err(format!(
                 "The resident cannot dispatch automation action {action}"
             )),

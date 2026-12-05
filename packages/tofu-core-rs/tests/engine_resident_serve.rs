@@ -28,6 +28,9 @@ mod assignment_publication;
 mod project_file_worker;
 #[path = "support/automation_agent.rs"]
 mod automation_agent;
+#[cfg(target_os = "linux")]
+#[path = "support/automation_skills.rs"]
+mod automation_skills;
 #[path = "support/project_checker.rs"]
 mod project_checker;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -7883,23 +7886,14 @@ fn exercise_automation_task_start(sqlite: bool) {
     assert_eq!(run["trigger"]["evidence"]["turnId"], turn);
     assert_eq!(app.request("GET", &format!("{late_definition}/runs"), token, None, 200)["data"]["items"], json!([]));
 
-    let pending = wait_until("unsupported actions have no dispatch intent", || {
+    let unavailable = wait_until("missing source fails without hiding the presentation", || {
         let runs = app.request("GET", &format!("{pending_definition}/runs"), token, None, 200);
-        let run = runs["data"]["items"].as_array().and_then(|rows| rows.first())?;
-        let run_id = run["id"].as_str()?;
-        let prefix = format!("{OWNER_ID}:{}:", &format!("{:x}", sha2::Sha256::digest(b""))[..32]);
-        let job_id = format!("automation-run:{:x}", sha2::Sha256::digest(format!("{prefix}{run_id}")));
-        let job = read_worker_job(&client, &job_id);
-        (job["status"] == "suspended").then(|| (run.clone(), job))
+        let run = runs["data"]["items"].as_array()?.first()?;
+        (run["status"] == "failed").then(|| run.clone())
     });
-    // Binding the current worker is one durable revision. The unavailable
-    // step itself has no dispatch intent or attempted effect.
-    assert_eq!(pending.0["revision"], 2);
-    assert_eq!(pending.0["status"], "running");
-    assert_eq!(pending.0["steps"]["check"]["status"], "pending");
-    assert_eq!(pending.0["steps"]["check"]["attempts"], 0);
-    assert_eq!(pending.1["availableAtMs"].as_u64(), pending.0["deadlineAt"]
-        .as_f64().map(|deadline| (deadline * 1000.0).ceil() as u64));
+    let check = &unavailable["steps"]["check"];
+    assert_eq!(check["attempts"], 1);
+    assert_eq!(check["error"]["message"], "No managed skill source has been configured");
 
     let ordinary = "ordinary-automation-start";
     let (_, next_attempt, next_task) = enqueue_turn(&client, ordinary, "Start through the resident", json!({}), ordinary);

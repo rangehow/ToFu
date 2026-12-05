@@ -148,6 +148,7 @@ pub struct AuthorityTransaction {
     search_invalidated: bool,
     worker_queue_changed: bool,
     worker_cancelled_tasks: BTreeSet<String>,
+    swarm_result_notices: BTreeSet<crate::swarm_result_watch::Scope>,
     resident_projections: crate::turn::projection_residency::PendingResidency,
     system_task_changes: crate::scheduler::SystemTaskChanges,
 }
@@ -186,6 +187,10 @@ impl AuthorityTransaction {
     }
     pub(crate) fn note_worker_cancellation(&mut self, task_id: &str) {
         self.worker_cancelled_tasks.insert(task_id.to_owned());
+    }
+
+    pub(crate) fn note_swarm_result(&mut self, scope: crate::swarm_result_watch::Scope) {
+        self.swarm_result_notices.insert(scope);
     }
 
     pub(crate) fn note_search_invalidation(&mut self) {
@@ -1751,6 +1756,7 @@ impl AuthorityDatabase {
             search_invalidated: false,
             worker_queue_changed: false,
             worker_cancelled_tasks: BTreeSet::new(),
+            swarm_result_notices: BTreeSet::new(),
             resident_projections: Default::default(),
             system_task_changes: Default::default(),
         })
@@ -1845,6 +1851,7 @@ impl AuthorityDatabase {
             search_invalidated: false,
             worker_queue_changed: false,
             worker_cancelled_tasks: BTreeSet::new(),
+            swarm_result_notices: BTreeSet::new(),
             resident_projections: Default::default(),
             system_task_changes: Default::default(),
         }))
@@ -3166,6 +3173,7 @@ impl AuthorityDatabase {
             search_invalidated,
             worker_queue_changed,
             worker_cancelled_tasks,
+            swarm_result_notices,
             resident_projections,
             system_task_changes,
             ..
@@ -3322,6 +3330,7 @@ impl AuthorityDatabase {
             .publish(worker_queue_changed, &worker_cancelled_tasks);
         self.worker_control
             .publish_conversations(owner_user_id, conversation_notices.keys());
+        self.worker_control.publish_swarm_results(tenant_id, swarm_result_notices);
         if search_invalidated {
             self.note_search_invalidation_commit(tenant_id, owner_user_id);
         }

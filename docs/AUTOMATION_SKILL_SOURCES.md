@@ -1,9 +1,10 @@
 # Owned automation skill sources
 
 Responsibility: explicit provider settings, bounded provider transport, complete
-private packages and their durable artifact boundary. Entry points live under
-`lib/skills/automation/`; [skill ownership](modules/skills.md) remains canonical
-for ordinary installed packages and execution policy.
+private packages and their durable artifact boundary. The resident dispatches
+`skills.check` and `skills.activate` under
+`packages/tofu-core-rs/src/engine/serve/automation/`. [Skill ownership](modules/skills.md)
+defines ordinary installed packages and execution policy.
 
 Authorities: [source policy](../contracts/automation_skill_sources_v1.json),
 [management DTOs](../contracts/automation_management_v1.schema.json) and
@@ -53,23 +54,28 @@ token, personal legacy entry or interactive login supplies missing authority.
 
 ## Provider and artifact boundaries
 
-Metadata runs only installed CLI read commands through a trusted Node bootstrap.
-Credentials enter via a private descriptor and never OS argv. The process has a
+Metadata runs installed CLI read commands through the compiled Node bootstrap.
+The native host admits the provider origin through the shared route policy and
+requires a preferred direct route for this CLI transport. Credentials enter via
+a private descriptor outside OS argv. The process has a
 private home, temporary directory and empty SSO cache, bounded output and an
 absolute deadline. Cancellation kills the private Linux process group, reaps
 the leader and waits for live descendants before removing those directories.
 This port currently requires Linux process observation; it has no unsafe fallback.
 
-Archive transport uses allowlisted HTTPS origins, bounded streamed bytes and
-an absolute abort deadline; redirects and bundled script execution are denied.
-It avoids the CLI's extraction-before-validation path. The installation owner
-validates ZIP policy, unambiguous guide/frontmatter and complete resource seals
-in private staging, without mutating the installed catalog.
+The native network host downloads archives from the provider's registered HTTPS
+origin through its exact route client. It enforces the archive byte and deadline
+contracts, rejects redirects, and returns the complete file's size and digest.
+The resident verifies that receipt, then the installation owner validates ZIP
+policy, unambiguous guide/frontmatter and every resource seal in private staging.
 
-`SkillArtifactStore` copies every sealed file into an explicit private owned
+The Rust `SkillArtifactStore` in the knowledge-studio skills domain copies
+every sealed file into an explicit private owned
 scope, verifies copied bytes, fsyncs files and directories, then atomically
-publishes immutable content. Its manifest lives beside the package. An existing
-digest is reverified and synced before reuse; a changed package fails closed.
+publishes immutable content. Its manifest lives beside the package. Linux
+publishes with an atomic no-replace rename. A concurrent publisher reuses the
+winner only after verifying the complete scoped bytes and syncing the directory.
+An invalid guide or changed package fails closed.
 Deployment supplies package and volume-headroom bounds. Promotion alone grants
 no database acceptance, activation, filesystem writes in a project or script
 execution. Durable accepted artifacts are never implicitly reclaimed here.
@@ -83,6 +89,20 @@ count. Headroom is checked before copying and again before publication. This
 helper starts no resident worker or discovery loop; application composition owns
 launch-derived concurrency and persistent acceptance budgets.
 
-Verification: actual subprocess/HTTPS fixtures in `tests/skills/`, selected
-authority source CAS and lost-ack tests, cross-process vault admission,
-authenticated v4 secret isolation and complete artifact corruption/fsync probes.
+The check step stores its sealed snapshot with fenced run progress. The previous
+accepted inventory for the same definition and step supplies its baseline. The
+snapshot identity covers every package revision and file digest, so changed
+resource bytes trigger activation even when the guide version stays the same.
+An approved activation verifies the frozen bytes of the matching snapshot from
+the same run. Bundled scripts remain data throughout acquisition and activation.
+
+An Agent can select an exact snapshot from a completed activation in its frozen
+dependency chain. Both storage authorities check that dependency when admitting
+the Agent Attempt. The execution host rechecks the scoped run and complete
+package seals before model entry. UTF-8 package members enter the metered model
+context alongside the objective. Binary members are identified by size and digest,
+and the package grants no tool or script execution capability.
+
+`make test-skill-runtime` exercises the private Node subprocess and both selected
+storage authorities using local provider fixtures. The native MCP tests cover
+route admission, private staging and exact archive publication.

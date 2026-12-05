@@ -1276,22 +1276,25 @@ behavior, not scientific quality or superior system performance.
 The native protocol draft route reads one completed or degraded exact
 Research record for the authenticated owner. It checks direction and language
 and requires a unique accepted idea before loading the configured model. The
-caller supplies the original `source_task_id` and may select a model. When
-omitted, the configured conversation default is resolved through the same
-owner and wallet admission. The proposal response retains the original source identity, and the versioned workspace
-route remains the authority for saving it.
+caller may supply the original `source_task_id` and select a model. An omitted
+model uses the configured conversation default and the same owner and wallet
+admission. When the source identifier is omitted, the route compares both
+current directional artifacts with the acknowledged terminal publication
+of each matching run in the owner index. Only a unique complete match grants
+model admission. Incomplete, mixed or ambiguous artifacts require an explicit
+owned source. The response retains the verified source identity, and the
+versioned workspace route remains the authority for saving the proposal.
 
 Paid proposals reuse the direct request wallet hold and invoice. A stable
 attempt identity binds the owner, tenant, wallet, source revision, exact
 messages and model. An explicit `Idempotency-Key` identifies one attempt
-and cannot be reused with different inputs. The owner-scoped receipt retains the response
-before settlement so replay can return it without rerunning the provider.
+and cannot be reused with different inputs. The owner-scoped receipt retains
+the response before settlement so replay can return it without another call.
 Missing usage leaves the original hold unresolved. This avoids unmetered
 fallback and rebilling an ambiguous call. Tests use a local metered Chat
 fixture on SQLite and TofuDB. In that fixture one observed proposal receipt
 is 1,244 JSON bytes and the incomplete receipt is 673 bytes, excluding existing
-wallet ledger entries. Replaying the attempt reuses the same receipt. The
-legacy directional-source lookup is still pending.
+wallet ledger entries. Replaying the attempt reuses the same receipt.
 
 Research creation accepts optional model-only `execution_limits`: validate before claiming a task, then confirm its immutable policy after source persistence and before spawn. Deduplication requires an identical existing policy; it cannot retrofit or replace a running account. Problem: external policy binding raced dispatch. Decision: bind inside creation; rejected: post-spawn attachment. Policy failure finishes the unstarted carrier. This adds no resident worker/cache. Terminal snapshots and their compact index retain server-derived `execution_limit_reason` (1–80 characters) so archive reads preserve why authorization stopped after registry loss. Problem: the typed reason was memory-only; rejected: inferring it by parsing error text. Verify record-ACK, worker-budget and binding tests.
 

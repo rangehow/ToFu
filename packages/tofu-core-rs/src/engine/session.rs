@@ -348,9 +348,17 @@ impl Loop<'_> {
                 } => return self.settle_failed(round, &finish_reason, &kind, &detail),
                 RoundEnd::Resend { text_only, backoff_s } => {
                     canonical_text_retry &= text_only;
+                    let boundary = self.runtime.scheduled_summary
+                        .filter(|_| canonical_text_retry && applied_scheduled_request.is_none());
+                    if let Some(source) = boundary {
+                        source.begin_reply_retry(&self.trace.messages);
+                    }
                     self.emit("round_end", json!({"roundNum": round, "reason": "resend"}));
                     self.flush_events();
                     (self.ports.pause)(backoff_s);
+                    if let Some(source) = boundary {
+                        source.end_reply_retry();
+                    }
                 }
                 RoundEnd::RetryTurn { backoff_s, kind } => {
                     canonical_text_retry = false;

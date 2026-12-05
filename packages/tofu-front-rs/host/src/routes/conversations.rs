@@ -9022,10 +9022,12 @@ async fn handle_compact_conversation(
         .or_else(|| conv_obj.get("msgCount"))
         .or_else(|| conv_obj.get("msg_count"))
         .and_then(Value::as_i64);
+    let tenant = crate::routes::tenant_id_str(principal);
     if let Some(response) = schedule_compaction_or_get_pending(
         routes,
         conv_id,
         owner_id,
+        &tenant,
         protection.map(|(reason, _)| reason),
         method,
         path,
@@ -9060,7 +9062,7 @@ async fn handle_compact_conversation(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
     let conversation = conv_id.to_owned();
-    let tenant = crate::routes::tenant_id_str(principal);
+    let execution_tenant = tenant.clone();
     let billing = principal
         .filter(|principal| !principal.via_open_mode && !principal.account_user_id.is_empty())
         .filter(|_| super::billing::billing_enabled(&routes.data_dir()))
@@ -9069,7 +9071,7 @@ async fn handle_compact_conversation(
             margin: super::billing::read_default_margin(&routes.data_dir()),
         });
     let result = tokio::task::spawn_blocking(move || {
-        execution.compact_idle_conversation(owner_id, &tenant, &conversation, &document, billing.as_ref())
+        execution.compact_idle_conversation(owner_id, &execution_tenant, &conversation, &document, billing.as_ref())
     }).await;
     Some(match result {
         Ok(Ok(value)) => v4_json_response(method, StatusCode::OK, &value, request_id),
@@ -9077,7 +9079,7 @@ async fn handle_compact_conversation(
             if error.status == StatusCode::CONFLICT && error.code == "compaction_conversation_busy" =>
         {
             return schedule_compaction_or_get_pending(
-                routes, conv_id, owner_id, Some("compaction_conversation_busy"), method, path, request_id,
+                routes, conv_id, owner_id, &tenant, Some("compaction_conversation_busy"), method, path, request_id,
             ).await;
         }
         Ok(Err(error)) => v4_problem(
@@ -9094,16 +9096,25 @@ async fn schedule_compaction_or_get_pending(
     routes: &NativeRoutes,
     conv_id: &str,
     owner_id: i64,
+    tenant: &str,
     reason: Option<&str>,
     method: &Method,
     path: &str,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let response = |id: &str, requested_at: i64, reason: Option<&str>, already_scheduled| {
-        let protection = match reason {
+    let response = |id: String, requested_at: i64, reason: Option<String>, already_scheduled| async move {
+        let protection = match reason.as_deref() {
             Some("coordinator_context_compaction_unsupported") => Some("coordinator"),
             Some("project_context_compaction_unsupported") => Some("project"),
             _ => None,
+        };
+        let attached = if let Some(execution) = routes.task_execution().cloned().filter(|_| protection.is_none()) {
+            let (conversation, tenant, request) = (conv_id.to_owned(), tenant.to_owned(), id.clone());
+            tokio::task::spawn_blocking(move || {
+                execution.hint_scheduled_compaction(owner_id, &tenant, &conversation, &request)
+            }).await.unwrap_or(false)
+        } else {
+            false
         };
         v4_json_response(method, StatusCode::OK, &json!({
             "scheduled": true,
@@ -9111,10 +9122,10 @@ async fn schedule_compaction_or_get_pending(
             "requestId": id,
             "requestedAt": requested_at,
             "protection": protection,
-            "appliesAt": "next_reply",
+            "appliesAt": if attached { "next_model_call" } else { "next_reply" },
         }), request_id)
     };
-    let existing_response = |row: &Value| -> Option<Response<BoxBody>> {
+    let existing_marker = |row: &Value| -> Option<(String, i64, Option<String>)> {
         let marker = row.get("value")?;
         if row["version"].as_u64().is_none_or(|version| version == 0)
             || marker["owner"].as_i64() != Some(owner_id)
@@ -9124,7 +9135,7 @@ async fn schedule_compaction_or_get_pending(
         }
         let id = marker["requestId"].as_str()?;
         let requested_at = marker["requestedAt"].as_i64()?;
-        Some(response(id, requested_at, marker["reason"].as_str(), true))
+        Some((id.to_owned(), requested_at, marker["reason"].as_str().map(str::to_owned)))
     };
     let conflict = || v4_problem_with_code(
         method,
@@ -9134,11 +9145,17 @@ async fn schedule_compaction_or_get_pending(
         path,
         request_id,
     );
+    let respond_existing = |row: Value| async move {
+        match existing_marker(&row) {
+            Some((id, requested_at, reason)) => response(id, requested_at, reason, true).await,
+            None => conflict(),
+        }
+    };
 
     let selector = scheduled_compaction_selector(conv_id, owner_id);
     match routes.query("record.get", selector.clone()).await {
         Ok(Value::Null) => {}
-        Ok(row) => return Some(existing_response(&row).unwrap_or_else(conflict)),
+        Ok(row) => return Some(respond_existing(row).await),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
     let reason = reason?;
@@ -9159,14 +9176,14 @@ async fn schedule_compaction_or_get_pending(
     payload.insert("expected_version".to_owned(), Value::from(0));
     Some(match routes.command("record.put", payload, Some(format!("working-view-compaction:{id}"))).await {
         Ok(acknowledged) if acknowledged["version"].as_u64() == Some(1) => {
-            response(&id, requested_at, Some(reason), false)
+            response(id, requested_at, Some(reason.to_owned()), false).await
         }
         Ok(_) => crate::routes::v4_internal_error(
             method, "Storage did not acknowledge the compaction schedule", path, request_id,
         ),
         Err(error) if error.code == "database_conflict" => {
             match routes.query("record.get", selector).await {
-                Ok(row) => existing_response(&row).unwrap_or_else(conflict),
+                Ok(row) => respond_existing(row).await,
                 Err(error) => v4_storage_problem(method, &error, path, request_id, false),
             }
         }

@@ -1362,12 +1362,8 @@ pub(super) fn require_live_chat_stream(session: &Session<'_>, task_id: &str, own
     if let Some(row) = row {
         let record = load(row.get("value_json"))?;
         if row.int("version")? == 1
-            && record["task_id"] == task_id
-            && record["user_id"].as_i64() == Some(owner)
-            && record["conv_id"] == ""
             && record["status"] == "running"
-            && record[blocking_chat::RECORD_SCOPE] == true
-            && record[blocking_chat::STREAM_RECORD_SCOPE] == true
+            && blocking_chat::owns_stream(&record, task_id, owner)
         {
             return Ok(());
         }
@@ -1636,8 +1632,15 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                 return Ok(result(false, 0, 0, false, Map::new()));
             }
             let current_status = map_get(current_value, "status").clone();
-            if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE)
-                && (expected != 1 || current_status != "running"
+            let scoped_chat = payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
+            let accepted_stop = scoped_chat && truthy(map_get(current_value, "abort_requested_at"));
+            let stop_terminal = accepted_stop
+                && expected == 2
+                && map_get(current_value, blocking_chat::STREAM_RECORD_SCOPE) == true
+                && map_get(&checkpoint_value, "status") == "aborted";
+            if scoped_chat
+                && ((expected != 1 && !stop_terminal) || (accepted_stop && !stop_terminal)
+                    || current_status != "running"
                     || map_get(current_value, blocking_chat::RECORD_SCOPE) != true
                     || map_get(current_value, "task_id").as_str() != Some(key.as_str())
                     || map_get(current_value, "conv_id") != ""
@@ -1739,6 +1742,12 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     }
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let source = required_text(payload, "source", 128)?;
+    let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
+    if scoped_stream && (map_get(payload, blocking_chat::STOP_SCOPE) != true
+        || !blocking_chat::stop(payload, user_id as u64, true))
+    {
+        return protocol("Invalid streaming chat Stop");
+    }
     session.lock_key("task_result", &key);
     let row = session.fetch_one(
         "SELECT value_json, version FROM storage_records WHERE namespace=? AND record_key=?",
@@ -1747,7 +1756,10 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
     let Some(row) = row else { return Ok(json!({"signaled": false, "changed": false})) };
     let (value, record_user_id) = task_owner(row.get("value_json"))?;
     let status = get(&value, "status");
-    if record_user_id != user_id || !(eq_str(status, "pending") || eq_str(status, "running")) {
+    if record_user_id != user_id
+        || (scoped_stream && !blocking_chat::owns_stream(&value, &key, user_id))
+        || !(eq_str(status, "pending") || eq_str(status, "running"))
+    {
         return Ok(json!({"signaled": false, "changed": false}));
     }
     if truthy(get(&value, "abort_requested_at")) {
@@ -1768,13 +1780,23 @@ pub fn task_results_abort(session: &Session<'_>, payload: &Payload) -> OpResult<
 pub fn task_results_abort_requested(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "task_id")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let scoped_stream = payload.contains_key(blocking_chat::STOP_SCOPE);
+    if scoped_stream && (map_get(payload, blocking_chat::STOP_SCOPE) != true
+        || !blocking_chat::stop(payload, user_id as u64, false))
+    {
+        return protocol("Invalid streaming chat Stop read");
+    }
     let row = session.fetch_one(
         "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
         &params!["task_results", &key],
     )?;
     let Some(row) = row else { return Ok(json!({"requested": false})) };
     let (value, record_user_id) = task_owner(row.get("value_json"))?;
-    Ok(json!({"requested": record_user_id == user_id && truthy(get(&value, "abort_requested_at"))}))
+    Ok(json!({
+        "requested": record_user_id == user_id
+            && (!scoped_stream || blocking_chat::owns_stream(&value, &key, user_id))
+            && truthy(get(&value, "abort_requested_at")),
+    }))
 }
 
 pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> {

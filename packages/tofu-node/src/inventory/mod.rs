@@ -30,6 +30,7 @@ pub fn protocol_features() -> Value {
     #[cfg(target_os = "linux")]
     {
         features[tofu_resource_fabric::native_workspace::EXEC_FEATURE] = json!(1);
+        features[tofu_resource_fabric::native_workspace::EXEC_CANCEL_FEATURE] = json!(1);
     }
     features
 }

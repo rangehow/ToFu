@@ -1352,3 +1352,185 @@ fn public_sqlite_chat_stream_settles_and_replays_after_client_disconnect() {
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }
+
+fn exercise_chat_stream_stop(
+    root: &Path,
+    storage: &Path,
+    client: &StorageV2Client,
+    seed_credential: impl Fn(Value),
+    seed_model: impl FnOnce(&Path, &str),
+    stop_requested: impl Fn(&str) -> bool,
+) {
+    seed_credential(json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"chat-stream-stop",
+        "name":"Chat stream Stop owner","prefix":"tofu_live_","scopes":["chat","tasks"],
+        "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)), "rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,
+    }));
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let paused = request["messages"][0]["content"] == "Pause after one fragment.";
+        observed.fetch_add(1, Ordering::SeqCst);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text("first ")).unwrap();
+        if paused && released.lock().unwrap().recv_timeout(WATCHDOG).is_err() {
+            return;
+        }
+        let tail = sse_text("second") + &sse_finish("stop") + "data: [DONE]\n\n";
+        let _ = sse_chunk(&mut socket, &tail);
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    let config = root.join("data/config");
+    fs::create_dir_all(&config).unwrap();
+    seed_model(&config, &provider.base_url());
+
+    let snapshot = |id: &str| {
+        client.query(
+            "task_results.replay_get",
+            json!({"key":id,"user_id":OWNER_ID,"include_terminal_payload":true,"include_metadata":true}).as_object(),
+            None,None,
+        ).unwrap()
+    };
+    let request = |text| {
+        json!({
+            "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+            "messages":[{"role":"user","content":text}],
+            "stream":true,
+        })
+    };
+    let app = ComposedHttp::start(root, storage);
+    let (task_id, mut stream) =
+        open_chat_completion_stream(&app, request("Pause after one fragment."));
+    let first = read_task_stream_event(&mut stream, &mut Vec::new()).unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "first ");
+    drop(stream);
+    let accepted = app.request(
+        "POST",
+        &format!("/api/v4/tasks/{task_id}/abort"),
+        TOKEN,
+        None,
+        200,
+    );
+    let registered_stop = stop_requested(&task_id);
+    release.send(()).unwrap();
+    assert_eq!(accepted["data"]["aborted"], true);
+    assert!(
+        registered_stop,
+        "public Stop acknowledged without an authority receipt"
+    );
+
+    let stopped = wait_until("stream Stop settlement", || {
+        let row = snapshot(&task_id);
+        matches!(row["status"].as_str(), Some("done" | "error" | "aborted")).then_some(row)
+    });
+    assert_eq!(stopped["status"], "aborted");
+    assert_eq!(stopped["content"], "first ");
+    drop(app);
+
+    let reopened = ComposedHttp::start(root, storage);
+    let resumed = completed_stream_events(
+        &reopened,
+        &format!("/api/v4/tasks/{task_id}/stream?cursor=3"),
+    );
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["type"], "aborted");
+    assert_eq!(resumed[0]["content"], "first ");
+    let (already_done, mut complete) =
+        open_chat_completion_stream(&reopened, request("Complete both fragments."));
+    let mut body = String::new();
+    complete.read_to_string(&mut body).unwrap();
+    assert!(body.contains(r#""finish_reason":"stop""#));
+    let done = snapshot(&already_done);
+    assert_eq!(done["status"], "done");
+    assert_eq!(done["content"], "first second");
+    reopened.request(
+        "POST",
+        &format!("/api/v4/tasks/{already_done}/abort"),
+        TOKEN,
+        None,
+        404,
+    );
+    assert!(!stop_requested(&already_done));
+    assert_eq!(snapshot(&already_done)["version"], done["version"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn public_headless_chat_stop_is_durable_tofudb() {
+    let root = unique_test_dir("chat-stop-tofudb");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    exercise_chat_stream_stop(
+        &root,
+        &storage,
+        &client,
+        |body| {
+            client
+                .command(
+                    "credential.create",
+                    body.as_object(),
+                    Some("chat-stream-stop"),
+                    None,
+                )
+                .unwrap();
+        },
+        |config, url| seed_orchestration_role_model_route(&client, config, url),
+        |task_id| {
+            client
+                .query(
+                    "task_results.abort_requested",
+                    json!({"task_id":task_id,"user_id":OWNER_ID}).as_object(),
+                    None,
+                    None,
+                )
+                .unwrap()["requested"]
+                == true
+        },
+    );
+    drop(client);
+    backend.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_headless_chat_stop_is_durable_sqlite() {
+    let root = unique_test_dir("chat-stop-sqlite");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let client = sidecar.client(&storage);
+    exercise_chat_stream_stop(
+        &root,
+        &storage,
+        &client,
+        |body| {
+            sqlite_fixture_command(
+                &sidecar.backend,
+                "credential.create",
+                "chat-stream-stop",
+                body,
+            )
+        },
+        |config, url| seed_sql_fixture_model_route(&sidecar.backend, config, url),
+        |task_id| {
+            let payload = json!({"task_id":task_id,"user_id":OWNER_ID});
+            let op = &tofu_sql_authority::ops::registry()["task_results.abort_requested"];
+            sidecar
+                .backend
+                .query(
+                    |session| (op.handler)(session, payload.as_object().unwrap()),
+                    Instant::now() + WATCHDOG,
+                )
+                .unwrap()["requested"]
+                == true
+        },
+    );
+    drop(client);
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}

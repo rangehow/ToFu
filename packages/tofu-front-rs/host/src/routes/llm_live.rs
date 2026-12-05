@@ -872,16 +872,16 @@ async fn handle_chat_stream_direct(
         Ok(t) => t,
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
     };
-    let settlement = if let Some(offer) = &target.paid_chat {
+    let prepared_admission = if let Some(offer) = &target.paid_chat {
         let output = max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
         if output == 0 {
             return v4_bad_request(method, "max_tokens must be positive", path, request_id);
         }
         max_tokens = Some(output);
-        match direct_chat_billing::admit(
+        match direct_chat_billing::prepare(
             routes, ctx, owner_id, &tenant, &target, offer, output, headers, request_id,
-        ).await {
-            Ok(settlement) => Some(settlement),
+        ) {
+            Ok(prepared) => Some(prepared),
             Err(failure) => return super::v4_problem(
                 method, failure.status, &failure.code, &failure.title, &failure.detail, path, request_id,
             ),
@@ -907,7 +907,29 @@ async fn handle_chat_stream_direct(
     let protocol = target.protocol.clone();
 
     let (tx, rx) = mpsc::channel::<Bytes>(64);
+    let (admission_task, admission_receipt) = if let Some(prepared) = prepared_admission {
+        let (admitted, receipt) = tokio::sync::oneshot::channel();
+        (Some((prepared, admitted)), Some(receipt))
+    } else {
+        (None, None)
+    };
     tokio::spawn(async move {
+        // The provider exchange and settlement share one owning task, including
+        // when the HTTP caller disconnects during wallet admission.
+        let settlement = if let Some((prepared, admitted)) = admission_task {
+            match prepared.admit().await {
+                Ok(settlement) => {
+                    let _ = admitted.send(Ok(()));
+                    Some(settlement)
+                }
+                Err(error) => {
+                    let _ = admitted.send(Err(error));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
         let fut = tokio::spawn(async move {
             stream_post_lines(
@@ -968,6 +990,13 @@ async fn handle_chat_stream_direct(
         let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
     });
 
+    if let Some(receipt) = admission_receipt {
+        if let Err(failure) = receipt.await.unwrap_or_else(|_| Err(direct_chat_billing::unavailable())) {
+            return super::v4_problem(
+                method, failure.status, &failure.code, &failure.title, &failure.detail, path, request_id,
+            );
+        }
+    }
     sse_channel_response(rx, request_id, &[])
 }
 

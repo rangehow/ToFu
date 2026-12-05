@@ -7,7 +7,7 @@ use serde_json::{json, Value};
 use crate::auth::AuthContext;
 use crate::routes::execution::{
     direct_model_pricing::DirectModelPriceWitness, DirectChatAdmission, DirectChatSettlement,
-    TaskExecutionFailure,
+    SharedTaskExecutionPort, TaskExecutionFailure,
 };
 use crate::routes::http_client::{PaidChatRoute, ResolvedProviderTarget};
 use crate::routes::{billing, sha256_hex, NativeRoutes};
@@ -18,8 +18,21 @@ pub(super) fn enabled(routes: &NativeRoutes, auth: &AuthContext) -> bool {
         && billing::billing_enabled(&routes.data_dir())
 }
 
+pub(super) struct PreparedAdmission {
+    execution: SharedTaskExecutionPort,
+    request: DirectChatAdmission,
+}
+
+impl PreparedAdmission {
+    pub(super) async fn admit(self) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
+        tokio::task::spawn_blocking(move || self.execution.admit_direct_chat(self.request))
+            .await
+            .map_err(|_| unavailable())?
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn admit(
+pub(super) fn prepare(
     routes: &NativeRoutes,
     auth: &AuthContext,
     owner: i64,
@@ -29,20 +42,12 @@ pub(super) async fn admit(
     output_tokens: u64,
     headers: &HeaderMap,
     request_id: &str,
-) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
-    let failure = || {
-        TaskExecutionFailure::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "direct_chat_billing_unavailable",
-            "Direct chat billing unavailable",
-            "The native wallet owner cannot admit this request.",
-        )
-    };
-    let execution = routes.task_execution().cloned().ok_or_else(failure)?;
+) -> Result<PreparedAdmission, TaskExecutionFailure> {
+    let execution = routes.task_execution().cloned().ok_or_else(unavailable)?;
     let owner = u64::try_from(owner)
         .ok()
         .filter(|owner| *owner > 0)
-        .ok_or_else(failure)?;
+        .ok_or_else(unavailable)?;
     let identity = if let Some(key) = headers.get("idempotency-key") {
         let key = key
             .to_str()
@@ -77,9 +82,16 @@ pub(super) async fn admit(
             margin: billing::read_default_margin(&routes.data_dir()),
         },
     };
-    tokio::task::spawn_blocking(move || execution.admit_direct_chat(request))
-        .await
-        .map_err(|_| failure())?
+    Ok(PreparedAdmission { execution, request })
+}
+
+pub(super) fn unavailable() -> TaskExecutionFailure {
+    TaskExecutionFailure::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "direct_chat_billing_unavailable",
+        "Direct chat billing unavailable",
+        "The native wallet owner cannot admit this request.",
+    )
 }
 
 #[derive(Default)]

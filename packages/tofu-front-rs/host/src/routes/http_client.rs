@@ -967,6 +967,7 @@ pub(crate) struct ResolvedProviderTarget {
     pub(crate) paid_chat: Option<PaidChatRoute>,
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct PaidChatRoute {
     pub(crate) revision: u64,
     pub(crate) offering: String,

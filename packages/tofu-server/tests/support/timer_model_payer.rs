@@ -3,6 +3,7 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
+use tofu_execution_host::direct_billing::{DirectRequestBilling, DirectRequestRecovery};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 #[test]
@@ -78,6 +79,27 @@ fn exercise(sqlite: bool) {
         );
         assert_eq!(result["owner_user_id"], expected);
     }
+    let catalog = json!({
+        "contract_version":"tofu.model-routing/v2","revision":1,
+        "creators":[{"creator_id":"local","name":"Local"}],
+        "models":[{"creator_id":"local","model_id":"timer-poll","display_name":"Timer","capabilities":["text"],"context_window":16384}],
+        "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
+        "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
+        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":"http://localhost:1/v1","protocol":"local_serve","priority":1,"enabled":true}],
+        "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"timer-poll"}]},"quota_policy":{}}],
+        "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"timer-poll"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
+            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,"output":0,"cache_read":0,"cache_write":0}}],
+        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"timer-wire","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history":[]
+    });
+    seed(
+        "model_routing.commit",
+        json!({
+            "owner_user_id":owner,"tenant_id":"","expected_revision":0,"document":catalog,
+            "updated_at":11.0,
+        }),
+        "timer-price-fixture",
+    );
     seed(
         "credential.create",
         json!({
@@ -117,7 +139,11 @@ fn exercise(sqlite: bool) {
     );
     let task = "timer-poll:2:0:model-only";
     let request = "timer-model-check:2:0:model-only";
-    let payer = json!({"wallet":wallet,"request_id":request});
+    let price = json!({
+        "revision":1,"offering":"local","deployment":"local","model":"timer-poll",
+        "provider":"ollama","tenant_label":"","output_tokens":128,"margin":0.2,
+    });
+    let payer = json!({"wallet":wallet,"request_id":request,"price":price});
     let state = || query("worker_job.get", json!({"user_id":owner,"task_id":task}));
     assert!(state().is_null());
     let now = std::time::SystemTime::now()
@@ -203,13 +229,72 @@ fn exercise(sqlite: bool) {
         "active"
     );
     assert_eq!(state()["replayCursor"], 0);
+    let declined = command("timer.update", bound.clone(), "insufficient-timer-wallet").unwrap();
+    assert_eq!(declined["outcome"], "insufficient_funds");
+    assert_eq!(state()["replayCursor"], 0);
+    let held = 19_661;
+    let balance = || {
+        query("billing.wallet.get", json!({"user_id":wallet}))["balance_micro"]
+            .as_i64()
+            .unwrap()
+    };
+    let ledger = |kind, reference_type| {
+        query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":kind,"ref_type":reference_type,"ref_id":request,
+            }),
+        )
+    };
+    assert!(ledger("reserve", "reserve").is_null());
+    assert!(ledger("request_admission", "reserve").is_null());
+    let credit = seed(
+        "billing.wallet.apply",
+        json!({
+            "user_id":wallet,"kind":"topup","amount_micro":held * 2,"ref_type":"test",
+            "ref_id":"timer-credit","note":"Local timer fixture funding","ledger_id":"timer-credit",
+        }),
+        "timer-wallet-credit",
+    );
+    assert_eq!(credit["applied"], true);
     let ready = command("timer.update", bound.clone(), "exact-paid-admission").unwrap();
     assert_eq!(ready["outcome"], "admitted");
+    assert_eq!(ready["held_micro"], held);
+    assert_eq!(
+        command("timer.update", bound.clone(), "exact-paid-admission").unwrap(),
+        ready
+    );
     assert_eq!(
         command("timer.update", bound.clone(), "duplicate-paid-admission").unwrap()["outcome"],
         "already_admitted"
     );
     assert_eq!(state()["replayCursor"], fence);
+    assert_eq!(balance(), held);
+    assert_eq!(ledger("reserve", "reserve")["amount_micro"], -held);
+    let billing = DirectRequestBilling::new(&client, owner, wallet, request, held);
+    for _ in 0..2 {
+        assert_eq!(
+            billing.recover().unwrap(),
+            DirectRequestRecovery::PendingUsage
+        );
+    }
+    for (kind, reference) in [
+        ("request_invoice", "reserve"),
+        ("debit", "task"),
+        ("reserve_release", "reserve"),
+    ] {
+        assert!(ledger(kind, reference).is_null());
+    }
+    let arbitrary_settlement = command(
+        "billing.wallet.settle",
+        json!({
+            "user_id":wallet,"ref_id":request,"reserved_micro":held,"actual_micro":0,
+            "release_id":"unsafe-timer-release","debit_id":"unsafe-timer-debit",
+        }),
+        "unproved-timer-release",
+    );
+    assert!(arbitrary_settlement.is_err());
+    assert_eq!(balance(), held);
     let result = command(
         "timer.poll.commit",
         json!({

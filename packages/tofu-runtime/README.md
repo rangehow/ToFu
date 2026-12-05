@@ -317,6 +317,12 @@ FD closure and unchanged parent state. Library tests force proc inventory and
 retain std exec failure behavior. These tests do not certify production sandbox
 cutover or hard supervisor-death containment.
 
+`execute_with_output_limit` uses request format
+`tofu.native-process-request/v2` with one combined stdout and stderr
+allowance. The worker stops and reaps the tree on overflow and reports the
+reason in `output_limit`. An exit with inherited output descriptors remains
+subject to the original wall deadline. This mode backs `tofu-job-runner`.
+
 `agent.rs::Agent::run` now composes transient multi-round execution over the
 existing Task driver, compiled owner/epoch tool catalog, authorization and
 parent-linked tool scopes. Composition supplies an authorized Provider port and

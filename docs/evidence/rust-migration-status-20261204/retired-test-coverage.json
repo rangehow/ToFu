@@ -101,7 +101,7 @@
       "functions": 108,
       "decision": "gap",
       "suites": [],
-      "note": "Python environment SDK was deleted; only JSON schemas remain. The documented pip/MCP install no longer exists and needs a Rust replacement or explicit retirement."
+      "note": "The native tofu-job-runner covers subprocess deadlines and output receipts. Provider orchestration, durable adapters and the MCP launcher still need Rust runtime coverage."
     },
     {
       "owner": "packages/tofu-harness-py",

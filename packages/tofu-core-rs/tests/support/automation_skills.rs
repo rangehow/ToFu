@@ -63,14 +63,33 @@ fn exercise(sqlite: bool) {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::clone(&observed);
     let provider = MockHttpServer::start(move |mut socket| {
-        requests
-            .lock()
-            .unwrap()
-            .push(read_http_post_json(&mut socket));
+        let request = read_http_post_json(&mut socket);
+        let messages = request["messages"].as_array().unwrap();
+        let first = messages.last().unwrap()["content"] == OBJECTIVE;
+        let forbidden = messages.iter().any(|message| {
+            message["content"]
+                .as_str()
+                .is_some_and(|text| text.contains("Request an undeclared tool"))
+        });
+        requests.lock().unwrap().push(request);
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
-        sse_chunk(&mut socket, &sse_text("Confirmed the approved reference")).unwrap();
+        let delta = if first {
+            let tool = if forbidden {
+                "mcp__foreign__write"
+            } else {
+                "mcp__owned__read"
+            };
+            sse_tool_call("scoped-mcp-read", tool, r#"{"record":"reference"}"#)
+        } else {
+            sse_text("Confirmed the approved reference")
+        };
+        sse_chunk(&mut socket, &delta).unwrap();
         sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":5,\"total_tokens\":145}}\n\n").unwrap();
-        sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        sse_chunk(
+            &mut socket,
+            &(sse_finish(if first { "tool_calls" } else { "stop" }) + "data: [DONE]\n\n"),
+        )
+        .unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
     let provider_url = provider.base_url();
@@ -103,7 +122,7 @@ console.log(JSON.stringify({items:[{name:'fixture-skill',id:'owned-skill-package
     fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
     let mcp = bin.join("tofu-mcp-host.mjs");
     fs::write(&mcp, r#"#!/usr/bin/env node
-import { readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { createInterface } from 'node:readline';
@@ -112,6 +131,19 @@ const config = argv[argv.indexOf('--native-network-config') + 1];
 if (argv[argv.indexOf('--native-network-owner') + 1] !== '7') process.exit(22);
 for await (const line of createInterface({input:process.stdin})) {
   const { id, method, params } = JSON.parse(line);
+  if (params.owner_user_id !== 7) process.exit(22);
+  if (method === 'native_automation_mcp_catalog') {
+    if (JSON.stringify(params.servers) !== '["owned"]') process.exit(26);
+    const definition = {type:'function',function:{name:'mcp__owned__read',description:'Read one owned reference',parameters:{type:'object'}}};
+    console.log(JSON.stringify({id,result:[{server:'owned',definition,proof:'a'.repeat(64)}]}));
+    continue;
+  }
+  if (method === 'native_automation_mcp_read') {
+    appendFileSync(join(config, 'calls.log'), params.name + '\n');
+    if (params.name !== 'mcp__owned__read' || params.proof !== 'a'.repeat(64) || params.arguments.record !== 'reference') process.exit(27);
+    console.log(JSON.stringify({id,result:{text:'Scoped MCP reference received',is_error:false}}));
+    continue;
+  }
   if (params.owner_user_id !== 7 || params.environment !== 'test') process.exit(23);
   if (method === 'native_skill_metadata_admit') {
     if ('credential' in params) process.exit(24);
@@ -146,8 +178,12 @@ for await (const line of createInterface({input:process.stdin})) {
                     "arguments":{"snapshotId":{"$source":{"from":"steps/check","pointer":"/snapshotId"}}}},
                 {"id":"agent","action":"agent.run","after":["activate"],
                     "when":{"source":{"from":"steps/check","pointer":"/changed"},"operator":"eq","value":true},
-                    "arguments":{"objective":OBJECTIVE,"conversationPolicy":"new",
+                    "arguments":{"objective":OBJECTIVE,"conversationPolicy":"new","targetMcpIds":["owned"],
                         "skillSnapshotId":{"$source":{"from":"steps/activate","pointer":"/snapshotId"}}}},
+                {"id":"verify","action":"result.verify","after":["agent"],
+                    "when":{"source":{"from":"steps/check","pointer":"/changed"},"operator":"eq","value":true},
+                    "arguments":{"resultRef":{"$source":{"from":"steps/agent","pointer":"/resultRef"}},
+                        "checks":[{"kind":"mcp_contract","id":"mcp__owned__read"}]}},
             ],"policy":{"maxRuntimeSeconds":120,"maxModelTokens":2048,"overlap":"serialize","permissionMode":"auto","maxStepAttempts":1},
         }
     })), 200);
@@ -187,7 +223,7 @@ for await (const line of createInterface({input:process.stdin})) {
         stderr_path: stderr_path.clone(),
     };
 
-    let run = |request_id| {
+    let run = |request_id, expected| {
         let accepted = http.request(
             "POST",
             RUNS,
@@ -204,22 +240,28 @@ for await (const line of createInterface({input:process.stdin})) {
             );
             let value = http.request("GET", &path, TOKEN, None, 200);
             let run = &value["data"];
-            if run["status"] == "failed" {
+            if run["status"] == "failed" && expected != "failed" {
                 panic!(
                     "sqlite={sqlite} {value}\n{}",
                     fs::read_to_string(&stderr_path).unwrap_or_default()
                 );
             }
-            (run["status"] == "succeeded").then(|| run.clone())
+            if run["status"] == "succeeded" || run["status"] == "failed" {
+                assert_eq!(run["status"], expected, "{run}");
+                Some(run.clone())
+            } else {
+                None
+            }
         })
     };
-    let initial = run("initial-inventory");
+    let initial = run("initial-inventory", "succeeded");
     let first = &initial["steps"]["check"]["output"];
     assert_eq!(first["changed"], true);
     assert_eq!(first["baselineEstablished"], true);
     assert_eq!(initial["steps"]["activate"]["output"]["activated"], true);
     assert_eq!(initial["steps"]["agent"]["status"], "succeeded");
-    let duplicate = run("unchanged-inventory");
+    assert_eq!(initial["steps"]["verify"]["output"]["passed"], true);
+    let duplicate = run("unchanged-inventory", "succeeded");
     assert_eq!(
         duplicate["steps"]["check"]["output"]["snapshotId"],
         first["snapshotId"]
@@ -227,8 +269,9 @@ for await (const line of createInterface({input:process.stdin})) {
     assert_eq!(duplicate["steps"]["check"]["output"]["changed"], false);
     assert_eq!(duplicate["steps"]["activate"]["status"], "skipped");
     assert_eq!(duplicate["steps"]["agent"]["status"], "skipped");
+    assert_eq!(duplicate["steps"]["verify"]["status"], "skipped");
     repack("Updated complete reference.");
-    let revised = run("changed-inventory");
+    let revised = run("changed-inventory", "succeeded");
     let changed = &revised["steps"]["check"]["output"];
     assert_eq!(changed["changed"], true);
     assert_ne!(changed["snapshotId"], first["snapshotId"]);
@@ -242,12 +285,31 @@ for await (const line of createInterface({input:process.stdin})) {
     );
     assert_eq!(revised["steps"]["activate"]["output"]["activated"], true);
     assert_eq!(revised["steps"]["agent"]["status"], "succeeded");
+    let first_witness = initial["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
+        .as_str()
+        .unwrap();
+    let revised_witness = revised["steps"]["verify"]["output"]["checks"][0]["evidenceRef"]
+        .as_str()
+        .unwrap();
+    assert!(first_witness.starts_with("mcp-read:") && revised_witness.starts_with("mcp-read:"));
+    assert_ne!(first_witness, revised_witness);
+    repack("Request an undeclared tool");
+    let refused = run("unselected-mcp-request", "failed");
+    assert_eq!(refused["steps"]["agent"]["status"], "failed");
+    assert_eq!(
+        fs::read_to_string(cfg.join("calls.log")).unwrap(),
+        "mcp__owned__read\nmcp__owned__read\n"
+    );
     let observed = observed.lock().unwrap();
-    assert_eq!(observed.len(), 2);
-    for (request, reference) in observed
+    assert_eq!(observed.len(), 5);
+    for (requests, reference) in observed
         .iter()
+        .take(4)
+        .collect::<Vec<_>>()
+        .chunks_exact(2)
         .zip(["First complete reference.", "Updated complete reference."])
     {
+        let request = requests[0];
         let messages = request["messages"].as_array().unwrap();
         assert_eq!(messages.last().unwrap()["content"], OBJECTIVE);
         let context = messages.iter().find(|message| {
@@ -260,7 +322,23 @@ for await (const line of createInterface({input:process.stdin})) {
             context.is_some(),
             "The exact sealed skill reference reaches the provider"
         );
-        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        let specs = request["tools"].as_array().unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0]["function"]["name"], "mcp__owned__read");
+        assert!(requests[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|message| {
+                message["role"] == "tool" && message["content"] == "Scoped MCP reference received"
+            }));
+        let completion_cap = |request: &Value| {
+            request["max_completion_tokens"]
+                .as_u64()
+                .or_else(|| request["max_tokens"].as_u64())
+                .unwrap()
+        };
+        assert!(completion_cap(requests[1]) < completion_cap(requests[0]));
     }
     let store = tofu_knowledge_studio::skills::automation_artifacts::SkillArtifactStore::open(
         data.canonicalize()

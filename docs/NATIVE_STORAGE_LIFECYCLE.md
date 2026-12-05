@@ -861,6 +861,23 @@ and `tests/storage/test_native_storage_connection.py` (retained attachment).
 
 ## Engine certification gate
 
+**Current state (2026-12-05).** The Python certification writer
+(`scripts/engine_certify.py`, `serverctl_pkg/engine_certification.py` and the
+pytest gate lanes) was removed with the Python tree. Rust still reads and
+byte-verifies existing records, but nothing writes a new one. Provisioning a
+changed engine is therefore the owner-decided native path below: restart
+preparation compiles that exact source, identity-checks it, smoke-probes it on a
+disposable authority and publishes one `TOFU_ENGINE_DECISION` line; an
+uncertified engine deploys only through the interactive, audited
+`tofu ctl restart --deploy-uncertified-engine REASON`. The manager no longer
+starts a background certifier, because its child entrypoint no longer exists.
+Reintroducing a background gate requires porting the gate checks to Rust first;
+spawning a missing Python module only produced a false "started" receipt.
+Problem: a deleted writer left an automatic hook that could never succeed.
+Decision: remove the hook and keep the native preparation decision as the one
+admission path. Alternative rejected: keeping the spawn and letting it fail
+silently, which hid the capability gap.
+
 **Owner decision 2026-11-30.** The gate is disabled by configuration:
 `TOFUDB_ENGINE_CERTIFICATION=off` in `.env`. A changed `packages/tofu-db` source
 (includes uncommitted working-tree edits) is still compiled from that exact

@@ -82,6 +82,36 @@ mod tests {
     }
 
     #[test]
+    fn user_hints_name_only_live_native_entrypoints() {
+        // Python entrypoints and helper modules were deleted in the Rust
+        // retirement; a hint must never send an operator to a missing tool.
+        const RETIRED: &[&str] = &[
+            "serverctl.py",
+            "python3 -m lib.",
+            "scripts/engine_certify.py",
+            ".venv/bin/python3",
+        ];
+        for entry in constants::TITLES {
+            for (language, hint) in [("cn", entry.cn_hint), ("en", entry.en_hint)] {
+                for retired in RETIRED {
+                    assert!(
+                        !hint.contains(retired),
+                        "{} hint for `{}` still names retired entrypoint `{retired}`: {hint}",
+                        language,
+                        entry.kind
+                    );
+                }
+            }
+        }
+        let storage = constants::lookup_title("storage_unavailable");
+        assert!(storage.cn_hint.contains("tofu ctl restart"), "{}", storage.cn_hint);
+        assert!(storage.en_hint.contains("tofu ctl restart"), "{}", storage.en_hint);
+        let fence = constants::lookup_title("storage_fence");
+        assert!(fence.cn_hint.contains("tofu ctl inspect-conversation"), "{}", fence.cn_hint);
+        assert!(fence.en_hint.contains("tofu ctl inspect-conversation"), "{}", fence.en_hint);
+    }
+
+    #[test]
     fn make_envelope_defaults_i18n_and_overrides() {
         let mut state = RpcState::new();
         for kind in constants::KINDS {

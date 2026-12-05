@@ -542,9 +542,10 @@ fn health_matches_generation(health: &Value, expected_fp: &str) -> bool {
 
 fn reload_fingerprint_for_manager<'a>(health: &'a Value, expected: &'a str) -> &'a str {
     if health["protocolVersion"] == 1 && health["implementation"] == "rust" {
-        if let Some(legacy) = health["sourceFingerprint"].as_str().filter(|value| {
-            value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
-        }) {
+        if let Some(legacy) = health["sourceFingerprint"]
+            .as_str()
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
             return legacy;
         }
     }
@@ -560,7 +561,9 @@ fn ensure_manager_ready(
     let project_text = project.to_string_lossy().into_owned();
     let expected_fp = fingerprint::supervisor_source_fingerprint(&project);
     if expected_fp.is_empty() {
-        return Err(EnsureError::Unavailable("could not read the native manager source inputs".into()));
+        return Err(EnsureError::Unavailable(
+            "could not read the native manager source inputs".into(),
+        ));
     }
 
     if let Some(health) = probe_manager_health_for_project(config, &project_text)? {
@@ -922,69 +925,505 @@ fn cmd_install_recovery(config: &CtlConfig, args: &[String]) -> i32 {
     0
 }
 
+const INSPECT_LOG_TAIL_BYTES: u64 = 4 * 1024 * 1024;
+const INSPECT_DEFAULT_LOG_LINES: usize = 50;
+
+struct InspectOptions {
+    conv_id: String,
+    db: Option<PathBuf>,
+    api_url: Option<String>,
+    api_token_env: Option<String>,
+    user_id: Option<i64>,
+    json: bool,
+    raw: bool,
+    full: bool,
+    lines: usize,
+    no_logs: bool,
+    logs_dir: Option<PathBuf>,
+}
+
+fn inspect_value(args: &[String], index: &mut usize, flag: &str) -> Result<String, String> {
+    *index += 1;
+    args.get(*index)
+        .cloned()
+        .ok_or_else(|| format!("{flag} requires a value"))
+}
+
+fn parse_inspect_options(args: &[String]) -> Result<InspectOptions, String> {
+    let mut conv_id: Option<String> = None;
+    let mut db = None;
+    let mut api_url = None;
+    let mut api_token_env = None;
+    let mut user_id = None;
+    let mut json = false;
+    let mut raw = false;
+    let mut full = false;
+    let mut lines = INSPECT_DEFAULT_LOG_LINES;
+    let mut no_logs = false;
+    let mut logs_dir = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "--db" => db = Some(PathBuf::from(inspect_value(args, &mut i, "--db")?)),
+            s if s.starts_with("--db=") => db = Some(PathBuf::from(&s["--db=".len()..])),
+            "--api-url" => api_url = Some(inspect_value(args, &mut i, "--api-url")?),
+            s if s.starts_with("--api-url=") => api_url = Some(s["--api-url=".len()..].to_owned()),
+            "--api-token-env" => {
+                api_token_env = Some(inspect_value(args, &mut i, "--api-token-env")?)
+            }
+            s if s.starts_with("--api-token-env=") => {
+                api_token_env = Some(s["--api-token-env=".len()..].to_owned())
+            }
+            "--user-id" => {
+                let value = inspect_value(args, &mut i, "--user-id")?;
+                let parsed = value
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| "--user-id must be a positive integer".to_owned())?;
+                user_id = Some(parsed);
+            }
+            s if s.starts_with("--user-id=") => {
+                let parsed = s["--user-id=".len()..]
+                    .trim()
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| "--user-id must be a positive integer".to_owned())?;
+                user_id = Some(parsed);
+            }
+            "--lines" => lines = parse_log_lines(&inspect_value(args, &mut i, "--lines")?)?,
+            s if s.starts_with("--lines=") => lines = parse_log_lines(&s["--lines=".len()..])?,
+            "--logs-dir" => {
+                logs_dir = Some(PathBuf::from(inspect_value(args, &mut i, "--logs-dir")?))
+            }
+            s if s.starts_with("--logs-dir=") => {
+                logs_dir = Some(PathBuf::from(&s["--logs-dir=".len()..]))
+            }
+            "--no-logs" => no_logs = true,
+            "--json" => json = true,
+            "--raw" => {
+                raw = true;
+                json = true;
+            }
+            "--full" => full = true,
+            other if other.starts_with('-') => {
+                return Err(format!("unknown option `{other}` for inspect-conversation"))
+            }
+            other => {
+                if conv_id.is_some() {
+                    return Err("inspect-conversation accepts exactly one conversation ID".into());
+                }
+                conv_id = Some(other.to_owned());
+            }
+        }
+        i += 1;
+    }
+    let conv_id =
+        conv_id.ok_or_else(|| "inspect-conversation requires a conversation ID".to_owned())?;
+    if conv_id.is_empty() || conv_id.chars().count() > 256 {
+        return Err("conversation ID must be 1..256 characters".into());
+    }
+    if raw && !json {
+        json = true;
+    }
+    Ok(InspectOptions {
+        conv_id,
+        db,
+        api_url,
+        api_token_env,
+        user_id,
+        json,
+        raw,
+        full,
+        lines: if no_logs { 0 } else { lines },
+        no_logs,
+        logs_dir,
+    })
+}
+
+/// Merge the project `.env` under the live process environment.
+fn inspect_environment(project: &Path) -> Env {
+    let mut environment = envpolicy::read_dotenv(&project.join(".env")).unwrap_or_default();
+    for (key, value) in std::env::vars() {
+        environment.insert(key, value);
+    }
+    environment
+}
+
+fn inspect_logs(project: &Path, options: &InspectOptions) -> Value {
+    if options.no_logs || options.lines == 0 {
+        return json!([]);
+    }
+    let directory = options
+        .logs_dir
+        .clone()
+        .unwrap_or_else(|| project.join("logs"));
+    let mut matches = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&directory) else {
+        return json!([]);
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|ext| ext == "log" || ext == "jsonl")
+        })
+        .collect();
+    paths.sort();
+    let short: String = options.conv_id.chars().take(8).collect();
+    for path in paths {
+        if matches.len() >= options.lines {
+            break;
+        }
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        let length = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+        if length > INSPECT_LOG_TAIL_BYTES {
+            let _ = file.seek(SeekFrom::Start(length - INSPECT_LOG_TAIL_BYTES));
+        }
+        let mut text = String::new();
+        let _ = file.read_to_string(&mut text);
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        for line in text.lines() {
+            if matches.len() >= options.lines {
+                break;
+            }
+            let hit = line.contains(&options.conv_id)
+                || (short.chars().count() >= 8 && line.contains(&short));
+            if hit {
+                matches.push(json!({"file": name, "line": line}));
+            }
+        }
+    }
+    Value::Array(matches)
+}
+
+fn inspect_sqlite(
+    project: &Path,
+    data_dir: &Path,
+    options: &InspectOptions,
+) -> Result<(Value, i32), String> {
+    let spec = crate::dispatch::find_dispatched_subcommand("sql-authority")
+        .ok_or_else(|| "tofu-sql-authority is not in the binary catalog".to_owned())?;
+    let resolved =
+        crate::dispatch::resolve_binary(spec, Some(project)).map_err(|error| error.to_string())?;
+    let mut command = Command::new(&resolved.path);
+    command
+        .arg("inspect")
+        .arg("--conv-id")
+        .arg(&options.conv_id)
+        .arg("--json");
+    if let Some(db) = &options.db {
+        command.arg("--db").arg(db);
+    } else {
+        command.arg("--data-dir").arg(data_dir);
+    }
+    if let Some(user_id) = options.user_id {
+        command.arg("--user-id").arg(user_id.to_string());
+    }
+    let output = command
+        .output()
+        .map_err(|error| format!("could not run {}: {error}", resolved.path.display()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = if stdout.trim().is_empty() {
+            stderr
+        } else {
+            stdout
+        };
+        return Err(format!(
+            "SQLite authority inspection failed: {}",
+            detail.trim()
+        ));
+    }
+    let report: Value = serde_json::from_str(stdout.trim())
+        .map_err(|error| format!("SQLite authority returned invalid JSON: {error}"))?;
+    let found = !report["document"].is_null();
+    Ok((report, if found { 0 } else { 2 }))
+}
+
+fn parse_api_origin(raw: &str) -> Result<(String, u16), String> {
+    let Some(rest) = raw.strip_prefix("http://") else {
+        return Err("--api-url must be an http:// loopback origin".into());
+    };
+    let rest = rest.trim_end_matches('/');
+    let (host, port) = if let Some(rest) = rest.strip_prefix('[') {
+        let (host, tail) = rest
+            .split_once(']')
+            .ok_or_else(|| "--api-url has an invalid IPv6 host".to_owned())?;
+        let port = tail
+            .strip_prefix(':')
+            .filter(|port| !port.is_empty())
+            .map(|port| {
+                port.parse::<u16>()
+                    .map_err(|_| "--api-url has an invalid port".to_owned())
+            })
+            .transpose()?
+            .unwrap_or(80);
+        (format!("[{host}]"), port)
+    } else if let Some((host, port)) = rest.rsplit_once(':') {
+        if host.contains(':') {
+            return Err("--api-url has an invalid origin; IPv6 hosts need brackets".into());
+        }
+        let port = port
+            .parse::<u16>()
+            .map_err(|_| "--api-url has an invalid port".to_owned())?;
+        (host.to_owned(), port)
+    } else {
+        (rest.to_owned(), 80)
+    };
+    let loopback = host == "[::1]"
+        || host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if !loopback {
+        return Err("--api-url must name a loopback address".into());
+    }
+    Ok((host, port))
+}
+
+fn inspect_api(origin: &str, options: &InspectOptions) -> Result<(Value, i32), String> {
+    let (host, port) = parse_api_origin(origin)?;
+    let token = options
+        .api_token_env
+        .as_deref()
+        .and_then(|name| std::env::var(name).ok())
+        .map(|token| token.trim().to_owned())
+        .filter(|token| !token.is_empty());
+    let mut headers: Vec<(&str, String)> = Vec::new();
+    if let Some(token) = &token {
+        headers.push(("Authorization", format!("Bearer {token}")));
+    }
+    let conversation_path = format!("/api/v4/conversations/{}", percent_encode(&options.conv_id));
+    let conversation = http_client::request_json_with_headers(
+        &host,
+        port,
+        "GET",
+        &conversation_path,
+        None,
+        &headers,
+        30.0,
+    )
+    .map_err(|error| format!("application API read failed: {error}"))?;
+    if conversation.status == 404 {
+        return Ok((
+            json!({
+                "source": "authenticated-application-api",
+                "apiUrl": origin,
+                "conversation": Value::Null,
+            }),
+            2,
+        ));
+    }
+    if !(200..300).contains(&conversation.status) {
+        return Err(format!(
+            "application API returned HTTP {}: {}",
+            conversation.status,
+            conversation.raw_body.trim()
+        ));
+    }
+    let compactions = http_client::request_json_with_headers(
+        &host,
+        port,
+        "GET",
+        &format!("{conversation_path}/compactions"),
+        None,
+        &headers,
+        30.0,
+    )
+    .ok()
+    .filter(|reply| (200..300).contains(&reply.status))
+    .map(|reply| reply.json)
+    .unwrap_or(Value::Null);
+    Ok((
+        json!({
+            "source": "authenticated-application-api",
+            "apiUrl": origin,
+            "conversation": conversation.json,
+            "compactions": compactions,
+        }),
+        0,
+    ))
+}
+
+fn inspect_summary_value<'a>(document: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|key| {
+        let direct = document.get(*key);
+        direct.or_else(|| document.get("data").and_then(|data| data.get(*key)))
+    })
+}
+
+fn print_inspect_summary(report: &Value) {
+    let conversation = report.get("conversation").unwrap_or(&Value::Null);
+    let metadata =
+        inspect_summary_value(conversation, &["metadata", "conversation"]).unwrap_or(&Value::Null);
+    let messages = inspect_summary_value(conversation, &["messages"])
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    println!(
+        "Conversation: {}",
+        metadata
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| report
+                .get("conversation")
+                .and_then(|doc| doc.get("id"))
+                .and_then(Value::as_str))
+            .unwrap_or("(not reported)")
+    );
+    println!(
+        "Source      : {}",
+        report
+            .get("source")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+    );
+    if let Some(api) = report.get("apiUrl").and_then(Value::as_str) {
+        println!("API         : {api}");
+    }
+    if let Some(authority) = report.get("authority") {
+        println!(
+            "Authority   : {} ({})",
+            authority.get("path").and_then(Value::as_str).unwrap_or("?"),
+            authority
+                .get("source")
+                .and_then(Value::as_str)
+                .unwrap_or("?")
+        );
+    }
+    if let Some(title) = metadata.get("title").and_then(Value::as_str) {
+        println!("Title       : {title}");
+    }
+    if let Some(count) = messages {
+        println!("Messages    : {count}");
+    }
+    if let Some(archives) = report.get("archives").and_then(Value::as_array) {
+        println!("Archives    : {}", archives.len());
+    }
+    if let Some(attempts) = report.get("attempt_ids").and_then(Value::as_array) {
+        println!("Attempts    : {}", attempts.len());
+    }
+    if let Some(probes) = report.get("probes").and_then(Value::as_array) {
+        let hits: Vec<String> = probes
+            .iter()
+            .filter(|probe| probe.get("present") == Some(&Value::Bool(true)))
+            .map(|probe| {
+                format!(
+                    "{} ({})",
+                    probe.get("table").and_then(Value::as_str).unwrap_or("?"),
+                    probe
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .unwrap_or("present")
+                )
+            })
+            .collect();
+        if !hits.is_empty() {
+            println!("Probes      : {}", hits.join(", "));
+        }
+    }
+    let logs = report.get("logs").and_then(Value::as_array);
+    println!("Log lines   : {}", logs.map(Vec::len).unwrap_or(0));
+    if let Some(logs) = logs {
+        for row in logs.iter().take(10) {
+            println!(
+                "  {}: {}",
+                row.get("file").and_then(Value::as_str).unwrap_or("?"),
+                row.get("line").and_then(Value::as_str).unwrap_or("")
+            );
+        }
+    }
+}
+
 fn cmd_inspect_conversation(config: &CtlConfig, args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("Usage: tofu ctl inspect-conversation CONVERSATION_ID [--db PATH | --api-url URL] [--api-token-env NAME] [--user-id N] [--full] [--raw] [--lines N | --no-logs]");
+        println!("Usage: tofu ctl inspect-conversation CONVERSATION_ID [--db PATH | --api-url URL] [--api-token-env NAME] [--user-id N] [--json] [--full] [--raw] [--lines N | --no-logs] [--logs-dir DIR]");
         return 0;
     }
-    // Validate `--lines` before delegating to debug/inspect_conversation.py.
-    let mut i = 0;
-    let mut forwarded: Vec<String> = Vec::new();
-    while i < args.len() {
-        match args[i].as_str() {
-            "--lines" => {
-                let Some(val) = args.get(i + 1) else {
-                    eprintln!("error: --lines requires an integer from 1 to 1000");
-                    return 2;
-                };
-                if let Err(err) = parse_log_lines(val) {
-                    eprintln!("error: {err}");
-                    return 2;
-                }
-                forwarded.push("--logs".into());
-                forwarded.push(val.clone());
-                i += 2;
-            }
-            s if s.starts_with("--lines=") => {
-                let val = &s["--lines=".len()..];
-                if let Err(err) = parse_log_lines(val) {
-                    eprintln!("error: {err}");
-                    return 2;
-                }
-                forwarded.push("--logs".into());
-                forwarded.push(val.to_owned());
-                i += 1;
-            }
-            _ => {
-                forwarded.push(args[i].clone());
-                i += 1;
-            }
+    let mut options = match parse_inspect_options(args) {
+        Ok(options) => options,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 2;
         }
+    };
+    // `--json` is also a `tofu ctl` global flag, so it may be consumed before
+    // the action arguments reach this parser.
+    if config.json {
+        options.json = true;
     }
-
     let project = config.canonical_project();
-    let script = project.join("debug/inspect_conversation.py");
-    if !script.is_file() {
-        eprintln!("Conversation inspector is missing: {}", script.display());
-        eprintln!("Restore the complete source checkout before inspecting storage.");
-        return 1;
-    }
-    let python = std::env::var("TOFU_SUPERVISOR_PYTHON")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "python3".into());
-    match Command::new(&python)
-        .arg(&script)
-        .args(&forwarded)
-        .current_dir(&project)
-        .status()
-    {
-        Ok(status) => status.code().unwrap_or(1),
-        Err(err) => {
-            eprintln!("Could not run conversation inspector: {err}");
-            1
+    let environment = inspect_environment(&project);
+    let data_dir = datapaths::runtime_base(&project, &environment).join("data");
+    let api_origin = if let Some(api) = &options.api_url {
+        Some(api.clone())
+    } else if options.db.is_none() {
+        match resource_policy::deployment_storage_backend(&project, &environment) {
+            Ok(backend) if backend == "sqlite" => None,
+            Ok(_) => {
+                let port = environment
+                    .get("PORT")
+                    .and_then(|port| envpolicy::valid_port(port))
+                    .unwrap_or(15000);
+                Some(format!("http://127.0.0.1:{port}"))
+            }
+            Err(error) => {
+                eprintln!("error: cannot resolve the configured storage backend: {error}");
+                return 1;
+            }
         }
+    } else {
+        None
+    };
+    let inspected = match (&options.db, &api_origin) {
+        (Some(_), _) => inspect_sqlite(&project, &data_dir, &options),
+        (None, Some(origin)) => inspect_api(origin, &options),
+        (None, None) => inspect_sqlite(&project, &data_dir, &options),
+    };
+    let (mut report, code) = match inspected {
+        Ok(inspected) => inspected,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return 1;
+        }
+    };
+    report["logs"] = inspect_logs(&project, &options);
+    if code == 2 {
+        if options.json {
+            println!("{}", python_pretty(&report));
+        } else {
+            eprintln!("Conversation not found: {}", options.conv_id);
+        }
+        return 2;
     }
+    if options.json {
+        if options.raw {
+            println!(
+                "{}",
+                python_pretty(report.get("conversation").unwrap_or(&Value::Null))
+            );
+        } else {
+            println!("{}", python_pretty(&report));
+        }
+    } else if options.full {
+        println!("{}", python_pretty(&report));
+    } else {
+        print_inspect_summary(&report);
+    }
+    if options.no_logs && !options.json {
+        eprintln!("(--no-logs: matching log lines were not scanned)");
+    }
+    0
 }
 
 fn print_status_human(status: &Value, manager_online: bool) {
@@ -1825,7 +2264,8 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
         if deferred {
             DEFAULT_LIFECYCLE_TIMEOUT_SECS
         } else {
-            DEFAULT_LIFECYCLE_TIMEOUT_SECS + 2.0 * tofu_manager::preparation::ARTIFACT_PREPARATION_SECONDS
+            DEFAULT_LIFECYCLE_TIMEOUT_SECS
+                + 2.0 * tofu_manager::preparation::ARTIFACT_PREPARATION_SECONDS
         }
     });
 

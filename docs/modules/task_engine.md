@@ -450,7 +450,10 @@ conversation and full process identity of its launch record. It notifies
 the supervisor through a Linux pidfd. The supervisor signals its own private
 process group with TERM and escalates to KILL after the existing grace
 period. The durable interruption receipt can retain available output when
-the command's exit code is unavailable. Older launch records continue to
+the command's exit code is unavailable. The SQLite and TofuDB stop
+fixtures recorded 835 and 832 bytes of launch metadata, respectively.
+The stop protocol adds two empty files within the same launch directory.
+Older launch records continue to
 support activity and completion recovery until their commands finish.
 [Linux pidfd signal semantics](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
 

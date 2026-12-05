@@ -1093,7 +1093,7 @@ pub(super) async fn resolve_owner_direct_chat_target(
         requested_model,
         preferred_provider,
         "chat",
-        OwnedRouteCatalog::DirectChat { structured, wallet_bound, free_policy: canonical_chat::RoutePolicy::ExplicitZeroLocal },
+        OwnedRouteCatalog::DirectChat { structured, wallet_bound, free_policy: canonical_chat::RoutePolicy::ExplicitZeroLocal, paid_policy: canonical_chat::RoutePolicy::PaidLocal },
     )
     .await
 }
@@ -1113,7 +1113,7 @@ pub(super) async fn resolve_owner_headless_chat_target(
     };
     resolve_provider_target(
         routes, owner_user_id, tenant_id, None, None, "chat",
-        OwnedRouteCatalog::DirectChat { structured: Some(structured), wallet_bound, free_policy },
+        OwnedRouteCatalog::DirectChat { structured: Some(structured), wallet_bound, free_policy, paid_policy: canonical_chat::RoutePolicy::PaidHeadlessLocal },
     ).await
 }
 
@@ -1149,6 +1149,7 @@ enum OwnedRouteCatalog<'a> {
         structured: Option<&'a tofu_model_routing::domain::NativeModelSelection>,
         wallet_bound: bool,
         free_policy: canonical_chat::RoutePolicy,
+        paid_policy: canonical_chat::RoutePolicy,
     },
 }
 
@@ -1178,7 +1179,7 @@ async fn resolve_provider_target(
         ));
     };
 
-    if let OwnedRouteCatalog::DirectChat { structured, wallet_bound, free_policy } = catalog {
+    if let OwnedRouteCatalog::DirectChat { structured, wallet_bound, free_policy, paid_policy } = catalog {
         if doc.contains_key("contract_version") {
             let free = canonical_chat::resolve(
                 routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider,
@@ -1190,7 +1191,7 @@ async fn resolve_provider_target(
             }
             return canonical_chat::resolve(
                 routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider,
-                structured, canonical_chat::RoutePolicy::PaidLocal, capability,
+                structured, paid_policy, capability,
             )
             .await;
         }

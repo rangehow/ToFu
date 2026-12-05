@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::headless_client_sqlite as client_tools;
 pub use tofu_contracts::headless_client_sqlite::{is_task_id as is_scoped_headless_tool_task_id, owns_record as owns_sqlite_headless_tool_record, owns_tofudb_record as owns_tofudb_headless_tool_record, PaidRoute as PaidHeadlessRoute, PAID_CONTEXT};
+pub use tofu_contracts::headless_client_sqlite::PaidProtocol as PaidHeadlessProtocol;
 use tofu_orchestration::runner_policy::project_child_event;
 use tofu_storage_client::StorageV2Client;
 

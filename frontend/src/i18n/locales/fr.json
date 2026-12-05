@@ -7461,5 +7461,13 @@
   "devicesPage.resources.homeCommandTcp": "TCP depuis les commandes Home",
   "devicesPage.resources.pairedTcp": "TCP depuis les nœuds autorisés",
   "devicesPage.resources.onlineProviders": "Nœuds fournisseurs en ligne · {n}",
-  "devicesPage.resources.chatAboutAddress": "Aide-moi à utiliser la ressource réseau partagée {address}."
+  "devicesPage.resources.chatAboutAddress": "Aide-moi à utiliser la ressource réseau partagée {address}.",
+  "trading.portfolio": "Positions",
+  "trading.availableCash": "Liquidités disponibles",
+  "trading.asset": "Actif",
+  "trading.shares": "Parts",
+  "trading.buyPrice": "Prix d’achat",
+  "trading.buyDate": "Date d’achat",
+  "trading.note": "Note",
+  "trading.empty": "Aucune position"
 }

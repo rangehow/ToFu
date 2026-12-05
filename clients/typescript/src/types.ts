@@ -52,7 +52,7 @@ export interface ChatRequest {
 
 export interface AgentRunRequest {
   messages: ChatMessage[];
-  /** Optional only when a standalone runtime advertises a configured default. */
+  /** Omit to use the owner's configured server model. */
   model?: NativeModelSelection;
   routing?: RoutingPolicy;
   /** One-request standalone v2 access envelope; never an inline provider. */
@@ -61,7 +61,7 @@ export interface AgentRunRequest {
   capabilities?: Record<string, unknown>;
   /** Request-local OpenAI function schemas. */
   tools?: Array<Record<string, unknown>>;
-  trajectory?: 'sharegpt' | 'openai-finetune' | 'anthropic' | 'tofu-native';
+  trajectory?: 'none' | 'summary' | 'full';
   timeout_s?: number;
   conversation_id?: string;
   id?: string;
@@ -69,22 +69,26 @@ export interface AgentRunRequest {
 
 export interface AgentRunResult {
   ok: boolean;
-  id: string;
-  object: 'agent.run';
   task_id: string;
   status: 'pending' | 'running' | 'done' | 'error' | 'aborted';
   model: string;
   provider_id?: string;
   finish_reason: string;
   content: string;
-  thinking: string;
+  output: string;
   usage: Record<string, number>;
-  n_tool_rounds: number;
   error?: Record<string, unknown>;
   tool_calls?: Array<Record<string, unknown>>;
-  trajectory_format?: string;
-  trajectory?: unknown;
+  trajectory?: { mode: 'summary' | 'full'; steps: Array<{ round: number; role: string }> };
   [key: string]: unknown;
+}
+
+/** Admission receipt for a native Agent task. Read its state through tasks.get. */
+export interface AgentTaskAccepted {
+  ok: boolean;
+  task_id: string;
+  status: 'running';
+  location: string;
 }
 
 export interface ChatCompletion {

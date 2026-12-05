@@ -51,7 +51,7 @@ fn verify_artifacts_through_sqlite(browser: Option<&Path>) {
         "UPDATE chat_artifacts SET meta='{}' WHERE id IN ('owner-artifact','foreign-artifact','unproven-artifact')",
     );
     persist_response_text_fixture(&owner_storage);
-    verify_reads(root, owner, foreign, browser);
+    verify_reads(root, owner, foreign, browser, &owner_storage);
     verify_response_snapshot(&owner_storage, &foreign_storage);
     // The historical producer supplied a task ID but left msg_id empty. Its
     // business metadata alone cannot replace the SQLite authority's ownership marker.
@@ -117,7 +117,7 @@ fn verify_artifacts_through_tofu_db(browser: Option<&Path>) {
         assert_eq!(result["artifact"]["id"], id);
     }
     persist_response_text_fixture(&owner_storage);
-    verify_reads(root, owner, foreign, browser);
+    verify_reads(root, owner, foreign, browser, &owner_storage);
     verify_response_snapshot(&owner_storage, &foreign_storage);
 }
 
@@ -432,7 +432,89 @@ fn verify_working_fact_criteria(address: SocketAddr) {
     }
 }
 
-fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Path>) {
+#[cfg(unix)]
+fn seed_legacy_file_fact(root: &Path, storage: &StorageV2Client) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::MetadataExt;
+
+    let conversation = "owner-sealed-files";
+    seed_turn(storage, 1, conversation, "owned-seal-turn", "Archived read");
+    let workspace = root.join("sealed-project");
+    std::fs::create_dir(&workspace).unwrap();
+    let meta = std::fs::metadata(&workspace).unwrap();
+    let path = workspace.join("evidence.txt");
+    let content = "Original sealed file";
+    std::fs::write(&path, content).unwrap();
+    let source = json!({
+        "kind":"file","id":"archived-read","quote":content,"path":path,
+        "version":format!("{:x}", Sha256::digest(content.as_bytes())),
+    });
+    let sorted: BTreeMap<_, _> = source.as_object().unwrap().iter().collect();
+    let seal_key = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted).unwrap()));
+    let request = json!({
+        "user_id":1,"namespace":"working_facts_v1","working_facts_conversation_id":conversation,
+        "key":format!("{:x}", Sha256::digest(serde_json::to_vec(&json!([1,null,conversation])).unwrap())),
+        "expected_version":0,
+        "value":{
+            "owner":1,"tenant":null,"conversationId":conversation,
+            "facts":{"archived-fact":{
+                "id":"archived-fact","revision":1,"text":content,"active":true,"kind":"observation",
+                "actor":"agent","subject":"archived-task","producerTaskId":"archived-task",
+                "createdAt":1000,"updatedAt":1000,"note":"","sources":[source],
+            }},
+            "_fileSources":{(seal_key):{
+                "root":workspace,"rootIdentity":[meta.dev(),meta.ino()],"path":path,
+                "taskId":"archived-task","callId":"archived-file-call",
+            }},
+        }
+    });
+    let saved = storage
+        .command(
+            "record.put",
+            request.as_object(),
+            Some("native-legacy-sealed-file-fixture"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(saved["version"], 1);
+    path
+}
+
+#[cfg(unix)]
+fn verify_legacy_file_fact(address: SocketAddr, path: &Path) {
+    let endpoint = "/api/v4/conversations/owner-sealed-files/working-facts";
+    let current = || json_response(&get(address, endpoint), 200);
+    let first = current();
+    assert_eq!(first["data"]["facts"][0]["status"], "observed");
+    let source = &first["data"]["facts"][0]["sources"][0];
+    let reuse = json!({
+        "action":"record","revision":1,"kind":"observation","text":source["quote"],"sources":[source],
+    });
+    let committed = json_response(
+        &request_with_body(address, "POST", endpoint, None, &reuse.to_string()),
+        200,
+    );
+    assert_eq!(committed["data"]["facts"][0]["status"], "observed");
+    std::fs::write(path, "Changed sealed file").unwrap();
+    let changed = current();
+    assert_eq!(changed["data"]["facts"].as_array().unwrap().len(), 2);
+    assert!(changed["data"]["facts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|fact| fact["status"] == "stale"));
+}
+
+fn verify_reads(
+    root: PathBuf,
+    owner: Value,
+    foreign: Value,
+    browser: Option<&Path>,
+    _storage: &StorageV2Client,
+) {
+    #[cfg(unix)]
+    let sealed_file = seed_legacy_file_fact(&root, _storage);
     let browser_cache = root.join("pdf-browser-cache");
     if let Some(browser) = browser {
         let installed =
@@ -469,6 +551,8 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Pa
     );
     verify_working_fact_citation(server.address);
     verify_working_fact_criteria(server.address);
+    #[cfg(unix)]
+    verify_legacy_file_fact(server.address, &sealed_file);
     let private_files = json_response(
         &get(
             server.address,

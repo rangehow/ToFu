@@ -179,6 +179,12 @@ read race makes the source unavailable. A different digest makes it stale, inclu
 all transitive fact and recorded task dependencies. A removed execution worktree is
 not silently remapped onto another checkout.
 
+The Rust HTTP owner reads retained file and tool seals from the existing
+aggregate. It streams a file digest through the scoped workspace descriptor and
+checks the sealed root identity before reading. Historical tool quotes use the
+exact sealed descriptor from the same aggregate. The resident witness issuers
+own admission of new file and tool observations.
+
 The witness bank uses the existing launch-probed tool-receipt capacity, retains
 metadata only, and is released by the task's terminal heavy-state owner. Overflow
 requires reacquisition; it never evicts durable facts. Each fresh query hashes a

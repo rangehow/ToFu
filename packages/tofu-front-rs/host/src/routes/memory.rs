@@ -29,6 +29,8 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+#[path = "memory/working_fact_seals.rs"]
+mod working_fact_seals;
 #[path = "memory/working_fact_sources.rs"]
 mod working_fact_sources;
 use std::io::Write;
@@ -453,7 +455,7 @@ async fn handle_read_working_facts(
         .get("facts")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, facts_map, &[]).await {
+    let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await {
         Ok(sources) => sources,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
@@ -671,7 +673,7 @@ async fn handle_update_working_facts(
                 ));
             };
             let skind = sobj.get("kind").and_then(Value::as_str);
-            if matches!(skind, Some("artifact" | "criterion")) {
+            if matches!(skind, Some("artifact" | "criterion" | "file" | "tool_result")) {
                 if !working_fact_sources::valid_source(source) {
                     return Some(v4_bad_request(
                         method,
@@ -681,14 +683,6 @@ async fn handle_update_working_facts(
                     ));
                 }
                 continue;
-            }
-            if matches!(skind, Some("file" | "tool_result")) {
-                return Some(v4_conflict(
-                    method,
-                    "A source changed or is unavailable; acquire its current version",
-                    path,
-                    request_id,
-                ));
             }
             if skind != Some("fact") || sobj.len() != 3 {
                 return Some(v4_bad_request(
@@ -864,7 +858,7 @@ async fn handle_update_working_facts(
         .map(Vec::as_slice)
         .unwrap_or_default();
     let quoted =
-        match QuotedSources::load(routes, owner_id, tenant, conv_id, &facts_map, proposed).await {
+        match QuotedSources::load(routes, owner_id, tenant, conv_id, &document, proposed).await {
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
@@ -918,7 +912,7 @@ async fn handle_update_working_facts(
         let sources = parsed.get("sources")?.as_array()?;
         let mut binding_states: Vec<(String, String)> = Vec::with_capacity(sources.len());
         for source in sources {
-            if matches!(source["kind"].as_str(), Some("artifact" | "criterion")) {
+            if source["kind"] != "fact" {
                 let (state, _) = quoted.state(source);
                 if state != "observed" {
                     return Some(v4_conflict(
@@ -1320,7 +1314,7 @@ async fn handle_read_working_fact_consumers(
             .get("facts")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
-        let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, fmap, &[]).await {
+        let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await {
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };

@@ -837,6 +837,36 @@ pub(crate) fn claimed_job(session: &Session<'_>, task_id: &str, owner: i64, proo
     job_document(row.as_ref().expect("live claim has a row"))
 }
 
+/// Pin the destination incarnation without accepting its lease from the relay caller.
+pub(crate) fn has_live_router_attempt_job(
+    session: &Session<'_>,
+    owner: i64,
+    task: &str,
+    conversation: &str,
+    turn: &str,
+    attempt: &str,
+) -> OpResult<bool> {
+    session.lock_key("worker_job", task);
+    let Some(row) = scoped_job_row(session, task, Some(owner), true)? else {
+        return Ok(false);
+    };
+    let job = job_document(&row)?;
+    let Some(worker) = job["claimOwner"].as_str().filter(|worker| !worker.is_empty()) else {
+        return Ok(false);
+    };
+    let Some(fence) = job["fencingToken"].as_i64().filter(|fence| *fence > 0) else {
+        return Ok(false);
+    };
+    if job["tenantId"] != "" || job["taskKind"] != "conversation-attempt"
+        || job["cancelRequestedAtMs"] != 0
+        || !tofu_contracts::router_report_notice::matches_attempt_job(&job["payload"], conversation, turn, attempt)
+    {
+        return Ok(false);
+    }
+    let authority = lease_authority(session)?;
+    live_claim(Some(&row), worker, fence, &authority.epoch, authority.lease_now_ms)
+}
+
 fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;

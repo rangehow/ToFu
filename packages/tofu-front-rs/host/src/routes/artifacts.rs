@@ -10,11 +10,8 @@
 //! - `POST` `/api/v4/artifacts/scan`
 //! - `DELETE` `/api/v4/artifacts/{artifact_id}`
 //!
-//! Dynamic fallthrough to Python:
-//! - Any artifact with `source == "response_file"` on metadata endpoints falls
-//!   through cleanly to Python for JSON Schema provenance validation.
-//! - Live PNG rasterization of a valid in-range `.pptx` slide on
-//!   `/api/v4/artifacts/{artifact_id}/pages/{index}` falls through to Playwright.
+//! Presentation pages share the owned response-file lookup and use the
+//! server's native slide importer and isolated Chromium renderer.
 
 use crate::auth::AuthContext;
 use crate::routes::multipart::{extract_zip_entry, parse_zip_directory};
@@ -37,6 +34,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 const ARTIFACT_REVIEW_NAMESPACE: &str = "artifact_review_v1";
+pub type PresentationPageHtml =
+    dyn Fn(&[u8], usize) -> std::io::Result<(String, u32, u32)> + Send + Sync;
 const ARTIFACT_REVIEW_COMMAND_FIELDS: &[&str] = &[
     "action",
     "requirementsRevision",
@@ -114,6 +113,47 @@ fn match_route(path: &str) -> Option<ArtifactRoute> {
         [raw_id, "review"] => Some(ArtifactRoute::Review(percent_decode_segment(raw_id)?)),
         _ => None,
     }
+}
+
+async fn render_presentation_page(
+    routes: &NativeRoutes,
+    method: &Method,
+    headers: &HeaderMap,
+    path: &str,
+    request_id: &str,
+    bytes: Vec<u8>,
+    index: i64,
+    page_count: usize,
+) -> Response<BoxBody> {
+    let Some(page_html) = routes.presentation_page_html.clone() else {
+        return v4_problem_with_code(
+            method, StatusCode::CONFLICT, "preview_render_unavailable",
+            "Rendering a presentation page needs the native preview renderer", path, request_id,
+        );
+    };
+    let root = routes.project_root();
+    let (capture, _cancel) = tofu_browser::pdf_print::pdf_print();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let executable = tofu_browser::pdf_print::managed_chromium(&root)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        let (html, width, height) = page_html(&bytes, index as usize)?;
+        let output = capture.capture_slide(&executable, html, width, height)?;
+        Ok::<_, std::io::Error>(json!({
+            "index": index, "page_count": page_count, "width": width,
+            "height": height, "png_b64": output.png_base64, "links": output.links,
+        }))
+    }).await;
+    if let Ok(Ok(payload)) = rendered {
+        if let Ok(page) = tofu_core_utils::artifacts::dispatch(
+            &mut tofu_core_utils::rpc::RpcState, "art_preview_page_payload", &payload,
+        ) {
+            return v4_conditional_read_response(method, headers, &page, request_id);
+        }
+    }
+    v4_problem_with_code(
+        method, StatusCode::SERVICE_UNAVAILABLE, "preview_render_failed",
+        "preview_render_failed", path, request_id,
+    )
 }
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
@@ -667,7 +707,9 @@ async fn handle_presentation_pages(
         if idx < 0 || (idx as usize) >= page_count {
             return Some(v4_not_found(method, "not_found", path, request_id));
         }
-        return None;
+        return Some(render_presentation_page(
+            routes, method, headers, path, request_id, bytes, idx, page_count,
+        ).await);
     }
     if page_count < 1 {
         return Some(v4_problem_with_code(

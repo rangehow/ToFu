@@ -497,7 +497,9 @@
         "alias": {"type": "string", "minLength": 1, "maxLength": 128},
         "node_id": {"$ref": "#/$defs/nodeId"},
         "resource_id": {"$ref": "#/$defs/resourceId"},
-        "mode": {"$ref": "#/$defs/workspaceMode"}
+        "mode": {"$ref": "#/$defs/workspaceMode"},
+        "uri": {"type": "string", "format": "uri"},
+        "primary": {"type": "boolean"}
       }
     },
 
@@ -585,6 +587,7 @@
         "reachability_matrix": {"$ref": "network_observation_v1.schema.json#/$defs/reachabilityMatrix"},
         "network_exports": {"type": "array", "items": {"$ref": "#/$defs/sharedResourceSummary"}},
         "network_resources": {"type": "array", "items": {"$ref": "#/$defs/networkResource"}},
+        "discovered": {"$ref": "#/$defs/discoveredResources"},
         "delegated_public_web": {
           "type": "array",
           "description": "Reviewed public web scopes served by current and future providers that delegate public web access to this Home.",
@@ -595,6 +598,50 @@
             "properties": {
               "target": {"type": "string", "minLength": 1, "maxLength": 512},
               "paired_nodes": {"type": "boolean"}
+            }
+          }
+        }
+      }
+    },
+    "discoveredResources": {
+      "type": "object",
+      "description": "Current paired-node workspace and named service declarations. The identities start a review and convey no grant or physical endpoint.",
+      "additionalProperties": false,
+      "properties": {
+        "workspaces": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["node_id", "directory_id", "name"],
+            "additionalProperties": false,
+            "properties": {
+              "node_id": {"$ref": "#/$defs/nodeId"},
+              "directory_id": {"$ref": "#/$defs/resourceId"},
+              "name": {"type": "string"}
+            }
+          }
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "address", "providers"],
+            "additionalProperties": false,
+            "properties": {
+              "id": {"type": "string"},
+              "address": {"type": "string", "format": "uri"},
+              "providers": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["node_id", "protocol"],
+                  "additionalProperties": false,
+                  "properties": {
+                    "node_id": {"$ref": "#/$defs/nodeId"},
+                    "protocol": {"enum": ["http", "https", "tcp"]}
+                  }
+                }
+              }
             }
           }
         }

@@ -330,6 +330,7 @@ pub struct NativeRoutes {
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
+    presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
@@ -445,6 +446,7 @@ impl NativeRoutes {
             wake_broker: None,
             browser_bridge: None,
             motion_subtitle_tasks: None,
+            presentation_page_html: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             dispatch_effects: None,
@@ -496,6 +498,16 @@ impl NativeRoutes {
 
     pub fn with_browser_bridge(mut self: Arc<Self>, bridge: Arc<dyn tofu_browser::bridge::BridgePort>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("browser bridge attaches before routes are shared").browser_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_presentation_page_html(
+        mut self: Arc<Self>,
+        render: Arc<artifacts::PresentationPageHtml>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("presentation renderer attaches before routes are shared")
+            .presentation_page_html = Some(render);
         self
     }
 

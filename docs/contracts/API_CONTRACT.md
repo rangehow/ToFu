@@ -1623,9 +1623,13 @@ The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
 `conversationId` to match the stored origin for an owned artifact. A metadata
 request returns `{artifactId}`. Adding `download=1` rechecks the origin and serves
 the stored bytes with the attachment policy.
-The same download endpoints accept persisted Markdown, plain-text and supported
-binary response files in the selected owner storage. They verify the publication's
-owner, filename, media type, byte count and SHA-256. For binary response files,
+The same download endpoints accept persisted Markdown, plain-text, HTML, SVG and
+supported binary response files in the selected owner storage. They verify the
+publication's owner, filename, media type, byte count and SHA-256. A published
+HTML or SVG file downloads as `text/plain` with a `.txt` suffix by default.
+An explicit `interactive=1` download preserves the original type and filename
+and includes a warning. Both modes deliver the original bytes as an attachment.
+For binary response files,
 the Rust handler decodes the Markdown-backed base64 envelope and serves the
 original bytes with the recorded media type and a safe attachment filename.
 No dependency fetching, directory hosting, storage migration or second lifecycle

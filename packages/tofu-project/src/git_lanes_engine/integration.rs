@@ -11,7 +11,9 @@ use std::{
 };
 
 mod checkpoint;
+mod create;
 pub use checkpoint::prepare_integration_checkpoint;
+pub use create::create_integration_writer;
 
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     let env = HashMap::new();

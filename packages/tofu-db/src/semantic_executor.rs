@@ -7051,6 +7051,16 @@ fn compile_scheduler(
                 updated_at_ms: now_unix_ms.max(1),
             }
         }
+        "scheduler.task.update"
+            if payload.contains_key(tofu_contracts::scheduler_owner_control::OWNER_CONTROL) =>
+        {
+            crate::scheduler::Request::OwnerControl {
+                task_id: scheduler_task_id(&payload)?,
+                control: tofu_contracts::scheduler_owner_control::OwnerControl::parse(&payload)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?,
+                updated_at_ms: now_unix_ms.max(1),
+            }
+        }
         "scheduler.task.update" => crate::scheduler::Request::Update {
             task_id: scheduler_task_id(&payload)?,
             updates: scheduler_updates(&payload)?,

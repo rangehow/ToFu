@@ -25,28 +25,47 @@ fn exercise(
         if owner == 2 && !foreign {
             continue;
         }
-        seed("scheduler.task.create", json!({
-            "task_id":id,"user_id":owner,"name":id,"schedule":"0 9 * * *",
-            "task_type":kind,"command":"Review the plan","enabled":true,
-            "tools_config":config,"created_at":now,"updated_at":now,
-        }), id);
+        seed(
+            "scheduler.task.create",
+            json!({
+                "task_id":id,"user_id":owner,"name":id,"schedule":"0 9 * * *",
+                "task_type":kind,"command":"Review the plan","enabled":true,
+                "tools_config":config,"created_at":now,"updated_at":now,
+            }),
+            id,
+        );
     }
     let server = start_server_at_connection(root, connection, |_, _| {});
     let control = |id, action, status| {
         let response = request_with_body(
-            server.address, "POST", &format!("/api/v4/scheduler/tasks/{id}/{action}"), None, "{}",
+            server.address,
+            "POST",
+            &format!("/api/v4/scheduler/tasks/{id}/{action}"),
+            None,
+            "{}",
         );
         json_response(&response, status);
     };
-    let task = |id, user_id| query("scheduler.task.get", json!({"task_id":id,"user_id":user_id}));
+    let task = |id, user_id| {
+        query(
+            "scheduler.task.get",
+            json!({"task_id":id,"user_id":user_id}),
+        )
+    };
     let config = |row: &Value| {
         let value = &row["tools_config"];
-        value.as_str().map(|raw| serde_json::from_str(raw).unwrap()).unwrap_or_else(|| value.clone())
+        value
+            .as_str()
+            .map(|raw| serde_json::from_str(raw).unwrap())
+            .unwrap_or_else(|| value.clone())
     };
 
     control("ordinary", "pause", 200);
     assert_eq!(task("ordinary", 1)["enabled"], 0);
-    assert_eq!(config(&task("ordinary", 1)), json!({"providerHint":"retained"}));
+    assert_eq!(
+        config(&task("ordinary", 1)),
+        json!({"providerHint":"retained"})
+    );
     control("ordinary", "resume", 200);
     assert_eq!(task("ordinary", 1)["enabled"], 1);
 
@@ -75,7 +94,9 @@ fn sqlite_scheduler_owner_pause_and_resume_preserve_project_grant() {
             "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":1,
         }),
-        |op, payload, id| { sidecar.seed(op, payload, id); },
+        |op, payload, id| {
+            sidecar.seed(op, payload, id);
+        },
         |op, payload| sidecar.query_fixture(op, payload),
         true,
     );
@@ -97,7 +118,11 @@ fn tofudb_scheduler_owner_pause_and_resume_preserve_project_grant() {
     exercise(
         root,
         connection,
-        |op, payload, id| { storage.command(op, payload.as_object(), Some(id), None).unwrap(); },
+        |op, payload, id| {
+            storage
+                .command(op, payload.as_object(), Some(id), None)
+                .unwrap();
+        },
         |op, payload| storage.query(op, payload.as_object(), None, None).unwrap(),
         false,
     );

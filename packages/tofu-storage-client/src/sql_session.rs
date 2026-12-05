@@ -669,6 +669,11 @@ impl SessionTransport for SqlSession {
         let scheduler_kind = match operation {
             "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
             "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),
+            "scheduler.task.update"
+                if payload.get("owner_control").is_some_and(Value::is_object) =>
+            {
+                Some("command")
+            }
             _ => None,
         };
         if scheduler_kind.is_some()

@@ -3618,23 +3618,17 @@ async fn request_inspector_task_accessible(
 async fn read_full_snapshot_events(
     routes: &NativeRoutes,
     task_id: &str,
+    owner: i64,
+    conversation: &str,
 ) -> Result<Option<Vec<StructuralEventRow>>, ()> {
     let mut rows_out: Vec<StructuralEventRow> = Vec::new();
     let mut after = -1i64;
     let mut scanned = 0usize;
-    let mut page_limit = 1000i64;
-    let event_types = json!(["messages_snapshot", "tool_wire_projection"]);
-
+    let mut page_limit = 1000;
     loop {
-        let mut payload = Map::new();
-        payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-        payload.insert("after_sequence".to_owned(), Value::from(after));
-        payload.insert("limit".to_owned(), Value::from(page_limit));
-        payload.insert("payload_types".to_owned(), event_types.clone());
-        let raw = routes.query("event.list", payload).await.map_err(|_| ())?;
-        let Value::Array(batch) = raw else {
-            return Err(());
-        };
+        let batch = conversation_wire::read_snapshot_page(
+            routes, owner, conversation, task_id, after, &mut page_limit,
+        ).await.map_err(|_| ())?;
         if batch.is_empty() {
             break;
         }
@@ -3683,12 +3677,11 @@ async fn read_full_snapshot_events(
             });
         }
         after = last_seq;
-        if batch_len < page_limit as usize {
+        if batch_len < page_limit {
             break;
         }
-        page_limit = (page_limit * 2).min(4000);
+
         if rows_out.len() >= 10_000 || scanned >= 100_000 {
-            // Huge stream: let Python's cached slice scanner handle it.
             return Ok(None);
         }
     }
@@ -3731,11 +3724,28 @@ async fn handle_task_request_payload(
         }
         return Some(v4_not_found(method, "Round snapshot not found", path, request_id));
     }
-    if has_active_worker_for_task(routes, owner, &task_id).await {
-        return None;
-    }
-    if !request_inspector_task_accessible(routes, &task_id, owner).await {
-        return Some(v4_not_found(method, "Task not found", path, request_id));
+    let parent = task_id.split_once("#agent:").map_or(task_id.as_str(), |(parent, _)| parent);
+    let record = match owned_task_replay_record(routes, parent, owner, false, false).await {
+        Ok(Some((record, _))) => record,
+        Ok(None) => return Some(v4_not_found(method, "Task not found", path, request_id)),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let conversation = record["conv_id"].as_str().unwrap_or_default();
+    if parent != task_id {
+        let lookup = Map::from_iter([
+            ("task_ids".into(), json!([parent])),
+            ("user_id".into(), json!(owner)),
+            ("conversation_id".into(), json!(conversation)),
+        ]);
+        let sources = match routes.query("event.inspector_summary", lookup).await {
+            Ok(sources) => sources,
+            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+        if !sources["records"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| row["task_id"].as_str() == Some(task_id.as_str()))
+        }) {
+            return Some(v4_not_found(method, "Task not found", path, request_id));
+        }
     }
     let fold_raw = query_param(query, "fold").unwrap_or_default();
     let fold = matches!(fold_raw.to_ascii_lowercase().as_str(), "1" | "true" | "yes");
@@ -3749,9 +3759,11 @@ async fn handle_task_request_payload(
         ));
     }
 
-    let events = match read_full_snapshot_events(routes, &task_id).await {
+    let events = match read_full_snapshot_events(routes, &task_id, owner, conversation).await {
         Ok(Some(rows)) => rows,
-        Ok(None) => return None,
+        Ok(None) => return Some(crate::routes::v4_service_unavailable(
+            method, "Round evidence exceeds the retained read budget", path, request_id,
+        )),
         Err(()) => {
             return Some(crate::routes::v4_service_unavailable(
                 method,
@@ -3762,61 +3774,34 @@ async fn handle_task_request_payload(
         }
     };
 
-    // Reconstruct snapshots in-order; fall through to Python if any row uses
-    // toolsRef / complex delta formats we do not expand natively.
-    let mut prev_msgs_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
+    let mut replay = tofu_tasks_core::deep_trace_replay_inspector::SnapshotRebuilder::default();
     let mut prev_tools_by_turn: HashMap<String, Vec<Value>> = HashMap::new();
     let mut rebuilt: Vec<(i64, Map<String, Value>)> = Vec::new();
     let mut wire_projections: Vec<Value> = Vec::new();
 
     for ev in events {
         if ev.event_type == "tool_wire_projection" {
-            let p = &ev.payload;
-            if round_key_str(p.get("roundNum")) != round_num {
-                continue;
+            let projection = replay.rebuild(&ev.event_type, &ev.payload);
+            let p = projection.as_ref().unwrap_or(&ev.payload);
+            if round_key_str(p.get("roundNum")) == round_num
+                && (turn.is_empty() || p.get("turn").and_then(Value::as_str) == Some(turn.as_str()))
+            {
+                wire_projections.push(Value::Object(wire_projection_payload(p)));
             }
-            if !turn.is_empty() && p.get("turn").and_then(Value::as_str).unwrap_or("") != turn {
-                continue;
-            }
-            wire_projections.push(Value::Object(wire_projection_payload(p)));
             continue;
         }
-        if ev.event_type != "messages_snapshot" {
+        let Some(mut p) = replay.rebuild(&ev.event_type, &ev.payload) else {
             continue;
-        }
-        let mut p = ev.payload;
-        if p.contains_key("toolsRef") || p.contains_key("deltaFormat") {
-            return None;
-        }
-        let t_key = p
-            .get("turn")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if p.contains_key(DELTA_MARKER) {
-            let prefix_len = p.get(DELTA_MARKER).and_then(Value::as_u64)? as usize;
-            let prev = prev_msgs_by_turn.get(&t_key)?;
-            if prefix_len > prev.len() {
-                return None;
-            }
-            let delta = p
-                .get("newMessages")
-                .or_else(|| p.get("deltaMessages"))
-                .or_else(|| p.get("messages"))
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut full = prev[..prefix_len].to_vec();
-            full.extend(delta);
-            p.insert("messages".to_owned(), Value::Array(full.clone()));
-            prev_msgs_by_turn.insert(t_key.clone(), full);
-        } else if let Some(msgs) = p.get("messages").and_then(Value::as_array).cloned() {
-            prev_msgs_by_turn.insert(t_key.clone(), msgs);
-        }
-        if let Some(tools) = p.get("tools").and_then(Value::as_array).cloned() {
-            prev_tools_by_turn.insert(t_key.clone(), tools);
-        } else if let Some(prev_tools) = prev_tools_by_turn.get(&t_key) {
-            p.insert("tools".to_owned(), Value::Array(prev_tools.clone()));
+        };
+        let t_key = p.get("turn").and_then(Value::as_str).unwrap_or_default().to_owned();
+        if p.get("degraded") == Some(&Value::Bool(true)) {
+            p.remove("messages");
+            p.remove("tools");
+            prev_tools_by_turn.remove(&t_key);
+        } else if let Some(tools) = p.get("tools").and_then(Value::as_array) {
+            prev_tools_by_turn.insert(t_key, tools.clone());
+        } else if let Some(tools) = prev_tools_by_turn.get(&t_key) {
+            p.insert("tools".into(), Value::Array(tools.clone()));
         }
         rebuilt.push((ev.ts_ms, p));
     }

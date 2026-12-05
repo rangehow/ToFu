@@ -1204,7 +1204,7 @@ async fn handle_agent_run(
     }
     let free_standalone_agent = standalone_text && !is_async && !stream
         && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false));
-    let target_res = if free_standalone_agent {
+    let target_res = if obj.get("model").is_some_and(Value::is_object) {
         let selection = match structured_chat_selection(&obj) {
             Ok(Some(selection)) => selection,
             Ok(None) => return v4_bad_request(method, "Expected a structured model selection.", path, request_id),

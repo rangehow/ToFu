@@ -42,6 +42,8 @@ struct FakeAuthority {
 
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
+#[path = "support/scheduled_compaction.rs"]
+mod scheduled_compaction;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
 #[path = "support/automation_reads.rs"]
@@ -78,6 +80,10 @@ mod research_discovery_birth;
 mod knowledge_batch_upload;
 #[path = "support/slides_template_import.rs"]
 mod slides_template_import;
+#[path = "support/slides_page_elements.rs"]
+mod slides_page_elements;
+#[path = "support/slides_editor_html.rs"]
+mod slides_editor_html;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]
@@ -116,6 +122,8 @@ mod browser_extension_download;
 mod timer_sqlite;
 #[path = "support/billing_reads.rs"]
 mod billing_reads;
+#[path = "support/cost_experiment_report.rs"]
+mod cost_experiment_report;
 #[path = "support/admin_user_read.rs"]
 mod admin_user_read;
 #[path = "support/automation_project_put.rs"]

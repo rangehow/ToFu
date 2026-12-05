@@ -563,6 +563,21 @@ The source and normalized template record are published together under
 owner and, when available, tenant. It reuses the imported palette and styles
 without expanding the original deck's media into a second copy.
 
+### Slide editor inventory
+
+`GET /api/v4/slides/{task_id}/pages/{n}/elements` reads the selected page in
+manifest order from the owner's persisted PPTD deck. Page numbers start at
+one. The response contains deck dimensions and each editable element's ID,
+type, bounds, text excerpt, style and source reference. Semantic components
+expand through the shared PPTD renderer model. This read does not start the
+browser or change the deck.
+
+`GET /api/v4/slides/{task_id}/pages/{n}.html` renders the same owned page as
+HTML for the editor iframe. It reads the current PPTD on each request, inlines
+deck-local images and serves the canvas with private no-store caching. The
+iframe keeps the same origin for editor DOM access. Its content policy blocks
+scripts, forms and external resource loads.
+
 ### Slide motion
 
 **Problem:** every exported slide got the same fade transition and nothing

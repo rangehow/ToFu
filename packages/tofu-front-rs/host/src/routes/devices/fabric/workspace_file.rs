@@ -9,10 +9,11 @@ use std::{io, os::fd::OwnedFd, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
     command_services::CommandServices,
+    joint_placement::check_runtime_requirements,
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
-    workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath},
+    workspace::{logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath, WorkspaceSelector},
     workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
     workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest, WorkspaceUploadRequest},
@@ -21,14 +22,13 @@ use tofu_resource_fabric::{
 
 impl NativeRoutes {
     async fn lease_registered_workspace(
-        &self, owner: i64, uri: &str, file_required: bool,
-    ) -> io::Result<(WorkspaceId, String, OwnedFd)> {
+        &self, owner: i64, uri: String, selection: Option<&WorkspaceSelector>, file_required: bool,
+    ) -> io::Result<(WorkspaceId, String, OwnedFd, String)> {
         if owner <= 0 {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let (workspace, alias, relative) =
-            parse_workspace_uri(uri).map_err(io::Error::other)?;
-        if file_required && relative.is_empty() {
+        let explicit = selection.is_none().then(|| parse_workspace_uri(&uri)).transpose().map_err(io::Error::other)?;
+        if file_required && explicit.as_ref().is_some_and(|(_, _, relative)| relative.is_empty()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "A workspace file path is required.",
@@ -38,14 +38,22 @@ impl NativeRoutes {
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
         let workspaces: Vec<DistributedWorkspace> =
             config_list(&config, "workspaces").map_err(io::Error::other)?;
-        if !workspaces.iter().any(|entry| {
-            entry.id == workspace && entry.binding_for_alias(&alias).is_some()
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "The workspace binding is not registered.",
-            ));
-        }
+        let (workspace, alias, uri) = if let Some(selection) = selection {
+            let (workspace, alias, relative) = selection.resolve(&workspaces).map_err(io::Error::other)?;
+            let uri = logical_workspace_uri(&workspace, &alias, &relative);
+            (workspace, alias, uri)
+        } else {
+            let (workspace, alias, _) = explicit.expect("parsed explicit workspace address");
+            if !workspaces.iter().any(|entry| {
+                entry.id == workspace && entry.binding_for_alias(&alias).is_some()
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "The workspace binding is not registered.",
+                ));
+            }
+            (workspace, alias, uri)
+        };
         let data = self.data_dir();
         let leased_workspace = workspace.clone();
         let leased_alias = alias.clone();
@@ -67,7 +75,7 @@ impl NativeRoutes {
                 error
             }
         })?;
-        Ok((workspace, alias, lease))
+        Ok((workspace, alias, lease, uri))
     }
 
     pub(super) async fn workspace_command_target(
@@ -110,11 +118,14 @@ impl NativeRoutes {
     }
 
     pub(crate) async fn execute_workspace(
-        &self, owner: i64, request: WorkspaceExecRequest,
+        &self, owner: i64, mut request: WorkspaceExecRequest,
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<WorkspaceExecReply> {
         request.validate()?;
-        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, false).await?;
+        let selection = request.selection.take();
+        let (workspace, alias, lease, uri) = self
+            .lease_registered_workspace(owner, request.uri, selection.as_ref(), false).await?;
+        request.uri = uri;
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
         let inventory = build_inventory(self, owner, &config).await
@@ -124,6 +135,11 @@ impl NativeRoutes {
             owner, &inventory, &config, &request.uri, &request.services, now,
         ).await?;
         let node = path.node_id.clone();
+        check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
+        if selection.is_some() && !request.services.is_empty() {
+            self.check_tcp_service_placement(owner, &link, &node, &config, &request.services.service_ids())
+                .await.map_err(io::Error::other)?;
+        }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };
@@ -162,7 +178,7 @@ impl NativeRoutes {
     async fn apply_workspace_file(
         &self, owner: i64, uri: String, input: MutationInput,
     ) -> io::Result<String> {
-        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &uri, true).await?;
+        let (workspace, alias, lease, uri) = self.lease_registered_workspace(owner, uri, None, true).await?;
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         // Resolve after taking the same lease as migration cutover.
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;

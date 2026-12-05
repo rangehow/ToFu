@@ -212,6 +212,14 @@ idle-only.
   when it applies and the action becomes "Cancel scheduled compaction"
   (`frontend/src/features/conversation-bar/context-meter.ts`).
 
+The native HTTP handler can withdraw a queued marker while the conversation
+has an active Worker job. Both native stores compare the observed marker value
+and storage version in the delete transaction, so recreating the marker at
+version 1 cannot let an earlier cancellation remove the replacement. A Worker
+job alone supplies no compaction claim. Native queued withdrawal reports
+`applying: false`. Resident claim and wake handling, checkpoint adoption, and
+request-specific retirement remain separate migration requirements.
+
 **Alternatives rejected:** keeping the 409 (the owner of a busy Router can
 never compact); stopping or waiting for the running reply (loses or delays work
 the owner did not ask to stop); rewriting canonical Turns under a running Turn

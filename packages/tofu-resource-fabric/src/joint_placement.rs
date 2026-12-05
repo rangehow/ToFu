@@ -78,6 +78,33 @@ pub struct JointPlacementDecision {
     pub service: Option<ServicePlacementDecision>,
 }
 
+pub fn check_runtime_requirements(
+    inventory: &Inventory,
+    node: &NodeId,
+    required: &BTreeSet<String>,
+    now: f64,
+) -> std::result::Result<(), String> {
+    if required.is_empty() {
+        return Ok(());
+    }
+    let manifest = inventory
+        .manifest(node)
+        .filter(|manifest| !manifest.is_expired(now));
+    let missing: Vec<_> = required
+        .iter()
+        .filter(|runtime| !manifest.is_some_and(|manifest| manifest.has_toolchain(runtime)))
+        .map(String::as_str)
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "node {node} lacks required runtime evidence: {}",
+            missing.join(", ")
+        ))
+    }
+}
+
 /// Resolve all requested dimensions jointly while preserving every hard boundary.
 pub fn place_joint(
     inventory: &Inventory,
@@ -94,26 +121,7 @@ pub fn place_joint(
         .as_ref()
         .map(|req| {
             place_where(inventory, req, now, |node| {
-                let manifest = inventory
-                    .manifest(&node.id)
-                    .filter(|manifest| !manifest.is_expired(now));
-                let missing: Vec<_> = request
-                    .required_runtimes
-                    .iter()
-                    .filter(|runtime| {
-                        !manifest.is_some_and(|manifest| manifest.has_toolchain(runtime))
-                    })
-                    .map(String::as_str)
-                    .collect();
-                if missing.is_empty() {
-                    Ok(())
-                } else {
-                    Err(format!(
-                        "node {} lacks required runtime evidence: {}",
-                        node.id,
-                        missing.join(", ")
-                    ))
-                }
+                check_runtime_requirements(inventory, &node.id, &request.required_runtimes, now)
             })
         })
         .transpose()?;

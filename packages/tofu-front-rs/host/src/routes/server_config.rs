@@ -19,6 +19,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
+use tofu_core_utils::cost_experiments::CostExperimentReport;
 use tofu_core_utils::server_config::{self, static_document as server_config_static_doc};
 
 const EXPERIMENTS_STATIC_JSON: &str = include_str!("experiments_static.json");
@@ -271,73 +272,30 @@ async fn handle_cost_experiment_report(
         ));
     }
     let saved = read_saved_server_config(routes);
-    let _ = saved;
-    let now_ms = now_millis();
-    let cutoff_ms = now_ms.saturating_sub(days * 86_400_000);
-    let default_exp = server_config_static_doc()
-        .get("default_cost_experiment")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-    let experiment_id = default_exp
-        .get("experiment_id")
-        .and_then(Value::as_str)
-        .unwrap_or("context-cost-v1")
-        .to_owned();
-
-    let mut scan_payload = Map::new();
-    scan_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    scan_payload.insert("completed_at_gte".to_owned(), Value::from(cutoff_ms));
-    scan_payload.insert("experiment_id".to_owned(), Value::String(experiment_id));
-    scan_payload.insert("limit".to_owned(), json!(1));
-    scan_payload.insert("scan_limit".to_owned(), json!(100));
-    scan_payload.insert("after_key".to_owned(), Value::String(String::new()));
-    let mut observed_records = 0usize;
-    match routes
-        .query("task_results.cost_experiment_scan", scan_payload)
-        .await
-    {
-        Ok(Value::Object(obj)) => {
-            observed_records = obj
-                .get("records")
-                .and_then(Value::as_array)
-                .map(Vec::len)
-                .unwrap_or(0);
+    let report_error = || {
+        v4_internal_error(method, "Could not assemble the cost experiment report", path, request_id)
+    };
+    let Ok(mut report) = CostExperimentReport::new(
+        saved.get("cost_experiment").unwrap_or(&Value::Null),
+        days,
+        now_millis(),
+        owner_id,
+    ) else {
+        return Some(report_error());
+    };
+    while let Some(query) = report.next_query() {
+        let page = match routes.query("task_results.cost_experiment_scan", query.clone()).await {
+            Ok(page) => page,
+            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+        if report.accept_page(page).is_err() {
+            return Some(report_error());
         }
-        Ok(Value::Array(arr)) => observed_records = arr.len(),
-        Ok(_) => {}
-        Err(err) if err.code == "database_unsupported" => {
-            // Storage mock or older schema without scan op — fall back to empty report.
-        }
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     }
-
-    let mut report = server_config_static_doc()
-        .get("empty_cost_experiment_report")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    report.insert("days".to_owned(), Value::from(days));
-    report.insert("generatedAtMs".to_owned(), Value::from(now_ms));
-    report.insert("observedAssignmentUnits".to_owned(), Value::from(observed_records as i64));
-    report.insert("enabled".to_owned(), Value::Bool(false));
-    report.insert(
-        "lifecycle".to_owned(),
-        default_exp
-            .get("lifecycle")
-            .cloned()
-            .unwrap_or_else(|| Value::String("draft".to_owned())),
-    );
-    report.insert("rowCap".to_owned(), json!(5000));
-    report.insert(
-        "source".to_owned(),
-        Value::String("task_results".to_owned()),
-    );
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &Value::Object(report),
-        request_id,
-    ))
+    Some(match report.finish() {
+        Ok(document) => v4_conditional_read_response(method, headers, &document, request_id),
+        Err(_) => report_error(),
+    })
 }
 
 fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Value {

@@ -276,6 +276,19 @@ confirms its read. Connection and stalled I/O deadlines still apply.
 Clients that need a bounded response with status, location, and truncation
 state can use `--json`.
 
+Programs that accept an HTTP URL can use `tofu node forward https://A/path`
+on a paired Unix node. It prints a temporary `http://127.0.0.1:<port>/path`
+address. Run the program against that address while the command is running.
+The listener is bound to the requested public origin and reads via the
+selected Home. Each path requires an active share for the exact page or its
+origin and the paired-node audience. Opening the listener creates no grant.
+The same local address uses current route placement on each request and
+returns HTTP 404 for an unshared or revoked path. Only credential-free
+GET requests go to the serving node. The local listener discards incoming
+headers and supports same-origin redirects, subject to a new route check.
+It streams the body and signals HTTP completion after the paired transport
+confirms it. The listener is available to local processes until stopped.
+
 The Home accepts the request only from the active pairing's credential.
 The placement check uses the requesting node as consumer and applies current
 reachability denials and the owner grant. The serving node performs one
@@ -286,6 +299,11 @@ leaves other approved exits unused when a probe becomes stale. Racing or
 replaying complete requests can send duplicate reads and switch away from a
 site's response. A typed connection failure keeps retries before the HTTP
 response and the first bytes of a stream.
+
+Requiring every program to implement the paired fetch command would duplicate
+client integration. A general HTTP proxy would give applications authority
+over the outbound origin or method. One local origin keeps the shared
+authorization and byte stream usable by standard HTTP clients.
 
 Treating a generic egress switch as standing consent would expand existing
 pairings' access. Recording remotely created per-site entries on the node
@@ -556,9 +574,14 @@ while pending, and the SSH checkpoints held 74–85 JSON bytes each.
 **Problem.** The model can find the node that holds the project, but an
 ordinary shell call with a local path runs on the conversation's Home.
 
-**Decision.** Supply the binding address or a directory within it as
-`run_command.cwd`. Home resolves the live binding and dispatches to a
-paired Linux node advertising `workspace_exec`. To include execution in a
+**Decision.** Supply the registered workspace's name or ID as
+`run_command.workspace`. Its optional `cwd` names a directory in the
+logical workspace. Without a directory, Home selects the registered
+primary binding or the sole binding. An explicit alias selects its
+binding, and workspace names with multiple matches require an ID or URI.
+The `cwd`-only form still accepts a `tofu://workspace/…` directory address.
+Both forms resolve the live binding and dispatch to its paired Linux node
+advertising `workspace_exec`. To include execution in a
 workspace review, set `workspace_exec` with `workspace_write` in
 `register_workspace`. For an existing writable registration, the same
 review extends its write grants to execution at their current scope. The
@@ -566,6 +589,17 @@ current directory must have both
 `workspace.exec` and `workspace.write` grants, a writable share, and
 execution approved by the node and its Home device ceiling. Each target
 resource supplies its own grants after a migration.
+
+A command can declare toolchains in `runtimes`, such as `["git", "cargo"]`.
+Home verifies the current selected node's reported toolchains while holding
+the workspace lease and before reserving a command on the node. A command
+sent by workspace name can also require named TCP services in the same
+call. Home checks for eligible authorized routes for the selected node
+before execution. An execution requirement can return a refusal before the
+command enters. The existing relay rechecks credentials and grants when
+opening each connection. This removes the separate placement call for
+ordinary task execution. Read-only planning remains available and its
+returned command arguments retain the required toolchain names.
 
 The node opens the registered directory without following symlinks and runs
 the command under its existing project command guard and process supervisor.

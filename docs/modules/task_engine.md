@@ -662,7 +662,13 @@ reconstruction and turn assembly. Missing reconstruction history produces
 an incomplete entry, preserving the navigation to the owned Turn. SQLite
 verifies the task or its parent under the same conversation and account
 before returning snapshot events or child summaries. The feed is derived
-at read time from the committed storage records.
+at read time from the committed storage records. The legacy single-round view
+uses the same owned snapshot scope after resolving the stored task or its
+parent, including for standalone tasks without a conversation. The conversation
+feed and single-round view use the same snapshot reconstruction. A failed
+prefix check invalidates dependent deltas until a new baseline is available.
+The round detail retains its identity and reports the degradation while the
+unverified messages and tools are withheld.
 
 ### Request Inspector and Turn Trace page-size rejection
 The ordinary structural read, selected long-history snapshot continuation and Turn Trace recognize native `storage_payload_too_large` from `event.list` as a deterministic page-size rejection (the stream point-read bound on the page's stored event bytes). They halve the positive page limit at the same cursor down to one row; no snapshot/image payload is truncated. Engines built before that classification answer a `database_protocol_error` whose sanitized message is only its code, which `is_event_page_size_error` treats as the same rejection. Generic availability, integrity and text-bearing protocol errors still fail closed, as does an oversized single row. The authority rationale and deployment boundary live in [STORAGE_EVENT_REPLAY.md](../STORAGE_EVENT_REPLAY.md#task-event-page-size). `tests/diagnostics/test_request_inspector_page_size.py` is the executable application specification.

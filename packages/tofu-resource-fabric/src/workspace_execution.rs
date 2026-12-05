@@ -2,14 +2,21 @@
 //! text is a transport reply; the provider checkpoints only effect metadata.
 
 use crate::command_services::CommandServices;
+use crate::workspace::WorkspaceSelector;
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceExecRequest {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<WorkspaceSelector>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub runtimes: BTreeSet<String>,
     pub command: String,
     pub timeout_seconds: Option<f64>,
     #[serde(default, skip_serializing_if = "CommandServices::is_empty")]
@@ -18,6 +25,22 @@ pub struct WorkspaceExecRequest {
 
 impl WorkspaceExecRequest {
     pub fn validate(&self) -> io::Result<()> {
+        match (&self.selection, self.uri.is_empty()) {
+            (None, false) => {}
+            (Some(selection), true) if !selection.workspace.trim().is_empty() => {}
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Choose a registered workspace or a workspace directory address.",
+                ))
+            }
+        }
+        if self.runtimes.iter().any(|name| name.trim().is_empty()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use nonempty toolchain names.",
+            ));
+        }
         validate_command(&self.command, self.timeout_seconds)?;
         self.services.validate()
     }

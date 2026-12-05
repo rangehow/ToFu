@@ -1630,6 +1630,17 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
         .expect("agent sync");
     assert_eq!(sync_resp.status(), StatusCode::OK);
 
+    for request in [
+        br#"{"prompt":"hello agent","trajectory":"summary","model":{"provider_id":"missing-offering"}}"#.as_slice(),
+        br#"{"prompt":"hello agent","async":true,"model":{"provider_id":"missing-offering"}}"#.as_slice(),
+    ] {
+        let response = routes.handle(
+            &Method::POST, "/api/v4/agent/run", None, &json_hdr,
+            Bytes::from_static(request), Some(&admin), "invalid-agent-selection",
+        ).await.expect("native Agent validates the selected model");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
     for endpoint in ["/api/v4/chat/completions", "/api/v4/agent/run"] {
         let response = routes.handle(
             &Method::POST, endpoint, None, &json_hdr,

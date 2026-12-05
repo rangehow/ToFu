@@ -91,8 +91,8 @@ pub(crate) fn respond(
 }
 
 /// `system.backup` rings the online driver's doorbell and waits (on this
-/// connection's thread, never the authority mutex) for the next finished
-/// epoch, bounded by the request deadline. The scheduler's receipt contract
+/// connection's thread, outside the authority mutex) for an epoch anchored
+/// after this request, bounded by the same deadline. The scheduler's receipt contract
 /// (`ok` + nonempty `backup`/`manifest` + nonnegative integer `bytes`) is
 /// the success payload; every failure is a retryable storage error.
 fn backup_response(request: &Request, schema_id: u32, observers: &ControlObservers) -> Response {

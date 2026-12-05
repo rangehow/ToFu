@@ -91,6 +91,66 @@ fn conversation_witness_requires_the_persisted_owner_and_keeps_the_raw_v29_row()
 }
 
 #[test]
+fn turn_witness_requires_the_stored_owner_and_preserves_projection_offset() {
+    let root = tempfile::tempdir().unwrap();
+    let path = fixture(root.path(), "turns.sqlite");
+    let connection = Connection::open(&path).unwrap();
+    let projection = "{ \"content\": \"source 💡\", \"n\": 1.00 }\n";
+    let settlement = "{ \"outcome\": \"complete\" }\n";
+    connection
+        .execute_batch("INSERT INTO storage_conversations (id, user_id) VALUES ('owned-11', 11), ('owned-12', 12);")
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO storage_conversation_turns (
+             turn_id,conversation_id,user_id,ordinal,actor,kind,status,
+             projection_json,projection_revision,model_context_display_offset,settlement_json,created_at,updated_at)
+         VALUES ('turn-11','owned-11',11,0,'human','input','completed',?1,5,2,?2,40,90),
+                ('turn-12','owned-12',12,0,'human','input','completed',?2,0,0,?2,41,91)",
+            rusqlite::params![projection.as_bytes(), settlement],
+        )
+        .unwrap();
+    drop(connection);
+    let before = fs::read(&path).unwrap();
+    let ask = |id: &str, owner: &str| {
+        Command::new(env!("CARGO_BIN_EXE_tofu-sql-authority"))
+            .args(["preflight-import-source", "--db"])
+            .arg(&path)
+            .args(["--turn-id", id, "--turn-owner-id", owner, "--json"])
+            .output()
+            .unwrap()
+    };
+    let output = ask("turn-11", "11");
+    assert!(output.status.success(), "{output:?}");
+    let mut witness: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let turn = witness.as_object_mut().unwrap().remove("turn").unwrap();
+    assert_eq!(
+        turn,
+        serde_json::json!({
+            "turn_id": "turn-11", "conversation_id": "owned-11", "user_id": 11,
+            "presentation_id": "", "lane_id": "main", "parent_turn_id": null, "ordinal": 0,
+            "actor": "human", "kind": "input", "run_id": "", "status": "completed",
+            "current_attempt_id": null, "projection_json": projection, "projection_revision": 5,
+            "model_context_display_offset": 2, "settlement_json": settlement, "created_at": 40, "updated_at": 90,
+        })
+    );
+    assert_eq!(witness, serde_json::from_slice::<Value>(&preflight(&path).stdout).unwrap());
+    let other: Value = serde_json::from_slice(&ask("turn-12", "12").stdout).unwrap();
+    assert_eq!(other["turn"]["projection_json"], settlement);
+    assert_eq!(other["sourceSha256"], witness["sourceSha256"]);
+    for (id, owner) in [("turn-11", "12"), ("turn-12", "11"), ("missing", "11")] {
+        let output = ask(id, owner);
+        assert_eq!(output.status.code(), Some(2), "{output:?}");
+        assert!(output.stdout.is_empty());
+        let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+        assert_eq!(error["error"], "FileNotFoundError");
+    }
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(!path.with_extension("sqlite-wal").exists());
+    assert!(!path.with_extension("sqlite-shm").exists());
+}
+
+#[test]
 fn record_witness_preserves_text_and_blob_json_with_the_preflight_fingerprint() {
     let root = tempfile::tempdir().unwrap();
     let path = fixture(root.path(), "source.sqlite");

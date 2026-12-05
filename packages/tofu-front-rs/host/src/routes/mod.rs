@@ -127,7 +127,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -2042,8 +2042,11 @@ where
 {
     let lock = file_mutex_for(path);
     let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-    // The operator CLI may consume an approval concurrently with this server.
-    let _approval_lock = if path
+    // The operator CLI and the MCP child can transact these stores
+    // independently of the API process.
+    let mcp_settings = path.parent().and_then(Path::file_name)
+        .is_some_and(|name| name == "mcp_servers");
+    let _shared_lock = if mcp_settings || path
         .file_name()
         .is_some_and(|name| name == "lifecycle_approvals.json")
     {
@@ -2051,12 +2054,18 @@ where
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            let file = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path.with_extension("json.lock"))?;
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).write(true).create(true).truncate(false);
+            #[cfg(unix)]
+            if mcp_settings {
+                use rustix::fs::OFlags;
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600).custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
+            }
+            let file = options.open(path.with_extension("json.lock"))?;
+            if mcp_settings && !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("MCP settings lock is not a regular file"));
+            }
             fs2::FileExt::lock_exclusive(&file)?;
             Ok(file)
         };
@@ -2082,39 +2091,8 @@ where
         return Ok(output);
     };
 
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| JsonFileError::Io(e.to_string()))?;
-    }
-    let encoded = serde_json::to_vec_pretty(&next)
-        .map_err(|e| JsonFileError::Io(format!("JSON encode failed: {e}")))?;
-    let suffix = random_hex(8).unwrap_or_else(|_| format!("{}", now_millis()));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("store.json");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{suffix}.tmp", std::process::id()));
-
-    let write_result = (|| -> std::io::Result<()> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp_path)?;
-        file.write_all(&encoded)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp_path, path)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_result {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(JsonFileError::Io(err.to_string()));
-    }
+    tofu_core_utils::json_store::replace_json_atomically(path, &next)
+        .map_err(|err| JsonFileError::Io(err.to_string()))?;
     Ok(output)
 }
 

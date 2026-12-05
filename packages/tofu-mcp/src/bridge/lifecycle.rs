@@ -41,6 +41,11 @@ use super::MCP_CURRENT_PROTOCOL_VERSION;
 
 const LIST_CHANGED: &str = "notifications/tools/list_changed";
 
+enum ConnectError {
+    Handshake(String),
+    Configuration(&'static str),
+}
+
 fn env_int(name: &str, default: i64) -> i64 {
     std::env::var(name)
         .ok()
@@ -275,6 +280,20 @@ impl Bridge {
     /// `connect_server` / `_launch_and_register`: replace any live transport,
     /// connect, and publish unless a shutdown crossed the handshake.
     pub async fn connect_server(&self, name: &str, config: Value) -> Result<Vec<String>, String> {
+        self.connect_server_before_publish(name, config, || Ok(()))
+            .await
+            .map_err(|error| match error {
+                ConnectError::Handshake(message) => message,
+                ConnectError::Configuration(code) => code.to_owned(),
+            })
+    }
+
+    async fn connect_server_before_publish<T>(
+        &self,
+        name: &str,
+        config: Value,
+        before_publish: impl FnOnce() -> Result<T, &'static str>,
+    ) -> Result<Vec<String>, ConnectError> {
         let now = self.monotonic();
         let (had_old, was_parked, shutdowns) = {
             let mut state = self.lock();
@@ -300,10 +319,12 @@ impl Bridge {
         let connected = self
             .connector
             .connect(name, &config, self.owner_user_id)
-            .await?;
+            .await
+            .map_err(ConnectError::Handshake)?;
+        self.resolve_reviewed(name, &config).await;
         if self.lock().shutdowns != shutdowns {
             let _ = tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, connected.session.close()).await;
-            return Err("MCP connection completed during shutdown".into());
+            return Err(ConnectError::Handshake("MCP connection completed during shutdown".into()));
         }
         let tools: Vec<String> = connected
             .tools
@@ -312,7 +333,13 @@ impl Bridge {
             .map(str::to_string)
             .collect();
         let session = connected.session.clone();
-        self.resolve_reviewed(name, &config).await;
+        let configuration_guard = match before_publish() {
+            Ok(guard) => guard,
+            Err(error) => {
+                let _ = tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close()).await;
+                return Err(ConnectError::Configuration(error));
+            }
+        };
         self.install(name, config.clone(), connected);
         self.hooks.log(
             "info",
@@ -334,6 +361,7 @@ impl Bridge {
             }
             state.breaker.remove(name).is_some()
         };
+        drop(configuration_guard);
         if reset {
             self.hooks.log(
                 "info",
@@ -347,6 +375,15 @@ impl Bridge {
 
     /// Ensure a saved configuration has one live connection in this bridge.
     pub(crate) async fn connect_saved_server(&self, name: &str, config: Value) -> Value {
+        self.connect_saved_server_before_publish(name, config, || Ok(())).await
+    }
+
+    pub(crate) async fn connect_saved_server_before_publish<T>(
+        &self,
+        name: &str,
+        config: Value,
+        before_publish: impl FnOnce() -> Result<T, &'static str>,
+    ) -> Value {
         let lock = self.reconnect_lock(name);
         let _guard = lock.lock().await;
         {
@@ -357,13 +394,17 @@ impl Bridge {
                 if handle.config != config {
                     return json!({"error":"mcp_connect_config_changed"});
                 }
+                if let Err(error) = before_publish() {
+                    return json!({"error":error});
+                }
                 let tools = handle.tools.iter().filter_map(|tool| tool["name"].as_str());
                 return json!({"tools":tools.collect::<Vec<_>>(),"reused":true});
             }
         }
-        match self.connect_server(name, config).await {
+        match self.connect_server_before_publish(name, config, before_publish).await {
             Ok(tools) => json!({"tools":tools,"reused":false}),
-            Err(_) => json!({"error":"mcp_connect_failed"}),
+            Err(ConnectError::Handshake(_)) => json!({"error":"mcp_connect_failed"}),
+            Err(ConnectError::Configuration(error)) => json!({"error":error}),
         }
     }
 

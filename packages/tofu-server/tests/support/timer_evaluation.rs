@@ -43,7 +43,9 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
         "cancel-evaluation",
     );
     let job_id = "timer-poll:1:0:evaluation";
-    let call = |op, request: Value, id| storage.command(op, request.as_object(), Some(id), None);
+    let call = |op: &str, request: Value, id: &str| {
+        storage.command(op, request.as_object(), Some(id), None)
+    };
     let update = |timer: &str, owner, count, worker: &str, fence| {
         json!({
             "timer_id":timer,"user_id":owner,

@@ -264,6 +264,25 @@ pub(crate) fn build_upstream_chat_request(
     (url, hdrs, bytes)
 }
 
+fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
+    let raw = serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or("Provider returned invalid JSON.")?;
+    let has_finish_reason = |value: &Value| {
+        value.as_str().is_some_and(|reason| !reason.trim().is_empty())
+    };
+    let terminal = if protocol == "anthropic" {
+        raw["content"].is_array() && has_finish_reason(&raw["stop_reason"])
+    } else {
+        let choice = &raw["choices"][0];
+        choice["message"].is_object() && has_finish_reason(&choice["finish_reason"])
+    };
+    (terminal && raw["error"].is_null())
+        .then_some(raw)
+        .ok_or("Provider did not return a terminal completion.")
+}
+
 pub(crate) fn extract_completion_parts(
     protocol: &str,
     raw: &Value,
@@ -773,10 +792,9 @@ async fn handle_chat_completions(
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
 
-    let raw_json: Value = match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            let detail = "Provider returned invalid JSON.";
+    let raw_json = match parse_blocking_completion(&target.protocol, &resp.body) {
+        Ok(completion) => completion,
+        Err(detail) => {
             if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }
@@ -837,16 +855,27 @@ async fn handle_chat_stream_direct(
     let tools = obj.get("tools");
     let tenant = tenant_id_str(Some(ctx));
 
-    let target = match resolve_owner_provider_target(
-        routes,
-        owner_id,
-        &tenant,
-        requested_model,
-        preferred_provider,
-        "chat",
-    )
-    .await
-    {
+    let structured = match structured_chat_selection(&obj) {
+        Ok(selection) => selection,
+        Err(message) => return v4_bad_request(method, message, path, request_id),
+    };
+    let resolved = if let Some(selection) = structured.as_ref() {
+        super::http_client::resolve_owner_free_local_chat_selection(
+            routes, owner_id, &tenant, selection,
+        )
+        .await
+    } else {
+        resolve_owner_provider_target(
+            routes,
+            owner_id,
+            &tenant,
+            requested_model,
+            preferred_provider,
+            "chat",
+        )
+        .await
+    };
+    let target = match resolved {
         Ok(t) => t,
         Err(msg) => return v4_service_unavailable(method, &msg, path, request_id),
     };
@@ -1020,8 +1049,7 @@ async fn handle_agent_run(
             target, temperature, max_tokens, is_async, method, path, request_id,
         ).await;
     }
-    let sqlite_free_agent = routes.route_store().bound_sqlite_owner().is_some()
-        && obj.get("model").is_some_and(Value::is_object)
+    let free_standalone_agent = obj.get("model").is_some_and(Value::is_object)
         && !is_async && !stream && trajectory == "none"
         && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false))
         && ["conversation_id", "conv_id"].iter().all(|key| {
@@ -1037,7 +1065,7 @@ async fn handle_agent_run(
             matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
                 && message["content"].is_string()
         });
-    let target_res = if sqlite_free_agent {
+    let target_res = if free_standalone_agent {
         let selection = match structured_chat_selection(&obj) {
             Ok(Some(selection)) => selection,
             Ok(None) => return v4_bad_request(method, "Expected a structured model selection.", path, request_id),
@@ -1060,7 +1088,8 @@ async fn handle_agent_run(
     }
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
-        sqlite_free_agent.then_some(SqliteChatMode::FreeAgent),
+        (free_standalone_agent && routes.route_store().bound_sqlite_owner().is_some())
+            .then_some(SqliteChatMode::FreeAgent),
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1081,13 +1110,13 @@ async fn handle_agent_run(
                     ).await;
                     match result {
                         Ok(response) if (200..300).contains(&response.status) => {
-                            match serde_json::from_slice::<Value>(&response.body) {
-                                Ok(raw) if raw.is_object() => {
+                            match parse_blocking_completion(&target.protocol, &response.body) {
+                                Ok(raw) => {
                                     let (content, usage, finish_reason) =
                                         extract_completion_parts(&target.protocol, &raw, &target.model_id);
                                     ("done", json!({"content": content, "usage": usage, "finishReason": finish_reason}))
                                 }
-                                _ => ("error", json!({"error": "Provider returned invalid JSON."})),
+                                Err(detail) => ("error", json!({"error": detail})),
                             }
                         }
                         Ok(response) => ("error", json!({"error": format!("Upstream HTTP {}", response.status)})),
@@ -1149,10 +1178,9 @@ async fn handle_agent_run(
         }
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
-    let raw: Value = match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            let detail = "Provider returned invalid JSON.";
+    let raw = match parse_blocking_completion(&target.protocol, &resp.body) {
+        Ok(completion) => completion,
+        Err(detail) => {
             if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }

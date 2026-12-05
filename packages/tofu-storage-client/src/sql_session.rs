@@ -89,6 +89,7 @@ impl SessionConnector for SqlConnector {
             reusable: false,
             worker_owner_scope: false,
             project_integration: false,
+            assignment_publication: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -99,6 +100,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             billing_read: false,
             admin_user_read: false,
+            admin_user_patch: false,
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
@@ -150,6 +152,7 @@ impl SessionConnector for SqlConnector {
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
+        session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -167,6 +170,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_patch = self.backend == "sqlite"
+            && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -218,6 +223,7 @@ struct SqlSession {
     reusable: bool,
     worker_owner_scope: bool,
     project_integration: bool,
+    assignment_publication: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -228,6 +234,7 @@ struct SqlSession {
     manual_compaction: bool,
     billing_read: bool,
     admin_user_read: bool,
+    admin_user_patch: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
@@ -763,6 +770,25 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        use tofu_db::account_patch::{AccountPatch, ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD};
+        let account_patch = if operation == ADMIN_USER_PATCH {
+            if !self.admin_user_patch {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator account patch is unavailable"));
+            }
+            if command_id.is_none() {
+                return Ok(refusal("database_protocol_error", "Administrator account patch requires a command receipt"));
+            }
+            let patch: AccountPatch = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(patch) => patch,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator account patch")),
+            };
+            if !patch.valid() || patch.sqlite_actor_owner() != Some(self.owner) {
+                return Ok(refusal("database_forbidden", "Administrator account patch escaped the configured SQLite scope"));
+            }
+            Some(patch)
+        } else {
+            None
+        };
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             PAYMENT_LIST, REDEEM_CODE_LIST,
@@ -1181,11 +1207,18 @@ impl SessionTransport for SqlSession {
             }
             _ => false,
         } && self.project_integration && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner);
+        let assignment_publication = self.assignment_publication
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && match operation {
+                "integration.workspace.submit" => payload.get("assignment_publication").is_some_and(Value::is_object),
+                "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
+                _ => false,
+            };
         let kind = if automation_kind.is_some() {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command {
+        } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
@@ -1313,13 +1346,17 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation has no verified owner-scoped transport",
             ));
         }
-        if payload
-            .get("owner_user_id")
-            .is_some_and(|id| id.as_u64() != Some(self.owner))
-            || (!wallet && !account_selector_read
-                && payload
-                    .get("user_id")
-                    .is_some_and(|id| id.as_u64() != Some(self.owner)))
+        // This command already bound the credential owner to this connection.
+        // Its separately signed account selectors belong to the target.
+        let unscoped_owner = account_patch.is_none()
+            && (payload
+                .get("owner_user_id")
+                .is_some_and(|id| id.as_u64() != Some(self.owner))
+                || (!wallet && !account_selector_read
+                    && payload
+                        .get("user_id")
+                        .is_some_and(|id| id.as_u64() != Some(self.owner))));
+        if unscoped_owner
             || (operation.starts_with("project_brain.")
                 && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet
@@ -1427,7 +1464,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !conversation_watch && !wallet && !scoped_read
+        if !timer_watch && !conversation_watch && !wallet && !scoped_read && account_patch.is_none()
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1444,6 +1481,17 @@ impl SessionTransport for SqlSession {
                 Sha256::digest(id.as_bytes())
             )
         });
+        if let (Some(patch), Some(receipt)) = (account_patch, receipt.as_deref()) {
+            use hmac::{Hmac, Mac};
+            use sha2::Sha256;
+
+            let message = patch.sqlite_proof_message(receipt)
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            mac.update(&message);
+            body.insert(ADMIN_USER_PATCH_PROOF_FIELD.into(), Value::String(format!("{:x}", mac.finalize().into_bytes())));
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         // One contiguous write carries the length prefix and body together.
         let mut framed = vec![0; 4];

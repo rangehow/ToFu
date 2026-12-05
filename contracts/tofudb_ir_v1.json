@@ -5661,6 +5661,12 @@
       "receiptRequired": false
     },
     {
+      "name": "tenant.user.patch",
+      "kind": "command",
+      "table": "tenant_users",
+      "receiptRequired": true
+    },
+    {
       "name": "tenant.user.record_login",
       "kind": "command",
       "table": "tenant_users",

@@ -250,6 +250,9 @@ pub(super) async fn submit(
         .get("settings")
         .or_else(|| metadata.get("settings"))
         .and_then(Value::as_object);
+    if settings.and_then(|settings| settings.get("externalRuntime")).is_some_and(meaningful) {
+        return unsupported();
+    }
     let protected_selection = protected(conversation_id, config)
         || protected(conversation_id, metadata)
         || settings.is_some_and(|settings| protected(conversation_id, settings));
@@ -292,6 +295,7 @@ pub(super) async fn submit(
         tenant.as_deref(),
         config,
         settings,
+        None,
     ) {
         Ok(config) => config,
         Err(error) => return error.response(method, path, request_id),

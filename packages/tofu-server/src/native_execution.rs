@@ -756,6 +756,14 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn antigravity_turn_ready(&self) -> bool {
+        self.resident_control.as_ref().is_some_and(|path| {
+            ControlEndpoint::current_service_has_capability(
+                path, tofu_core_utils::antigravity::RESIDENT_CAPABILITY,
+            )
+        })
+    }
+
     fn run_local_paper_build(
         &self,
         request: &LocalPaperBuildExecutionRequest,

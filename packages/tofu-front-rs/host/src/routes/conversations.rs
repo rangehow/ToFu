@@ -63,6 +63,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 mod reference_export;
+mod usage_recovery_preview;
 
 const CONVERSATION_SETTINGS_JSON: &str =
     include_str!("../../../../../contracts/conversation_settings_v1.json");
@@ -9157,88 +9158,6 @@ async fn schedule_compaction_or_get_pending(
     })
 }
 
-fn compute_usage_recovery_budget(
-    config: &Map<String, Value>,
-    attempt: &Map<String, Value>,
-) -> Map<String, Value> {
-    let default_max_tokens: i64 = 100_000;
-    let max_tokens_cap: i64 = 9_007_199_254_740_991;
-    let reserve: i64 = match config.get("maxTokens") {
-        Some(Value::Number(n)) if !n.is_f64() => n.as_i64().filter(|&v| v > 0).unwrap_or(4096),
-        _ => 4096,
-    };
-    let sized = 2i64.saturating_mul(reserve);
-    let mut max_tokens = default_max_tokens.max(sized).min(max_tokens_cap);
-    let mut max_tool_calls: i64 = 100;
-    let mut duration_seconds: i64 = 900;
-    if let Some(limits) = config.get("executionLimits").and_then(Value::as_object) {
-        if let Some(cap) = limits.get("max_tokens").and_then(is_strict_int) {
-            if cap >= 0 {
-                max_tokens = max_tokens.min(cap);
-            }
-        }
-        if let Some(cap) = limits.get("max_tool_calls").and_then(is_strict_int) {
-            if cap >= 0 {
-                max_tool_calls = max_tool_calls.min(cap);
-            }
-        }
-        let deadline = limits.get("deadline").and_then(Value::as_f64);
-        let created = attempt.get("createdAt").and_then(Value::as_f64);
-        if let (Some(d), Some(c)) = (deadline, created) {
-            if d.is_finite() && c.is_finite() {
-                let dur = (d - c / 1000.0).ceil() as i64;
-                duration_seconds = duration_seconds.min(dur).max(1);
-            }
-        }
-    }
-    let mut out = Map::new();
-    out.insert("maxTokens".to_owned(), Value::from(max_tokens));
-    out.insert("maxToolCalls".to_owned(), Value::from(max_tool_calls));
-    out.insert("durationSeconds".to_owned(), Value::from(duration_seconds));
-    out
-}
-
-fn usage_recovery_preliminary(
-    conv_id: &str,
-    turn_id: &str,
-    source: &Map<String, Value>,
-    attempt: &Map<String, Value>,
-) -> (&'static str, Map<String, Value>) {
-    let empty_map = Map::new();
-    let projection = source
-        .get("projection")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let config = attempt
-        .get("config")
-        .and_then(Value::as_object)
-        .unwrap_or(&empty_map);
-    let budget = compute_usage_recovery_budget(config, attempt);
-    let max_tokens = budget.get("maxTokens").and_then(Value::as_i64).unwrap_or(0);
-    let actor_ok = source.get("actor").and_then(Value::as_str) == Some("assistant");
-    let status_ok = matches!(
-        source.get("status").and_then(Value::as_str),
-        Some("failed" | "interrupted")
-    );
-    let usage_incomplete = projection.get("usageComplete") == Some(&Value::Bool(false));
-    let att_status_ok = matches!(
-        attempt.get("status").and_then(Value::as_str),
-        Some("completed" | "failed" | "interrupted" | "superseded")
-    );
-    let reason = if !actor_ok || !status_ok || !usage_incomplete || !att_status_ok {
-        "not_applicable"
-    } else if (!json_val_truthy(config.get("model")) && !json_val_truthy(config.get("modelRef")))
-        || max_tokens == 0
-        || attempt.get("turnId").and_then(Value::as_str) != Some(turn_id)
-        || attempt.get("conversationId").and_then(Value::as_str) != Some(conv_id)
-    {
-        "configuration_unavailable"
-    } else {
-        "check_operations"
-    };
-    (reason, budget)
-}
-
 async fn load_usage_recovery_source_and_attempt(
     routes: &NativeRoutes,
     conv_id: &str,
@@ -9271,8 +9190,8 @@ async fn load_usage_recovery_source_and_attempt(
         att_payload.insert("attempt_id".to_owned(), Value::String(att_id.to_owned()));
         att_payload.insert("user_id".to_owned(), Value::from(owner_id));
         att_payload.insert("include_execution_config".to_owned(), Value::Bool(true));
-        match routes.query("attempt.get", att_payload).await {
-            Ok(Value::Object(m)) => m,
+        match routes.query("turn.attempt.get", att_payload).await {
+            Ok(Value::Object(m)) if m.get("attemptId").and_then(Value::as_str) == Some(att_id) => m,
             Ok(_) => Map::new(),
             Err(err) => return Err(err),
         }
@@ -9280,31 +9199,6 @@ async fn load_usage_recovery_source_and_attempt(
         Map::new()
     };
     Ok((source, attempt))
-}
-
-fn build_usage_recovery_preview(
-    conv_id: &str,
-    turn_id: &str,
-    source_proj_rev: i64,
-    reason: &str,
-    budget: &Map<String, Value>,
-) -> Value {
-    let mut b = budget.clone();
-    let mt = b
-        .get("maxTokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        .max(1);
-    b.insert("maxTokens".to_owned(), Value::from(mt));
-    json!({
-        "ok": true,
-        "conversationId": conv_id,
-        "sourceTurnId": turn_id,
-        "sourceProjectionRevision": source_proj_rev,
-        "state": if reason == "ready" { "ready" } else { "blocked" },
-        "reason": reason,
-        "budget": Value::Object(b),
-    })
 }
 
 async fn handle_usage_recovery_get_v3(
@@ -9342,15 +9236,14 @@ async fn handle_usage_recovery_get_v3(
                 return Some(resp);
             }
         };
-    let (reason, budget) = usage_recovery_preliminary(conv_id, turn_id, &source, &attempt);
-    if reason == "check_operations" {
-        return None;
-    }
+    let (reason, budget) = usage_recovery_preview::blocked_reason(conv_id, turn_id, &source, &attempt);
     let proj_rev = source
         .get("projectionRevision")
         .and_then(Value::as_i64)
         .unwrap_or(0);
-    let preview = build_usage_recovery_preview(conv_id, turn_id, proj_rev, reason, &budget);
+    let preview = tofu_conversation_sync::usage_recovery::build_recovery_preview(
+        conv_id, turn_id, proj_rev, reason, &budget,
+    );
     let mut resp = raw_v3_ok(method, &preview);
     resp.headers_mut()
         .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
@@ -9478,7 +9371,6 @@ async fn handle_usage_recovery_post_v3(
                 ));
             }
         };
-    let (reason, _budget) = usage_recovery_preliminary(conv_id, turn_id, &source, &attempt);
     let source_rev = source
         .get("projectionRevision")
         .and_then(Value::as_i64)
@@ -9491,16 +9383,13 @@ async fn handle_usage_recovery_post_v3(
             &source,
         ));
     }
-    if reason != "check_operations" {
-        return Some(raw_v3_lifecycle_conflict(
-            method,
-            "usage_recovery_blocked",
-            reason,
-            &source,
-        ));
-    }
-    // Ready / check_operations creates a new turn and starts execution -> fall through.
-    None
+    let (reason, _) = usage_recovery_preview::blocked_reason(conv_id, turn_id, &source, &attempt);
+    Some(raw_v3_lifecycle_conflict(
+        method,
+        "usage_recovery_blocked",
+        reason,
+        &source,
+    ))
 }
 
 #[cfg(test)]

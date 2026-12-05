@@ -73,16 +73,18 @@ child keep the authored exit order, including edges that splice through the
 child's stop. Their replay uses the scoped node IDs from expansion.
 
 Both starts accept disjoint top-level parallel regions with explicit common
-barriers. Each outer arm can contain one passive inner fork that joins at
-its own barrier before the outer join. The outer `parallel_start` is
-followed by the inner events in authored outer-arm order. Each inner fork
-receives the same outer input and contributes its merged result as one arm
-output. Passive arms without a fork return the outer input. Sequential
-regions use the previous region’s merged context. Both authorities verify
-exact event order, authored branch counts and final bytes before committing
-a durable completion. Repeated merges are checked against the existing Run
-state byte envelope. Shared joins, crossing arms, deeper nesting, multiple
-inner forks within one arm, effects and subflows require their dedicated executor.
+barriers. An outer arm can contain a sequence of passive inner forks, each
+with its own join before the outer barrier. The outer parallel start precedes
+the inner events in authored outer-arm order, and each arm records its fork
+events in traversal order. The first inner fork receives the outer input.
+Later forks within the arm receive the previous merge, and the final merge
+contributes a single output to the outer join. Passive arms without a fork
+return the outer input. Sequential outer regions also use the previous
+region’s merged context. Both authorities verify exact event order, authored
+branch counts and final bytes before committing a durable completion.
+Repeated merges are checked against the existing Run state byte envelope.
+Shared joins, crossing arms, deeper nesting, effects and subflows require
+their dedicated executor.
 
 Both starts can also run one bounded, top-level loop explicitly authored
 with no verifier. Passive barrier paths return to the loop, and the body

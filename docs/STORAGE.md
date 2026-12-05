@@ -358,8 +358,9 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
   the panel; backend-specific success returns are insufficient evidence.
 - The panel has no performance benchmark or idle benchmark scheduler. Engine comparison and workload acceptance remain explicit offline harnesses (see `STORAGE_PERFORMANCE_CHARTER.md`), not engine-selection scores in Settings.
 - The lifecycle manager selects the authority at worker startup. The Rust
-  database settings route has no cross-engine import. The former SQLite-to-TofuDB
-  importer was removed with the Python runtime. The native tools can settle a
+  database settings route returns `409 database_backend_switch_unavailable`
+  for a different backend without staging a configuration change. The former
+  SQLite-to-TofuDB importer was removed with the Python runtime. The native tools can settle a
   disposable SQLite copy and verify a closed TofuDB authority. A migration must
   bind the source snapshot and target authority, preserve the verified rollback
   backup, and preserve the SQLite write pause until an approved target restart.

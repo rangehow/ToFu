@@ -239,9 +239,24 @@ version 1 cannot let an earlier cancellation remove the replacement. A Worker
 job alone supplies no compaction claim. When a marker carries a claim from a
 live worker on the current running Attempt, cancellation returns
 `applying: true` and preserves the marker. Once that worker has finished,
-another cancellation checks the same marker again. Applying the scheduled
-summary in the resident, waking an existing reply and retiring the request
-after checkpoint adoption remain separate migration requirements.
+another cancellation checks the same marker again.
+
+The resident can apply a pending request before the first model exchange of
+a new ordinary text reply with an eligible canonical history. The owner's
+authorized model selection must resolve to one keyless numeric loopback Chat
+Completions deployment without a fallback, with a known context window and
+output cap and explicit zero USD rates for input, output and both cache units
+on the selected Offering. The summary uses that deployment once without tool
+declarations. The existing manual preservation budget keeps recent Turns and
+the historical user carrier preserves the opening request as evidence.
+
+The stored terminal working view carries the request ID. Only then can the
+resident retire the same version and value of the marker. If retirement
+fails, a later reply carrying that durable view can retry the deletion
+without another summary. A declined summary keeps the marker and ordinary
+admission uses the original view. Paid or unpriced routes require a separate
+metered authorization for an extra exchange. Waking an existing reply and
+handling schedules for other history forms remain separate migration work.
 
 **Alternatives rejected:** keeping the 409 (the owner of a busy Router can
 never compact); stopping or waiting for the running reply (loses or delays work

@@ -111,6 +111,23 @@ before the 5,000-result cap. Exhausting the source bound marks the report
 truncated, which blocks promotion rather than treating an incomplete scan as
 evidence.
 
+The Rust server serves `/api/v4/cost-experiments/report` through
+`tofu_core_utils::cost_experiments::CostExperimentReport`. It normalizes the
+saved configuration, scans the selected storage authority using the
+authenticated owner, and then computes the arm metrics and promotion decision.
+The shipped context-cost provider fingerprints retain compatibility with
+frozen outcomes. If a saved metric provider or analyzer cannot be matched,
+the report keeps descriptive counts and marks the decision invalid. A failed
+storage request or malformed page produces an HTTP error, preserving the
+distinction between a verified empty cohort and an unavailable report.
+
+The `/api/v4/server-config` settings routes use the same Rust config
+normalizer as the report. The save operation validates immutable fields
+against the fresh file under the settings writer lock before applying other
+fields in the submitted document. The server supplies the lifecycle timestamps
+when it starts or seals an experiment. Repeating the same save preserves the
+stored config and sealed experiment IDs remain closed.
+
 Provider metadata, never callbacks, is discoverable at
 `GET /api/v1/experiments/capabilities`.
 

@@ -48,8 +48,8 @@ separate request-local cache keys.
 
 Problem: changing a task requirement could not invalidate an accepted artifact
 whose evidence depended on that requirement. Decision: extend the existing
-criterion source and reuse `lib.acceptance.turns.read_requirements`, which checks
-ownership without recursively reading decisions or facts. An artifact review can
+criterion source through the native artifact and Turn requirement readers,
+which check ownership without recursively reading decisions or facts. An artifact review can
 bind the resulting fact revision; changing the requirement makes that evidence
 stale while retaining independent accepted outputs. Alternatives rejected: copying
 task requirements into artifact requirements creates two authorities; a separate
@@ -178,6 +178,12 @@ facts do not read live files. A physical root replacement, symlink, missing file
 read race makes the source unavailable. A different digest makes it stale, including
 all transitive fact and recorded task dependencies. A removed execution worktree is
 not silently remapped onto another checkout.
+
+The Rust HTTP owner reads retained file and tool seals from the existing
+aggregate. It streams a file digest through the scoped workspace descriptor and
+checks the sealed root identity before reading. Historical tool quotes use the
+exact sealed descriptor from the same aggregate. The resident witness issuers
+own admission of new file and tool observations.
 
 The witness bank uses the existing launch-probed tool-receipt capacity, retains
 metadata only, and is released by the task's terminal heavy-state owner. Overflow

@@ -13,6 +13,10 @@ mod aggregate;
 mod config;
 mod outcome;
 mod repository;
+mod report;
+
+pub use config::{normalize_config, update_config};
+pub use report::CostExperimentReport;
 
 use serde_json::{Map, Value};
 

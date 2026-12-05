@@ -165,6 +165,41 @@ pub(crate) fn authorize_working_facts(
     Ok(())
 }
 
+pub(crate) fn authorize_acceptance(
+    session: &Session<'_>,
+    operation: &str,
+    payload: &Payload,
+) -> OpResult<()> {
+    use tofu_contracts::acceptance_records::{self, Target};
+    if !acceptance_records::owns(payload) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some((_, target)) = acceptance_records::sqlite_scope(
+        owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+    ) else {
+        return fail("database_forbidden", "Review record escaped its owner or target");
+    };
+    let owned = match target {
+        Target::Artifact(artifact) => {
+            let lookup = json!({"artifact_id":artifact,"user_id":owner,"include_content":false});
+            let meta = crate::ops::artifacts::artifact_get(session, lookup.as_object().expect("artifact lookup"))?;
+            meta["id"] == artifact && meta["source"] != "response_asset"
+        }
+        Target::Turn { conversation, turn } => {
+            session.fetch_one(
+                "SELECT 1 FROM storage_conversation_turns WHERE user_id=? AND conversation_id=? \
+                 AND turn_id=? AND actor='assistant' AND lane_id='main'",
+                &params![owner, conversation, turn],
+            )?.is_some()
+        }
+    };
+    if !owned {
+        return fail("database_not_found", "Review target is unavailable");
+    }
+    Ok(())
+}
+
 pub fn record_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     use crate::ops::workflows::text_role;
     if eq_str(map_get(payload, "namespace"), "task_results") {
@@ -809,6 +844,32 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         session.lock_key("record", &format!("{namespace}:{key}"));
     }
     let expected = expected_version(payload)?;
+    if let Some(expected_value) = payload.get("expected_value") {
+        let Some(version) = expected.filter(|version| *version > 0) else {
+            return protocol("Conditional storage record deletion requires a positive version");
+        };
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let current = session.fetch_one(
+            "SELECT version, value_json FROM storage_records WHERE namespace = ? AND record_key = ?",
+            &params![&namespace, &key],
+        )?;
+        let Some(current) = current else {
+            return Ok(json!({"deleted":false}));
+        };
+        let raw = current.get("value_json");
+        if current.int("version")? != version || load(raw)? != *expected_value {
+            return fail("database_conflict", "Storage record witness conflict");
+        }
+        // Compare the observed storage value in the write itself, including
+        // when a delete/recreate has reused the same version.
+        if session.execute(
+            "DELETE FROM storage_records WHERE namespace = ? AND record_key = ? AND version = ? AND value_json = ?",
+            &params![&namespace, &key, version, raw],
+        )? == 0 {
+            return fail("database_conflict", "Storage record witness conflict");
+        }
+        return Ok(json!({"deleted":true}));
+    }
     let count = match expected {
         None => session.execute(
             "DELETE FROM storage_records WHERE namespace = ? AND record_key = ?",

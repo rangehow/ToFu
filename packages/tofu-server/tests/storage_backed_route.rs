@@ -42,6 +42,8 @@ struct FakeAuthority {
 
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
+#[path = "support/scheduled_compaction.rs"]
+mod scheduled_compaction;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
 #[path = "support/automation_reads.rs"]
@@ -82,6 +84,8 @@ mod slides_template_import;
 mod slides_page_elements;
 #[path = "support/slides_editor_html.rs"]
 mod slides_editor_html;
+#[path = "support/slides_editor_patch.rs"]
+mod slides_editor_patch;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]
@@ -120,10 +124,14 @@ mod browser_extension_download;
 mod timer_sqlite;
 #[path = "support/billing_reads.rs"]
 mod billing_reads;
+#[path = "support/cost_experiment_report.rs"]
+mod cost_experiment_report;
 #[path = "support/admin_user_read.rs"]
 mod admin_user_read;
 #[path = "support/automation_project_put.rs"]
 mod automation_project_put;
+#[path = "support/automation_action_approval.rs"]
+mod automation_action_approval;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

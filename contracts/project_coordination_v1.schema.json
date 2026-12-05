@@ -898,6 +898,7 @@
     "markReadFlag": "coordinator_report_read",
     "pendingNamespace": "project.coordinator.reports.pending.v1",
     "linkNamespace": "project.coordinator.report_links.v1",
+    "createLinkFlag": "coordinator_report_task_link",
     "casAttempts": 8,
     "recoveryPageSize": 32
   },

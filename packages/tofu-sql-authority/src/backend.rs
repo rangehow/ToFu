@@ -562,6 +562,7 @@ impl BackendCore {
                         &hints.cancelled_tasks,
                         &hints.conversation_changes,
                     );
+                    self.worker_control.publish_swarm_results(hints.swarm_result_changes);
                     return Ok(value);
                 }
                 Err(failure) => {

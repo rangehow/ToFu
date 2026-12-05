@@ -80,6 +80,17 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
         "wire-snapshot",
     );
     assert_eq!(appended["inserted"], true);
+    let delta = seed(
+        "event.append",
+        json!({
+            "user_id":1,"task_id":TASK,"sequence":2,
+            "event":{"type":"messages_snapshot","roundNum":2,"kind":"request",
+                     "prefixLen":1,"newMessages":[{"role":"assistant","content":"Wire continuation"}],
+                     "messageCount":2},
+        }),
+        "wire-snapshot-delta",
+    );
+    assert_eq!(delta["inserted"], true);
 
     let server = start_server_at_connection(root, connection, |_, _| {});
     let response = get(
@@ -95,4 +106,12 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
     assert_eq!(data["sections"][0]["type"], "turn");
     assert_eq!(data["messages"][0]["role"], "user");
     assert_eq!(data["messages"][0]["content"], "Wire input");
+    assert_eq!(data["messages"][1]["content"], "Wire continuation");
+    json_response(
+        &get(
+            server.address,
+            "/api/v4/tasks/conv-wire/missing-conversation",
+        ),
+        404,
+    );
 }

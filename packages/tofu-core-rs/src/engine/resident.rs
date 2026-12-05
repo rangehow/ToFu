@@ -2015,7 +2015,8 @@ impl ControlHandler for ResidentControlHandler {
                     let name = request.params["server"].as_str().ok_or("control_refused")?;
                     mcp.connect_configured(request.owner_id, name, budget)
                 } else {
-                    mcp.live_catalog_snapshot(request.owner_id, budget)
+                    let management = request.params.get("view").and_then(Value::as_str) == Some("management");
+                    mcp.live_catalog_snapshot(request.owner_id, budget, management)
                 };
                 result.map_err(|_| "control_unavailable".to_owned())
             }
@@ -2239,7 +2240,8 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                 tenant.is_null() || tenant.as_u64().is_some_and(|id| id > 0)
             });
             tenant_valid && if method == "mcp_catalog_snapshot" {
-                params.len() == 1
+                params.len() == 1 || (params.len() == 2
+                    && params.get("view").and_then(Value::as_str) == Some("management"))
             } else {
                 params.len() == 2 && params.get("server").and_then(Value::as_str)
                     .is_some_and(|name| !name.is_empty() && name.trim() == name)

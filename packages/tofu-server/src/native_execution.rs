@@ -25,6 +25,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::auth::AuthContext;
+use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
@@ -666,6 +667,19 @@ impl NativeExecution {
 }
 
 impl TaskExecutionPort for NativeExecution {
+    fn check_paid_timer(
+        &self,
+        request: tofu_front_host::routes::execution::PaidTimerCheckRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
+            "Timer readiness unavailable", "The owned model transport is unavailable.",
+        );
+        let (storage, config_dir) = self.compaction_storage.as_ref().ok_or_else(unavailable)?;
+        let transport = self.compaction_transport().ok_or_else(unavailable)?;
+        crate::timer_model_check::check(storage, config_dir, request, transport)
+    }
+
     fn refresh_codex_token(
         &self,
         owner: i64,
@@ -782,6 +796,15 @@ impl TaskExecutionPort for NativeExecution {
             Value::Array(rows) if rows.iter().all(Value::is_object) => Some(rows),
             _ => None,
         }
+    }
+
+    fn mcp_tool_inventory(&self, principal: &AuthContext) -> Option<McpToolInventory> {
+        let (endpoint, owner, tenant) = self.mcp_control(principal)?;
+        let value = CommandControlClient::call(
+            &endpoint, "mcp_catalog_snapshot", "", owner,
+            json!({"tenantId": tenant, "view": "management"}), None,
+        ).ok()?;
+        serde_json::from_value(value).ok()
     }
 
     fn connect_configured_mcp(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {

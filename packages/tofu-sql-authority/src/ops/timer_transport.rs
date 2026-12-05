@@ -56,7 +56,7 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
     let (observation_key, observation) = read_observation(session, owner, &request)?;
     let receipt = &observation["value"];
     let claim = &evaluation.worker_claim;
-    if request.action == ModelTransportAction::SettleObservation {
+    if matches!(request.action, ModelTransportAction::SettleObservation | ModelTransportAction::PublishObservation) {
         if observation.is_null() {
             return Ok(json!({"outcome":"pending_usage"}));
         }
@@ -68,6 +68,30 @@ pub(super) fn execute(session: &Session<'_>, payload: &Payload, transport: &Valu
             return fail("database_conflict", "Timer observation has no exact admitted price");
         };
         billing::settle_model_check(session, payer, &invoice)?;
+        if request.action == ModelTransportAction::PublishObservation {
+            let row = session.fetch_one_for_update(
+                "SELECT status FROM storage_timers WHERE id=? AND user_id=?",
+                &params![&timer_id, owner],
+            )?;
+            let Some(row) = row else {
+                return fail("database_conflict", "Timer model publication target is missing");
+            };
+            if row.text("status") != "active" {
+                return Ok(json!({"outcome":"inactive"}));
+            }
+            let now = tofu_contracts::utc::format_timestamp_millis(super::super::core::records::now_ms() as u64);
+            let Some(mut fields) =
+                tofu_contracts::timer_management::paid_model_poll(&receipt["observation"], &timer_id, evaluation, now)
+            else {
+                return Ok(json!({"outcome":"invalid_reply"}));
+            };
+            fields["user_id"] = json!(owner);
+            fields["evaluation"] = json!(evaluation);
+            super::timer_poll_commit_inner(session, fields.as_object().unwrap(), true)?;
+            return Ok(json!({
+                "outcome":fields["decision"],"reason":fields["reason"],"poll_count":evaluation.poll_count + 1,
+            }));
+        }
         return Ok(json!({"outcome":"settled","cost_micro":invoice["cost_micro"]}));
     }
     let row = session.fetch_one_for_update(

@@ -762,19 +762,45 @@ mod tests {
 
     #[test]
     fn concrete_engine_sink_runs_only_on_the_owned_worker() {
+        struct WitnessedSink {
+            engine: EngineLogicalOutboxSink,
+            publisher: Option<thread::ThreadId>,
+        }
+
+        impl LogicalOutboxSink for WitnessedSink {
+            fn append_durable(
+                &mut self,
+                record: &crate::logical_outbox::SealedLogicalOutboxRecord,
+            ) -> io::Result<DurableLogicalOutboxReceipt> {
+                self.publisher = Some(thread::current().id());
+                self.engine.append_durable(record)
+            }
+
+            fn is_restart_required(&self) -> bool {
+                self.engine.is_restart_required()
+            }
+        }
+
         let directory = tempfile::tempdir().unwrap();
         let sink_path = directory.path().join("sink");
-        let sink = EngineLogicalOutboxSink::initialize(&sink_path, 7, 11, 1024 * 1024).unwrap();
+        let sink = WitnessedSink {
+            engine: EngineLogicalOutboxSink::initialize(&sink_path, 7, 11, 1024 * 1024).unwrap(),
+            publisher: None,
+        };
         let worker =
             LogicalOutboxWorker::start(sink, LogicalOutboxWorkerConfig::default()).unwrap();
+        let worker_id = worker.worker.lock().unwrap().as_ref().unwrap().thread().id();
+        // Use a fixture watchdog around the actual durable receipt and shutdown.
+        let watchdog = Duration::from_secs(30);
         let result = worker
-            .submit(pending(1), Instant::now() + Duration::from_secs(1))
+            .submit(pending(1), Instant::now() + watchdog)
+            .unwrap();
+        let (sink, publisher_metrics, worker_metrics) = worker
+            .shutdown_until(Instant::now() + watchdog)
             .unwrap();
         assert_eq!(result.receipts[0].sequence, 1);
-        let (sink, publisher_metrics, worker_metrics) = worker
-            .shutdown_until(Instant::now() + Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(sink.status().durable_sequence, 1);
+        assert_eq!(sink.publisher, Some(worker_id));
+        assert_eq!(sink.engine.status().durable_sequence, 1);
         assert_eq!(publisher_metrics.published_records, 1);
         assert_eq!(worker_metrics.completed_batches, 1);
     }

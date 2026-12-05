@@ -629,6 +629,11 @@ fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let Some(row) = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)? else {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     };
+    if col_str(&row, "task_kind")? == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && cursor > col_int(&row, "replay_cursor")?
+    {
+        return fail("database_protocol_error", "Timer evaluation cursor requires timer admission");
+    }
     let observed_cancel = integer(payload, "observed_cancel_sequence", None, Some(0), None)?;
     let observed_wake = integer(payload, "observed_wake_sequence", Some(0), Some(0), None)?;
     if observed_wake > col_int(&row, "wake_sequence")? {
@@ -693,6 +698,12 @@ fn worker_job_heartbeat(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     let authority_now = authority.lease_now_ms;
     if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority_now)? {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
+    }
+    let current = row.as_ref().expect("live claim has a row");
+    if col_str(current, "task_kind")? == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && replay_cursor > col_int(current, "replay_cursor")?
+    {
+        return fail("database_protocol_error", "Timer evaluation cursor requires timer admission");
     }
     let deadline = authority_now + lease_ms;
     let changed = session.execute(
@@ -764,12 +775,12 @@ fn worker_job_claim_state(session: &Session<'_>, payload: &Payload) -> OpResult<
     }))
 }
 
-pub(crate) fn admit_timer_evaluation(
+fn timer_evaluation_job(
     session: &Session<'_>,
     owner: i64,
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
-) -> OpResult<bool> {
+) -> OpResult<(String, Value)> {
     use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
 
     let job_id = evaluation_job_id(owner as u64, timer, admission.poll_count);
@@ -784,19 +795,65 @@ pub(crate) fn admit_timer_evaluation(
     {
         return fail("database_conflict", "Worker claim cannot evaluate this timer");
     }
+    Ok((job_id, job))
+}
+
+pub(crate) fn admit_timer_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> OpResult<bool> {
+    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission)?;
     if job["replayCursor"] != 0 {
         return Ok(false);
     }
     let fence = admission.worker_claim.fencing_token as i64;
     let changed = session.execute(
-        "UPDATE storage_worker_jobs SET replay_cursor=1 \
+        "UPDATE storage_worker_jobs SET replay_cursor=? \
          WHERE task_id=? AND user_id=? AND fencing_token=? AND replay_cursor=0",
-        &params![&job_id, owner, fence],
+        &params![fence, &job_id, owner, fence],
     )?;
     if changed != 1 {
         return fail("database_conflict", "Timer evaluation admission lost its worker claim");
     }
     Ok(true)
+}
+
+pub(crate) fn settle_timer_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    result_ref: &str,
+) -> OpResult<()> {
+    let (job_id, job) = timer_evaluation_job(session, owner, timer, admission)?;
+    let claim = &admission.worker_claim;
+    if job["replayCursor"] != claim.fencing_token {
+        return fail("database_conflict", "Worker did not admit this timer evaluation");
+    }
+    let request = json!({
+        "task_id":job_id, "user_id":owner, "worker_id":claim.worker_id,
+        "fencing_token":claim.fencing_token, "now_ms":wall_ms(),
+        "terminal_status":"succeeded", "result_ref":result_ref,
+        "replay_cursor":claim.fencing_token,
+    });
+    if complete_job(session, request.as_object().expect("completion request object"))?["ok"] != true {
+        return fail("database_conflict", "Timer evaluation Worker lost its fence");
+    }
+    Ok(())
+}
+
+pub(crate) fn timer_evaluation_admitted(
+    session: &Session<'_>, owner: i64, timer: &str, count: i64,
+) -> OpResult<bool> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+    let id = evaluation_job_id(owner as u64, timer, count);
+    let Some(row) = scoped_job_row(session, &id, Some(owner), false)? else {
+        return Ok(false);
+    };
+    Ok(col_str(&row, "task_kind")? == EVALUATION_JOB_KIND
+        && col_int(&row, "replay_cursor")? != 0)
 }
 
 pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -871,6 +928,11 @@ fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
     }) {
         return fail("database_protocol_error", "Orchestration role chain jobs finish with graph settlement");
+    }
+    if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| {
+        task.starts_with(tofu_contracts::timer_management::EVALUATION_JOB_PREFIX)
+    }) {
+        return fail("database_protocol_error", "Timer evaluation jobs finish with their poll ledger");
     }
     complete_job(session, payload)
 }

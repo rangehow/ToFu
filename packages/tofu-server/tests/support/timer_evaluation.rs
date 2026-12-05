@@ -149,6 +149,19 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
     assert_eq!(already["outcome"], "already_admitted");
 
     let query = |op, request: Value| storage.query(op, request.as_object(), None, None).unwrap();
+    let result = |id: &str, worker: &str, fence, owner| {
+        json!({
+            "timer_id":id,"user_id":owner,"poll_id":format!("{id}.p1"),
+            "poll_time":now,"decision":"ready","reason":"Fixture observed readiness",
+            "evaluation":{"poll_count":0,"worker_claim":{"worker_id":worker,"fencing_token":fence}},
+        })
+    };
+    assert!(call(
+        "timer.poll.commit",
+        result(timer, "replacement-worker", successor_fence, 1),
+        "replacement-result",
+    )
+    .is_err());
     let timer = query("timer.get", json!({"timer_id":timer,"user_id":1}));
     assert_eq!(timer["poll_count"], 0);
     assert_eq!(timer["status"], "active");
@@ -163,6 +176,132 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
         query("worker_job.get", json!({"user_id":1,"task_id":job_id}))["replayCursor"],
         1
     );
+
+    let timer = "result";
+    seed(
+        "timer.create",
+        json!({
+            "timer_id":timer,"user_id":1,"conv_id":"timer-conversation",
+            "check_instruction":"Evaluate once","continuation_message":"Fixture continuation",
+            "created_at":now,"updated_at":now,"max_polls":1,
+        }),
+        "result-timer",
+    );
+    let job_id = "timer-poll:1:0:result";
+    call(
+        "worker_job.enqueue",
+        json!({
+            "task_id":job_id,"task_kind":"timer-poll","user_id":1,"now_ms":now_ms,
+            "idempotency_key":job_id,"payload":{"timerId":timer,"pollCount":0},
+        }),
+        "result-job",
+    )
+    .unwrap();
+    let lease = call(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"worker_id":"before-result-worker","now_ms":now_ms,"task_kinds":["timer-poll"],
+        }),
+        "unadmitted-result-lease",
+    )
+    .unwrap();
+    let prior_fence = lease["fencingToken"].as_u64().unwrap();
+    let released = call(
+        "worker_job.defer",
+        json!({
+            "task_id":job_id,"worker_id":"before-result-worker","fencing_token":prior_fence,
+            "now_ms":now_ms,"available_at_ms":now_ms,"replay_cursor":0,"observed_cancel_sequence":0,
+        }),
+        "unadmitted-result-handoff",
+    )
+    .unwrap();
+    assert_eq!(released["ok"], true);
+    let lease = call(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"worker_id":"result-worker","now_ms":now_ms,"task_kinds":["timer-poll"],
+        }),
+        "result-lease",
+    )
+    .unwrap();
+    let fence = lease["fencingToken"].as_u64().unwrap();
+    assert!(fence > prior_fence);
+    assert!(call(
+        "worker_job.heartbeat",
+        json!({
+            "task_id":job_id,"worker_id":"result-worker","fencing_token":fence,
+            "now_ms":now_ms,"replay_cursor":fence,
+        }),
+        "fabricated-admission"
+    )
+    .is_err());
+    assert!(call(
+        "worker_job.complete",
+        json!({
+            "task_id":job_id,"worker_id":"result-worker","fencing_token":fence,
+            "now_ms":now_ms,"terminal_status":"succeeded",
+        }),
+        "unfenced-completion"
+    )
+    .is_err());
+    let output = result(timer, "result-worker", fence, 1);
+    assert!(call("timer.poll.commit", output.clone(), "before-admission").is_err());
+    assert_eq!(
+        query("timer.get", json!({"timer_id":timer,"user_id":1}))["poll_count"],
+        0
+    );
+    assert_eq!(
+        query("timer.poll.log", json!({"timer_id":timer,"user_id":1})),
+        json!([])
+    );
+    let admitted = call(
+        "timer.update",
+        update(timer, 1, 0, "result-worker", fence),
+        "result-admit",
+    )
+    .unwrap();
+    assert_eq!(admitted["outcome"], "admitted");
+    assert!(call(
+        "timer.poll.commit",
+        result(timer, "result-worker", fence, 2),
+        "foreign-result"
+    )
+    .is_err());
+    let mut legacy = output.clone();
+    legacy.as_object_mut().unwrap().remove("evaluation");
+    assert!(call("timer.poll.commit", legacy, "unfenced-poll").is_err());
+    let ids = ["result-primary", "result-concurrent"];
+    let results = thread::scope(|scope| {
+        let first = scope.spawn(|| call("timer.poll.commit", output.clone(), ids[0]));
+        let second = scope.spawn(|| call("timer.poll.commit", output.clone(), ids[1]));
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    assert_eq!(
+        results.iter().filter(|result| result.is_ok()).count(),
+        1,
+        "{results:?}"
+    );
+    let (winner, transcript) = results
+        .into_iter()
+        .enumerate()
+        .find_map(|(index, result)| result.ok().map(|value| (ids[index], value)))
+        .unwrap();
+    assert_eq!(transcript["advanced"], true);
+    assert_eq!(
+        call("timer.poll.commit", output.clone(), winner).unwrap(),
+        transcript
+    );
+    assert!(call("timer.poll.commit", output, "duplicate-result").is_err());
+    let job = query("worker_job.get", json!({"task_id":job_id,"user_id":1}));
+    assert_eq!(job["status"], "succeeded");
+    assert_eq!(job["resultRef"], "result.p1");
+    assert_eq!(job["replayCursor"], fence);
+    let timer_state = query("timer.get", json!({"timer_id":timer,"user_id":1}));
+    assert_eq!(timer_state["poll_count"], 1);
+    assert_eq!(timer_state["last_poll_decision"], "ready");
+    let polls = query("timer.poll.log", json!({"timer_id":timer,"user_id":1}));
+    assert_eq!(polls.as_array().unwrap().len(), 1);
+    assert_eq!(polls[0]["id"], transcript["id"]);
 }
 
 #[test]

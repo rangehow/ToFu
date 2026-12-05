@@ -197,9 +197,9 @@ revokes the old job; its worker observes lost authority and stops. Clock retirem
 needs no external effect cleanup: its only effect is the atomic admission of
 separately owned run jobs under the same definition lock or native OCC dependency.
 
-The handler's explicit registration proves its own storage/cancellation contract;
-production composition remains disabled pending operational run adapters. It does not implement another queue,
-model loop, scheduler scan or background timer.
+The resident registers clock, event and run handlers against the selected
+storage authority. Each supported action enters through the run worker and
+uses the existing worker queue and its action owner's execution boundary.
 
 ## Actual task-start events
 

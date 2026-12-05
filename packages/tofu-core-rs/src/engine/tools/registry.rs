@@ -501,7 +501,9 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "cwd": {"type": "string", "description": "Project-relative directory or a directory address (tofu://workspace/) with execution approved on its paired Linux node."},
+                "cwd": {"type": "string", "description": "Project-relative directory, or a tofu://workspace/ directory address. With workspace, this is an optional relative path in that workspace; use a binding alias when needed."},
+                "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on its paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
+                "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains the registered workspace node must report before starting the command, for example cargo."},
                 "services": {"type": "object", "description": "Map shell environment names to tofu://service addresses approved for the command's Home or paired workspace node. Use the resulting host:port variables in the command.", "additionalProperties": {"type": "string"}},
                 "timeout_seconds": {"type": "number"}
             },

@@ -721,7 +721,7 @@ impl ProductionToolPort {
                     let (output, is_error) = search::tool_grep_search(&self.workspace, &args);
                     ToolRun::Finished { output, is_error }
                 }
-                "run_command" if args["cwd"].as_str().is_some_and(|path| {
+                "run_command" if args.get("workspace").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
                 }) => self.run_registered_workspace_command(&args, cancel),
                 "run_command" => {
@@ -1328,31 +1328,59 @@ mod tests {
             id: "work".into(), name: "run_command".into(),
             arguments: json!({"cwd":cwd,"command":"pwd","timeout_seconds":15,"services":{"DB_ADDR":"tofu://service/db"}}).to_string(),
         };
+        let named = ToolCall {
+            id: "named".into(), name: "run_command".into(),
+            arguments: json!({
+                "workspace":"Shared Reports","cwd":"files/subdir","runtimes":["git"],
+                "command":"pwd","timeout_seconds":15,"services":{"DB_ADDR":"tofu://service/db"}
+            }).to_string(),
+        };
         let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
         let cancel = CancelToken::new();
         assert!(matches!(port.run(&call, &cancel), ToolRun::RefusedBeforeEntry { .. }));
         port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
 
         let peer = thread::spawn(move || {
-            let (mut stream, _) = relay.accept().unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut header = [0; 10];
-            stream.read_exact(&mut header).unwrap();
-            assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
-            let mut data = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
-            stream.read_exact(&mut data).unwrap();
-            assert_eq!(data[0], WORKSPACE_EXEC_FRAME);
-            let request: WorkspaceExecRequest = serde_json::from_slice(&data[1..]).unwrap();
-            assert_eq!(request.uri, cwd);
-            assert_eq!(request.command, "pwd");
-            assert_eq!(request.timeout_seconds, Some(15.0));
-            assert_eq!(serde_json::to_value(request.services).unwrap(), json!({"DB_ADDR":"db"}));
-            stream.write_all(br#"{"state":"finished","node":"paired","output":{"stdout":"/srv/project/subdir\n","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false}}"#).unwrap();
+            for address in [Some(cwd), None] {
+                let (mut stream, _) = relay.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0; 10];
+                stream.read_exact(&mut header).unwrap();
+                assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+                let mut data = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+                stream.read_exact(&mut data).unwrap();
+                assert_eq!(data[0], WORKSPACE_EXEC_FRAME);
+                let request: WorkspaceExecRequest = serde_json::from_slice(&data[1..]).unwrap();
+                if let Some(address) = address {
+                    assert_eq!(request.uri, address);
+                    assert!(request.selection.is_none() && request.runtimes.is_empty());
+                } else {
+                    assert!(request.uri.is_empty());
+                    let selection = request.selection.unwrap();
+                    assert_eq!(selection.workspace, "Shared Reports");
+                    assert_eq!(selection.path.as_deref(), Some("files/subdir"));
+                    assert!(request.runtimes.contains("git"));
+                }
+                assert_eq!(request.command, "pwd");
+                assert_eq!(request.timeout_seconds, Some(15.0));
+                assert_eq!(serde_json::to_value(request.services).unwrap(), json!({"DB_ADDR":"db"}));
+                stream.write_all(br#"{"state":"finished","node":"paired","output":{"stdout":"/srv/project/subdir\n","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false}}"#).unwrap();
+            }
         });
-        assert!(matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }
-            if output.starts_with("$ pwd\nNode: paired\n")
-                && output.contains("/srv/project/subdir") && output.ends_with("[exit code: 0]")));
+        for call in [call, named] {
+            assert!(matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }
+                if output.starts_with("$ pwd\nNode: paired\n")
+                    && output.contains("/srv/project/subdir") && output.ends_with("[exit code: 0]")));
+        }
         peer.join().unwrap();
+        for arguments in [
+            json!({"workspace":{},"command":"touch wrong-node"}),
+            json!({"runtimes":["git"],"command":"touch wrong-node"}),
+        ] {
+            let call = ToolCall { id: "invalid".into(), name: "run_command".into(), arguments: arguments.to_string() };
+            assert!(matches!(port.run(&call, &cancel), ToolRun::RefusedBeforeEntry { .. }));
+        }
+        assert!(!root.join("wrong-node").exists());
         fs::remove_dir_all(root).unwrap();
     }
 

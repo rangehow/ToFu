@@ -738,7 +738,49 @@ fn read_bounded_line(
     Ok(Some(line))
 }
 
-#[cfg(unix)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminate_group(child: &mut Child) {
+    let pid = child.id();
+    // Keep the leader unreaped until the last group signal so the OS cannot
+    // recycle the process group identity while descendants still own the pipes.
+    if child_exited_without_reaping(pid)
+        .is_err_and(|error| error.raw_os_error() == Some(libc::ECHILD))
+    {
+        return;
+    }
+    // SAFETY: the caller exclusively owns the child and its unreaped PID.
+    unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+    for _ in 0..(TERMINATE_GRACE.as_millis() / TERMINATE_POLL.as_millis()) {
+        match child_exited_without_reaping(pid) {
+            Ok(true) => break,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return,
+            _ => std::thread::sleep(TERMINATE_POLL),
+        }
+    }
+    // SAFETY: the leader's PID is still reserved by the owned Child.
+    unsafe { libc::kill(-(pid as i32), libc::SIGKILL) };
+    let _ = child.wait();
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn child_exited_without_reaping(pid: u32) -> std::io::Result<bool> {
+    // SAFETY: waitid writes into initialized storage and WNOWAIT retains the exit record.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(info.si_signo != 0)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn terminate_group(child: &mut Child) {
     let pid = child.id() as i32;
     unsafe {

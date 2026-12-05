@@ -891,6 +891,23 @@ workspaces supply the canonical URI for each binding and use the primary
 binding, or the sole binding, for the default chat action. Searching for
 another exact binding URI passes that binding to chat.
 
+**Problem.** Adding a public web resource from its address used to require
+a chat turn even when the catalog already had the address and could open a review.
+
+**Decision.** Administrators can paste a public HTTP(S) address into the
+catalog search. A new origin offers a site review. An address with a path
+also offers an exact-page review. Each action opens the existing owner
+approval for the displayed address, the paired-network audience, and
+current and future providers that delegate public web access. Typing only
+filters the catalog. The server validates the review and the owner confirms
+it. An existing exact page or covering site appears in the search results.
+Open in Chat on the covering site passes the searched page to the normal
+composer. New drafts use the same approval records as chat.
+
+**Alternatives considered.** Routing every pasted URL through the model
+would repeat an exact selection the user already made. Treating a page
+URL as a site share without asking would expand the scope of that selection.
+
 The same catalog includes recent paired-node directory and named service
 declarations in `resource_center.discovered`. These are displayed as
 discovered until the owner approves access. Other offers for an approved

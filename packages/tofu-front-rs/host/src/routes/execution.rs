@@ -281,6 +281,21 @@ pub trait TaskExecutionPort: Send + Sync {
         DurableJobAvailability::Unsupported
     }
 
+    fn integration_worker_available(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn update_project_integration_refs(
+        &self,
+        _owner: i64,
+        _project: &std::path::Path,
+        _action: tofu_project::git_lanes_engine::IntegrationRefAction,
+    ) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
+            "integration_execution_unavailable", "Integration unavailable",
+            "The native Git verification service is unavailable."))
+    }
+
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
         _billing: Option<&CompactionBilling>,

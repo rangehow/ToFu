@@ -1,13 +1,13 @@
 //! The provider's per-binding high-water mark. It is written before touching
 //! user files and never expires while the registered provider identity exists.
 
-use super::{FileMutation, MutationReceipt, MutationTicket, RemoteMutation};
+use super::{FileMutation, MutationReceipt, MutationTicket, RemoteMutation, RemoteUpload};
 use crate::workspace_execution::{CommandOutput, WorkspaceExecResult};
 use rustix::fs::{flock, open, openat, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
-    io::{self, BufReader, Write},
+    io::{self, BufReader, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::Path,
 };
@@ -135,21 +135,33 @@ pub fn apply_remote_mutation(
     request: &RemoteMutation,
     operation: FileMutation,
 ) -> io::Result<MutationReceipt> {
-    update(
-        directory,
-        &request.ticket,
-        MutationReceipt::Unknown,
-        Some(|| {
-            Ok(
-                match crate::migration::mutate_file(root, &request.relative, operation) {
-                    Ok(summary) => MutationReceipt::Applied { summary },
-                    Err(error) => MutationReceipt::Refused {
-                        detail: error.to_string(),
-                    },
-                },
-            )
-        }),
-    )
+    apply_file_effect(directory, &request.ticket, || {
+        crate::migration::mutate_file(root, &request.relative, operation)
+    })
+}
+
+pub fn apply_remote_upload(
+    directory: &Path,
+    root: &Path,
+    request: RemoteUpload,
+    input: impl Read,
+) -> io::Result<MutationReceipt> {
+    apply_file_effect(directory, &request.mutation.ticket, || {
+        crate::migration::upload_file(root, &request.mutation.relative, request.file, input)
+    })
+}
+
+fn apply_file_effect(
+    directory: &Path,
+    ticket: &MutationTicket,
+    apply: impl FnOnce() -> io::Result<String>,
+) -> io::Result<MutationReceipt> {
+    update(directory, ticket, MutationReceipt::Unknown, Some(|| {
+        Ok(match apply() {
+            Ok(summary) => MutationReceipt::Applied { summary },
+            Err(error) => MutationReceipt::Refused { detail: error.to_string() },
+        })
+    }))
 }
 
 /// Wait for an entered attempt or atomically fence a request not yet received.
@@ -180,7 +192,8 @@ fn machine_boot() -> io::Result<String> {
 pub fn execute_remote_command(
     directory: &Path,
     ticket: &MutationTicket,
-    execute: impl FnOnce() -> io::Result<Result<CommandOutput, String>>,
+    stop_receipts: bool,
+    execute: impl FnOnce() -> io::Result<Result<Option<CommandOutput>, String>>,
 ) -> io::Result<WorkspaceExecResult> {
     let entering = MutationReceipt::CommandRunning {
         boot: machine_boot()?,
@@ -192,12 +205,16 @@ pub fn execute_remote_command(
         entering,
         Some(|| {
             Ok(match execute()? {
-                Ok(result) => {
+                Ok(Some(result)) => {
+                    let cancelled = result.cancelled;
                     output = Some(result);
-                    MutationReceipt::Applied {
-                        summary: "The command supervisor settled.".into(),
+                    if stop_receipts && cancelled {
+                        MutationReceipt::CommandFinished { cancelled }
+                    } else {
+                        MutationReceipt::Applied { summary: "The command supervisor settled.".into() }
                     }
                 }
+                Ok(None) => MutationReceipt::NotStarted,
                 Err(detail) => MutationReceipt::Refused { detail },
             })
         }),
@@ -293,6 +310,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_cancelled_command_has_a_durable_terminal_receipt_without_output() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("receipts");
+        let ticket = MutationTicket { stream: "c".repeat(32), sequence: 1 };
+        let result = execute_remote_command(&directory, &ticket, true, || {
+            Ok(Ok(Some(CommandOutput {
+                stdout: "temporary output".into(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: false,
+                cancelled: true,
+                truncated: false,
+                error: None,
+            })))
+        }).unwrap();
+        assert_eq!(result.receipt, MutationReceipt::CommandFinished { cancelled: true });
+        assert!(result.output.is_some());
+        let replay = execute_remote_command(&directory, &ticket, true, || unreachable!()).unwrap();
+        assert_eq!(replay.receipt, result.receipt);
+        assert!(replay.output.is_none());
+        assert_eq!(seal_remote_mutation(&directory, &ticket).unwrap(), result.receipt);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn an_unsettled_command_cannot_be_sealed_on_the_same_machine_boot() {
         let scratch = tempfile::tempdir().unwrap();
         let directory = scratch.path().join("receipts");
@@ -300,7 +342,7 @@ mod tests {
             stream: "2".repeat(32),
             sequence: 1,
         };
-        let result = execute_remote_command(&directory, &ticket, || {
+        let result = execute_remote_command(&directory, &ticket, true, || {
             Err(io::Error::other("The supervisor receipt went missing."))
         });
         assert!(result.is_err());
@@ -309,7 +351,7 @@ mod tests {
             .may_still_change_files());
         ticket.sequence += 1;
         assert!(
-            execute_remote_command(&directory, &ticket, || unreachable!())
+            execute_remote_command(&directory, &ticket, true, || unreachable!())
                 .unwrap()
                 .receipt
                 .may_still_change_files()

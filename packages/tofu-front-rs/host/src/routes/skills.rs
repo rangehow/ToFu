@@ -23,7 +23,8 @@
 use crate::auth::AuthContext;
 use crate::routes::memory::{
     coerce_str_list, has_pending_legacy_migration, has_pending_server_legacy_migration,
-    parse_frontmatter, py_title_case, value_as_py_str, which_binary, FrontmatterOutcome,
+    memory_fs_mutex, parse_frontmatter, py_title_case, value_as_py_str, which_binary,
+    FrontmatterOutcome,
 };
 use crate::routes::multipart::{multipart_boundary, parse_multipart, parse_zip_directory};
 use crate::routes::{
@@ -278,7 +279,7 @@ fn decode_proxy_path_arg(query: Option<&str>, name: &str) -> Option<String> {
     }
 }
 
-fn owner_global_skills_dir(data_dir: &Path, owner_user_id: i64) -> PathBuf {
+pub(super) fn owner_global_skills_dir(data_dir: &Path, owner_user_id: i64) -> PathBuf {
     data_dir
         .join("skills")
         .join("users")
@@ -569,6 +570,32 @@ fn read_skill_package_record(
     skill_id: &str,
     owner_user_id: i64,
 ) -> SkillReadOutcome {
+    read_skill_package_record_with_metadata(
+        data_dir,
+        skill_md,
+        scope,
+        package_dir,
+        skill_id,
+        owner_user_id,
+        SkillMetadataRead::Standard,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillMetadataRead {
+    Standard,
+    MemoryToggle,
+}
+
+fn read_skill_package_record_with_metadata(
+    data_dir: &Path,
+    skill_md: &Path,
+    scope: &str,
+    package_dir: &Path,
+    skill_id: &str,
+    owner_user_id: i64,
+    metadata: SkillMetadataRead,
+) -> SkillReadOutcome {
     let Ok(link_meta) = fs::symlink_metadata(skill_md) else {
         return SkillReadOutcome::Skip;
     };
@@ -578,9 +605,15 @@ fn read_skill_package_record(
     let Ok(text) = fs::read_to_string(skill_md) else {
         return SkillReadOutcome::Skip;
     };
-    let (meta, body) = match parse_frontmatter(&text) {
-        FrontmatterOutcome::Parsed(m, b) => (m, b),
-        FrontmatterOutcome::NeedsYamlFallback => return SkillReadOutcome::Fallback,
+    let (mut meta, body) = match metadata {
+        SkillMetadataRead::Standard => match parse_frontmatter(&text) {
+            FrontmatterOutcome::Parsed(m, b) => (m, b),
+            FrontmatterOutcome::NeedsYamlFallback => return SkillReadOutcome::Fallback,
+        },
+        SkillMetadataRead::MemoryToggle => {
+            let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
+            (meta.into_iter().collect(), body)
+        }
     };
 
     // If `agents/openai.yaml` sidecar exists and `allow_implicit_invocation` is not explicit,
@@ -589,7 +622,18 @@ fn read_skill_package_record(
         let sidecar = package_dir.join("agents").join("openai.yaml");
         if let Ok(m) = fs::symlink_metadata(&sidecar) {
             if m.is_file() && !m.file_type().is_symlink() {
-                return SkillReadOutcome::Fallback;
+                if metadata == SkillMetadataRead::Standard {
+                    return SkillReadOutcome::Fallback;
+                }
+                if m.len() > SKILL_MD_MAX_BYTES {
+                    return SkillReadOutcome::Skip;
+                }
+                let Ok(raw) = fs::read_to_string(&sidecar) else {
+                    return SkillReadOutcome::Skip;
+                };
+                if let Some(policy) = tofu_memory::frontmatter::parse_openai_yaml_policy(&raw) {
+                    meta.insert("allow_implicit_invocation".to_owned(), Value::Bool(policy));
+                }
             }
         }
     }
@@ -1052,7 +1096,6 @@ fn py_truthy(val: &Value) -> bool {
 
 fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
     let suffix = crate::routes::random_hex(8).unwrap_or_else(|_| "0".to_owned());
     let tmp = parent.join(format!(
         ".{}.tmp.{suffix}",
@@ -1061,6 +1104,169 @@ fn write_text_atomic(path: &Path, content: &str) -> std::io::Result<()> {
     fs::write(&tmp, content.as_bytes())?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+pub(super) enum SkillToggleError {
+    NotFound,
+    Unavailable,
+    Io(std::io::Error),
+}
+
+fn check_skill_instruction_file(filepath: &Path) -> Result<(), SkillToggleError> {
+    let meta = fs::symlink_metadata(filepath).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SkillToggleError::NotFound
+        } else {
+            SkillToggleError::Io(error)
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(SkillToggleError::NotFound);
+    }
+    if meta.len() > SKILL_MD_MAX_BYTES {
+        return Err(SkillToggleError::Unavailable);
+    }
+    Ok(())
+}
+
+pub(super) fn toggle_memory_skill_package(
+    data_dir: &Path,
+    project_path: &Path,
+    package_dir: &Path,
+    scope: &str,
+    skill_id: &str,
+    owner_user_id: i64,
+    requested_enabled: Option<bool>,
+) -> Result<Value, SkillToggleError> {
+    let meta = fs::symlink_metadata(package_dir).map_err(|_| SkillToggleError::NotFound)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(SkillToggleError::NotFound);
+    }
+    let package_dir = fs::canonicalize(package_dir).map_err(|_| SkillToggleError::NotFound)?;
+    let visible = if scope == "global" {
+        let root = fs::canonicalize(data_dir).map_err(|_| SkillToggleError::NotFound)?;
+        package_dir == owner_global_skills_dir(&root, owner_user_id).join(skill_id)
+            || (owner_user_id == PERSONAL_USER_ID
+                && package_dir == server_global_skills_dir(&root).join(skill_id))
+    } else {
+        let root = fs::canonicalize(project_path).map_err(|_| SkillToggleError::NotFound)?;
+        let skill_root = fs::canonicalize(root.join(".tofu").join("skills"))
+            .map_err(|_| SkillToggleError::NotFound)?;
+        skill_root.starts_with(&root) && package_dir == skill_root.join(skill_id)
+    };
+    if !visible {
+        return Err(SkillToggleError::NotFound);
+    }
+    let filepath = package_dir.join("SKILL.md");
+    check_skill_instruction_file(&filepath)?;
+    let SkillReadOutcome::Ok(skill) = read_skill_package_record_with_metadata(
+        data_dir,
+        &filepath,
+        scope,
+        &package_dir,
+        skill_id,
+        owner_user_id,
+        SkillMetadataRead::MemoryToggle,
+    ) else {
+        return Err(SkillToggleError::Unavailable);
+    };
+    toggle_skill_record(
+        data_dir,
+        &skill,
+        owner_user_id,
+        requested_enabled,
+        SkillMetadataRead::MemoryToggle,
+    )
+}
+
+fn toggle_skill_record(
+    data_dir: &Path,
+    skill: &Map<String, Value>,
+    owner_user_id: i64,
+    requested_enabled: Option<bool>,
+    metadata: SkillMetadataRead,
+) -> Result<Value, SkillToggleError> {
+    let current_enabled = skill.get("enabled").map(py_truthy).unwrap_or(true);
+    let next_enabled = requested_enabled.unwrap_or(!current_enabled);
+    let filepath_str = skill.get("filepath").and_then(Value::as_str).unwrap_or("");
+    let pkg_dir_str = skill
+        .get("package_dir")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let scope = skill
+        .get("scope")
+        .and_then(Value::as_str)
+        .unwrap_or("project");
+    let filepath = Path::new(filepath_str);
+    check_skill_instruction_file(filepath)?;
+    let text = fs::read_to_string(filepath).map_err(SkillToggleError::Io)?;
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
+    if lines.is_empty() && !text.is_empty() {
+        lines.push(text.clone());
+    }
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return Err(SkillToggleError::Unavailable);
+    }
+    let closing = lines
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| {
+            line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t')
+        })
+        .map(|(i, _)| i);
+    let Some(closing_idx) = closing else {
+        return Err(SkillToggleError::Unavailable);
+    };
+    let enabled_lines: Vec<usize> = lines[1..closing_idx]
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, line)| {
+            if !line.starts_with(' ')
+                && !line.starts_with('\t')
+                && line.split_once(':').map(|(k, _)| k.trim()) == Some("enabled")
+            {
+                Some(offset + 1)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if enabled_lines.len() > 1 {
+        return Err(SkillToggleError::Unavailable);
+    }
+    let newline = if lines[0].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let rendered = format!(
+        "enabled: {}{newline}",
+        if next_enabled { "true" } else { "false" }
+    );
+    if let Some(&idx) = enabled_lines.first() {
+        lines[idx] = rendered;
+    } else {
+        lines.insert(closing_idx, rendered);
+    }
+    let rendered_text = lines.concat();
+    if rendered_text != text {
+        write_text_atomic(filepath, &rendered_text).map_err(SkillToggleError::Io)?;
+    }
+    let SkillReadOutcome::Ok(mut updated) = read_skill_package_record_with_metadata(
+        data_dir,
+        filepath,
+        scope,
+        Path::new(pkg_dir_str),
+        skill.get("id").and_then(Value::as_str).ok_or(SkillToggleError::Unavailable)?,
+        owner_user_id,
+        metadata,
+    ) else {
+        return Err(SkillToggleError::Unavailable);
+    };
+    updated.remove("filepath");
+    updated.remove("package_dir");
+    Ok(sort_json_value(&Value::Object(updated)))
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
@@ -1643,6 +1849,7 @@ async fn handle_toggle(
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
+        let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         let Some(found) = find_skill(
             &data_dir,
             &sid,
@@ -1655,92 +1862,16 @@ async fn handle_toggle(
         let Some(skill) = found else {
             return Outcome::NotFound;
         };
-        let current_enabled = skill.get("enabled").map(py_truthy).unwrap_or(true);
-        let next_enabled = requested_enabled.unwrap_or(!current_enabled);
-        let filepath_str = skill.get("filepath").and_then(Value::as_str).unwrap_or("");
-        let pkg_dir_str = skill
-            .get("package_dir")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let scope = skill
-            .get("scope")
-            .and_then(Value::as_str)
-            .unwrap_or("project");
-        let filepath = Path::new(filepath_str);
-        let Ok(meta) = fs::metadata(filepath) else {
-            return Outcome::Fallback;
-        };
-        if meta.len() > SKILL_MD_MAX_BYTES {
-            return Outcome::Fallback;
-        }
-        let Ok(text) = fs::read_to_string(filepath) else {
-            return Outcome::Fallback;
-        };
-        let mut lines: Vec<String> = text.split_inclusive('\n').map(str::to_owned).collect();
-        if lines.is_empty() && !text.is_empty() {
-            lines.push(text.clone());
-        }
-        if lines.is_empty() || lines[0].trim() != "---" {
-            return Outcome::Fallback;
-        }
-        let closing = lines
-            .iter()
-            .enumerate()
-            .skip(1)
-            .find(|(_, line)| {
-                line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t')
-            })
-            .map(|(i, _)| i);
-        let Some(closing_idx) = closing else {
-            return Outcome::Fallback;
-        };
-        let enabled_lines: Vec<usize> = lines[1..closing_idx]
-            .iter()
-            .enumerate()
-            .filter_map(|(offset, line)| {
-                if !line.starts_with(' ')
-                    && !line.starts_with('\t')
-                    && line.split_once(':').map(|(k, _)| k.trim()) == Some("enabled")
-                {
-                    Some(offset + 1)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if enabled_lines.len() > 1 {
-            return Outcome::Fallback;
-        }
-        let newline = if lines[0].ends_with("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
-        let rendered = format!(
-            "enabled: {}{newline}",
-            if next_enabled { "true" } else { "false" }
-        );
-        if let Some(&idx) = enabled_lines.first() {
-            lines[idx] = rendered;
-        } else {
-            lines.insert(closing_idx, rendered);
-        }
-        if write_text_atomic(filepath, &lines.concat()).is_err() {
-            return Outcome::Fallback;
-        }
-        let SkillReadOutcome::Ok(mut updated) = read_skill_package_record(
+        match toggle_skill_record(
             &data_dir,
-            filepath,
-            scope,
-            Path::new(pkg_dir_str),
-            &sid,
+            &skill,
             owner_user_id,
-        ) else {
-            return Outcome::Fallback;
-        };
-        updated.remove("filepath");
-        updated.remove("package_dir");
-        Outcome::Ok(sort_json_value(&Value::Object(updated)))
+            requested_enabled,
+            SkillMetadataRead::Standard,
+        ) {
+            Ok(updated) => Outcome::Ok(updated),
+            Err(_) => Outcome::Fallback,
+        }
     })
     .await
     .ok()?;

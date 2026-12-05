@@ -19,6 +19,9 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+#[path = "support/project_integration_status.rs"]
+mod project_integration_status;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};
@@ -3369,6 +3372,7 @@ fn seed_orchestration_role_model_route(
     config: &Path,
     provider_url: &str,
 ) {
+    fs::create_dir_all(config).unwrap();
     let fernet_key = URL_SAFE.encode([0x67u8; 32]).into_bytes();
     fs::write(config.join(".secret_encryption.key"), &fernet_key).unwrap();
     let secret_reference = "sec-orch-route";
@@ -7168,9 +7172,14 @@ fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usag
         sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
-    seed_orchestration_role_model_route(&client, &root, &provider.base_url());
-
     let server = ComposedHttp::start(&root, &storage);
+    // The composed HTTP server resolves secret-key material from the
+    // configured `data_dir/config` directory; seed the route there too.
+    seed_orchestration_role_model_route(
+        &client,
+        &root.join("data").join("config"),
+        &provider.base_url(),
+    );
     let definition = json!({
         "name":"Summarize a draft",
         "nodes":[

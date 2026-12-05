@@ -194,8 +194,13 @@ impl DesktopCommands {
 
     #[cfg(unix)]
     fn workspace_feature_available(&self, binding: &CommandBinding, command: &str) -> bool {
-        tofu_resource_fabric::native_workspace::feature_for_command(command)
-            .is_some_and(|feature| {
+        use tofu_resource_fabric::network::public_page::{STREAM_COMMAND, STREAM_FEATURE};
+        let feature = if command == STREAM_COMMAND {
+            Some(STREAM_FEATURE)
+        } else {
+            tofu_resource_fabric::native_workspace::feature_for_command(command)
+        };
+        feature.is_some_and(|feature| {
                 self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
                     .as_u64()
                     .is_some_and(|version| version >= 1)
@@ -230,6 +235,13 @@ impl DesktopCommands {
             ttl,
         )
         .await
+    }
+
+    pub(super) fn public_web_stream_available(&self, binding: &CommandBinding) -> bool {
+        #[cfg(unix)]
+        return self.workspace_feature_available(binding, tofu_resource_fabric::network::public_page::STREAM_COMMAND);
+        #[cfg(not(unix))]
+        { let _ = binding; false }
     }
 
     pub(super) fn public_web_scope_available(
@@ -278,7 +290,11 @@ impl DesktopCommands {
     }
 
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
-        let completion_owned = command.cmd_type == tofu_resource_fabric::native_workspace::EXECUTE;
+        let completion_owned = matches!(command.cmd_type.as_str(),
+            tofu_resource_fabric::native_workspace::EXECUTE
+                | tofu_resource_fabric::native_workspace::UPLOAD_FILE
+                | tofu_resource_fabric::network::public_page::STREAM_COMMAND
+        );
         let deadline = Instant::now() + ttl;
         let id = command.cmd_id.clone();
         self.engine.enqueue_command(command).ok()?;

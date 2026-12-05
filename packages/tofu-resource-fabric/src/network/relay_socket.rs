@@ -1,9 +1,9 @@
 //! Framing for the private Home resource connection.
 
-use super::public_page::{PublicPage, PublicPageReply, MAX_REPLY_BYTES};
+use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, MAX_REPLY_BYTES};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
-use crate::workspace_mutation::WorkspaceMutationRequest;
+use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Read, Write};
 use std::net::Shutdown;
@@ -14,6 +14,9 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const WORKSPACE_EXEC_FRAME: u8 = 0;
+pub const WORKSPACE_EXEC_STOP: u8 = 1;
+pub const PUBLIC_STREAM_FRAME: u8 = 2;
+pub const WORKSPACE_UPLOAD_FRAME: u8 = 3;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -47,6 +50,57 @@ pub fn request(
         return Err(io::ErrorKind::InvalidData.into());
     }
     serde_json::from_slice(&reply).map_err(io::Error::other)
+}
+
+/// Request complete page bytes. A frame of length zero is written only after
+/// the Home has received the serving node's terminal receipt.
+pub fn request_public_stream(
+    mut stream: UnixStream, owner: u64, page: &PublicPage,
+) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
+    let mut request = vec![PUBLIC_STREAM_FRAME];
+    request.extend_from_slice(page.target().as_bytes());
+    send(&mut stream, owner, &request)?;
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
+    match status[0] {
+        0 => Ok(None),
+        1 => {
+            let mut body = PublicStream { stream, remaining: 0, finished: false };
+            let head = PublicPageHead::read(&mut body)?;
+            Ok(Some((head, body)))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+pub struct PublicStream {
+    stream: UnixStream,
+    remaining: u32,
+    finished: bool,
+}
+
+impl Read for PublicStream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if self.finished || buffer.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut length = [0; 4];
+            self.stream.read_exact(&mut length)?;
+            self.remaining = u32::from_be_bytes(length);
+            if self.remaining == 0 {
+                self.finished = true;
+                return Ok(0);
+            }
+        }
+        let limit = (self.remaining as usize).min(buffer.len());
+        let count = self.stream.read(&mut buffer[..limit])?;
+        if count == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.remaining -= count as u32;
+        Ok(count)
+    }
 }
 
 pub fn request_workspace_file(
@@ -83,9 +137,21 @@ pub fn request_workspace_exec(
     owner: u64,
     request: &WorkspaceExecRequest,
 ) -> io::Result<WorkspaceExecReply> {
+    send_workspace_exec(&mut stream, owner, request)?;
+    receive_workspace_exec(stream)
+}
+
+pub fn send_workspace_exec(
+    stream: &mut UnixStream,
+    owner: u64,
+    request: &WorkspaceExecRequest,
+) -> io::Result<()> {
     let mut payload = vec![WORKSPACE_EXEC_FRAME];
     serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
-    send(&mut stream, owner, &payload)?;
+    send(stream, owner, &payload)
+}
+
+pub fn receive_workspace_exec(stream: UnixStream) -> io::Result<WorkspaceExecReply> {
     // The provider's own process deadline governs command completion.
     stream.set_read_timeout(None)?;
     let mut reply = Vec::new();
@@ -110,6 +176,23 @@ pub fn request_workspace_mutation(
     body.flush()?;
     drop(body);
     stream.shutdown(Shutdown::Write)?;
+    receive_mutation(&mut stream)
+}
+
+pub fn upload_workspace_file(
+    mut stream: UnixStream, owner: u64, request: &WorkspaceUploadRequest, mut bytes: impl Read,
+) -> io::Result<Result<String, String>> {
+    let mut head = vec![WORKSPACE_UPLOAD_FRAME];
+    serde_json::to_writer(&mut head, request).map_err(io::Error::other)?;
+    send(&mut stream, owner, &head)?;
+    // A refusal may arrive before Home consumes the body. Read its receipt
+    // even if the socket closed while bytes were being written.
+    let _ = io::copy(&mut bytes, &mut stream);
+    let _ = stream.shutdown(Shutdown::Write);
+    receive_mutation(&mut stream)
+}
+
+fn receive_mutation(stream: &mut UnixStream) -> io::Result<Result<String, String>> {
     let mut status = [0];
     stream.read_exact(&mut status)?;
     let mut message = String::new();

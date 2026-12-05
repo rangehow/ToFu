@@ -135,7 +135,7 @@ pub fn project_boot_snapshot(
     } else {
         let err_text = py_str_val(readiness.get("error").unwrap_or(&Value::Null));
         Value::String(format!(
-            "{err_text}; inspect serverctl status for recovery or restart instructions"
+            "{err_text}; inspect `tofu ctl status` for recovery or restart instructions"
         ))
     };
     let phases_existing = snapshot

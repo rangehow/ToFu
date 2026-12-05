@@ -29,6 +29,7 @@ struct Wave8MockStore {
     model_routing_doc: Mutex<Option<Value>>,
     artifacts: Mutex<HashMap<(i64, String), Value>>,
     oauth_tokens: Mutex<HashMap<(i64, String), Value>>,
+    paper_library: Mutex<HashMap<(i64, String), Value>>,
 }
 
 impl Wave8MockStore {
@@ -145,6 +146,27 @@ impl ApiStoragePort for Wave8MockStore {
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
+            "paper.library.get" => {
+                let id = payload["id"].as_str().expect("paper library ID");
+                let key = ("paper-library-fixture".to_owned(), format!("{owner}:{id}"));
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(Value::Null, |(value, _)| value.clone()))
+            }
+            "paper.report.reopen" => {
+                let hash = payload["paper_hash"].as_str().unwrap_or("");
+                let lang = payload["preferred_lang"].as_str().unwrap_or("");
+                let key = ("paper-report-fixture".to_owned(), format!("{owner}:{hash}:{lang}"));
+                Ok(self
+                    .records
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(Value::Null, |(value, _)| value.clone()))
+            }
             "model_routing.get" => {
                 let guard = self.model_routing_doc.lock().unwrap();
                 match guard.as_ref() {
@@ -153,6 +175,15 @@ impl ApiStoragePort for Wave8MockStore {
                 }
             }
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
+            "task_results.abort_requested" => {
+                let tid = payload["task_id"].as_str().expect("task ID");
+                let records = self.task_results.lock().unwrap();
+                let requested = records.get(tid).is_some_and(|record| {
+                    record["user_id"] == owner
+                        && record["abort_requested_at"].as_u64().is_some_and(|at| at > 0)
+                });
+                Ok(json!({"requested": requested}))
+            }
             "task_results.replay_get" => {
                 let tid = payload["key"].as_str().unwrap_or("");
                 let guard = self.task_results.lock().unwrap();
@@ -229,6 +260,16 @@ impl ApiStoragePort for Wave8MockStore {
             "optimizer.proposal.list" | "worker_job.active.list" | "daily_report.list" => {
                 Ok(json!([]))
             }
+            "paper.library.get" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .paper_library
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
             "tenant_user.list" => Ok(json!({ "users": [] })),
             "conversation.list" => Ok(json!({ "conversations": [] })),
             "billing.wallet.get" => {
@@ -264,6 +305,30 @@ impl ApiStoragePort for Wave8MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(1);
         match operation {
+            "paper.library.put" => {
+                let id = payload["id"].as_str().expect("paper library ID");
+                let read_json = |field: &str| {
+                    serde_json::from_str::<Value>(payload[field].as_str().expect(field))
+                        .expect(field)
+                };
+                let row = json!({
+                    "id": id,
+                    "title": payload["title"],
+                    "paperHash": payload["paper_hash"],
+                    "arxivId": payload["arxiv_id"],
+                    "pdfFilename": payload["pdf_filename"],
+                    "parsedText": payload["parsed_text"],
+                    "pageCount": payload["page_count"],
+                    "folderId": payload["folder_id"],
+                    "createdAt": payload["created_at"],
+                    "images": read_json("images"),
+                    "qaHistory": read_json("qa_history"),
+                    "babelCache": read_json("babel_cache"),
+                });
+                let key = ("paper-library-fixture".to_owned(), format!("{owner}:{id}"));
+                self.records.lock().unwrap().insert(key, (row, 1));
+                Ok(json!({"saved": true, "id": id}))
+            }
             "timer.cancel" => Ok(json!({"changed": false})),
             "record.put" => {
                 let ns = payload
@@ -344,6 +409,18 @@ impl ApiStoragePort for Wave8MockStore {
                     .unwrap()
                     .insert((owner, doc_id), doc.clone());
                 Ok(json!({ "inserted": true, "document": doc }))
+            }
+            "paper.library.put" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.paper_library
+                    .lock()
+                    .unwrap()
+                    .insert((owner, id), Value::Object(payload.clone()));
+                Ok(json!({ "saved": true }))
             }
             "oauth_token.put" => {
                 let prov = payload
@@ -1255,6 +1332,82 @@ async fn verify_myday_decomposition(protocol: &str, linked: bool) {
 }
 
 #[tokio::test]
+async fn direct_chat_reports_upstream_refusal_and_truncated_streams() {
+    let tmp = new_temp_dir("direct-provider-errors");
+    let admin = make_principal(1, "direct-chat-key", &["chat"]);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+
+    for (protocol, status, upstream_body, expected) in [
+        (
+            "openai",
+            "200 OK",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n",
+            Some("Provider stream closed before its completion frame."),
+        ),
+        (
+            "openai", "503 Service Unavailable", "temporarily unavailable",
+            Some("Upstream provider returned HTTP 503"),
+        ),
+        (
+            "anthropic",
+            "200 OK",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n",
+            Some("Provider stream closed before its completion frame."),
+        ),
+        (
+            "anthropic",
+            "200 OK",
+            concat!(
+                "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"anthropic complete\"}}\n\n",
+                "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+            ),
+            None,
+        ),
+    ] {
+        let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = provider.local_addr().unwrap();
+        let response = tokio::spawn(async move {
+            let (mut socket, _) = provider.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let count = socket.read(&mut request).await.unwrap();
+            let path = if protocol == "anthropic" { "/messages" } else { "/chat/completions" };
+            assert!(request[..count].starts_with(format!("POST {path} HTTP/1.1\r\n").as_bytes()));
+            let fixture = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{upstream_body}", upstream_body.len());
+            socket.write_all(fixture.as_bytes()).await.unwrap();
+        });
+        let store = Wave8MockStore::new();
+        store.set_mock_provider(&format!("http://{address}"));
+        if protocol == "anthropic" {
+            let mut config = store.model_routing_doc.lock().unwrap();
+            let document = config.as_mut().unwrap();
+            document["providers"][0]["protocol"] = json!(protocol);
+            document["connections"][0]["protocol"] = json!(protocol);
+        }
+        let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+            .with_data_dir(tmp.0.join("data"));
+        let reply = routes.handle(&Method::POST, "/api/v4/chat/stream-direct", None, &headers,
+            Bytes::from_static(br#"{"model":"mock-gpt","messages":[{"role":"user","content":"stream"}]}"#),
+            Some(&admin), "direct-provider-errors").await.unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        assert!(!reply.headers().contains_key("x-tofu-task-id"));
+        let wire = tokio::time::timeout(std::time::Duration::from_secs(5),
+            http_body_util::BodyExt::collect(reply.into_body()))
+            .await.unwrap().unwrap().to_bytes();
+        let stream = String::from_utf8_lossy(&wire);
+        if let Some(expected) = expected {
+            assert!(stream.contains(expected), "{protocol} {status}: {stream}");
+        } else {
+            assert!(stream.contains("anthropic complete"), "{stream}");
+            assert!(!stream.contains("\"error\":"), "{stream}");
+        }
+        assert_eq!(stream.matches("data: [DONE]").count(), 1, "{stream}");
+        assert!(!stream.contains("\"finish_reason\":\"stop\""), "{stream}");
+        response.await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
     let tmp = new_temp_dir("llm");
     let mock_provider_addr = spawn_mock_external_http_server("Hello from mock provider!", None).await;
@@ -1423,7 +1576,8 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
             std::time::Duration::from_secs(5),
             http_body_util::BodyExt::collect(response.into_body()),
         ).await.expect("provider stream closes").unwrap().to_bytes();
-        assert!(String::from_utf8_lossy(&body).contains("[DONE]"));
+        let stream = String::from_utf8_lossy(&body);
+        assert!(stream.contains("[DONE]"), "{endpoint}: {stream}");
         assert_eq!(store.task_results.lock().unwrap()[&stream_task]["content"], "Hello Wave8!");
         let events = store.task_events.lock().unwrap();
         let sequence: Vec<_> = events[&stream_task].iter().map(|row| {
@@ -1984,3 +2138,176 @@ async fn live_task_stream_reads_indexed_callback_events_and_terminal_checkpoint(
         json!({"type":"done","status":"done","content":"finished"}),
     );
 }
+#[tokio::test]
+async fn paper_report_lookup_reconnects_only_the_exact_native_run() {
+    use http_body_util::BodyExt;
+
+    let exchange = Arc::new(ChatExchange::default());
+    let provider = spawn_mock_external_http_server(
+        "# Native report\n\nThe local provider completed this report.",
+        Some(exchange.clone()),
+    )
+    .await;
+    let store = Wave8MockStore::new();
+    store.set_mock_provider(&format!("http://{provider}"));
+    let dir = new_temp_dir("paper-report-live-lookup");
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(dir.0.join("data"));
+    let owner = make_principal(1, "paper-owner", &["admin"]);
+    let foreign = make_principal(2, "other-paper-owner", &["admin"]);
+    let mut other_tenant = owner.clone();
+    other_tenant.tenant_id = Some("other".to_owned());
+    let hash = "a7cb2c8516a84065b9005ec4aee67491";
+    store.records.lock().unwrap().insert(
+        ("paper-report-fixture".into(), format!("1:{hash}:en")),
+        (
+            json!({"report":{"lang":"en","report":"# Earlier saved paper","meta":{}},"siblings":[]}),
+            1,
+        ),
+    );
+
+    async fn post(
+        routes: &NativeRoutes,
+        principal: &AuthContext,
+        path: &str,
+        body: Value,
+    ) -> Value {
+        let mut headers = HeaderMap::new();
+        headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+        let response = routes
+            .handle(
+                &Method::POST,
+                path,
+                None,
+                &headers,
+                Bytes::from(body.to_string()),
+                Some(principal),
+                "paper-live-fixture",
+            )
+            .await
+            .expect("native Paper route");
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{}",
+            String::from_utf8_lossy(&bytes)
+        );
+        serde_json::from_slice::<Value>(&bytes).unwrap()["data"].clone()
+    }
+
+    let started = post(
+        &routes,
+        &owner,
+        "/api/v4/paper/report/start",
+        json!({"paper_hash":hash,"lang":"en","text":"An isolated paper fixture","model":"mock-gpt"}),
+    )
+    .await;
+    let task_id = started["task_id"].as_str().unwrap();
+    routes.note_paper_report_start();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        exchange.started.notified(),
+    )
+    .await
+    .expect("real native task must reach the local provider");
+
+    let lookup_path = "/api/v4/paper/report/lookup";
+    let data = json!({"paper_hash":hash,"lang":"en","include_cache":true});
+    let connected = post(&routes, &owner, lookup_path, data.clone()).await;
+    assert_eq!(
+        connected,
+        json!({"task_id":task_id,"status":"running","paper_hash":hash})
+    );
+    assert_eq!(
+        post(&routes, &foreign, lookup_path, data.clone()).await,
+        json!({"ok":false})
+    );
+    assert_eq!(
+        post(
+            &routes,
+            &other_tenant,
+            lookup_path,
+            json!({"paper_hash":hash,"lang":"en"}),
+        )
+        .await,
+        json!({"ok":false})
+    );
+    assert_eq!(
+        post(
+            &routes,
+            &owner,
+            lookup_path,
+            json!({"paper_hash":hash,"lang":"zh","include_cache":true})
+        )
+        .await,
+        json!({"ok": false}),
+    );
+
+    let query = format!("task_id={task_id}");
+    for unauthorized in [&foreign, &other_tenant] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/paper/report/poll",
+                Some(&query),
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(unauthorized),
+                "paper-live-fixture",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    exchange.release.notify_one();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let response = routes
+            .handle(
+                &Method::GET,
+                "/api/v4/paper/report/poll",
+                Some(&query),
+                &HeaderMap::new(),
+                Bytes::new(),
+                Some(&owner),
+                "paper-live-fixture",
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let value = serde_json::from_slice::<Value>(&bytes).unwrap();
+        let snapshot = &value["data"];
+        if snapshot["status"] == "done" {
+            assert_eq!(
+                snapshot["report"],
+                "# Native report\n\nThe local provider completed this report."
+            );
+            assert_eq!(snapshot["workerActive"], false);
+            break;
+        }
+        assert_eq!(snapshot["status"], "running", "{snapshot}");
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let cached = post(&routes, &owner, lookup_path, data).await;
+    assert_eq!(cached["cached"], true);
+    assert_eq!(cached["report"], "# Earlier saved paper");
+
+    let terminal = post(
+        &routes,
+        &owner,
+        lookup_path,
+        json!({"paper_hash":hash,"lang":"en"}),
+    )
+    .await;
+    assert_eq!(
+        terminal,
+        json!({"task_id":task_id,"status":"done","paper_hash":hash})
+    );
+    assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+}
+
+#[path = "native_routes_wave8/paper_stop.rs"]
+mod paper_stop;

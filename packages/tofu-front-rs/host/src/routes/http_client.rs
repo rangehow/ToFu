@@ -528,15 +528,14 @@ fn curl_sends_authorization_without_exposing_it_in_process_arguments() {
     });
 }
 
-fn request_https_curl(
+fn configure_curl_request(
     method: &str,
     raw_url: &str,
     headers: &[(String, String)],
-    body: Option<&[u8]>,
+    has_body: bool,
     timeout_secs: u64,
     follow_redirects: bool,
-    max_response_bytes: usize,
-) -> Result<OutboundResponse, OutboundError> {
+) -> Result<(Command, CurlFiles), OutboundError> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "--disable",
@@ -552,7 +551,6 @@ fn request_https_curl(
         cmd.args(["-L", "--max-redirs", "5"]);
     }
     let files = CurlFiles::configure(&mut cmd, headers)?;
-    let has_body = body.is_some_and(|b| !b.is_empty());
     if has_body {
         cmd.args(["--data-binary", "@-"]);
         cmd.stdin(Stdio::piped());
@@ -564,6 +562,26 @@ fn request_https_curl(
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
 
+    Ok((cmd, files))
+}
+
+fn request_https_curl(
+    method: &str,
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeout_secs: u64,
+    follow_redirects: bool,
+    max_response_bytes: usize,
+) -> Result<OutboundResponse, OutboundError> {
+    let (mut cmd, files) = configure_curl_request(
+        method,
+        raw_url,
+        headers,
+        body.is_some_and(|bytes| !bytes.is_empty()),
+        timeout_secs,
+        follow_redirects,
+    )?;
     let mut child = cmd
         .spawn()
         .map_err(|e| OutboundError::network(format!("Failed to invoke curl: {e}")))?;
@@ -603,13 +621,28 @@ fn request_https_curl(
             "Response exceeded {max_response_bytes} byte limit"
         )));
     }
-    let exit_code = exit.ok().and_then(|s| s.code()).unwrap_or(-1);
+    decode_curl_response(
+        &hdr_bytes,
+        exit.ok().and_then(|status| status.code()).unwrap_or(-1),
+        out_bytes,
+        &stderr_str,
+        timeout_secs,
+    )
+}
+
+fn decode_curl_response(
+    hdr_bytes: &[u8],
+    exit_code: i32,
+    out_bytes: Vec<u8>,
+    stderr_str: &str,
+    timeout_secs: u64,
+) -> Result<OutboundResponse, OutboundError> {
     if exit_code == 28 {
         return Err(OutboundError::timeout(format!(
             "Request timed out ({timeout_secs}s)"
         )));
     }
-    let (status, resp_headers) = parse_curl_headers(&hdr_bytes);
+    let (status, resp_headers) = parse_curl_headers(hdr_bytes);
     if status == 0 {
         let msg = stderr_str.trim();
         return Err(OutboundError::network(if msg.is_empty() {
@@ -623,6 +656,182 @@ fn request_https_curl(
         headers: resp_headers,
         body: out_bytes,
     })
+}
+
+/// Send a non-redirecting provider POST with a local cancellation acknowledgement.
+/// A stopped result means Hyper dropped the request or the curl child was reaped.
+pub(super) async fn post_bytes_until_stopped(
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    timeout_secs: u64,
+    max_response_bytes: usize,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<OutboundResponse>, OutboundError> {
+    if raw_url.trim().to_ascii_lowercase().starts_with("https://") {
+        return post_curl_until_stopped(
+            raw_url,
+            headers,
+            body,
+            timeout_secs,
+            max_response_bytes,
+            stop,
+        )
+        .await;
+    }
+
+    tokio::select! {
+        biased;
+        _ = stop.wait_for(|requested| *requested) => Ok(None),
+        result = request_bytes("POST", raw_url, headers, Some(body), timeout_secs, false, max_response_bytes) => result.map(Some),
+    }
+}
+
+async fn post_curl_until_stopped(
+    raw_url: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+    timeout_secs: u64,
+    max_response_bytes: usize,
+    stop: &mut tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<OutboundResponse>, OutboundError> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    if *stop.borrow() {
+        return Ok(None);
+    }
+    let (command, files) = configure_curl_request(
+        "POST",
+        raw_url,
+        headers,
+        !body.is_empty(),
+        timeout_secs,
+        false,
+    )?;
+    let error = |err| OutboundError::network(format!("curl transport failed: {err}"));
+    let mut child = tokio::process::Command::from(command)
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(error)?;
+    let stdin = child.stdin.take();
+    let stdout = child.stdout.take().expect("piped curl stdout");
+    let mut stderr = child.stderr.take().expect("piped curl stderr");
+    let exchange = async {
+        let send = async {
+            if let Some(mut stdin) = stdin {
+                // Match the existing transport when the peer refuses before consuming stdin.
+                let _ = stdin.write_all(&body).await;
+            }
+            Ok(())
+        };
+        let receive = async {
+            let mut bytes = Vec::new();
+            stdout
+                .take((max_response_bytes as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(error)?;
+            if bytes.len() > max_response_bytes {
+                return Err(OutboundError::network(format!(
+                    "Response exceeded {max_response_bytes} byte limit"
+                )));
+            }
+            Ok(bytes)
+        };
+        let diagnostics = async {
+            let mut text = String::new();
+            let _ = stderr.read_to_string(&mut text).await;
+            Ok(text)
+        };
+        let ((), bytes, stderr) = tokio::try_join!(send, receive, diagnostics)?;
+        let exit_code = child.wait().await.map_err(error)?.code().unwrap_or(-1);
+        decode_curl_response(
+            &files.response_headers(),
+            exit_code,
+            bytes,
+            &stderr,
+            timeout_secs,
+        )
+    };
+    let outcome = tokio::select! {
+        biased;
+        _ = stop.wait_for(|requested| *requested) => None,
+        result = exchange => Some(result),
+    };
+
+    match outcome {
+        Some(Ok(response)) => Ok(Some(response)),
+        failed => {
+            // Await the owned process so cancellation acknowledgement never
+            // depends on Tokio's background child reaper.
+            if child.try_wait().map_err(error)?.is_none() {
+                if let Err(kill_error) = child.kill().await {
+                    if child.try_wait().map_err(error)?.is_none() {
+                        return Err(error(kill_error));
+                    }
+                }
+            }
+            failed.transpose()
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn paper_stop_reaps_the_https_curl_transport() {
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+
+    let provider = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://{}/paper-stop-curl", provider.local_addr().unwrap());
+    let target = url.clone();
+    let (cancel, mut stop) = tokio::sync::watch::channel(false);
+    let request = tokio::spawn(async move {
+        post_bytes_until_stopped(&target, &[], b"{}".to_vec(), 10, 1024, &mut stop).await
+    });
+    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(5), provider.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut client_hello = [0; 5];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut client_hello))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        client_hello[0], 0x16,
+        "curl must start an actual TLS handshake"
+    );
+    let child = std::fs::read_dir("/proc/self/task")
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter_map(|thread| std::fs::read_to_string(thread.path().join("children")).ok())
+        .flat_map(|children| {
+            children
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .find(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/cmdline"))
+                .ok()
+                .is_some_and(|arguments| arguments.split('\0').any(|arg| arg == url))
+        })
+        .expect("the TLS handshake belongs to the active curl child");
+
+    cancel.send_replace(true);
+    let result = tokio::time::timeout(Duration::from_secs(5), request)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(result.is_none());
+    assert!(!std::path::Path::new(&format!("/proc/{child}")).exists());
+    let mut pending = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), socket.read_to_end(&mut pending))
+        .await
+        .unwrap()
+        .unwrap();
 }
 
 /// Stream SSE lines from an upstream HTTP/HTTPS POST endpoint into `line_tx`.
@@ -830,8 +1039,20 @@ pub(crate) async fn resolve_owner_chat_target(
     ).await
 }
 
+pub(super) async fn resolve_free_local_owner_chat_target(
+    routes: &NativeRoutes,
+    owner_user_id: i64,
+    tenant_id: &str,
+    requested_model: Option<&str>,
+) -> Result<ResolvedProviderTarget, String> {
+    resolve_provider_target(
+        routes, owner_user_id, tenant_id, requested_model, None, "chat", OwnedRouteCatalog::FreeLocalChat,
+    ).await
+}
+
 enum OwnedRouteCatalog<'a> {
     Flat,
+    FreeLocalChat,
     Chat(Option<&'a tofu_model_routing::domain::NativeModelSelection>),
 }
 
@@ -861,13 +1082,18 @@ async fn resolve_provider_target(
         ));
     };
 
-    if let OwnedRouteCatalog::Chat(structured) = catalog {
+    if !matches!(catalog, OwnedRouteCatalog::Flat) {
+        let (structured, free_local_only) = match catalog {
+            OwnedRouteCatalog::Chat(selection) => (selection, false),
+            OwnedRouteCatalog::FreeLocalChat => (None, true),
+            OwnedRouteCatalog::Flat => unreachable!(),
+        };
         if doc.contains_key("contract_version") {
             return canonical_chat::resolve(
-                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured,
+                routes, &doc_root, owner_user_id, tenant_id, requested_model, preferred_provider, structured, free_local_only,
             ).await;
         }
-        if structured.is_some() {
+        if free_local_only || structured.is_some() {
             return Err("No authorized chat route is configured for this model.".to_owned());
         }
     }

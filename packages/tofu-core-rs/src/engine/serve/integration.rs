@@ -1,0 +1,328 @@
+//! Resident execution of approved checkpoints. Storage owns the lease and
+//! intent, while tofu-project owns the scoped Git changes and verification.
+
+use super::*;
+use crate::engine::tools::command::verify_project_integration_gate;
+use tofu_contracts::integration_execution::{
+    CandidateIntent, IntegrationAdvance, IntegrationExecution, IntegrationLease,
+    IntegrationProgress, ADVANCE_OPERATION, EXECUTION_FIELD, JOB_CONTRACT,
+};
+use tofu_project::error::ProjectError;
+use tofu_project::git_lanes_engine::{
+    integration_project_root, CandidatePreparation, CandidateTransaction,
+};
+use tofu_project::workspace_meta::da_gate_record;
+
+pub(super) fn execute(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerClaim) {
+    let execution: IntegrationExecution =
+        match serde_json::from_value::<IntegrationExecution>(job["payload"].clone()) {
+            Ok(execution)
+                if execution.contract == JOB_CONTRACT
+                    && execution.owner == ctx.owner_user_id
+                    && execution.job_id == id
+                    && job["idempotencyKey"] == id
+                    && job["userId"] == execution.owner
+                    && job["tenantId"] == "" =>
+            {
+                execution
+            }
+            _ => {
+                finish_worker_job(
+                    &ctx.client,
+                    id,
+                    claim,
+                    "failed",
+                    json!({"code":"integration_job_invalid"}),
+                );
+                return;
+            }
+        };
+    let cancel = CancelToken::new();
+    let _heartbeat = HeartbeatGuard::start_with_shutdown(
+        Arc::clone(&ctx.client),
+        id.to_owned(),
+        claim.clone(),
+        cancel.clone(),
+        Some(Arc::clone(&ctx.shutdown)),
+    );
+    let worker = IntegrationWorker {
+        ctx,
+        claim,
+        execution,
+        cancel,
+        now: now_unix_ms() as f64 / 1000.0,
+    };
+    match worker.run() {
+        Ok(status) => worker.finish(job, status),
+        Err(error) => {
+            eprintln!("tofu-engine serve: project integration {id}: {error}");
+            worker.defer(job);
+        }
+    }
+}
+
+struct IntegrationWorker<'a> {
+    ctx: &'a ServeContext,
+    claim: &'a WorkerClaim,
+    execution: IntegrationExecution,
+    cancel: CancelToken,
+    now: f64,
+}
+
+impl IntegrationWorker<'_> {
+    fn advance(&self, phase: &str, progress: IntegrationProgress) -> Result<Value, String> {
+        let job_id = &self.execution.job_id;
+        let advance = IntegrationAdvance {
+            lease: IntegrationLease {
+                job_id: job_id.clone(),
+                worker_id: self.claim.worker_id.clone(),
+                token: self.claim.fencing_token,
+            },
+            progress,
+        };
+        let payload =
+            json!({"user_id":self.execution.owner,"now":self.now,"native_advance":advance});
+        let command = format!("integration:{job_id}:{phase}:{}", self.claim.fencing_token);
+        self.ctx
+            .client
+            .command(ADVANCE_OPERATION, payload.as_object(), Some(&command), None)
+            .map_err(|error| error.message)
+    }
+
+    fn run(&self) -> Result<&'static str, String> {
+        let row = self.advance("begin", IntegrationProgress::Begin)?;
+        if row["superseded"] == true
+            || matches!(row["state"].as_str(), Some("discarded" | "checkpointed"))
+        {
+            if let Ok(candidate) = self.candidate() {
+                candidate
+                    .release_unbound_intent(&self.execution.job_id)
+                    .map_err(|error| error.to_string())?;
+            }
+            return Ok("cancelled");
+        }
+        if !self
+            .execution
+            .matches_workspace(&row, self.ctx.owner_user_id)
+        {
+            return Err("Integration workspace receipt does not match the job".into());
+        }
+        let stored = &row["origin"][EXECUTION_FIELD]["intent"];
+        if row["state"] == "quarantined" {
+            return Ok("failed");
+        }
+        let candidate = self.candidate();
+        if row["state"] == "merged" {
+            if let (Ok(candidate), Some(target)) = (candidate, row["candidate_sha"].as_str()) {
+                let _ = candidate.release_intent(&self.execution.job_id, target);
+            }
+            return Ok("succeeded");
+        }
+        if row["state"] != "integrating" {
+            return Err("Integration workspace did not transition to integrating".into());
+        }
+        let candidate = match candidate {
+            Ok(candidate) => candidate,
+            Err(error) if !stored.is_null() || matches!(error, ProjectError::WorkspaceBusy(_)) => {
+                return Err(error.to_string());
+            }
+            Err(_) => return self.quarantine("The registered project repository is unavailable"),
+        };
+        let intent = if stored.is_null() {
+            let claim = self.claim_state()?;
+            if worker_cancellation_requested(&claim) {
+                self.quarantine("Integration was cancelled before candidate publication")?;
+                return Ok("cancelled");
+            }
+            if self.ctx.shutdown.load(Ordering::SeqCst) {
+                return Err("Resident is shutting down".into());
+            }
+            let intent = match self.prepare(&candidate) {
+                Ok(intent) => intent,
+                Err(error)
+                    if self.cancel.is_cancelled()
+                        || self.ctx.shutdown.load(Ordering::SeqCst)
+                        || matches!(&error, ProjectError::WorkspaceBusy(_)) =>
+                {
+                    return Err(error.to_string());
+                }
+                Err(error) => return self.quarantine(&error.to_string()),
+            };
+            candidate
+                .pin_intent(&self.execution.job_id, &intent.target)
+                .map_err(|error| error.to_string())?;
+            let prepared = self.advance(
+                "prepare",
+                IntegrationProgress::Prepared {
+                    intent: intent.clone(),
+                },
+            )?;
+            if prepared["origin"][EXECUTION_FIELD]["intent"] != json!(intent) {
+                return Err("Storage did not acknowledge the exact integration intent".into());
+            }
+            intent
+        } else {
+            serde_json::from_value(stored.clone())
+                .map_err(|_| "Stored integration intention is malformed".to_string())?
+        };
+        // The repository lease surrounds the durable prepare and Git CAS.
+        // Recovery can finish an accepted intent without repeating its test.
+        candidate
+            .apply_intent(&self.execution.job_id, &intent)
+            .map_err(|error| error.to_string())?;
+        let done = self.advance(
+            "merge",
+            IntegrationProgress::Merged {
+                target: intent.target.clone(),
+            },
+        )?;
+        if done["state"] != "merged" || done["candidate_sha"] != intent.target {
+            return Err("Storage did not acknowledge the published candidate".into());
+        }
+        let _ = candidate.release_intent(&self.execution.job_id, &intent.target);
+        Ok("succeeded")
+    }
+
+    fn candidate(&self) -> Result<CandidateTransaction, ProjectError> {
+        let project = Path::new(&self.execution.project_path);
+        let root = integration_project_root(project)?;
+        if root != project {
+            return Err(ProjectError::value("Registered project path changed"));
+        }
+        CandidateTransaction::open(&root)
+    }
+
+    fn prepare(&self, candidate: &CandidateTransaction) -> Result<CandidateIntent, ProjectError> {
+        let (target, tree, paths, retained_paths) =
+            match candidate.prepare(&self.execution.base_sha, &self.execution.checkpoint_sha)? {
+                CandidatePreparation::Clean {
+                    target,
+                    tree,
+                    paths,
+                    retained_paths,
+                } => (target, tree, paths, retained_paths),
+                CandidatePreparation::Conflict { paths } => {
+                    return Err(ProjectError::value(format!(
+                        "Checkpoint conflicts with the candidate: {}",
+                        paths.join(", ")
+                    )));
+                }
+            };
+        let command = candidate.gate_command()?;
+        verify_project_integration_gate(
+            candidate,
+            &candidate.base,
+            &target,
+            &paths,
+            &retained_paths,
+            command.as_deref(),
+            &self.cancel,
+        )?;
+        if candidate.gate_command()? != command {
+            return Err(ProjectError::workspace_busy(
+                "The integration gate changed during verification",
+            ));
+        }
+        let mut acceptance = da_gate_record(
+            &candidate.base,
+            &target,
+            &tree,
+            command.as_deref().unwrap_or_default(),
+            true,
+            &json!(now_unix_ms()),
+            "passed",
+            if command.is_some() {
+                "passed"
+            } else {
+                "not_run"
+            },
+        )?;
+        acceptance["checkpointRevision"] = json!(self.execution.checkpoint_sha);
+        Ok(CandidateIntent {
+            base: candidate.base.clone(),
+            target,
+            tree,
+            acceptance,
+        })
+    }
+
+    fn quarantine(&self, reason: &str) -> Result<&'static str, String> {
+        let reason = reason.chars().take(4000).collect();
+        let row = self.advance("quarantine", IntegrationProgress::Quarantined { reason })?;
+        if row["state"] != "quarantined" {
+            return Err("Storage did not acknowledge integration quarantine".into());
+        }
+        Ok("failed")
+    }
+
+    fn claim_state(&self) -> Result<Value, String> {
+        let value = verify_worker_claim_state(
+            &self.ctx.client,
+            &self.execution.job_id,
+            self.claim,
+            now_unix_ms(),
+        )
+        .map_err(|error| error.message)?;
+        if value["ok"] != true {
+            return Err("Integration worker lease ended".into());
+        }
+        Ok(value)
+    }
+
+    fn finish(&self, job: &Value, status: &str) {
+        let id = &self.execution.job_id;
+        let Ok(state) = self.claim_state() else {
+            self.defer(job);
+            return;
+        };
+        let status = if worker_cancellation_requested(&state) {
+            "cancelled"
+        } else {
+            status
+        };
+        let error = if status == "failed" {
+            json!({"code":"integration_quarantined"})
+        } else {
+            json!({})
+        };
+        if finish_worker_job(&self.ctx.client, id, self.claim, status, error).is_none() {
+            self.defer(job);
+        }
+    }
+
+    fn defer(&self, job: &Value) {
+        loop {
+            let now = now_unix_ms();
+            let args = json!({
+                "task_id":self.execution.job_id,"worker_id":self.claim.worker_id,
+                "fencing_token":self.claim.fencing_token,"now_ms":now,
+                "available_at_ms":now.saturating_add(FAILURE_BACKOFF_MS),
+                "replay_cursor":job["replayCursor"],
+                "observed_cancel_sequence":job["cancelSequence"],
+                "observed_wake_sequence":job["wakeSequence"],
+            });
+            let command = format!(
+                "integration-defer:{}:{}:{now}",
+                self.execution.job_id, self.claim.fencing_token
+            );
+            match self.ctx.client.command(
+                "worker_job.defer",
+                args.as_object(),
+                Some(&command),
+                None,
+            ) {
+                Ok(_) => break,
+                Err(error) if error.retryable && !self.ctx.shutdown.load(Ordering::SeqCst) => {
+                    thread::sleep(Duration::from_millis(FAILURE_BACKOFF_MS));
+                }
+                Err(error) => {
+                    eprintln!(
+                        "tofu-engine serve: could not defer integration {}: {}",
+                        self.execution.job_id, error.code
+                    );
+                    break;
+                }
+            }
+        }
+    }
+}

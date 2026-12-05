@@ -2,14 +2,14 @@
 //! route is attempted first. Only a failed DNS or TCP connection can borrow a
 //! shared route from one explicitly selected Home.
 
-use crate::http::{self, PublicPageFailure};
+use crate::http::{self, BorrowedPage, PublicPageFailure};
 use crate::{commands, config, pairing};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::process::ExitCode;
 use tofu_resource_fabric::network::public_page::{
-    PeerPageRequest, PublicPage, PublicPageReply, PAGE_REQUEST_TIMEOUT,
+    PeerPageRequest, PublicPage, PublicPageHead, PublicPageReply, PAGE_REQUEST_TIMEOUT,
 };
 
 const USAGE: &str = "usage: tofu node fetch <URL> [--home <attachment ID or name>] [--json]";
@@ -46,7 +46,7 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
         eprintln!("Use a public HTTP(S) URL without credentials, a query or a fragment.\n{USAGE}");
         return ExitCode::from(2);
     };
-    match fetch(&page, home).and_then(|(reply, borrowed)| display(reply, borrowed, as_json)) {
+    match fetch(&page, home, as_json) {
         Ok(status) if status < 400 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(1),
         Err(message) => {
@@ -56,11 +56,18 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
     }
 }
 
-fn fetch(page: &PublicPage, home: Option<&str>) -> Result<(PublicPageReply, bool), String> {
-    match http::try_public_page(page, PAGE_REQUEST_TIMEOUT) {
-        Ok(response) => commands::public_page_response(response)
-            .map(|reply| (reply, false))
-            .ok_or_else(|| "The page returned an unreadable response.".into()),
+fn fetch(page: &PublicPage, home: Option<&str>, as_json: bool) -> Result<u16, String> {
+    match http::try_public_page(page, PAGE_REQUEST_TIMEOUT, !as_json) {
+        Ok(response) if as_json => {
+            let reply = commands::public_page_response(response)
+                .ok_or("The page returned an unreadable response.")?;
+            display(reply, false, true)
+        }
+        Ok(response) => {
+            let head = commands::public_page_head(&response)
+                .ok_or("The page returned unreadable response headers.")?;
+            display_stream(head, response.into_reader())
+        }
         Err(PublicPageFailure::RequestFailed) => {
             Err("The ordinary public page request failed on this node.".into())
         }
@@ -82,7 +89,15 @@ fn fetch(page: &PublicPage, home: Option<&str>) -> Result<(PublicPageReply, bool
                 node_id,
                 url: page.target().into(),
             };
-            http::borrow_public_page(&base, secret, &request).map(|reply| (reply, true))
+            match http::borrow_public_page(&base, secret, &request, !as_json)? {
+                BorrowedPage::Buffered(reply) => display(reply, true, as_json),
+                BorrowedPage::Stream(response) => {
+                    let mut body = response.into_reader();
+                    let head = PublicPageHead::read(&mut body)
+                        .map_err(|_| "The shared webpage stream has no valid response headers.")?;
+                    display_stream(head, body)
+                }
+            }
         }
     }
 }
@@ -112,6 +127,27 @@ fn select_home<'a>(
     Ok(selected)
 }
 
+fn display_stream(head: PublicPageHead, mut body: impl Read) -> Result<u16, String> {
+    let mut stdout = io::stdout().lock();
+    copy_body(&head, &mut body, &mut stdout)?;
+    stdout.flush().map_err(|error| error.to_string())?;
+    if !(200..300).contains(&head.status) {
+        eprintln!("HTTP {}", head.status);
+    }
+    Ok(head.status)
+}
+
+fn copy_body(head: &PublicPageHead, body: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
+    let received = io::copy(body, output)
+        .map_err(|error| format!("The webpage stream did not finish: {error}"))?;
+    if !matches!(head.status, 204 | 304)
+        && head.content_length.is_some_and(|expected| expected != received)
+    {
+        return Err("The webpage stream ended before confirming the complete body.".into());
+    }
+    Ok(())
+}
+
 fn display(reply: PublicPageReply, borrowed: bool, as_json: bool) -> Result<u16, String> {
     let status = reply.status;
     if as_json {
@@ -120,6 +156,9 @@ fn display(reply: PublicPageReply, borrowed: bool, as_json: bool) -> Result<u16,
             json!({"route": if borrowed { "shared" } else { "direct" }, "response": reply})
         );
     } else {
+        if reply.truncated {
+            return Err("The legacy shared response was truncated.".into());
+        }
         let bytes = STANDARD
             .decode(&reply.body_b64)
             .map_err(|_| "Invalid public page response body.")?;
@@ -129,9 +168,6 @@ fn display(reply: PublicPageReply, borrowed: bool, as_json: bool) -> Result<u16,
             .map_err(|error| error.to_string())?;
         if !(200..300).contains(&status) {
             eprintln!("HTTP {status}");
-        }
-        if reply.truncated {
-            eprintln!("The response reached the public page size limit.");
         }
     }
     Ok(status)

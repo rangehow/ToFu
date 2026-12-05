@@ -30,6 +30,7 @@ pub mod search;
 pub mod storage_tools;
 pub mod tool_role_policy;
 mod resource_tools;
+pub(crate) mod resource_download;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
 pub(super) mod device_wait;
@@ -39,7 +40,7 @@ mod web_records;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -49,6 +50,7 @@ use super::cancel::CancelToken;
 use super::client_tool_handoff::ClientTool;
 use super::ports::ToolPort;
 use super::resident::{ActiveTurnRegistry, PendingHumanGateRegistry};
+use super::scratch::{ScratchBinding, ScratchLease};
 use super::tool_repair::parse_and_repair_tool_arguments;
 use super::types::{EffectClass, ToolCall, ToolRun};
 
@@ -115,6 +117,8 @@ pub struct ProductionToolPort {
     pub dag_pulse: Option<Arc<dyn DagPulseSink>>,
     router_project: Option<Arc<RouterProjectTool>>,
     dag_read_only: bool,
+    scratch: Option<ScratchBinding>,
+    scratch_lease: OnceLock<Result<ScratchLease, String>>,
 }
 
 impl ProductionToolPort {
@@ -156,6 +160,8 @@ impl ProductionToolPort {
             dag_pulse: None,
             router_project: None,
             dag_read_only: false,
+            scratch: None,
+            scratch_lease: OnceLock::new(),
         }
     }
 
@@ -182,6 +188,34 @@ impl ProductionToolPort {
     pub fn with_dag_read_only(mut self) -> Self {
         self.dag_read_only = true;
         self
+    }
+
+    /// Bind the resident engine's managed scratch. A failure is carried to
+    /// every `run_command` as a typed refusal, never silently replaced by the
+    /// caller's `/tmp`.
+    pub fn with_scratch(mut self, binding: ScratchBinding) -> Self {
+        self.scratch = Some(binding);
+        self
+    }
+
+    fn scratch_environment(&self) -> Result<Option<[(&'static str, String); 3]>, String> {
+        let binding = match &self.scratch {
+            None => return Ok(None),
+            Some(binding) => binding,
+        };
+        match binding {
+            ScratchBinding::Unavailable(reason) => Err(reason.clone()),
+            ScratchBinding::Ready(root) => {
+                let lease = self.scratch_lease.get_or_init(|| {
+                    root.acquire(self.owner_user_id, &self.task_id, &self.workspace)
+                        .map_err(|error| format!("managed scratch unavailable: {error}"))
+                });
+                match lease {
+                    Ok(lease) => Ok(Some(lease.environment())),
+                    Err(reason) => Err(reason.clone()),
+                }
+            }
+        }
     }
 
     pub fn with_storage(
@@ -445,6 +479,22 @@ impl ProductionToolPort {
     }
 }
 
+impl Drop for ProductionToolPort {
+    fn drop(&mut self) {
+        let Some(binding) = self.scratch_lease.get_mut() else {
+            return;
+        };
+        let Ok(lease) = binding else {
+            return;
+        };
+        let live = self
+            .registry
+            .as_ref()
+            .is_some_and(|registry| registry.task_has_live_commands(&self.task_id));
+        lease.release_if_idle(live);
+    }
+}
+
 impl ToolPort for ProductionToolPort {
     fn prepare_human_guidance<'a>(
         &'a self,
@@ -668,16 +718,23 @@ impl ProductionToolPort {
                 "run_command" if args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
                 }) => self.run_registered_workspace_command(&args, cancel),
-                "run_command" => command::tool_run_command(
-                    &self.workspace,
-                    self.owner_user_id,
-                    &self.task_id,
-                    &call.id,
-                    self.registry.clone(),
-                    self.default_command_timeout,
-                    &args,
-                    cancel,
-                ),
+                "run_command" => {
+                    let scratch_env = match self.scratch_environment() {
+                        Ok(env) => env,
+                        Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
+                    };
+                    command::tool_run_command(
+                        &self.workspace,
+                        self.owner_user_id,
+                        &self.task_id,
+                        &call.id,
+                        self.registry.clone(),
+                        self.default_command_timeout,
+                        scratch_env,
+                        &args,
+                        cancel,
+                    )
+                }
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {
                     let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
@@ -702,6 +759,7 @@ impl ProductionToolPort {
             },
             ToolRoute::Web => match call.name.as_str() {
                 "web_fetch" | "fetch_url" => web::tool_web_fetch(&self.web_config, &args, cancel),
+                resource_download::NAME => self.download_file(&args, cancel),
                 "web_search" => {
                     let managed_search = self
                         .managed_search_host
@@ -1105,6 +1163,95 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn download_publishes_only_a_complete_shared_file() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::{
+                public_page::PublicPageHead,
+                relay_socket::{socket_address, PUBLIC_STREAM_FRAME, WORKSPACE_UPLOAD_FRAME},
+            },
+            workspace_mutation::WorkspaceUploadRequest,
+        };
+
+        let root = temp_workspace("shared-download");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let unavailable = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy = format!("http://{}", unavailable.local_addr().unwrap());
+        drop(unavailable);
+        let url = "http://assets.example/data.bin";
+        let payload: Vec<u8> = (0..2_500_000).map(|position| (position % 251) as u8).collect();
+        let shared = payload.clone();
+        let uri = "tofu://workspace/project/files/data.bin";
+
+        let peer = thread::spawn(move || {
+            for (bytes, complete) in [(shared.as_slice(), true), (b"incomplete".as_slice(), false), (shared.as_slice(), true)] {
+                let (mut socket, _) = relay.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut prefix = [0; 10];
+                socket.read_exact(&mut prefix).unwrap();
+                assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+                let mut request = vec![0; u16::from_be_bytes(prefix[8..].try_into().unwrap()) as usize];
+                socket.read_exact(&mut request).unwrap();
+                assert_eq!(request[0], PUBLIC_STREAM_FRAME);
+                assert_eq!(&request[1..], url.as_bytes());
+                let head = PublicPageHead {
+                    status: 200, content_type: "application/octet-stream".into(),
+                    location: None, content_length: Some(bytes.len() as u64),
+                }.encode().unwrap();
+                socket.write_all(&[1]).unwrap();
+                for chunk in [head.as_slice(), bytes] {
+                    socket.write_all(&(chunk.len() as u32).to_be_bytes()).unwrap();
+                    socket.write_all(chunk).unwrap();
+                }
+                if complete {
+                    socket.write_all(&0_u32.to_be_bytes()).unwrap();
+                }
+            }
+            let (mut socket, _) = relay.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut prefix = [0; 10];
+            socket.read_exact(&mut prefix).unwrap();
+            assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+            let mut head = vec![0; u16::from_be_bytes(prefix[8..].try_into().unwrap()) as usize];
+            socket.read_exact(&mut head).unwrap();
+            assert_eq!(head[0], WORKSPACE_UPLOAD_FRAME);
+            let request: WorkspaceUploadRequest = serde_json::from_slice(&head[1..]).unwrap();
+            assert_eq!(request.uri, uri);
+            assert_eq!(request.file.bytes, shared.len() as u64);
+            assert!(!request.file.overwrite);
+            let mut body = Vec::new();
+            socket.read_to_end(&mut body).unwrap();
+            assert!(body == shared);
+            socket.write_all(&[0]).unwrap();
+            write!(socket, "wrote {} bytes to {uri}", body.len()).unwrap();
+        });
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        port.web_config.proxy_url = Some(proxy);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        assert_eq!(port.effect_class("download_file"), EffectClass::Mutating);
+        let call = |overwrite| ToolCall {
+            id: "download".into(), name: "download_file".into(),
+            arguments: json!({"url":url,"path":"data.bin","overwrite":overwrite}).to_string(),
+        };
+        let cancel = CancelToken::new();
+        assert!(matches!(port.run(&call(false), &cancel), ToolRun::Finished { is_error: false, .. }));
+        assert!(fs::read(root.join("data.bin")).unwrap() == payload);
+        assert!(matches!(port.run(&call(true), &cancel), ToolRun::Finished { is_error: true, .. }));
+        assert!(fs::read(root.join("data.bin")).unwrap() == payload);
+        let registered = ToolCall {
+            id: "registered-download".into(), name: "download_file".into(),
+            arguments: json!({"url":url,"path":uri}).to_string(),
+        };
+        assert!(matches!(port.run(&registered, &cancel), ToolRun::Finished { output, is_error: false }
+            if output == format!("wrote {} bytes to {uri}", payload.len())));
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn run_command_routes_a_registered_directory_through_home() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
@@ -1143,6 +1290,41 @@ mod tests {
         assert!(matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }
             if output.starts_with("$ pwd\nNode: paired\n")
                 && output.contains("/srv/project/subdir") && output.ends_with("[exit code: 0]")));
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_a_registered_command_waits_for_the_nodes_receipt() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_STOP};
+
+        let root = temp_workspace("stop-registered-command");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let call = ToolCall {
+            id: "work".into(), name: "run_command".into(),
+            arguments: json!({"cwd":"tofu://workspace/project/files","command":"pwd"}).to_string(),
+        };
+        let stop = CancelToken::new();
+        let peer_stop = stop.clone();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            stream.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            stream.read_exact(&mut payload).unwrap();
+            peer_stop.cancel("user_stop");
+            let mut signal = [0];
+            stream.read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [WORKSPACE_EXEC_STOP]);
+            stream.write_all(br#"{"state":"stopped","entered":true}"#).unwrap();
+        });
+        assert!(matches!(port.run(&call, &stop), ToolRun::Cancelled { entered: true }));
         peer.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
@@ -1454,6 +1636,57 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn run_command_uses_the_managed_scratch_and_refuses_when_it_is_unavailable() {
+        let ws = temp_workspace("cmd-scratch");
+        let root_dir = std::env::temp_dir().join(format!(
+            "tofu-scratch-port-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = crate::engine::scratch::ScratchRoot::open_at(root_dir.clone()).unwrap();
+        let port = ProductionToolPort::new(ws.clone(), 7, "task-scratch", None, None)
+            .with_scratch(ScratchBinding::Ready(Arc::new(root)));
+        let result = port.run(
+            &ToolCall {
+                id: "call-scratch".into(),
+                name: "run_command".into(),
+                arguments: json!({"command": "printf '%s' \"$TMPDIR\""}).to_string(),
+            },
+            &CancelToken::new(),
+        );
+        match result {
+            ToolRun::Finished { output, is_error } => {
+                assert!(!is_error, "{output}");
+                assert!(output.contains(&root_dir.to_string_lossy().to_string()), "{output}");
+                assert!(output.contains("/engine-"), "{output}");
+            }
+            other => panic!("expected a finished command, got {other:?}"),
+        }
+        drop(port);
+
+        let refused = ProductionToolPort::new(ws.clone(), 7, "task-no-scratch", None, None)
+            .with_scratch(ScratchBinding::Unavailable("scratch disk missing".into()))
+            .run(
+                &ToolCall {
+                    id: "call-no-scratch".into(),
+                    name: "run_command".into(),
+                    arguments: json!({"command": "true"}).to_string(),
+                },
+                &CancelToken::new(),
+            );
+        assert!(matches!(
+            refused,
+            ToolRun::RefusedBeforeEntry { ref reason } if reason.contains("scratch disk missing")
+        ));
+
+        let _ = fs::remove_dir_all(&ws);
+        let _ = fs::remove_dir_all(root_dir);
     }
 
     #[cfg(target_os = "linux")]

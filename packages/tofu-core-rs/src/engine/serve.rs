@@ -60,6 +60,7 @@ use super::resident::{
     ActiveTurnRegistration, ActiveTurnRegistry, CommandControlServer, PendingHumanGateRegistry,
     ResidentControlHandler, RetainedSourceFingerprint, FORMAT as CONTROL_FORMAT,
 };
+use super::scratch::{ScratchBinding, ScratchRoot};
 use super::session::{
     run_with_runtime, Ports, RuntimeOptions, SessionConfig, SessionOutcome, AUTO_TURN_RETRY_MAX,
 };
@@ -93,6 +94,7 @@ const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
 mod automation;
+mod integration;
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
 mod research_review;
@@ -1313,6 +1315,16 @@ impl HeartbeatGuard {
         claim: WorkerClaim,
         cancel: CancelToken,
     ) -> Self {
+        Self::start_with_shutdown(client, task_id, claim, cancel, None)
+    }
+
+    fn start_with_shutdown(
+        client: Arc<StorageV2Client>,
+        task_id: String,
+        claim: WorkerClaim,
+        cancel: CancelToken,
+        shutdown: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_clone = Arc::clone(&done);
         let thread = thread::spawn(move || {
@@ -1331,6 +1343,10 @@ impl HeartbeatGuard {
                     break;
                 }
                 drop(guard);
+                if shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    cancel.cancel("server_shutdown");
+                    break;
+                }
                 let cmd_id = format!("hb:{}:{}:{seq}", task_id, claim.fencing_token);
                 seq += 1;
                 match heartbeat_worker_job(
@@ -1410,6 +1426,7 @@ struct ServeContext {
     domain_cli: Arc<DomainCliPool>,
     pyhost: Option<Arc<PyHostClient>>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
+    scratch: Option<ScratchBinding>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -2269,6 +2286,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         automation::execute_run(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::integration_execution::JOB_KIND {
+        integration::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
@@ -2733,8 +2754,20 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             ProductionToolPort::advertise_resources(specs, colab_host.is_some());
         }
     }
-    let web_search_enabled =
-        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
+    let download_allowed = cfg!(unix)
+        && resource_tools_allowed
+        && ProductionToolPort::permits_resource_execution(&attempt_config)
+        && !attempt_config.get("disabledTools")
+            .or_else(|| attempt_config.get("disabled_tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|name| name == super::tools::resource_download::NAME));
+    if download_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            super::tools::resource_download::advertise(specs);
+        }
+    }
+    let web_search_enabled =        consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
         if let Some(specs) = attempt_config
             .get_mut("tools")
@@ -2879,6 +2912,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if let Some(scratch) = ctx.scratch.clone() {
+        tools = tools.with_scratch(scratch);
+    }
     if device_wait_allowed {
         tools = tools.with_device_wait(super::tools::device_wait::Binding {
             allow_selector: ctx.device_wait_selector_available,
@@ -3492,6 +3528,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
         kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
     }
+    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedProjectIntegration"] == 1 {
+        kinds.push(tofu_contracts::integration_execution::JOB_KIND);
+    }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {
         kinds.push(orchestration_text_role::CHAIN_KIND);
@@ -3746,6 +3785,18 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         domain_cli: Arc::clone(&domain_cli),
         pyhost: pyhost.clone(),
         browser,
+        scratch: match ScratchRoot::open(&config.data_root) {
+            Ok(root) => Some(ScratchBinding::Ready(Arc::new(root))),
+            Err(error) => {
+                eprintln!(
+                    "tofu-engine serve: managed scratch unavailable at {}: {error}",
+                    config.data_root.join("scratch").display()
+                );
+                Some(ScratchBinding::Unavailable(format!(
+                    "managed scratch unavailable: {error}"
+                )))
+            }
+        },
         shutdown: Arc::clone(&shutdown),
     });
 

@@ -2,19 +2,19 @@
 //! and serve filesystem requests through the authorized transport.
 
 use super::{build_inventory, load_config, now_millis, workspace_lease, NativeRoutes};
-use super::workspace_remote_write::Binding;
+use super::workspace_remote_write::{Binding, MutationInput};
 use crate::routes::{desktop_workspace, devices::registered_resource_node_link};
 use rustix::fs::FlockOperation;
 use std::{io, os::fd::OwnedFd, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
-    migration::{mutate_file, SshWorkspaceConnection},
+    migration::{mutate_file, upload_file, SshWorkspaceConnection},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
     workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace},
     workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
-    workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest},
+    workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest, WorkspaceUploadRequest},
     AccessKind, WorkspaceId,
 };
 
@@ -71,6 +71,7 @@ impl NativeRoutes {
 
     pub(crate) async fn execute_workspace(
         &self, owner: i64, request: WorkspaceExecRequest,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<WorkspaceExecReply> {
         request.validate()?;
         let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, false).await?;
@@ -103,15 +104,18 @@ impl NativeRoutes {
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };
-        let result = binding.execute(self, link, path, root, request).await;
+        let result = binding.execute(self, link, path, root, request, stop).await;
         drop(lease);
         let result = result?;
         match (result.receipt, result.output) {
-            (MutationReceipt::Applied { .. }, Some(output)) => Ok(WorkspaceExecReply::Finished { node, output }),
+            (MutationReceipt::Applied { .. } | MutationReceipt::CommandFinished { .. }, Some(output)) => {
+                Ok(WorkspaceExecReply::Finished { node, output })
+            }
+            (MutationReceipt::CommandFinished { cancelled: true }, None) => {
+                Ok(WorkspaceExecReply::Stopped { entered: true })
+            }
             (MutationReceipt::Refused { detail }, _) => Ok(WorkspaceExecReply::Refused { detail }),
-            (MutationReceipt::NotStarted, _) => Ok(WorkspaceExecReply::Refused {
-                detail: "The workspace command stopped before entry.".into(),
-            }),
+            (MutationReceipt::NotStarted, _) => Ok(WorkspaceExecReply::Stopped { entered: false }),
             _ => Ok(WorkspaceExecReply::Unknown {
                 detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),
             }),
@@ -123,7 +127,19 @@ impl NativeRoutes {
         owner: i64,
         request: WorkspaceMutationRequest,
     ) -> io::Result<String> {
-        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, true).await?;
+        self.apply_workspace_file(owner, request.uri, MutationInput::Text(request.operation)).await
+    }
+
+    pub(crate) async fn upload_workspace(
+        &self, owner: i64, request: WorkspaceUploadRequest, body: tokio::net::unix::OwnedReadHalf,
+    ) -> io::Result<String> {
+        self.apply_workspace_file(owner, request.uri, MutationInput::Upload(request.file, body)).await
+    }
+
+    async fn apply_workspace_file(
+        &self, owner: i64, uri: String, input: MutationInput,
+    ) -> io::Result<String> {
+        let (workspace, alias, lease) = self.lease_registered_workspace(owner, &uri, true).await?;
         let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         // Resolve after taking the same lease as migration cutover.
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
@@ -134,14 +150,14 @@ impl NativeRoutes {
         let now = now_millis() as f64 / 1000.0;
         let path = resolve_workspace_uri_for(
             &inventory,
-            &request.uri,
+            &uri,
             WORKSPACE_WRITE,
             now,
         )
         .map_err(io::Error::other)?;
-        if matches!(&request.operation, FileMutation::Edit { .. }) {
+        if matches!(&input, MutationInput::Text(FileMutation::Edit { .. })) {
             // Matching user-supplied anchors exposes facts about the file.
-            resolve_workspace_uri_for(&inventory, &request.uri, WORKSPACE_READ, now)
+            resolve_workspace_uri_for(&inventory, &uri, WORKSPACE_READ, now)
                 .map_err(io::Error::other)?;
         }
         if path.read_only {
@@ -149,25 +165,31 @@ impl NativeRoutes {
         }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
-        let uri = request.uri;
         if path.node_id == inventory.home.node_id
             && path.access.iter().any(|access| access.kind == AccessKind::Local)
         {
+            let runtime = tokio::runtime::Handle::current();
             let summary = tokio::task::spawn_blocking(move || {
                 let _lease = lease;
-                mutate_file(Path::new(&root), &path.relative, request.operation)
+                let root = Path::new(&root);
+                match input {
+                    MutationInput::Text(operation) => mutate_file(root, &path.relative, operation),
+                    MutationInput::Upload(file, body) => {
+                        upload_file(root, &path.relative, file, BlockingUpload { body, runtime })
+                    }
+                }
             }).await.map_err(io::Error::other)??;
             return Ok(format!("{summary} to {uri}"));
         }
 
         let binding = Binding { owner, workspace: &workspace, alias: &alias };
-        let receipt = binding.mutate(self, "", &inventory, path, root, request.operation).await;
+        let receipt = binding.mutate(self, "", &inventory, path, root, input).await;
         drop(lease);
         match receipt? {
             MutationReceipt::Applied { summary } => Ok(format!("{summary} to {uri}")),
             MutationReceipt::Refused { detail } => Err(io::Error::other(detail)),
             MutationReceipt::NotStarted => Err(io::Error::other("The remote write ended before it changed the file.")),
-            MutationReceipt::Unknown | MutationReceipt::Busy | MutationReceipt::CommandRunning { .. } => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
+            MutationReceipt::Unknown | MutationReceipt::Busy | MutationReceipt::CommandRunning { .. } | MutationReceipt::CommandFinished { .. } => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
                 format!("The write to {uri} is unconfirmed. Read the file before retrying."))),
         }
     }
@@ -291,5 +313,20 @@ impl NativeRoutes {
             io::ErrorKind::NotConnected,
             "The workspace has no available path for this operation. For a paired node, check its connection and tofu-node version.",
         ))
+    }
+}
+
+
+// The POSIX staging writer runs on a blocking thread. The socket remains on
+// the Home runtime so its read can yield without buffering the whole file.
+struct BlockingUpload {
+    body: tokio::net::unix::OwnedReadHalf,
+    runtime: tokio::runtime::Handle,
+}
+
+impl io::Read for BlockingUpload {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        use tokio::io::AsyncReadExt;
+        self.runtime.block_on(self.body.read(buffer))
     }
 }

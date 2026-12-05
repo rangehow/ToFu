@@ -2,6 +2,8 @@
 //! the node's own permission switch must both authorize the offered root.
 use serde_json::{json, Value};
 use tofu_resource_fabric::ResourceId;
+#[cfg(target_os = "linux")]
+mod execution_stop;
 
 pub(crate) fn run(
     kind: &str,
@@ -64,11 +66,12 @@ fn execute(
         migration::{export_tree, import_tree, transport_tree_version},
         native_workspace::{
             valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceList, NativeWorkspaceRead,
-            NativeWorkspaceMutation, EXPORT, IMPORT, LIST, MUTATE, READ, SEAL_MUTATION, STREAM_PREFIX,
+            NativeWorkspaceMutation, NativeWorkspaceUpload, EXPORT, IMPORT, LIST, MUTATE, READ,
+            SEAL_MUTATION, STREAM_PREFIX, UPLOAD_FILE,
             VERSION,
         },
         workspace_file::WorkspaceReadOperation,
-        workspace_mutation::{apply_remote_mutation, seal_remote_mutation, MutationTicket},
+        workspace_mutation::{apply_remote_mutation, apply_remote_upload, seal_remote_mutation, MutationTicket},
     };
 
     if kind == SEAL_MUTATION {
@@ -78,9 +81,33 @@ fn execute(
         let receipt = seal_remote_mutation(&directory, &ticket).map_err(|error| error.to_string())?;
         return Ok(json!(receipt));
     }
+    #[cfg(target_os = "linux")]
+    if kind == tofu_resource_fabric::native_workspace::CANCEL_EXECUTION {
+        let ticket = serde_json::from_value(params).map_err(|_| "Invalid workspace execution ticket.")?;
+        let directory = crate::config::config_path().with_extension("workspace-mutations");
+        let receipt = execution_stop::request(&directory, credential, &ticket)?;
+        return Ok(json!(receipt));
+    }
     let shares = crate::config::share_roots();
     if kind == tofu_resource_fabric::native_workspace::EXECUTE {
-        return execute_command(node, params, &shares, stop);
+        return execute_command(node, credential, params, &shares, stop);
+    }
+    if kind == UPLOAD_FILE {
+        let command: NativeWorkspaceUpload = serde_json::from_value(params)
+            .map_err(|_| "Invalid workspace upload.")?;
+        approved_root(node, &command.root_id, &command.root_path, &shares, true)?;
+        command.upload.mutation.ticket.validate().map_err(|error| error.to_string())?;
+        if !valid_transfer_id(id) || credential.is_empty() {
+            return Err("The paired link could not authorize the workspace stream.".into());
+        }
+        let url = format!("{base}{STREAM_PREFIX}{id}");
+        let response = crate::http::get_workspace_stream(&url, credential)?;
+        approved_root(node, &command.root_id, &command.root_path, &crate::config::share_roots(), true)?;
+        let directory = crate::config::config_path().with_extension("workspace-mutations");
+        let receipt = apply_remote_upload(
+            &directory, Path::new(&command.root_path), command.upload, response.into_reader(),
+        ).map_err(|error| error.to_string())?;
+        return Ok(json!(receipt));
     }
     if kind == MUTATE {
         let command: NativeWorkspaceMutation = serde_json::from_value(params)
@@ -188,7 +215,7 @@ fn execute(
 }
 
 #[cfg(target_os = "linux")]
-fn execute_command(node: &str, params: Value, shares: &[Value], stop: crate::util::Stop) -> Result<Value, String> {
+fn execute_command(node: &str, credential: &str, params: Value, shares: &[Value], stop: crate::util::Stop) -> Result<Value, String> {
     use std::{io, os::fd::AsRawFd, path::{Path, PathBuf}, sync::{mpsc, Arc}};
     use tofu_resource_fabric::{
         migration::open_workspace_directory,
@@ -198,6 +225,8 @@ fn execute_command(node: &str, params: Value, shares: &[Value], stop: crate::uti
 
     let command: WorkspaceExecCommand = serde_json::from_value(params).map_err(|_| "Invalid workspace command.")?;
     let directory = crate::config::config_path().with_extension("workspace-mutations");
+    command.operation.ticket.validate().map_err(|error| error.to_string())?;
+    let active = execution_stop::Active::register(credential, &command.operation.ticket)?;
     let prepared = || -> Result<_, String> {
         validate_command(&command.command, command.timeout_seconds).map_err(|error| error.to_string())?;
         approved_root(node, &command.root_id, &command.root_path, shares, true)?;
@@ -231,11 +260,16 @@ fn execute_command(node: &str, params: Value, shares: &[Value], stop: crate::uti
             return Ok(json!({"receipt": receipt}));
         }
     };
-    let receipt = execute_remote_command(&directory, &command.operation.ticket, || {
+    let receipt = execute_remote_command(&directory, &command.operation.ticket, command.stop_receipts, || {
+        let command_stop = active.stop();
+        if command_stop.is_set() || stop.is_set() {
+            return Ok(Ok(None));
+        }
         let (send, receive) = mpsc::channel();
-        if let Err(error) = super::exec::start_streamed_command(
+        if let Err(error) = super::exec::start_streamed_command_with_cancel(
             &command.command, &cwd, command.timeout_seconds, None, Arc::new(|_, _| {}),
-            Box::new(move |result| { let _ = send.send(result); }), stop,
+            Box::new(move |result| { let _ = send.send(result); }),
+            move || command_stop.is_set() || stop.is_set(),
         ) {
             return Ok(Err(error));
         }
@@ -246,14 +280,14 @@ fn execute_command(node: &str, params: Value, shares: &[Value], stop: crate::uti
         if let Some(error) = result["error"].as_str().filter(|_| result.get("exit_code").is_none()) {
             return Ok(Err(error.to_owned()));
         }
-        serde_json::from_value::<CommandOutput>(result).map(Ok).map_err(io::Error::other)
+        serde_json::from_value::<CommandOutput>(result).map(|output| Ok(Some(output))).map_err(io::Error::other)
     }).map_err(|error| error.to_string())?;
     drop(work_fd);
     Ok(json!(receipt))
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn execute_command(_: &str, _: Value, _: &[Value], _: crate::util::Stop) -> Result<Value, String> {
+fn execute_command(_: &str, _: &str, _: Value, _: &[Value], _: crate::util::Stop) -> Result<Value, String> {
     Err("Registered workspace commands require a Linux node.".into())
 }
 

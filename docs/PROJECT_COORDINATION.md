@@ -6088,7 +6088,10 @@ is not authorization. The recipient is a system/chat principal, unattended and
 
 brain-attributed; the ordinary user identity contract is not relaxed.
 
-New grants pin the original positive coordinator binding revision. Every birth,
+New grants pin the original positive coordinator binding revision. An imported
+binding may have a logical revision independent of its storage row version.
+Grant checks compare logical revisions, and grant publication uses the current
+row version for its atomic storage comparison. Every birth,
 physical admission, dependency-evidence and publication gate checks that epoch;
 A→B→A rebinding cannot restore old authority. Idempotent replay retains its old
 pin. Legacy unpinned grants remain readable but cannot acquire fresh paid/file

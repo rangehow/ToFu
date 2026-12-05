@@ -45,6 +45,9 @@ anonymous and memory-backed. Curl receives a reference to that file, while
 the payload continues through standard input. The adapter disables curl's
 automatic user configuration load so local curl settings cannot enable
 credential-bearing traces or change redirect behavior.
+Cancellable provider POSTs use the same Hyper and curl routes. For HTTPS
+the adapter retains the curl child through cancellation and waits for it
+to exit before returning a local Stop acknowledgement.
 
 The Rust route specification owner is
 `tofu_core_lib::network_auth::route_specs`. It reads the Settings-owned
@@ -92,6 +95,13 @@ scope. Site scope binds the scheme, host, and port. Each redirect re-enters
 destination admission, and an HTTP response terminates route fallback. The
 provider uses its existing outbound proxy policy. Paired-node clients can also
 borrow an explicitly shared route from their Home after a DNS or TCP failure.
+The default `tofu node fetch` streams the full public response to stdout.
+Home uses the same placement and authorization check for previews and
+streams. The paired data plane carries transfer bytes and the desktop
+command returns a completion receipt. Older providers and JSON clients
+use the bounded response. The native `download_file` tool uses the same
+authorized shared stream on a DNS or TCP failure and stages the complete
+response before publishing to the requested workspace.
 See [Resource Fabric webpage reads](modules/resource_fabric.md#shared-public-webpage-reads).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers

@@ -282,7 +282,7 @@ pub(crate) async fn handle(
             if method != Method::POST {
                 return None;
             }
-            Some(fabric::peer_public_page(routes, method, body, principal, request_id).await)
+            Some(fabric::peer_public_page(routes, method, headers, body, principal, request_id).await)
         }
         DevicesRoute::FabricChangeCreate if method == Method::POST => Some(
             fabric::changes_api::create(routes, method, path, headers, body, principal, request_id).await

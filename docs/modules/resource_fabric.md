@@ -237,8 +237,13 @@ new approval to extend their audience. A paired node can then run
 selected Home after a DNS or TCP failure. A single saved pairing is selected
 automatically. With several pairings, use `--home <attachment ID or name>`.
 The command returns redirect responses to its caller for a new destination
-decision. Clients that need the response status, location, and
-truncation state can use `--json`.
+decision. The default command streams the response body to stdout, so
+scripts and applications can read binary files through the same approved
+route. With a current Home and serving node, the payload uses the paired
+byte stream. The consumer sees successful completion after the provider
+confirms its read. Connection and stalled I/O deadlines still apply.
+Clients that need a bounded response with status, location, and truncation
+state can use `--json`.
 
 The Home accepts the request only from the active pairing's credential.
 The placement check uses the requesting node as consumer and applies current
@@ -252,7 +257,29 @@ independently. Site commands use the paired protocol's `fabric_public_site`
 capability. Page commands retain `fabric_public_page`. The current
 process-local relay accepts the owner and execution process of a personal
 Linux Home. Tenant-bound execution requires a tenant identity at that
-boundary. The existing buffered Desktop response limit applies.
+boundary. The buffered Desktop response limit applies to chat previews,
+`--json`, and replies from older paired nodes. Default `fetch` exits with an
+error on a truncated legacy reply or an interrupted stream. The stream
+offer is bound to the current provider credential and requires its egress
+ceiling when the node opens the upload. Home releases the offer when the
+consumer disconnects.
+
+In ordinary owner chat, `download_file` takes a public URL and a destination
+path for a binary download. The normal web route is tried first and a DNS
+or TCP failure can use a previously approved site or page share. Redirects
+re-enter destination admission. Tofu stages the response on the task
+filesystem until the read completes, then publishes it as one file.
+The destination can be in the current project or use a logical workspace
+address. A destination directory must already exist. Replacing a file
+requires requesting an overwrite.
+
+A registered destination uses its current binding when publication begins.
+Home applies the same writable path grants, paired node ceilings and
+migration lease as other file writes. The byte transport works with local
+registered roots, paired nodes advertising `workspace_file_upload`, and
+pinned SSH hosts with an upload-capable `tofu-fabric` helper. The receiver
+checks the complete byte count before replacing the destination. The
+existing write receipt protects migration if an upload loses its reply.
 
 An origin-wide tunnel would admit additional methods and payloads. The
 chosen scope describes public reads and keeps the destination explicit.
@@ -393,21 +420,31 @@ the command under its existing project command guard and process supervisor.
 The supervisor runs as the node account and reaps the command tree. The
 result identifies the serving node and reports stdout, stderr, exit status
 and timeout. Use `timeout_seconds` to give the supervisor a deadline.
-Closing the conversation wait leaves an admitted command with its node
-supervisor. Relative project directories continue through the Home command
-runtime.
+Stop in the conversation sends a request through Home to the command's
+original paired Linux node. The node advertises `workspace_exec_cancel`.
+It signals the supervisor for that exact binding sequence and fences
+requests received before the command itself. Home reports a confirmed stop
+after the node's terminal receipt. Older nodes can fence commands that have
+yet to start. An admitted command on an older node settles at exit or its
+configured deadline.
+Relative project directories continue through the Home command runtime.
 
 Execution uses the same per-binding sequence and lock as remote writes.
 The node records entry before spawning and records settlement after the
-supervisor finishes. If the termination receipt goes missing, the command
-checkpoint protects the binding on that machine boot. Reads and cutovers
-can proceed once the supervisor has settled or the machine has rebooted.
-The command output is delivered through the bridge and the existing
-provider checkpoint retains its state without retaining stdout or stderr.
+supervisor finishes. Home records a stop request in the pending binding
+record and sends it again when reconciling an unsettled command. If a
+termination receipt goes missing, the command checkpoint protects the
+binding on that machine boot. Reads and cutovers can proceed once the
+supervisor has settled or the machine has rebooted. The existing provider
+checkpoint retains cancellation metadata for one sequence per binding.
+Stdout and stderr travel in the command reply.
 
 **Alternatives considered.** Running on Home after copying the checkout
 uses duplicate storage and can select the wrong toolchain. Sending an
 untracked remote shell leaves the binding free to move during execution.
+Closing only the waiting socket leaves an admitted process running. The
+shared supervisor and checkpoint give Home a completion receipt for the
+same command it asked to stop.
 
 ## SSH adapter & agentless discovery
 

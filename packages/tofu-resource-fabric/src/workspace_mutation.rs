@@ -2,7 +2,35 @@
 //! filesystem authority applies an edit to the live file before publishing.
 
 use serde::{Deserialize, Serialize};
-use std::io;
+use std::{fs::File, io, path::Path};
+
+/// The completed download is staged on the task filesystem. An anonymous
+/// file keeps it out of workspace listings and cleans up when its owner exits.
+pub fn stage_download(workspace: &Path) -> io::Result<File> {
+    tempfile::tempfile_in(workspace)
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileUpload {
+    pub bytes: u64,
+    #[serde(default)]
+    pub overwrite: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceUploadRequest {
+    pub uri: String,
+    pub file: FileUpload,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemoteUpload {
+    pub mutation: RemoteMutation,
+    pub file: FileUpload,
+}
 
 pub const WRITE_STREAM_NAMESPACE: &str = "resource_fabric.workspace_write.v1";
 
@@ -79,7 +107,7 @@ pub fn looks_binary(sample: &[u8]) -> bool {
 }
 
 /// One attempt in the Home's ordered stream for a logical binding.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MutationTicket {
     pub stream: String,
@@ -113,6 +141,7 @@ pub enum MutationReceipt {
     Unknown,
     Busy,
     CommandRunning { boot: String },
+    CommandFinished { cancelled: bool },
 }
 
 impl MutationReceipt {
@@ -131,4 +160,4 @@ pub struct RemoteMutation {
 #[cfg(unix)]
 mod checkpoint;
 #[cfg(unix)]
-pub use checkpoint::{apply_remote_mutation, execute_remote_command, seal_remote_mutation};
+pub use checkpoint::{apply_remote_mutation, apply_remote_upload, execute_remote_command, seal_remote_mutation};

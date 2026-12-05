@@ -65,7 +65,7 @@ impl ProductionToolPort {
     ) -> ToolRun {
         #[cfg(target_os = "linux")]
         {
-            use std::net::Shutdown;
+            use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
                 network::relay_socket,
                 workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
@@ -90,19 +90,28 @@ impl ProductionToolPort {
             if let Err(error) = request.validate() {
                 return refuse(&error.to_string());
             }
-            let Ok(stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout) else {
+            let Ok(mut stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout) else {
                 return refuse("The Home resource connection is unavailable.");
             };
-            let Ok(cancel_stream) = stream.try_clone() else {
+            let Ok(mut cancel_stream) = stream.try_clone() else {
                 return refuse("The Home resource connection could not be opened.");
             };
-            let _guard = cancel.on_cancel(move || {
-                let _ = cancel_stream.shutdown(Shutdown::Both);
-            });
             if cancel.is_cancelled() {
                 return ToolRun::Cancelled { entered: false };
             }
-            match relay_socket::request_workspace_exec(stream, endpoint.owner, &request) {
+            if let Err(error) = relay_socket::send_workspace_exec(&mut stream, endpoint.owner, &request) {
+                return refuse(&format!("The workspace command could not be sent to Home: {error}"));
+            }
+            let _guard = cancel.on_cancel(move || {
+                if cancel_stream.write_all(&[relay_socket::WORKSPACE_EXEC_STOP]).is_err() {
+                    let _ = cancel_stream.shutdown(Shutdown::Both);
+                }
+            });
+            match relay_socket::receive_workspace_exec(stream) {
+                Ok(WorkspaceExecReply::Finished { output, .. }) if output.cancelled => {
+                    ToolRun::Cancelled { entered: true }
+                }
+                Ok(WorkspaceExecReply::Stopped { entered }) => ToolRun::Cancelled { entered },
                 Ok(WorkspaceExecReply::Finished { node, output }) => {
                     let mut stderr = output.stderr;
                     if output.truncated {

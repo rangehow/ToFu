@@ -88,6 +88,7 @@ impl SessionConnector for SqlConnector {
             owner: self.owner,
             reusable: false,
             worker_owner_scope: false,
+            project_integration: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -147,6 +148,7 @@ impl SessionConnector for SqlConnector {
             ));
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
+        session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -212,6 +214,7 @@ struct SqlSession {
     owner: u64,
     reusable: bool,
     worker_owner_scope: bool,
+    project_integration: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -268,11 +271,19 @@ fn paper_library_read(operation: &str) -> bool {
 }
 
 fn paper_cache_read(operation: &str) -> bool {
-    matches!(operation, "paper.report.reopen" | "paper.library.identity")
+    matches!(operation, "paper.report.reopen" | "paper.library.identity" | "paper.podcast.get")
 }
 
 fn paper_library_write(operation: &str) -> bool {
     matches!(operation, "paper.library.put" | "paper.library.delete")
+}
+
+fn paper_podcast_write(operation: &str) -> bool {
+    operation == "paper.podcast.upsert"
+}
+
+fn conversation_lifecycle_write(operation: &str) -> bool {
+    matches!(operation, "conversation.delete" | "conversation.restore" | "conversation.clone")
 }
 
 fn supported_kind(
@@ -312,7 +323,8 @@ fn supported_kind(
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
         operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
-        operation if paper_library_write(operation) => Some("command"),
+        operation if paper_library_write(operation) || paper_podcast_write(operation) => Some("command"),
+        operation if conversation_lifecycle_write(operation) => Some("command"),
         "system.schema_version"
         | "credential.exists"
         | "credential.validate"
@@ -346,6 +358,8 @@ fn supported_kind(
         | "research.artifacts.get"
         | "research.directions.list"
         | "research.workspace.get"
+        | "integration.status"
+        | "integration.workspace.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"
@@ -362,6 +376,9 @@ fn supported_kind(
         | "turn.append_settled"
         | "turn.create_pair"
         | "research.workspace.put"
+        | "integration.workspace.register"
+        | "integration.workspace.discard"
+        | "integration.workspace.save_checkpoint"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,
@@ -1145,10 +1162,22 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
+        let integration_command = match operation {
+            "integration.workspace.submit" | "integration.workspace.retry" => {
+                payload.get("workspace_witness").is_some_and(Value::is_object)
+                    && payload.get("queue_request_id").and_then(Value::as_str).is_some_and(|id| Some(id) == command_id)
+            }
+            "integration.workspace.claim_next" => {
+                payload.get("native_advance").is_some_and(Value::is_object)
+            }
+            _ => false,
+        } && self.project_integration && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner);
         let kind = if automation_kind.is_some() {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
+        } else if integration_command {
+            Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
         } else if device_wait_kind.is_some() {
@@ -1284,9 +1313,12 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || ((paper_library_write(operation) || paper_cache_read(operation))
+            || ((paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation))
                 && payload.get("user_id").and_then(Value::as_u64) != Some(self.owner))
-            || ((paper_library_read(operation) || paper_library_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
+            || (conversation_lifecycle_write(operation)
+                && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                    || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
+            || ((paper_library_read(operation) || paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && automation_kind.is_none()

@@ -18,18 +18,24 @@ const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 /// Protocol features negotiated on every poll (`AgentRegistration.protocol_features`).
 pub fn protocol_features() -> Value {
     let mut features = manifest_protocol_features();
-    use tofu_resource_fabric::network::public_page::{FEATURE, SITE_FEATURE};
+    use tofu_resource_fabric::network::public_page::{FEATURE, SITE_FEATURE, STREAM_FEATURE};
     features[FEATURE] = json!(1);
     features[SITE_FEATURE] = json!(1);
+    #[cfg(unix)]
+    { features[STREAM_FEATURE] = json!(1); }
+    #[cfg(not(unix))]
+    let _ = STREAM_FEATURE;
     #[cfg(unix)]
     {
         features[tofu_resource_fabric::native_workspace::READ_FEATURE] = json!(1);
         features[tofu_resource_fabric::native_workspace::LIST_FEATURE] = json!(1);
         features[tofu_resource_fabric::native_workspace::MUTATION_FEATURE] = json!(1);
+        features[tofu_resource_fabric::native_workspace::UPLOAD_FEATURE] = json!(1);
     }
     #[cfg(target_os = "linux")]
     {
         features[tofu_resource_fabric::native_workspace::EXEC_FEATURE] = json!(1);
+        features[tofu_resource_fabric::native_workspace::EXEC_CANCEL_FEATURE] = json!(1);
     }
     features
 }

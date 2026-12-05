@@ -9,7 +9,7 @@
 pub mod adapter;
 pub mod codex_login;
 pub mod egress;
-pub(crate) use egress::public_page_response;
+pub(crate) use egress::{public_page_head, public_page_response};
 pub mod exec;
 pub mod files;
 pub mod gui;
@@ -70,8 +70,11 @@ const LINK_COMMANDS: &[&str] = &[
     tofu_resource_fabric::native_workspace::EXPORT,
     tofu_resource_fabric::native_workspace::IMPORT,
     tofu_resource_fabric::native_workspace::MUTATE,
+    tofu_resource_fabric::native_workspace::UPLOAD_FILE,
     tofu_resource_fabric::native_workspace::SEAL_MUTATION,
     tofu_resource_fabric::native_workspace::EXECUTE,
+    tofu_resource_fabric::network::public_page::STREAM_COMMAND,
+    tofu_resource_fabric::native_workspace::CANCEL_EXECUTION,
 ];
 
 pub fn is_streamed(cmd_type: &str) -> bool {

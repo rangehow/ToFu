@@ -578,6 +578,17 @@ fn audit_mock_accepts_an_unversioned_document_write() {
 }
 
 #[tokio::test]
+async fn task_abort_refuses_a_replay_record_without_status() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    let response = routes.handle(
+        &Method::POST, "/api/v4/tasks/missing-status/abort", None, &HeaderMap::new(),
+        bytes::Bytes::new(), Some(&admin), "missing-status",
+    ).await.expect("task abort belongs to native routes");
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn audit_endpoint_coverage_inventory() {
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../..")
@@ -1058,6 +1069,9 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         "tok-limited".to_owned(),
         make_principal(2, "key_limited", &["conversations"], false),
     );
+    let mut owner_principal = make_principal(1, "key_owner", &["admin"], false);
+    owner_principal.tenant_id = None;
+    tokens.insert("tok-owner".to_owned(), owner_principal);
     tokens.insert(
         "tok-bridge".to_owned(),
         make_principal(1, "bridge-1", &["agents:bridge"], false),
@@ -1090,6 +1104,10 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
 
     let admin_hdr = [
         ("Authorization", "Bearer tok-admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let owner_hdr = [
+        ("Authorization", "Bearer tok-owner"),
         ("Content-Type", "application/json"),
     ];
     let limited_hdr = [
@@ -1165,12 +1183,22 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     // DX channel returns 409 when not enabled in deployment/config; zero upstream hits.
     let (st, _, _) = send_raw(front_addr, "GET", "/api/v4/channels/dx", &admin_hdr, b"").await;
     assert_eq!(st, 409);
-    // Project integration status requires an active project or `?path=` (400 when none active).
+    // A tenant administrator cannot read personal project integration state.
     let (st, _, _) = send_raw(
         front_addr,
         "GET",
         "/api/v4/project/integration/status",
         &admin_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 403);
+    // With the owner scope and no active project or `?path=`, the request is invalid.
+    let (st, _, _) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/project/integration/status",
+        &owner_hdr,
         b"",
     )
     .await;
@@ -2108,6 +2136,32 @@ async fn mutate_fixture_file(
     }).await.unwrap()
 }
 
+#[cfg(target_os = "linux")]
+async fn verify_workspace_upload(data: &std::path::Path, uri: &str, path: &std::path::Path) {
+    use tofu_resource_fabric::{
+        network::relay_socket,
+        workspace_mutation::{FileUpload, WorkspaceUploadRequest},
+    };
+    let data = data.to_path_buf();
+    let uri = uri.to_owned();
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let payload: Vec<u8> = (0..3 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let upload = |body: &[u8], bytes, overwrite| {
+            let stream = relay_socket::connect(&data, std::time::Duration::from_secs(25)).unwrap();
+            relay_socket::upload_workspace_file(
+                stream, 1, &WorkspaceUploadRequest { uri: uri.clone(), file: FileUpload { bytes, overwrite } },
+                body,
+            ).expect("Home returned the upload receipt")
+        };
+        let description = upload(&payload, payload.len() as u64, false).unwrap();
+        assert_eq!(description, format!("wrote {} bytes to {uri}", payload.len()));
+        assert!(upload(b"incomplete", 100, true).is_err());
+        assert!(std::fs::read(&path).unwrap() == payload);
+        std::fs::remove_file(path).unwrap();
+    }).await.unwrap();
+}
+
 #[cfg(unix)]
 async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::SshAccess>) {
     #[cfg(target_os = "linux")]
@@ -2207,6 +2261,9 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
         assert_eq!(prefix.total_bytes, 3);
         assert_eq!(prefix.bytes, [0, 0x80]);
 
+        verify_workspace_upload(
+            &data, "tofu://workspace/project/files/download.bin", &target.join("download.bin"),
+        ).await;
         if home_target {
             use rustix::fs::{flock, FlockOperation};
             use tofu_resource_fabric::workspace_mutation::{
@@ -2274,7 +2331,7 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             let records = store.records.lock().unwrap();
             let (stream, _) = &records[&("resource_fabric.workspace_write.v1".into(), "1:project:files".into())];
             assert_eq!(stream["pending"]["transport"], "ssh");
-            assert_eq!(stream["sequence"], 2);
+            assert_eq!(stream["sequence"], 4);
             drop(records);
             std::fs::remove_file(target.join("notes.txt")).unwrap();
         }

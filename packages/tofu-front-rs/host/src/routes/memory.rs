@@ -3,7 +3,7 @@
 //! `routes/api_v1/working_facts.py` + `lib/memory/storage/`):
 //! - `GET` / `HEAD` / `POST` `/api/v4/memory`
 //! - `GET` / `HEAD` / `PUT` / `DELETE` `/api/v4/memory/{memory_id}`
-//! - `POST` `/api/v4/memory/{memory_id}/toggle`
+//! - `POST` `/api/v4/memory/{memory_id}/toggle` (flat memories and visible installed skill packages)
 //! - `POST` `/api/v4/memory/merge`
 //! - `GET` / `HEAD` / `POST` `/api/v4/memory/actions/clear`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts`
@@ -16,10 +16,9 @@
 //! - Legacy unmigrated memory stores (present `.tofu/skills/global`, flat
 //!   `.tofu/skills/*.md`, or package dirs inside `memories/global`) and files
 //!   with nested YAML `metadata:` blocks fall through cleanly to Python.
-//! - Toggling installed skill packages via `/api/v4/memory/{id}/toggle` or
-//!   merging missing source IDs falls through cleanly to Python.
 
 use crate::auth::AuthContext;
+use crate::routes::skills::{self, SkillToggleError};
 use crate::routes::{
     civil_from_unix_secs, is_strict_int, now_millis, parse_json_body, percent_decode_segment,
     query_param, random_hex, require_owner_id, sha256_hex, sort_json_value, v4_bad_request,
@@ -2457,7 +2456,7 @@ pub(crate) fn write_text_file_atomic(
     Ok(())
 }
 
-fn memory_fs_mutex() -> &'static Mutex<()> {
+pub(super) fn memory_fs_mutex() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -3282,7 +3281,10 @@ enum LocatedMemory {
         scope: &'static str,
         record: Map<String, Value>,
     },
-    Package,
+    Package {
+        directory: PathBuf,
+        scope: &'static str,
+    },
     NotFound,
     Fallback,
 }
@@ -3291,9 +3293,27 @@ fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> 
     if has_pending_legacy_migration(data_dir, project_path) {
         return LocatedMemory::Fallback;
     }
+    locate_flat_memory_on_disk(data_dir, project_path, memory_id, FlatMemoryLookup::Ordinary)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlatMemoryLookup {
+    Ordinary,
+    MergeSource,
+}
+
+fn locate_flat_memory_on_disk(
+    data_dir: &Path,
+    project_path: &Path,
+    memory_id: &str,
+    lookup: FlatMemoryLookup,
+) -> LocatedMemory {
     let global_pkg = data_dir.join("skills").join("global").join(memory_id);
     if global_pkg.is_dir() && global_pkg.join("SKILL.md").is_file() {
-        return LocatedMemory::Package;
+        return LocatedMemory::Package {
+            directory: global_pkg,
+            scope: "global",
+        };
     }
     let candidates = [
         (
@@ -3312,21 +3332,38 @@ fn locate_flat_memory(data_dir: &Path, project_path: &Path, memory_id: &str) -> 
         ),
     ];
     for (filepath, scope) in candidates {
-        if filepath.exists() {
-            return match read_flat_memory_file(&filepath, scope, true, false) {
-                FlatFileOutcome::Ok(Value::Object(record)) => LocatedMemory::Flat {
-                    filepath,
-                    scope,
-                    record,
-                },
-                FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip => LocatedMemory::NotFound,
-                FlatFileOutcome::Fallback => LocatedMemory::Fallback,
-            };
+        let exists = match lookup {
+            FlatMemoryLookup::Ordinary => filepath.exists(),
+            FlatMemoryLookup::MergeSource => match std::fs::symlink_metadata(&filepath) {
+                Ok(_) => true,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => return LocatedMemory::Fallback,
+            },
+        };
+        if !exists {
+            continue;
         }
+        return match read_flat_memory_file(&filepath, scope, true, false) {
+            FlatFileOutcome::Ok(Value::Object(record)) => LocatedMemory::Flat {
+                filepath,
+                scope,
+                record,
+            },
+            FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip
+                if lookup == FlatMemoryLookup::MergeSource =>
+            {
+                LocatedMemory::Fallback
+            }
+            FlatFileOutcome::Ok(_) | FlatFileOutcome::Skip => LocatedMemory::NotFound,
+            FlatFileOutcome::Fallback => LocatedMemory::Fallback,
+        };
     }
     let proj_pkg = project_path.join(".tofu").join("skills").join(memory_id);
     if proj_pkg.is_dir() && proj_pkg.join("SKILL.md").is_file() {
-        return LocatedMemory::Package;
+        return LocatedMemory::Package {
+            directory: proj_pkg,
+            scope: "project",
+        };
     }
     LocatedMemory::NotFound
 }
@@ -3381,7 +3418,7 @@ pub(crate) fn find_lesson_by_id(
     }
     match locate_flat_memory(data_dir, project_path, memory_id) {
         LocatedMemory::Flat { record, .. } => Ok(Some(record)),
-        LocatedMemory::Package | LocatedMemory::NotFound => Ok(None),
+        LocatedMemory::Package { .. } | LocatedMemory::NotFound => Ok(None),
         LocatedMemory::Fallback => Err(()),
     }
 }
@@ -3589,7 +3626,7 @@ async fn handle_update_memory(
                     scope,
                     record,
                 } => (filepath, scope, record),
-                LocatedMemory::Package => {
+                LocatedMemory::Package { .. } => {
                     return UpdateOutcome::BadRequest(package_guard_message(&id_clean, "update"));
                 }
                 LocatedMemory::NotFound => return UpdateOutcome::NotFound,
@@ -3673,7 +3710,7 @@ async fn handle_delete_memory(
                 }
                 DeleteOutcome::Deleted
             }
-            LocatedMemory::Package => {
+            LocatedMemory::Package { .. } => {
                 DeleteOutcome::BadRequest(package_guard_message(&id_clean, "delete"))
             }
             LocatedMemory::NotFound => DeleteOutcome::NotFound,
@@ -3710,9 +3747,9 @@ async fn handle_toggle_memory(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
+    let Some(owner_user_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
-    }
+    };
     let parsed = match parse_json_body(body, headers, false, true, Some(&["enabled"])) {
         Ok(m) => m,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
@@ -3740,23 +3777,52 @@ async fn handle_toggle_memory(
     enum ToggleOutcome {
         Ok(Value),
         NotFound,
+        PackageUnavailable,
         Fallback,
         IoError(String),
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
-        let (filepath, scope, mut target) =
-            match locate_flat_memory(&data_dir, &project_path, &id_clean) {
-                LocatedMemory::Flat {
-                    filepath,
+        let owner_package = skills::owner_global_skills_dir(&data_dir, owner_user_id).join(&id_clean);
+        let located = if owner_package.join("SKILL.md").is_file() {
+            LocatedMemory::Package {
+                directory: owner_package,
+                scope: "global",
+            }
+        } else {
+            locate_flat_memory(&data_dir, &project_path, &id_clean)
+        };
+        let (filepath, scope, mut target) = match located {
+            LocatedMemory::Flat {
+                filepath,
+                scope,
+                record,
+            } => (filepath, scope, record),
+            LocatedMemory::Package { directory, scope } => {
+                return match skills::toggle_memory_skill_package(
+                    &data_dir,
+                    &project_path,
+                    &directory,
                     scope,
-                    record,
-                } => (filepath, scope, record),
-                // Installed skill packages can be toggled in Python; fall through cleanly.
-                LocatedMemory::Package | LocatedMemory::Fallback => return ToggleOutcome::Fallback,
-                LocatedMemory::NotFound => return ToggleOutcome::NotFound,
-            };
+                    &id_clean,
+                    owner_user_id,
+                    explicit_enabled,
+                ) {
+                    Ok(updated) => {
+                        if let Some(parent) = directory.parent() {
+                            invalidate_memory_listing_snapshot(&data_dir, parent, scope);
+                        }
+                        ToggleOutcome::Ok(updated)
+                    }
+                    Err(SkillToggleError::NotFound) => ToggleOutcome::NotFound,
+                    Err(SkillToggleError::Unavailable) => ToggleOutcome::PackageUnavailable,
+                    Err(SkillToggleError::Io(error)) => ToggleOutcome::IoError(error.to_string()),
+                };
+            }
+            LocatedMemory::Fallback => return ToggleOutcome::Fallback,
+            LocatedMemory::NotFound => return ToggleOutcome::NotFound,
+        };
         let cur_enabled = target
             .get("enabled")
             .and_then(Value::as_bool)
@@ -3779,6 +3845,14 @@ async fn handle_toggle_memory(
     match outcome {
         ToggleOutcome::Ok(val) => Some(v4_json_response(method, StatusCode::OK, &val, request_id)),
         ToggleOutcome::NotFound => Some(v4_not_found(method, "Memory not found", path, request_id)),
+        ToggleOutcome::PackageUnavailable => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_package_toggle_unavailable",
+            "Installed skill package configuration cannot be toggled",
+            path,
+            request_id,
+        )),
         ToggleOutcome::Fallback => None,
         ToggleOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
@@ -3877,30 +3951,52 @@ async fn handle_merge_memories(
     enum MergeOutcome {
         Merged(Value),
         BadRequest(String),
-        Fallback,
+        SourceUnavailable(String),
         IoError(String),
     }
 
     let outcome = tokio::task::spawn_blocking(move || {
         let _guard = memory_fs_mutex().lock().unwrap_or_else(|p| p.into_inner());
         if has_pending_legacy_migration(&data_dir, &project_path) {
-            return MergeOutcome::Fallback;
+            return MergeOutcome::SourceUnavailable(
+                "Memory sources require legacy storage migration".to_owned(),
+            );
         }
         let mut sources: Vec<(String, PathBuf, &'static str, Map<String, Value>)> =
             Vec::with_capacity(memory_ids.len());
+        let mut missing = Vec::new();
+        let mut unavailable = Vec::new();
+        let mut package = None;
         for sid in &memory_ids {
-            match locate_flat_memory(&data_dir, &project_path, sid) {
+            match locate_flat_memory_on_disk(
+                &data_dir,
+                &project_path,
+                sid,
+                FlatMemoryLookup::MergeSource,
+            ) {
                 LocatedMemory::Flat {
                     filepath,
                     scope,
                     record,
                 } => sources.push((sid.clone(), filepath, scope, record)),
-                LocatedMemory::Package => {
-                    return MergeOutcome::BadRequest(package_guard_message(sid, "merge"));
+                LocatedMemory::Package { .. } => {
+                    package.get_or_insert(sid.as_str());
                 }
-                // Missing source raises ValueError in Python; fall through cleanly.
-                LocatedMemory::NotFound | LocatedMemory::Fallback => return MergeOutcome::Fallback,
+                LocatedMemory::NotFound => missing.push(sid.as_str()),
+                LocatedMemory::Fallback => unavailable.push(sid.as_str()),
             }
+        }
+        if !unavailable.is_empty() {
+            return MergeOutcome::SourceUnavailable(format!(
+                "Cannot read merge sources: {}",
+                unavailable.join(", ")
+            ));
+        }
+        if !missing.is_empty() {
+            return MergeOutcome::BadRequest(format!("Memories not found: {}", missing.join(", ")));
+        }
+        if let Some(id) = package {
+            return MergeOutcome::BadRequest(package_guard_message(id, "merge"));
         }
         let merged_tags = match explicit_tags {
             Some(t) => t,
@@ -3990,7 +4086,14 @@ async fn handle_merge_memories(
             request_id,
         )),
         MergeOutcome::BadRequest(detail) => Some(v4_bad_request(method, &detail, path, request_id)),
-        MergeOutcome::Fallback => None,
+        MergeOutcome::SourceUnavailable(detail) => Some(crate::routes::v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "memory_merge_source_unavailable",
+            &detail,
+            path,
+            request_id,
+        )),
         MergeOutcome::IoError(msg) => Some(v4_internal_error(method, &msg, path, request_id)),
     }
 }

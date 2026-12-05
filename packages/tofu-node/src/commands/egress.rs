@@ -429,46 +429,104 @@ pub(super) fn adapter_auth_files(
 }
 
 /// Read one node-local webpage export with the node's ordinary route.
-fn public_page_request(
+fn open_public_page(
     params: &Value,
     scope: tofu_resource_fabric::network::public_page::PublicWebScope,
-) -> Value {
+    stream: bool,
+) -> Result<ureq::Response, String> {
     use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebShare, PAGE_REQUEST_TIMEOUT};
 
     if params["method"] != "GET" {
-        return json!({"error": "Webpage exports only support GET"});
+        return Err("Webpage exports only support GET".into());
     }
     let Some(page) = params["url"].as_str().and_then(PublicPage::parse) else {
-        return json!({"error": "Invalid public webpage"});
+        return Err("Invalid public webpage".into());
     };
     let share = PublicWebShare::for_request(page.clone(), scope);
     if !share.is_some_and(|share| {
         crate::inventory::network::public_web_exports(&crate::config::load()).contains(&share)
     }) {
-        return json!({"error": "This webpage is not shared by the node at the requested scope"});
+        return Err("This webpage is not shared by the node at the requested scope".into());
     }
-    let timeout = match timeout_seconds(params, PAGE_REQUEST_TIMEOUT.as_millis() as i64, 1.0, 60.0) {
-        Ok(seconds) => Duration::from_secs_f64(seconds),
-        Err(error) => return json!({"error": error}),
+    let response = if stream {
+        crate::http::open_public_page_stream(&page, PAGE_REQUEST_TIMEOUT)
+    } else {
+        let timeout = Duration::from_secs_f64(timeout_seconds(
+            params, PAGE_REQUEST_TIMEOUT.as_millis() as i64, 1.0, 60.0,
+        )?);
+        crate::http::request_public_page(&page, "GET", timeout)
     };
-    let outcome = crate::http::request_public_page(&page, "GET", timeout)
-        .ok()
-        .and_then(public_page_response);
-    outcome.map_or_else(|| json!({"error": "The node could not read the shared webpage"}), |reply| json!(reply))
+    response.map_err(|_| "The node could not read the shared webpage".into())
 }
 
-pub(crate) fn public_page_response(response: ureq::Response) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
-    use tofu_resource_fabric::network::public_page::PublicPageReply;
+fn public_page_request(
+    params: &Value,
+    scope: tofu_resource_fabric::network::public_page::PublicWebScope,
+) -> Value {
+    match open_public_page(params, scope, false).and_then(|response| {
+        public_page_response(response).ok_or_else(|| "The node could not read the shared webpage".into())
+    }) {
+        Ok(reply) => json!(reply),
+        Err(error) => json!({"error": error}),
+    }
+}
 
+#[cfg(unix)]
+pub(crate) fn stream_public_page(
+    id: &str, base: &str, credential: &str, params: &Value,
+) -> Result<(), String> {
+    use std::io::{Cursor, Read};
+    use tofu_resource_fabric::{
+        native_workspace::{valid_transfer_id, STREAM_PREFIX},
+        network::public_page::{PublicWebScope, FEATURE, PAGE_REQUEST_TIMEOUT, SITE_FEATURE},
+    };
+
+    if !valid_transfer_id(id) || credential.is_empty() {
+        return Err("The paired link could not authorize the webpage stream.".into());
+    }
+    let scope = match params["target"].as_str() {
+        Some(FEATURE) => PublicWebScope::Page,
+        Some(SITE_FEATURE) => PublicWebScope::Site,
+        _ => return Err("Invalid webpage share scope.".into()),
+    };
+    let response = open_public_page(params, scope, true)?;
+    let head = public_page_head(&response).ok_or("Invalid public webpage response headers.")?;
+    let prefix = head.encode().map_err(|_| "Invalid public webpage response headers.")?;
+    let url = format!("{base}{STREAM_PREFIX}{id}");
+    crate::http::put_paired_stream(
+        &url, credential, Cursor::new(prefix).chain(response.into_reader()), Some(PAGE_REQUEST_TIMEOUT),
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stream_public_page(_: &str, _: &str, _: &str, _: &Value) -> Result<(), String> {
+    Err("Streaming public webpage reads require a POSIX node.".into())
+}
+
+pub(crate) fn public_page_head(
+    response: &ureq::Response,
+) -> Option<tofu_resource_fabric::network::public_page::PublicPageHead> {
     if response.header("Content-Encoding").is_some_and(|encoding| {
         !encoding.eq_ignore_ascii_case("identity")
     }) {
         return None;
     }
-    let mut reply = PublicPageReply {
+    Some(tofu_resource_fabric::network::public_page::PublicPageHead {
         status: response.status(),
         content_type: response.header("Content-Type").unwrap_or_default().into(),
         location: response.header("Location").map(str::to_owned),
+        content_length: response.header("Content-Length").and_then(|value| value.parse().ok()),
+    })
+}
+
+pub(crate) fn public_page_response(response: ureq::Response) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+    use tofu_resource_fabric::network::public_page::PublicPageReply;
+
+    let head = public_page_head(&response)?;
+    let mut reply = PublicPageReply {
+        status: head.status,
+        content_type: head.content_type,
+        location: head.location,
         body_b64: String::new(),
         truncated: false,
     };

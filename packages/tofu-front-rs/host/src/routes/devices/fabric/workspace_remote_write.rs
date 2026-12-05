@@ -11,16 +11,16 @@ use tofu_resource_fabric::{
     access::SshAccess,
     inventory::SshHostProjection,
     migration::SshWorkspaceConnection,
-    native_workspace::{NativeWorkspaceMutation, MUTATE},
+    native_workspace::{NativeWorkspaceMutation, NativeWorkspaceUpload, MUTATE, UPLOAD_FILE},
     registered::config_list,
     workspace::{DistributedWorkspace, ResolvedPath},
     workspace_execution::{WorkspaceExecCommand, WorkspaceExecRequest, WorkspaceExecResult},
     workspace_mutation::{
-        FileMutation, MutationReceipt, MutationTicket, RemoteMutation, WRITE_STREAM_NAMESPACE,
+        FileMutation, FileUpload, MutationReceipt, MutationTicket, RemoteMutation, RemoteUpload, WRITE_STREAM_NAMESPACE,
     },
     AccessKind, Inventory, NodeId, WorkspaceId,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "transport", rename_all = "snake_case", deny_unknown_fields)]
@@ -42,6 +42,8 @@ struct WriteStream {
     stream: String,
     sequence: u64,
     pending: Option<Provider>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    stop_requested: bool,
 }
 
 impl WriteStream {
@@ -49,6 +51,20 @@ impl WriteStream {
         MutationTicket {
             stream: self.stream.clone(),
             sequence: self.sequence,
+        }
+    }
+}
+
+pub(super) enum MutationInput {
+    Text(FileMutation),
+    Upload(FileUpload, tokio::net::unix::OwnedReadHalf),
+}
+
+impl MutationInput {
+    fn native_command(&self) -> &'static str {
+        match self {
+            Self::Text(_) => MUTATE,
+            Self::Upload(..) => UPLOAD_FILE,
         }
     }
 }
@@ -235,7 +251,7 @@ impl Binding<'_> {
             return Ok(None);
         };
         if let Some(provider) = stream.pending.as_ref() {
-            let receipt = provider.seal(routes, self.owner, &stream.ticket()).await.map_err(|_| {
+            let receipt = provider.seal(routes, self.owner, &stream.ticket(), stream.stop_requested).await.map_err(|_| {
                 io::Error::new(io::ErrorKind::NotConnected, format!(
                     "A previous write is unconfirmed. Reconnect the original workspace provider {} to settle it.",
                     provider.node(),
@@ -248,6 +264,7 @@ impl Binding<'_> {
                 ));
             }
             stream.pending = None;
+            stream.stop_requested = false;
             version = self.write(routes, &stream, version).await?;
         }
         Ok(Some((stream, version)))
@@ -260,11 +277,11 @@ impl Binding<'_> {
         inventory: &Inventory,
         path: ResolvedPath,
         root: String,
-        operation: FileMutation,
+        operation: MutationInput,
     ) -> io::Result<MutationReceipt> {
         let _lock = self.lock(routes).await?;
         let previous = self.read_settled(routes).await?;
-        let endpoint = Endpoint::select(routes, self.owner, tenant, inventory, &path).await?;
+        let endpoint = Endpoint::select(routes, self.owner, tenant, inventory, &path, operation.native_command()).await?;
         let (stream, entered) = self.reserve(routes, previous, endpoint.provider(&path.node_id)).await?;
         let request = RemoteMutation { ticket: stream.ticket(), relative: path.relative };
         let receipt = endpoint.mutate(routes, path.resource_id, root, request, operation).await
@@ -282,24 +299,73 @@ impl Binding<'_> {
         path: ResolvedPath,
         root: String,
         request: WorkspaceExecRequest,
+        mut stop: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<WorkspaceExecResult> {
         let _lock = self.lock(routes).await?;
         let previous = self.read_settled(routes).await?;
+        if *stop.borrow() {
+            return Ok(WorkspaceExecResult { receipt: MutationReceipt::NotStarted, output: None });
+        }
         let provider = Provider::Native {
             node: path.node_id.clone(),
             credential_id: link.credential.clone(),
             tenant: link.tenant.clone(),
         };
-        let (stream, entered) = self.reserve(routes, previous, provider).await?;
+        let (mut stream, mut entered) = self.reserve(routes, previous, provider).await?;
+        let ticket = stream.ticket();
+        let stop_receipts = routes.desktop_commands.workspace_operation_available(
+            &link, tofu_resource_fabric::native_workspace::CANCEL_EXECUTION,
+        );
         let command = WorkspaceExecCommand {
             root_id: path.resource_id,
             root_path: root,
-            operation: RemoteMutation { ticket: stream.ticket(), relative: path.relative },
+            operation: RemoteMutation { ticket: ticket.clone(), relative: path.relative },
             command: request.command,
             timeout_seconds: request.timeout_seconds,
+            stop_receipts,
         };
-        let result = routes.workspace_bridge.execute(routes, &link, command).await
-            .map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, format!(
+        let run = routes.workspace_bridge.execute(routes, &link, command);
+        tokio::pin!(run);
+        let result = tokio::select! {
+            result = &mut run => result,
+            changed = stop.changed() => {
+                if changed.is_ok() {
+                    stream.stop_requested = true;
+                    if let Ok(version) = self.write(routes, &stream, entered).await {
+                        entered = version;
+                    }
+                    let confirmed_stop = async {
+                        let receipt = if stop_receipts {
+                            routes.workspace_bridge.stop_execution(routes, &link, &ticket).await
+                        } else {
+                            routes.workspace_bridge.seal_mutation(routes, &link, &ticket).await
+                        };
+                        if let Ok(receipt @ (MutationReceipt::NotStarted | MutationReceipt::CommandFinished { cancelled: true })) = receipt {
+                            return WorkspaceExecResult { receipt, output: None };
+                        }
+                        std::future::pending().await
+                    };
+                    let wait = async {
+                        tokio::pin!(confirmed_stop);
+                        tokio::select! {
+                            result = &mut run => match result {
+                                Ok(outcome) if !outcome.receipt.may_still_change_files() => outcome,
+                                _ => confirmed_stop.await,
+                            },
+                            outcome = &mut confirmed_stop => outcome,
+                        }
+                    };
+                    let ttl = std::time::Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+                    match tokio::time::timeout(ttl, wait).await {
+                        Ok(result) => Ok(result),
+                        _ => routes.workspace_bridge.seal_mutation(routes, &link, &ticket).await
+                            .map(|receipt| WorkspaceExecResult { receipt, output: None }),
+                    }
+                } else {
+                    run.await
+                }
+            }
+        }.map_err(|_| io::Error::new(io::ErrorKind::ConnectionAborted, format!(
                 "The command on {} has no confirmed result. Inspect {} before issuing another command.",
                 path.node_id, request.uri,
             )))?;
@@ -320,6 +386,7 @@ impl Binding<'_> {
                     stream: random_hex(16).map_err(io::Error::other)?,
                     sequence: 0,
                     pending: None,
+                    stop_requested: false,
                 },
                 0,
             ),
@@ -340,6 +407,7 @@ impl Binding<'_> {
         // The provider has stopped this ticket. If clearing the Home record
         // loses its reply, the next operation can seal the same ticket again.
         stream.pending = None;
+        stream.stop_requested = false;
         let _ = self.write(routes, &stream, entered).await;
     }
 }
@@ -360,6 +428,7 @@ impl Provider {
         routes: &NativeRoutes,
         owner: i64,
         ticket: &MutationTicket,
+        stop_requested: bool,
     ) -> io::Result<MutationReceipt> {
         match self {
             Self::Native {
@@ -372,10 +441,12 @@ impl Provider {
                     .map_err(storage_error)?
                     .filter(|link| link.credential == *credential_id)
                     .ok_or(io::ErrorKind::NotConnected)?;
-                routes
-                    .workspace_bridge
-                    .seal_mutation(routes, &link, ticket)
-                    .await
+                if stop_requested && routes.desktop_commands.workspace_operation_available(
+                    &link, tofu_resource_fabric::native_workspace::CANCEL_EXECUTION,
+                ) {
+                    return routes.workspace_bridge.stop_execution(routes, &link, ticket).await;
+                }
+                routes.workspace_bridge.seal_mutation(routes, &link, ticket).await
             }
             Self::Ssh { node, identity } => {
                 let (config, _) = load_config(routes, owner).await.map_err(storage_error)?;
@@ -387,7 +458,7 @@ impl Provider {
                     .ok_or(io::ErrorKind::NotConnected)?
                     .ssh;
                 let connection = ssh_connection(ssh).await?;
-                run_ssh(connection.seal_mutation_command(ticket)?, None).await
+                run_ssh(connection.seal_mutation_command(ticket)?, None::<&[u8]>).await
             }
         }
     }
@@ -408,6 +479,7 @@ impl Endpoint {
         tenant: &str,
         inventory: &Inventory,
         path: &ResolvedPath,
+        command: &str,
     ) -> io::Result<Self> {
         let node = inventory
             .node(&path.node_id)
@@ -422,7 +494,7 @@ impl Endpoint {
                     if let Some(link) = link.filter(|link| {
                         routes
                             .desktop_commands
-                            .workspace_operation_available(link, MUTATE)
+                            .workspace_operation_available(link, command)
                     }) {
                         return Ok(Self::Native(link));
                     }
@@ -465,24 +537,26 @@ impl Endpoint {
         root_id: tofu_resource_fabric::ResourceId,
         root: String,
         request: RemoteMutation,
-        operation: FileMutation,
+        operation: MutationInput,
     ) -> io::Result<MutationReceipt> {
-        match self {
-            Self::Native(link) => {
-                let command = NativeWorkspaceMutation {
-                    root_id,
-                    root_path: root,
-                    mutation: request,
-                };
-                routes
-                    .workspace_bridge
-                    .mutate(routes, &link, command, operation)
-                    .await
+        match (self, operation) {
+            (Self::Native(link), MutationInput::Text(operation)) => {
+                let command = NativeWorkspaceMutation { root_id, root_path: root, mutation: request };
+                routes.workspace_bridge.mutate(routes, &link, command, operation).await
             }
-            Self::Ssh { connection, .. } => {
+            (Self::Native(link), MutationInput::Upload(file, body)) => {
+                let command = NativeWorkspaceUpload {
+                    root_id, root_path: root, upload: RemoteUpload { mutation: request, file },
+                };
+                routes.workspace_bridge.upload(routes, &link, command, body).await
+            }
+            (Self::Ssh { connection, .. }, MutationInput::Text(operation)) => {
                 let body = serde_json::to_vec(&operation).map_err(io::Error::other)?;
                 let command = connection.mutation_command(Path::new(&root), &request)?;
-                // Keep the pinned host trust file alive through execution.
+                run_ssh(command, Some(body.as_slice())).await
+            }
+            (Self::Ssh { connection, .. }, MutationInput::Upload(file, body)) => {
+                let command = connection.upload_command(Path::new(&root), &RemoteUpload { mutation: request, file })?;
                 run_ssh(command, Some(body)).await
             }
         }
@@ -505,17 +579,28 @@ async fn ssh_connection(access: SshAccess) -> io::Result<SshWorkspaceConnection>
         .map_err(io::Error::other)?
 }
 
-async fn run_ssh(command: Command, body: Option<Vec<u8>>) -> io::Result<MutationReceipt> {
+async fn run_ssh(command: Command, body: Option<impl tokio::io::AsyncRead + Unpin>) -> io::Result<MutationReceipt> {
     let sending = body.is_some();
     let mut command = tokio::process::Command::from(command);
     let mut child = command.kill_on_drop(true).spawn()?;
     let stdout = child.stdout.take().expect("piped SSH workspace receipt");
     let mut stdin = child.stdin.take();
+    let deadline = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
     let exchange = async {
         let send = async {
             if let (Some(mut stdin), Some(body)) = (stdin.take(), body) {
-                // The remote helper can refuse before consuming stdin.
-                let _ = stdin.write_all(&body).await;
+                // The helper may refuse before reading. Keep its receipt
+                // authoritative even if the upload pipe closes first.
+                let mut body = BufReader::new(body);
+                while let Ok(Ok(bytes)) = tokio::time::timeout(deadline, body.fill_buf()).await {
+                    if bytes.is_empty() || !matches!(
+                        tokio::time::timeout(deadline, stdin.write_all(bytes)).await, Ok(Ok(()))
+                    ) {
+                        break;
+                    }
+                    let sent = bytes.len();
+                    body.consume(sent);
+                }
                 let _ = stdin.shutdown().await;
             }
         };
@@ -541,11 +626,12 @@ async fn run_ssh(command: Command, body: Option<Vec<u8>>) -> io::Result<Mutation
                 Err(io::ErrorKind::NotConnected.into())
             }
         };
-        let (_, receipt) = tokio::join!(send, receive);
-        receipt
+        tokio::pin!(receive);
+        tokio::select! {
+            receipt = &mut receive => receipt,
+            _ = send => tokio::time::timeout(deadline, receive).await
+                .map_err(|_| io::ErrorKind::TimedOut)?,
+        }
     };
-    let deadline = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
-    tokio::time::timeout(deadline, exchange)
-        .await
-        .map_err(|_| io::ErrorKind::TimedOut)?
+    exchange.await
 }

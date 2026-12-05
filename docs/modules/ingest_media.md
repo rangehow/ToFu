@@ -85,9 +85,10 @@ image for the selected API-key protocol. Regenerate reopens the retained
 images for the submitted Turn. Edit and resend can replace the image list
 under the submitted Turn's revision fence. The same storage transaction
 resolves and retains any replacement image IDs under the signed-in owner.
-The composed-server image tests use the durable Attempt's `startedAt` to
-begin their settlement wait after the resident claims the work. They verify
-the actual provider request bytes on TofuDB and SQLite.
+The composed-server image, document and video tests use the same durable
+Attempt wait. Its `startedAt` begins the settlement budget after the resident
+claims the work. These tests verify provider request contents on TofuDB and
+SQLite.
 
 An ordinary video Turn retains the selected Knowledge video by owner, ID and
 digest. The resident verifies the original and projects its bytes to the
@@ -129,17 +130,28 @@ upload retention ownership.
 Library write receipts use fixed-width random suffixes so every accepted shelf
 ID fits the separate storage command-ID wire limit.
 
-**Podcast admission — Problem:** the HTTP adapter coordinated report checks,
-cache selection, index registration and worker submission itself; registering
-before task creation let orphan pruning erase the live dedup identity.
-**Decision:** `lib/paper/podcast_engine/service.py::start_podcast` owns that
-domain admission path and claims through `ProductionRuntime.claim_task`.
-Owner, paper, mode, language, effective voice and model identify live work;
-`force` bypasses completed cache only. Submission failure settles through the
-same TaskRuntime and remains retryable. Script/audio validation, publication
-and cancellation retain their existing worker/runtime owners.
-**Alternative rejected:** swapping two route statements leaves concurrent
-check/create races and keeps lifecycle policy in an HTTP adapter.
+**Native Podcast script admission.** A browser start reuses an exact saved
+variant or loads the caller's persisted report. Without an available speech
+route, the native handler can call a canonical loopback language model with
+explicit zero USD input and output prices. The existing task registry
+coalesces live requests for the same owner, tenant, paper, variant and model.
+A different model for the same active variant receives a conflict.
+Completed scripts pass the Rust structure, duration, source and figure
+checks. The selected authority must acknowledge the script-only row before
+polling reports completion. The same transcript is available after restarting
+the API process. With `force`, a model or validation failure leaves the
+existing saved script available. A restart of the API process
+can interrupt work before publication. Paid models and new audio production
+still require their execution and charging owners.
+
+**Podcast tab reads.** Status compiles the authenticated owner's available
+speech routes from the model-routing catalog. Saved podcasts use the exact
+paper hash, mode, language and configured default voice. The lookup and
+transcript return the same cached script and media reference. Audio URLs
+require a completed row and an existing file confined to the owner's
+paper-specific upload directory. The transcript remains readable when its
+audio is unavailable. An interrupted row preserves its interrupted state
+in the browser.
 
 **Browser report reopen ownership.** Problem: a method-absence branch repeated
 live/preferred/fallback resolution in the browser beside the server resolver.
@@ -152,7 +164,16 @@ client. Deepen refreshes its saved metadata through `reportCache`, which
 sends the exact paper hash and report language to the standalone Rust server.
 Cached hits on `POST /api/v4/paper/report/lookup` share the same Rust projection.
 Only plain English and Chinese reports can fall back to each other, with
-companions from the selected language.
+companions from the selected language. An exact authenticated owner, tenant,
+paper hash, and language match reconnects the current process’s running worker
+before cache selection. When the worker completes, its native poll returns
+the generated report. Active reconnect follows the worker process’s lifetime.
+Paper Stop looks up the exact report worker by task ID, owner, and tenant.
+The worker chooses its completion or Stop receipt under the same registry
+lock. An acknowledged Stop confirms local provider transport termination,
+and repeated Stop requests share that result. A previously completed report
+retains its terminal snapshot. Provider-side charges follow the provider's
+request and usage evidence.
 Alternative rejected: retaining a second browser resolver solely for incomplete
 test facades creates an unexercised production policy. The real endpoint-registry
 spec checks single-lookup payloads and the separate Deepen cache request; review

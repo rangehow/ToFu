@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tofu_front_host::{resource_egress, routes::NativeRoutes};
 use tofu_resource_fabric::network::public_page::{
-    PublicPage, PublicWebScope, PublicWebShare, PEER_PAGE_PATH,
+    PublicPage, PublicWebScope, PublicWebShare, PEER_PAGE_PATH, STREAM_COMMAND, STREAM_FEATURE,
+    STREAM_MEDIA_TYPE,
 };
 use tofu_resource_fabric::network::relay_socket;
 
@@ -117,6 +118,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     };
     agent["protocol_features"][feature] = json!(1);
     let mut manifest_update = agent.clone();
+    agent["protocol_features"][STREAM_FEATURE] = json!(1);
     let first = poll(&attached, agent.clone(), json!([])).await;
     assert_eq!(first["manifest_resync_required"], false, "{first}");
     agent.as_object_mut().unwrap().remove("manifest");
@@ -300,7 +302,10 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         .unwrap()
         .with_auth(Arc::new(AuthGate::with_policy(
             Arc::new(TestValidator {
-                tokens: HashMap::from([("wire-token".into(), borrower.clone())]),
+                tokens: HashMap::from([
+                    ("wire-token".into(), borrower.clone()),
+                    ("wire-provider".into(), attached.clone()),
+                ]),
             }),
             AuthMode::MultiUser,
             false,
@@ -342,6 +347,49 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         assert_eq!(status, 200);
         assert_eq!(headers["cache-control"], "no-store");
         assert_eq!(reply["body_b64"], "ZnJvbSBub2Rl");
+
+        use tofu_resource_fabric::network::public_page::{PublicPageHead, MAX_REPLY_BYTES};
+        for complete in [true, false] {
+            let consumer = tokio::spawn(request_stream(address, target));
+            let command = next_command().await;
+            assert_eq!(command["type"], STREAM_COMMAND, "{command}");
+            assert_eq!(command["params"], json!({"target":feature,"method":"GET","url":target}));
+            let path = format!("/api/desktop/workspace-stream/{}", command["id"].as_str().unwrap());
+            assert_eq!(
+                send_raw(address, "PUT", &path, &[("X-Bridge-Secret", "wire-token")], b"foreign").await.0,
+                404,
+            );
+            let payload: Vec<_> = (0..MAX_REPLY_BYTES * 2).map(|offset| (offset % 251) as u8).collect();
+            let head = PublicPageHead {
+                status: 200, content_type: "application/octet-stream".into(), location: None,
+                content_length: Some(payload.len() as u64),
+            };
+            let mut expected = head.encode().unwrap();
+            expected.extend(&payload);
+            let upload_bytes = expected.clone();
+            let upload = tokio::spawn(async move {
+                send_raw(address, "PUT", &path, &[("X-Bridge-Secret", "wire-provider")], &upload_bytes).await
+            });
+            let mut body = consumer.await.unwrap();
+            let mut received = Vec::new();
+            while received.len() < expected.len() {
+                let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                received.extend_from_slice(&data);
+            }
+            assert_eq!(received, expected);
+            assert_eq!(upload.await.unwrap().0, 204);
+
+            // The bytes alone do not prove that the provider completed its read.
+            poll(&attached, agent.clone(), json!([{
+                "id":command["id"], "error":null, "result":{"complete":complete}
+            }])).await;
+            let remaining = body.frame().await;
+            if complete {
+                assert!(remaining.is_none());
+            } else {
+                assert!(remaining.unwrap().is_err());
+            }
+        }
         stop.send(()).unwrap();
         front.await.unwrap();
 
@@ -397,4 +445,184 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         poll(&attached, agent, json!([])).await["commands"],
         json!([])
     );
+}
+
+async fn request_stream(address: std::net::SocketAddr, url: &str) -> hyper::body::Incoming {
+    let socket = tokio::net::TcpStream::connect(address).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(socket))
+        .await.unwrap();
+    tokio::spawn(async move { let _ = connection.await; });
+    let request = http::Request::post(PEER_PAGE_PATH)
+        .header("Host", "localhost")
+        .header("Accept", STREAM_MEDIA_TYPE)
+        .header("Content-Type", "application/json")
+        .header("X-Bridge-Secret", "wire-token")
+        .body(http_body_util::Full::new(Bytes::from(json!({"node_id":"borrower","url":url}).to_string())))
+        .unwrap();
+    let response = sender.send_request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["content-type"], STREAM_MEDIA_TYPE);
+    response.into_body()
+}
+
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn paired_nodes_download_a_public_file_through_the_stream() {
+    use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+    use tokio::process::Command;
+
+    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
+    let directory = new_temp_dir("streamed-public-file");
+    let site = "http://assets.example/";
+    let file_url = "http://assets.example/data.bin";
+    let bytes: Vec<u8> = (0..3 * 1024 * 1024 + 17).map(|offset| (offset % 251) as u8).collect();
+    let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let proxy_bytes = bytes.clone();
+    let origin = tokio::spawn(async move {
+        let mut downloads = 0;
+        loop {
+            let (socket, _) = proxy.accept().await.unwrap();
+            let mut proxy_io = BufReader::new(socket);
+            let mut first = String::new();
+            proxy_io.read_line(&mut first).await.unwrap();
+            loop {
+                let mut header = String::new();
+                let n = proxy_io.read_line(&mut header).await.unwrap();
+                assert_ne!(n, 0);
+                assert!(!header.to_ascii_lowercase().starts_with("x-bridge-secret:"));
+                if header == "\r\n" {
+                    break;
+                }
+            }
+            if first == format!("HEAD {site} HTTP/1.1\r\n") {
+                proxy_io.get_mut().write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                ).await.unwrap();
+            } else {
+                assert_eq!(first, format!("GET {file_url} HTTP/1.1\r\n"));
+                let headers = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    proxy_bytes.len(),
+                );
+                proxy_io.get_mut().write_all(headers.as_bytes()).await.unwrap();
+                proxy_io.get_mut().write_all(&proxy_bytes).await.unwrap();
+                downloads += 1;
+                if downloads == 2 { break; }
+            }
+        }
+    });
+    let store = Wave7MockStore::new();
+    for (node, key) in [("file-provider", "provider-key"), ("file-consumer", "consumer-key")] {
+        store.records.lock().unwrap().insert(
+            ("desktop.node.v1".into(), format!("1:{node}")),
+            (json!({"version":1,"owner":1,"nodeId":node,"state":"active","credentialId":key,"name":node}), 1),
+        );
+    }
+    store.records.lock().unwrap().insert(
+        ("desktop.device_policy.v1".into(), "1".into()),
+        (json!({
+            "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
+            "ceilings":{"file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}}
+        }), 1),
+    );
+    let principal = |id, scopes: &[&str]| {
+        let mut principal = make_principal(1, id, scopes, false);
+        principal.tenant_id = None;
+        principal
+    };
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let home = format!("http://{address}");
+    let routes = NativeRoutes::with_store(store.clone());
+    let _relay = resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
+        pid == std::process::id()
+    }).unwrap();
+    let host = FrontHost::new(Config {
+        listen: address,
+        upstream: "http://127.0.0.1:1".parse().unwrap(),
+        static_root: directory.0.clone(),
+        index_file: directory.0.join("index.html"),
+        push_secret: None, push_bridge: None, proxy_secret: None,
+    }).unwrap().with_auth(Arc::new(AuthGate::with_policy(
+        Arc::new(TestValidator { tokens: HashMap::from([
+            ("owner-token".into(), principal("owner", &["admin"])),
+            ("file-provider-token".into(), principal("provider-key", &["agents:bridge"])),
+            ("file-consumer-token".into(), principal("consumer-key", &["agents:bridge"])),
+        ]) }),
+        AuthMode::MultiUser, false,
+    ))).with_native_routes(routes);
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move { let _ = serve(listener, host, stopped).await; });
+
+    let provider_config = directory.0.join("provider.json");
+    std::fs::write(&provider_config, json!({
+        "agent_id":"file-provider",
+        "resource_fabric":{"exported_services":[{
+            "service_id":"files", "target":format!("public-site:{site}"),
+            "protocol":"http", "bridge_kind":"service_relay"
+        }]}
+    }).to_string()).unwrap();
+    let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
+    let mut provider = Command::new(&binary)
+        .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
+        .env("TOFU_DESKTOP_CONFIG", &provider_config)
+        .env("http_proxy", &proxy_url).env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
+        .kill_on_drop(true).spawn().unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if store.records.lock().unwrap().contains_key(
+                &("desktop.resource_manifest.v1".into(), "1:file-provider".into())
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap_or_else(|_| panic!("{}", std::fs::read_to_string(directory.0.join("provider.log")).unwrap()));
+
+    let admin = [("Authorization", "Bearer owner-token"), ("Content-Type", "application/json")];
+    let reviews = "/api/v4/resources/changes";
+    let request = json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true});
+    let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
+    assert_eq!(status, 201, "{draft}");
+    let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+
+    let consumer_config = directory.0.join("consumer.json");
+    std::fs::write(&consumer_config, json!({
+        "agent_id":"file-consumer",
+        "attachments":[{"id":"fixture-home","label":"Fixture","url":home,"state":"active","secret":"file-consumer-token"}]
+    }).to_string()).unwrap();
+    let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
+    drop(closed_proxy);
+    let output = Command::new(binary).args(["fetch", file_url])
+        .env("TOFU_DESKTOP_CONFIG", consumer_config)
+        .env("http_proxy", unavailable_proxy).env("no_proxy", "127.0.0.1")
+        .kill_on_drop(true).output().await.unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, bytes);
+    let home_data = directory.0.clone();
+    let (length, from_home) = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let stream = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
+        let page = PublicPage::parse(file_url).unwrap();
+        let (head, mut body) = relay_socket::request_public_stream(stream, 1, &page).unwrap().unwrap();
+        assert_eq!(head.status, 200);
+        let mut bytes = Vec::new();
+        body.read_to_end(&mut bytes).unwrap();
+        (head.content_length, bytes)
+    }).await.unwrap();
+    assert_eq!(length, Some(bytes.len() as u64));
+    assert_eq!(from_home, bytes);
+    origin.await.unwrap();
+    provider.kill().await.unwrap();
+    stop.send(()).unwrap();
+    server.await.unwrap();
 }

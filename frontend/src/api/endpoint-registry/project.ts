@@ -237,9 +237,11 @@ export function createProjectEndpoints(ports: EndpointPorts) {
     integrationCheckpoint: (path: string, workId: string) =>
       post('/api/v4/project/integration/checkpoint', { path, workId }),
     integrationSubmit: (path: string, workId: string) =>
-      post('/api/v4/project/integration/submit', { path, workId }),
+      post('/api/v4/project/integration/submit', { path, workId },
+           { headers: { 'Idempotency-Key': ports.newIdempotencyKey() } }),
     integrationRetry: (path: string, workId: string) =>
-      post('/api/v4/project/integration/retry', { path, workId }),
+      post('/api/v4/project/integration/retry', { path, workId },
+           { headers: { 'Idempotency-Key': ports.newIdempotencyKey() } }),
     integrationDiscard: (path: string, workId: string) =>
       post('/api/v4/project/integration/discard', { path, workId }),
     integrationPromote: (path: string, acknowledgeHeadDivergence: boolean) =>

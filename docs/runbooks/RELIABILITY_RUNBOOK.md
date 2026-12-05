@@ -135,9 +135,9 @@ runtime-state store 的 boot 级提示（`lib/tasks_pkg/manager/_pending_resume.
 回合内已执行的副作用工具可能重跑一次，写类工具经审批门拦截）。等待人工回答
 的提问卡片只存在于进程内存：中断或重启后旧卡片成为只读墓碑，不是数据丢失；
 继续对话会基于完整历史发出新的可交互卡片。取证第一命令是
-`python3 debug/inspect_conversation.py <conversation_id>`：只读、自动解析当前
-SQLite authority，按服务相同的投影渲染回合轨迹、压缩回执与匹配日志行。
-原生 `tofudb` 使用 `--api-url http://127.0.0.1:15000` 读取运行中的应用；
+`tofu ctl inspect-conversation <conversation_id>`：只读、自动解析当前
+SQLite authority，按服务相同的投影读取回合轨迹、压缩回执与匹配日志行。
+原生 `tofudb` 使用 `--api-url http://127.0.0.1:15000`（或默认 `PORT`）读取运行中的应用；
 私有部署通过 `--api-token-env NAME` 指定 bearer token 所在环境变量，凭证不能写在
 命令行。API 模式沿用服务授权，不接受 `--user-id` 冒充用户，不启动服务、不读
 数据库文件或无法证明归属的本地日志，也不将压缩目录窗口声称为完整存储清单。

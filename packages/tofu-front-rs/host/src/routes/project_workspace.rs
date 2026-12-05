@@ -31,6 +31,7 @@
 //! - `POST` `/api/v4/project/coordination/batches/dispatch`
 
 mod consultation;
+mod integration;
 pub(super) use consultation::{read_assignment_history, read_batch_receipt};
 
 pub(super) async fn resume_responsibility_publication(
@@ -421,20 +422,21 @@ pub(crate) async fn handle(
             handle_project_upload_archive(method, path, headers, body, principal, request_id).await
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/integration/status") => {
-            handle_integration_status(method, path, query, principal, request_id)
+            Some(integration::status(routes, method, path, query, principal, request_id).await)
+        }
+        (&Method::POST, "/api/v4/project/integration/create" | "/api/v4/project/integration/register"
+            | "/api/v4/project/integration/discard" | "/api/v4/project/integration/checkpoint"
+            | "/api/v4/project/integration/submit" | "/api/v4/project/integration/retry") => {
+            Some(integration::writer::mutate(routes, method, path, headers, body, principal, request_id).await)
+        }
+        (&Method::POST, "/api/v4/project/integration/prune") => {
+            Some(integration::repository::prune(method, path, headers, body, principal, request_id).await)
         }
         (
             &Method::POST,
-            "/api/v4/project/integration/create"
-            | "/api/v4/project/integration/register"
-            | "/api/v4/project/integration/checkpoint"
-            | "/api/v4/project/integration/submit"
-            | "/api/v4/project/integration/retry"
-            | "/api/v4/project/integration/discard"
-            | "/api/v4/project/integration/promote"
-            | "/api/v4/project/integration/reconcile-head"
-            | "/api/v4/project/integration/prune",
-        ) => handle_integration_post(method, path, headers, body, principal, request_id),
+            "/api/v4/project/integration/promote"
+            | "/api/v4/project/integration/reconcile-head",
+        ) => Some(integration::repository::update_refs(routes, method, path, headers, body, principal, request_id).await),
         (&Method::POST, "/api/v4/project/brain/checkers/run") => {
             handle_checker_run(routes, method, path, headers, body, principal, request_id).await
         }
@@ -1704,107 +1706,6 @@ async fn handle_project_upload_archive(
             request_id,
         )),
     }
-}
-
-fn handle_integration_status(
-    method: &Method,
-    path: &str,
-    query: Option<&str>,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let explicit = query_param(query, "path").unwrap_or_default();
-    if active_project_path_opt(&explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No project path is active",
-            path,
-            request_id,
-        ));
-    }
-    None
-}
-
-fn handle_integration_post(
-    method: &Method,
-    path: &str,
-    headers: &HeaderMap,
-    body: &[u8],
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    if require_owner_id(principal).is_none() {
-        return Some(v4_unauthorized(method, path, request_id));
-    }
-    let exact: &[&str] = match path {
-        "/api/v4/project/integration/create" => &["path", "title", "workId"],
-        "/api/v4/project/integration/register" => &["path", "title", "workId", "workspacePath"],
-        "/api/v4/project/integration/checkpoint"
-        | "/api/v4/project/integration/submit"
-        | "/api/v4/project/integration/retry"
-        | "/api/v4/project/integration/discard" => &["path", "workId"],
-        "/api/v4/project/integration/promote" => &["acknowledgeHeadDivergence", "path"],
-        "/api/v4/project/integration/reconcile-head" | "/api/v4/project/integration/prune" => {
-            &["path"]
-        }
-        _ => return None,
-    };
-    let parsed = match parse_json_body(body, headers, false, false, Some(exact)) {
-        Ok(m) => m,
-        Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
-    };
-    let explicit = parsed.get("path").and_then(Value::as_str).unwrap_or("");
-    if active_project_path_opt(explicit).is_none() {
-        return Some(v4_bad_request(
-            method,
-            "No project path is active",
-            path,
-            request_id,
-        ));
-    }
-    if matches!(
-        path,
-        "/api/v4/project/integration/create"
-            | "/api/v4/project/integration/register"
-            | "/api/v4/project/integration/checkpoint"
-            | "/api/v4/project/integration/submit"
-            | "/api/v4/project/integration/retry"
-            | "/api/v4/project/integration/discard"
-    ) {
-        let wid = parsed
-            .get("workId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if wid.is_empty() {
-            return Some(v4_bad_request(
-                method,
-                "workId is required",
-                path,
-                request_id,
-            ));
-        }
-    }
-    if path == "/api/v4/project/integration/register" {
-        let wp = parsed
-            .get("workspacePath")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        if wp.is_empty() {
-            return Some(v4_bad_request(
-                method,
-                "workspacePath is required",
-                path,
-                request_id,
-            ));
-        }
-    }
-    // Live git worktree integration control falls through to Python.
-    None
 }
 
 async fn handle_checker_run(

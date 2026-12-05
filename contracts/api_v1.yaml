@@ -2376,7 +2376,7 @@ paths:
     post:
       operationId: desktop_borrow_public_page
       summary: Read a public webpage through an approved paired node
-      description: Accepts an active paired consumer and a public HTTP(S) URL. The reply carries the upstream response status and bounded body.
+      description: Accepts an active paired consumer and a public HTTP(S) URL. Clients may request a streamed reply with Accept application/vnd.tofu.public-page-stream. Legacy providers return JSON.
       requestBody:
         required: true
         content:
@@ -2393,8 +2393,13 @@ paths:
                   maxLength: 512
       responses:
         '200':
-          description: Bounded public webpage response
+          description: Public webpage response
           content:
+            application/vnd.tofu.public-page-stream:
+              schema:
+                type: string
+                format: binary
+              description: Two-byte big-endian length of the UTF-8 JSON head, the head with status, content_type, location and content_length, then the raw body. An interrupted stream ends with a transport error.
             application/json:
               schema:
                 type: object

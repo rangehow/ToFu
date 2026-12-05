@@ -334,7 +334,80 @@ fn reap_process_group(
 pub fn execute_command(spec: &CommandSpec, cancel: &CancelToken) -> CommandOutcome {
     let mut command = Command::new("/bin/sh");
     command.arg("-c").arg(&spec.command);
-    execute_prepared_command(&mut command, spec, cancel)
+    execute_prepared_command(&mut command, spec, cancel, false)
+}
+
+/// Run one configured Git project gate with literal arguments.
+pub fn execute_project_gate(
+    configured: &str, checkout: &Path, base: &str, target: &str, cancel: &CancelToken,
+) -> Result<(), &'static str> {
+    const PROJECT_GATE_DEADLINE: Duration = Duration::from_secs(600);
+    let workspace = checkout.to_str().ok_or("Verification path is not UTF-8")?;
+    let words = tofu_project::shlex_compat::shlex_split(configured)
+        .map_err(|_| "Invalid integration gate syntax")?;
+    let mut args = words.into_iter().map(|word| word.replace("{base}", base)
+        .replace("{target}", target).replace("{workspace}", workspace));
+    let program = args.next().filter(|program| !program.is_empty()).ok_or("Integration gate is empty")?;
+    let path = Path::new(&program);
+    let mut command = if path.is_relative() && path.components().count() > 1 {
+        Command::new(checkout.join(path))
+    } else {
+        Command::new(path)
+    };
+    command.args(args);
+    let spec = CommandSpec {
+        command: String::new(),
+        cwd: checkout.to_owned(),
+        timeout: Some(PROJECT_GATE_DEADLINE),
+        extra_env: BTreeMap::from([
+            ("TOFU_INTEGRATION_GATE_BASE_SHA".into(), base.into()),
+            ("TOFU_INTEGRATION_GATE_TARGET_SHA".into(), target.into()),
+        ]),
+        owner_user_id: 0, task_id: String::new(), tool_call_id: String::new(), registry: None,
+    };
+    let outcome = execute_prepared_command(&mut command, &spec, cancel, true);
+    if outcome.is_error() {
+        return Err("The configured project gate did not pass");
+    }
+    Ok(())
+}
+
+/// Validate a precise Git delta under the same policy for a queued writer,
+/// canonical-history reconciliation, and stable promotion.
+pub fn verify_project_integration_gate(
+    transaction: &tofu_project::git_lanes_engine::CandidateTransaction,
+    base: &str,
+    target: &str,
+    paths: &[String],
+    retained_paths: &[String],
+    command: Option<&str>,
+    cancel: &CancelToken,
+) -> tofu_project::error::ProjectResult<()> {
+    use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
+    use tofu_project::error::ProjectError;
+
+    if !gcp_forbidden_checkpoint_paths(retained_paths, false).is_empty() {
+        return Err(ProjectError::value("The candidate changes protected paths"));
+    }
+    transaction.check_changes_from(base, target)?;
+    if command.is_none() && !gcp_semantic_gate_paths(paths).is_empty() {
+        return Err(ProjectError::value("This revision requires a configured integration test command"));
+    }
+    if let Some(command) = command {
+        transaction.check_checkout(target, |checkout| {
+            for name in retained_paths.iter().filter(|path| path.ends_with(".json")) {
+                let path = checkout.join(name).canonicalize().map_err(|_| ProjectError::value("A changed JSON file is inaccessible"))?;
+                if !path.starts_with(checkout) || !path.is_file() {
+                    return Err(ProjectError::value("A changed JSON file is outside the verification checkout"));
+                }
+                let file = std::fs::File::open(path).map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
+                serde_json::from_reader::<_, serde_json::Value>(file)
+                    .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+            }
+            execute_project_gate(command, checkout, base, target, cancel).map_err(ProjectError::value)
+        })?;
+    }
+    Ok(())
 }
 
 /// Execute an owner-selected binary with literal arguments and the same
@@ -365,7 +438,7 @@ pub fn execute_native_program(
         tool_call_id: String::new(),
         registry: None,
     };
-    let outcome = execute_prepared_command(command, &spec, cancel);
+    let outcome = execute_prepared_command(command, &spec, cancel, false);
     let failure = if outcome.cancelled {
         Some(std::io::ErrorKind::Interrupted)
     } else if outcome.timed_out {
@@ -400,6 +473,7 @@ fn execute_prepared_command(
     cmd: &mut Command,
     spec: &CommandSpec,
     cancel: &CancelToken,
+    clean_git_environment: bool,
 ) -> CommandOutcome {
     if cancel.is_cancelled() {
         return CommandOutcome {
@@ -434,6 +508,9 @@ fn execute_prepared_command(
     }
 
     let mut env = scrubbed_child_environment();
+    if clean_git_environment {
+        env.retain(|key, _| !key.to_ascii_uppercase().starts_with("GIT_"));
+    }
     for (k, v) in &spec.extra_env {
         env.insert(k.clone(), v.clone());
     }
@@ -647,6 +724,7 @@ fn execute_prepared_command(
                     drop(input.take());
                     registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
                         spec.owner_user_id,
+                        spec.task_id.clone(),
                         bg_id.clone(),
                         spec.command.clone(),
                         pid,
@@ -752,6 +830,7 @@ pub fn tool_run_command(
     tool_call_id: &str,
     registry: Option<Arc<ActiveTurnRegistry>>,
     default_timeout: Option<Duration>,
+    scratch_env: Option<[(&'static str, String); 3]>,
     args: &Value,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -794,6 +873,13 @@ pub fn tool_run_command(
             if let Some(vs) = v.as_str() {
                 extra_env.insert(k.clone(), vs.to_owned());
             }
+        }
+    }
+    // The managed scratch always wins: a model-supplied TMPDIR must not send
+    // build artifacts back to the host's `/tmp` or `/dev/shm`.
+    if let Some(env) = scratch_env {
+        for (key, value) in env {
+            extra_env.insert(key.to_owned(), value);
         }
     }
 

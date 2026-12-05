@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tofu_front_host::auth::AuthContext;
@@ -2099,6 +2099,416 @@ async fn logs_diagnostics_replays_legacy_error_rotations_for_admins() {
     assert_eq!(bounded["summary"]["bytes_scanned"], 8 * 1024 * 1024);
     assert_eq!(bounded["summary"]["scan_truncated"], true);
     assert_eq!(bounded["incidents"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn memory_toggle_persists_only_the_enabled_field_of_visible_skill_packages() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let project = data_dir.join("project");
+    let other_project = data_dir.join("other-project");
+    std::fs::create_dir_all(&other_project).unwrap();
+    let owner_dir = data_dir.join("skills/users/1/installed-demo");
+    let other_owner_dir = data_dir.join("skills/users/2/foreign-demo");
+    let legacy_dir = data_dir.join("skills/global/legacy-demo");
+    let project_dir = project.join(".tofu/skills/project-demo");
+    let original = concat!(
+        "---\r\n",
+        "# preserved annotation\r\n",
+        "name: 'Installed demo'\r\n",
+        "metadata: {\"openclaw\":{\"always\":true}}\r\n",
+        "allow_implicit_invocation: false\r\n",
+        "---\r\n",
+        "The body stays intact.\r\nenabled: true\r\n",
+    );
+    for dir in [&owner_dir, &other_owner_dir, &legacy_dir, &project_dir] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("SKILL.md"), original).unwrap();
+    }
+    let manifest = owner_dir.join(".skill-origin.json");
+    let manifest_bytes = br#"{"source_registry":"fixture","source_revision":"original"}"#;
+    std::fs::write(&manifest, manifest_bytes).unwrap();
+    let query = |root: &Path| {
+        url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("project_path", root.to_str().unwrap())
+            .finish()
+    };
+    let toggle = |id: &str, root: &Path| format!("/api/v4/memory/{id}/toggle?{}", query(root));
+    let owner_toggle = toggle("installed-demo", &project);
+    let original_owner_bytes = std::fs::read(owner_dir.join("SKILL.md")).unwrap();
+    let unauthenticated = send(server.addr, "POST", &owner_toggle, &[]).await;
+    assert_eq!(unauthenticated.status, 401);
+    assert_eq!(
+        send(server.addr, "POST", &owner_toggle, &[AUTH2])
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        original_owner_bytes
+    );
+    let disabled = send(server.addr, "POST", &owner_toggle, &[AUTH1]).await;
+    assert_eq!(disabled.status, 200, "{}", disabled.text());
+    assert_eq!(disabled.json()["data"]["id"], "installed-demo");
+    assert_eq!(disabled.json()["data"]["is_package"], true);
+    assert_eq!(disabled.json()["data"]["enabled"], false);
+    let disabled_bytes = original.replacen("\r\n---\r\n", "\r\nenabled: false\r\n---\r\n", 1);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        disabled_bytes.as_bytes()
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), manifest_bytes);
+
+    let invalid = send_body(
+        server.addr,
+        "POST",
+        &owner_toggle,
+        &[AUTH1, JSON_CT],
+        br#"{"enabled":"true"}"#,
+    )
+    .await;
+    assert_eq!(invalid.status, 400);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        disabled_bytes.as_bytes()
+    );
+    let cold_list = |root: &Path| format!("/api/v4/skills?{}", query(root));
+    let fresh = send(server.addr, "GET", &cold_list(&project), &[AUTH1]).await;
+    assert_eq!(fresh.status, 200, "{}", fresh.text());
+    let fresh = fresh.json();
+    let fresh_owner = fresh["data"]["skills"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["id"] == "installed-demo")
+        .unwrap();
+    assert_eq!(fresh_owner["enabled"], false);
+    assert_eq!(fresh_owner["source_registry"], "fixture");
+
+    for _ in 0..2 {
+        let enabled = send_body(
+            server.addr,
+            "POST",
+            &owner_toggle,
+            &[AUTH1, JSON_CT],
+            br#"{"enabled":true}"#,
+        )
+        .await;
+        assert_eq!(enabled.status, 200, "{}", enabled.text());
+        assert_eq!(enabled.json()["data"]["enabled"], true);
+    }
+    let enabled_bytes = disabled_bytes.replacen("enabled: false\r\n", "enabled: true\r\n", 1);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        enabled_bytes.as_bytes()
+    );
+    assert_eq!(std::fs::read(&manifest).unwrap(), manifest_bytes);
+    let settings_toggle = send_body(
+        server.addr,
+        "POST",
+        "/api/v4/skills/installed-demo/toggle",
+        &[AUTH1, JSON_CT],
+        br#"{"enabled":false}"#,
+    )
+    .await;
+    assert_eq!(settings_toggle.status, 200, "{}", settings_toggle.text());
+    assert_eq!(settings_toggle.json()["data"]["enabled"], false);
+    assert_eq!(
+        std::fs::read(owner_dir.join("SKILL.md")).unwrap(),
+        disabled_bytes.as_bytes()
+    );
+
+    for (id, root, auth) in [
+        ("foreign-demo", &project, AUTH1),
+        ("legacy-demo", &project, AUTH2),
+        ("project-demo", &other_project, AUTH1),
+    ] {
+        let reply = send(server.addr, "POST", &toggle(id, root), &[auth]).await;
+        assert_eq!(reply.status, 404, "{}", reply.text());
+    }
+    assert_eq!(
+        std::fs::read(other_owner_dir.join("SKILL.md")).unwrap(),
+        original.as_bytes()
+    );
+    for (id, dir) in [("legacy-demo", &legacy_dir), ("project-demo", &project_dir)] {
+        assert_eq!(
+            std::fs::read(dir.join("SKILL.md")).unwrap(),
+            original.as_bytes()
+        );
+        let reply = send(server.addr, "POST", &toggle(id, &project), &[AUTH1]).await;
+        assert_eq!(reply.status, 200, "{}", reply.text());
+        assert_eq!(reply.json()["data"]["enabled"], false);
+        assert_eq!(
+            std::fs::read(dir.join("SKILL.md")).unwrap(),
+            disabled_bytes.as_bytes()
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::fs::create_dir_all(other_project.join(".tofu")).unwrap();
+        std::os::unix::fs::symlink(
+            project.join(".tofu/skills"),
+            other_project.join(".tofu/skills"),
+        )
+        .unwrap();
+        let escaped = send(
+            server.addr,
+            "POST",
+            &toggle("project-demo", &other_project),
+            &[AUTH1],
+        )
+        .await;
+        assert_eq!(escaped.status, 404, "{}", escaped.text());
+        assert_eq!(
+            std::fs::read(project_dir.join("SKILL.md")).unwrap(),
+            disabled_bytes.as_bytes()
+        );
+    }
+    let malformed_dir = data_dir.join("skills/users/1/malformed-demo");
+    std::fs::create_dir_all(&malformed_dir).unwrap();
+    let malformed = original.replacen(
+        "\r\n---\r\n",
+        "\r\nenabled: true\r\nenabled: false\r\n---\r\n",
+        1,
+    );
+    std::fs::write(malformed_dir.join("SKILL.md"), &malformed).unwrap();
+    let rejected = send(
+        server.addr,
+        "POST",
+        &toggle("malformed-demo", &project),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(rejected.status, 409, "{}", rejected.text());
+    assert_eq!(rejected.json()["code"], "memory_package_toggle_unavailable");
+    assert_eq!(
+        std::fs::read(malformed_dir.join("SKILL.md")).unwrap(),
+        malformed.as_bytes()
+    );
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn memory_toggle_preserves_nested_skill_metadata_and_openai_sidecars() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project_path", project.to_str().unwrap())
+        .finish();
+    let cases = [
+        (
+            "nested-demo",
+            concat!(
+                "---\nname: Nested demo\n",
+                "allow_implicit_invocation: false\n",
+                "metadata:\n  openclaw:\n    always: true\n",
+                "  unknown:\n    owner_note: preserve this\n",
+                "---\nParagraph stays intact.\n",
+            ),
+            None,
+        ),
+        (
+            "policy-demo",
+            "---\nname: Sidecar demo\n---\nBody stays intact.\n",
+            Some(concat!(
+                "policy:\n  allow_implicit_invocation: false\n",
+                "unknown:\n  nested:\n    untouched: true\n",
+            )),
+        ),
+    ];
+    let mut replies = Vec::new();
+    for (id, skill, sidecar) in cases {
+        let package = data_dir.join("skills/users/1").join(id);
+        let agents = package.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let instruction = package.join("SKILL.md");
+        let policy = agents.join("openai.yaml");
+        std::fs::write(&instruction, skill).unwrap();
+        if let Some(text) = sidecar {
+            std::fs::write(&policy, text).unwrap();
+        }
+        let route = format!("/api/v4/memory/{id}/toggle?{query}");
+        replies.push((
+            send(server.addr, "POST", &route, &[AUTH1]).await,
+            id,
+            instruction,
+            skill,
+            policy,
+            sidecar,
+        ));
+    }
+    assert!(
+        replies.iter().all(|(reply, ..)| reply.status == 200),
+        "{:?}",
+        replies
+            .iter()
+            .map(|(reply, id, ..)| (id, reply.status, reply.text()))
+            .collect::<Vec<_>>()
+    );
+    for (reply, id, instruction, skill, policy, sidecar) in replies {
+        let response = reply.json();
+        assert_eq!(response["data"]["id"], id);
+        assert_eq!(response["data"]["enabled"], false);
+        assert_eq!(response["data"]["allow_implicit_invocation"], false);
+        assert_eq!(response["data"]["always"], id == "nested-demo");
+        let expected = skill.replacen("\n---\n", "\nenabled: false\n---\n", 1);
+        let persisted = std::fs::read_to_string(instruction).unwrap();
+        assert_eq!(persisted, expected);
+        let (cold_metadata, _) = tofu_memory::frontmatter::parse_frontmatter(&persisted);
+        assert_eq!(cold_metadata["enabled"], false);
+        if let Some(text) = sidecar {
+            assert_eq!(std::fs::read(policy).unwrap(), text.as_bytes());
+        }
+    }
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn memory_merge_lists_all_missing_sources_before_writing() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let project = data_dir.join("merge-project");
+    std::fs::create_dir(&project).unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project_path", project.to_str().unwrap())
+        .finish();
+    let memory_route = format!("/api/v4/memory?{query}");
+    let merge_route = format!("/api/v4/memory/merge?{query}");
+    let global = data_dir.join("memories/global");
+    let project_memories = project.join(".tofu/memories");
+
+    let first = send_body(
+        server.addr,
+        "POST",
+        &memory_route,
+        &[AUTH1, JSON_CT],
+        br#"{"name":"First merge source","body":"Preserve these bytes","scope":"global"}"#,
+    )
+    .await;
+    assert_eq!(first.status, 201, "{}", first.text());
+    let first_json = first.json();
+    let first_id = first_json["data"]["id"].as_str().unwrap();
+    let first_file = global.join(format!("{first_id}.md"));
+    let first_bytes = std::fs::read(&first_file).unwrap();
+
+    let missing = send_body(
+        server.addr,
+        "POST",
+        &merge_route,
+        &[AUTH1, JSON_CT],
+        json!({
+            "memory_ids": ["missing-zeta", first_id, "missing-alpha"],
+            "name": "Rejected merge",
+            "body": "Unpublished",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(missing.status, 400, "{}", missing.text());
+    assert_eq!(
+        missing.json()["detail"],
+        "Memories not found: missing-zeta, missing-alpha"
+    );
+    assert_eq!(std::fs::read(&first_file).unwrap(), first_bytes);
+    assert_eq!(std::fs::read_dir(&global).unwrap().count(), 1);
+    assert!(!project_memories.exists());
+
+    let invalid_file = global.join("invalid-source.md");
+    std::fs::write(&invalid_file, [0xff, 0x00]).unwrap();
+    let unreadable = send_body(
+        server.addr,
+        "POST",
+        &merge_route,
+        &[AUTH1, JSON_CT],
+        json!({
+            "memory_ids": [first_id, "invalid-source", "also-missing"],
+            "name": "Unreadable merge",
+            "body": "Unpublished",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(unreadable.status, 409, "{}", unreadable.text());
+    assert_eq!(unreadable.json()["code"], "memory_merge_source_unavailable");
+    assert_eq!(
+        unreadable.json()["detail"],
+        "Cannot read merge sources: invalid-source"
+    );
+    assert_eq!(std::fs::read(&first_file).unwrap(), first_bytes);
+    assert_eq!(std::fs::read(&invalid_file).unwrap(), [0xff, 0x00]);
+    assert!(!project_memories.exists());
+    let current = send(
+        server.addr,
+        "GET",
+        &format!("/api/v4/memory/{first_id}?{query}"),
+        &[AUTH1],
+    )
+    .await;
+    assert_eq!(current.status, 200, "{}", current.text());
+    assert_eq!(current.json()["data"]["body"], "Preserve these bytes");
+
+    let second = send_body(
+        server.addr,
+        "POST",
+        &memory_route,
+        &[AUTH1, JSON_CT],
+        br#"{"name":"Second merge source","body":"Its own content","scope":"global"}"#,
+    )
+    .await;
+    assert_eq!(second.status, 201, "{}", second.text());
+    let second_json = second.json();
+    let second_id = second_json["data"]["id"].as_str().unwrap();
+    let merged = send_body(
+        server.addr,
+        "POST",
+        &merge_route,
+        &[AUTH1, JSON_CT],
+        json!({
+            "memory_ids": [first_id, second_id],
+            "name": "Accepted merge",
+            "body": "Verified merged content",
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(merged.status, 201, "{}", merged.text());
+    let merged = merged.json();
+    assert_eq!(
+        merged["data"]["merged_memory"]["body"],
+        "Verified merged content"
+    );
+    assert_eq!(merged["data"]["deleted_ids"], json!([first_id, second_id]));
+    assert_eq!(merged["data"]["failed_ids"], json!([]));
+    assert!(!first_file.exists());
+    assert!(!global.join(format!("{second_id}.md")).exists());
+    assert_eq!(std::fs::read(&invalid_file).unwrap(), [0xff, 0x00]);
+    assert_eq!(std::fs::read_dir(&project_memories).unwrap().count(), 1);
+
+    let legacy_project = data_dir.join("unmigrated-project");
+    let legacy_dir = legacy_project.join(".tofu/skills");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_file = legacy_dir.join("legacy-source.md");
+    let legacy_bytes = b"---\nname: Legacy source\n---\nKeep this file in place\n";
+    std::fs::write(&legacy_file, legacy_bytes).unwrap();
+    let legacy_query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project_path", legacy_project.to_str().unwrap())
+        .finish();
+    let legacy = send_body(
+        server.addr,
+        "POST",
+        &format!("/api/v4/memory/merge?{legacy_query}"),
+        &[AUTH1, JSON_CT],
+        br#"{"memory_ids":["legacy-source","missing-legacy-peer"],"name":"Rejected migration"}"#,
+    )
+    .await;
+    assert_eq!(legacy.status, 409, "{}", legacy.text());
+    assert_eq!(legacy.json()["code"], "memory_merge_source_unavailable");
+    assert_eq!(std::fs::read(legacy_file).unwrap(), legacy_bytes);
+    assert!(!legacy_project.join(".tofu/memories").exists());
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

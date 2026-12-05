@@ -1,6 +1,6 @@
-//! Authenticated, ephemeral native workspace streams. The desktop command
-//! authority delivers the offer and returns a small verified tree receipt.
-use super::NativeRoutes;
+//! Authenticated, ephemeral paired byte streams. The desktop command
+//! authority offers workspace and public-web streams to the serving node.
+use super::{devices::DesktopCommands, NativeRoutes};
 use crate::{auth::AuthContext, BoxBody, BoxError};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -8,22 +8,24 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use std::{
     collections::HashMap,
+    future::Future,
     io,
     os::unix::net::UnixStream as LocalStream,
     pin::Pin,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 use tofu_resource_fabric::{
     migration::TreeVersion,
+    network::public_page::{PublicPage, PublicWebScope, STREAM_COMMAND},
     native_workspace::{
-        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, VERSION,
+        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, UPLOAD_FILE, VERSION,
     },
     workspace_file::{FilePrefix, PREFIX_HEADER_BYTES},
 };
 #[cfg(target_os = "linux")]
 use tofu_resource_fabric::{
-    native_workspace::{NativeWorkspaceMutation, SEAL_MUTATION},
+    native_workspace::{NativeWorkspaceMutation, NativeWorkspaceUpload, CANCEL_EXECUTION, SEAL_MUTATION},
     workspace_execution::{WorkspaceExecCommand, WorkspaceExecResult},
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
@@ -48,6 +50,7 @@ pub(crate) struct WorkspaceBridge {
 struct StreamOffer {
     link: Link,
     method: Method,
+    tier: &'static str,
     stream: LocalStream,
 }
 
@@ -63,6 +66,34 @@ impl Drop for Active<'_> {
 }
 
 impl WorkspaceBridge {
+    pub(in crate::routes) fn open_public_page(
+        self: &Arc<Self>,
+        commands: Arc<DesktopCommands>,
+        link: Link,
+        page: &PublicPage,
+        scope: PublicWebScope,
+    ) -> io::Result<BoxBody> {
+        let (reader, writer) = LocalStream::pair()?;
+        reader.set_nonblocking(true)?;
+        let reader = UnixStream::from_std(reader)?;
+        let params = serde_json::json!({
+            "target": scope.feature(), "method": "GET", "url": page.target(),
+        });
+        let bridge = self.clone();
+        let task = tokio::spawn(async move {
+            let receipt = bridge.offer(&commands, &link, STREAM_COMMAND, params, Some(writer)).await?;
+            if receipt["complete"] == true {
+                Ok(())
+            } else {
+                Err(io::Error::other("The paired node did not finish the webpage stream."))
+            }
+        });
+        Ok(BodyExt::boxed(DesktopStreamBody {
+            reader: BufReader::new(reader),
+            completion: Some(StreamCompletion(task)),
+        }))
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) async fn execute(
         &self,
@@ -71,7 +102,7 @@ impl WorkspaceBridge {
         command: WorkspaceExecCommand,
     ) -> io::Result<WorkspaceExecResult> {
         let params = serde_json::to_value(command).map_err(io::Error::other)?;
-        let reply = self.offer(routes, link, tofu_resource_fabric::native_workspace::EXECUTE, params, None).await?;
+        let reply = self.offer(&routes.desktop_commands, link, tofu_resource_fabric::native_workspace::EXECUTE, params, None).await?;
         serde_json::from_value(reply).map_err(io::Error::other)
     }
 
@@ -92,8 +123,39 @@ impl WorkspaceBridge {
             writer.write_all(&body).await?;
             writer.shutdown().await
         };
-        let (receipt, _) = tokio::try_join!(self.offer(routes, link, MUTATE, params, Some(reader)), send)?;
+        let (receipt, _) = tokio::try_join!(self.offer(&routes.desktop_commands, link, MUTATE, params, Some(reader)), send)?;
         serde_json::from_value(receipt).map_err(io::Error::other)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn upload(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        request: NativeWorkspaceUpload,
+        mut body: tokio::net::unix::OwnedReadHalf,
+    ) -> io::Result<MutationReceipt> {
+        let (reader, writer) = LocalStream::pair()?;
+        writer.set_nonblocking(true)?;
+        let mut writer = UnixStream::from_std(writer)?;
+        let params = serde_json::to_value(request).map_err(io::Error::other)?;
+        let send = async {
+            let _ = tokio::io::copy(&mut body, &mut writer).await;
+            let _ = writer.shutdown().await;
+        };
+        let (receipt, _) = tokio::join!(
+            self.offer(&routes.desktop_commands, link, UPLOAD_FILE, params, Some(reader)), send,
+        );
+        serde_json::from_value(receipt?).map_err(io::Error::other)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn stop_execution(
+        &self, routes: &NativeRoutes, link: &Link, ticket: &MutationTicket,
+    ) -> io::Result<MutationReceipt> {
+        let params = serde_json::to_value(ticket).map_err(io::Error::other)?;
+        let result = self.offer(&routes.desktop_commands, link, CANCEL_EXECUTION, params, None).await?;
+        serde_json::from_value(result).map_err(io::Error::other)
     }
 
     #[cfg(target_os = "linux")]
@@ -104,7 +166,7 @@ impl WorkspaceBridge {
         ticket: &MutationTicket,
     ) -> io::Result<MutationReceipt> {
         let params = serde_json::to_value(ticket).map_err(io::Error::other)?;
-        let result = self.offer(routes, link, SEAL_MUTATION, params, None).await?;
+        let result = self.offer(&routes.desktop_commands, link, SEAL_MUTATION, params, None).await?;
         serde_json::from_value(result).map_err(io::Error::other)
     }
 
@@ -117,7 +179,7 @@ impl WorkspaceBridge {
         stream: Option<LocalStream>,
     ) -> io::Result<Option<TreeVersion>> {
         let params = serde_json::to_value(params).map_err(io::Error::other)?;
-        let result = self.offer(routes, link, command, params, stream).await?;
+        let result = self.offer(&routes.desktop_commands, link, command, params, stream).await?;
         if command == VERSION && result["missing"] == true {
             return Ok(None);
         }
@@ -139,7 +201,7 @@ impl WorkspaceBridge {
         let mut reader = UnixStream::from_std(reader)?;
         let command = async {
             let receipt = self
-                .offer(routes, link, operation, params, Some(writer))
+                .offer(&routes.desktop_commands, link, operation, params, Some(writer))
                 .await?;
             if receipt["read"] == true {
                 Ok(())
@@ -155,7 +217,7 @@ impl WorkspaceBridge {
 
     async fn offer(
         &self,
-        routes: &NativeRoutes,
+        commands: &DesktopCommands,
         link: &Link,
         command: &'static str,
         params: Value,
@@ -171,9 +233,10 @@ impl WorkspaceBridge {
             id: hex::encode(nonce),
         };
         if let Some(stream) = stream {
-            let method = match command {
-                EXPORT | READ | LIST => Method::PUT,
-                IMPORT | MUTATE => Method::GET,
+            let (method, tier) = match command {
+                EXPORT | READ | LIST => (Method::PUT, "read"),
+                IMPORT | MUTATE | UPLOAD_FILE => (Method::GET, "write"),
+                STREAM_COMMAND => (Method::PUT, "egress"),
                 _ => return Err(unavailable()),
             };
             self.streams.lock().unwrap().insert(
@@ -181,12 +244,12 @@ impl WorkspaceBridge {
                 StreamOffer {
                     link: link.clone(),
                     method,
+                    tier,
                     stream,
                 },
             );
         }
-        routes
-            .desktop_commands
+        commands
             .workspace_command(link, command, active.id.clone(), params)
             .await
             .ok_or_else(unavailable)
@@ -244,11 +307,7 @@ where
     match super::devices::resource_node_link(routes, principal, &offer.link.node).await {
         Ok(Some((link, ceilings)))
             if link == offer.link
-                && ceilings[if offer.method == Method::GET {
-                    "write"
-                } else {
-                    "read"
-                }] == true => {}
+                && ceilings[offer.tier] == true => {}
         Ok(_) => return empty(StatusCode::NOT_FOUND),
         Err(_) => return empty(StatusCode::SERVICE_UNAVAILABLE),
     }
@@ -264,7 +323,7 @@ where
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .header(http::header::CACHE_CONTROL, "no-store")
-            .body(BodyExt::boxed(WorkspaceBody(BufReader::new(stream))))
+            .body(BodyExt::boxed(DesktopStreamBody { reader: BufReader::new(stream), completion: None }))
             .expect("workspace stream response");
     }
     let mut body = request.into_body();
@@ -299,9 +358,20 @@ fn empty(status: StatusCode) -> Response<BoxBody> {
         .expect("workspace stream response")
 }
 
-struct WorkspaceBody(BufReader<UnixStream>);
+struct StreamCompletion(tokio::task::JoinHandle<io::Result<()>>);
 
-impl hyper::body::Body for WorkspaceBody {
+impl Drop for StreamCompletion {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct DesktopStreamBody {
+    reader: BufReader<UnixStream>,
+    completion: Option<StreamCompletion>,
+}
+
+impl hyper::body::Body for DesktopStreamBody {
     type Data = Bytes;
     type Error = BoxError;
 
@@ -309,14 +379,24 @@ impl hyper::body::Body for WorkspaceBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
-        let reader = Pin::new(&mut self.0);
+        let reader = Pin::new(&mut self.reader);
         match reader.poll_fill_buf(context) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error.into()))),
-            Poll::Ready(Ok([])) => Poll::Ready(None),
+            Poll::Ready(Ok([])) => {
+                let Some(completion) = self.completion.as_mut() else {
+                    return Poll::Ready(None);
+                };
+                let Poll::Ready(result) = Pin::new(&mut completion.0).poll(context) else {
+                    return Poll::Pending;
+                };
+                self.completion = None;
+                let result = result.map_err(io::Error::other).and_then(|outcome| outcome);
+                Poll::Ready(result.err().map(|error| Err(error.into())))
+            }
             Poll::Ready(Ok(content)) => {
                 let bytes = Bytes::copy_from_slice(content);
-                Pin::new(&mut self.0).consume(bytes.len());
+                Pin::new(&mut self.reader).consume(bytes.len());
                 Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes))))
             }
         }

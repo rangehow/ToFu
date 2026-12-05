@@ -30,7 +30,9 @@ mod paired_workspace;
 mod workspace_execution;
 
 pub use draft::DraftRequest;
-pub use named_service::{named_service_offers, named_service_protocols, NamedServiceRequest};
+pub use named_service::{
+    named_service_offers, named_service_protocols, NamedServiceOfferSelector, NamedServiceRequest,
+};
 pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};
 pub use paired_workspace::{select_paired_node, PairedWorkspaceRequest, PairedWorkspaceReview};
 pub use workspace_execution::WorkspaceExecutionReview;

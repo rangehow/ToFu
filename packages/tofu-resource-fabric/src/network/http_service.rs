@@ -126,7 +126,7 @@ pub fn place_http_service(
     };
     // The exact endpoint remains in the grant and observation. The alias is
     // only the caller's address and never a destination to dial.
-    let selected = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary, |export| {
+    let selected = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary, |_| false, |export| {
         export.data_policy.allowed_environments.is_empty()
             && HttpService::from_export(export).is_some_and(|service| {
                 service.id() == id

@@ -871,10 +871,21 @@ pub fn share_http_service(
 
 /// Apply the reviewed web grant to the paired nodes checked by the Home.
 pub fn share_public_web(
+    config: Map<String, Value>,
+    share: &PublicWebShare,
+    home: &NodeId,
+    providers: impl IntoIterator<Item = NodeId>,
+    paired_nodes: bool,
+) -> Result<Map<String, Value>, String> {
+    share_public_web_with_delegation(config, share, home, providers, [], paired_nodes)
+}
+
+pub fn share_public_web_with_delegation(
     mut config: Map<String, Value>,
     share: &PublicWebShare,
     home: &NodeId,
     providers: impl IntoIterator<Item = NodeId>,
+    delegated_providers: impl IntoIterator<Item = NodeId>,
     paired_nodes: bool,
 ) -> Result<Map<String, Value>, String> {
     let mut exports = crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
@@ -884,6 +895,13 @@ pub fn share_public_web(
         id_prefix: "page-share",
         target: share.target(),
         service_scope: share.scope().service_scope(),
+        protocol: share.page().protocol(),
+        data: DataPolicy::default(),
+    });
+    add_service_exports(&mut exports, home, delegated_providers, paired_nodes, ExportScope {
+        id_prefix: "delegated-page-share",
+        target: share.target(),
+        service_scope: share.scope().delegated_service_scope(),
         protocol: share.page().protocol(),
         data: DataPolicy::default(),
     });

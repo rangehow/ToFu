@@ -447,6 +447,7 @@ fn open_public_page(
     params: &Value,
     scope: tofu_resource_fabric::network::public_page::PublicWebScope,
     stream: bool,
+    delegated: bool,
 ) -> Result<ureq::Response, WebOpenError> {
     use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebShare, PAGE_REQUEST_TIMEOUT};
 
@@ -458,7 +459,7 @@ fn open_public_page(
     };
     let share = PublicWebShare::for_request(page.clone(), scope);
     if !share.is_some_and(|share| {
-        crate::inventory::network::public_web_exports(&crate::config::load()).contains(&share)
+        delegated || crate::inventory::network::public_web_exports(&crate::config::load()).contains(&share)
     }) {
         return Err(WebOpenError::Refused("This webpage is not shared by the node at the requested scope".into()));
     }
@@ -476,9 +477,10 @@ fn open_public_page(
 fn public_page_request(
     params: &Value,
     scope: tofu_resource_fabric::network::public_page::PublicWebScope,
+    delegated: bool,
 ) -> Value {
     use tofu_resource_fabric::network::public_page::WebRouteFailure;
-    match open_public_page(params, scope, false) {
+    match open_public_page(params, scope, false, delegated) {
         Ok(response) => public_page_response(response)
             .map_or_else(|| json!({"error": "The node could not read the shared webpage"}), |reply| json!(reply)),
         Err(WebOpenError::ConnectionUnavailable) => json!(WebRouteFailure::ConnectionUnavailable),
@@ -486,9 +488,30 @@ fn public_page_request(
     }
 }
 
+pub(crate) fn delegated_web_read(params: &Value) -> Value {
+    use tofu_resource_fabric::network::public_page::{PublicWebScope, FEATURE, SITE_FEATURE};
+    let scope = match params["target"].as_str() {
+        Some(FEATURE) => PublicWebScope::Page,
+        Some(SITE_FEATURE) => PublicWebScope::Site,
+        _ => return json!({"error": "Invalid public web share scope."}),
+    };
+    public_page_request(params, scope, true)
+}
+
+pub(crate) fn probe_delegated_web_share(params: &Value) -> Result<Value, String> {
+    use tofu_resource_fabric::network::public_page::PublicWebShare;
+    let share = params["target"].as_str().and_then(PublicWebShare::from_target)
+        .ok_or("Choose one public page or site to probe.")?;
+    let response = crate::http::request_public_page(
+        share.page(), "HEAD", crate::inventory::network::PROBE_TIMEOUT,
+    )
+        .map_err(|_| "The paired node could not probe this public web address.")?;
+    Ok(json!({"status": response.status()}))
+}
+
 #[cfg(unix)]
 pub(crate) fn stream_public_page(
-    id: &str, base: &str, credential: &str, params: &Value,
+    id: &str, base: &str, credential: &str, params: &Value, delegated: bool,
 ) -> Result<Value, String> {
     use std::io::{Cursor, Read};
     use tofu_resource_fabric::{
@@ -514,7 +537,7 @@ pub(crate) fn stream_public_page(
         Some(SITE_FEATURE) => PublicWebScope::Site,
         _ => return Err("Invalid webpage share scope.".into()),
         };
-        open_public_page(params, scope, true)
+        open_public_page(params, scope, true, delegated)
     };
     let response = match response {
         Ok(response) => response,
@@ -534,7 +557,7 @@ pub(crate) fn stream_public_page(
 }
 
 #[cfg(not(unix))]
-pub(crate) fn stream_public_page(_: &str, _: &str, _: &str, _: &Value) -> Result<Value, String> {
+pub(crate) fn stream_public_page(_: &str, _: &str, _: &str, _: &Value, _: bool) -> Result<Value, String> {
     Err("Streaming public webpage reads require a POSIX node.".into())
 }
 
@@ -591,8 +614,8 @@ pub fn egress_http(params: &Value) -> Value {
     use tofu_resource_fabric::network::public_page::{PublicWebScope, FEATURE, SITE_FEATURE};
 
     match params["target"].as_str() {
-        Some(FEATURE) => return public_page_request(params, PublicWebScope::Page),
-        Some(SITE_FEATURE) => return public_page_request(params, PublicWebScope::Site),
+        Some(FEATURE) => return public_page_request(params, PublicWebScope::Page, false),
+        Some(SITE_FEATURE) => return public_page_request(params, PublicWebScope::Site, false),
         _ => {}
     }
     let url = text(params, "url", "");

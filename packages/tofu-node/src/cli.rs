@@ -465,6 +465,7 @@ enum ConfigAction {
     ListServices,
     RemoveService(String),
     ShareWeb { url: String, scope: PublicWebScope, shared: bool },
+    DelegatePublicWeb { attachment: String, allowed: bool },
     ShareEndpoint { id: String, url: String, tcp: bool, shared: bool },
 }
 
@@ -496,6 +497,9 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
   unshare-page <URL>                 withdraw the public page
   share-site <URL>                   offer public pages on the same scheme, host and port
   unshare-site <URL>                 withdraw that site
+  delegate-public-web <ATTACHMENT_ID>
+                                    let this paired Home review public web reads
+  revoke-public-web <ATTACHMENT_ID>  withdraw its public web delegation
   share-http <ID> <URL>              offer an exact HTTP endpoint as tofu://service/<ID>
   unshare-http <ID> <URL>            withdraw that endpoint
   share-tcp <ID> <URL>               offer an exact tcp://host:port endpoint
@@ -657,6 +661,15 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
                 url: positional[1].clone(),
                 scope: if action.ends_with("-site") { PublicWebScope::Site } else { PublicWebScope::Page },
                 shared: action.starts_with("share-"),
+            }
+        }
+        action @ ("delegate-public-web" | "revoke-public-web") => {
+            if has_perm_flags || positional.len() != 2 || positional[1].trim().is_empty() {
+                return Err(format!("config {action} requires a paired Home attachment ID"));
+            }
+            ConfigAction::DelegatePublicWeb {
+                attachment: positional[1].trim().to_owned(),
+                allowed: action == "delegate-public-web",
             }
         }
         action @ ("share-http" | "unshare-http" | "share-tcp" | "unshare-tcp") => {
@@ -1036,6 +1049,22 @@ fn config_main(argv: &[String]) -> ExitCode {
                 ExitCode::from(1)
             }
         },
+        ConfigAction::DelegatePublicWeb { attachment, allowed } => {
+            let action = if allowed { "delegate-public-web" } else { "revoke-public-web" };
+            match config::set_public_web_delegation(&attachment, allowed) {
+                Ok(changed) => {
+                    if args.json {
+                        println!("{}", json!({"attachment_id":attachment,"delegated":allowed,"changed":changed}));
+                    } else if allowed {
+                        println!("Paired Home {attachment} can use this node for approved public web reads.");
+                    } else {
+                        println!("Withdrew public web delegation for paired Home {attachment}.");
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(args.json, action, "config_failed", &error),
+            }
+        }
         ConfigAction::ShareWeb { url, scope, shared } => {
             let action = match (scope, shared) {
                 (PublicWebScope::Page, true) => "share-page",

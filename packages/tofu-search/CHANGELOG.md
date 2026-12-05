@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Candidate reads now write through an owner-scoped evidence archive with
+  ETag/Last-Modified revalidation, local BM25 prior-evidence search and a
+  clearly labeled stale-cache fallback. `web_fetch` reuses a `304` body.
+  Blocked or unreadable public reads retry through the paired browser extension
+  and then a keyless Internet Archive snapshot; refused URLs never enter either
+  fallback. Deep search additionally resolves a query entity through Wikidata
+  and reads the relevant page from its declared official website (`P856`),
+  labeling the source with the entity QID. The archive is reconstructible,
+  owner-scoped cache data, not a second durable user-state authority.
+
 - Web search `standard` depth now reads every returned result and returns an
   exact-passage evidence dossier with query facets, per-facet coverage, gaps,
   conservative value conflicts and independent-host corroboration. `deep` also

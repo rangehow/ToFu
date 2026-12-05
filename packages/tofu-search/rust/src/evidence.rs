@@ -54,6 +54,11 @@ pub struct EvidencePage {
     pub failure: String,
     /// Parent page for a followed source link (one-hop deepening).
     pub via: Option<String>,
+    /// Where the text came from: search, deep link, archive, browser or an
+    /// Internet Archive snapshot.
+    pub source: String,
+    /// Snapshot timestamp when this passage came from an archive.
+    pub archived: String,
 }
 
 /// One exact passage with its provenance and source-text offsets.
@@ -69,6 +74,8 @@ pub struct EvidenceUnit {
     pub end: usize,
     pub facets: Vec<String>,
     pub via: Option<String>,
+    pub source: String,
+    pub archived: String,
 }
 
 /// Different values observed for one facet. This is a warning to verify, not a
@@ -379,6 +386,8 @@ fn collect_candidates(page: &EvidencePage, text: &str, facets: &[Facet], out: &m
                     .map(|&index| facets[index].label.clone())
                     .collect(),
                 via: page.via.clone(),
+                source: page.source.clone(),
+                archived: page.archived.clone(),
             },
             facets: matches,
             host: host.clone(),
@@ -773,6 +782,12 @@ pub fn format_dossier(dossier: &Dossier) -> String {
         }
         if let Some(via) = &unit.via {
             out.push_str(&format!("Via: {via}\n"));
+        }
+        if !unit.source.is_empty() {
+            out.push_str(&format!("Source: {}\n", unit.source));
+        }
+        if !unit.archived.is_empty() {
+            out.push_str(&format!("Archived: {}\n", unit.archived));
         }
         out.push_str(&format!("Matches: {}\n", unit.facets.join(", ")));
         out.push_str(&format!(

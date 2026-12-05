@@ -99,13 +99,6 @@ pub(super) fn progress(
 }
 
 impl Run<'_> {
-    fn query(&self, operation: &str, payload: Value) -> Result<Value, String> {
-        self.ctx
-            .client
-            .query(operation, payload.as_object(), None, None)
-            .map_err(|error| format!("{operation}: {}", error.message))
-    }
-
     fn child(
         &self,
         run: &Value,

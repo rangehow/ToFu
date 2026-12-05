@@ -8,6 +8,11 @@ the production Vite graph. The Cargo commands use committed lockfiles and
 offline resolution. On a fresh runner, hydrate each owning manifest with
 `cargo fetch --locked --manifest-path <manifest>` first.
 
+The resident recovery target (`make test-engine-recovery`) launches several
+native processes per test. It runs libtest with `RUST_TEST_THREADS=8` so fixture
+concurrency stays within the suite's fixed deadlines on many-core hosts; that
+bound applies only to the test harness, never to product execution.
+
 The Docker build pins the Rust toolchain and builds the note registry in
 the Rust stage. The frontend stage installs locked Node dependencies and
 Chromium, then runs the same Vite build and Chromium canary.

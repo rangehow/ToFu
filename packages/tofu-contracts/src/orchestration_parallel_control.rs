@@ -1,4 +1,4 @@
-//! Shared proof of passive sequential forks and one enclosed inner fork per region.
+//! Shared proof of passive sequential forks with independently enclosed inner arms.
 //!
 //! The execution planner and durable completion authorities use the same
 //! authored topology, start context, merge semantics, and replay event.
@@ -17,7 +17,7 @@ pub struct ParallelControl<'a> {
 pub struct PassiveForkStage<'a> {
     pub fork: PassiveFork<'a>,
     pub boundary: &'a str,
-    pub nested: Option<PassiveNestedFork<'a>>,
+    pub nested: Vec<PassiveNestedFork<'a>>,
 }
 
 pub struct PassiveNestedFork<'a> {
@@ -34,7 +34,7 @@ impl ParallelControl<'_> {
     }
 
     pub fn context_fits(&self, context: &str) -> bool {
-        (self.stages.len() == 1 && self.stages[0].nested.is_none())
+        (self.stages.len() == 1 && self.stages[0].nested.is_empty())
             || repeated_context_fits(context, self.copies())
     }
 
@@ -45,11 +45,13 @@ impl ParallelControl<'_> {
 
     fn copies(&self) -> Option<usize> {
         self.stages.iter().try_fold(1_usize, |copies, stage| {
-            let extra = stage
+            let stage_copies = stage
                 .nested
-                .as_ref()
-                .map_or(0, |inner| inner.fork.branches.len());
-            copies.checked_mul(stage.fork.repeated_copies(1)?.checked_add(extra)?)
+                .iter()
+                .try_fold(stage.fork.repeated_copies(1)?, |copies, inner| {
+                    copies.checked_add(inner.fork.branches.len())
+                })?;
+            copies.checked_mul(stage_copies)
         })
     }
 }
@@ -226,7 +228,7 @@ impl<'a> PassiveTopology<'a> {
                     PassiveForkStage {
                         fork,
                         boundary,
-                        nested: None,
+                        nested: Vec::new(),
                     },
                     region,
                 ));
@@ -245,7 +247,7 @@ impl<'a> PassiveTopology<'a> {
         }
         let join = self.outer_join(branches)?;
         let mut owned = HashSet::from([id]);
-        let mut nested = None;
+        let mut nested = Vec::new();
         for &arm_id in branches {
             let mut prefix = self.path_to_boundary(arm_id, join)?;
             let end = prefix.pop()?;
@@ -253,7 +255,7 @@ impl<'a> PassiveTopology<'a> {
             if end == join {
                 continue;
             }
-            if nested.is_some() || !owned.insert(end) {
+            if !owned.insert(end) {
                 return None;
             }
             let (fork, mut region) = fork_region(&self.by_id, &self.forward, end, join)?;
@@ -263,9 +265,11 @@ impl<'a> PassiveTopology<'a> {
             region.remove(end);
             region.remove(join);
             self.claim_barriers(region, &mut owned)?;
-            nested = Some(PassiveNestedFork { arm_id, fork });
+            nested.push(PassiveNestedFork { arm_id, fork });
         }
-        let nested = nested?;
+        if nested.is_empty() {
+            return None;
+        }
         let mut continuation = self.path_to_boundary(join, self.stop)?;
         let boundary = continuation.pop()?;
         self.claim_barriers(continuation, &mut owned)?;
@@ -278,7 +282,7 @@ impl<'a> PassiveTopology<'a> {
             PassiveForkStage {
                 fork,
                 boundary,
-                nested: Some(nested),
+                nested,
             },
             owned,
         ))

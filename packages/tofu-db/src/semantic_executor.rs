@@ -3868,6 +3868,7 @@ fn compile_device_policy_commit(
                     namespace: namespace.to_owned(),
                     logical_key,
                     expected_version: Some(version),
+                    expected_value_json: None,
                     slot: steps.len() + 1,
                 }
             } else {
@@ -4012,6 +4013,7 @@ fn compile_channel_approval_records(
                 namespace: namespace.into(),
                 logical_key: old_key,
                 expected_version: None,
+                expected_value_json: None,
                 slot: 3,
             },
         ],
@@ -4529,12 +4531,18 @@ fn compile_record(
         "record.delete" => {
             let logical_key = required_text(&payload, "key", 512)?.to_owned();
             let key = record_key(tenant_id, owner_user_id, &namespace, &logical_key)?;
+            let expected_version = optional_expected_version(&payload)?;
+            let expected_value_json = payload.get("expected_value").map(canonical_json).transpose()?;
+            if expected_value_json.is_some() && !expected_version.is_some_and(|version| version > 0) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
             (
                 vec![TransactionIrStep::VersionedDocumentDelete {
                     key,
                     namespace,
                     logical_key,
-                    expected_version: optional_expected_version(&payload)?,
+                    expected_version,
+                    expected_value_json,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {

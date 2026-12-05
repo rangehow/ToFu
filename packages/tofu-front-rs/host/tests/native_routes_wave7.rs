@@ -155,6 +155,9 @@ impl ApiStoragePort for Wave7MockStore {
                     .unwrap_or(Value::Null))
             }
             "worker_job.active.list" | "oauth_token.list" | "daily_report.list" => Ok(json!([])),
+            "task_results.cost_experiment_scan" => Ok(json!({
+                "records": [], "invalid": 0, "scanned": 0, "capped": false, "exhausted": true, "next_cursor": "",
+            })),
             "log_aggregate.query" => Ok(json!({ "rows": [], "total": 0 })),
             _ => Ok(json!({})),
         }

@@ -598,11 +598,11 @@ async fn audit_endpoint_coverage_inventory() {
     let mut claimed_only_writes = 0usize;
     let mut streamed_reads = 0usize;
     let mut observed_statuses = BTreeMap::<u16, usize>::new();
-    let mut availability_refusals = Vec::new();
+    let mut server_error_responses = Vec::new();
     let mut record_status = |method: &str, path: &str, status: u16| {
         *observed_statuses.entry(status).or_default() += 1;
-        if matches!(status, 501 | 503) {
-            availability_refusals.push((method.to_owned(), path.to_owned(), status));
+        if (500..600).contains(&status) {
+            server_error_responses.push((method.to_owned(), path.to_owned(), status));
         }
     };
     let mut unmigrated_by_owner: BTreeMap<String, Vec<(String, String, String)>> = BTreeMap::new();
@@ -697,7 +697,7 @@ async fn audit_endpoint_coverage_inventory() {
         !audit_store.records.is_poisoned() && !audit_store.resource_receipts.is_poisoned(),
         "Route response counts are invalid after a mock storage panic",
     );
-    for (method, path, status) in availability_refusals {
+    for (method, path, status) in server_error_responses {
         eprintln!("    {method:6} {path} [{status} with the inventory fixture]");
     }
     assert_eq!(observed_statuses.values().sum::<usize>() + streamed_reads, native_total);

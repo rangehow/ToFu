@@ -48,7 +48,7 @@ storage, authentication, and test isolation requirements.
 The front host's `audit_endpoint_coverage_inventory` checks ownership against
 `contracts/api_endpoint_index_v1.json` using a mock store and synthetic
 requests. It reports the observed HTTP status counts and lists fixture requests
-that return `501` or `503`. A panic in the fixture record store invalidates
+that return a 5xx response. A panic in the fixture record store invalidates
 the response counts. FrontHost mounts the two conversation streams
 outside this fixture. End-to-end coverage comes from authorized HTTP cases
 that exercise the real resident and selected storage authority.

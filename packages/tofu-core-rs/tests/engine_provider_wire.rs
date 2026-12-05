@@ -461,6 +461,175 @@ fn write_http_chunk(socket: &mut std::net::TcpStream, payload: &str) {
 }
 
 #[test]
+fn metered_openai_stream_requires_exact_complete_wire_usage() {
+    let prepared = prepare(&request(), &options(Protocol::OpenAi)).unwrap();
+    let usage = json!({
+        "prompt_tokens":91,"completion_tokens":7,"total_tokens":98,
+        "prompt_tokens_details":{"cached_tokens":17}
+    });
+    let terminal = finish_frame("tool_calls");
+    let usage_frame = frame(json!({"choices":[],"usage":usage}));
+    let different_usage = frame(json!({"choices":[],"usage":{
+        "prompt_tokens":92,"completion_tokens":7,"total_tokens":99
+    }}));
+    let done = "data: [DONE]\n\n";
+    let tool_call = frame(json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+        "index":0,"id":"tool-1","type":"function","function":{"name":"lookup","arguments":"{}"}
+    }]}}]}));
+    for (case, tail, expected) in [
+        ("complete", format!("{terminal}{usage_frame}{done}"), true),
+        (
+            "identical usage",
+            format!("{terminal}{usage_frame}{usage_frame}{done}"),
+            true,
+        ),
+        ("missing usage", format!("{terminal}{done}"), false),
+        ("missing stop", format!("{terminal}{usage_frame}"), false),
+        ("inferred finish", format!("{usage_frame}{done}"), false),
+        (
+            "changed usage",
+            format!("{terminal}{usage_frame}{different_usage}{done}"),
+            false,
+        ),
+        (
+            "late usage",
+            format!("{terminal}{done}{usage_frame}"),
+            false,
+        ),
+        (
+            "provider error",
+            format!(
+                "{terminal}{usage_frame}{}{done}",
+                frame(json!({"error":{"message":"failed"}}))
+            ),
+            false,
+        ),
+    ] {
+        let body = format!("{tool_call}{tail}");
+        let mut stream_items = Vec::new();
+        let report = stream_decode(
+            &prepared,
+            StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                reader: Box::new(std::io::Cursor::new(body.into_bytes())),
+            },
+            "metered-tool",
+            &mut |item| stream_items.push(item),
+            &CancelToken::new(),
+        );
+        assert_eq!(
+            report.verified_openai_chat_usage(Protocol::OpenAi),
+            expected.then(|| usage.clone()),
+            "{case}",
+        );
+        if expected {
+            assert_eq!(report.verified_openai_chat_usage(Protocol::Responses), None);
+            assert!(
+                matches!(report.outcome, ProviderOutcome::Completed { tool_calls, .. }
+                if tool_calls.len() == 1 && tool_calls[0].id == "tool-1")
+            );
+            assert!(
+                stream_items
+                    .iter()
+                    .any(|item| matches!(item, StreamItem::ToolCall(call) if call.id == "tool-1"))
+            );
+        }
+    }
+}
+
+#[test]
+fn one_metered_model_exchange_reports_entry_and_original_usage() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ProviderFixture {
+        attempts: AtomicUsize,
+        body: Option<String>,
+    }
+
+    impl StreamingTransportPort for ProviderFixture {
+        fn open_stream(
+            &self,
+            request: &SealedRequest,
+            _: &str,
+            _: &CancelToken,
+        ) -> Result<StreamingHttpBody, TransportFailure> {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_slice(&request.payload).unwrap();
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(body["model"], "gpt-4.1");
+            assert_eq!(
+                body.get("max_completion_tokens")
+                    .or_else(|| body.get("max_tokens")),
+                Some(&json!(16)),
+            );
+            let bytes = self
+                .body
+                .clone()
+                .ok_or_else(|| TransportFailure::Dropped("socket lost".into()))?;
+            Ok(StreamingHttpBody {
+                status: 200,
+                retry_after_secs: None,
+                reader: Box::new(std::io::Cursor::new(bytes.into_bytes())),
+            })
+        }
+    }
+
+    let usage = json!({"prompt_tokens":104,"completion_tokens":11,"total_tokens":115});
+    let body = text_frame("certified") + &finish_frame("stop");
+    let valid = body.clone() + &frame(json!({"choices":[],"usage":usage})) + "data: [DONE]\n\n";
+    let missing_usage = body + "data: [DONE]\n\n";
+    for (case, body, output_cap, entered, expected) in [
+        ("complete", Some(valid), 16, true, Some(usage)),
+        ("pending usage", Some(missing_usage), 16, true, None),
+        ("lost after transport entry", None, 16, true, None),
+        ("refused before transport", None, 0, false, None),
+    ] {
+        let provider = ResilientStreamingProvider {
+            routes: HashMap::from([(
+                "gpt-4.1".into(),
+                vec![WireEndpointTarget {
+                    wire_model_id: "gpt-4.1".into(),
+                    base_url: "http://127.0.0.1:1/v1".into(),
+                    api_key: "scratch-key".into(),
+                    protocol: Protocol::OpenAi,
+                    extra_headers: vec![],
+                    inference_profile: None,
+                    max_tokens: 64,
+                }],
+            )]),
+            transport: ProviderFixture {
+                attempts: AtomicUsize::new(0),
+                body,
+            },
+            retry: RetryBackoffConfig::default(),
+            temperature: None,
+            tools: None,
+            reasoning: None,
+            lineage: String::new(),
+            working_dir: String::new(),
+            trace_id: "metered-chat".into(),
+            sleep_fn: None,
+            circuit_breaker: None,
+        };
+        let (_, evidence) = provider.stream_metered_chat_with_evidence(
+            &request(),
+            &mut |_| {},
+            &CancelToken::new(),
+            output_cap,
+        );
+        assert_eq!(evidence.entered_transport, entered, "{case}");
+        assert_eq!(evidence.usage, expected, "{case}");
+        assert_eq!(
+            provider.transport.attempts.load(Ordering::SeqCst),
+            usize::from(entered),
+            "{case}"
+        );
+    }
+}
+
+#[test]
 fn streaming_tcp_emits_first_delta_before_upstream_pause_releases() {
     use std::io::Write;
     use std::net::TcpListener;

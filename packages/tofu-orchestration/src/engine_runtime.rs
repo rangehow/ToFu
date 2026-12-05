@@ -499,6 +499,7 @@ pub struct ControlFlowRun {
     pub inspection: Value,
     pub result: Value,
     pub events: [Value; 2],
+    pub branch_events: Vec<Value>,
 }
 
 struct LinearFlow {
@@ -508,8 +509,8 @@ struct LinearFlow {
     context: String,
     start_event: Value,
     role_nodes: Vec<Value>,
-    has_branches: bool,
-    human_gate: Option<String>,
+    branch_events: Vec<Value>,
+    human_gate: Option<(String, usize)>,
 }
 
 fn prepare_linear_flow(
@@ -547,7 +548,7 @@ fn prepare_linear_flow(
     let mut node_id = start_id.as_str();
     let mut visited = 0;
     let mut role_nodes = Vec::new();
-    let mut has_branches = false;
+    let mut branch_events = Vec::new();
     let mut human_gate = None;
     loop {
         let step = walk_step(
@@ -565,17 +566,20 @@ fn prepare_linear_flow(
         match (step["type"].as_str(), step["kind"].as_str(), successors) {
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
-            (Some("control"), Some("stop"), 0) if has_branches || visited == graph.nodes.len() => break,
+            (Some("control"), Some("stop"), 0) if !branch_events.is_empty() || visited == graph.nodes.len() => break,
             (Some("control"), Some("branch"), count) if admit_branch && count > 0
                 && (count == 1 || classifier.is_null() || classifier == "") =>
             {
-                has_branches = true;
+                branch_events.push(json!({
+                    "type":"branch_pick","node_id":node_id,"chosen":step["next"],
+                    "options":count,"how":"first-edge",
+                }));
             }
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
             }
             (Some("control"), Some("human"), 1) if admit_human && human_gate.is_none() => {
-                human_gate = Some(node_id.to_owned());
+                human_gate = Some((node_id.to_owned(), branch_events.len()));
             }
             _ => return Err(RequiresResidentExecutor),
         }
@@ -593,7 +597,7 @@ fn prepare_linear_flow(
         context: start["context"].as_str().unwrap_or_default().to_owned(),
         start_event: start["flow_start_event"].clone(),
         role_nodes,
-        has_branches,
+        branch_events,
         human_gate,
     })
 }
@@ -605,15 +609,34 @@ pub struct HumanGateFlow {
     definition: Value,
     inspection: Value,
     start_event: Value,
+    before_gate: Vec<Value>,
+    after_gate: Vec<Value>,
 }
 
 pub struct HumanGateOpening {
     pub definition: Value,
     pub inspection: Value,
-    pub events: [Value; 5],
+    pub events: Vec<Value>,
+    pub first_edge_branch: bool,
 }
 
 impl HumanGateFlow {
+    pub fn opening_event_count(&self) -> usize {
+        5 + self.before_gate.len()
+    }
+
+    pub fn before_gate(&self) -> &[Value] {
+        &self.before_gate
+    }
+
+    pub fn after_gate(&self) -> &[Value] {
+        &self.after_gate
+    }
+
+    pub fn has_branches(&self) -> bool {
+        !self.before_gate.is_empty() || !self.after_gate.is_empty()
+    }
+
     pub fn effect_identity(&self) -> (String, String) {
         let id = self.node["id"].as_str().unwrap_or_default();
         let key = crate::journal::format_identity("root", "human", id, 0, 1);
@@ -650,16 +673,13 @@ impl HumanGateFlow {
         );
         let entered =
             json!({"type":"execution_effect_started","kind":"human","key":key,"input_hash":digest});
+        let first_edge_branch = self.has_branches();
         Ok(HumanGateOpening {
             definition,
             inspection: self.inspection,
-            events: [
-                opening[0].clone(),
-                opening[1].clone(),
-                self.start_event,
-                entered,
-                request,
-            ],
+            events: [opening[0].clone(), opening[1].clone(), self.start_event]
+                .into_iter().chain(self.before_gate).chain([entered, request]).collect(),
+            first_edge_branch,
         })
     }
 }
@@ -675,8 +695,8 @@ pub fn prepare_human_gate_continuation(
     if original_nodes.iter().any(|node| node["type"] == "subflow") {
         return Err(RequiresResidentExecutor);
     }
-    let plan = prepare_linear_flow(definition, input, false, false, true)?;
-    let Some(id) = plan.human_gate else {
+    let mut plan = prepare_linear_flow(definition, input, false, true, true)?;
+    let Some((id, branch_split)) = plan.human_gate else {
         return Err(RequiresResidentExecutor);
     };
     let node = original_nodes
@@ -695,6 +715,8 @@ pub fn prepare_human_gate_continuation(
         definition: plan.definition,
         inspection: plan.inspection,
         start_event: plan.start_event,
+        after_gate: plan.branch_events.split_off(branch_split),
+        before_gate: plan.branch_events,
     })
 }
 
@@ -938,7 +960,7 @@ fn plan_text_roles(
         start_event: plan.start_event,
         context: plan.context,
         roles,
-        has_branches: plan.has_branches,
+        has_branches: !plan.branch_events.is_empty(),
     })
 }
 
@@ -989,7 +1011,27 @@ pub fn execute_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    let plan = prepare_linear_flow(definition, input, false, false, false)?;
+    run_control_flow(definition, input, false)
+}
+
+/// Start deterministic branches through the existing first-edge graph walk.
+/// The linear recovery entry continues to use its existing journal contract.
+pub fn start_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    run_control_flow(definition, input, true)
+}
+
+fn run_control_flow(
+    definition: &Value,
+    input: &str,
+    admit_branch: bool,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
+    if !plan.branch_events.is_empty() && contains_subflow(&plan.definition) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),
@@ -1010,6 +1052,7 @@ pub fn execute_control_flow(
             plan.start_event,
             finish["flow_complete_event"].clone(),
         ],
+        branch_events: plan.branch_events,
     })
 }
 

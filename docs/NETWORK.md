@@ -88,6 +88,10 @@ Managed search requests retain their URL and reject cross-origin redirects.
 An operator-configured SearXNG origin can be on a private address. Search tool
 arguments select the query and leave the service origin with the operator.
 Candidate-page reading uses the separate public or paired-browser read tool.
+When the public reader cannot extract a source, the same owner may retry it
+through the paired browser extension and then a public Internet Archive
+snapshot; a typed `Refused` destination never enters either fallback. These
+fallbacks keep the same owner, read grants and cancellation boundary.
 On Linux Home, the native public page reader can use the Resource Fabric
 route authority after a DNS or TCP failure. It dispatches a credential-free
 GET to a connected provider with a bidirectionally authorized page or site

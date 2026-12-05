@@ -1,11 +1,11 @@
-//! HTTP starts for the native linear orchestration executor.
+//! HTTP starts for the native deterministic orchestration executor.
 
 use super::*;
 use crate::routes::optional_str;
 use tofu_orchestration::contracts::{inspection_response_fields, project_runtime_start};
 use tofu_orchestration::engine_runtime::{
-    execute_control_flow, plan_text_role_chain, plan_text_role_chain_with_tools,
-    plan_text_role_flow, prepare_human_gate_continuation, ControlFlowRunError, HumanGateFlow,
+    plan_text_role_chain, plan_text_role_chain_with_tools, plan_text_role_flow,
+    prepare_human_gate_continuation, start_control_flow, ControlFlowRunError, HumanGateFlow,
 };
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
@@ -72,7 +72,7 @@ pub(super) async fn handle(
         return v4_bad_request(method, "definition or id is required", path, request_id);
     };
 
-    let run = match execute_control_flow(&definition, &input) {
+    let run = match start_control_flow(&definition, &input) {
         Ok(run) => run,
         Err(ControlFlowRunError::InvalidDefinition(_)) => {
             return v4_bad_request(method, "Invalid orchestration definition", path, request_id);
@@ -132,15 +132,17 @@ pub(super) async fn handle(
         Ok(id) => id,
         Err(_) => return v4_internal_error(method, "RunServiceError", path, request_id),
     };
+    let [start, finish] = run.events;
+    let events = [start].into_iter().chain(run.branch_events).chain([finish]);
     if !durable {
         super::live_replay::publish(
-            routes, owner_id, tenant, &run_id, request_id, run.result, run.events,
+            routes, owner_id, tenant, &run_id, request_id, run.result, events.collect(),
         );
         return start_response(method, &run_id, &source, &run.inspection, false, request_id);
     }
     let definition = project_definition_layout(&run.definition);
     let journal = build_begin_events(&definition, &input, &Map::new(), "", false, None);
-    let events = [&journal[0], &journal[1], &run.events[0], &run.events[1]];
+    let events: Vec<Value> = [journal[0].clone(), journal[1].clone()].into_iter().chain(events).collect();
     let mut payload = storage_boundary();
     payload.extend([
         ("run_id".into(), json!(run_id)),
@@ -196,16 +198,17 @@ async fn start_human_gate(
     let Ok(opening) = gate.open(&run_id, input, now) else {
         return runtime_unavailable(method, path, request_id);
     };
+    let mut opening_payload = json!({"definition":opening.definition,"events":opening.events});
+    if opening.first_edge_branch {
+        opening_payload["first_edge_branch"] = json!(true);
+    }
     payload.extend([
         ("run_id".into(), json!(run_id)),
         ("orch_id".into(), json!(orch_id)),
         ("name".into(), opening.definition["name"].clone()),
         ("input".into(), json!(input)),
         ("created_by".into(), json!(created_by)),
-        (
-            OPEN_FIELD.into(),
-            json!({"definition":opening.definition,"events":opening.events}),
-        ),
+        (OPEN_FIELD.into(), opening_payload),
     ]);
     match routes
         .command(

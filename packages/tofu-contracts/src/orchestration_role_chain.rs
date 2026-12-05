@@ -156,12 +156,75 @@ impl Cursor {
     }
 }
 
+/// Validate the ordered terminal journal before either authority writes it.
+/// A branch pick must be the first authored edge of the effect-free path.
+pub fn completed_control_events<'a>(
+    definition: &Map<String, Value>,
+    events: &'a Value,
+) -> Option<&'a [Value]> {
+    let events = events.as_array()?.as_slice();
+    let [journal_start, journal_ready, start, middle @ .., finish] = events else {
+        return None;
+    };
+    if journal_start["type"] != "execution_journal_start"
+        || journal_ready["type"] != "execution_journal_ready"
+        || start["type"] != "flow_start"
+        || finish["type"] != "flow_complete"
+    {
+        return None;
+    }
+    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
+        return middle.is_empty().then_some(events);
+    };
+    if middle.is_empty() && !nodes.iter().any(|node| node["kind"] == "branch") {
+        return Some(events);
+    }
+    if nodes.iter().any(|node| node["type"] == "subflow") {
+        return None;
+    }
+    let cursor = selected_roles(definition, true, false)?;
+    if !cursor.node_ids.is_empty()
+        || cursor.branch_picks.is_empty()
+        || !cursor.branch_events(0).eq(middle.iter().cloned())
+        || finish["agents_run"] != 0
+    {
+        return None;
+    }
+    Some(events)
+}
+
 /// Verify the role order from the saved edges at the storage boundary.
 /// The public planner also validates invocation policies and typed inputs.
 fn selected_roles(
     definition: &Map<String, Value>,
     allow_branch: bool,
     checklist: bool,
+) -> Option<Cursor> {
+    selected_path(definition, allow_branch, checklist, false)
+}
+
+/// Reconstruct the only human effect and its surrounding branch picks from
+/// the same saved edge order used by role admission.
+pub(crate) fn human_gate_branch_path(
+    definition: &Map<String, Value>,
+    node_id: &str,
+) -> Option<[Vec<Value>; 2]> {
+    let nodes = definition.get("nodes")?.as_array()?;
+    if nodes.iter().any(|node| node["type"] == "subflow") {
+        return None;
+    }
+    let cursor = selected_path(definition, true, false, true)?;
+    if cursor.node_ids.as_slice() != [node_id] || cursor.branch_picks.is_empty() {
+        return None;
+    }
+    Some([cursor.branch_events(0).collect(), cursor.branch_events(1).collect()])
+}
+
+fn selected_path(
+    definition: &Map<String, Value>,
+    allow_branch: bool,
+    checklist: bool,
+    human_gate: bool,
 ) -> Option<Cursor> {
     let nodes = definition.get("nodes")?.as_array()?;
     let edges = definition.get("edges")?.as_array()?;
@@ -218,12 +281,17 @@ fn selected_roles(
             (Some("control"), Some("start")) if index == 0 && outgoing.len() == 1 => {}
             (Some("control"), Some("barrier")) if outgoing.len() == 1 => {}
             (Some("role"), _)
-                if authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
+                if !human_gate && authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
             {
                 result.node_ids.push(id.to_owned());
                 has_checklist_tool |= node["params"]["tools"]
                     .as_array()
                     .is_some_and(|tools| !tools.is_empty());
+            }
+            (Some("control"), Some("human"))
+                if human_gate && result.node_ids.is_empty() && outgoing.len() == 1 =>
+            {
+                result.node_ids.push(id.to_owned());
             }
             (Some("control"), Some("branch"))
                 if allow_branch

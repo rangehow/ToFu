@@ -451,8 +451,25 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
                     .collect::<Result<Vec<_>, _>>()?
             }
         };
+        let videos = match obj.get("_ownedVideoRefs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(references) => {
+                use super::types::MessageVideo;
+                use tofu_contracts::video_attachments::VideoReference;
+                let invalid = || RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                    format!("checkpoint postMessages[{idx}] has invalid owned video references"),
+                );
+                references.as_array().filter(|_| role == Role::User).ok_or_else(invalid)?
+                    .iter()
+                    .map(|reference| VideoReference::from_projection(reference)
+                        .map(MessageVideo::Reference).ok_or_else(invalid))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
         messages.push(Message {
             images,
+            videos,
             role,
             content,
             tool_calls,
@@ -1634,6 +1651,7 @@ pub fn verify_and_adopt_checkpoint(
         let result = Message::tool_result(&witness.tool_call_id, tool_result);
         let assistant = Message {
             images: Vec::new(),
+            videos: Vec::new(),
             role: Role::Assistant,
             content: witness.assistant_content,
             tool_calls: vec![ToolCall {

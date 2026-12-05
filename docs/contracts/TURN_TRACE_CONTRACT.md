@@ -102,6 +102,9 @@ GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
   的诚实空态先例；前端绝不伪造零值火焰图）。
 - 若只剩永久浏览器回执，返回 `eventsAvailable:true + source:"attempt-receipts"`；
   前端展示回执和“服务端明细不可用”说明，但不绘制虚假的服务端时间轴。
+- Rust 驻留执行可从精确 Attempt 的启动、结算时间和模型轮次开始回执恢复
+  `source:"attempt-receipts"`。该部分投影标记 `coverage:"partial"`，
+  展示已观察到的阶段时间。完整的持久 trace 优先返回。
 - 进行中的任务返回 `running:true`、`tEnd:null`，所有未闭合 span 以服务器
   当前时间收口——是「截至当前的快照」，UI 必须如实标注。
 - 已结算任务优先读 owner-scoped attempt 永久快照；再生成后的旧 task 也不会被当前

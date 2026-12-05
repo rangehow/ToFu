@@ -11,6 +11,25 @@ use crate::vertical_parsers::EngineRow;
 use reqwest::Url;
 use serde_json::Value;
 
+const CELLAR_HOST: &str = "publications.europa.eu";
+pub(crate) const CELLAR_SPARQL_URL: &str = "https://publications.europa.eu/webapi/rdf/sparql";
+
+fn cellar_url(raw: &str) -> Option<Url> {
+    let mut url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || url.host_str() != Some(CELLAR_HOST)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.set_scheme("https").ok()?;
+    Some(url)
+}
+
 pub(crate) const EUR_LEX_HOST: &str = "eur-lex.europa.eu";
 
 pub(crate) fn positive_site_hosts(scopes: &[SiteScope]) -> BTreeSet<String> {
@@ -159,6 +178,104 @@ pub(crate) fn wikipedia_reference_rows(
     rows.into_iter().take(limit).map(|(_, row)| row).collect()
 }
 
+/// A partially matching reference can seed one publisher read. The label
+/// supplies the evidence for that choice. Prefer HTTPS for equally useful links.
+pub(crate) fn publisher_reference_seed<'a>(rows: &'a [EngineRow], query: &str) -> Option<&'a str> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let (relevance, matched) = reference_relevance(row, query);
+            (matched > 0).then_some((
+                (
+                    relevance,
+                    matched,
+                    row.url.starts_with("https://"),
+                    std::cmp::Reverse(index),
+                ),
+                row.url.as_str(),
+            ))
+        })
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, url)| url)
+}
+
+/// Harvest related same-origin links from ordinary publisher content. Keep
+/// the surrounding statement so a link can connect two parts of a query.
+pub(crate) fn publisher_navigation_rows(
+    html: &str,
+    source_url: &str,
+    scopes: &[SiteScope],
+    query: &str,
+    limit: usize,
+) -> Vec<EngineRow> {
+    let Some(source) = scoped_reference(source_url, scopes) else {
+        return Vec::new();
+    };
+    let dom = parse(html);
+    let root = dom.find_named(ROOT, "main").unwrap_or(ROOT);
+    let terms = crate::lexical::subject_terms(query);
+    let mut best_passage_coverage = 0;
+    let mut rows = Vec::new();
+    for link in dom.find_all_named(root, "a") {
+        if dom.has_ancestor_named(link, &["nav", "header", "footer", "aside"]) {
+            continue;
+        }
+        let Some(url) = dom.attr_str(link, "href").and_then(|href| {
+            let mut target = source.join(&href).ok()?;
+            target.set_fragment(None);
+            if target == source || target.origin() != source.origin() {
+                return None;
+            }
+            scoped_reference(target.as_str(), scopes)
+        }) else {
+            continue;
+        };
+        let title = dom.get_text(link, " ", true);
+        if title.is_empty() {
+            continue;
+        }
+        let score = crate::quality::score_deepen_candidate(&terms, &title, url.as_str());
+        if score <= 0.0 {
+            continue;
+        }
+        let mut parent = dom.nodes[link].parent;
+        while let Some(node) = parent {
+            if matches!(
+                dom.name(node),
+                Some("p" | "li" | "dd" | "td" | "figcaption")
+            ) {
+                let passage = dom.get_text(node, " ", true);
+                if !passage.is_empty() {
+                    let passage_terms = crate::lexical::tokenize(&passage).into_iter().collect();
+                    let coverage = terms.intersection(&passage_terms).count();
+                    best_passage_coverage = best_passage_coverage.max(coverage);
+                    rows.push((
+                        coverage,
+                        score,
+                        EngineRow {
+                            title,
+                            url: url.into(),
+                            snippet: format!("{passage} Linked from {source_url}"),
+                            source: "Publisher links".into(),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                break;
+            }
+            parent = dom.nodes[node].parent;
+        }
+    }
+    rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let mut seen = std::collections::HashSet::new();
+    rows.into_iter()
+        .filter(|(coverage, _, _)| *coverage == best_passage_coverage)
+        .map(|(_, _, row)| row)
+        .filter(|row| seen.insert(row.url.clone()))
+        .take(limit)
+        .collect()
+}
+
 fn reference_relevance(row: &EngineRow, query: &str) -> (u8, usize) {
     use crate::quality::{classify_relevance, serp_status_rank, RowFields};
     let evidence = classify_relevance(
@@ -245,6 +362,95 @@ impl JournalIssue {
         Some(Self { year, number })
     }
 
+    pub fn cellar_query(&self) -> String {
+        format!(
+            r#"PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+SELECT DISTINCT ?eli ?title ?item WHERE {{
+  ?work owl:sameAs <http://publications.europa.eu/resource/oj/L_{}{:05}> ;
+        owl:sameAs ?eli .
+  FILTER(STRSTARTS(STR(?eli), "http://publications.europa.eu/resource/eli/"))
+  OPTIONAL {{
+    ?expression cdm:expression_belongs_to_work ?work ;
+                cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
+    OPTIONAL {{ ?expression cdm:expression_title ?title . }}
+    OPTIONAL {{
+      ?manifestation cdm:manifestation_manifests_expression ?expression ;
+                     cdm:manifestation_type "xhtml" .
+      ?item cdm:item_belongs_to_manifestation ?manifestation .
+    }}
+  }}
+}}"#,
+            self.year, self.number
+        )
+    }
+
+    pub fn cellar_row(&self, body: &[u8]) -> Option<EngineRow> {
+        let doc: Value = serde_json::from_slice(body).ok()?;
+        let bindings = doc.pointer("/results/bindings")?.as_array()?;
+        let year = self.year.to_string();
+        let number = self.number.to_string();
+        let mut rows = std::collections::BTreeMap::new();
+        for binding in bindings {
+            let Some(eli) = binding
+                .pointer("/eli/value")
+                .and_then(Value::as_str)
+                .and_then(cellar_url)
+            else {
+                continue;
+            };
+            let parts: Vec<_> = eli.path_segments()?.collect();
+            let ["resource", "eli", kind, eli_year, eli_number, "oj"] = parts.as_slice() else {
+                continue;
+            };
+            if *eli_year != year
+                || *eli_number != number
+                || kind.is_empty()
+                || !kind
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+            {
+                continue;
+            }
+            let title = binding
+                .pointer("/title/value")
+                .and_then(Value::as_str)
+                .filter(|title| !title.is_empty())
+                .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+                .unwrap_or_else(|| format!("EU Official Journal — {year}/{number}"));
+            let read_url = binding
+                .pointer("/item/value")
+                .and_then(Value::as_str)
+                .and_then(cellar_url)
+                .filter(|url| {
+                    url.path().starts_with("/resource/cellar/") && url.path().ends_with("/DOC_1")
+                });
+            let url = format!("https://{EUR_LEX_HOST}/eli/{kind}/{year}/{number}/oj/eng");
+            let row = rows.entry(url).or_insert((title, BTreeSet::new()));
+            if let Some(read_url) = read_url {
+                row.1.insert(read_url.to_string());
+            }
+        }
+        if rows.len() != 1 {
+            return None;
+        }
+        let (url, (title, items)) = rows.pop_first()?;
+        let published = if items.is_empty() {
+            self.url()
+        } else {
+            items.into_iter().collect::<Vec<_>>().join(", ")
+        };
+        Some(EngineRow {
+            title,
+            url,
+            source: "EU Official Journal".into(),
+            snippet: format!(
+                "Publications Office Cellar identifies the original Official Journal edition of {year}/{number}. Published HTML: {published}"
+            ),
+            ..Default::default()
+        })
+    }
+
     pub fn canonical_row(&self, html: &str, source_url: &str) -> Option<EngineRow> {
         if Url::parse(source_url).ok()?.host_str() != Some(EUR_LEX_HOST) {
             return None;
@@ -303,6 +509,35 @@ mod tests {
     use crate::query_plan::plan_query;
 
     #[test]
+    fn resolves_a_confirmed_cellar_edition_and_uses_its_exact_publication_item() {
+        let issue = JournalIssue {
+            year: 2024,
+            number: 1689,
+        };
+        assert!(issue.cellar_query().contains("resource/oj/L_202401689>"));
+        let document = r#"{"results":{"bindings":[{
+            "eli":{"type":"uri","value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"},
+            "title":{"type":"literal","value":"Regulation (EU) 2024/1689"},
+            "item":{"type":"uri","value":"http://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"}
+        }]}}"#;
+        let result = issue.cellar_row(document.as_bytes()).unwrap();
+        assert_eq!(
+            result.url,
+            "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng"
+        );
+        assert!(result
+            .snippet
+            .contains("https://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"));
+        for invalid in [
+            document.replace("/1689/oj", "/1689/2026-08-02"),
+            document.replace("/1689/oj", "/16890/oj"),
+            document.replace("publications.europa.eu", "foreign.example"),
+        ] {
+            assert!(issue.cellar_row(invalid.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
     fn accepts_only_an_exact_eur_lex_original_edition() {
         let q = plan_query(
             "AI Act 2024 1689 Article 113 original site:eur-lex.europa.eu",
@@ -335,6 +570,30 @@ mod tests {
                 &issue.url()
             )
             .is_none());
+    }
+
+    #[test]
+    fn discovers_a_related_original_page_through_a_scoped_publisher_paragraph() {
+        let query = "Aurora II Riley Nestor crew site:observatory.example";
+        let plan = plan_query(query, "en");
+        let html = r##"<main>
+            <nav><p><a href="/missions/spam">Aurora II Riley Nestor</a></p></nav>
+            <p>Astronaut Riley Nestor flew on the <a href="/missions/aurora-ii/#crew">Aurora II mission</a>.</p>
+            <p><a href="/missions/aurora-ii/riley-nestor-patch">Aurora II mission patch</a></p>
+            <p>Riley Nestor flew on <a href="https://observatory.example.evil.invalid/mission">Aurora II</a>.</p>
+            <p>Riley Nestor flew on <a href="https://observatory.example@other.invalid/mission">Aurora II</a>.</p>
+            </main>"##;
+        let page = "https://observatory.example/people/riley-nestor";
+        let rows = publisher_navigation_rows(html, page, &plan.site_scopes, query, 6);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].url,
+            "https://observatory.example/missions/aurora-ii/"
+        );
+        assert!(rows[0]
+            .snippet
+            .contains("Riley Nestor flew on the Aurora II mission"));
+        assert!(rows[0].snippet.ends_with(page));
     }
 
     #[test]

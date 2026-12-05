@@ -1370,6 +1370,7 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
         }
         messages.push(Message {
             images: Vec::new(),
+            videos: Vec::new(),
             role,
             content,
             tool_calls,

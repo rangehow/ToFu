@@ -9,6 +9,7 @@ mod public_page;
 pub(super) use public_page::peer_public_page;
 #[cfg(target_os = "linux")]
 mod workspace_file;
+mod workspace_lease;
 
 use super::{
     ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,

@@ -707,7 +707,7 @@ fn gemini_text_from_content(content: Option<&Value>) -> String {
     }
 }
 
-fn to_gemini(body: &Msg, owned_images: bool) -> Result<Msg> {
+fn to_gemini(body: &Msg, owned_media: bool) -> Result<Msg> {
     let messages = body["messages"].as_array().expect("canonical messages");
     let mut out = Msg::new();
     let mut system_parts: Vec<Value> = Vec::new();
@@ -726,7 +726,7 @@ fn to_gemini(body: &Msg, owned_images: bool) -> Result<Msg> {
             }
             "user" => {
                 let mut parts = Vec::new();
-                if owned_images {
+                if owned_media {
                     if let Some(Value::Array(blocks)) = message.get("content") {
                         for block in blocks {
                             match block["type"].as_str() {
@@ -734,6 +734,9 @@ fn to_gemini(body: &Msg, owned_images: bool) -> Result<Msg> {
                                 Some("image_url") => {
                                     let (mime, data) = inline_image_data(block.get("image_url"))?;
                                     parts.push(json!({"inlineData":{"mimeType":mime,"data":data}}));
+                                }
+                                Some("video_inline") => {
+                                    parts.push(json!({"inlineData":{"mimeType":block["mimeType"],"data":block["data"]}}));
                                 }
                                 _ => {}
                             }
@@ -996,14 +999,14 @@ pub fn prepare(body: Msg, protocol: Protocol, route: &RouteSpec<'_>) -> Result<S
 }
 
 /// The resident supplies only image payloads it resolved under the current owner.
-pub(crate) fn prepare_with_owned_images(
+pub(crate) fn prepare_with_owned_media(
     body: Msg, protocol: Protocol, route: &RouteSpec<'_>,
 ) -> Result<SealedRequest> {
     prepare_scoped(body, protocol, route, true)
 }
 
 fn prepare_scoped(
-    mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>, owned_images: bool,
+    mut body: Msg, protocol: Protocol, route: &RouteSpec<'_>, owned_media: bool,
 ) -> Result<SealedRequest> {
     crate::route::check_profile(route.inference_profile)?;
     let model = body
@@ -1060,7 +1063,7 @@ fn prepare_scoped(
             } else {
                 format!("{base}/v1/messages")
             };
-            let mut payload = to_anthropic(&body, owned_images)?;
+            let mut payload = to_anthropic(&body, owned_media)?;
             apply_gateway_anthropic_shape(&mut payload, route);
             let mut headers = vec![
                 ("Content-Type".to_owned(), "application/json".to_owned()),
@@ -1092,7 +1095,7 @@ fn prepare_scoped(
             ];
             headers.extend(extra);
             (
-                to_responses(&body, route, owned_images)?,
+                to_responses(&body, route, owned_media)?,
                 format!("{base}/responses"),
                 headers,
             )
@@ -1104,7 +1107,7 @@ fn prepare_scoped(
                 headers.push(("x-goog-api-key".to_owned(), api_key.to_owned()));
             }
             headers.extend(extra);
-            (to_gemini(&body, owned_images)?, url, headers)
+            (to_gemini(&body, owned_media)?, url, headers)
         }
     };
     merge_affinity_headers(

@@ -212,18 +212,7 @@ pub fn resolve_workspace_uri_for(
     capability: &str,
     now: f64,
 ) -> Result<ResolvedPath> {
-    let invalid = || {
-        FabricError::new(
-            codes::PATH_INVALID,
-            "expected tofu://workspace/<workspace-id>/<alias>/<relative-path>",
-        )
-    };
-    let tail = uri.strip_prefix(WORKSPACE_URI_PREFIX).ok_or_else(invalid)?;
-    let mut parts = tail.split('/');
-    let workspace_id = WorkspaceId::parse(decode_segment(parts.next().ok_or_else(invalid)?)?)?;
-    let alias = decode_segment(parts.next().ok_or_else(invalid)?)?;
-    crate::ids::validate_alias(&alias)?;
-    let relative = decode_join(&parts.collect::<Vec<_>>())?;
+    let (workspace_id, alias, relative) = parse_workspace_uri(uri)?;
     let workspace = inventory.workspace(&workspace_id).ok_or_else(|| {
         FabricError::new(
             codes::UNKNOWN_WORKSPACE,
@@ -238,6 +227,22 @@ pub fn resolve_workspace_uri_for(
     })?;
     let location = locate_binding(inventory, &workspace_id, binding, relative)?;
     resolve_location(inventory, location, capability, now)
+}
+
+pub fn parse_workspace_uri(uri: &str) -> Result<(WorkspaceId, String, String)> {
+    let invalid = || {
+        FabricError::new(
+            codes::PATH_INVALID,
+            "expected tofu://workspace/<workspace-id>/<alias>/<relative-path>",
+        )
+    };
+    let tail = uri.strip_prefix(WORKSPACE_URI_PREFIX).ok_or_else(invalid)?;
+    let mut parts = tail.split('/');
+    let workspace_id = WorkspaceId::parse(decode_segment(parts.next().ok_or_else(invalid)?)?)?;
+    let alias = decode_segment(parts.next().ok_or_else(invalid)?)?;
+    crate::ids::validate_alias(&alias)?;
+    let relative = decode_join(&parts.collect::<Vec<_>>())?;
+    Ok((workspace_id, alias, relative))
 }
 
 /// Parse `tofu://node/<node>/workspace/<resource>/<relative>` or

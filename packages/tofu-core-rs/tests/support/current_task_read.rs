@@ -131,6 +131,30 @@ fn conversation_task_request_count(body: &Value, task_id: &str) -> Option<u64> {
         .as_u64()
 }
 
+fn read_native_trace(app: &ComposedHttp, path: &str, attempt: &Value, running: bool) -> Value {
+    let body = app.request("GET", path, TOKEN, None, 200);
+    let trace = &body["data"];
+    assert_eq!(trace["taskId"], attempt["taskId"]);
+    assert_eq!(trace["running"], running);
+    assert_eq!(trace["status"], if running { "running" } else { "done" });
+    assert!(attempt["startedAt"].as_u64().is_some());
+    assert_eq!(trace["tStart"], attempt["startedAt"]);
+    assert_eq!(trace["tEnd"], attempt["settledAt"]);
+    assert_eq!(trace["source"], "attempt-receipts");
+    assert_eq!(trace["coverage"], "partial");
+    assert_eq!(trace["eventsAvailable"], true);
+    assert_eq!(trace["eventLogAvailable"], false);
+    let history = trace["statusHistory"].as_array().unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0]["phase"], "round_start");
+    assert!(history[0]["tStart"].as_u64().is_some());
+    let serialized = trace.to_string();
+    assert!(!serialized.contains("Show the live owned task."));
+    assert!(!serialized.contains(PARTIAL));
+    assert!(!serialized.contains(TOKEN));
+    trace.clone()
+}
+
 fn exercise(
     root: &Path,
     storage: &Path,
@@ -237,6 +261,14 @@ fn exercise(
     assert_eq!(cursor, task["event_replay"]["next_cursor"]);
 
     let inspector_list_path = format!("{path}/requests");
+    let trace_path = format!("{path}/trace");
+    let attempt_id = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let live_trace = matches!(exit, Exit::Completed).then(|| {
+        app.request_with_auth("GET", &trace_path, "", None, &[401]);
+        let attempt = read_attempt(client, OWNER_ID, attempt_id, false).unwrap();
+        assert!(attempt["settledAt"].is_null());
+        read_native_trace(&app, &trace_path, &attempt, true)
+    });
     let inspector_path = format!("{inspector_list_path}/1");
     let conversation_tasks_path = format!("/api/v4/tasks/by-conv/{CONVERSATION}");
     let live_conversation_tasks = matches!(exit, Exit::Completed).then(|| {
@@ -433,6 +465,8 @@ fn exercise(
         assert_eq!(events, json!([]));
 
         let foreign_http = foreign_task_reader(root, storage, &seed_credential);
+        foreign_http.request("GET", &trace_path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &format!("{path}/proof"), FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &inspector_list_path, FOREIGN_TOKEN, None, 404);
@@ -485,6 +519,9 @@ fn exercise(
     drop(app);
 
     let reopened = ComposedHttp::start(root, storage);
+    let settled_attempt = read_attempt(client, OWNER_ID, attempt_id, false).unwrap();
+    assert!(settled_attempt["settledAt"].as_u64().is_some());
+    let settled_trace = read_native_trace(&reopened, &trace_path, &settled_attempt, false);
     let replay = reopened.request(
         "GET",
         &format!("{events_path}?view=durable&cursor={caught_up}"),
@@ -512,6 +549,14 @@ fn exercise(
     let settled_inspection =
         reopened.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503]);
     let live_inspection = live_inspection.unwrap();
+    assert_eq!(
+        live_trace.unwrap()["statusHistory"][0]["tStart"],
+        live_inspection["data"]["ts"],
+    );
+    assert_eq!(
+        settled_trace["statusHistory"][0]["tStart"],
+        settled_inspection["data"]["ts"],
+    );
     let settled_inspection_list = reopened.request_one_of(
         "GET",
         &inspector_list_path,
@@ -651,6 +696,19 @@ fn exercise(
     let conversation_tasks = reopened.request("GET", &conversation_tasks_path, TOKEN, None, 200);
     assert_eq!(conversation_task_request_count(&conversation_tasks, task_id), Some(1));
     let successor_task_id = regenerated["data"]["attempt"]["taskId"].as_str().unwrap();
+    let predecessor_trace = reopened.request("GET", &trace_path, TOKEN, None, 200);
+    assert!(predecessor_trace["data"] == settled_trace);
+    let successor_trace = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{successor_task_id}/trace"),
+        TOKEN,
+        None,
+        200,
+    );
+    assert_eq!(successor_trace["data"]["taskId"], successor_task_id);
+    assert_eq!(successor_trace["data"]["eventsAvailable"], false);
+    assert!(successor_trace["data"]["tEnd"].is_null());
+    assert!(successor_trace["data"]["statusHistory"].is_null());
     assert_eq!(
         conversation_task_request_count(&conversation_tasks, successor_task_id),
         Some(0),
@@ -738,6 +796,9 @@ fn exercise_tofudb(exit: Exit) {
                 .unwrap();
         });
         let path = format!("/api/v4/tasks/{task_id}/requests");
+        let task_path = format!("/api/v4/tasks/{task_id}");
+        foreign_http.request("GET", &format!("{task_path}/trace"), FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &format!("{task_path}/proof"), FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &format!("{path}/1"), FOREIGN_TOKEN, None, 404);
         foreign_http.request(

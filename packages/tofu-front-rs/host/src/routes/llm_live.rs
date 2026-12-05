@@ -1092,8 +1092,8 @@ async fn handle_agent_run(
     let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
         obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
     });
-    let tofudb_tenant = if client_tools.is_some() && tenant.is_empty() && !conversation_bound
-        && direct_chat_billing::has_wallet(ctx) && super::billing::billing_enabled(&routes.data_dir())
+    let tofudb_tenant = if client_tools.is_some() && direct_chat_billing::has_wallet(ctx)
+        && super::billing::billing_enabled(&routes.data_dir())
     {
         store.bound_tofudb_tenant()
     } else { None };
@@ -1107,9 +1107,14 @@ async fn handle_agent_run(
     if let Some(tools) = client_tools {
         let target = if scoped_client_tools {
             if !tenant.is_empty() || conversation_bound {
+                let detail = if sqlite_client_tools {
+                    "SQLite client tools require a standalone owner request."
+                } else {
+                    "Wallet-backed client tools require a standalone request under the configured owner."
+                };
                 return super::v4_problem_with_code(
                     method, StatusCode::UNPROCESSABLE_ENTITY, "database_unsupported",
-                    "SQLite client tools require a standalone owner request.", path, request_id,
+                    detail, path, request_id,
                 );
             }
             let mut birth_nonce = None;

@@ -907,10 +907,11 @@ location and the same events via its `/stream` endpoint. Send the
 The session resumes the provider using the result and writes the terminal
 record and event together. Structured model and provider-offering selections
 use the owner's model-routing authority. A plain model ID or an omitted model
-uses the existing direct route selector for TofuDB requests outside the
-standalone wallet scope. On SQLite, client tools require the sidecar’s
-owner-scoped capability and a standalone request with no tenant or conversation
-label. TofuDB uses the selected storage tenant for standalone wallet requests.
+uses the existing direct route selector on TofuDB when wallet billing is
+inactive. Wallet-backed client tools require a standalone request with no
+tenant or conversation label. SQLite also requires its owner-scoped sidecar
+capability for client tools. TofuDB binds wallet-backed tasks to the selected
+storage tenant.
 With an authenticated wallet and enabled billing, both authorities accept a
 structured selection for paid OpenAI Chat Completions from a local identity
 on a loopback provider. All four USD rates must be explicit. TofuDB also

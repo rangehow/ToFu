@@ -751,6 +751,17 @@ fn verify_paid_headless_tools(
         }
     };
     let mut server = start();
+    if use_tofudb {
+        let foreign = request_with_body(server.address, "POST", "/api/v4/agent/run", Some(OTHER_TENANT), &request);
+        assert_eq!(json_response(&foreign, 422)["code"], "database_unsupported");
+        let mut attached: Value = serde_json::from_str(&request).unwrap();
+        attached["conversation_id"] = json!("another-conversation");
+        let refused = send(server.address, "paid-agent-attached", &attached.to_string());
+        assert_eq!(json_response(&refused, 422)["code"], "database_unsupported");
+        provider.set_nonblocking(true).unwrap();
+        assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        provider.set_nonblocking(false).unwrap();
+    }
     let mut initial = topup;
     for (key, known) in [("paid-agent-complete", true), ("paid-agent-pending", false)] {
         let first = respond(1, initial - HOLD, true, true);

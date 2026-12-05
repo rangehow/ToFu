@@ -473,9 +473,9 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
     store.records.lock().unwrap().get_mut(&replacement_node).unwrap().0["credentialId"] = json!("different-key");
     let (status, _, _) = send_raw(address, "POST", &confirm, &owner, b"{}").await;
+    store.records.lock().unwrap().get_mut(&replacement_node).unwrap().0["credentialId"] = json!("replacement-key");
     assert_eq!(status, 400);
     drop(timeout(Duration::from_secs(15), exchange(local, b"ready", b"keep")).await.unwrap());
-    store.records.lock().unwrap().get_mut(&replacement_node).unwrap().0["credentialId"] = json!("replacement-key");
     let (status, _, receipt) = send_raw(address, "POST", &confirm, &owner, b"{}").await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied");

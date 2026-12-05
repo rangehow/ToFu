@@ -77,6 +77,8 @@ mod desktop_device_wait_tests;
 
 #[path = "support/timer_creation.rs"]
 mod timer_creation_tests;
+#[path = "support/working_facts.rs"]
+mod working_facts;
 #[path = "support/scheduled_agent_history.rs"]
 mod scheduled_agent_history;
 

@@ -49,6 +49,10 @@ pub mod web;
 mod web_archive;
 mod web_evidence;
 mod web_records;
+#[cfg(unix)]
+mod working_fact_files;
+#[cfg(unix)]
+pub(super) mod working_facts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -136,6 +140,8 @@ pub struct ProductionToolPort {
     dag_read_only: bool,
     scratch: Option<ScratchBinding>,
     scratch_lease: OnceLock<Result<ScratchLease, String>>,
+    #[cfg(unix)]
+    working_files: Option<working_fact_files::TaskSources>,
 }
 
 impl ProductionToolPort {
@@ -184,6 +190,8 @@ impl ProductionToolPort {
             dag_read_only: false,
             scratch: None,
             scratch_lease: OnceLock::new(),
+            #[cfg(unix)]
+            working_files: None,
         }
     }
 
@@ -551,6 +559,14 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        #[cfg(unix)]
+        if call.name == "read_files" {
+            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+                if args["bind_sources"] == true {
+                    return self.run_bound_file_read(round, call, &args, cancel);
+                }
+            }
+        }
         let _round = self.registry.as_ref().and_then(|registry| {
             (call.name == "run_command")
                 .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
@@ -561,6 +577,19 @@ impl ToolPort for ProductionToolPort {
 
     fn requires_live_events(&self, name: &str) -> bool {
         self.client_tools.contains_key(name)
+    }
+
+    fn permits_speculation(&self, call: &ToolCall) -> bool {
+        call.name != "read_files"
+            || serde_json::from_str::<Value>(&call.arguments)
+                .is_ok_and(|args| args["bind_sources"] != true)
+    }
+
+    fn committed_result(&self, event: &Value, cancel: &CancelToken) {
+        #[cfg(unix)]
+        if let Some(scope) = &self.working_files {
+            scope.files.publish(event, cancel);
+        }
     }
 
     fn effect_class(&self, name: &str) -> EffectClass {
@@ -589,6 +618,58 @@ impl ToolPort for ProductionToolPort {
 }
 
 impl ProductionToolPort {
+    #[cfg(unix)]
+    pub(super) fn permits_working_facts(config: &Map<String, Value>) -> bool {
+        Self::permits_owner_conversation_tools(config)
+            && !config.get("plan_mode").or_else(|| config.get("planMode"))
+                .is_some_and(|value| value == true)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn with_working_file_sources(
+        mut self,
+        tenant: Option<String>,
+        turn: &str,
+        attempt: &str,
+        claim: super::storage_v2::WorkerClaim,
+    ) -> Self {
+        self.working_files = Some(working_fact_files::TaskSources::new(
+            tenant, turn.to_owned(), attempt.to_owned(), claim,
+        ));
+        self
+    }
+
+    #[cfg(unix)]
+    fn run_bound_file_read(
+        &self,
+        round: u32,
+        call: &ToolCall,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        let (Some(scope), Some(client)) = (&self.working_files, &self.storage_client) else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "The current task has no live working-file source scope".into(),
+            };
+        };
+        if !scope.is_live(client, &self.task_id, cancel) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "The issuing task is no longer authorized to capture working files".into(),
+            };
+        }
+        scope.files.capture(
+            &self.workspace,
+            self.owner_user_id,
+            scope.tenant.as_deref(),
+            &self.conversation_id,
+            &self.task_id,
+            round,
+            call,
+            args,
+            cancel,
+        )
+    }
+
     /// Emit one non-blocking DAG step pulse for an `L2` worker. The sink owns
     /// all I/O; the harness never waits and a missing sink is a no-op.
     fn pulse_tool_completion(&self, call: &ToolCall, run: &ToolRun) {
@@ -662,6 +743,11 @@ impl ProductionToolPort {
             ToolRoute::Native => match call.name.as_str() {
                 "paper_build" => self.run_paper_build(call, &args, cancel),
                 "read_file" | "read_files" => {
+                    if args["bind_sources"] == true {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "A working-file witness requires a committed read_files call".into(),
+                        };
+                    }
                     let (output, is_error) =
                         fs_ops::tool_read_file_with(&self.workspace, &args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
@@ -836,6 +922,17 @@ impl ProductionToolPort {
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
                 }),
+                #[cfg(unix)]
+                "read_working_facts" | "record_working_fact" => {
+                    let Some(scope) = &self.working_files else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Working facts require a live owned conversation attempt".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| {
+                        working_facts::execute(ctx, scope, &call.name, &args, cancel)
+                    })
+                }
                 "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_create_memory(ctx, &args, cancel)
                 }),

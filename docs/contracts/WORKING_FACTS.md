@@ -2,8 +2,9 @@
 
 The payload and bounds are defined in
 [`working_facts_v1.schema.json`](../../contracts/working_facts_v1.schema.json).
-The domain owner is `lib/memory/working_facts/`. Routes, tools and automatic
-context are adapters to that owner, not independent stores or execution loops.
+The Rust domain owner is [tofu-memory](../../packages/tofu-memory/src/working_facts.rs).
+The HTTP route and resident tools use its proposal and graph rules and the
+shared record contract in [tofu-contracts](../../packages/tofu-contracts/src/working_facts_records.rs).
 
 ## Problem, decision and alternatives
 
@@ -74,6 +75,14 @@ The SQLite transport recomputes the existing aggregate key and verifies the
 consumer cursor prefix from the configured owner and named conversation. The
 SQLite authority checks conversation ownership in the same transaction as the
 record operation. Existing keys and durable documents remain readable.
+Ordinary Turn admission records the authenticated API owner, tenant and
+conversation for subsequent resident tool calls. The database partition
+remains independently selected by the storage client.
+
+A resident proposal includes the issuing Turn and Attempt and its Worker claim.
+Both authorities recheck the live claim and current main-lane Attempt inside
+the same transaction as the aggregate revision CAS. Owner HTTP decisions use
+the existing authenticated conversation scope.
 
 `GET/POST /api/v4/conversations/{conv_id}/working-facts` uses the normal `chat`
 authority. POST accepts a proposal or an explicit owner confirm/correct/retract
@@ -155,6 +164,15 @@ facts in the same document.
 
 ## Physical file sources
 
+Ordinary browser Turn admission captures the authenticated API owner, tenant
+and conversation for the resident. The file and fact tools use that scope and
+the task's allocated workspace. The selected authority reads the current
+main-lane Attempt and its live Worker claim inside the same transaction as the
+scoped fact CAS. The native TofuDB transaction reads the tenant-global lease
+through its identity-claim scope and verifies the lease's owner. A settled or
+superseded Attempt cannot publish a proposal. An earlier out-of-transaction
+check would leave a race between proposal verification and storage commit.
+
 Problem: an immutable artifact can remain valid after its originating file has
 changed. Decision: opt-in `read_files(bind_sources=true)` issues `{kind: file,
 id, version, path}` through the existing authorized project read owner. Add an
@@ -194,6 +212,12 @@ aggregate. It streams a file digest through the scoped workspace descriptor and
 checks the sealed root identity before reading. Historical tool quotes use the
 exact sealed descriptor from the same aggregate. The resident witness issuers
 own admission of new file and tool observations.
+
+Resident conversation tools capture local file prefixes and complete UTF-8
+digests together from the authorized descriptor. The native tool result stages
+only metadata until its exact completion event commits. A file proposal then
+checks the full version and the requested quote on the same physical root and
+seals the selected quote with the aggregate write.
 
 The witness bank uses the existing launch-probed tool-receipt capacity, retains
 metadata only, and is released by the task's terminal heavy-state owner. Overflow
@@ -373,7 +397,15 @@ checked by `scripts/gen_working_facts_contract.py --check`.
 
 ## Verification
 
-Run `tests/memory/test_working_facts*.py` for SQLite/native reload, lost ACK,
+The native resident case
+`working_facts::resident_file_quotes_round_trip_on_both_authorities` in
+`engine_resident_serve` starts the public Turn route and real execution process
+on both TofuDB and SQLite. It checks exact UTF-8 quoting, refusal of a fabricated
+quote, live file freshness and rejection of a write after the Attempt settles.
+The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
+decision CAS, lost acknowledgements and continued Turn requirements.
+
+Historical Python test inventory included `tests/memory/test_working_facts*.py` for SQLite/native reload, lost ACK,
 source ownership, exact quoting, targeted/transitive invalidation, owner
 protection, actual v4 requests, context budgets/cancellation, native prompt
 admission and common gateway settlement. Neighboring gates cover tool inventory,

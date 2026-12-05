@@ -25,6 +25,16 @@ fn schema() -> &'static Value {
     })
 }
 
+/// Model-facing arguments derive from the same proposal accepted by HTTP.
+pub fn record_tool_schema() -> Value {
+    let mut record = schema()["$defs"]["WorkingFactRecord"].clone();
+    record["properties"].as_object_mut().expect("proposal properties").remove("action");
+    record["required"].as_array_mut().expect("required proposal properties")
+        .retain(|field| field != "action");
+    record["properties"]["sources"]["items"] = schema()["$defs"]["WorkingFactSource"].clone();
+    record
+}
+
 pub fn canonical_digest(value: &Value) -> String {
     let compact = py_json_dumps(value, true, true);
     let digest = Sha256::digest(compact.as_bytes());

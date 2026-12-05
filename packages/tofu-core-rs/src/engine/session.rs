@@ -548,7 +548,9 @@ impl Loop<'_> {
                                 } else {
                                     Some(call.clone())
                                 };
-                                if let Some(exec_call) = maybe_repaired {
+                                if let Some(exec_call) =
+                                    maybe_repaired.filter(|call| tools.permits_speculation(call))
+                                {
                                     let sc = &spec_cancel;
                                     spec_handles.push(scope.spawn(move || {
                                         let run =
@@ -1239,6 +1241,9 @@ impl Loop<'_> {
             return false;
         }
         for event in &events {
+            if event["type"] == "tool_complete" {
+                self.ports.tools.committed_result(event, self.cancel);
+            }
             self.ports.sink.publish(event);
         }
         true

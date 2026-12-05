@@ -17,7 +17,7 @@ use rustix::fs::{
     FileType, Mode, OFlags,
 };
 use rustix::io::Errno;
-pub use scoped::{FileAccess, ScopedFilesystem};
+pub use scoped::{FileAccess, FileQuoteMatch, FileTextSnapshot, ScopedFilesystem};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString, OsStr},

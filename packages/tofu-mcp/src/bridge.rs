@@ -1140,9 +1140,15 @@ impl Bridge {
     /// `list_servers`.
     pub fn list_servers(&self) -> Vec<Value> {
         let state = self.lock();
+        Self::server_rows(&state, false)
+    }
+
+    fn server_rows(state: &State, confirmed_only: bool) -> Vec<Value> {
         state
             .servers
             .iter()
+            .filter(|(name, handle)| !confirmed_only || state.parked.contains(*name) ||
+                handle.session.as_ref().is_some_and(|session| !session.is_transport_closed()))
             .map(|(name, h)| {
                 let tool_names: Vec<&str> = h
                     .tools

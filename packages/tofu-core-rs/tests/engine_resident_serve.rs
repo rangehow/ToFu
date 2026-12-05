@@ -7114,7 +7114,12 @@ fn exercise_fenced_project_consultation(
             "request":request,
         }
     });
-    let mut changes = vec![assignment("consult", request("consult")), assignment("revoked", request("revoked"))];
+    let explicit_consult = json!({"mode":"consult","tools":[],"readPaths":[],"writePaths":[],"maxToolCalls":0,"mcpServers":[]});
+    let mut consult = request("consult");
+    if sql_backend.is_none() {
+        consult["profile"] = explicit_consult.clone();
+    }
+    let mut changes = vec![assignment("consult", consult), assignment("revoked", request("revoked"))];
     let (rejected_assignment, busy_assignment, rejected_brief) = if let Some(backend) = sql_backend {
         use tofu_project::dispatch_repo_core::repo_batch_requests_derive;
 
@@ -7617,6 +7622,7 @@ fn exercise_fenced_project_consultation(
                 Some(body), &[status])
         };
         let mut requested = request("browser-grant");
+        requested["profile"] = explicit_consult;
         requested["budget"]["deadline"] = json!(now_unix_ms() as f64 / 1000.0 + 60.0);
         http.request("POST", single, SQL_PROJECT_TOKEN, Some(requested.clone()), 400);
         let mut stale = requested.clone();

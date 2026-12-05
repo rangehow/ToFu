@@ -501,6 +501,16 @@ and counts connected servers with zero tools. The exact `server` query
 filters rows and the returned total while preserving the owner-wide
 connection count. The read uses cached data without contacting MCP peers.
 
+`GET /api/v4/mcp/catalog` and `GET /api/v4/mcp/servers` combine the
+owner's saved Settings with the accepted resident's cached server
+and health projection. The catalog includes its enabled-tool summary
+in the same bridge snapshot. A confirmed empty bridge can render
+saved servers as offline. An unconfirmed inventory for enabled settings
+returns a retryable error, so a missing runtime cannot look like a
+disconnection. These reads never start a connector or refresh a remote
+catalog. Querying each connector on Settings refresh would change server
+state and make the page wait for unrelated remote peers.
+
 ### Antigravity account and prompt
 
 **Settings → Subscription Login → Antigravity** owns the subscription account: it signs in the official [Antigravity ACP CLI](https://antigravity.google/docs/ide/extensions/acp), verifies the CLI's Google session by opening one authenticated ACP session, records a non-secret local-CLI binding, and states that quota is readable only in `agy /usage`. The one-off text prompt is a capability and now lives at **Settings → MCP → Antigravity**; neither surface creates a Gemini model-provider route. The opt-in MCP connector below remains available for chat integrations that explicitly need a model-called tool.

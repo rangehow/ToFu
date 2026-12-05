@@ -63,10 +63,18 @@ impl Bridge {
     /// `get_enabled_tool_summary`: per-server counts of model-visible tools.
     pub fn get_enabled_tool_summary(&self) -> Value {
         let state = self.lock();
-        let mut counts: BTreeMap<&String, u64> = state.servers.keys().map(|n| (n, 0)).collect();
+        Self::enabled_tool_summary(&state, |_| true)
+    }
+
+    fn enabled_tool_summary(state: &State, include_server: impl Fn(&str) -> bool) -> Value {
+        let mut counts: BTreeMap<&str, u64> = state.servers.keys()
+            .map(String::as_str)
+            .filter(|name| include_server(name))
+            .map(|name| (name, 0))
+            .collect();
         for info in state.tool_index.values() {
             let server = info["server_name"].as_str().unwrap_or_default();
-            let Some(count) = counts.get_mut(&server.to_string()) else {
+            let Some(count) = counts.get_mut(server) else {
                 continue;
             };
             if !disabled_tools(&state.configs, server)
@@ -82,6 +90,31 @@ impl Bridge {
             .collect();
         let total: u64 = counts.values().sum();
         json!({"servers": servers, "total": total})
+    }
+
+    /// Cached Settings status and its compact tool count in the same generation.
+    pub(crate) fn settings_snapshot(&self) -> Value {
+        let state = self.lock();
+        let servers: Map<_, _> = Self::server_rows(&state, true).into_iter()
+            .filter_map(|row| {
+                let name = row["name"].as_str()?.to_owned();
+                Some((name, row))
+            })
+            .collect();
+        let summary = Self::enabled_tool_summary(&state, |name| servers.contains_key(name));
+        let now = self.wall();
+        let breaker: Map<_, _> = state.breaker.iter()
+            .map(|(name, &(failures, next))| (
+                name.clone(),
+                Self::breaker_view(failures, next, now),
+            ))
+            .collect();
+        json!({
+            "servers": servers,
+            "breaker": breaker,
+            "cred_health": state.credentials.cached_health(),
+            "tool_summary": summary,
+        })
     }
 
     /// `get_frozen_openai_tool_defs`: the generation and its definitions.

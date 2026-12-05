@@ -245,6 +245,16 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             ["native_roots"]
             .is_array()
     );
+    let adopt = json!({
+        "operation":"register_workspace",
+        "paired_workspace":{"node":"Native fixture","name":"Project destination","workspace_write":true},
+    });
+    let mut unknown = adopt.clone();
+    unknown["paired_workspace"]["directory"] = json!("/unadvertised");
+    let (status, _, _) = send_raw(
+        address, "POST", collection, &admin, unknown.to_string().as_bytes(),
+    ).await;
+    assert_eq!(status, 400);
     let (status, _, draft) = send_raw(
         address,
         "POST",
@@ -254,6 +264,12 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     )
     .await;
     assert_eq!(status, 201, "{draft}");
+    let preview = &draft["data"]["preview"];
+    assert_eq!(preview["node_name"], "Native fixture");
+    let workspace_id = preview["workspace_id"].as_str().unwrap();
+    assert_eq!(preview["address"], format!("tofu://workspace/{workspace_id}/files/"));
+    assert_eq!(preview["intent"]["native"]["filesystem_id"], "native-volume");
+    assert!(!draft.to_string().contains("fixture-bridge"));
     assert_eq!(
         draft["data"]["preview"]["resource_id"],
         "fixture-native.destination"
@@ -339,7 +355,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
                 WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
             let mut execution_grant = adopt.clone();
-            execution_grant["workspace_exec"] = json!(true);
+            execution_grant["paired_workspace"]["workspace_exec"] = json!(true);
             let (status, _, draft) = send_raw(address, "POST", collection, &admin,
                 execution_grant.to_string().as_bytes()).await;
             assert_eq!(status, 201, "{draft}");

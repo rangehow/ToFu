@@ -528,7 +528,7 @@ export interface ResourceChange {
   state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
-  preview: { resource_id?: string; address?: string; intent: ResourceChangeIntent };
+  preview: { resource_id?: string; address?: string; node_name?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
   oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
   model_endpoint?: {

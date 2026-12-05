@@ -437,6 +437,57 @@ pub(crate) fn read(
         })
         .transpose()
 }
+
+pub(crate) fn authorize_agent_queue(
+    db: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    attempt: &serde_json::Map<String, Value>,
+    conversation: &str,
+    request: &crate::turn::AttemptDispatchWorkerRequest,
+) -> io::Result<()> {
+    use tofu_contracts::automation_agent::{AgentBudget, AttemptBinding, ATTEMPT_FIELD, BUDGET_FIELD};
+
+    let stored = attempt.get("_config").and_then(|config| config.get(ATTEMPT_FIELD));
+    let (Some(binding), Some(claim)) = (stored, &request.automation_agent) else {
+        return if stored.is_none() && request.automation_agent.is_none() {
+            Ok(())
+        } else {
+            Err(conflict("Automation Attempt requires its own worker claim"))
+        };
+    };
+    let binding: AttemptBinding = serde_json::from_value(binding.clone())
+        .map_err(|_| invalid("Invalid automation Attempt binding"))?;
+    let ids = binding.attempt_ids(digest);
+    let row = read(db, tx, RUNS, &binding.run_key)?
+        .ok_or_else(|| conflict("Automation parent run is missing"))?;
+    let run = &row["value"];
+    let budget: AgentBudget = serde_json::from_value(attempt["_config"][BUDGET_FIELD].clone())
+        .map_err(|_| invalid("Invalid automation Agent budget"))?;
+    let job_id = text(run, "jobId", 200)?;
+    let parent = worker_job::get(db, tx, job_id, request.user_id)?
+        .ok_or_else(|| conflict("Automation parent job is missing"))?;
+    let parent: Value = serde_json::from_slice(&parent).map_err(|_| integrity("Malformed parent job"))?;
+    let now = db.worker_lease_now_ms()?;
+    let proof: Value = serde_json::from_slice(&worker_job::claim_state(
+        db, tx, job_id, &claim.worker_id, claim.fencing_token, now,
+    )?).map_err(|_| integrity("Malformed automation claim proof"))?;
+    if binding.conversation_id != conversation
+        || attempt.get("attemptId").and_then(Value::as_str) != Some(ids.attempt.as_str())
+        || attempt.get("turnId").and_then(Value::as_str) != Some(ids.output_turn.as_str())
+        || parent["tenantId"] != request.tenant_label
+        || parent["taskKind"] != "automation-run"
+        || parent["payload"]["runId"] != run["id"]
+        || job_id != format!("automation-run:{}", digest(binding.run_key.as_bytes()))
+        || proof["ok"] != true
+        || proof["cancelSequence"] != 0
+        || !budget.admitted_by(run)
+        || !binding.authorizes(run, &request.principal, now, claim, digest)
+    {
+        return Err(conflict("Automation Agent authorization changed"));
+    }
+    Ok(())
+}
+
 pub(crate) fn put(
     db: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,

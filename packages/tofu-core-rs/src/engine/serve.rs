@@ -2480,6 +2480,21 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
 
     let staged_consultation = attempt["config"][project_consultation::MARKER].is_string();
+    let staged_automation_agent =
+        attempt["config"][tofu_contracts::automation_agent::ATTEMPT_FIELD].is_object();
+    let automation_budget = if staged_automation_agent {
+        match serde_json::from_value::<tofu_contracts::automation_agent::AgentBudget>(
+            attempt["config"][tofu_contracts::automation_agent::BUDGET_FIELD].clone(),
+        ) {
+            Ok(budget) => Some(budget),
+            Err(_) => {
+                settle_pending("automation_agent_budget_invalid");
+                return;
+            }
+        }
+    } else {
+        None
+    };
     // A legacy grant cannot enter the generic Turn runner.
     if attempt["config"]
         .as_object()
@@ -2656,7 +2671,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
-    let restricted_project = consultation.is_some() || file_worker.is_some();
+    let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
     let prepared_checkpoint = (attended_checkpoint && has_resume_source)
@@ -2890,9 +2905,11 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         data_root: &ctx.data_root,
     };
     let file_provider = file_worker.as_ref().map(|worker| project_file_worker::FileProvider::new(&provider, worker));
-    let provider_port: &dyn ProviderPort = match (&consultation_provider, &file_provider) {
-        (Some(provider), _) => provider,
-        (_, Some(provider)) => provider,
+    let agent_provider = automation_budget.map(|budget| automation::AgentProvider::new(&provider, budget));
+    let provider_port: &dyn ProviderPort = match (&consultation_provider, &file_provider, &agent_provider) {
+        (Some(provider), _, _) => provider,
+        (_, Some(provider), _) => provider,
+        (_, _, Some(provider)) => provider,
         _ => &owned_attachment_provider,
     };
     let mut turn_web_cfg = ctx.web_config.clone();
@@ -2998,7 +3015,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     let no_tools = project_consultation::NoTools;
     let tool_port: &dyn ToolPort = match &file_worker {
         Some(worker) => worker,
-        None if consultation.is_some() => &no_tools,
+        None if consultation.is_some() || staged_automation_agent => &no_tools,
         None => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {

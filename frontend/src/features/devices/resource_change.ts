@@ -43,8 +43,9 @@ export function openResourceChange(
       body.append(el('h3', '', t('devicesPage.change.registerWorkspace')));
       renderFacts([
         [t('devicesPage.wizard.name'), intent.name],
-        ...(intent.native ? [[t('devicesPage.drawer.colDevice'), intent.native.node_id] as [string, string]] : []),
+        ...(intent.native ? [[t('devicesPage.drawer.colDevice'), current.preview.node_name ?? intent.native.node_id] as [string, string]] : []),
         [t('devicesPage.fabric.sshRootPath'), intent.workspace_root],
+        ...(current.preview.address ? [[t('devicesPage.change.workspaceBinding'), current.preview.address] as [string, string]] : []),
       ]);
       const access = t(intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly');
       renderApproval(current, intent.workspace_exec ? `${access} ${t('devicesPage.tierLong.exec')}` : access);

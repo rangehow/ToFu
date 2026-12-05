@@ -1324,7 +1324,12 @@ impl SessionTransport for SqlSession {
                 )),
             _ => false,
         } && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
-            && payload.get("conversation_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty());
+            && payload.get("conversation_id").and_then(Value::as_str).is_some();
+        let owned_task_replay = operation == "task_results.replay_get"
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.keys().all(|field| matches!(field.as_str(),
+                "key" | "user_id" | "include_terminal_payload" | "include_metadata"
+            ));
         let conversation_result_list = operation == "task_results.summary_list"
             && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             && payload.get("conv_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
@@ -1370,7 +1375,7 @@ impl SessionTransport for SqlSession {
         } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
-            || conversation_wire_read || conversation_result_list {
+            || conversation_wire_read || conversation_result_list || owned_task_replay {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind

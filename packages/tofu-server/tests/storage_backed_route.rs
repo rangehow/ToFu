@@ -76,6 +76,8 @@ mod research_analysis_resume;
 mod research_discovery_birth;
 #[path = "support/knowledge_batch_upload.rs"]
 mod knowledge_batch_upload;
+#[path = "support/slides_template_import.rs"]
+mod slides_template_import;
 #[path = "support/knowledge_library_delete.rs"]
 mod knowledge_library_delete;
 #[path = "support/knowledge_asset.rs"]

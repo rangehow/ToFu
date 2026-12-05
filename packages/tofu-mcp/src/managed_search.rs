@@ -101,10 +101,22 @@ impl ManagedSearch {
                 })
             })
             .collect();
+        let unverified: Vec<Value> = result
+            .diagnostics
+            .unverified_candidates
+            .iter()
+            .map(|candidate| {
+                json!({
+                    "title": candidate.title,
+                    "url": candidate.url,
+                })
+            })
+            .collect();
         Ok(json!({
             "output": result.formatted,
             "is_error": matches!(result.diagnostics.reason.as_str(), "network_error" | "query_too_long"),
             "results": results,
+            "unverified": unverified,
         }))
     }
 }

@@ -331,6 +331,7 @@ pub struct NativeRoutes {
     browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
     presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
+    slide_template_import: Option<Arc<slides::TemplateImport>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
@@ -447,6 +448,7 @@ impl NativeRoutes {
             browser_bridge: None,
             motion_subtitle_tasks: None,
             presentation_page_html: None,
+            slide_template_import: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             dispatch_effects: None,
@@ -508,6 +510,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("presentation renderer attaches before routes are shared")
             .presentation_page_html = Some(render);
+        self
+    }
+
+    pub fn with_slide_template_import(
+        mut self: Arc<Self>,
+        import: Arc<slides::TemplateImport>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("slide template importer attaches before routes are shared")
+            .slide_template_import = Some(import);
         self
     }
 

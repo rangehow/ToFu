@@ -25,7 +25,7 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
     );
-    use tofu_db::account_patch::ADMIN_USER_PATCH_PROOF_FIELD;
+    use tofu_db::account_patch::{ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD, ADMIN_USER_PATCH_PROOF_FIELD};
     {
         let dispatched = sidecar.authority.seen.lock().unwrap();
         assert!(!dispatched.iter().any(|(operation, _)| {
@@ -35,6 +35,13 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert!(commands.count() >= 3);
         assert!(dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH)
             .all(|(_, payload)| payload[ADMIN_USER_PATCH_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)));
+        let issued = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_KEY_MINT)
+            .map(|(_, payload)| payload).collect::<Vec<_>>();
+        assert_eq!(issued.len(), 1);
+        assert!(issued[0][ADMIN_USER_KEY_MINT_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64));
+        assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
+        assert_eq!(issued[0]["user_id"], OWNER);
+        assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
@@ -74,6 +81,34 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             .unwrap_err();
         assert_eq!(denied.code, "database_forbidden");
     }
+    let credential = json!({
+        "account_user_id":NEIGHBOR,"credential_id":"fixture-not-issued",
+        "name":"Denied fixture key","prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest("not-issued")),
+        "scopes":["conversations"],"rate_limit_rpm":60,"rate_limit_tpd":0,"created_at":100.0,
+    });
+    let mut issuance = json!({
+        "user_id":OWNER,"owner_user_id":OWNER + 1,
+        "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-member","tenant_id":""},
+        "credential":credential,
+    });
+    let issue = |payload: &Value, command| client.command(ADMIN_USER_KEY_MINT, payload.as_object(), Some(command), None);
+    assert_eq!(
+        issue(&issuance, "admin-key:ordinary-actor").unwrap_err().code,
+        "database_forbidden",
+    );
+    issuance["actor"]["credential_id"] = json!("admin-user-fixture-admin");
+    issuance["owner_user_id"] = json!(OWNER);
+    assert_eq!(
+        issue(&issuance, "admin-key:incorrect-target-owner").unwrap_err().code,
+        "database_forbidden",
+    );
+    let mut generic = issuance["credential"].clone();
+    generic["owner_user_id"] = json!(OWNER);
+    assert_eq!(
+        client.command("credential.create", generic.as_object(), Some("admin-key:generic"), None)
+            .unwrap_err().code,
+        "database_forbidden",
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -134,6 +169,11 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
 }
 
 fn verify(root: PathBuf, connection: Value) {
+    let target_connection = (connection["backend"] == "sqlite").then(|| {
+        let mut target_connection = connection.clone();
+        target_connection["ownerId"] = json!(OWNER + 1);
+        target_connection
+    });
     let mut config = ClientConfig::new(
         "127.0.0.1",
         u16::try_from(connection["port"].as_u64().unwrap()).unwrap(),
@@ -191,6 +231,43 @@ fn verify(root: PathBuf, connection: Value) {
         200,
     );
     assert_eq!(empty["data"]["users"], json!([]));
+
+    let key_path = format!("{neighbor}/keys");
+    let mint = |path, token| {
+        request_with_body(
+            server.address,
+            "POST",
+            path,
+            token,
+            r#"{"name":"Fixture conversations key","scopes":["conversations"]}"#,
+        )
+    };
+    json_response(&mint(&key_path, None), 401);
+    json_response(&mint(&key_path, Some(USER_TOKEN)), 403);
+    let minted = json_response(&mint(&key_path, Some(ADMIN_TOKEN)), 201);
+    let key = &minted["data"]["key"];
+    assert_eq!(key["owner_user_id"], OWNER + 1);
+    assert_eq!(key["account_user_id"], NEIGHBOR);
+    assert_eq!(key["scopes"], json!(["conversations"]));
+    assert!(key.get("secret_hash").is_none());
+    let token = minted["data"]["token"].as_str().unwrap();
+    assert!(token.starts_with("tofu_live_"));
+    let target_server = target_connection.map(|connection| {
+        json_response(&get("/api/v4/keys/whoami", Some(token)), 401);
+        start_server_at_connection(scratch("sqlite-issued-key-owner"), connection, |_, command| {
+            command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", (OWNER + 1).to_string());
+        })
+    });
+    let target_address = target_server.as_ref().unwrap_or(&server).address;
+    let identity = json_response(
+        &request_with_token(target_address, "GET", "/api/v4/keys/whoami", Some(token)),
+        200,
+    );
+    assert_eq!(identity["data"]["authenticated"], true);
+    assert_eq!(identity["data"]["owner_id"], OWNER + 1);
+    assert_eq!(identity["data"]["account_user_id"], NEIGHBOR);
+    assert_eq!(identity["data"]["scopes"], json!(["conversations"]));
+    json_response(&mint(&format!("{missing}/keys"), Some(ADMIN_TOKEN)), 404);
 
     let patch = |token, body| {
         request_with_body(server.address, "PATCH", &neighbor, Some(token), body)

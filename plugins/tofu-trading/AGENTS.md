@@ -1,5 +1,9 @@
 # Trading plugin guidance
 
+The Python distribution and Python test tooling have retired. Use
+`make test-trading` for native historical simulation checks. The sections below
+retain the domain contracts and historical composition boundaries.
+
 ## Scope
 
 This directory owns the optional `tofu-trading` distribution, including its

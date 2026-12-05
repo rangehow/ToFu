@@ -1,6 +1,6 @@
-//! API-host projection of durable Coordinator report commits for Office sockets.
+//! API-host projection of durable Coordinator report and board commits for Office sockets.
 
-use super::{read_office_reports, NativeRoutes, OfficeReportProjection};
+use super::{read_office_facts, NativeRoutes, OfficeProjection};
 use crate::conversation_sse::ConversationSse;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -9,12 +9,13 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const CHANNEL: &str = "office";
 const TASK: &str = "__office__";
-const GROUP: &str = "coordinator_reports";
+const REPORTS: &str = "coordinator_reports";
+const BOARDS: &str = "coordinator_boards";
 
 struct Baseline {
     stream: String,
     sequence: u64,
-    reports: OfficeReportProjection,
+    projection: OfficeProjection,
 }
 
 #[derive(Default)]
@@ -96,9 +97,9 @@ impl OfficeReports {
                     .as_mut()
                     .filter(|_| Self::subscribed(&routes, owner))
                 {
-                    if let Ok(reports) = read_office_reports(&routes, owner).await {
+                    if let Ok(projection) = read_office_facts(&routes, owner).await {
                         if Self::subscribed(&routes, owner) {
-                            baseline.commit(&routes, owner, reports);
+                            baseline.commit(&routes, owner, projection);
                         }
                     }
                 }
@@ -123,9 +124,9 @@ impl OfficeReports {
         if let Some(sse) = self.watch.get().and_then(Weak::upgrade) {
             sse.ensure_watch_started();
         }
-        let reports = read_office_reports(routes, owner).await?;
+        let projection = read_office_facts(routes, owner).await?;
         if let Some(baseline) = baseline.as_mut() {
-            baseline.commit(routes, owner, reports);
+            baseline.commit(routes, owner, projection);
         } else {
             *baseline = Some(Baseline {
                 stream: super::random_hex(16).map_err(|_| {
@@ -138,7 +139,7 @@ impl OfficeReports {
                     )
                 })?,
                 sequence: 0,
-                reports,
+                projection,
             });
         }
         let baseline = baseline.as_ref().expect("initialized Office baseline");
@@ -146,13 +147,13 @@ impl OfficeReports {
             "contract": "tofu.office-facts/v1",
             "streamId": baseline.stream,
             "seq": baseline.sequence,
-            "facts": baseline.reports.facts.values().collect::<Vec<_>>(),
+            "facts": baseline.projection.boards.facts.values().chain(baseline.projection.reports.facts.values()).collect::<Vec<_>>(),
             "coverage": {
                 "busy": "unsupported",
-                "reports": baseline.reports.coverage,
+                "reports": baseline.projection.reports.coverage,
                 "decisions": "unsupported",
                 "documents": "unsupported",
-                "boards": "unsupported",
+                "boards": baseline.projection.boards.coverage,
                 "alarms": "unsupported",
             }
         }))
@@ -160,22 +161,54 @@ impl OfficeReports {
 }
 
 impl Baseline {
-    fn commit(&mut self, routes: &NativeRoutes, owner: i64, reports: OfficeReportProjection) {
-        if reports.coverage == "unavailable" {
-            self.reports.coverage = reports.coverage;
-            return;
+    fn commit(&mut self, routes: &NativeRoutes, owner: i64, mut next: OfficeProjection) {
+        let old = &self.projection;
+        let reports_available = next.reports.coverage != "unavailable";
+        let boards_available = next.boards.coverage != "unavailable";
+        let mut groups = Map::new();
+        if reports_available {
+            groups.insert(REPORTS.into(), json!(next.reports.facts));
         }
-        let current = &self.reports.facts;
+        if boards_available {
+            groups.insert(BOARDS.into(), json!(next.boards.facts));
+        }
+        let mut current: BTreeMap<_, _> =
+            old.reports.facts.iter().chain(&old.boards.facts).collect();
+        if boards_available {
+            // An identical wire revision in a new binding still means the board changed.
+            for (key, binding) in &next.board_bindings {
+                if old
+                    .board_bindings
+                    .get(key)
+                    .is_some_and(|previous| previous != binding)
+                {
+                    current.remove(key);
+                }
+            }
+        }
         let result = tofu_channels_router::router::dispatch(
             "office_facts.commit_diff",
             &json!({
                 "facts": current,
-                "groups_index": { (GROUP): current.keys().collect::<Vec<_>>() },
-                "groups": { (GROUP): reports.facts },
+                "groups_index": {
+                    (REPORTS): old.reports.facts.keys().collect::<Vec<_>>(),
+                    (BOARDS): old.boards.facts.keys().collect::<Vec<_>>(),
+                },
+                "groups": groups,
             }),
         )
-        .expect("Office report facts use the shared projection");
-        self.reports = reports;
+        .expect("Office facts use the shared projection");
+        if !reports_available {
+            std::mem::swap(&mut next.reports.facts, &mut self.projection.reports.facts);
+        }
+        if !boards_available {
+            std::mem::swap(&mut next.boards.facts, &mut self.projection.boards.facts);
+            std::mem::swap(
+                &mut next.board_bindings,
+                &mut self.projection.board_bindings,
+            );
+        }
+        self.projection = next;
         let Some(hub) = routes.push_hub() else {
             return;
         };

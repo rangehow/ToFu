@@ -4747,6 +4747,14 @@ state machine of its own.
   `question:<conversationId>:<guidanceId>`, `board:<projectPath>`,
   `alarm:<signalId>`). Frames carry identifiers only, never a tool call, title
   or transcript text; content stays on the existing GETs.
+
+The native Office snapshot derives board facts from current owned Coordinator
+bindings. The board head and its history commit before the storage authority
+signals the existing conversation watch. Office refreshes subscribed owners
+with one feed sequence shared by report and board facts. If a board read fails,
+the feed retains its last board facts and reports unavailable board coverage
+while report facts continue independently.
+
 - **Ordering and resume.**
   - `seq` rises by one per frame within a `streamId` (process boot plus the
     owner's baseline generation). A parked baseline keeps its `streamId`.

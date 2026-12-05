@@ -156,7 +156,7 @@ fn environment(workdir: &Path, scratch: &Path) -> Outcome<Vec<(String, String)>>
         .ok()
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
-        .map(|value| crate::config::expand_user(&value));
+        .map(|value| crate::expand_user(&value));
     if let Some(texroot) = &texroot {
         if let Some(bin) = tex_bin(texroot) {
             envs.push(("PATH".to_string(), prepend("PATH", &bin)));

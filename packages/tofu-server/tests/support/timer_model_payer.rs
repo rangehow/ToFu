@@ -1,0 +1,247 @@
+//! Manual model checks need an exact payer and live poll Worker before billing.
+
+use super::knowledge_batch_upload::json_response;
+use super::*;
+use sha2::{Digest, Sha256};
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+#[test]
+fn sqlite_timer_model_check_pins_the_same_active_payer() {
+    exercise(true);
+}
+
+#[test]
+fn tofudb_timer_model_check_pins_the_same_active_payer() {
+    exercise(false);
+}
+
+fn exercise(sqlite: bool) {
+    let root = scratch("native-timer-model-payer");
+    let owner = 2;
+    let token = "tofu_live_timer_model_payer_fixture";
+    let wallet = "timer-poll-wallet";
+    let foreign = "foreign-poll-wallet";
+    let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+    let native = (!sqlite).then(|| {
+        authority_with_owner(
+            Some(Arc::new(Mutex::new(
+                AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+            ))),
+            owner,
+        )
+    });
+    let authority = sidecar
+        .as_ref()
+        .map(|sidecar| &sidecar.authority)
+        .or(native.as_ref())
+        .unwrap();
+    let connection = if sqlite {
+        json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+               "port":authority.port,"token":TOKEN,"ownerId":owner})
+    } else {
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
+    };
+    let client = if sqlite {
+        let file = root.join("payer-connection.json");
+        std::fs::write(&file, connection.to_string()).unwrap();
+        tofu_front_host::storage_auth::open_storage_client(&file, owner).unwrap()
+    } else {
+        let config = ClientConfig::new(
+            "127.0.0.1",
+            authority.port,
+            TOKEN.as_bytes(),
+            owner,
+            Some(1),
+        );
+        let client = Arc::new(StorageV2Client::new(config).unwrap());
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        client
+    };
+    let command =
+        |op: &str, body: Value, id: &str| client.command(op, body.as_object(), Some(id), None);
+    let seed = |op: &str, body: Value, id: &str| {
+        if let Some(sidecar) = &sidecar {
+            sidecar.seed(op, body, id)
+        } else {
+            command(op, body, id).unwrap()
+        }
+    };
+    let query = |op: &str, body: Value| client.query(op, body.as_object(), None, None).unwrap();
+    for (account, expected) in [(wallet, owner), (foreign, owner + 1)] {
+        let result = seed(
+            "tenant.user.create",
+            json!({
+                "user_id":account,"email":format!("{account}@example.test"),
+                "password_hash":"fixture","display_name":account,"role":"user","created_at":100,
+            }),
+            account,
+        );
+        assert_eq!(result["owner_user_id"], expected);
+    }
+    seed(
+        "credential.create",
+        json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":"timer-payer-fixture","account_user_id":wallet,
+            "name":"Timer fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(token)),
+            "scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+        }),
+        "timer-payer-credential",
+    );
+    seed(
+        "timer.create",
+        json!({
+            "timer_id":"model-only","user_id":owner,"conv_id":"model-check-conversation",
+            "condition_kind":"llm","check_instruction":"Require positive readiness evidence.",
+            "continuation_message":"Continue when the condition is ready",
+            "created_at":"2026-12-04T09:00:00Z",
+        }),
+        "model-only-timer",
+    );
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFUDB_OWNER_ID", owner.to_string())
+            .env("TOFU_RELAY_BILLING", "true");
+    });
+    let check = request_with_body(
+        server.address,
+        "POST",
+        "/api/v4/timer/model-only/check",
+        Some(token),
+        "{}",
+    );
+    assert_eq!(
+        json_response(&check, 503)["code"],
+        "timer_readiness_unavailable"
+    );
+    let task = "timer-poll:2:0:model-only";
+    let request = "timer-model-check:2:0:model-only";
+    let payer = json!({"wallet":wallet,"request_id":request});
+    let state = || query("worker_job.get", json!({"user_id":owner,"task_id":task}));
+    assert!(state().is_null());
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    command(
+        "worker_job.enqueue",
+        json!({
+            "task_id":task,"task_kind":"timer-poll","user_id":owner,"idempotency_key":task,
+            "now_ms":now,"payload":{"timerId":"model-only","pollCount":0,"payer":payer},
+        }),
+        "model-check-job",
+    )
+    .unwrap();
+    let claim = |worker: &str| {
+        let job = command(
+            "worker_job.claim_next",
+            json!({
+                "user_id":owner,"worker_id":worker,"now_ms":now,"task_kinds":["timer-poll"],
+            }),
+            worker,
+        )
+        .unwrap();
+        assert_eq!(job["taskId"], task);
+        job["fencingToken"].as_u64().unwrap()
+    };
+    let first = claim("earlier-worker");
+    command(
+        "worker_job.defer",
+        json!({
+            "task_id":task,"worker_id":"earlier-worker","fencing_token":first,"now_ms":now,
+            "available_at_ms":now,"replay_cursor":0,"observed_cancel_sequence":0,
+        }),
+        "hand-off-before-entry",
+    )
+    .unwrap();
+    let fence = claim("current-worker");
+    assert!(fence > first);
+    let admit = |worker: &str, fence| {
+        json!({
+            "user_id":owner,"timer_id":"model-only",
+            "evaluation":{"poll_count":0,"worker_claim":{"worker_id":worker,"fencing_token":fence}},
+        })
+    };
+    let unbound = command(
+        "timer.update",
+        admit("current-worker", fence),
+        "missing-payer",
+    );
+    assert!(!unbound.is_ok_and(|outcome| outcome["outcome"] == "admitted"));
+    let mut bound = admit("current-worker", fence);
+    bound["evaluation"]["payer"] = payer;
+    let mut wrong = bound.clone();
+    wrong["evaluation"]["payer"]["wallet"] = json!(foreign);
+    assert!(command("timer.update", wrong, "wrong-account").is_err());
+    let mut wrong = bound.clone();
+    wrong["evaluation"]["payer"]["request_id"] = json!("unrelated-payment");
+    assert!(command("timer.update", wrong, "wrong-request").is_err());
+    let mut wrong = bound.clone();
+    wrong["evaluation"]["worker_claim"] =
+        admit("earlier-worker", first)["evaluation"]["worker_claim"].clone();
+    assert!(command("timer.update", wrong, "stale-worker").is_err());
+    let mut wrong = bound.clone();
+    wrong["user_id"] = json!(owner + 1);
+    assert!(command("timer.update", wrong, "wrong-owner").is_err());
+    let account_status = |status, command| {
+        seed(
+            "tenant.user.set_status",
+            json!({
+                "user_id":wallet,"status":status,
+            }),
+            command,
+        )
+    };
+    assert_eq!(
+        account_status("suspended", "suspend-payer")["status"],
+        "suspended"
+    );
+    assert!(command("timer.update", bound.clone(), "suspended-payer").is_err());
+    assert_eq!(
+        account_status("active", "restore-payer")["status"],
+        "active"
+    );
+    assert_eq!(state()["replayCursor"], 0);
+    let ready = command("timer.update", bound.clone(), "exact-paid-admission").unwrap();
+    assert_eq!(ready["outcome"], "admitted");
+    assert_eq!(
+        command("timer.update", bound.clone(), "duplicate-paid-admission").unwrap()["outcome"],
+        "already_admitted"
+    );
+    assert_eq!(state()["replayCursor"], fence);
+    let result = command(
+        "timer.poll.commit",
+        json!({
+            "timer_id":"model-only","user_id":owner,"poll_id":"model-only.p1","poll_time":"2026-12-04T09:00:00Z",
+            "decision":"ready","evaluation":bound["evaluation"],
+        }),
+        "unproven-paid-result",
+    );
+    assert!(result.is_err());
+    command(
+        "worker_job.defer",
+        json!({
+            "task_id":task,"worker_id":"current-worker","fencing_token":fence,"now_ms":now,
+            "available_at_ms":now,"replay_cursor":fence,"observed_cancel_sequence":0,
+        }),
+        "ambiguous-evaluation-handoff",
+    )
+    .unwrap();
+    let successor = claim("later-worker");
+    assert!(successor > fence);
+    let mut later = admit("later-worker", successor);
+    later["evaluation"]["payer"] = bound["evaluation"]["payer"].clone();
+    assert_eq!(
+        command("timer.update", later, "later-paid-admission").unwrap()["outcome"],
+        "already_admitted"
+    );
+    assert_eq!(state()["replayCursor"], fence);
+    assert_eq!(
+        query(
+            "timer.get",
+            json!({"timer_id":"model-only","user_id":owner})
+        )["poll_count"],
+        0
+    );
+}

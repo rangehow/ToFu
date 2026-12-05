@@ -475,6 +475,7 @@ impl Server {
                         health[tofu_contracts::coordinator_board::CAPABILITY] = json!(1);
                         health[tofu_contracts::coordinator_deadline::CAPABILITY] = json!(1);
                         health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] = json!(1);
+                        health[tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY] = json!(1);
                         health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
                         health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
                         health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);

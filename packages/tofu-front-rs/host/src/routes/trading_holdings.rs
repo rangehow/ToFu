@@ -1,17 +1,15 @@
 //! Owned portfolio book data from the retained trading holdings and cash tables.
 
 use super::trading::{
-    manifest_is_missing, require_trading_owner, retained_row, ReadError, PLUGIN_INCOMPATIBLE,
+    manifest_is_missing, numeric, require_trading_owner, text, visit_owned_rows, ReadError,
+    PLUGIN_INCOMPATIBLE,
 };
 use super::trading_cash::{read_cash, CashSnapshot};
 use super::{v4_json_response, v4_problem_with_code, v4_storage_problem, NativeRoutes};
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
-use serde_json::{json, Number, Value};
+use serde_json::json;
 use tofu_contracts::generated_api_v1::{TradingHolding, TradingPortfolio};
-use tofu_storage_client::contract::{
-    trading_list_limit, trading_owner_prefix, trading_row_key, TRADING_LIST,
-};
 
 const PATH: &str = "/api/v4/trading/holdings";
 const HOLDINGS: &str = "trading_holdings";
@@ -68,72 +66,28 @@ async fn read_holdings(
     routes: &NativeRoutes,
     owner: u64,
 ) -> Result<Vec<TradingHolding>, ReadError> {
-    let prefix = trading_owner_prefix(owner, HOLDINGS).ok_or(ReadError::InvalidReceipt)?;
-    let limit = trading_list_limit();
-    let mut payload = json!({
-        "key_prefix":prefix, "filters":{"logical_table":HOLDINGS,"owner_user_id":owner},
-        "limit":limit, "user_id":owner,
-    });
-    let mut last = String::new();
     let mut holdings = Vec::new();
-    loop {
-        let receipt = routes
-            .query(
-                TRADING_LIST,
-                payload
-                    .as_object()
-                    .cloned()
-                    .ok_or(ReadError::InvalidReceipt)?,
-            )
-            .await?;
-        let page = receipt
-            .as_array()
-            .filter(|page| page.len() <= limit)
+    visit_owned_rows(routes, owner, HOLDINGS, |data| {
+        let id = data["id"]
+            .as_i64()
+            .filter(|id| *id > 0)
             .ok_or(ReadError::InvalidReceipt)?;
-        for receipt in page {
-            let id = receipt["document"]["row"]["id"]
-                .as_i64()
-                .filter(|id| *id > 0)
-                .ok_or(ReadError::InvalidReceipt)?;
-            let key =
-                trading_row_key(owner, HOLDINGS, &[json!(id)]).ok_or(ReadError::InvalidReceipt)?;
-            if key <= last {
-                return Err(ReadError::InvalidReceipt);
-            }
-            let data =
-                retained_row(receipt, owner, HOLDINGS, &key).ok_or(ReadError::InvalidReceipt)?;
-            holdings.push(TradingHolding {
-                id: id.to_string(),
-                symbol: data["symbol"]
-                    .as_str()
-                    .filter(|symbol| !symbol.is_empty())
-                    .ok_or(ReadError::InvalidReceipt)?
-                    .to_owned(),
-                asset_name: text(data, "asset_name"),
-                shares: numeric(data, "shares")?,
-                buy_price: numeric(data, "buy_price")?,
-                buy_date: text(data, "buy_date"),
-                note: text(data, "note"),
-            });
-            last = key;
-        }
-        if page.len() < limit {
-            break;
-        }
-        payload["after_key"] = json!(last);
-    }
-    // Retained holding IDs stabilize ties without changing buy-date ordering.
+        holdings.push(TradingHolding {
+            id: id.to_string(),
+            symbol: data["symbol"]
+                .as_str()
+                .filter(|symbol| !symbol.is_empty())
+                .ok_or(ReadError::InvalidReceipt)?
+                .to_owned(),
+            asset_name: text(data, "asset_name"),
+            shares: numeric(data, "shares")?,
+            buy_price: numeric(data, "buy_price")?,
+            buy_date: text(data, "buy_date"),
+            note: text(data, "note"),
+        });
+        Ok(())
+    })
+    .await?;
     holdings.sort_by(|a, b| b.buy_date.cmp(&a.buy_date).then(a.id.cmp(&b.id)));
     Ok(holdings)
-}
-
-fn numeric(data: &Value, field: &str) -> Result<Number, ReadError> {
-    data[field]
-        .as_number()
-        .cloned()
-        .ok_or(ReadError::InvalidReceipt)
-}
-
-fn text(data: &Value, field: &str) -> String {
-    data[field].as_str().unwrap_or_default().to_owned()
 }

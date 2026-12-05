@@ -355,7 +355,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
                 WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
             let mut execution_grant = adopt.clone();
-            execution_grant["workspace_exec"] = json!(true);
+            execution_grant["paired_workspace"]["workspace_exec"] = json!(true);
             let (status, _, draft) = send_raw(address, "POST", collection, &admin,
                 execution_grant.to_string().as_bytes()).await;
             assert_eq!(status, 201, "{draft}");

@@ -199,6 +199,11 @@ Worker entry publishes an existing `working` phase immediately after the durable
 
 ## Native durable execution composition
 
+Ordinary SQLite Continue and checkpoint rewind require an attended owner
+and the same managed workspace recorded by the interrupted Attempt. The
+stored checkpoint, effect receipts, and paid-round evidence still govern
+whether the successor can reach the model.
+
 When the native Session loses a provider stream before a valid terminal
 frame, it discards the provisional output and can resend the current model
 request using the existing Turn retry budget and backoff. The retry leaves

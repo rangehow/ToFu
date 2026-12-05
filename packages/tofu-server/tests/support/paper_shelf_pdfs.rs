@@ -1,4 +1,4 @@
-//! Read-only shelf filtering for short PDFs through both storage authorities.
+//! Short PDF shelf filtering and fenced cleanup through both storage authorities.
 
 use super::knowledge_batch_upload::json_response;
 use super::*;

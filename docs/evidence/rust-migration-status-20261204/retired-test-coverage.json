@@ -127,7 +127,7 @@
       "functions": 298,
       "decision": "gap",
       "suites": [],
-      "note": "The native trading crate and its simulation tests cover historical fee calculations, fill accounting and shared equity arithmetic. The retained browser UI, full simulation and backtest workflow, durable records and plugin route registrations still need runtime coverage."
+      "note": "The native trading crate covers staged historical replay, decision admission, next-open fills, risk exits, fill-based fee tiers, final liquidation and equity arithmetic. The retained browser UI, model-driven simulation and backtest workflows, durable records and plugin route registrations still need runtime coverage."
     },
     {
       "owner": "scripts",

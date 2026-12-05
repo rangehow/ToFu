@@ -273,6 +273,38 @@ The destination can be in the current project or use a logical workspace
 address. A destination directory must already exist. Replacing a file
 requires requesting an overwrite.
 
+### Named HTTP services
+
+**Problem.** An HTTP endpoint can exist only on a paired node's loopback or
+private network. Its node address can change when the service moves.
+
+**Decision.** Register the exact endpoint as a named read resource. On its
+serving node, run `tofu node config share-http <id> <URL>`. In ordinary
+chat, ask Tofu to share that service by ID. The assistant can discover
+declared endpoints using `resource_query` with `http_offers` and open
+the same confirmation used for other resource changes. The confirmation
+shows the exact URL, the stable `tofu://service/<id>` address, and
+whether this Home's paired nodes are included. After approval, use the
+address with `web_fetch`, `download_file`, or `tofu node fetch`.
+`resource_query` also returns addresses already approved for Home.
+
+A provider must be currently paired, online, permitted to use egress, and
+advertising fresh reachable evidence for the precise ID and URL. The node
+checks its current local offer again before dispatch. The relay makes one
+HTTP GET using the provider's outbound policy. It sends no caller headers,
+request body, query, or credentials and follows no redirects. The stream
+uses the same credential-bound transfer and terminal receipt as public
+downloads. This path requires a personal Linux Home with a POSIX provider
+that supports the named service feature. The review can replace the approved
+endpoint and providers for the same ID without changing callers' address.
+Revoke it by ID in chat, or withdraw the exact node offer with
+`tofu node config unshare-http <id> <URL>`.
+
+**Alternatives considered.** A host-wide private proxy would expose endpoints
+outside the review. Raw node URLs would tie each caller to the service's
+placement and require callers to know where the private address is valid.
+
+
 A registered destination uses its current binding when publication begins.
 Home applies the same writable path grants, paired node ceilings and
 migration lease as other file writes. The byte transport works with local

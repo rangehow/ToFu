@@ -771,7 +771,18 @@ pub(crate) fn set_public_web_shared(
     shared: bool,
 ) -> Result<bool, String> {
     use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(share.target().as_bytes());
+    set_network_export(&format!("page-{digest:x}"), share.target(), share.page().protocol(), shared)
+}
 
+pub(crate) fn set_http_service_shared(
+    service: &tofu_resource_fabric::network::http_service::HttpService,
+    shared: bool,
+) -> Result<bool, String> {
+    set_network_export(service.id().as_str(), service.target(), service.protocol(), shared)
+}
+
+fn set_network_export(id: &str, target: &str, protocol: &str, shared: bool) -> Result<bool, String> {
     update(
         |cfg| {
             let fabric = cfg
@@ -785,18 +796,17 @@ pub(crate) fn set_public_web_shared(
                 .as_array_mut()
                 .ok_or("Invalid local exported_services configuration")?;
             let matches_share = |row: &Value| {
-                row["target"] == share.target()
-                    && row["protocol"].as_str().unwrap_or("https") == share.page().protocol()
+                row["target"] == target
+                    && row["protocol"].as_str().unwrap_or("https") == protocol
                     && row["bridge_kind"].as_str().unwrap_or("service_relay") == "service_relay"
             };
             if shared {
                 if exports.iter().any(matches_share) {
                     return Ok(false);
                 }
-                let digest = Sha256::digest(share.target().as_bytes());
                 exports.push(json!({
-                    "service_id": format!("page-{digest:x}"),
-                    "target": share.target(), "protocol": share.page().protocol(), "bridge_kind": "service_relay",
+                    "service_id": id,
+                    "target": target, "protocol": protocol, "bridge_kind": "service_relay",
                 }));
                 return Ok(true);
             }

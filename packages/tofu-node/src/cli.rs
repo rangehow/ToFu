@@ -20,7 +20,7 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL>] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL>] [--json]
        tofu node fetch <URL> [--home <attachment ID or name>] [--json]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
@@ -462,6 +462,7 @@ enum ConfigAction {
     ListServices,
     RemoveService(String),
     ShareWeb { url: String, scope: PublicWebScope, shared: bool },
+    ShareHttp { id: String, url: String, shared: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -473,7 +474,7 @@ struct ConfigArgs {
     platform: Option<String>,
 }
 
-const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL>] [--json]
+const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL>] [--json]
   show                              print the node config snapshot
   identity [--clear-predecessor]    resolve & persist this host's node_id and predecessor
   attachments [--raw]               list this host's joined servers (--raw includes secrets)
@@ -491,7 +492,9 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
   share-page <URL>                   offer a public page to authorized Homes
   unshare-page <URL>                 withdraw the public page
   share-site <URL>                   offer public pages on the same scheme, host and port
-  unshare-site <URL>                 withdraw that site";
+  unshare-site <URL>                 withdraw that site
+  share-http <ID> <URL>              offer an exact HTTP endpoint as tofu://service/<ID>
+  unshare-http <ID> <URL>            withdraw that endpoint";
 
 fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     let mut json = false;
@@ -649,6 +652,14 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
                 url: positional[1].clone(),
                 scope: if action.ends_with("-site") { PublicWebScope::Site } else { PublicWebScope::Page },
                 shared: action.starts_with("share-"),
+            }
+        }
+        action @ ("share-http" | "unshare-http") => {
+            if has_perm_flags || positional.len() != 3 {
+                return Err(format!("config {action} requires a service ID and exact HTTP(S) endpoint"));
+            }
+            ConfigAction::ShareHttp {
+                id: positional[1].clone(), url: positional[2].clone(), shared: action == "share-http",
             }
         }
         other => return Err(format!("unknown config action: {other:?}")),
@@ -1036,6 +1047,29 @@ fn config_main(argv: &[String]) -> ExitCode {
                         println!("{}", json!({"url":endpoint,"shared":shared,"changed":changed}));
                     } else {
                         println!("{} {}", if shared { "Shared" } else { "Withdrew" }, endpoint);
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(error) => config_error(args.json, action, "config_failed", &error),
+            }
+        }
+        ConfigAction::ShareHttp { id, url, shared } => {
+            use tofu_resource_fabric::{changes::parse_http_service, network::http_service::address, ServiceId};
+            let action = if shared { "share-http" } else { "unshare-http" };
+            let service = ServiceId::parse(&id)
+                .map_err(|error| error.message)
+                .and_then(|id| parse_http_service(&id, &url));
+            let service = match service {
+                Ok(service) => service,
+                Err(error) => return config_error(args.json, action, "invalid_service", &error),
+            };
+            let address = address(service.id());
+            match config::set_http_service_shared(&service, shared) {
+                Ok(changed) => {
+                    if args.json {
+                        println!("{}", json!({"address": address, "endpoint": service.endpoint(), "offered": shared, "changed": changed}));
+                    } else {
+                        println!("{} {address}", if shared { "Offered" } else { "Withdrew" });
                     }
                     ExitCode::SUCCESS
                 }

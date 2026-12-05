@@ -73,11 +73,21 @@ impl WorkspaceBridge {
         page: &PublicPage,
         scope: PublicWebScope,
     ) -> io::Result<BoxBody> {
+        self.open_web_read(commands, link, scope.feature(), page.target())
+    }
+
+    pub(in crate::routes) fn open_web_read(
+        self: &Arc<Self>,
+        commands: Arc<DesktopCommands>,
+        link: Link,
+        feature: &str,
+        target: &str,
+    ) -> io::Result<BoxBody> {
         let (reader, writer) = LocalStream::pair()?;
         reader.set_nonblocking(true)?;
         let reader = UnixStream::from_std(reader)?;
         let params = serde_json::json!({
-            "target": scope.feature(), "method": "GET", "url": page.target(),
+            "target": feature, "method": "GET", "url": target,
         });
         let bridge = self.clone();
         let task = tokio::spawn(async move {

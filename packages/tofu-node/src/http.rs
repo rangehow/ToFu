@@ -255,6 +255,16 @@ pub(crate) fn open_public_page_stream(
     response(public_page_request(page, "GET", timeout, true)?.call())
 }
 
+pub(crate) fn open_http_service_stream(
+    service: &tofu_resource_fabric::network::http_service::HttpService,
+    timeout: Duration,
+) -> Result<ureq::Response, HttpError> {
+    let url = service.endpoint();
+    response(agent_with_policy(url, false, Some(timeout))?.get(url)
+        .set("Accept-Encoding", "identity")
+        .call())
+}
+
 fn public_page_request(
     page: &PublicPage,
     method: &str,

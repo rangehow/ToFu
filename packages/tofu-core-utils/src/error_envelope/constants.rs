@@ -461,7 +461,7 @@ pub const TITLES: &[TitleEntry] = &[
             "• 若错误详情显示存储运行时已 degraded（连续崩溃后熔断，存储被围栏），",
             "重试无用——需要重启服务器进程才能恢复（服务器管理端执行 ",
             "tofu ctl restart）。\n",
-            "• 可在 logs/app.log 中检索 tofu.storage.runtime 确认存储运行时状态。"
+            "• 可在 logs/ 下的存储进程日志中检索 tofu-db 确认存储运行时状态。"
         ),
         en_hint: concat!(
             "• The database could not complete the request; retry shortly. ",
@@ -470,8 +470,8 @@ pub const TITLES: &[TitleEntry] = &[
             "(fenced after repeated crashes), retrying will not help — only a ",
             "server process restart restores it (server manager: ",
             "tofu ctl restart).\n",
-            "• Check the tofu.storage.runtime entries in logs/app.log to ",
-            "confirm the storage runtime state."
+            "• Check the tofu-db storage entries under logs/ to confirm the ",
+            "storage runtime state."
         ),
     },
     TitleEntry {
@@ -620,8 +620,7 @@ pub const TITLES: &[TitleEntry] = &[
             "• 点「重试」或「重新生成」通常会成功；若反复出现：先运行 ",
             "tofu ctl inspect-conversation <会话ID>",
             "（或 GET /api/v4/logs/diagnostics?conversation_id=<会话ID>），",
-            "再把故障时段 logs/app.log 中 tofu.storage.engine / lib.turn_lifecycle ",
-            "的记录发给维护者定位。"
+            "再把故障时段 logs/ 中 tofu-db / tofu-engine 的记录发给维护者定位。"
         ),
         en_hint: concat!(
             "• This was neither a manual stop nor a model/network issue — the server ",
@@ -630,8 +629,8 @@ pub const TITLES: &[TitleEntry] = &[
             "• Retry / Regenerate usually succeeds; if it recurs, run ",
             "tofu ctl inspect-conversation <id> ",
             "(or GET /api/v4/logs/diagnostics?conversation_id=<id>) first, ",
-            "then share the logs/app.log entries from tofu.storage.engine / ",
-            "lib.turn_lifecycle around the failure time with the maintainers."
+            "then share the tofu-db / tofu-engine entries under logs/ around ",
+            "the failure time with the maintainers."
         ),
     },
     TitleEntry {

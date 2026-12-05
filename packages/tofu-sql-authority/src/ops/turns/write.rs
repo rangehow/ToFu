@@ -1630,16 +1630,20 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
                 if regenerate {
                     let attachments = tofu_contracts::document_attachments::submitted_document_ids(&update["attachments"]);
                     let images = tofu_contracts::image_attachments::submitted_image_ids(&update["images"]);
-                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments" | "images"))
+                    let videos = tofu_contracts::video_attachments::submitted_video_ids(&update["videos"]);
+                    fields.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments" | "images" | "videos"))
                         && attachments.is_ok()
                         && fields.get("images").is_none_or(Value::is_array)
                         && images.is_ok()
+                        && fields.get("videos").is_none_or(Value::is_array)
+                        && videos.is_ok()
                         && fields.get("replyQuotes").is_none_or(valid_reply_quotes)
                         && fields.get("convRefs").is_none_or(valid_conversation_references)
                         && update["content"].as_str().is_some_and(|text| {
                             !text.trim().is_empty() || has_conversation_references(&update["convRefs"])
                                 || attachments.is_ok_and(|ids| !ids.is_empty())
                                 || images.is_ok_and(|ids| !ids.is_empty())
+                                || videos.is_ok_and(|ids| !ids.is_empty())
                         })
                         && fields.get("contextSnapshot").is_none_or(|context| {
                             context.is_null() || context.get("snapshot").is_some_and(Value::is_object)
@@ -1786,16 +1790,18 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
         let projection = projection_map(session, &parent)?;
         let images = get(&projection, "images");
         let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
+        let videos = get(&projection, "videos");
+        let retained_videos = tofu_contracts::video_attachments::valid_retained_videos(videos);
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent.text("actor") != "human"
             || truthy(&public["runId"]) || !parent.text("run_id").is_empty()
             || !get(&projection, "content").as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(get(&projection, "convRefs"))
                     || get(&projection, "attachments").as_array().is_some_and(|entries| !entries.is_empty())
-                    || retained_images
+                    || retained_images || retained_videos
             })
-            || ["videos", "pdfTexts"].iter()
-                .any(|key| truthy(get(&projection, key)))
+            || truthy(get(&projection, "pdfTexts"))
             || (truthy(images) && (operation != "regenerate" || !retained_images))
+            || (truthy(videos) && (operation != "regenerate" || !retained_videos))
             || (truthy(get(&projection, "attachments"))
                 && (operation != "regenerate"
                     || !tofu_contracts::document_attachments::valid_retained_documents(get(&projection, "attachments"))))
@@ -1940,14 +1946,15 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
             }
             if dispatch_principal.is_some() {
                 let mut next = apply_attended_input_edit(&previous_input, input_update)?;
-                if let Some(images) = input_update.get("images") {
+                for (field, kind) in tofu_contracts::turn_attachments::TurnAttachmentKind::EDITABLE_MEDIA {
+                    let Some(media) = input_update.get(field) else { continue };
                     let retained = crate::ops::knowledge::retain_turn_attachments(
                         session,
                         user_id,
-                        tofu_contracts::turn_attachments::TurnAttachmentKind::Image,
-                        images,
+                        kind,
+                        media,
                     )?;
-                    next.insert("images".into(), Value::Array(retained));
+                    next.insert(field.into(), Value::Array(retained));
                 }
                 next
             } else {

@@ -30,7 +30,7 @@
 //! - `POST` `/api/v4/paper/documents/discover` (`mcpEnabled == false` native; otherwise falls through)
 //! - `POST` `/api/v4/paper/builds/{document_id}/{build_id}/viewers`
 //! - `GET` / `HEAD` `/api/v4/paper/builds/{document_id}/{build_id}/artifacts/{name}` (RAW conditional/Range)
-//! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (no-TTS fast-path)
+//! - `GET` / `HEAD` `/api/v4/paper/podcast/status` (owned speech model availability)
 //! - `GET` / `HEAD` `/api/v4/paper/report/export` (`format=md` native; `html`/`pdf`/illustrated fall through)
 
 use crate::auth::AuthContext;
@@ -2089,13 +2089,16 @@ async fn handle_podcast_script(
             request_id,
         ));
     }
-    // When voice is omitted, Python defaults via `tts.default_voice()` (defaults to `"alloy"` if TTS config exists).
+    if !valid_podcast_variant(&mode, &lang) {
+        return Some(v4_bad_request(
+            method,
+            "Unsupported podcast mode or language",
+            path,
+            request_id,
+        ));
+    }
     let eff_voice = if voice.is_empty() {
-        let tts_cfg = routes.data_dir().join("config").join("tts.json");
-        if tts_cfg.exists() {
-            return None;
-        }
-        "alloy".to_owned()
+        podcast_default_voice(routes)
     } else {
         voice
     };
@@ -2114,53 +2117,94 @@ async fn handle_podcast_script(
     let Some(row) = raw.as_object() else {
         return Some(v4_not_found(method, "Podcast not found", path, request_id));
     };
-    let status = row.get("status").and_then(Value::as_str).unwrap_or("");
-    let audio_url = if status == "done" {
-        let v_seg = if eff_voice.is_empty() {
-            "-".to_owned()
-        } else {
-            percent_encode_component(&eff_voice)
-        };
-        format!("/api/v4/paper/podcast/audio/{phash}/{mode}/{lang}/{v_seg}")
-    } else {
-        String::new()
-    };
-    let script = row
-        .get("script")
-        .or_else(|| row.get("script_json"))
-        .and_then(|v| match v {
-            Value::Object(_) => Some(v.clone()),
-            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-            _ => None,
-        })
-        .unwrap_or_else(|| json!({}));
-    let meta = row
-        .get("meta")
-        .or_else(|| row.get("meta_json"))
-        .and_then(|v| match v {
-            Value::Object(_) => Some(v.clone()),
-            Value::String(s) => serde_json::from_str::<Value>(s).ok(),
-            _ => None,
-        })
-        .unwrap_or_else(|| json!({}));
-    let duration_sec = row
-        .get("duration_sec")
-        .cloned()
-        .filter(|v| !v.is_null())
-        .unwrap_or_else(|| json!(0));
-
+    if !matches!(
+        row.get("status").and_then(Value::as_str),
+        Some("done" | "script_only")
+    ) {
+        return Some(v4_not_found(method, "Podcast not found", path, request_id));
+    }
+    let data = cached_podcast_view(routes, owner_id, &phash, &mode, &lang, &eff_voice, row);
     Some(v4_conditional_read_response(
-        method,
-        headers,
-        &json!({
-            "script": script,
-            "meta": meta,
-            "scriptOnly": status == "script_only",
-            "audioUrl": audio_url,
-            "durationSec": duration_sec,
-        }),
-        request_id,
+        method, headers, &data, request_id,
     ))
+}
+
+fn podcast_default_voice(routes: &NativeRoutes) -> String {
+    std::fs::read_to_string(routes.config_dir().join("tts.json"))
+        .ok()
+        .and_then(|body| serde_json::from_str::<Value>(&body).ok())
+        .and_then(|config| {
+            config["default_voice"]
+                .as_str()
+                .map(str::trim)
+                .filter(|voice| !voice.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "alloy".to_owned())
+}
+
+fn valid_podcast_variant(mode: &str, lang: &str) -> bool {
+    matches!(mode, "short" | "full") && matches!(lang, "en" | "zh")
+}
+
+fn podcast_audio_file(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    paper_hash: &str,
+    row: &Map<String, Value>,
+) -> Option<PathBuf> {
+    if row.get("status").and_then(Value::as_str) != Some("done") {
+        return None;
+    }
+    let root = routes
+        .uploads_dir()
+        .canonicalize()
+        .ok()?
+        .join("papers")
+        .join("podcast")
+        .join(owner_id.to_string())
+        .join(paper_hash);
+    if root.canonicalize().ok()? != root {
+        return None;
+    }
+    let saved = row.get("file_path")?.as_str()?;
+    let file = std::fs::canonicalize(saved).ok()?;
+    (file.starts_with(&root) && file.is_file()).then_some(file)
+}
+
+fn cached_podcast_view(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    paper_hash: &str,
+    mode: &str,
+    lang: &str,
+    voice: &str,
+    row: &Map<String, Value>,
+) -> Value {
+    let audio_url =
+        podcast_audio_file(routes, owner_id, paper_hash, row).map_or_else(String::new, |_| {
+            let voice = if voice.is_empty() {
+                "-".to_owned()
+            } else {
+                percent_encode_component(voice)
+            };
+            format!("/api/v4/paper/podcast/audio/{paper_hash}/{mode}/{lang}/{voice}")
+        });
+    let parse_document = |value: Option<&Value>| match value {
+        Some(value @ Value::Object(_)) => value.clone(),
+        Some(Value::String(text)) => serde_json::from_str::<Value>(text)
+            .ok()
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({})),
+        _ => json!({}),
+    };
+    json!({
+        "script": parse_document(row.get("script_json").or_else(|| row.get("script"))),
+        "meta": parse_document(row.get("meta").or_else(|| row.get("meta_json"))),
+        "scriptOnly": audio_url.is_empty(),
+        "audioUrl": audio_url,
+        "durationSec": row.get("duration_sec").and_then(Value::as_f64).unwrap_or(0.0),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2182,6 +2226,9 @@ async fn handle_podcast_audio(
     if !is_safe_hash_dir(paper_hash) {
         return v4_bad_request(method, "invalid paper_hash", path, request_id);
     }
+    if !valid_podcast_variant(mode, lang) {
+        return v4_bad_request(method, "Unsupported podcast mode or language", path, request_id);
+    }
     let voice = if raw_voice == "-" { "" } else { raw_voice };
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
@@ -2200,27 +2247,9 @@ async fn handle_podcast_audio(
     let Some(row) = raw.as_object() else {
         return v4_not_found(method, "Podcast audio not found", path, request_id);
     };
-    let fpath = row.get("file_path").and_then(Value::as_str).unwrap_or("");
-    if fpath.is_empty() {
+    let Some(real) = podcast_audio_file(routes, owner_id, paper_hash, row) else {
         return v4_not_found(method, "Podcast audio not found", path, request_id);
-    }
-    let root = routes
-        .uploads_dir()
-        .join("papers")
-        .join("podcast")
-        .join(owner_id.to_string())
-        .join(paper_hash);
-    let root_canon = std::fs::canonicalize(&root).unwrap_or(root);
-    let file_path = PathBuf::from(fpath);
-    let real = match std::fs::canonicalize(&file_path) {
-        Ok(p) => p,
-        Err(_) => {
-            return v4_not_found(method, "Podcast audio file missing", path, request_id);
-        }
     };
-    if !real.starts_with(&root_canon) || real == root_canon {
-        return v4_not_found(method, "Podcast audio not found", path, request_id);
-    }
     let mime = match real
         .extension()
         .and_then(|s| s.to_str())
@@ -2778,38 +2807,73 @@ async fn handle_podcast_status(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let mut payload = Map::new();
-    payload.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    payload.insert("tenant_id".to_owned(), Value::String(String::new()));
-    let row = match routes.query("model_routing.get", payload).await {
-        Ok(val) => val,
-        Err(_) => return None,
+    let tenant = crate::routes::tenant_id_str(principal);
+    let models = match podcast_tts_models(routes, owner_id, &tenant).await {
+        Ok(models) => models,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let has_providers = match row.as_object() {
-        None => false,
-        Some(obj) => match obj.get("document").and_then(|d| d.get("providers")) {
-            Some(Value::Array(arr)) => !arr.is_empty(),
-            Some(Value::Object(map)) => !map.is_empty(),
-            Some(Value::Null) | None => false,
-            _ => true,
-        },
+    let default_voice = if models.is_empty() {
+        String::new()
+    } else {
+        podcast_default_voice(routes)
     };
-    if has_providers {
-        // Providers are configured: fall through to Python's full TTS RouteCandidateCompiler.
-        return None;
-    }
     let data = json!({
-        "tts_available": false,
-        "models": [],
-        "default_voice": "",
+        "tts_available": !models.is_empty(),
+        "models": models,
+        "default_voice": default_voice,
         "modes": {
-            "short": {"target": 300, "min": 240, "max": 360},
-            "full": {"target": 900, "min": 720, "max": 1080},
-        },
+            "short": {"target":300,"min":240,"max":360},
+            "full": {"target":900,"min":720,"max":1080},
+        }
     });
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))
+}
+
+async fn podcast_tts_models(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    tenant: &str,
+) -> Result<Vec<Value>, RouteStorageError> {
+    use tofu_model_routing::{
+        native_route::capability_routes_for_authority, selection::CompiledAuthority,
+    };
+
+    let row = routes
+        .query(
+            "model_routing.get",
+            Map::from_iter([
+                ("owner_user_id".into(), json!(owner_id)),
+                ("tenant_id".into(), json!(tenant)),
+            ]),
+        )
+        .await?;
+    if row.is_null() {
+        return Ok(Vec::new());
+    }
+    let invalid = |_| {
+        RouteStorageError::new(
+            "database_protocol_error",
+            "Invalid Podcast routing catalog",
+            false,
+            None,
+            None,
+        )
+    };
+    let authority = CompiledAuthority::from_normalized(row["document"].clone()).map_err(invalid)?;
+    capability_routes_for_authority(&authority, "tts", &[], now_seconds())
+        .map(|candidates| {
+            candidates
+                .into_iter()
+                .map(|route| {
+                    json!({
+                        "model":route["model_id"],"provider_id":route["provider_id"],
+                    })
+                })
+                .collect()
+        })
+        .map_err(invalid)
 }
 
 fn is_review_family(lang_key: &str) -> bool {
@@ -6167,59 +6231,83 @@ async fn handle_podcast_lookup(
         return None;
     }
 
-    // Check if providers exist (for default_voice & tts_available).
-    let mut mr = Map::new();
-    mr.insert("owner_user_id".to_owned(), Value::from(owner_id));
-    mr.insert(
-        "tenant_id".to_owned(),
-        Value::String(crate::routes::tenant_id_str(principal)),
-    );
-    let has_providers = match routes.query("model_routing.get", mr).await {
-        Ok(Value::Object(obj)) => match obj.get("document").and_then(|d| d.get("providers")) {
-            Some(Value::Array(arr)) => !arr.is_empty(),
-            Some(Value::Object(map)) => !map.is_empty(),
-            Some(Value::Null) | None => false,
-            _ => true,
-        },
-        Ok(Value::Null) => false,
-        _ => return None,
-    };
-    if has_providers {
-        return None;
-    }
-
     let voice = parsed
         .get("voice")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let mut pod_q = Map::new();
-    pod_q.insert("user_id".to_owned(), Value::from(owner_id));
-    pod_q.insert("paper_hash".to_owned(), Value::String(phash.clone()));
-    pod_q.insert("mode".to_owned(), Value::String(mode.to_owned()));
-    pod_q.insert("lang".to_owned(), Value::String(lang.to_owned()));
-    pod_q.insert("voice".to_owned(), Value::String(voice));
-    match routes.query("paper.podcast.get", pod_q).await {
-        Ok(Value::Object(row)) if !row.is_empty() => {
-            // Cached or interrupted podcast exists: let Python project full audio/interrupted view.
-            return None;
+        .map(str::trim)
+        .filter(|voice| !voice.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| podcast_default_voice(routes));
+    let raw = match routes
+        .query(
+            "paper.podcast.get",
+            Map::from_iter([
+                ("user_id".into(), json!(owner_id)),
+                ("paper_hash".into(), json!(phash)),
+                ("mode".into(), json!(mode)),
+                ("lang".into(), json!(lang)),
+                ("voice".into(), json!(voice)),
+            ]),
+        )
+        .await
+    {
+        Ok(row) => row,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    let status = raw["status"].as_str().unwrap_or("");
+    let reply = if let Some(row) = raw
+        .as_object()
+        .filter(|_| matches!(status, "done" | "script_only"))
+    {
+        let mut data = cached_podcast_view(routes, owner_id, &phash, mode, lang, &voice, row);
+        data["found"] = json!(true);
+        data["cached"] = json!(true);
+        data["status"] = json!(status);
+        data["model"] = json!(row.get("model").and_then(Value::as_str).unwrap_or(""));
+        data
+    } else {
+        let mut report_available = false;
+        for report_lang in ["en", "zh"] {
+            let report = routes
+                .query(
+                    "paper.report.reopen",
+                    Map::from_iter([
+                        ("user_id".into(), json!(owner_id)),
+                        ("paper_hash".into(), json!(phash)),
+                        ("preferred_lang".into(), json!(report_lang)),
+                    ]),
+                )
+                .await;
+            match report {
+                Ok(row)
+                    if row["report"]["report"]
+                        .as_str()
+                        .is_some_and(|body| !body.is_empty()) =>
+                {
+                    report_available = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false))
+                }
+            }
         }
-        Ok(_) => {}
-        Err(_) => return None,
-    }
-
-    let has_rep = paper_has_any_report(routes, owner_id, &phash).await;
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({
-            "found": false,
-            "tts_available": false,
-            "report_available": has_rep,
-        }),
-        request_id,
-    ))
+        if status == "interrupted" {
+            json!({"found":true,"interrupted":true,"report_available":report_available})
+        } else {
+            let tenant = crate::routes::tenant_id_str(principal);
+            match podcast_tts_models(routes, owner_id, &tenant).await {
+                Ok(models) => {
+                    json!({"found":false,"report_available":report_available,"tts_available":!models.is_empty()})
+                }
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false))
+                }
+            }
+        }
+    };
+    Some(v4_json_response(method, StatusCode::OK, &reply, request_id))
 }
 
 async fn handle_video_lookup(

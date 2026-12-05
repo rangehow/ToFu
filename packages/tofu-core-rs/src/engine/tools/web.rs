@@ -30,6 +30,7 @@ use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
 pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
+use tofu_search_native::evidence::EvidencePage;
 use tofu_search_native::passages::select_relevant_passages;
 use tofu_search_native::readability::{
     decode_html_bytes, extract_readable_document, parse_charset_from_ct,
@@ -41,8 +42,10 @@ use crate::engine::provider_wire::{
 };
 use crate::engine::types::ToolRun;
 
+use super::browser::BrowserPageReader;
 use super::command::scrubbed_child_environment;
 use super::mcp::McpHostClient;
+use super::web_archive::{ArchivedPage, EvidenceArchive};
 use super::web_evidence::{augment_search, SearchHit};
 use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
@@ -62,7 +65,7 @@ pub(crate) fn search_parameters() -> Value {
         "description":"Ask providers that support a time filter to prefer this period."});
     let max_results = json!({"type":"integer","minimum":1,"maximum":20});
     let depth = json!({"type":"string","enum":["scan","standard","deep"],
-        "description":"scan returns discovery snippets only. standard also reads every returned result and returns exact supporting passages with coverage and gaps. deep additionally follows the strongest query-relevant source link from each page."});
+        "description":"scan returns discovery snippets only. standard also reads every returned result, reuses owner-scoped prior evidence, and returns exact supporting passages with coverage and gaps. deep additionally follows the strongest query-relevant source link from each page and routes named entities to their Wikidata-declared official website. Blocked sources may be retried through the paired browser and a public Internet Archive snapshot."});
     json!({"type":"object", "properties":{
         "query":{"type":"string"},
         "queries":{"type":"array","minItems":1,"description":"Independent queries for distinct sources, facets or languages.","items":{"anyOf":[
@@ -101,7 +104,7 @@ pub fn advertise_search(specs: &mut Vec<Value>) {
     if !specs.iter().any(is_search_spec) {
         specs.push(json!({"type":"function","function":{
             "name":"web_search",
-            "description":"Research the web. standard depth reads the returned pages and gives exact supporting passages with per-facet coverage, gaps and observed value conflicts; scan returns discovery snippets only; deep also follows the strongest query-relevant link from each page. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Missing or partial coverage does not establish absence.",
+            "description":"Research the web. standard depth reads the returned pages, reuses owner-scoped prior evidence, and gives exact supporting passages with per-facet coverage, gaps and observed value conflicts; scan returns discovery snippets only; deep also follows the strongest query-relevant link from each page and routes named entities to their Wikidata-declared official website. Blocked sources may be retried through the paired browser and a public Internet Archive snapshot, with provenance labels. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Missing or partial coverage does not establish absence.",
             "parameters":search_parameters()
         }}));
     }
@@ -115,7 +118,7 @@ pub fn advertise_fetch(specs: &mut Vec<Value>) {
     }) {
         specs.push(json!({"type":"function","function":{
             "name":"web_fetch",
-            "description":"Read original public pages or an approved HTTP resource at its tofu://service/<id> address. Batch distinct URLs and focus query on missing evidence. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
+            "description":"Read original public pages or an approved HTTP resource at its tofu://service/<id> address. Batch distinct URLs and focus query on missing evidence. Previously read pages are revalidated from the owner archive. Blocked pages may be read through the paired browser or a public Internet Archive snapshot; keep the returned Source/Archived labels. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
             "parameters":fetch_parameters()
         }}));
     }
@@ -187,6 +190,15 @@ pub struct WebToolConfig {
     pub max_body_bytes: usize,
     pub max_output_chars: usize,
     pub home_resources: Option<HomeResourceEndpoint>,
+    /// Keyless Internet Archive availability endpoint, overridable by the
+    /// operator or a test fixture.
+    pub wayback_endpoint: String,
+    /// Keyless Wikidata entity search and entity-data endpoints.
+    pub wikidata_api: String,
+    pub wikidata_entity: String,
+    /// Paired-browser reader used only after the public reader refuses or
+    /// cannot extract a source. `None` keeps the existing no-browser path.
+    pub browser_reader: Option<Arc<dyn BrowserPageReader>>,
 }
 
 impl Default for WebToolConfig {
@@ -205,6 +217,10 @@ impl Default for WebToolConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             home_resources: None,
+            wayback_endpoint: "https://archive.org/wayback/available".into(),
+            wikidata_api: "https://www.wikidata.org/w/api.php".into(),
+            wikidata_entity: "https://www.wikidata.org/wiki/Special:EntityData".into(),
+            browser_reader: None,
         }
     }
 }
@@ -225,6 +241,10 @@ impl fmt::Debug for WebToolConfig {
             .field("max_redirects", &self.max_redirects)
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_output_chars", &self.max_output_chars)
+            .field("wayback_endpoint", &self.wayback_endpoint)
+            .field("wikidata_api", &self.wikidata_api)
+            .field("wikidata_entity", &self.wikidata_entity)
+            .field("browser_reader", &self.browser_reader.is_some())
             .finish()
     }
 }
@@ -302,6 +322,8 @@ pub struct HttpResponse {
     pub content_type: String,
     pub body: Vec<u8>,
     pub truncated: bool,
+    pub etag: String,
+    pub last_modified: String,
 }
 
 struct ResponseHeaders {
@@ -311,6 +333,8 @@ struct ResponseHeaders {
     location: Option<String>,
     content_type: String,
     content_encoding: String,
+    etag: String,
+    last_modified: String,
 }
 
 fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeaders> {
@@ -343,6 +367,8 @@ fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeade
         let mut location: Option<String> = None;
         let mut content_type = String::new();
         let mut content_encoding = String::new();
+        let mut etag = String::new();
+        let mut last_modified = String::new();
         let mut header_count = 0usize;
         loop {
             header_count += 1;
@@ -384,6 +410,10 @@ fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeade
                     content_type = value.to_owned();
                 } else if name.eq_ignore_ascii_case("content-encoding") {
                     content_encoding = value.to_ascii_lowercase();
+                } else if name.eq_ignore_ascii_case("etag") {
+                    etag = value.to_owned();
+                } else if name.eq_ignore_ascii_case("last-modified") {
+                    last_modified = value.to_owned();
                 }
             }
         }
@@ -397,6 +427,8 @@ fn read_response_headers<R: BufRead>(reader: &mut R) -> io::Result<ResponseHeade
             location,
             content_type,
             content_encoding,
+            etag,
+            last_modified,
         });
     }
 }
@@ -692,6 +724,8 @@ fn read_shared_public_page(
             content_encoding: String::new(),
             chunked: false,
             content_length: Some(body.len() as u64),
+            etag: String::new(),
+            last_modified: String::new(),
         };
         Ok(Some((headers, body, truncated)))
     }
@@ -731,7 +765,15 @@ pub fn http_fetch(
             Ok((decoded, body_truncated || decode_truncated))
         },
     )?;
-    Ok(HttpResponse { final_url, status: headers.status, content_type: headers.content_type, body, truncated })
+    Ok(HttpResponse {
+        final_url,
+        status: headers.status,
+        content_type: headers.content_type,
+        body,
+        truncated,
+        etag: headers.etag,
+        last_modified: headers.last_modified,
+    })
 }
 
 struct FetchRequest<'a> {
@@ -981,6 +1023,7 @@ fn receive_shared_web_stream<T>(
         let headers = ResponseHeaders {
             status: head.status, location: head.location, content_type: head.content_type,
             content_encoding: String::new(), chunked: false, content_length: head.content_length,
+            etag: String::new(), last_modified: String::new(),
         };
         let result = if redirects(&headers) { None } else {
             Some(receive(&headers, &mut body, false)?)
@@ -1706,18 +1749,171 @@ fn fetch_single_url(
             return project_published_posting(url, &posting.feed, evidence, query, max_chars);
         }
     }
-    let resp = match http_fetch(config, "GET", url, &[], None, false, cancel) {
+    let archive = EvidenceArchive::open(config);
+    let cached = archive.as_ref().and_then(|archive| archive.get(url));
+    let headers = cached
+        .as_ref()
+        .map(ArchivedPage::conditional_headers)
+        .unwrap_or_default();
+    let resp = match http_fetch(config, "GET", url, &headers, None, false, cancel) {
+        Ok(r) if r.status == 304 => {
+            if let Some(cached) = cached {
+                if let Some(archive) = archive.as_ref() {
+                    archive.touch(url);
+                }
+                return project_cached_page(cached, query, max_chars, cancel);
+            }
+            return ToolRun::Finished {
+                output: format!("Error fetching {url}: cached response had no body"),
+                is_error: true,
+            };
+        }
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(HttpFetchError::Network(msg)) => {
+            if let Some(cached) = cached {
+                if let Some(archive) = archive.as_ref() {
+                    archive.touch(url);
+                }
+                return project_cached_page(cached, query, max_chars, cancel);
+            }
+            if let Some(page) = super::web_evidence::fallback_page(config, url, "", "", cancel) {
+                return project_evidence_page(&page, query, max_chars, cancel);
+            }
             return ToolRun::Finished {
                 output: format!("Error fetching {url}: {msg}"),
                 is_error: true,
             };
         }
     };
-    project_web_response(resp, query, max_chars, cancel)
+    let run = project_web_response(resp, query, max_chars, cancel);
+    if let ToolRun::Finished {
+        output,
+        is_error: true,
+    } = &run
+    {
+        if should_recover_fetch_error(output) {
+            if let Some(page) = super::web_evidence::fallback_page(config, url, "", "", cancel) {
+                return project_evidence_page(&page, query, max_chars, cancel);
+            }
+        }
+    }
+    run
+}
+
+fn should_recover_fetch_error(output: &str) -> bool {
+    output.contains("HTTP 403")
+        || output.contains("HTTP 404")
+        || output.contains("HTTP 410")
+        || output.contains("HTTP 429")
+        || output.contains("requires sign-in or an access check")
+        || output.contains("requires browser rendering")
+}
+
+fn project_evidence_page(
+    page: &EvidencePage,
+    query: Option<&str>,
+    max_chars: usize,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+    let mut text = page.text.clone().unwrap_or_default();
+    let mut excerpted = false;
+    if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+        if text.chars().count() > max_chars {
+            let passages =
+                select_relevant_passages(&text, query, max_chars as i64, 1_200, false, false);
+            if !passages.trim().is_empty() {
+                excerpted = true;
+                text = passages;
+            }
+        }
+    }
+    let (bounded, clipped) = truncate_chars(&text, max_chars);
+    let mut header = format!("URL: {}\nStatus: recovered\n", page.url);
+    if !page.title.is_empty() {
+        header.push_str(&format!("Title: {}\n", page.title));
+    }
+    if !page.published.is_empty() {
+        header.push_str(&format!("Published: {}\n", page.published));
+    }
+    if !page.archived.is_empty() {
+        header.push_str(&format!("Archived: {}\n", page.archived));
+    }
+    header.push_str(&format!("Source: {}\n", page.source));
+    if excerpted {
+        header.push_str(
+            "Evidence: query-focused excerpts from the recovered source. Other passages were omitted.\n",
+        );
+    }
+    header.push('\n');
+    header.push_str(&bounded);
+    if clipped {
+        header.push_str("\n\n[Content truncated]");
+    }
+    ToolRun::Finished {
+        output: header,
+        is_error: false,
+    }
+}
+
+fn project_cached_page(
+    cached: ArchivedPage,
+    query: Option<&str>,
+    max_chars: usize,
+    cancel: &CancelToken,
+) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: true };
+    }
+    let mut text = cached.text;
+    let mut excerpted = false;
+    if let Some(query) = query.filter(|query| !query.trim().is_empty()) {
+        if text.chars().count() > max_chars {
+            let passages =
+                select_relevant_passages(&text, query, max_chars as i64, 1_200, false, false);
+            if !passages.trim().is_empty() {
+                excerpted = true;
+                text = passages;
+            }
+        }
+    }
+    let (bounded, clipped) = truncate_chars(&text, max_chars);
+    let mut header = format!(
+        "URL: {}\nStatus: cached\n",
+        if cached.meta.final_url.is_empty() {
+            cached.meta.url
+        } else {
+            cached.meta.final_url
+        }
+    );
+    if !cached.meta.title.is_empty() {
+        header.push_str(&format!("Title: {}\n", cached.meta.title));
+    }
+    if !cached.meta.published.is_empty() {
+        header.push_str(&format!("Published: {}\n", cached.meta.published));
+    }
+    if !cached.meta.archived.is_empty() {
+        header.push_str(&format!("Archived: {}\n", cached.meta.archived));
+    }
+    header.push_str(&format!("Source: cache ({})\n", cached.meta.source));
+    if excerpted {
+        header.push_str(
+            "Evidence: query-focused excerpts from the cached source. Other passages were omitted.\n",
+        );
+    }
+    header.push('\n');
+    header.push_str(&bounded);
+    if clipped {
+        header.push_str("\n\n[Content truncated]");
+    }
+    ToolRun::Finished {
+        output: header,
+        is_error: false,
+    }
 }
 
 /// Readable text extracted from one received response. The caller owns
@@ -1915,6 +2111,8 @@ mod evidence_tests {
             content_type: content_type.into(),
             body: body.to_vec(),
             truncated: false,
+            etag: String::new(),
+            last_modified: String::new(),
         }
     }
 
@@ -1960,6 +2158,516 @@ mod evidence_tests {
             }
         });
         (address, thread)
+    }
+
+    fn spawn_status_fixture(
+        handle: impl Fn(&str, &str, &str) -> (u16, String, String) + Send + Sync + 'static,
+        requests: usize,
+    ) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let server = address.clone();
+        let thread = std::thread::spawn(move || {
+            for _ in 0..requests {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, content_type, body) = handle(path, &server, &request);
+                let response = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nETag: \"v1\"\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        (address, thread)
+    }
+
+    fn archive_config(base: &str, root: &std::path::Path) -> WebToolConfig {
+        WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.to_path_buf(),
+                owner: 7,
+            }),
+            wayback_endpoint: String::new(),
+            ..WebToolConfig::default()
+        }
+    }
+
+    fn archive_root(name: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "tofu-search-evidence-{}-{name}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn cached_page_is_revalidated_and_reused() {
+        let (base, server) = spawn_status_fixture(
+            |path, base, request| {
+                if path.starts_with("/search") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
+                        ),
+                    )
+                } else if request.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+                    (304, "text/plain".into(), String::new())
+                } else {
+                    (
+                        200,
+                        "text/html".into(),
+                        "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            4,
+        );
+        let root = archive_root("revalidate");
+        let config = archive_config(&base, &root);
+        let first = tool_web_search(&config, None, None, &json!({
+            "query": "controlling value",
+            "max_chars": 8000,
+        }), &CancelToken::new());
+        let second = tool_web_search(&config, None, None, &json!({
+            "query": "controlling value",
+            "max_chars": 8000,
+        }), &CancelToken::new());
+        server.join().unwrap();
+        let ToolRun::Finished { output: first, is_error: false } = first else {
+            panic!("{first:?}");
+        };
+        let ToolRun::Finished { output: second, is_error: false } = second else {
+            panic!("{second:?}");
+        };
+        assert!(first.contains("Source: search"), "{first}");
+        assert!(second.contains("Source: cache"), "{second}");
+        assert!(second.contains("The controlling value is 42 units."), "{second}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    struct FixtureBrowser;
+
+    impl BrowserPageReader for FixtureBrowser {
+        fn read_page(
+            &self,
+            _owner: u64,
+            _url: &str,
+            _cancel: &CancelToken,
+        ) -> Result<String, String> {
+            Ok("The controlling value is 42 units.".into())
+        }
+    }
+
+    #[test]
+    fn wikidata_official_site_adds_primary_evidence() {
+        let (base, server) = spawn_status_fixture(
+            |path, base, _| {
+                if path.starts_with("/search") {
+                    (200, "application/json".into(), "{\"results\":[]}".into())
+                } else if path.starts_with("/wikidata") {
+                    (
+                        200,
+                        "application/json".into(),
+                        "{\"search\":[{\"id\":\"Q42\",\"label\":\"FixtureDB\"}]}".into(),
+                    )
+                } else if path.starts_with("/entity/Q42.json") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"entities\":{{\"Q42\":{{\"claims\":{{\"P856\":[{{\"rank\":\"normal\",\"mainsnak\":{{\"datavalue\":{{\"value\":\"{base}/official/\"}}}}}}]}}}}}}}}"
+                        ),
+                    )
+                } else if path == "/llms.txt" {
+                    (
+                        200,
+                        "text/plain".into(),
+                        format!("# FixtureDB\n- [Repeatable Read documentation]({base}/docs/fact)\n"),
+                    )
+                } else {
+                    (
+                        200,
+                        "text/html".into(),
+                        "<html><body><article><h1>FixtureDB isolation</h1><p>Repeatable Read prevents phantom reads in FixtureDB.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            5,
+        );
+        let root = archive_root("wikidata");
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.clone(),
+                owner: 7,
+            }),
+            wayback_endpoint: String::new(),
+            wikidata_api: format!("{base}/wikidata"),
+            wikidata_entity: format!("{base}/entity"),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({
+                "query": "FixtureDB repeatable read phantom",
+                "depth": "deep",
+                "max_chars": 8000
+            }),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(
+            output.contains("Source: official site (Wikidata Q42)"),
+            "{output}"
+        );
+        assert!(
+            output.contains("Repeatable Read prevents phantom reads in FixtureDB."),
+            "{output}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn paired_browser_recovers_a_blocked_source() {
+        let (base, server) = spawn_status_fixture(
+            |path, base, _| {
+                if path.starts_with("/search") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
+                        ),
+                    )
+                } else {
+                    (403, "text/plain".into(), "blocked".into())
+                }
+            },
+            2,
+        );
+        let root = archive_root("browser");
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.clone(),
+                owner: 7,
+            }),
+            wayback_endpoint: String::new(),
+            browser_reader: Some(std::sync::Arc::new(FixtureBrowser)),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({"query": "controlling value", "max_chars": 8000}),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(output.contains("Source: browser"), "{output}");
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn web_fetch_uses_paired_browser_on_blocked_response() {
+        let (base, server) = spawn_status_fixture(
+            |path, _base, _| {
+                assert_eq!(path, "/doc");
+                (403, "text/plain".into(), "blocked".into())
+            },
+            1,
+        );
+        let root = archive_root("web-fetch-browser");
+        let config = WebToolConfig {
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.clone(),
+                owner: 7,
+            }),
+            wayback_endpoint: String::new(),
+            browser_reader: Some(std::sync::Arc::new(FixtureBrowser)),
+            ..WebToolConfig::default()
+        };
+        let fetch = tool_web_fetch(
+            &config,
+            &json!({"url": format!("{base}/doc"), "query": "controlling value"}),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = fetch
+        else {
+            panic!("{fetch:?}");
+        };
+        assert!(output.contains("Source: browser"), "{output}");
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn wayback_snapshot_recovers_a_blocked_source() {
+        let (base, server) = spawn_status_fixture(
+            |path, base, _| {
+                if path.starts_with("/search") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
+                        ),
+                    )
+                } else if path.starts_with("/wayback") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"archived_snapshots\":{{\"closest\":{{\"available\":true,\"status\":\"200\",\"url\":\"{base}/snapshot\",\"timestamp\":\"20250101000000\"}}}}}}"
+                        ),
+                    )
+                } else if path == "/doc" {
+                    (403, "text/plain".into(), "blocked".into())
+                } else {
+                    (
+                        200,
+                        "text/html".into(),
+                        "<html><body><article><h1>Archived official fact</h1><p>The controlling value is 42 units.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            4,
+        );
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            wayback_endpoint: format!("{base}/wayback"),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({"query": "controlling value", "max_chars": 8000}),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(output.contains("Source: Internet Archive"), "{output}");
+        assert!(output.contains("Archived: 20250101000000"), "{output}");
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn web_fetch_uses_the_revalidated_archive() {
+        let (base, server) = spawn_status_fixture(
+            |path, base, request| {
+                if path.starts_with("/search") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
+                        ),
+                    )
+                } else if request.to_ascii_lowercase().contains("if-none-match: \"v1\"") {
+                    (304, "text/plain".into(), String::new())
+                } else {
+                    (
+                        200,
+                        "text/html".into(),
+                        "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            3,
+        );
+        let root = archive_root("web-fetch-cache");
+        let config = archive_config(&base, &root);
+        let search = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({"query": "controlling value", "max_chars": 8000}),
+            &CancelToken::new(),
+        );
+        assert!(matches!(search, ToolRun::Finished { is_error: false, .. }), "{search:?}");
+        let fetch = tool_web_fetch(
+            &config,
+            &json!({"url": format!("{base}/doc"), "query": "controlling value"}),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = fetch
+        else {
+            panic!("{fetch:?}");
+        };
+        assert!(output.contains("Status: cached"), "{output}");
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn archive_answers_when_search_returns_nothing() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let (base, server) = spawn_status_fixture(
+            move |path, base, _| {
+                if path.starts_with("/search") {
+                    let index = seen.fetch_add(1, Ordering::SeqCst);
+                    if index == 0 {
+                        (
+                            200,
+                            "application/json".into(),
+                            format!(
+                                "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
+                            ),
+                        )
+                    } else {
+                        (200, "application/json".into(), "{\"results\":[]}".into())
+                    }
+                } else {
+                    (
+                        200,
+                        "text/html".into(),
+                        "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            3,
+        );
+        let root = archive_root("offline");
+        let config = archive_config(&base, &root);
+        let first = tool_web_search(&config, None, None, &json!({
+            "query": "controlling value",
+            "max_chars": 8000,
+        }), &CancelToken::new());
+        assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
+        let second = tool_web_search(&config, None, None, &json!({
+            "query": "controlling value",
+            "max_chars": 8000,
+        }), &CancelToken::new());
+        server.join().unwrap();
+        let ToolRun::Finished { output, is_error: false } = second else {
+            panic!("{second:?}");
+        };
+        assert!(output.contains("Source: archive"), "{output}");
+        assert!(output.contains("The controlling value is 42 units."), "{output}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stale_cache_survives_an_unreadable_source() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let reads = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&reads);
+        let (base, server) = spawn_status_fixture(
+            move |path, base, _| {
+                if path.starts_with("/search") {
+                    (
+                        200,
+                        "application/json".into(),
+                        format!(
+                            "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
+                        ),
+                    )
+                } else {
+                    let index = seen.fetch_add(1, Ordering::SeqCst);
+                    if index == 0 {
+                        (
+                            200,
+                            "text/html".into(),
+                            "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>".into(),
+                        )
+                    } else {
+                        (403, "text/plain".into(), "blocked".into())
+                    }
+                }
+            },
+            4,
+        );
+        let root = archive_root("stale");
+        let config = archive_config(&base, &root);
+        let first = tool_web_search(&config, None, None, &json!({
+            "query": "controlling value",
+            "max_chars": 8000,
+        }), &CancelToken::new());
+        assert!(matches!(first, ToolRun::Finished { is_error: false, .. }), "{first:?}");
+        let second = tool_web_search(&config, None, None, &json!({
+            "query": "controlling value",
+            "max_chars": 8000,
+        }), &CancelToken::new());
+        server.join().unwrap();
+        let ToolRun::Finished { output, is_error: false } = second else {
+            panic!("{second:?}");
+        };
+        assert!(output.contains("Source: cache (source unreadable)"), "{output}");
+        assert!(output.contains("The controlling value is 42 units."), "{output}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

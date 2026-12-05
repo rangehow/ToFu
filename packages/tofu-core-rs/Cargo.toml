@@ -13,6 +13,7 @@ publish = false
 # Storage client protocol types come from the engine crate itself; the
 # checkpoint runtime feature is not needed for framing.
 tofu-db = { path = "../tofu-db", default-features = false }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "=1.0.151", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"
 sha1_smol = "1"

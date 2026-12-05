@@ -1031,8 +1031,7 @@ async fn handle_agent_run(
             target, temperature, max_tokens, is_async, method, path, request_id,
         ).await;
     }
-    let sqlite_free_agent = routes.route_store().bound_sqlite_owner().is_some()
-        && obj.get("model").is_some_and(Value::is_object)
+    let free_standalone_agent = obj.get("model").is_some_and(Value::is_object)
         && !is_async && !stream && trajectory == "none"
         && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false))
         && ["conversation_id", "conv_id"].iter().all(|key| {
@@ -1048,7 +1047,7 @@ async fn handle_agent_run(
             matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
                 && message["content"].is_string()
         });
-    let target_res = if sqlite_free_agent {
+    let target_res = if free_standalone_agent {
         let selection = match structured_chat_selection(&obj) {
             Ok(Some(selection)) => selection,
             Ok(None) => return v4_bad_request(method, "Expected a structured model selection.", path, request_id),
@@ -1071,7 +1070,8 @@ async fn handle_agent_run(
     }
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
-        sqlite_free_agent.then_some(SqliteChatMode::FreeAgent),
+        (free_standalone_agent && routes.route_store().bound_sqlite_owner().is_some())
+            .then_some(SqliteChatMode::FreeAgent),
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

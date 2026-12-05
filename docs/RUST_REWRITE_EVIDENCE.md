@@ -22,6 +22,13 @@ fixture. The audit group passed all five tests. The mocked requests returned
 16 HTTP 500 and four HTTP 503 responses. The storage-backed HTTP suite
 verifies the paths that require durable data and a resident process.
 
+A follow-up inventory on `a2b57a5b2` counted 754 native v4 operations
+(312 reads and 442 writes). The inventory fixture supplies the native wallet
+document and ledger, payment and redemption arrays. All four billing reads
+return HTTP 200 in the fixture. Six audit tests passed. The remaining mocked
+failures were 12 HTTP 500 and four HTTP 503 responses. The billing HTTP
+fixture also passed on SQLite and standalone TofuDB.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

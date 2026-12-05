@@ -176,15 +176,18 @@ impl WorkspaceRegistration<'_> {
         } else {
             let node_id = NodeId::parse("home").expect("stable Home ID");
             let roots: Vec<RootProjection> = config_list(config, "home_roots")?;
-            for root in roots {
-                if root.path == self.root && !root.read_only {
-                    let resource_id =
-                        resource_id_for(&node_id, &root.name, root.resource_id.as_ref())
-                            .map_err(|error| error.to_string())?;
-                    return Target::from_root(node_id, resource_id, root, false).map(Some);
-                }
+            let mut roots = roots
+                .into_iter()
+                .filter(|root| root.path == self.root && !root.read_only);
+            let Some(root) = roots.next() else {
+                return Ok(None);
+            };
+            if roots.next().is_some() {
+                return Err("Several registrations use that Home directory. Choose the logical workspace for execution approval.".into());
             }
-            Ok(None)
+            let resource_id = resource_id_for(&node_id, &root.name, root.resource_id.as_ref())
+                .map_err(|error| error.to_string())?;
+            Target::from_root(node_id, resource_id, root, false).map(Some)
         }
     }
 
@@ -436,5 +439,53 @@ mod tests {
             .unwrap();
         assert_eq!(view["addresses"], json!([]));
         assert!(preview.get("address").is_none());
+    }
+
+    #[test]
+    fn logical_home_approval_distinguishes_registrations_of_the_same_directory() {
+        let config = json!({
+            "home_roots":[
+                {"resource_id":"reports-data","name":"Reports","path":"/srv/reports"},
+                {"resource_id":"other-data","name":"Shared reports","path":"/srv/reports"}
+            ],
+            "workspaces":[
+                {"id":"reports","name":"Reports","bindings":[
+                    {"alias":"files","node_id":"home","resource_id":"reports-data","mode":"read_write"}
+                ]}
+            ],
+            "grants":[
+                {"id":"reports-edit","node_id":"home","resource_id":"reports-data","capabilities":["workspace.write"]},
+                {"id":"other-edit","node_id":"home","resource_id":"other-data","capabilities":["workspace.write"]}
+            ]
+        }).as_object().unwrap().clone();
+        let physical = ChangeIntent::RegisterWorkspace {
+            name: "Reports".into(),
+            workspace_root: "/srv/reports".into(),
+            workspace_exec: true,
+            workspace_write: true,
+            native: None,
+        };
+        assert!(physical
+            .review_workspace_execution(&config, 1.0)
+            .unwrap_err()
+            .contains("Several registrations"));
+        let logical = ChangeIntent::EnableWorkspaceExecution {
+            workspace: "Reports".into(),
+            alias: None,
+        };
+        let review = logical
+            .review_workspace_execution(&config, 1.0)
+            .unwrap()
+            .unwrap();
+        assert!(review.native_share().is_none());
+        let applied = review.apply(config, 1.0).unwrap();
+        assert_eq!(
+            applied["grants"][0]["capabilities"],
+            json!(["workspace.exec", "workspace.write"])
+        );
+        assert_eq!(
+            applied["grants"][1]["capabilities"],
+            json!(["workspace.write"])
+        );
     }
 }

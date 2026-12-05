@@ -1,0 +1,338 @@
+//! Restart-surviving source records for explicit local background commands.
+
+use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tofu_core_utils::json_store::replace_json_atomically;
+use tofu_process_identity::checkpoint_writer;
+use tofu_storage_client::{StorageBackend, StorageV2Client};
+use tofu_tasks_core::runtime_and_workspace::{
+    is_background_command_id, shlex_quote, wrap_for_record,
+};
+
+const FORMAT: &str = "tofu.native-background/v1";
+const RECORD: &str = "record.json";
+
+fn records_root(data_root: &Path) -> PathBuf {
+    data_root.join("background_commands")
+}
+
+fn private_directory(path: &Path, recursive: bool) -> io::Result<()> {
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(recursive)
+        .create(path)
+}
+
+fn backend_label(storage: &StorageV2Client) -> &'static str {
+    match storage.backend() {
+        StorageBackend::TofuDb => "tofudb",
+        StorageBackend::Sqlite => "sqlite",
+        StorageBackend::Postgres => "postgres",
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+pub(super) struct Source {
+    format: String,
+    backend: String,
+    owner_user_id: u64,
+    tenant_id: Option<u64>,
+    command_id: String,
+    conversation: String,
+    command: String,
+    started_at_ms: u64,
+    launcher: Value,
+    child: Value,
+}
+
+pub(super) struct Record {
+    path: PathBuf,
+    source: Source,
+    armed: bool,
+}
+
+impl Record {
+    pub(super) fn create(
+        data_root: &Path,
+        storage: &StorageV2Client,
+        conversation: &str,
+        command_id: &str,
+        command: &str,
+    ) -> io::Result<Self> {
+        let launcher = checkpoint_writer::capture()
+            .ok_or_else(|| io::Error::other("cannot identify the background command launcher"))?;
+        let root = records_root(&fs::canonicalize(data_root)?);
+        private_directory(&root, true)?;
+        let path = root.join(command_id);
+        private_directory(&path, false)?;
+        Ok(Self {
+            path,
+            armed: false,
+            source: Source {
+                format: FORMAT.into(),
+                backend: backend_label(storage).into(),
+                owner_user_id: storage.owner_id(),
+                tenant_id: storage.tenant_id(),
+                command_id: command_id.into(),
+                conversation: conversation.into(),
+                command: command.into(),
+                started_at_ms: crate::engine::resident::now_unix_ms(),
+                launcher,
+                child: Value::Null,
+            },
+        })
+    }
+
+    pub(super) fn shell(&self) -> io::Result<String> {
+        let path_text = |name| {
+            self.path
+                .join(name)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| io::Error::other("background command record path is not UTF-8"))
+        };
+        let temporary_exit = path_text(".exit_code")?;
+        let exit = path_text("exit_code")?;
+        let execution = format!("exec /bin/sh -c {}", shlex_quote(&self.source.command));
+        let wrapped = wrap_for_record(
+            &execution,
+            &path_text("stdout.log")?,
+            &path_text("stderr.log")?,
+            &temporary_exit,
+        );
+        // The parent writes the byte only after recording this exact child identity.
+        // EOF before that bar prevents the user's command from entering at all.
+        Ok(format!(
+            "IFS= read -r tofu_launch || exit 125\nunset tofu_launch\nexec </dev/null\n{wrapped} && /bin/mv {} {}",
+            shlex_quote(&temporary_exit),
+            shlex_quote(&exit),
+        ))
+    }
+
+    pub(super) fn arm(&mut self, pid: u32) -> io::Result<()> {
+        self.source.child = checkpoint_writer::capture_pid(pid)
+            .ok_or_else(|| io::Error::other("cannot identify the background command child"))?;
+        replace_json_atomically(&self.path.join(RECORD), &self.source)?;
+        File::open(&self.path)?.sync_all()?;
+        File::open(self.path.parent().expect("record root"))?.sync_all()?;
+        self.armed = true;
+        Ok(())
+    }
+
+    pub(super) fn discard(mut self) {
+        self.armed = false;
+    }
+
+    pub(super) fn logged_exit(&self) -> Option<i32> {
+        let mut text = String::new();
+        File::open(self.path.join("exit_code"))
+            .ok()?
+            .take(4)
+            .read_to_string(&mut text)
+            .ok()?;
+        text.parse::<u8>().map(i32::from).ok()
+    }
+
+    fn completion_timestamp(&self) -> u64 {
+        fs::metadata(self.path.join("exit_code"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .unwrap_or_else(crate::engine::resident::now_unix_ms)
+    }
+
+    fn bounded_output(&self, file: &str) -> io::Result<String> {
+        let mut bytes = Vec::new();
+        let limit = super::command::MAX_CAPTURE_BYTES;
+        File::open(self.path.join(file))?
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let truncated = bytes.len() > limit;
+        bytes.truncate(limit);
+        let mut result = String::from_utf8_lossy(&bytes).into_owned();
+        if truncated {
+            result.push_str("\n[output truncated]");
+        }
+        Ok(result)
+    }
+
+    pub(super) fn publish(
+        self,
+        storage: &StorageV2Client,
+        observed: Option<std::process::ExitStatus>,
+        timed_out: bool,
+    ) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::ExitStatusExt;
+        let guard = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.path.join("publish.lock"))?;
+        if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        let code = self.logged_exit();
+        let signal = observed.and_then(|status| status.signal());
+        // The wrapper returns the status of writing its sentinel. Only the
+        // sentinel records the command's exit code. A locally reaped signal
+        // is also evidence; an absent sentinel after restart is not.
+        let output = |file| match self.bounded_output(file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && code.is_none() => {
+                Ok(String::new())
+            }
+            value => value,
+        };
+        let payload = match fs::read(self.path.join("completion.json")) {
+            Ok(bytes) => serde_json::from_slice(&bytes)?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if code.is_none() && signal.is_none() {
+                    return Ok(());
+                }
+                // Completion can race a timeout near the sentinel rename.
+                let outcome = super::command::CommandOutcome {
+                    exit_code: code,
+                    signal: if code.is_some() { None } else { signal },
+                    timed_out: code.is_none() && timed_out,
+                    cancelled: false,
+                    backgrounded: false,
+                    background_command_id: None,
+                    error_kind: None,
+                    stdout: output("stdout.log")?,
+                    stderr: output("stderr.log")?,
+                    pid: None,
+                };
+                let prepared = super::command_background::receipt_payload(
+                    storage.owner_id(),
+                    &self.source.conversation,
+                    &self.source.command_id,
+                    &self.source.command,
+                    &outcome,
+                    self.completion_timestamp(),
+                );
+                replace_json_atomically(&self.path.join("completion.json"), &prepared)?;
+                prepared
+            }
+            Err(error) => return Err(error),
+        };
+        if payload["conv_id"] != self.source.conversation
+            || payload["user_id"] != self.source.owner_user_id
+            || payload["queue_id"] != format!("background:{}", self.source.command_id)
+            || payload["kind"] != "background_receipt"
+            || payload["message"]["_backgroundCommand"] != self.source.command_id
+        {
+            return Err(io::Error::other(
+                "background completion scope differs from source",
+            ));
+        }
+        super::command_background::publish_receipt(storage, &payload)
+            .map_err(|error| io::Error::other(error.code))?;
+        fs::remove_dir_all(&self.path)
+    }
+}
+
+impl Drop for Record {
+    fn drop(&mut self) {
+        if !self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+pub(in crate::engine) fn recover(
+    data_root: &Path,
+    storage: Arc<StorageV2Client>,
+    shutdown: Arc<AtomicBool>,
+) -> JoinHandle<()> {
+    let root = records_root(data_root);
+    thread::spawn(move || {
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
+        let mut workers = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if !is_background_command_id(&Value::String(name.clone()))
+                || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(bytes) = fs::read(path.join(RECORD)) else {
+                continue;
+            };
+            let Ok(source) = serde_json::from_slice::<Source>(&bytes) else {
+                continue;
+            };
+            if source.format != FORMAT
+                || source.backend != backend_label(&storage)
+                || source.owner_user_id != storage.owner_id()
+                || source.tenant_id != storage.tenant_id()
+                || source.command_id != name
+                || source.conversation.is_empty()
+                || checkpoint_writer::quiescent(&source.launcher) != Ok(true)
+            {
+                continue;
+            }
+            let storage = Arc::clone(&storage);
+            let shutdown = Arc::clone(&shutdown);
+            workers.push(thread::spawn(move || {
+                let record = Record {
+                    path,
+                    source,
+                    armed: true,
+                };
+                while !shutdown.load(Ordering::SeqCst) {
+                    if record.logged_exit().is_some()
+                        || record.path.join("completion.json").is_file()
+                    {
+                        if let Err(error) = record.publish(&storage, None, false) {
+                            eprintln!(
+                                "background command {name} recovery publication failed ({error})"
+                            );
+                        }
+                        break;
+                    }
+                    match checkpoint_writer::quiescent(&record.source.child) {
+                        Ok(false) => thread::sleep(Duration::from_millis(10)),
+                        Ok(true) => {
+                            // Recheck the sentinel after proving the shell exited.
+                            if let Err(error) = record.publish(&storage, None, false) {
+                                eprintln!(
+                                    "background command {name} recovery publication failed ({error})"
+                                );
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            eprintln!("background command {name} process identity is unavailable ({error:?})");
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
+        for worker in workers {
+            let _ = worker.join();
+        }
+    })
+}

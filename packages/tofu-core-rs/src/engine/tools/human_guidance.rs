@@ -53,8 +53,11 @@ impl ProductionToolPort {
         self
     }
 
-    pub(crate) fn with_owner_command_background(mut self, context: &Map<String, Value>) -> Self {
-        self.command_background = Self::permits_owner_conversation_tools(context);
+    pub(crate) fn with_owner_command_background(
+        mut self, context: &Map<String, Value>, data_root: &std::path::Path,
+    ) -> Self {
+        self.command_background_root =
+            Self::permits_owner_conversation_tools(context).then(|| data_root.to_path_buf());
         self
     }
 

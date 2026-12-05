@@ -1233,7 +1233,7 @@ that append's event fell from 63.5 to 25.3 KB in a 12 KB-signature sample.
 
 Mixed versions. The selector is optional in both directions, because a
 restart publishes the new frontend graph before the old worker exits and open
-tabs keep their old bundle until a build-watch reload. A server that predates
+tabs keep their old bundle until the user reloads. A server that predates
 the selector ignores it: its four browser reads answer exactly as without it
 (verified against the 2026-11-10 deployed revision), so a new client simply
 holds the full representation. A client that predates it never sends it and

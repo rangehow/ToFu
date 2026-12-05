@@ -1510,6 +1510,8 @@ function _restartSucceed(version, info) {
   _restartActive = false;
   _restartStopTimers();
   _restartEndAvailabilityScope(true);
+  // Refresh live data even if the restart card is no longer mounted.
+  window.dispatchEvent(new Event('tofu:boot-ready'));
   _restartSetControlsBusy(false);
   const title = document.getElementById('updRestartTitle');
   const sub = document.getElementById('updRestartSub');
@@ -1548,8 +1550,8 @@ function _restartSucceed(version, info) {
   }
   // A user may have drafted or attached content during recovery. Applying
   // the new browser bundle is explicit so readiness never destroys that work.
-  recordRestartDiagnostic(document.getElementById('updRestartCard'), 'ready');
-  offerRestartReload(document.getElementById('updRestartCard'), t('boot.reload'), t('boot.dismiss'));
+  recordRestartDiagnostic(card, 'ready');
+  offerRestartReload(card, t('boot.reload'), t('boot.dismiss'));
 }
 
 /** Warn without giving up observation or permitting a duplicate restart. */

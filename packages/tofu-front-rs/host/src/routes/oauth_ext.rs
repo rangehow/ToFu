@@ -620,6 +620,21 @@ pub(crate) async fn handle(
                         request_id,
                     ));
                 }
+                OAuthExtRoute::AntigravityInstall => {
+                    let result = if !super::oauth::supports_antigravity(routes, auth_ctx) {
+                        json!({"provider":"antigravity","status":"unsupported"})
+                    } else if let Some(install) = routes.antigravity_installer.as_ref() {
+                        install(u64::try_from(owner).expect("personal owner is positive")).await
+                    } else {
+                        json!({"provider":"antigravity","status":"failed","reason":"install_failed"})
+                    };
+                    return Some(v4_json_response(
+                        method,
+                        StatusCode::OK,
+                        &result,
+                        request_id,
+                    ));
+                }
                 _ => return None,
             };
             Some(

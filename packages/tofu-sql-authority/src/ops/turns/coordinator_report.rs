@@ -79,9 +79,8 @@ pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         .as_object()
         .expect("Turn read payload"),
     )?;
-    let appended = existing.is_null();
-    let turn = if appended {
-        super::append_settled_with_change(
+    let appended = if existing.is_null() {
+        Some(super::append_settled_with_change(
             session,
             json!({
                 "conversation_id":conversation, "user_id":owner, "turn_id":report_turn,
@@ -90,25 +89,31 @@ pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
             })
             .as_object()
             .expect("Turn append payload"),
-        )?["turn"]
-            .clone()
+        )?)
     } else {
-        existing
+        None
     };
-    let Some(pointer) = report.pointer(&turn, &report_turn) else {
+    let turn = appended.as_ref().map_or(&existing, |result| &result["value"]["turn"]);
+    let Some(pointer) = report.pointer(turn, &report_turn) else {
+        if appended.is_some() {
+            return fail("database_integrity", "The appended Coordinator report Turn is invalid");
+        }
         return fail("database_conflict", "Report idempotency key conflicts with its original message");
     };
     let change = report
         .advance_head(&head["value"], &pointer)
         .map_err(|message| crate::error::StorageError::new("database_integrity", message))?;
-    if appended {
+    let receipt = report.receipt(&report_turn);
+    if let Some(mut committed) = appended {
         let Some(value) = change else {
             return fail("database_integrity", coordinator_report::INVALID_HEAD);
         };
         let version = head["version"].as_i64().unwrap_or(0);
         record_put(session, namespace, &key, version, &value)?;
+        committed["value"] = receipt;
+        return Ok(committed);
     } else if change.is_some() {
         return fail("database_integrity", coordinator_report::INVALID_HEAD);
     }
-    Ok(report.receipt(&report_turn))
+    Ok(receipt)
 }

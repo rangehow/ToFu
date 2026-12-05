@@ -1842,6 +1842,27 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let _relay = tofu_front_host::resource_egress::Listener::bind(&data, 1, routes, |pid| {
             pid == std::process::id()
         }).unwrap();
+        let observation_data = data.clone();
+        let profile = tokio::task::spawn_blocking(move || {
+            use tofu_resource_fabric::network::relay_socket;
+            let request = serde_json::from_value(json!({
+                "workspace":"Project", "dimensions":["compute","storage","runtime"],
+            })).unwrap();
+            let stream = relay_socket::connect(&observation_data, std::time::Duration::from_secs(5)).unwrap();
+            relay_socket::request_resource_observations(stream, 1, &request).unwrap().unwrap()
+        }).await.unwrap();
+        assert_eq!(profile["workspace"], preview["address"]);
+        let home = &profile["nodes"][0];
+        assert_eq!(home["node_id"], "home");
+        assert_eq!(home["report"]["source"], "local");
+        assert_eq!(home["report"]["stale"], false);
+        assert_eq!(home["storage"]["scope"], "home_data_volume");
+        assert!(home["storage"]["disk_total_gib"].as_f64().unwrap() > 0.0);
+        assert_eq!(home["runtimes"]["git"]["available"], true);
+        assert!(home["compute"].is_object());
+        assert!(home.get("network").is_none());
+        eprintln!("Home accelerator observations: {}", home["compute"]["accelerators"]);
+        assert!(!profile.to_string().contains(root.to_str().unwrap()));
         let subdirectory = root.join("subdirectory");
         std::fs::create_dir(&subdirectory).unwrap();
         std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();

@@ -23,6 +23,7 @@ use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
+const PAUSED_STORAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
 struct PausedStorageCommand {
     operation: &'static str,
@@ -140,7 +141,7 @@ fn pause_before_command(
     drop(pending);
     if let Some(fault) = current {
         let _ = fault.arrived.send(command_id);
-        let _ = fault.release.recv_timeout(Duration::from_secs(20));
+        let _ = fault.release.recv_timeout(PAUSED_STORAGE_TIMEOUT);
         return fault.disconnect;
     }
     false
@@ -1767,16 +1768,25 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert_eq!(partial, replay);
 
     let address = server.address;
+    let scope_endpoint = "/api/v4/project/coordination/scope-changes";
     let mutate = |endpoint: &str, command: &str, input: &Value, status| {
         let body = input.to_string();
         let mut stream = TcpStream::connect(address).unwrap();
-        stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        // Scope changes wait for durable cancellation and mailbox effects after publication.
+        let read_budget = if endpoint == scope_endpoint {
+            HTTP_RESPONSE_TIMEOUT.saturating_add(PAUSED_STORAGE_TIMEOUT)
+        } else {
+            HTTP_RESPONSE_TIMEOUT
+        };
+        stream.set_read_timeout(Some(read_budget)).unwrap();
         write!(stream,
             "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: {command}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len(),
         ).unwrap();
         let mut response = String::new();
-        stream.read_to_string(&mut response).unwrap();
+        stream.read_to_string(&mut response).unwrap_or_else(|error| {
+            panic!("{endpoint} ({command}) did not complete within {read_budget:?}: {error}\n{response}")
+        });
         assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
@@ -1819,7 +1829,6 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let staged_task = format!("conversation-attempt:{staged_attempt}");
     assert!(call(1, "worker_job.get", json!({"user_id":1,"task_id":staged_task}), None).is_null());
 
-    let scope_endpoint = "/api/v4/project/coordination/scope-changes";
     let scope_command = "browser-scope-shrink";
     let scope_request = json!({
         "projectPath":project,"coordinatorId":"lead","authorizationSource":witness,

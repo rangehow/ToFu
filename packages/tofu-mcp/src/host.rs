@@ -322,6 +322,20 @@ impl Host {
                     .map(|tools| json!(tools))
                     .map_err(CallError::Error)
             }
+            "connect_saved_server" => {
+                let owner = owner_param(params)?;
+                if owner.is_none() || owner != self.bound_owner {
+                    return Err(CallError::Invalid(
+                        "Saved MCP connection requires the host's bound owner".into(),
+                    ));
+                }
+                let name = str_param(params, "name")?;
+                let config = params
+                    .get("config")
+                    .filter(|value| value.is_object())
+                    .ok_or_else(|| CallError::Invalid("Missing saved MCP configuration".into()))?;
+                Ok(self.bridge(owner).connect_saved_server(name, config.clone()).await)
+            }
             "configure_server" => {
                 let bridge = self.bridge(self.owner(params)?);
                 bridge.configure(

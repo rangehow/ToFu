@@ -64,6 +64,7 @@ const STREAMED_COMMANDS: &[&str] = &[
 const LINK_COMMANDS: &[&str] = &[
     "paper_build", "paper_build_cancel", "egress_cancel",
     tofu_resource_fabric::native_workspace::VERSION,
+    tofu_resource_fabric::native_workspace::READ,
     tofu_resource_fabric::native_workspace::EXPORT,
     tofu_resource_fabric::native_workspace::IMPORT,
 ];

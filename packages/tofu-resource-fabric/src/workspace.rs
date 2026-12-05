@@ -195,6 +195,41 @@ impl ResolvedPath {
     }
 }
 
+/// A logical workspace address survives a move of its backing resource.
+pub const WORKSPACE_URI_PREFIX: &str = "tofu://workspace/";
+
+pub fn binding_uri(workspace: &WorkspaceId, binding: &WorkspaceBinding) -> String {
+    format!("{WORKSPACE_URI_PREFIX}{workspace}/{}/", binding.alias)
+}
+
+pub fn resolve_workspace_uri(inventory: &Inventory, uri: &str, now: f64) -> Result<ResolvedPath> {
+    let invalid = || {
+        FabricError::new(
+            codes::PATH_INVALID,
+            "expected tofu://workspace/<workspace-id>/<alias>/<relative-path>",
+        )
+    };
+    let tail = uri.strip_prefix(WORKSPACE_URI_PREFIX).ok_or_else(invalid)?;
+    let mut parts = tail.split('/');
+    let workspace_id = WorkspaceId::parse(decode_segment(parts.next().ok_or_else(invalid)?)?)?;
+    let alias = decode_segment(parts.next().ok_or_else(invalid)?)?;
+    crate::ids::validate_alias(&alias)?;
+    let relative = decode_join(&parts.collect::<Vec<_>>())?;
+    let workspace = inventory.workspace(&workspace_id).ok_or_else(|| {
+        FabricError::new(
+            codes::UNKNOWN_WORKSPACE,
+            format!("workspace {workspace_id} is not registered"),
+        )
+    })?;
+    if workspace.binding_for_alias(&alias).is_none() {
+        return Err(FabricError::new(
+            codes::UNKNOWN_ALIAS,
+            format!("workspace {workspace_id} has no binding named {alias:?}"),
+        ));
+    }
+    resolve(inventory, &workspace_id, &format!("{alias}/{relative}"), now)
+}
+
 /// Parse `tofu://node/<node>/workspace/<resource>/<relative>` or
 /// `tofu://home/workspace/<resource>/<relative>`.
 pub fn parse_uri(uri: &str) -> Result<(Option<NodeId>, ResourceId, String)> {
@@ -701,6 +736,35 @@ mod tests {
         .unwrap();
         assert_eq!(docs.node_id.as_str(), "home");
         assert_eq!(docs.relative, "README.md");
+    }
+
+    #[test]
+    fn logical_uri_requires_the_exact_alias_and_current_grant() {
+        let mut inventory = fixture_inventory();
+        let id = WorkspaceId::parse("docs").unwrap();
+        let binding = &inventory.workspace(&id).unwrap().bindings[0];
+        let base = binding_uri(&id, binding);
+        let uri = format!("{base}Field%20notes.md");
+        let resolved = resolve_workspace_uri(&inventory, &uri, now()).unwrap();
+        assert_eq!(resolved.relative, "Field notes.md");
+        assert_eq!(resolved.node_id.as_str(), "home");
+        assert_eq!(
+            resolve_workspace_uri(&inventory, "tofu://workspace/docs/typo/file", now())
+                .unwrap_err()
+                .code,
+            codes::UNKNOWN_ALIAS,
+        );
+        assert_eq!(
+            resolve_workspace_uri(&inventory, &format!("{base}%2e%2e/file"), now())
+                .unwrap_err()
+                .code,
+            codes::PATH_ESCAPE,
+        );
+        inventory.grants.retain(|grant| grant.resource_id != resolved.resource_id);
+        assert_eq!(
+            resolve_workspace_uri(&inventory, &uri, now()).unwrap_err().code,
+            codes::CAPABILITY_MISSING,
+        );
     }
 
     #[test]

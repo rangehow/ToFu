@@ -10,10 +10,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
-use tofu_resource_fabric::{inventory::NativeNodeProjection, placement_advice, registered, NodeId};
+use tofu_resource_fabric::{
+    inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
+    workspace_file::FilePrefix, NodeId,
+};
 
 const DESCRIPTION: &str =
-    "Find a registered Tofu resource by name or stable ID, or plan where granted resources can be used.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, append the relative file path to the returned binding URI and pass it to read_files.";
 
 fn execution_schema() -> Value {
     json!({
@@ -54,6 +57,40 @@ fn query_schema() -> Value {
 }
 
 impl ProductionToolPort {
+    pub(super) fn read_workspace_file(
+        &self,
+        uri: &str,
+        max_bytes: usize,
+        cancel: &super::super::cancel::CancelToken,
+    ) -> Result<FilePrefix, String> {
+        #[cfg(target_os = "linux")]
+        {
+            use std::net::Shutdown;
+            use tofu_resource_fabric::{network::relay_socket, workspace_file::WorkspaceFileRequest};
+
+            let endpoint = self.web_config.home_resources.as_ref().ok_or(
+                "This conversation cannot read registered workspaces.",
+            )?;
+            let stream = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout)
+                .map_err(|_| "The Home resource connection is unavailable.")?;
+            let cancel_stream = stream.try_clone().map_err(|error| error.to_string())?;
+            let _guard = cancel.on_cancel(move || {
+                let _ = cancel_stream.shutdown(Shutdown::Both);
+            });
+            let request = WorkspaceFileRequest { uri: uri.into(), max_bytes };
+            let reply = relay_socket::request_workspace_file(stream, endpoint.owner, &request);
+            if cancel.is_cancelled() {
+                return Err("The workspace file read was cancelled.".into());
+            }
+            reply.map_err(|error| error.to_string())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (uri, max_bytes, cancel);
+            Err("Registered workspace reads require a Linux Home.".into())
+        }
+    }
+
     pub fn with_resource_execution(
         mut self,
         config_dir: std::path::PathBuf,
@@ -281,9 +318,6 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             );
         }
     }
-    for workspace in &inventory.workspaces {
-        add(workspace.id.as_str(), &workspace.name, "workspace", None);
-    }
     for service in &inventory.services {
         add(
             service.id.as_str(),
@@ -291,6 +325,20 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             "service",
             Some(service.node_id.as_str()),
         );
+    }
+    for workspace in &inventory.workspaces {
+        if [workspace.id.as_str(), &workspace.name, "workspace"]
+            .iter().any(|value| value.to_lowercase().contains(&needle))
+            || workspace.bindings.iter().any(|binding| binding.alias.to_lowercase().contains(&needle))
+        {
+            let bindings: Vec<_> = workspace.bindings.iter().map(|binding| {
+                json!({"alias": binding.alias, "uri": binding_uri(&workspace.id, binding)})
+            }).collect();
+            rows.push(json!({
+                "id": workspace.id, "name": workspace.name, "kind": "workspace", "node": null,
+                "bindings": bindings,
+            }));
+        }
     }
     ToolRun::Finished {
         output: json!({"evidence": "registered_resources", "resources": rows}).to_string(),

@@ -2281,6 +2281,7 @@
     "handleDocUpload",
     "_routeComposerFile",
     "processImageFile",
+    "_ensureOwnedImageAttachment",
     "openVideoUrl",
     "removeImage",
     "removePdfText",

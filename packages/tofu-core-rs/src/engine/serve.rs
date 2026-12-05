@@ -2797,7 +2797,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut turn_web_cfg = ctx.web_config.clone();
     turn_web_cfg.search_enabled = web_search_enabled;
     if ProductionToolPort::permits_resource_execution(&attempt_config) {
-        turn_web_cfg.public_page_egress = Some(super::tools::web::PublicPageEgress {
+        turn_web_cfg.home_resources = Some(super::tools::web::HomeResourceEndpoint {
             data_dir: ctx.data_root.clone(),
             owner: ctx.owner_user_id,
         });

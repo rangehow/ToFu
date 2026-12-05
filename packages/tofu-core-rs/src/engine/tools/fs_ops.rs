@@ -19,11 +19,12 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use serde_json::Value;
+use tofu_resource_fabric::{workspace::WORKSPACE_URI_PREFIX, workspace_file::FilePrefix};
 
 /// Default line/byte read ceilings matching the bounded `read_file` surface.
 pub const DEFAULT_READ_MAX_LINES: usize = 800;
 pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
-pub const HARD_READ_MAX_BYTES: usize = 1024 * 1024;
+pub use tofu_resource_fabric::workspace_file::HARD_READ_MAX_BYTES;
 const BINARY_SNIFF_BYTES: usize = 8192;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -462,12 +463,12 @@ fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
         .and_then(|v| usize::try_from(v).ok())
 }
 
-fn read_single_file(workspace: &Path, rel: &str, args: &Value) -> Result<String, String> {
-    let resolved = resolve_confined_path(workspace, rel)?;
-    let meta = fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
-    if meta.is_dir() {
-        return Err(format!("Error reading {rel}: path is a directory"));
-    }
+fn read_single_file(
+    workspace: &Path,
+    rel: &str,
+    args: &Value,
+    registered_read: &impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> Result<String, String> {
     let max_bytes = usize_arg(args, &["max_bytes", "maxBytes"])
         .unwrap_or(DEFAULT_READ_MAX_BYTES)
         .clamp(1, HARD_READ_MAX_BYTES);
@@ -482,12 +483,24 @@ fn read_single_file(workspace: &Path, rel: &str, args: &Value) -> Result<String,
     } else {
         max_bytes
     };
-    let (bytes, byte_truncated) = read_bounded_bytes(&resolved, read_cap)
-        .map_err(|err| format!("Error reading {rel}: {err}"))?;
+    let (bytes, byte_truncated, total_bytes) = if rel.starts_with(WORKSPACE_URI_PREFIX) {
+        let prefix = registered_read(rel, read_cap)
+            .map_err(|err| format!("Error reading {rel}: {err}"))?;
+        let truncated = prefix.total_bytes > prefix.bytes.len() as u64;
+        (prefix.bytes, truncated, prefix.total_bytes)
+    } else {
+        let resolved = resolve_confined_path(workspace, rel)?;
+        let meta = fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
+        if meta.is_dir() {
+            return Err(format!("Error reading {rel}: path is a directory"));
+        }
+        let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
+            .map_err(|err| format!("Error reading {rel}: {err}"))?;
+        (bytes, truncated, meta.len())
+    };
     if looks_binary(&bytes) {
         return Err(format!(
-            "Error reading {rel}: binary file detected ({} bytes)",
-            meta.len()
+            "Error reading {rel}: binary file detected ({total_bytes} bytes)"
         ));
     }
     let text = String::from_utf8_lossy(&bytes);
@@ -511,8 +524,7 @@ fn read_single_file(workspace: &Path, rel: &str, args: &Value) -> Result<String,
             out.truncate(cut);
         }
         out.push_str(&format!(
-            "\n[truncated: showing bounded preview of {rel} ({} bytes total)]",
-            meta.len()
+            "\n[truncated: showing bounded preview of {rel} ({total_bytes} bytes total)]"
         ));
         return Ok(out);
     }
@@ -551,22 +563,41 @@ fn read_single_file(workspace: &Path, rel: &str, args: &Value) -> Result<String,
 
 /// Execute `read_file` / `read_files`. Returns `(output, is_error)`.
 pub fn tool_read_file(workspace: &Path, args: &Value) -> (String, bool) {
-    if let Some(paths) = args.get("paths").and_then(Value::as_array) {
-        if paths.is_empty() {
-            return (
-                "Error: read_files paths array must not be empty".into(),
-                true,
-            );
+    tool_read_file_with(workspace, args, |_, _| {
+        Err("This conversation cannot read registered workspaces.".into())
+    })
+}
+
+pub(super) fn tool_read_file_with(
+    workspace: &Path,
+    args: &Value,
+    registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> (String, bool) {
+    let reads = args.get("reads").and_then(Value::as_array);
+    let paths = args.get("paths").and_then(Value::as_array);
+    if let Some(entries) = reads.or(paths) {
+        let key = if reads.is_some() { "reads" } else { "paths" };
+        if entries.is_empty() {
+            return (format!("Error: read_files {key} array must not be empty"), true);
         }
-        let mut sections = Vec::with_capacity(paths.len());
+        let mut sections = Vec::with_capacity(entries.len());
         let mut any_error = false;
-        for entry in paths {
-            let Some(rel) = entry.as_str() else {
+        for entry in entries {
+            let (path, options) = if reads.is_some() {
+                (entry.get("path").and_then(Value::as_str), entry)
+            } else {
+                (entry.as_str(), args)
+            };
+            let Some(rel) = path else {
                 any_error = true;
-                sections.push("Error: paths entry must be a string".to_owned());
+                sections.push(if reads.is_some() {
+                    "Error: reads entry requires a string path".into()
+                } else {
+                    "Error: paths entry must be a string".into()
+                });
                 continue;
             };
-            match read_single_file(workspace, rel, args) {
+            match read_single_file(workspace, rel, options, &registered_read) {
                 Ok(text) => sections.push(format!("=== {rel} ===\n{text}")),
                 Err(err) => {
                     any_error = true;
@@ -583,7 +614,7 @@ pub fn tool_read_file(workspace: &Path, args: &Value) -> (String, bool) {
     else {
         return ("Error: read_file requires path".into(), true);
     };
-    match read_single_file(workspace, rel, args) {
+    match read_single_file(workspace, rel, args, &registered_read) {
         Ok(text) => (text, false),
         Err(err) => (err, true),
     }

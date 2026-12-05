@@ -39,6 +39,8 @@ pub fn validate_command(command: &str, timeout_seconds: Option<f64>) -> io::Resu
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceExecCommand {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stop_receipts: bool,
     pub root_id: crate::ResourceId,
     pub root_path: String,
     pub operation: RemoteMutation,
@@ -71,6 +73,9 @@ pub enum WorkspaceExecReply {
     Finished {
         node: crate::NodeId,
         output: CommandOutput,
+    },
+    Stopped {
+        entered: bool,
     },
     Refused {
         detail: String,

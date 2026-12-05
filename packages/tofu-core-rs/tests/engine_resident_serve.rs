@@ -6767,7 +6767,9 @@ fn exercise_fenced_project_consultation(
     sql_backend: Option<&tofu_sql_authority::backend::Backend>,
     put_binding: impl FnOnce(Value),
 ) -> Value {
-    use tofu_project::dispatch_repo_core::repo_batch_identity;
+    use tofu_project::dispatch_repo_core::{
+        repo_batch_assignment_id, repo_batch_identity, repo_command_identity,
+    };
 
     let project = "/project";
     let mut conversations = vec![
@@ -6775,7 +6777,7 @@ fn exercise_fenced_project_consultation(
         "after-withdrawal", "queued-before-withdrawal",
     ];
     if sql_backend.is_some() {
-        conversations.extend(["busy", "unsupported", "undersized"]);
+        conversations.extend(["busy", "unsupported", "undersized", "browser-grant", "browser-batch-one", "browser-batch-two"]);
     }
     for id in conversations {
         client.command("conversation.create", json!({
@@ -6789,6 +6791,9 @@ fn exercise_fenced_project_consultation(
     }).as_object(), Some("human-source"), None).unwrap();
     let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
     let batch_id = repo_batch_identity("project.dispatch.v1", &key, SQL_PROJECT_BATCH_COMMAND).unwrap();
+    let browser_grant = repo_command_identity("project.dispatch.v1", &key, "browser-grant").unwrap();
+    let browser_batch = repo_batch_identity("project.dispatch.v1", &key, "browser-batch").unwrap();
+    let browser_workers: Vec<_> = (0..2).map(|ordinal| repo_batch_assignment_id(&browser_batch, ordinal).unwrap()).collect();
     put_binding(json!({
         "namespace":"project.coordination.binding.v1","key":key,"expected_version":0,
         "value":{"projectPath":project,"conversationId":"lead","revision":1,"availability":"available"}
@@ -6810,7 +6815,7 @@ fn exercise_fenced_project_consultation(
     });
     let mut changes = vec![assignment("consult", request("consult")), assignment("revoked", request("revoked"))];
     let (rejected_assignment, busy_assignment, rejected_brief) = if let Some(backend) = sql_backend {
-        use tofu_project::dispatch_repo_core::{repo_batch_assignment_id, repo_batch_requests_derive};
+        use tofu_project::dispatch_repo_core::repo_batch_requests_derive;
 
         for (token, id, owner, tenant) in [
             (SQL_PROJECT_TOKEN, "owned-project", OWNER_ID, ""),
@@ -6913,6 +6918,8 @@ fn exercise_fenced_project_consultation(
     let stored_provider_route = sql_backend.is_some();
     let provider_rejected_brief = rejected_brief.clone();
     let provider_rejected_assignment = rejected_assignment.clone();
+    let browser_grant_id = browser_grant.clone();
+    let browser_worker_ids = browser_workers.clone();
     let provider = MockHttpServer::start(move |mut socket| {
         let (headers, request) = read_http_post_with_headers(&mut socket);
         if stored_provider_route {
@@ -6920,11 +6927,21 @@ fn exercise_fenced_project_consultation(
             assert!(headers.iter().any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == &format!("Bearer {SQL_MOCK_API_KEY}")));
         }
         let brief = request["messages"][0]["content"].as_str().unwrap();
-        let id = if brief == provider_rejected_brief { provider_rejected_assignment.as_str() } else { brief };
+        let id = if brief == provider_rejected_brief {
+            provider_rejected_assignment.as_str()
+        } else if brief == "browser-grant" {
+            &browser_grant_id
+        } else if brief.ends_with("\nbrowser-batch-one") {
+            &browser_worker_ids[0]
+        } else if brief.ends_with("\nbrowser-batch-two") {
+            &browser_worker_ids[1]
+        } else {
+            brief
+        };
         seen.lock().unwrap().push(brief.to_owned());
         assert_eq!(request["messages"].as_array().unwrap().len(), 1);
         assert!(request["tools"].is_null() || request["tools"] == json!([]));
-        let reserved = if stored_provider_route && id == provider_rejected_assignment { 192 } else { 64 };
+        let reserved = if stored_provider_route && (id == provider_rejected_assignment || browser_worker_ids.iter().any(|child| child == id)) { 192 } else { 64 };
         assert!(request["max_tokens"].as_u64().is_some_and(|tokens| tokens > 0 && tokens < reserved));
         let intent = read_assignment(&authority, id);
         assert_eq!(intent["value"]["modelAttempts"][0]["phase"], "dispatch_intent");
@@ -7205,6 +7222,67 @@ fn exercise_fenced_project_consultation(
     assert_ne!(terminal["status"], "succeeded", "{terminal}");
     assert!(read_assignment(&client, "queued-before-withdrawal")["value"]["modelAttempts"].as_array().unwrap().is_empty());
     assert!(!calls.lock().unwrap().iter().any(|prompt| prompt == "queued-before-withdrawal"));
+    if let Some(http) = &http {
+        let single = "/api/v4/project/coordination/assignments";
+        let batch = "/api/v4/project/coordination/batches";
+        let post = |endpoint, command, body, status| {
+            http.request_with_auth("POST", endpoint,
+                &format!("Authorization: Bearer {SQL_PROJECT_TOKEN}\r\nIdempotency-Key: {command}"),
+                Some(body), &[status])
+        };
+        let mut requested = request("browser-grant");
+        requested["budget"]["deadline"] = json!(now_unix_ms() as f64 / 1000.0 + 60.0);
+        http.request("POST", single, SQL_PROJECT_TOKEN, Some(requested.clone()), 400);
+        let mut stale = requested.clone();
+        stale["authorizationSource"]["projectionRevision"] = json!(source_witness["projectionRevision"].as_u64().unwrap() + 1);
+        post(single, "stale-browser", stale, 409);
+        let first = post(single, "browser-grant", requested.clone(), 200);
+        assert_eq!(first["data"]["dispatch"], "accepted");
+        assert_eq!(first["data"]["assignmentId"], browser_grant);
+        let retry = post(single, "browser-grant", requested.clone(), 200);
+        assert_eq!(retry["data"]["execution"]["attemptId"], first["data"]["execution"]["attemptId"]);
+        let lookup = format!("{single}?path=%2Fproject&commandId=browser-grant");
+        let receipt = http.request("GET", &lookup, SQL_PROJECT_TOKEN, None, 200);
+        assert_eq!(receipt["data"]["assignments"][0]["request"], requested);
+        let mut changed = requested.clone();
+        changed["brief"] = json!("A conflicting retry");
+        post(single, "browser-grant", changed, 409);
+
+        let child_budget = json!({"deadline":requested["budget"]["deadline"],"maxTokens":192,"maxModelRequests":1});
+        let batch_request = json!({
+            "projectPath":project,"coordinatorId":"lead","authorizationSource":source_witness,
+            "objective":"Compare browser choices",
+            "budget":{"deadline":requested["budget"]["deadline"],"maxTokens":384,"maxModelRequests":2},
+            "workers":[
+                {"recipientId":"browser-batch-one","brief":"browser-batch-one","model":"gpt-4.1","budget":child_budget},
+                {"recipientId":"browser-batch-two","brief":"browser-batch-two","model":"gpt-4.1","budget":child_budget},
+            ]
+        });
+        let mut invalid = batch_request.clone();
+        invalid["workers"][1]["recipientId"] = json!("not-an-owned-conversation");
+        post(batch, "invalid-browser-batch", invalid, 409);
+        let invalid_lookup = format!("{batch}?path=%2Fproject&commandId=invalid-browser-batch");
+        assert!(http.request("GET", &invalid_lookup, SQL_PROJECT_TOKEN, None, 200)["data"]["batch"].is_null());
+        let invalid_id = repo_batch_identity("project.dispatch.v1", &key, "invalid-browser-batch").unwrap();
+        assert!(read_assignment(&client, &repo_batch_assignment_id(&invalid_id, 0).unwrap()).is_null());
+        let admitted = post(batch, "browser-batch", batch_request.clone(), 200);
+        assert_eq!(admitted["data"]["batchId"], browser_batch);
+        let reread = post(batch, "browser-batch", batch_request, 200);
+        for (ordinal, id) in browser_workers.iter().enumerate() {
+            assert_eq!(admitted["data"]["dispatches"][ordinal]["status"], "accepted");
+            assert_eq!(admitted["data"]["assignments"][ordinal]["assignmentId"], *id);
+            assert_eq!(reread["data"]["assignments"][ordinal]["execution"]["attemptId"],
+                admitted["data"]["assignments"][ordinal]["execution"]["attemptId"]);
+        }
+        for id in std::iter::once(&browser_grant).chain(&browser_workers) {
+            let done = wait_until("HTTP-authorized consultation settles once", || {
+                let row = read_assignment(&client, id);
+                (row["value"]["modelAttempts"][0]["phase"] == "settled").then_some(row)
+            });
+            assert_eq!(done["value"]["modelAttempts"].as_array().unwrap().len(), 1);
+            assert_eq!(done["value"]["modelAttempts"][0]["reported_tokens"], 16);
+        }
+    }
     child.terminate_and_expect_clean_exit();
     drop(provider);
     settled["value"]["execution"].clone()

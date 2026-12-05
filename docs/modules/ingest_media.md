@@ -71,6 +71,11 @@ document and source. The draft-delete endpoint removes the document and
 original. Formats whose native parser is currently unavailable return
 `attachment_format_unsupported`.
 
+The composer upload endpoint stores PNG, JPEG, WebP and GIF originals as
+Knowledge image drafts. It identifies these formats by their byte signatures.
+Image drafts reuse the owner’s source and digest identity, expose authenticated
+source and preview URLs, and use the same draft cleanup as documents.
+
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the
 displayed attachment from its own record, and promotes any draft in the same

@@ -261,9 +261,12 @@ impl FrontHost {
     /// (`/api/v4/conversation-events` and `/api/v4/conversations/{id}/events`).
     /// Without it those paths remain proxied to the Python application.
     pub fn with_conversation_sse(mut self: Arc<Self>, sse: Arc<ConversationSse>) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("conversation SSE attaches before the host is shared")
-            .conversation_sse = Some(sse);
+        let host = Arc::get_mut(&mut self)
+            .expect("conversation SSE attaches before the host is shared");
+        if let Some(routes) = &host.native_routes {
+            routes.observe_office_reports(&sse);
+        }
+        host.conversation_sse = Some(sse);
         self
     }
 
@@ -272,9 +275,12 @@ impl FrontHost {
     /// storage client is attached; non-matching routes continue proxying to
     /// the upstream application.
     pub fn with_native_routes(mut self: Arc<Self>, routes: Arc<NativeRoutes>) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("native routes attach before the host is shared")
-            .native_routes = Some(routes);
+        let host = Arc::get_mut(&mut self)
+            .expect("native routes attach before the host is shared");
+        if let Some(sse) = &host.conversation_sse {
+            routes.observe_office_reports(sse);
+        }
+        host.native_routes = Some(routes);
         self
     }
 

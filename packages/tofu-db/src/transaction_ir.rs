@@ -9564,6 +9564,11 @@ fn prepare_transaction_ir_mode(
                 crate::swarm::guard_run_result_write(
                     database, &mut transaction, namespace, logical_key, Some(value_json),
                 )?;
+                if namespace == tofu_contracts::coordinator_report::head_namespace() {
+                    crate::coordinator_report_publication::note_read_acknowledgement(
+                        database, &mut transaction, key, logical_key, value_json, *expected_version,
+                    )?;
+                }
                 slots[*slot] = Some(Some(crate::versioned_document::put(
                     database,
                     &mut transaction,

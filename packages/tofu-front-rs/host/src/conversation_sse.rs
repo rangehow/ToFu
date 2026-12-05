@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tofu_storage_client::{Cancellation, StorageError, StorageV2Client};
@@ -571,15 +571,23 @@ impl BrokerState {
     }
 }
 
+type ScopeListener = dyn Fn(Option<&[ScopeKey]>) + Send + Sync;
+
 pub struct ConversationWakeBroker {
     state: Mutex<BrokerState>,
+    scope_listener: OnceLock<Arc<ScopeListener>>,
 }
 
 impl ConversationWakeBroker {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(BrokerState::new(OWNER_HISTORY_CAPACITY)),
+            scope_listener: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn add_scope_listener(&self, listener: Arc<ScopeListener>) {
+        let _ = self.scope_listener.set(listener);
     }
 
     pub fn subscribe(
@@ -737,6 +745,13 @@ impl ConversationWakeBroker {
         };
         for subscriber in subscribers {
             subscriber.wake();
+        }
+    }
+
+    fn committed_scopes(&self, scopes: Option<&[ScopeKey]>) {
+        self.invalidate(scopes);
+        if let Some(listener) = self.scope_listener.get() {
+            listener(scopes);
         }
     }
 
@@ -919,7 +934,7 @@ impl ConversationSse {
         &self.config.server_boot_id
     }
 
-    fn ensure_watch_started(&self) {
+    pub(crate) fn ensure_watch_started(&self) {
         if self.watch_started.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -959,12 +974,12 @@ impl ConversationSse {
                             parse_watch_response(&cursor, &response)
                         {
                             if let Some(invalidation) = scopes {
-                                broker.invalidate(invalidation.as_deref());
+                                broker.committed_scopes(invalidation.as_deref());
                             }
                             cursor = next_cursor;
                         } else {
                             cursor = Value::Null;
-                            broker.invalidate(None);
+                            broker.committed_scopes(None);
                             tokio::time::sleep(backoff).await;
                         }
                     }
@@ -973,7 +988,7 @@ impl ConversationSse {
                             return;
                         }
                         cursor = Value::Null;
-                        broker.invalidate(None);
+                        broker.committed_scopes(None);
                         tokio::time::sleep(backoff).await;
                     }
                 }

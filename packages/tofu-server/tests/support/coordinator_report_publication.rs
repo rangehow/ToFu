@@ -62,21 +62,51 @@ fn tofudb_coordinator_report_publishes_owned_workspace_files() {
     verify(false, ReportExercise::Files);
 }
 
+#[test]
+fn sqlite_office_push_observes_native_report_publication_and_read() {
+    verify(true, ReportExercise::OfficeLive);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_office_push_observes_native_report_publication_and_read() {
+    verify(false, ReportExercise::OfficeLive);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportExercise {
     Completion,
     Text,
     TaskLinks,
     Files,
+    OfficeLive,
 }
 
 fn verify(sqlite: bool, exercise: ReportExercise) {
     let publish = exercise != ReportExercise::Completion;
     let task_links = exercise == ReportExercise::TaskLinks;
     let report_files = exercise == ReportExercise::Files;
+    let office_live = exercise == ReportExercise::OfficeLive;
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
-    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let native = (!sqlite).then(|| {
+        if !office_live {
+            return start_native_authority(&root, false);
+        }
+        let foreign = start_native_authority_for_owner(&root, 2, false);
+        let config = json!({"host":"127.0.0.1","port":foreign.address.port(),
+            "token":TOKEN,"ownerId":2,"tenantId":1});
+        let other = connect_authority(&root, &config);
+        super::knowledge_batch_upload::seed_other(|operation, body, id| {
+            other.command(operation, body.as_object(), Some(id), None).unwrap()
+        });
+        drop(other);
+        drop(foreign);
+        serve_native_authority_for_owner(&root, 1, false)
+    });
+    if let Some(sql) = sql.as_ref().filter(|_| office_live) {
+        super::knowledge_batch_upload::seed_other(|op, body, id| sql.seed(op, body, id));
+    }
     let (connection, client) = if let Some(sql) = &sql {
         let config = json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":1});
@@ -241,6 +271,16 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     };
     wait_for_resident_ready(&mut resident, &state, &log);
     let api = launch_server(&root, &connection, true);
+    let foreign_office = sql.as_ref().filter(|_| office_live).map(|_| {
+        let mut foreign = connection.clone();
+        foreign["ownerId"] = json!(2);
+        start_server_at_connection(scratch("coordinator-office-foreign"), foreign, |_, command| {
+            command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", "2");
+        })
+    });
+    let office = office_live.then(|| OfficeProbe::subscribe(
+        &api, foreign_office.as_ref().map_or(api.address, |server| server.address),
+    ));
     let (offer, observed) = mpsc::channel();
     let responder = thread::spawn(move || {
         let receive = || {
@@ -396,7 +436,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         return;
     }
     let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
-    let reports = json_response(
+    let mut reports = json_response(
         &get(
             api.address,
             &format!("/api/v4/project/coordination/reports?path={encoded}"),
@@ -418,6 +458,10 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         format!("{TITLE}\n\n{MESSAGE}")
     );
     assert_eq!(reports["data"]["unread"], true);
+    if let Some(office) = office {
+        office.verify_publish_and_read(&api, project, &reports["data"]["latest"]);
+        reports["data"]["unread"] = json!(false);
+    }
     drop(api);
     let cold_api = launch_server(&root, &connection, true);
     let reopened = json_response(
@@ -498,4 +542,142 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let attempt = followup["data"]["attempt"]["attemptId"].as_str().unwrap();
     wait_for_resident_attempt(&client, attempt, &mut resident, &log);
     responder.join().unwrap();
+}
+
+struct OfficeProbe {
+    owner: TcpStream,
+    other: TcpStream,
+    baseline: Value,
+}
+
+impl OfficeProbe {
+    fn subscribe(server: &RunningServer, foreign: SocketAddr) -> Self {
+        let token = super::knowledge_batch_upload::OTHER_KEY;
+        let identity = json_response(
+            &request_with_token(foreign, "GET", "/api/v4/keys/whoami", Some(token)),
+            200,
+        );
+        assert_eq!(identity["data"]["owner_id"], 2, "{identity}");
+        let mut owner = office_socket(server.address, None);
+        let mut other = office_socket(foreign, Some(token));
+        for socket in [&mut owner, &mut other] {
+            office_send(socket, json!({"action":"subscribe","channel":"office"}));
+            office_barrier(socket, 1);
+        }
+        if foreign != server.address {
+            let other_baseline = json_response(
+                &request_with_token(foreign, "GET", "/api/v4/router/office", Some(token)), 200,
+            );
+            assert_eq!(other_baseline["data"]["facts"], json!([]));
+        }
+        let baseline = json_response(&get(server.address, "/api/v4/router/office"), 200)["data"]
+            .clone();
+        assert_eq!(baseline["facts"], json!([]), "{baseline}");
+        Self { owner, other, baseline }
+    }
+
+    fn verify_publish_and_read(
+        mut self,
+        server: &RunningServer,
+        project: &str,
+        pointer: &Value,
+    ) {
+        let published = office_receive(&mut self.owner);
+        office_barrier(&mut self.other, 2);
+
+        let body = json!({"path":project,"conversationId":CONVERSATION,"bindingRevision":1,
+            "turnId":pointer["turnId"]});
+        let read_contract = json_response(&request_with_body(
+            server.address, "POST", "/api/v4/project/coordination/reports/read", None,
+            &body.to_string(),
+        ), 200);
+        assert_eq!(read_contract["data"]["unread"], false);
+        let read = office_receive(&mut self.owner);
+        office_barrier(&mut self.other, 3);
+
+        assert!(published.is_some() && read.is_some(),
+            "native commits did not publish both Office facts: publication={published:?}, read={read:?}");
+        for (offset, (frame, unread)) in [(published.unwrap(), true), (read.unwrap(), false)]
+            .into_iter().enumerate()
+        {
+            assert_eq!(frame["type"], "office.fact");
+            assert_eq!(frame["fact"], "report");
+            assert_eq!(frame["channel"], "office");
+            assert_eq!(frame["taskId"], "__office__");
+            assert_eq!(frame["state"], "set");
+            assert_eq!(frame["userId"], 1);
+            assert_eq!(frame["streamId"], self.baseline["streamId"]);
+            assert_eq!(frame["seq"], self.baseline["seq"].as_u64().unwrap() + offset as u64 + 1);
+            assert_eq!(frame["conversationId"], CONVERSATION);
+            assert_eq!(frame["key"], format!("report:{CONVERSATION}:{}", pointer["turnId"].as_str().unwrap()));
+            assert_eq!(frame["turnId"], pointer["turnId"]);
+            assert_eq!(frame["projectPath"], project);
+            assert_eq!(frame["source"], "coordinator_report");
+            assert_eq!(frame["unread"], unread);
+            assert!(!frame.to_string().contains(TITLE));
+            assert!(!frame.to_string().contains(MESSAGE));
+        }
+        let current = json_response(&get(server.address, "/api/v4/router/office"), 200);
+        assert_eq!(current["data"]["streamId"], self.baseline["streamId"]);
+        assert_eq!(current["data"]["seq"], self.baseline["seq"].as_u64().unwrap() + 2);
+        assert_eq!(current["data"]["facts"][0]["unread"], false);
+        office_barrier(&mut self.owner, 4);
+    }
+}
+
+fn office_socket(address: SocketAddr, bearer: Option<&str>) -> TcpStream {
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+    let authorization = bearer.map(|token| format!("Authorization: Bearer {token}\r\n"))
+        .unwrap_or_default();
+    write!(socket, "GET /api/push HTTP/1.1\r\nHost: {address}\r\nOrigin: http://{address}\r\n\
+        Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n\
+        Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: tofu.push.v1\r\n\
+        {authorization}\r\n").unwrap();
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        headers.push(byte[0]);
+    }
+    assert!(headers.starts_with(b"HTTP/1.1 101 "), "{}", String::from_utf8_lossy(&headers));
+    socket
+}
+
+fn office_send(socket: &mut TcpStream, value: Value) {
+    let text = value.to_string();
+    assert!(text.len() < 126);
+    let mask = [0x37, 0xfa, 0x21, 0x3d];
+    let mut wire = vec![0x81, 0x80 | text.len() as u8];
+    wire.extend(mask);
+    wire.extend(text.bytes().enumerate().map(|(index, byte)| byte ^ mask[index % 4]));
+    socket.write_all(&wire).unwrap();
+}
+
+fn office_barrier(socket: &mut TcpStream, stamp: u64) {
+    office_send(socket, json!({"action":"ping","t":stamp}));
+    assert_eq!(office_receive(socket), Some(json!({"type":"pong","channel":"system","t":stamp})));
+}
+
+fn office_receive(socket: &mut TcpStream) -> Option<Value> {
+    socket.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    let mut byte = [0];
+    if let Err(error) = socket.read_exact(&mut byte) {
+        assert!(matches!(error.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock), "{error}");
+        return None;
+    }
+    assert_eq!(byte[0], 0x81);
+    socket.read_exact(&mut byte).unwrap();
+    let length = match byte[0] {
+        126 => {
+            let mut length = [0; 2];
+            socket.read_exact(&mut length).unwrap();
+            usize::from(u16::from_be_bytes(length))
+        }
+        length if length < 126 => usize::from(length),
+        length => panic!("Unexpected frame size indicator {length}"),
+    };
+    let mut bytes = vec![0; length];
+    socket.read_exact(&mut bytes).unwrap();
+    Some(serde_json::from_slice(&bytes).unwrap())
 }

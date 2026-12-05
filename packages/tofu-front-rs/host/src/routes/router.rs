@@ -41,6 +41,9 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 
+mod office_reports;
+pub(super) use office_reports::OfficeReports;
+
 const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 const INSTRUCTION_NAMESPACE: &str = "router.instruction.v1";
 const APPLICATION_NAMESPACE: &str = "router.instruction.application.v1";
@@ -3765,15 +3768,28 @@ async fn handle_router_office(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let snapshot = match routes.office_reports.snapshot(routes, owner_id).await {
+        Ok(snapshot) => snapshot,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    Some(v4_conditional_read_response(method, headers, &snapshot, request_id))
+}
+
+struct OfficeReportProjection {
+    facts: BTreeMap<String, Value>,
+    coverage: &'static str,
+}
+
+async fn read_office_reports(
+    routes: &NativeRoutes,
+    owner_id: i64,
+) -> Result<OfficeReportProjection, RouteStorageError> {
     let watchdog = watchdog_location(routes, owner_id);
     let mut facts = BTreeMap::new();
-    let mut report_coverage = "unsupported";
+    let mut coverage = "unsupported";
     let mut after_key = String::new();
     loop {
-        let rows = match coordination_binding_page(routes, owner_id, &after_key).await {
-            Ok(rows) => rows,
-            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
-        };
+        let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
         for row in rows.iter().take(PAGE_ROWS) {
             let project = row["value"]["projectPath"].as_str().expect("validated binding path");
             let project = normalize_project_path(project);
@@ -3784,7 +3800,7 @@ async fn handle_router_office(
                 Ok(binding) if binding.availability == "available" => binding,
                 Ok(_) => continue,
                 Err(_) => {
-                    report_coverage = "unavailable";
+                    coverage = "unavailable";
                     continue;
                 }
             };
@@ -3793,7 +3809,7 @@ async fn handle_router_office(
             {
                 Ok(report) => report,
                 Err(_) => {
-                    report_coverage = "unavailable";
+                    coverage = "unavailable";
                     continue;
                 }
             };
@@ -3812,10 +3828,10 @@ Ok(wire) => {
                     if let Some(key) = fact["key"].as_str() {
                         facts.insert(key.to_owned(), fact.clone());
                     } else {
-                        report_coverage = "unavailable";
+                        coverage = "unavailable";
                     }
                 }
-                Err(_) => report_coverage = "unavailable",
+                Err(_) => coverage = "unavailable",
             }
         }
         if rows.len() <= PAGE_ROWS {
@@ -3826,26 +3842,7 @@ Ok(wire) => {
             .expect("validated binding key")
             .to_owned();
     }
-    let stream_id = random_hex(16).unwrap_or_else(|_| "00000000000000000000000000000000".to_owned());
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &json!({
-            "contract": "tofu.office-facts/v1",
-            "streamId": stream_id,
-            "seq": 0,
-            "facts": facts.into_values().collect::<Vec<_>>(),
-            "coverage": {
-                "busy": "unsupported",
-                "reports": report_coverage,
-                "decisions": "unsupported",
-                "documents": "unsupported",
-                "boards": "unsupported",
-                "alarms": "unsupported"
-            }
-        }),
-        request_id,
-    ))
+    Ok(OfficeReportProjection { facts, coverage })
 }
 
 #[cfg(test)]

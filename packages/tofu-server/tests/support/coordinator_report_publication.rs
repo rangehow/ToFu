@@ -271,7 +271,16 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     };
     wait_for_resident_ready(&mut resident, &state, &log);
     let api = launch_server(&root, &connection, true);
-    let office = office_live.then(|| OfficeProbe::subscribe(&api));
+    let foreign_office = sql.as_ref().filter(|_| office_live).map(|_| {
+        let mut foreign = connection.clone();
+        foreign["ownerId"] = json!(2);
+        start_server_at_connection(scratch("coordinator-office-foreign"), foreign, |_, command| {
+            command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", "2");
+        })
+    });
+    let office = office_live.then(|| OfficeProbe::subscribe(
+        &api, foreign_office.as_ref().map_or(api.address, |server| server.address),
+    ));
     let (offer, observed) = mpsc::channel();
     let responder = thread::spawn(move || {
         let receive = || {
@@ -541,15 +550,15 @@ struct OfficeProbe {
 }
 
 impl OfficeProbe {
-    fn subscribe(server: &RunningServer) -> Self {
+    fn subscribe(server: &RunningServer, foreign: SocketAddr) -> Self {
         let token = super::knowledge_batch_upload::OTHER_KEY;
         let identity = json_response(
-            &request_with_token(server.address, "GET", "/api/v4/keys/whoami", Some(token)),
+            &request_with_token(foreign, "GET", "/api/v4/keys/whoami", Some(token)),
             200,
         );
         assert_eq!(identity["data"]["owner_id"], 2, "{identity}");
         let mut owner = office_socket(server.address, None);
-        let mut other = office_socket(server.address, Some(token));
+        let mut other = office_socket(foreign, Some(token));
         for socket in [&mut owner, &mut other] {
             office_send(socket, json!({"action":"subscribe","channel":"office"}));
             office_barrier(socket, 1);

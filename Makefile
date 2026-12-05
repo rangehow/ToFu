@@ -133,6 +133,12 @@ test-skill-runtime: ## Verify the resident skill provider with local Node fixtur
 test-all: test-full contracts-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
+.PHONY: test-source-bound
+
+test-source-bound: ## Build and verify the native engine and SQL binaries from a clean Git snapshot
+	@$(CARGO) run --quiet --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- native-proof engine-wire
+	@$(CARGO) run --quiet --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- native-proof sql-wire
+
 build-frontend-tools:
 	$(CARGO) build --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
 

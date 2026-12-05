@@ -1,21 +1,18 @@
-# Shared Rust differential runner
+# Native engine wire replay
 
-The runner and JSONL protocol are adopted from parity checkpoint `0efbc876c3`.
-This tranche does not include the separate private corpus, capture tooling, or
-live-deployment fault runner. The source-bound `engine_session` gate previously
-used this command; it is temporarily unavailable, and the legacy entry refuses it:
+`make test-source-bound` builds the production engine and SQL authority, then
+runs their fixed native wire suites on a clean committed source snapshot. The
+runner records the commit, tree, source archive SHA-256, and hashes of the
+production and test executables. See [Rust builds](../../docs/RUST_BUILDS.md).
 
-```sh
-python3 scripts/remote_cargo.py -C packages/tofu-core-rs \
-  --after-build release/tofu-engine tests/rust_parity_engine/remote_gate.sh \
-  build --locked --offline --release --bin tofu-engine
-```
+The engine test sends the retained JSONL corpus from
+`tests/rust_parity_engine/cases.jsonl` to `tofu-engine parity`. It checks the
+response count, order, identity and part names. It compares the decoded
+outcome, provider requests, tools, fallbacks and events byte for byte against
+`packages/tofu-core-rs/tests/fixtures/engine_session_golden.json`. The fixture
+contains the retained historical reference; updates require a reviewed
+behavior change.
 
-For debugging only, locally build in `packages/tofu-core-rs` with the same
-`build --locked --offline --release --bin tofu-engine` arguments and pass the
-explicit binary to `tests.rust_parity_engine.shared_harness`. That is not the
-same evidence: it does not establish the source snapshot, fresh-binary digest,
-or a constrained environment. The source-bound gate remains pending a reviewed
-local replacement. Unsupported answers, count mismatches, nonzero exits and byte differences fail
-this gate. No output normalization applies to `engine_session`. Same-process
-replays do not certify recovery after an engine process kill.
+For development, run `cargo test --locked --offline --test engine_session_golden`
+from `packages/tofu-core-rs`. Run `make test-chaos` for storage-backed process
+faults and recovery.

@@ -44,12 +44,8 @@ When replaying a pinned `storage_backed_route` executable, set
 existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.
 Record the executables' hashes before and after the run.
 
-Owner: the owning crate and its Cargo invocation. The local source-bound
-post-build parity runner is `scripts/local_rust_parity.py` (specification:
-`tests/meta/test_local_rust_parity.py`); the retired compatibility entry is
-`scripts/remote_cargo.py` (specification: `tests/meta/test_remote_cargo.py`);
-`scripts/cargo_footprint.py` remains a read-only census. Root `AGENTS.md` is the
-agent rule.
+The owning crates define the executable specifications. The source-bound local
+runner lives in `packages/tofu-xtask/src/native_proof.rs`.
 
 ## Decision and ordinary verification
 
@@ -83,99 +79,22 @@ that exercise the real resident and selected storage authority.
 Checkpoint HTTP fixtures wait for the resident's `execution.ready` event
 and matching process state before timing guidance or continuation.
 
-## Legacy compatibility and local source-bound post-build oracles
+## Source-bound local verification
 
-`scripts/remote_cargo.py` never submits Hope jobs. It accepts literal `build`,
-`test` and `check` with the legacy `-C DIR` option and optional `--`, executing
-local Cargo with the original Cargo arguments, working directory, environment and exit
-status. Once admitted, Cargo replaces the wrapper process so signals are not
-converted to normal exit codes. As in the old entry, `-C` before `--` selects the directory even when
-it follows the verb; arguments after `--` are left to Cargo. For `clippy`, it
-refuses `CARGO_ALIAS_CLIPPY` explicitly (Cargo's command list omits this
-alias), inspects `cargo --list`, refuses configured aliases or an ambiguous
-result, then calls the local `cargo-clippy clippy ...`
-plugin directly: this prevents a later alias change from redirecting execution.
-The plugin receives the same arguments; Cargo supplies its own `CARGO` path to
-plugins, and this compatibility path sets it to the local Cargo executable.
-The ordinary direct `cargo clippy ...` command remains available to authorized
-callers, including their own aliases and configuration; no configuration is
-modified or globally blocked.
+Run `make test-source-bound` in a clean checkout after committing the changes.
+The runner exports the exact Git commit with `git archive` and builds into an
+isolated target directory under `TMPDIR` with the committed Cargo lockfiles.
+It hashes the binary and the test executables before and after running them.
+Each suite prints a JSON receipt with its commit, tree, source archive and
+executable SHA-256 values, test exit status and elapsed time. The command
+fails if a test fails, a binary changes or the source checkout is dirty.
 
-The legacy wrapper returns 125 and prints the original invocation when it
-cannot safely preserve the old behavior: `clean`, other subcommands or aliases,
-leading global Cargo options, and `--after-build`/`--clean-source`. No build,
-test, check or clippy is run in those cases. An authorized caller can inspect
-an alias and invoke it directly with Cargo; a direct `cargo clean` can delete a
-real target and needs separate authorization and target inspection. Refusal here
-is an execution safety boundary, **not** a hardware limit or tuning setting.
-
-### Local source-bound post-build parity runner (`scripts/local_rust_parity.py`)
-
-`scripts/local_rust_parity.py` replaces the retired `remote_cargo.py --after-build`
-source-to-binary parity gate for local execution:
-
-- **Local provenance guarantees (`provenance_kind: "local-source-bound"`):**
-  - Requires a clean Git working tree by default and fails closed (exit 125) on
-    modified, staged, or untracked non-ignored files. `--allow-dirty` is
-    strictly for non-certifying debug runs: it still exports committed `HEAD`
-    only, records `"clean_tree": false` in the receipt, and omits
-    `TOFU_REMOTE_SOURCE_COMMIT`/`TOFU_REMOTE_SOURCE_TREE` so clean-source gates
-    fail closed.
-  - Exports exact `HEAD` via deterministic `git archive --format=tar <commit>`
-    into a fresh `$TMPDIR` snapshot and records `commit_sha`, `tree_sha`, and
-    `archive_sha256`.
-  - Runs `cargo build --locked --offline` inside the extracted snapshot with an
-    isolated `CARGO_TARGET_DIR` under `$TMPDIR`, without mutating the working
-    tree or shared Cargo targets.
-  - Verifies the compiled binary exists inside the isolated target directory,
-    is executable, computes its exact `binary_sha256`, and re-verifies that
-    digest after the oracle exits.
-  - Executes the parity oracle with `cwd` and `PYTHONPATH` pinned to the clean
-    extracted snapshot, isolated `HOME`/`TMPDIR`, and the existing provenance
-    environment variables (`TOFU_REMOTE_PYTHON`, `TOFU_REMOTE_SOURCE_SHA256`,
-    `TOFU_REMOTE_BINARY_SHA256`, plus `TOFU_REMOTE_SOURCE_COMMIT` and
-    `TOFU_REMOTE_SOURCE_TREE` on clean runs, and existing binary selectors
-    `TOFU_CORE_RS_BIN` / `TOFU_TEST_SQL_AUTHORITY_BIN`). No new environment
-    knobs are introduced.
-  - Writes a structured JSON receipt (`--receipt PATH`, or stdout when omitted)
-    recording `provenance_kind`, `commit_sha`, `tree_sha`, `archive_sha256`,
-    `binary_relpath`, `binary_sha256`, `clean_tree`, `command`, `exit_code`,
-    and `elapsed_seconds`, then removes `$TMPDIR` on exit (pass `--keep-temp`
-    to retain scratch files for debugging).
-- **Explicit non-claim (no OS/container isolation):** `scripts/local_rust_parity.py`
-  runs Cargo build scripts and parity oracles on the local host with the
-  caller's permissions. It does **not** claim OS, container, network, or
-  credential isolation; keep respecting existing storage, authentication, and
-  test isolation boundaries. Do not rewrite historic remote receipts.
-
-From a clean repository root, run the Phase 4 (`tofu-core-rs`) and Phase 3b
-(`tofu-sql-authority`) source-bound parity gates locally:
-
-```sh
-# Phase 4: tofu-core-rs (tofu-engine) shared engine_session parity gate
-PYTHONPATH=$PWD .venv/bin/python3 scripts/local_rust_parity.py \
-  --crate-dir packages/tofu-core-rs \
-  --bin tofu-engine \
-  --receipt "$TMPDIR/tofu-core-rs-parity-receipt.json" \
-  --oracle-cmd sh tests/rust_parity_engine/remote_gate.sh '{binary}'
-
-# Phase 3b: tofu-sql-authority identity, wire, replay, seam & changed differential gate
-PYTHONPATH=$PWD .venv/bin/python3 scripts/local_rust_parity.py \
-  --crate-dir packages/tofu-sql-authority \
-  --bin tofu-sql-authority \
-  --receipt "$TMPDIR/tofu-sql-authority-parity-receipt.json" \
-  --oracle-cmd sh tests/storage_authority_sql/run_rust_sql_changed.sh '{binary}'
-```
-
-For quick non-certifying iteration on an uncommitted edit, a manual local build
-plus explicit binary invocation remains available, but it does **not** produce
-source-bound snapshot provenance or a receipt:
-
-```sh
-(cd packages/tofu-core-rs && cargo build --locked --offline --release --bin tofu-engine)
-PYTHONPATH=$PWD .venv/bin/python3 -m tests.rust_parity_engine.shared_harness \
-  --rust "$PWD/packages/tofu-core-rs/target/release/tofu-engine"
-```
+`engine-wire` exercises the production `tofu-engine parity` process against
+the retained byte-exact engine corpus. `sql-wire` runs the SQL authority
+loopback PostgreSQL wire suite and SQLite maintenance CLI process tests.
+The runner works locally with the host’s permissions and uses the existing
+Cargo registry cache. Process recovery remains covered by `make test-chaos`.
+Keep the earlier Python and remote receipts as historical evidence.
 
 ## Historical remote design (superseded 2026-11-27)
 

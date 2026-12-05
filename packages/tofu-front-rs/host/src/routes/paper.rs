@@ -2013,7 +2013,7 @@ async fn handle_note_delete(
 
 // ── Wave 4 Paper Review Venues, Podcast, Caches & Prune ───────────────
 
-fn is_safe_hash_dir(phash: &str) -> bool {
+pub(super) fn is_safe_hash_dir(phash: &str) -> bool {
     (8..=64).contains(&phash.len())
         && phash
             .bytes()
@@ -2129,7 +2129,7 @@ async fn handle_podcast_script(
     ))
 }
 
-fn podcast_default_voice(routes: &NativeRoutes) -> String {
+pub(super) fn podcast_default_voice(routes: &NativeRoutes) -> String {
     std::fs::read_to_string(routes.config_dir().join("tts.json"))
         .ok()
         .and_then(|body| serde_json::from_str::<Value>(&body).ok())
@@ -2143,7 +2143,7 @@ fn podcast_default_voice(routes: &NativeRoutes) -> String {
         .unwrap_or_else(|| "alloy".to_owned())
 }
 
-fn valid_podcast_variant(mode: &str, lang: &str) -> bool {
+pub(super) fn valid_podcast_variant(mode: &str, lang: &str) -> bool {
     matches!(mode, "short" | "full") && matches!(lang, "en" | "zh")
 }
 
@@ -2172,7 +2172,7 @@ fn podcast_audio_file(
     (file.starts_with(&root) && file.is_file()).then_some(file)
 }
 
-fn cached_podcast_view(
+pub(super) fn cached_podcast_view(
     routes: &NativeRoutes,
     owner_id: i64,
     paper_hash: &str,
@@ -2550,7 +2550,7 @@ fn append_cached_report_section(report: &mut String, section: &str) {
     }
 }
 
-fn cached_report_images(routes: &NativeRoutes, phash: &str) -> Vec<Value> {
+pub(super) fn cached_report_images(routes: &NativeRoutes, phash: &str) -> Vec<Value> {
     let Some((directory, images)) = cached_report_image_manifest(routes, phash) else {
         return Vec::new();
     };
@@ -2831,7 +2831,7 @@ async fn handle_podcast_status(
     ))
 }
 
-async fn podcast_tts_models(
+pub(super) async fn podcast_tts_models(
     routes: &NativeRoutes,
     owner_id: i64,
     tenant: &str,
@@ -6227,10 +6227,6 @@ async fn handle_podcast_lookup(
             request_id,
         ));
     }
-    if routes.has_recent_paper_podcast_start() {
-        return None;
-    }
-
     let voice = parsed
         .get("voice")
         .and_then(Value::as_str)
@@ -6238,6 +6234,11 @@ async fn handle_podcast_lookup(
         .filter(|voice| !voice.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| podcast_default_voice(routes));
+    if let Some(task) = crate::routes::paper_pipeline::podcast::find_live(
+        owner_id, &crate::routes::tenant_id_str(principal), &phash, mode, lang, &voice,
+    ) {
+        return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
+    }
     let raw = match routes
         .query(
             "paper.podcast.get",

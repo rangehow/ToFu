@@ -202,14 +202,15 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     }
     let directory = tempfile::tempdir().unwrap();
     let key = EntityKey::new(7, 11, "record", b"reopen-live").unwrap();
-    let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let data_dir = directory.path().join("authority");
+    let mut database = AuthorityDatabase::initialize(&data_dir).unwrap();
     let mut transaction = database.begin(7, 11).unwrap();
     database
         .entity_put(&mut transaction, key.clone(), b"reopen-value".to_vec())
         .unwrap();
     database.commit(transaction).unwrap();
     drop(database);
-    let mut engine = Engine::open(directory.path()).unwrap();
+    let mut engine = Engine::open(&data_dir).unwrap();
     let payload = vec![0x51; 1536 * 1024];
     let id = engine
         .commit_transaction(b"reopen-payload", &[&payload])
@@ -220,7 +221,7 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     for _ in 0..3 {
         let mut child = Command::new(common::native_binary())
             .args(["serve", "--data-dir"])
-            .arg(directory.path())
+            .arg(&data_dir)
             .args(["--owner-id", "11", "--tenant-id", "7"])
             .env(
                 "TOFU_STORAGE_TOKEN",
@@ -250,7 +251,7 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        let database = AuthorityDatabase::open(directory.path()).unwrap();
+        let database = AuthorityDatabase::open(&data_dir).unwrap();
         let mut read = database.begin(7, 11).unwrap();
         assert_eq!(
             database.entity_get(&mut read, &key).unwrap(),
@@ -258,14 +259,14 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
         );
         drop(read);
         drop(database);
-        let engine = Engine::open(directory.path()).unwrap();
+        let engine = Engine::open(&data_dir).unwrap();
         assert_eq!(engine.read_block(id).unwrap(), payload);
         // Either the adoption driver or idle maintenance can publish the
         // pack. Certify durable adoption and no subsequent file growth,
         // independently of which worker won the scheduling race.
         assert!(engine.payload_segment_count() > 0);
         drop(engine);
-        let after = files(directory.path());
+        let after = files(&data_dir);
         let wal: BTreeMap<_, _> = after
             .iter()
             .filter(|(p, _)| p.extension().is_some_and(|e| e == "wal"))
@@ -289,8 +290,9 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
 #[test]
 fn serve_publishes_no_secret_and_exits_when_parent_pipe_closes() {
     let directory = tempfile::tempdir().unwrap();
-    AuthorityDatabase::initialize(directory.path()).unwrap();
-    let authority_uuid = tofu_db::engine::Engine::open(directory.path())
+    let data_dir = directory.path().join("authority");
+    AuthorityDatabase::initialize(&data_dir).unwrap();
+    let authority_uuid = tofu_db::engine::Engine::open(&data_dir)
         .unwrap()
         .state()
         .authority_uuid
@@ -299,7 +301,7 @@ fn serve_publishes_no_secret_and_exits_when_parent_pipe_closes() {
     let mut child = Command::new(common::native_binary())
         .arg("serve")
         .arg("--data-dir")
-        .arg(directory.path())
+        .arg(&data_dir)
         .arg("--owner-id")
         .arg("11")
         .arg("--tenant-id")
@@ -472,7 +474,8 @@ fn explicit_activity_index_backfill_is_bounded_and_idempotent() {
 #[test]
 fn serve_starts_bounded_mount_maintenance_only_after_readiness() {
     let directory = tempfile::tempdir().unwrap();
-    let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
+    let data_dir = directory.path().join("authority");
+    let mut authority = AuthorityDatabase::initialize(&data_dir).unwrap();
     let key =
         |index: u16| EntityKey::new(7, 11, "daemon_maintenance", &index.to_be_bytes()).unwrap();
     let mut seed = authority.begin(7, 11).unwrap();
@@ -503,7 +506,7 @@ fn serve_starts_bounded_mount_maintenance_only_after_readiness() {
     let mut child = Command::new(common::native_binary())
         .arg("serve")
         .arg("--data-dir")
-        .arg(directory.path())
+        .arg(&data_dir)
         .arg("--owner-id")
         .arg("11")
         .arg("--tenant-id")
@@ -537,7 +540,7 @@ fn serve_starts_bounded_mount_maintenance_only_after_readiness() {
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let authority = AuthorityDatabase::open(directory.path()).unwrap();
+    let authority = AuthorityDatabase::open(&data_dir).unwrap();
     let mut maintenance = authority.begin(7, 11).unwrap();
     assert!(authority
         .consolidate_one_entity_range_mount(&mut maintenance)

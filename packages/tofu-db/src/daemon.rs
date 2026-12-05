@@ -1688,11 +1688,12 @@ mod tests {
     #[test]
     fn supervised_serve_opens_existing_authority_and_emits_bounded_readiness() {
         let directory = tempfile::tempdir().unwrap();
-        let authority_uuid = AuthorityDatabase::initialize(directory.path())
+        let data_dir = directory.path().join("authority");
+        let authority_uuid = AuthorityDatabase::initialize(&data_dir)
             .unwrap()
             .authority_uuid();
         let mut secret = [b'y'; 32];
-        let config = DaemonConfig::new(directory.path(), 11, Some(7), &mut secret).unwrap();
+        let config = DaemonConfig::new(&data_dir, 11, Some(7), &mut secret).unwrap();
         let mut readiness = Vec::new();
         let metrics =
             serve_supervised(config, io::Cursor::new(Vec::new()), &mut readiness).unwrap();

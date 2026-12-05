@@ -54,7 +54,7 @@ fn install_signal_pipe(server: Arc<Server>) {
 }
 
 fn print_usage() {
-    eprintln!("usage: tofu manager [--source-root PATH]\n       tofu manager probe-library PATH");
+    eprintln!("usage: tofu manager [--source-root PATH] [--stop-source-on-exit]\n       tofu manager probe-library PATH");
 }
 
 /// Run `tofu manager` in-process.
@@ -101,10 +101,14 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     };
 
     let mut source_root: Option<PathBuf> = None;
+    let mut stop_source_on_exit = false;
     let mut index = 0;
     while index < flag_args.len() {
         let arg = flag_args[index].as_str();
-        if arg == "--source-root" {
+        if arg == "--stop-source-on-exit" {
+            stop_source_on_exit = true;
+            index += 1;
+        } else if arg == "--source-root" {
             let Some(value) = flag_args.get(index + 1) else {
                 print_usage();
                 return 2;
@@ -164,6 +168,14 @@ pub fn run(full_args: &[String], sub_args: &[String]) -> i32 {
     let signal = server.shutdown_signal.load(Ordering::SeqCst);
     if signal != 0 {
         slog!(Info, "Received signal {signal} — shutting down supervisor.");
+        if stop_source_on_exit {
+            if let Err(error) = server.stop_source_on_exit() {
+                slog!(Error, "Source project shutdown failed: {error}");
+                return 1;
+            }
+            slog!(Info, "Supervisor and source project stopped.");
+            return 0;
+        }
     }
     slog!(Info, "Supervisor stopped.");
 

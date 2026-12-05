@@ -1,445 +1,44 @@
 # Tofu — Install Guide
 
-> The `install.sh` bootstrap depends on retired Python files and cannot install
-> the current Rust checkout. Use the [Docker Compose setup](#docker) for a
-> source checkout. The shell installer refuses an existing Rust checkout before
-> creating logs, acquiring an install lock, or writing a result receipt. The
-> shell installer instructions below describe older releases.
-
-`bash Install.sh` forwards to the canonical `install.sh`, including all flags.
-The same installer supports manual terminals, piped one-command installs, and
-unattended agents. A provider key is not required to install or start the app;
-configure one later in **Settings → Providers**.
+The source installer builds the locked Rust application on the current machine.
+It uses the existing Tofu manager for storage, worker and server lifecycle.
+Install Git, make, a C compiler, Rust, Node 22 or newer and npm before starting.
+The frontend build uses a local Chromium or the supported Playwright cache.
 
 ```bash
-# Existing checkout: preserve local code, install, launch, verify, return.
 bash install.sh --no-update
-
-# Agent/CI: no prompts; a new private JSON receipt instead of log parsing.
-bash install.sh --non-interactive --no-update --result-json /tmp/tofu-install-result.json
-
-# Prepare an environment without launching an application worker.
-bash install.sh --non-interactive --no-update --no-launch
+bash install.sh --no-update --no-launch
+bash install.sh --no-update --result-json "$TMPDIR/tofu-install-result.json"
 ```
 
-For a new machine, use the one-command Linux/macOS install in the README.
-`--dir` explicitly selects the target; otherwise the current directory, then
-the installer script's directory, is used when it is a Tofu checkout, and
-`~/tofu` otherwise. A Tofu checkout contains `server.py`, `requirements.txt`
-and `lib/tasks_pkg/`. An explicit `--dir` that is neither empty nor a Tofu
-checkout is refused before anything is written there. No shell activation is
-needed.
-Problem: `server.py` and `requirements.txt` alone also describe ordinary
-Python projects. Run from one of them, `curl ... | bash` adopted it as an
-existing installation: it wrote `logs/` and `.tofu-envs/` into the project and
-could run `git pull --ff-only` in it. Decision: one checkout predicate adds
-`lib/tasks_pkg/`, the task-execution package present in every tagged release
-since v0.6.0 and in both export tiers; it gates the working-directory and
-script-directory defaults, the log location and the existing-installation
-branch. Alternatives: requiring files that only newer releases ship
-(`serverctl.py` and `bootstrap.py` are exec shims to `tofu ctl` / `tofu bootstrap`; `bootstrap_pkg/`) or a new marker file would refuse older
-checkouts that a rerun must still upgrade; matching the Git remote fails for
-exports, forks and archives; a confirmation prompt is unavailable to piped and
-unattended installs.
+The installer uses the current Tofu checkout, the script’s checkout, or
+`~/tofu` in that order. Use `--dir` for an explicit checkout or empty
+destination. `--no-update` keeps the current Git revision and local edits.
+Cargo and npm resolve from their lockfiles. Offline installation requires their
+cached dependencies and a browser executable.
 
-From a coding agent's chat (Codex, Claude Code, OpenCode, ...), paste the
-README's one-line agent prompt. The agent fetches
-[AGENT_INSTALL.md](AGENT_INSTALL.md) verbatim and follows it: that reference
-procedure starts this installer detached from the agent's command, always with
-an explicit `--dir`, `--non-interactive` and a new `--result-json`, then polls
-the receipt and reports the URL. Problem: a pasted install must survive
-harnesses that stop a foreground command after a few minutes, and its target
-must not depend on the directory the agent happens to work in.
-Decision: the installer and its receipt keep all install policy; the guide only
-sequences and interprets them, and `tests/installer/test_install_unattended.py`
-executes its launch commands against the shipped installer. Alternatives: a
-prompt that runs `curl ... | bash` in the foreground dies at the harness
-timeout; per-harness plugins or slash commands
-need one integration per harness and would duplicate the installer contract.
+`--port` explicitly updates the application port. An existing ready application
+is verified on rerun. The lifecycle manager rejects a requested port change
+while the application is running. `--api-key-file` reads a single provider key
+into the private `.env` file. You can add a key later from **Settings → Providers**.
+Set `TOFU_CHROMIUM` to a local executable when Chromium is outside PATH.
 
-Problem: native wheel tags and versions can claim compatibility even when the actual library cannot load. Decision: installation (including `--no-launch`) and both pip/conda bootstrap repair verify the shipped JavaScript WASM reactor plus a synthetic host-tool round trip before reporting success. On Linux glibc loader failure, installer admission automatically builds the exact pinned Wasmtime C API against the host, using checksum-pinned upstream source and its locked Cargo dependencies. The complete Python binding and reactor are tested in staging before atomic native-library replacement; a failed final probe or cancellation restores the original library. Alternative: blind reinstall repeats the incompatible artifact; downgrading changes runtime semantics; replacing system glibc affects unrelated applications.
+`make build-native` builds the CLI, manager, server, worker, storage authorities,
+MCP host and frontend build tool. `tofu install source` validates the frontend
+with the lifecycle preflight and prepares the selected storage layout. A fresh
+TofuDB authority is initialized through its own binary. SQLite and externally
+configured storage retain their declared authority. The installer reuses
+`tofu ctl start` and the runtime healthcheck to verify launch.
+The runtime check verifies the public index or the sign-in page for a private
+workspace.
 
-With the application interpreter, `python -m bootstrap_pkg.runtime_checks` and `tofu healthcheck --runtime` remain read-only drift diagnostics. `python -m bootstrap_pkg.runtime_checks --repair` explicitly enables installer admission/repair. Repair requires Rust >=1.96 and a host C compiler; missing CMake is provisioned privately as a temporary build dependency. Missing prerequisites, checksum failures or unsuccessful execution fail installation and preserve the selected environment; the installer never publishes an unverified candidate. No compilation or download occurs inside a programmatic tool call. Repair downloads are bounded to 64 MiB/120 seconds, extraction to 256 MiB, and the build to 30 minutes with process-tree teardown. Build jobs default from the canonical CPU/memory probe (one job per available GiB, bounded by effective CPUs); explicit `CARGO_BUILD_JOBS` remains honored, with toolchain overrides read from project `.env` and process environment taking precedence. Build files, private CMake and staged bindings are reclaimed on every settled exit; no persistent build cache is added. Measured on a glibc 2.17 host with 63 derived jobs: repair completed in 113 seconds, with largest child peak RSS 1.92 GiB; the reactor and host-tool round trip passed.
+`--no-launch` prepares the source, frontend and storage without starting a
+manager or application. A completion receipt reports `installed`, `ready` or
+`failed` for an explicitly provided new path. Its `url` is present only for a
+verified service. The build and runtime log lives under `logs/install-native.*`.
 
-## Pre-configuring the install (Linux / macOS)
-
-Windows users: just run the `.exe` from the release page — no flags.
-The sections below apply only to the Linux/macOS `install.sh`.
-
-`install.sh` accepts the flags below. They write to `.env` and start
-the server when finished.
-
-Run `bash install.sh --help` to see the complete, current flag list. Help and
-argument validation run before cloning, downloading, creating an environment,
-or writing an install log. Unknown flags and missing/invalid values exit with
-code 2 instead of being ignored. API-key values are always redacted from the
-diagnostic option summary. The safest interactive path is to omit a key and add
-it later in **Settings → Providers**. For unattended installs, use a
-permission-restricted single-line secret file; putting a key directly in a
-command exposes it to shell history and process listings.
-
-On a rerun, an existing valid `.env` port is preserved unless `--port` is
-explicitly supplied. This prevents a routine dependency refresh from silently
-moving a live installation back to port `15000`.
-
-Every runtime surface uses the same deliberately small `.env` syntax:
-`NAME=value`, optional surrounding single or double quotes, and full-line
-comments beginning with `#`. A `#` inside a value remains data, and explicit
-process environment variables take precedence over the file. This keeps
-startup, bootstrap repair, `serverctl doctor`, and support bundles from
-interpreting one configuration differently.
-
-| Flag | Purpose |
-|---|---|
-| `--dir <path>` | Install directory (default `~/tofu`) |
-| `--env <name>` | Logical conda environment label; selects conda (default `tofu`); each candidate has its own prefix |
-| `--port <n>` | Server port, 1-65535 (default: explicit `PORT` environment value, then `15000`) |
-| `--api-key-file <path>` | Read one LLM API key from a local secret file (recommended for unattended installs) |
-| `--api-key <key>` | Legacy compatibility only; the value is visible in argv/history |
-| `--no-launch` | Install only; don't start or probe the server |
-| `--non-interactive` / `--yes` | Disable credential prompts; non-TTY input also selects this mode automatically |
-| `--no-update` | Keep existing source unchanged; dependency/artifact downloads are still allowed (not offline mode) |
-| `--result-json <path>` | New file in an existing writable parent; private completion receipt, never overwrite an existing file |
-| `--with-playwright` | Install Chromium and require launch/render verification |
-| `--skip-playwright` | Defer browser-engine installation (default) |
-| `--skip-node` | Legacy no-op (frontend bundles are prebuilt) |
-| `--no-update-conda` | Select conda; don't update installer-owned conda |
-| `--reset-env` | Build a fresh candidate (selected env is preserved; ownership-gated) |
-| `--use-conda` | Force the legacy conda path, skipping the default uv fast path |
-| `--min-conda <n>` | Minimum existing conda major version (default `24`) |
-| `--force-sibling-conda` | Select conda and use a private sibling Miniforge |
-| `--with-docling` | Select conda and install PDF parsing (~2 GB) |
-| `--python <version>` | Python version (default `3.12`) |
-
-Example:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \
-  | bash -s -- --api-key-file ~/.config/tofu/llm-api-key --port 8080
-```
-
-`--api-key <value>` remains accepted for compatibility, but prints a warning
-because the value is visible in argv/history. The installer refuses empty,
-multi-line, oversized, unreadable, conflicting, or non-round-trippable key
-inputs before it creates files or downloads anything. A single key cannot have
-leading/trailing whitespace or quotes, or contain the comma reserved by
-`LLM_API_KEYS` as its multi-key delimiter. The resulting `.env` is forced to
-mode `0600` after every update.
-
-### Reruns and agent result contract
-
-An install rerun preserves the selected backend, local source edits, unspecified
-provider settings, and the configured port. Clean source checkouts update only
-by fast-forward; `--no-update` skips that step. Matching frontend artifacts are
-reused without a download or Node. When a source checkout has local Vite build
-dependencies, stale frontend assets are prepared through `tofu ctl
-prepare-frontend --parts frontend` before environment publication; a failed
-source build preserves the selected environment and published frontend rather
-than downloading a release graph from another source revision. Release trees
-without a local builder retain the verified archive path. `--port` overrides an inherited `PORT` for
-both configuration and child startup. No occupied port is silently changed and
-no unrelated listener is killed. A healthy worker identified by the existing
-lifecycle manager is verified, not restarted, when it provably runs this
-checkout's code: its `processStartedAt` (`tofu ctl status --json`) is at
-least one second after HEAD last moved (the newest HEAD reflog entry, which has
-whole-second resolution). A worker keeps the code it imported at boot, so after
-`git pull` or the installer's own fast-forward an older worker is stale. An
-unavailable start time or reflog entry (no `.git`, no `/proc`) also counts as
-stale; uncommitted edits do not move HEAD and are not detected. For a stale
-worker an interactive rerun runs `tofu ctl restart`, which asks for
-confirmation, then verifies the restarted worker. A non-interactive rerun
-(`--non-interactive` or non-TTY stdin) leaves the worker untouched; it, a
-declined restart (exit 3) and a restart that reports no ready worker end, after
-runtime verification passes, with a warning, the exact restart command and
-`restart-required` instead of `ready`. If no healthy worker remains,
-verification fails as for any launch.
-Problem: rerunning the installer after an update reported `ready` while the
-old worker kept serving the old code. Decision: compare the worker start with
-the last HEAD move and restart only through the human-approved lifecycle owner.
-Alternatives rejected: always restarting interrupts live work when nothing
-changed; scanning source mtimes is slow on large checkouts and flags unrelated
-generated or uncommitted writes; `TOFU_AUTO_RESTART` is a separate, default-off
-policy.
-
-The JSON receipt has `schema: 1`, `exit_code`, `status` (`installed`, `ready`, `restart-required`, `failed`), `phase`, `install_dir`, `python`, `url`, `log`, and `duration_seconds`. Only a verified live launch earns `ready`; `--no-launch` earns `installed` with no URL. `restart-required` exits 0: installation and runtime verification passed, but the verified worker at `url` may predate this checkout's code until `tofu ctl restart` runs. Runtime failure remains nonzero with `failed`. Receipts contain no provider credentials, but do contain local paths. They require a working Python at exit. Help/usage errors are side-effect-free and do not produce a receipt.
-Use a unique result path per invocation.
-
-Install-directory and selected conda-environment locks reject concurrent
-writers. Normal completion, errors, and catchable termination release the
-locks. A hard-killed installer can leave an empty lock directory: first verify
-no installer is running, then remove only the exact path reported by the next
-invocation. The installer never guesses ownership by deleting another lock.
-Reusing an existing environment records its interpreter binding, not new
-ownership. Conda markers distinguish base ownership from environment ownership;
-only matching legacy ownership markers or installer-created environments can be
-explicitly reset.
-
-### Bounded automatic recovery
-
-| Failure | Behavior |
-|---|---|
-| Transient connection reset / temporary network failure / HTTP 429 or gateway error in a bounded install step | Retry once, reusing package caches |
-| Certificate, permission, disk-full, or unsatisfiable package error | Do not blindly retry that command or disable TLS; report diagnostics |
-| Unsupported wheel ABI or failed uv import/PDF smoke | Fall back to conda |
-| Required Chromium cannot launch/render on uv | Try conda's rootless shared libraries; explicit `--skip-playwright` opts out |
-| Existing frontend missing/corrupt/stale | Download versioned archive + checksum, stage and validate before replacement. Trees published by `export.py` (internal and open) already carry a `static/vite` graph built from their own exported sources and validated against the same authoring inputs, so they skip this download entirely |
-| Archive checksum, path traversal, link, size, or graph validation failure | Fail without deleting the previous frontend |
-| Failed conda solve | Bounded repair; whole-env recreation only for an environment created/reset in this run, never erase an existing env merely because a download failed |
-| Invalid path, symlinked `.env`/uv env, unowned reset, or unrelated occupied port | Stop with an actionable message; preserve user data |
-
-`bootstrap_pkg/process.py` owns portable deadlines after Python is available: wheel/main conda install 900 seconds, pip/browser repair 300 seconds, frontend download 240 seconds. Bootstrap conda repair has a 600-second deadline. `python -` heredoc programs (wheelhouse preparation) are the only children that receive stdin: `process.py --stdin-program` forwards exactly the heredoc bytes, reused for its single network retry; every other command keeps `/dev/null`, so a `curl | bash` installer body can never be consumed by a child. The uv bootstrap pins `UV_INSTALL_DIR` to the directory it then puts on `PATH` (the astral installer otherwise follows `XDG_BIN_HOME`/`XDG_DATA_HOME`), and the Miniforge fallback keeps the installer's canonical `.sh` name because Miniforge refuses any other `$0`. Each subprocess retains a 64 KiB diagnostic tail and forwards at most 2 MiB; overlong lines and recognizable URL credentials are redacted/omitted. Bootstrap repair only accepts bounded package specifications for declared dependencies or its fixed mypyc repair mapping; it cannot inject pip flags, URLs, or local paths. It targets the current interpreter's conda prefix and never updates shared base/solver settings or preemptively uninstalls its entire dependency stack. Before Python/`timeout` exists, the installer uses Bash-owned process groups with a finite watchdog for downloads/bootstrap commands (including on macOS). No package-manager command inherits stdin. The standalone Python-facade script (`scripts/install_on_server.sh`, not the web-app installer) also runs without prompts: pip has a 900-second deadline, optional Chromium 300 seconds; verification ignores cwd and `PYTHONPATH` so it checks the target Python's installed package instead of a local checkout.
-
-The install-time storage check writes/reads/deletes through the selected
-authority in a disposable directory on the project volume, never the user's
-active database. The post-launch runtime probe separately verifies the real
-application's readiness/storage boundary.
-
-The bootstrap repair page is a **local-only** control plane, bound to
-`127.0.0.1` even when the application uses a public bind. It requires a matching
-Host and same-origin POST; do not publish it through a reverse proxy. For a
-remote machine use an SSH tunnel with a matching local port, or preconfigure
-`.env`. Requests are limited to 16 KiB, control values reject newline/NUL
-injection, and configuration replacement is atomic with mode `0600`. The page
-has at most 12 request handlers and 8 SSE subscribers; replay retains at most
-200 events / 256 KiB with 16 KiB per event. Active SSE connections do not block
-configuration saves or shutdown. Foreground server diagnostics retain only a
-64 Ki-character stderr tail, not the full lifetime of the service.
-
-## What the installer actually does
-
-The installer is `install.sh`. It has two backends and picks the fast one
-automatically:
-
-### Fast path (default): uv
-
-On a reasonably modern Linux host (glibc ≥ 2.28) or macOS, the installer
-uses [uv](https://github.com/astral-sh/uv):
-
-1. Ensures a `uv` binary (installs it from astral.sh if missing).
-2. Creates a fresh candidate virtualenv under `.tofu-envs/` from uv's own managed
-   CPython (Python 3.12) — no system/conda interpreter needed.
-3. Reuses a verified wheel cache or release bundle. When neither matches,
-   uv resolves once and pip acquires/builds the artifacts in staging. Installation
-   consumes an exact hashed local lock with no index access.
-4. Runs an import smoke-test (`lxml`, `fitz`/PyMuPDF, `PIL`/Pillow,
-   `cryptography`, …), then `scripts/verify_pdf_stack.py` checks the exact
-   PyMuPDF trio and performs a real Markdown extraction. **If either check
-   fails — e.g. an old glibc with no
-   compatible wheel — it falls back cleanly to the conda path.**
-5. With `--with-playwright`, installs and verifies Playwright Chromium;
-   the default defers its download until browser automation is needed.
-6. Writes `.tofu_env.json` (`backend: uv`) so `python server.py` re-execs
-   into the venv even from an unactivated shell.
-7. Provisions the search + text CLI set — ripgrep (`rg`), `fd`, `sd`,
-   `goawk` and `miller` — into the env's `bin/`, which the server
-   prepends to `PATH` on every boot. These are pinned, self-contained
-   release binaries (musl/Rust/Go; no glibc floor). `rg` and `fd` are
-   required product dependencies, not speedups: `search_files`,
-   `find_files` and the run_command guidance resolve them by name, so an
-   install that cannot provision either one stops with the mirror
-   override (`TOFU_GH_RELEASE_BASE`) and OS-package remedies instead of
-   silently degrading every search. `sd`/`goawk`/`miller` are part of
-   every install too; hosts with no reachable source keep GNU `sed`/`awk`
-   as their documented fallback.
-
-### Fallback path: conda
-
-The installer switches to conda automatically when `--use-conda` was passed,
-the host glibc is < 2.28 (PyMuPDF/Pillow ship no compatible wheel for it), or
-the uv import smoke-test failed.
-The conda path:
-
-1. Locates conda, or installs a private Miniforge as a project sibling.
-2. Creates a `tofu` conda env (Python 3.12).
-3. Installs binary/system-sensitive dependencies from conda-forge. A small
-   pip-only group is then installed into that exact env; the rich PDF trio is
-   exact-pinned and installed together with dependency resolution. This avoids
-   the `GLIBC_2.25 not found` trap for packages such as `lxml` while preventing
-   a conda PyMuPDF + unrelated PyMuPDF4LLM split-brain.
-4. Installs `ripgrep` and `fd-find` (required search tools) plus Chromium
-   shared libs from conda-forge — no `sudo`, no system packages.
-5. With `--with-playwright`, installs the Playwright Chromium binary.
-6. Writes `.tofu_env.json` so `python server.py` re-execs into the right
-   interpreter even from an unactivated shell.
-7. Installs `sd`, `goawk` and `miller` from conda-forge (falling back to
-   pinned static binaries when a feedstock is unavailable) — the same
-   required search + text set as the fast path's step 7.
-
-Both paths then configure `.env`, start the server through the project-local
-lifecycle manager, and wait for readiness. The installer runs the live runtime
-probe in the foreground and then returns; the server stays managed in the
-background. There is no terminal process to keep open and no need to press
-Ctrl+C. The completion message prints the exact URL plus status, stop, and
-restart commands. With `--with-playwright`, installation also requires Chromium to launch
-and render text. Deferred browser features remain unavailable until installed. Any required runtime validation
-failure leaves its evidence and the managed process available for diagnosis,
-but makes the installer exit non-zero instead of reporting success.
-
-Browser downloads live in `.tofu-install-cache/ms-playwright` outside the Python
-environment. The shared `chromium_env.ensure_chromium_env` restores this path
-when that cache exists, so independent server/bootstrap starts use the same
-browsers as the installer. Explicit `PLAYWRIGHT_BROWSERS_PATH` values, including
-`0`, take precedence; without the install cache, Playwright keeps its default.
-Problem: installer shell exports disappeared on later starts. Decision: restore
-the existing install cache at the shared launch boundary. Alternative rejected:
-redownloading into a second default cache hides the path mismatch.
-
-Problem: setup diagnostics imported application logging, loading optional
-application/plugin dependencies before bootstrap had installed them. Decision:
-both importing and invoking `chromium_env` stay stdlib-only; its named logger
-inherits the same application handlers once configured. Alternative rejected:
-catching a failed application import still attempts initialization and hides
-partial side effects. A subprocess specification checks dependency-free setup
-and the emitted diagnostic together.
-
-Font discovery is separate from browser launch. `chromium_env` retains system
-Fontconfig when it covers Chinese; when it does not, it selects an installed
-environment configuration with demonstrated CJK coverage. Explicit operator
-`FONTCONFIG_FILE` and `FONTCONFIG_PATH` selections are preserved. The conda
-browser dependencies include `font-ttf-noto-cjk`; the Docker worker installs
-`fonts-noto-cjk`. The uv path verifies a Chinese glyph against an unassigned
-codepoint and uses the established conda fallback when browser dependencies or
-CJK coverage are unavailable. Latin launch/render checks alone cannot detect
-missing-glyph boxes.
-
-Stopping or restarting a live worker is intentionally different from read-only
-status/diagnostic commands: an interactive terminal asks for confirmation, and
-a non-interactive caller must consume a one-time `shutdown`/`restart` approval
-made by a human in the Tofu UI. If no worker is live, `stop` remains idempotent
-and needs no approval.
-
-To audit or repair PDF parsing after an environment change, run
-`python scripts/verify_pdf_stack.py`. A healthy result reports all three pinned
-versions and `Markdown smoke passed`; the command exits non-zero otherwise.
-
-### tofu-db engine (both paths)
-
-The installer first checks a release archive and its SHA-256 sidecar through
-`scripts/install_tofudb_prebuilt.py`, then deploys the candidate through
-`scripts/deploy_tofudb_engine.py` with host smoke verification and an atomic
-backup. Linux daemon archives use musl-static binaries. If no compatible
-artifact is available, a local Rust toolchain can build it within 900 seconds.
-`--no-tofudb` skips the optional engine installation;
-`TOFU_TOFUDB_NO_DOWNLOAD=1` permits only the local build. Installation preserves
-an existing storage backend; an unavailable accelerant never authorizes a switch.
-Maintainers produce archives with `scripts/build_tofudb_prebuilt.py`.
-
-### Carried capabilities and credentials (internal exports)
-
-Owner decision 2026-11-01: an internal export must work **out of the box** —
-a colleague must not have to re-add MCP servers, skills or API keys, and must
-not need any special export flag. Owner decision 2026-11-04 narrows the MCP
-part to the shared internal servers (below). `export.py --mode internal` and
-`export.py --handoff` therefore carry, by default:
-
-| Carried | From | Lands at |
-|---|---|---|
-| Live provider authority + current API keys | the running app's model-routing v2 store, via the audited loopback reveal endpoint | `data/config/carried_model_routing.json`, imported once at the destination's first boot |
-| MCP registrations served by a bundled internal MCP repo (command `hope-mcp`, `xuecheng-mcp` or `llm-mcp`), per-person login ids stripped | the live owner store `mcp_servers/<uid>.json` | `data/config/mcp_servers.json` (migrated into the destination owner store) |
-| Credential vault + its key | `data/config/` | same paths, mode 0600 |
-| All installed skill packages, vendored engines included | `.tofu/skills`, `data/skills` | same paths |
-| Shareable platform config | `features.json`, `pricing.json`, `private_hosts.json`, `site_packs/` | same paths |
-| Meituan-tagged platform lessons | `data/memories`, `.tofu/memories` | same paths |
-| Internal MCP sources | sibling repos, `tools/github-batch-mcp` | `vendor/` |
-
-Deliberately NOT carried, each for a functional reason rather than a secrecy
-one: per-person SSO/MIS identity (the destination's own session supplies it),
-OAuth/SSO sessions whose refresh tokens are single-use (a second copy would
-log the first one out), the Feishu bot binding (two installs would split one
-event stream), per-install keys, machine-bound state and personal history.
-Every other MCP registration stays behind too: third-party and personal
-servers (GitHub, Overleaf, `npx` packages, URL endpoints) authenticate as
-their owner with personal tokens, so a colleague registers them with their own.
-
-**MCP registrations (owner decision 2026-11-04).** Problem: carrying every
-live registration shipped the owner's personal and third-party servers to
-colleagues together with the personal tokens they authenticate with.
-Decision: a registration travels iff its command is the bare launcher of an
-internal MCP repo the export bundles under `vendor/`. The inventory is
-declared once, in `bundles/meituan/mcp_launchers/meituan.json`: every launcher
-whose sources name `vendor/<launcher>` is bundled from the sibling
-`../<launcher>` checkout. The runtime launcher resolution, the export bundler
-and carry filter (`_BUNDLED_INTERNAL_MCP_REPOS` in `export_pkg/_lists.py` is
-derived from it) and `install.sh`'s warm step all read that file, so adding a
-row adds the server everywhere; there is no directory scan. Such a server launches from the bundled source
-on any host and signs in through the destination's own SSO session. Matching
-is exact: a host-pinned path to a bundled launcher does not resolve to
-`vendor/` on another host and stays behind. Alternatives considered: a
-hand-kept allowlist of registration names, rejected because it drifts from
-what is actually bundled; carrying every registration, rejected because it
-ships personal servers and their tokens; rewriting personal launch wrappers
-into `vault:` env references, rejected because the reference still resolves to
-the owner's personal token.
-
-Two packaging rules keep this safe to ship: carried secret material lives only
-under gitignored `data/`/`.tofu/` paths, so the internal release-repo snapshot
-push never commits it; and skill packages keep their vendored `node_modules`
-while their own `.skillignore` (session tickets, identity bindings) is
-honoured.
-
-**Internal snapshot push targets (owner decision 2026-11-06).** Problem:
-Internal releases also need a home outside the corporate Git platform, while
-the Internal tree carries company endpoints and shared configuration that must
-never reach a public repository. Decision: `export.py --mode internal
---handoff DIR --push` snapshot-pushes only onto a configured internal remote
-(`_GIT_REPOS['internal']`) or onto a GitHub repository that the API reports,
-at that moment, as private and owned by the user account the publish
-credential authenticates as. `--git-url` names the target and `--dest` its own
-snapshot repository, so a new target's history starts from the current
-export. `_publish._require_internal_push_target` admits the target before the
-snapshot repository changes and again immediately before `git push`; an Open
-remote is refused before any network access, and URL rewrites
-(`insteadOf`, `pushInsteadOf`, `pushurl`) that would deliver elsewhere are
-refused. Alternatives considered: a hardcoded GitHub URL, rejected as a second
-unverified destination in code; publishing Internal through the Open
-publisher, rejected because one misconfiguration would publish company
-material; trusting a repository name without a visibility check, rejected
-because a repository can be public or change visibility.
-
-`install.sh` additionally provisions the runtime those capabilities need —
-Node ≥22, `@datafe/llm-cli` + `@mtfe/mtsso-auth-official` + `@mtfe/mtskills`,
-and `mt-paas-sandbox-python-sdk` from Meituan's own index — and then reports
-what is ready and what still needs a one-time sign-in.
-
-### Carried skills and MCP registrations (verification)
-
-`install.sh` does not reinstall carried skills or MCP registrations — the
-runtime scans the same relative paths, and personal-mode boot migrates the
-legacy MCP file into the owner store — but it verifies both and reports the
-result, before the installation commit:
-
-```
-▸  Verifying carried skills and MCP registrations
-   ✓  14 skill package(s) carried and discoverable in place
-   ready: hope, llm, xuecheng
-   not launchable here: 12306-train — needs npx/Node, which this installer does not provide
-   ⚠  Some carried MCP registrations cannot launch on this host (see above).
-```
-
-A missing launcher is a warning, not a failure: it names what will not work
-instead of leaving the user to discover it at first use. Public `npx` entries,
-which only a personal copy carries, report as unavailable because release
-installs deliberately carry no Node runtime. Opensource installs have neither
-path and skip the step.
-
-Problem: a carried skill or MCP server can be present but unusable — an
-unresolved Python import, an absent launcher — and the old installer reported a
-clean success that only failed at first use. Decision: verify the carried roots
-and launcher resolvability, warn, never abort. Alternatives: (a) reinstall the
-packages during install, which would duplicate the runtime scanner and invent a
-second install authority; (b) fail the install, which blocks a healthy
-installation over optional capability state.
-
-Carried skill imports resolve against the application interpreter, so their
-Python dependencies follow the normal authority: `pyproject.toml`, projected
-into `requirements.txt` and locked in `uv.lock`. Problem: `paramiko` (imported
-by `codelab-ssh-connect`) existed only in `requirements.txt`, so uv-built
-environments and release wheel constraints omitted it and the projection test
-failed. Decision: declare `paramiko>=3.4` in the `app` extra, which
-`requirements.txt` already projects. Alternatives: dropping it from
-`requirements.txt` breaks the carried skill on internal destinations; a
-separate internal-only extra would need every installer to learn it, while both
-export tiers ship the same `requirements.txt`.
+The source installer can run from a terminal, from a shell pipe or unattended.
+See [AGENT_INSTALL.md](AGENT_INSTALL.md) for detached execution and reporting.
 
 ## Listener and TLS guardrails
 Decision: verified prebuilt artifacts precede bounded source fallback.
@@ -548,168 +147,6 @@ directory.
 
 ---
 
-## Verified Python artifacts and platform coverage
-
-Problem: repeated pip resolution/download/build on each new candidate delays
-installation and allows dependency drift. Decision: release jobs build complete
-wheelhouses from `uv.lock` constraints and certify them in empty environments.
-The installer tries a matching release bundle or verified cache before resolving
-locally. Alternatives: caching inside candidates loses reuse; trusting filenames
-misses corruption; installing into the selected environment loses rollback.
-
-Manifests bind requirement inputs, first-party wheel contents, release/lock
-identity, Python implementation/version and OS/architecture. Every wheel must
-match the target interpreter's accepted tags. Archives reject traversal, links,
-duplicates and undeclared members; lock and wheel hashes are checked before use.
-Cache slots `.tofu-install-cache/wheels/{uv,conda}` keep one complete generation
-per backend; replacement reclaims the previous generation after publication.
-Both uv and the pip-only acquisition path apply an adjacent
-`install-constraints.txt` when supplied by the release builder. Falling back
-to pip must not silently select a different dependency graph.
-Release certification installs that exact hashed lock with uv configuration
-discovery disabled, matching the installer. Problem: reapplying the project's
-unpinned resolver floors during hashed installation rejects an already verified
-wheelhouse. Re-resolving or dropping hash enforcement would weaken admission;
-the lock is the installation authority after resolution has finished.
-Archives are bounded to 1 GiB compressed / 4 GiB unpacked / 2048 members;
-temporary files are reclaimed. Download socket/whole-file deadlines are 10/60
-seconds; resolver/acquisition steps retain 900-second deadlines.
-
-For offline Python dependency installation, set `TOFU_PYTHON_BUNDLE` to the
-release `python-wheels-*.tar.gz` with its adjacent `.sha256`. Explicit mismatches
-fail without network fallback. uv/Python/pip seed artifacts, application/frontend and selected
-browser/native artifacts must also be provisioned for a fully offline install.
-`TOFU_PYTHON_BUNDLE_BASE_URL` selects an HTTPS mirror directory;
-`TOFU_PYTHON_BUNDLE_NO_DOWNLOAD=1` disables release-bundle downloads.
-`TOFU_PYTHON_MIRROR` supplies uv's managed-Python mirror; `TOFU_GH_RELEASE_BASE`
-also supplies frontend, native-engine, Python-bundle and text-tool release URLs.
-
-Desktop jobs build Windows x64, macOS Intel/Apple Silicon and Linux x64/ARM64. Linux frozen bundles are built on Ubuntu 22.04 and retain host loader
-requirements; the source installer keeps its old-glibc conda path. The browser
-UI also works against a reachable Tofu server without a local server install.
-Windows ARM64 native desktop builds and iOS distribution are not certified.
-
-## Offline / mirror / proxy
-
-`install.sh` honours optional environment variables for hosts that cannot
-reach the public download sources directly. Leaving them unset keeps the
-default public behaviour.
-
-| Variable | Effect |
-|---|---|
-| `TOFU_PYPI_INDEX` | Base URL override exported as `PIP_INDEX_URL`, `UV_INDEX_URL`, and `UV_DEFAULT_INDEX` before either backend. Certificate verification is **not** disabled for a mirror; configure your trusted CA with `SSL_CERT_FILE` / `REQUESTS_CA_BUNDLE` as supported by the package manager. URLs are not echoed by the installer. |
-| `TOFU_UV_LOCAL` | Executable pre-placed uv binary; avoids downloading the uv installer when uv is absent from PATH. |
-| `TOFU_FRONTEND_DIST_BASE_URL` | Base URL for the versioned frontend archive and its SHA-256 sidecar; verification remains mandatory. |
-| `TOFU_TOFUDB_PREBUILT_BASE_URL` | Base URL for the versioned tofu-db engine archive and its SHA-256 sidecar; verification remains mandatory and a failure falls back to a source build. Defaults to the release channel, prefixed by `TOFU_GH_RELEASE_BASE` when set. |
-| `TOFU_TOFUDB_NO_DOWNLOAD` | `1` disables the prebuilt engine download entirely and installs only from a local `cargo` build. |
-| `TOFU_PLAYWRIGHT_MIRROR` | Base URL for the Playwright browser download, exported as `PLAYWRIGHT_DOWNLOAD_HOST`. Empty = upstream `cdn.playwright.dev`. |
-| `TOFU_CONDA_MIRROR` | Base URL for conda-forge; the installer expects `<base>/conda-forge/<arch>/repodata.json` to resolve. Applied only when the installer owns its sibling conda, writing `CONDA_BASE/.condarc` (never the user's `~/.condarc`). Empty = no override. |
-| `TOFU_MINIFORGE_LOCAL` | Absolute path to a pre-downloaded `Miniforge3-<platform>-<arch>.sh`. When set and readable, the installer runs it directly and skips all Miniforge download/mirror logic — the offline/air-gapped escape hatch. |
-| `TOFU_MINIFORGE_MIRRORS` | Whitespace-separated Miniforge installer URLs, tried in order before the built-in fallback chain. |
-
-## Troubleshooting
-
-### Start here: one diagnostic ladder
-
-For a bug report or an assistant, one command collects the whole bounded,
-credential-redacted bundle even when the server is offline:
-
-```bash
-tofu ctl support-bundle \
-  --output "tofu-support-$(date +%Y%m%d-%H%M%S).json"
-```
-
-The bundle contains bounded lifecycle and available log evidence. It reads no
-conversation database and contacts only loopback diagnostics. Review it before
-sharing: logs may contain user text or secrets that redaction does not recognize.
-`--no-logs` emits metadata only; output is private (`0600`) and never overwrites.
-
-For interactive troubleshooting, run these in order. All four are read-only:
-
-```bash
-tofu ctl status --json
-tofu ctl doctor --json
-tofu ctl logs -n 200
-python tofu healthcheck --runtime
-```
-
-`status` answers who owns the process and whether it is ready. In JSON,
-`ready` means manager-aligned readiness, while `applicationReachable` says
-whether the identity-checked application actually answers. If the latter is
-true while `ready` is false, `portDrift` and `applicationUrl` identify the
-usable endpoint without hiding the lifecycle fault. `doctor` checks manager,
-lock, port, memory, recovery, and backup state and emits copyable fixes;
-`lifecycleHealthy` is its unambiguous blocking-error result.
-`logs` supplies the recent causal evidence. The runtime healthcheck verifies the
-HTTP endpoint, storage, index page, credentials, and browser engine. This is the
-manual expansion of the support bundle; do not hand-query the database or guess
-which process to kill.
-
-For a conversation ID, run the read-only configured-backend inspector first:
-`python3 debug/inspect_conversation.py <conv_id>` (or the `tofu ctl
-inspect-conversation` facade). Its transcript may contain private user text;
-review before sharing and use `--no-logs` when appropriate.
-
-If startup itself failed, the installer prints these commands automatically.
-Use `tofu ctl start` to retry after correcting the reported cause.
-
-### "GLIBC_2.25 not found" or "GLIBC_2.28 not found" at startup
-
-A pip-installed wheel of `lxml` (or similar) is shadowing the conda-forge
-build. Fix it by re-running the installer:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \
-  | bash -s -- --reset-env
-```
-
-`--reset-env` builds a fresh candidate, preserving the selected environment.
-Every install attempt uses a separate prefix; a failed attempt never grants
-permission to erase a working environment.
-
-### Conda solver hangs forever
-
-Almost always an outdated `conda` you installed yourself. Easiest fix:
-let the installer drop a private Miniforge next to the project, and use
-that instead of touching yours:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \
-  | bash -s -- --force-sibling-conda
-```
-
-Conda-specific options (`--env`, `--min-conda`, `--no-update-conda`,
-`--force-sibling-conda`, and `--with-docling`) select the conda backend
-explicitly; they are never silently ignored by the default uv path.
-
-### A legacy `data/pgdata/` directory is reported
-
-This is preservation, not a startup error. Current Tofu does not own database
-server processes or local PostgreSQL data directories. Keep the directory
-read-only until a matching legacy PostgreSQL toolchain has produced and
-verified an export. The personal service continues on its selected authority
-(TofuDB by default; an existing SQLite authority stays readable); a
-distributed cutover imports the verified export into an external PostgreSQL
-authority.
-
-### Behind a corporate proxy that blocks GitHub releases
-
-See [Offline / mirror / proxy](#offline--mirror--proxy) for the full set of
-mirror variables. In particular, pre-download the Miniforge installer and set
-`TOFU_MINIFORGE_LOCAL=/path/to/Miniforge3-<platform>-<arch>.sh`, or set
-`TOFU_MINIFORGE_MIRRORS` to an ordered list of reachable installer URLs.
-
-### Install log
-
-Every `install.sh` run writes a full transcript (ANSI colours stripped) with
-mode `0600`. Once the source checkout exists, its normal location is
-`<install-dir>/logs/install-YYYYMMDD_HHMMSS-PID.log`. An error before the source
-is cloned may leave the private staging log beside the requested install
-directory; the installer always prints the exact path to copy when filing an
-issue.
-
----
-
 ## Deployment and storage configuration
 
 | Env var | Effect |
@@ -804,6 +241,12 @@ Wait until `docker compose ps` reports the `tofu` service healthy, then open
 <http://localhost:15000>. If it does not become healthy, run
 `docker compose logs --tail=200 tofu` for the startup cause.
 
+The personal Compose image builds the application with `make build-native`.
+Its entrypoint prepares the mounted data layout, then starts TofuDB or the
+configured storage authority, the resident and HTTP through the Rust manager.
+Compose checks application readiness with `/api/ready`. On container shutdown,
+the manager drains and reaps the processes for that project.
+
 Compose publishes port 15000 on host loopback (`127.0.0.1`) by default. Docker
 bridge NAT makes a request from the host browser look non-loopback inside the
 container, so the Compose profile explicitly admits those bridge peers in
@@ -850,51 +293,6 @@ upgrade.
 The Dockerfile has two non-root final targets. `api` excludes the browser and
 database-server toolchains. `worker` adds Playwright/Chromium; Compose targets
 it because the personal `all` process combines serving and worker features.
-
-## Installation transaction and shared containers
-
-Installation stages a fresh candidate interpreter and configuration. Required
-artifact/import/runtime checks must pass before the selected environment pointer
-changes. Publication failure restores the previous configuration and interpreter;
-provider credentials, source edits, storage authority and user data remain intact.
-The candidate must name a distinct environment directory below `.tofu-envs/`
-and an interpreter entry inside that directory. A virtualenv's interpreter may
-symlink to its managed base Python; an unrelated interpreter path is rejected
-before configuration changes. Problem: checking only that an executable exists
-does not establish the candidate's ownership. Decision: verify its containing
-directory independently from the executable's symlink target. Rejecting all
-interpreter symlinks would break ordinary virtualenvs.
-Configuration staging owns its file descriptor until it is closed, even when
-stream creation fails. Unlinking the temporary pathname alone does not release
-that descriptor; the selected configuration stays intact on this failure.
-Use `--no-launch` to prepare without starting a worker; `--no-update` preserves
-source but still permits artifact downloads. Locks reject competing installers.
-While still holding the install lock, completion removes only unpublished
-candidate environments created by that invocation. The selected environment
-and all pre-existing environments remain untouched, including after a launch
-failure. An unreadable selection marker or an unsafe path stops cleanup rather
-than guessing ownership. Problem: every failed attempt previously left another
-full environment on disk. Decision: reclaim invocation-owned staging on settled
-exit; sweeping old environments could remove a running or rollback interpreter.
-Hard kills cannot run cleanup; such leftovers are preserved for explicit review.
-Retention validation with three synthetic 1 MiB failed environments reclaimed
-all 3 MiB while retaining the selected environment; this adds no persistent
-cache or retention setting.
-
-Native artifacts copied between containers still require actual host execution:
-matching wheel tags and versions alone cannot prove loader compatibility. The
-Wasmtime reactor/host-tool and PDF checks run before candidate publication;
-`tofu healthcheck --runtime` verifies launched application readiness separately.
-Supported repair and diagnostic commands are documented above.
-
-Installer diagnostics redact provider and package-index secrets supplied in
-either the parent environment or an explicit child environment, for both live
-output and the retained error tail. A separate child environment must not bypass
-the existing log privacy boundary.
-
-On Linux, bootstrap treats both raw subprocess SIGINT/SIGTERM exits and their
-shell-encoded equivalents as intentional stops. They never enter dependency
-repair or the external-SIGKILL restart path.
 
 ## Desktop clients
 

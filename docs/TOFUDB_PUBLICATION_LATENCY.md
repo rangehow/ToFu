@@ -45,6 +45,14 @@ all-scenario latency/capacity claim follows. Real-provider/browser latency and
 sustained soak remain uncovered. Exact identities, bounds and samples live in
 `tofudb_rotation_publication_latency_20261009.json`.
 
+The real-file history regression waits for the CONTROL sync entry signal or
+publisher exit. It commits the successor before releasing the sync gate, then
+reopens and verifies the acknowledged bytes. The background-pack regressions
+wait for the worker's first round result after it updates its counters. These
+fixtures use operation results so slow preparation and file I/O before the
+CONTROL sync do not consume the time allowed to prove foreground progress
+while that sync is paused.
+
 Verification: 1,654 native tests pass (four explicitly ignored), including the
 new publication I/O error/short-write/lost-sync matrices and real blocked-fsync
 foreground tests; 25 provider-ingress/child-delivery tests pass. The candidate

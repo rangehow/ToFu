@@ -274,7 +274,7 @@ impl BrowserTools {
             read_urls: vec![parent_url.to_owned(), frame_url.to_owned()],
             write_url: write.then(|| frame_url.to_owned()),
         };
-        let result = self.command(device, command, capability, params, access, cancel)?;
+        let mut result = self.command(device, command, capability, params, access, cancel)?;
         if !self.bridge.read_allowed(owner, parent_url)
             || !self.bridge.read_allowed(owner, frame_url)
         {
@@ -312,7 +312,14 @@ impl BrowserTools {
                     "The snapshot did not come from the authorized document.",
                 ));
             }
-            return Ok(redact_json(observed, 60_000));
+            let limit = plan["params"]["maxElements"]
+                .as_u64()
+                .expect("snapshot planner supplies an element limit")
+                as usize;
+            return Ok(tofu_browser::page::snapshot_tool_output(
+                result["value"].take(),
+                limit,
+            ));
         }
         let picked;
         let text = if let Some(rows) = observed["elements"].as_array() {

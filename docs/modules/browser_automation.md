@@ -167,8 +167,14 @@ the current value of editable fields. Refresh the snapshot after navigation
 or a material UI change.
 
 The default snapshot still returns the structured element list for the
-document. Both formats attach the Chrome document identity sampled by the
-same injection as the content. A snapshot of an embedded frame requires its
+document. The Rust browser tools redact the detailed list using the snapshot
+command's element limit and the existing output budget. Generic JSON arrays
+retain their usual bound. The tool reports the number of complete entries
+it returns in `count`. `truncated` includes omissions in the extension
+or at the tool output boundary, and a compact snapshot ends on a complete
+line if the tool's text budget is exhausted. Both formats attach the Chrome
+document identity sampled by the same injection as the content. A snapshot
+of an embedded frame requires its
 explicit frame ID and authorization, with the frame URL in the receipt.
 Confirm the returned format and scope when talking to an older extension.
 The snapshot stays scoped to the selected document to honor that document's

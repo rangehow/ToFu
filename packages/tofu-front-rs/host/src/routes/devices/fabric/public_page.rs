@@ -20,7 +20,7 @@ use tofu_resource_fabric::network::{
     http_service::{self, HttpService},
     public_page::{
         place_public_page_for, public_web_shares, PeerPageRequest, PublicPage, PublicPageReply,
-        PublicWebScope, WebRouteFailure, DELEGATION_FEATURE, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
+        PublicWebScope, DELEGATION_FEATURE, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
     },
     NetworkServiceExport,
 };
@@ -243,11 +243,9 @@ impl NativeRoutes {
             match self.desktop_commands.read_public_page(
                 provider.binding, page, provider.scope, provider.delegated,
             ).await {
-                Some(Ok(reply)) => return Ok(Some(WebReply::Buffered(reply))),
-                Some(Err(WebRouteFailure::ConnectionUnavailable)) => {
-                    failed.insert(provider.node);
-                }
-                None => return Ok(None),
+                Ok(Some(reply)) => return Ok(Some(WebReply::Buffered(reply))),
+                Ok(None) => { failed.insert(provider.node); }
+                Err(_) => return Ok(None),
             }
         }
     }

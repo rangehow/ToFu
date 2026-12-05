@@ -1,6 +1,6 @@
 //! Authenticated, ephemeral paired byte streams. The desktop command
 //! authority offers workspace and public-web streams to the serving node.
-use super::{devices::DesktopCommands, NativeRoutes};
+use super::{devices::{CommandFailure, DesktopCommands}, NativeRoutes};
 use crate::{auth::AuthContext, BoxBody, BoxError};
 use bytes::Bytes;
 use http::{Method, Request, Response, StatusCode};
@@ -71,8 +71,8 @@ impl Drop for Active<'_> {
 }
 
 impl WorkspaceBridge {
-    /// An empty start permits another provider only with an explicit
-    /// DNS/TCP failure receipt. The first stream bytes commit the route.
+    /// An empty start permits another provider after a queue withdrawal or
+    /// explicit DNS/TCP failure receipt. The first stream bytes commit the route.
     pub(in crate::routes) async fn open_web_read(
         self: &Arc<Self>,
         commands: Arc<DesktopCommands>,
@@ -95,7 +95,12 @@ impl WorkspaceBridge {
             bridge.offer(&commands, &link, STREAM_COMMAND, params, Some(writer)).await
         }));
         if reader.fill_buf().await?.is_empty() {
-            let receipt = (&mut completion.0).await.map_err(io::Error::other)??;
+            let receipt = match (&mut completion.0).await.map_err(io::Error::other)? {
+                Ok(receipt) => receipt,
+                Err(error) if error.get_ref().and_then(|cause| cause.downcast_ref::<CommandFailure>())
+                    == Some(&CommandFailure::Undelivered) => return Ok(None),
+                Err(error) => return Err(error),
+            };
             return match serde_json::from_value::<WebRouteFailure>(receipt) {
                 Ok(WebRouteFailure::ConnectionUnavailable) => Ok(None),
                 Err(_) => Err(io::Error::other("The paired node did not start the webpage stream.")),
@@ -263,7 +268,7 @@ impl WorkspaceBridge {
         commands
             .workspace_command(link, command, active.id.clone(), params)
             .await
-            .ok_or_else(unavailable)
+            .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))
     }
 
     fn claim(&self, method: &Method, id: &str, principal: &AuthContext) -> Option<StreamOffer> {

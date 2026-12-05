@@ -1,12 +1,13 @@
 //! Freeze the exact USD offering used by a single direct provider exchange.
 
-use serde_json::{json, Value};
-use tofu_business_domains::billing::core_ops::cost_breakdown_op;
+use serde_json::Value;
 use tofu_core_lib::cost_engine::{
     billable_usage_evidence, normalize_usage, validate_reported_usage_counters,
 };
 use tofu_core_rs::engine::provider_routing::ProviderDialect;
-use tofu_front_host::routes::execution::direct_model_pricing::{hold_micro, usd_rates};
+use tofu_front_host::routes::execution::direct_model_pricing::{
+    direct_request_quote, hold_micro, usd_rates,
+};
 
 pub(crate) struct DirectModelPrice {
     rates: [f64; 4],
@@ -62,33 +63,21 @@ impl DirectModelPrice {
             return None;
         }
         let output = if output == 0 { thinking } else { output };
-        let [input_rate, output_rate, read_rate, write_rate] = self.rates;
-        let usd = |tokens: i64, rate: f64| -> Option<f64> {
-            let price = (tokens as f64 / 1_000_000.0) * rate;
-            (price.is_finite() && price >= 0.0).then_some(price)
-        };
-        let breakdown = cost_breakdown_op(&json!({
-            "model":model,"margin":margin,"cc":{
-                "inputCostUsd":usd(uncached,input_rate)?,
-                "outputCostUsd":usd(output,output_rate)?,
-                "cacheReadCostUsd":usd(read,read_rate)?,
-                "cacheWriteCostUsd":usd(write,write_rate)?,
-                "pricingSnapshot":{
-                    "source":"model_routing_actual_pricing","currency":"USD","unit":"per_million_tokens",
-                    "rates":{"input":input_rate,"output":output_rate,"cache_read":read_rate,"cache_write":write_rate}
-                }
-            }
-        })).ok()?;
-        Some(json!({
-            "model":model,"provider_id":provider,"usage":billable_usage_evidence(usage),
-            "cost_micro":breakdown["micro"],"snapshot":breakdown["snapshot"],
-        }))
+        direct_request_quote(
+            self.rates,
+            model,
+            provider,
+            margin,
+            [uncached, output, read, write],
+            Value::Object(billable_usage_evidence(usage)),
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn exact_offer_prices_cache_tokens_without_charging_them_as_uncached() {

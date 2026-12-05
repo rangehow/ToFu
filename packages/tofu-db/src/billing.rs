@@ -896,11 +896,11 @@ pub(crate) fn apply_model_check_hold(
     t: &mut AuthorityTransaction,
     payer: &ModelCheckPayer,
     claim: &EvaluationClaim,
-    held: i64,
+    terms: &tofu_contracts::direct_model_pricing::DirectModelPriceTerms,
     at_seconds: u64,
 ) -> io::Result<bool> {
     let refused = || err(io::ErrorKind::InvalidData, "Unexpected timer wallet entry");
-    let [reserve, admission] = payer.wallet_entries(claim, held, at_seconds).ok_or_else(refused)?;
+    let [reserve, admission] = payer.wallet_entries(claim, terms, at_seconds).ok_or_else(refused)?;
     let apply = |transaction: &mut AuthorityTransaction, entry| -> io::Result<Value> {
         let entry = serde_json::from_value(entry)?;
         serde_json::from_slice(&wallet_apply_inner(db, transaction, &entry)?).map_err(Into::into)
@@ -1003,7 +1003,7 @@ pub(crate) fn timer_model_transport_hold(
     t: &mut AuthorityTransaction,
     payer: &ModelCheckPayer,
     claim: &EvaluationClaim,
-) -> io::Result<(i64, bool)> {
+) -> io::Result<tofu_contracts::timer_management::ModelTransportHold> {
     let reserve = find_timer_ledger(db, t, &payer.wallet, "reserve", "reserve", &payer.request_id)?;
     let admission = find_timer_ledger(db, t, &payer.wallet, "request_admission", "reserve", &payer.request_id)?;
     payer.transport_hold(claim, &reserve, &admission).ok_or_else(|| {
@@ -1011,22 +1011,24 @@ pub(crate) fn timer_model_transport_hold(
     })
 }
 
-/// The timer transaction has already excluded any possible provider entry.
-pub(crate) fn settle_unstarted_model_check(
+/// Called only inside the timer transaction that verified the provider evidence.
+pub(crate) fn settle_model_check(
     db: &AuthorityDatabase,
     t: &mut AuthorityTransaction,
     payer: &ModelCheckPayer,
-    held: i64,
+    proof: &Value,
     at_seconds: u64,
 ) -> io::Result<()> {
-    let note = payer.zero_invoice(t.owner_user_id(), held).to_string();
+    let invalid = || err(io::ErrorKind::InvalidData, "Timer invoice differs from its ledger evidence");
+    let held = proof["reserved_micro"].as_i64().ok_or_else(invalid)?;
+    let cost = proof["cost_micro"].as_i64().ok_or_else(invalid)?;
     let invoice = WalletApplyRequest {
         user_id: payer.wallet.clone(),
         ref_id: payer.request_id.clone(),
         kind: BILLING_REQUEST_INVOICE_KIND.into(),
         ref_type: "reserve".into(),
         amount_micro: 0,
-        note: note.clone(),
+        note: proof.to_string(),
         ledger_id: format!("{}:invoice", payer.request_id),
         occurred_at: at_seconds,
         allow_negative: true,
@@ -1035,19 +1037,22 @@ pub(crate) fn settle_unstarted_model_check(
         user_id: payer.wallet.clone(),
         ref_id: payer.request_id.clone(),
         reserved_micro: u64::try_from(held).map_err(|_| err(io::ErrorKind::InvalidData, "Invalid timer hold"))?,
-        actual_micro: 0,
-        note: "Timer cancelled before provider entry".into(),
+        actual_micro: u64::try_from(cost).map_err(|_| invalid())?,
+        note: "Timer request invoice".into(),
         release_id: format!("{}:release", payer.request_id),
         debit_id: format!("{}:debit", payer.request_id),
         occurred_at: at_seconds,
     };
     let applied: Value = serde_json::from_slice(&wallet_apply_inner(db, t, &invoice)?)?;
-    if applied["applied"] != true {
-        return Err(err(io::ErrorKind::AlreadyExists, "Timer wallet invoice is already recorded"));
+    let recorded: Value = serde_json::from_str(applied["entry"]["note"].as_str().ok_or_else(invalid)?)?;
+    if &recorded != proof {
+        return Err(invalid());
     }
-    let applied: Value = serde_json::from_slice(&wallet_settle_inner(db, t, &settled)?)?;
-    if applied["applied"] != true {
-        return Err(err(io::ErrorKind::AlreadyExists, "Timer wallet was already settled"));
+    wallet_settle_inner(db, t, &settled)?;
+    let release = find_timer_ledger(db, t, &payer.wallet, "reserve_release", "reserve", &payer.request_id)?;
+    let debit = find_timer_ledger(db, t, &payer.wallet, "debit", "task", &payer.request_id)?;
+    if release["amount_micro"] != held || debit["amount_micro"] != -cost {
+        return Err(invalid());
     }
     Ok(())
 }

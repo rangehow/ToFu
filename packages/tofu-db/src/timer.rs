@@ -1346,16 +1346,16 @@ fn admit_priced_evaluation(
     }
     let catalog = crate::model_routing::get(database, tx, &price.tenant_label)?.ok_or_else(refused)?;
     let catalog = serde_json::from_slice(&catalog)?;
-    let held = price.verified_hold(&catalog, tx.owner_user_id()).ok_or_else(refused)?;
+    let terms = price.verified_terms(&catalog, tx.owner_user_id()).ok_or_else(refused)?;
     if !crate::billing::apply_model_check_hold(
-        database, tx, payer, &admission.worker_claim, held, at_ms / 1000,
+        database, tx, payer, &admission.worker_claim, &terms, at_ms / 1000,
     )? {
         return response(json!({"outcome":"insufficient_funds"}));
     }
     if !crate::worker_job::admit_timer_evaluation(database, tx, timer, admission)? {
         return Err(invalid_data("Timer wallet hold lost its evaluation fence"));
     }
-    response(json!({"outcome":"admitted","held_micro":held}))
+    response(json!({"outcome":"admitted","held_micro":terms.held_micro}))
 }
 
 fn scan_rows_paged(

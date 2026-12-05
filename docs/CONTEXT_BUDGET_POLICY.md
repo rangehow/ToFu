@@ -20,6 +20,11 @@ role working set); historical receipts keep their original values. Manual compac
 reactive recovery, source preservation and complete-summary requirements remain.
 No task-age, token-spend or total-round limit is introduced.
 
+The resident restart tests for SQLite and TofuDB use a model window that
+admits the current tool definitions and forces compaction of settled history.
+A separate pair of tests covers refusal before provider dispatch when the
+tool definitions alone exceed the input ceiling.
+
 **Coordinator working-set policy (2026-11-27, owner decision; continuation fix 2026-11-30).** A
 dispatch-only Coordinator's transcript is evidence, not authority: its
 actionable state is the task board, open owner questions, pending Worker

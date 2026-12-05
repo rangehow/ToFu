@@ -55,6 +55,17 @@ impl SimulationLedger {
         gross: f64,
         price: f64,
     ) -> Result<f64, SimulationError> {
+        self.settle_buy(fees, symbol, gross, price)
+            .map(|(shares, _fee)| shares)
+    }
+
+    pub(crate) fn settle_buy(
+        &mut self,
+        fees: &FeeBook,
+        symbol: &str,
+        gross: f64,
+        price: f64,
+    ) -> Result<(f64, f64), SimulationError> {
         valid_price(price)?;
         if !gross.is_finite() || gross <= 0.0 {
             return Err(SimulationError::InvalidAmount);
@@ -71,7 +82,7 @@ impl SimulationLedger {
         }
         self.cash -= gross;
         self.total_fees = total_fees;
-        Ok(shares)
+        Ok((shares, fee.fee_amount))
     }
 
     pub fn sell(
@@ -82,6 +93,18 @@ impl SimulationLedger {
         price: f64,
         holding_days: u32,
     ) -> Result<f64, SimulationError> {
+        self.settle_sell(fees, symbol, position, price, holding_days)
+            .map(|(pnl, _fee)| pnl)
+    }
+
+    pub(crate) fn settle_sell(
+        &mut self,
+        fees: &FeeBook,
+        symbol: &str,
+        position: Position,
+        price: f64,
+        holding_days: u32,
+    ) -> Result<(f64, f64), SimulationError> {
         valid_price(position.buy_price)?;
         valid_price(position.shares)?;
         valid_price(price)?;
@@ -103,7 +126,7 @@ impl SimulationLedger {
         self.total_fees = total_fees;
         self.total_trades = trades;
         self.winning_trades += u64::from(pnl > 0.0);
-        Ok(pnl)
+        Ok((pnl, fee.fee_amount))
     }
 
     pub fn value<'a>(

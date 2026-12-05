@@ -105,7 +105,7 @@ pub(super) async fn antigravity_runtime_catalog(
         return None;
     }
 
-    let cached = tokio::fs::read(antigravity_cache_path(routes.data_dir()))
+    let cached = tokio::fs::read(antigravity_cache_path(&routes.data_dir()))
         .await
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())

@@ -177,7 +177,7 @@ async fn verify_antigravity(
             json!({"source":"provider_api","status":"unavailable","reason":"cli_usage_only"});
     } else {
         let _ =
-            tokio::fs::remove_file(super::oauth::antigravity_cache_path(routes.data_dir())).await;
+            tokio::fs::remove_file(super::oauth::antigravity_cache_path(&routes.data_dir())).await;
     }
     Ok(result)
 }

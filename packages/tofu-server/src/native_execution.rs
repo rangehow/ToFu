@@ -25,7 +25,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
-    CompactionBilling, DurableJobAvailability, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    CompactionBilling, DurableJobAvailability, DurableOrchestrationRole, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
 
@@ -612,13 +612,13 @@ impl NativeExecution {
         if client.owner_id() != owner {
             return Unsupported;
         }
-        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
-            return Unsupported;
-        };
         let capability = match (client.backend(), capability) {
             (StorageBackend::TofuDb, capability) => capability,
             (StorageBackend::Sqlite, capability) => capability.or(Some("ownerScopedOrchestrationRoleExecution")),
             (StorageBackend::Postgres, _) => return Unsupported,
+        };
+        let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
+            return ProbeUnavailable;
         };
         if let Some(capability) = capability {
             let health = client.health(None);
@@ -728,8 +728,25 @@ impl TaskExecutionPort for NativeExecution {
         })
     }
 
-    fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(owner, "orchestration-text-role", None)
+    fn orchestration_worker_availability(
+        &self,
+        owner: i64,
+        role: DurableOrchestrationRole,
+    ) -> DurableJobAvailability {
+        let capability = match role {
+            DurableOrchestrationRole::Single => None,
+            DurableOrchestrationRole::LinearChain => Some("ownerScopedOrchestrationRoleChain"),
+            DurableOrchestrationRole::FirstEdgeBranch => {
+                Some("ownerScopedOrchestrationFirstEdgeBranch")
+            }
+            DurableOrchestrationRole::Checklist => {
+                Some("ownerScopedOrchestrationChecklistRole")
+            }
+            DurableOrchestrationRole::FirstEdgeChecklist => {
+                Some("ownerScopedOrchestrationFirstEdgeChecklist")
+            }
+        };
+        self.orchestration_job_availability(owner, role.worker_kind(), capability)
     }
 
     fn draft_research_protocol(&self, owner: i64, request: tofu_front_host::routes::execution::ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
@@ -748,29 +765,6 @@ impl TaskExecutionPort for NativeExecution {
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
         self.orchestration_job_availability(owner, job_kind, capability)
-    }
-
-    fn supports_durable_orchestration_role_chain(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(owner, "orchestration-text-role-chain", Some("ownerScopedOrchestrationRoleChain"))
-    }
-
-    fn supports_durable_orchestration_first_edge_branch(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(
-            owner, "orchestration-first-edge-role-chain", Some("ownerScopedOrchestrationFirstEdgeBranch"),
-        )
-    }
-
-    fn supports_durable_orchestration_checklist_role(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(
-            owner, "orchestration-checklist-role-chain", Some("ownerScopedOrchestrationChecklistRole"),
-        )
-    }
-
-    fn supports_durable_orchestration_first_edge_checklist(&self, owner: i64) -> bool {
-        self.supports_orchestration_jobs(
-            owner, "orchestration-first-edge-checklist-role-chain",
-            Some("ownerScopedOrchestrationFirstEdgeChecklist"),
-        )
     }
 
     fn compact_idle_conversation(

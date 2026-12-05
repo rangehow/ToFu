@@ -305,6 +305,8 @@ pub fn cl_index_records(steps: &[Value], oid_length: usize) -> String {
     out
 }
 
+pub(crate) const LOCAL_ADDITION_COLLISION: &str = "an untracked or uncommitted file already exists here";
+
 pub fn cl_classify_step(
     old: Option<(&str, &str)>,
     new: Option<(&str, &str)>,
@@ -341,7 +343,7 @@ pub fn cl_classify_step(
         return json!({"decision": "need_merge", "executable": executable});
     }
     let refusal = if old.is_none() {
-        "an untracked or uncommitted file already exists here"
+        LOCAL_ADDITION_COLLISION
     } else if new.is_none() {
         "the branch deletes this file, which has uncommitted edits"
     } else if current.is_none() {

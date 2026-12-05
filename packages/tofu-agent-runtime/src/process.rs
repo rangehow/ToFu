@@ -360,8 +360,8 @@ impl JsonLineProcess {
             let frame = serde_json::json!({
                 "id": id, "method": method, "params": params
             });
-            if deadline.is_some() {
-                self.start_bounded_stream_write(id, frame)?;
+            if let Some(deadline) = deadline {
+                self.start_bounded_stream_write(id, frame, deadline)?;
             } else {
                 self.write_message(frame)?;
             }
@@ -388,7 +388,12 @@ impl JsonLineProcess {
         result
     }
 
-    fn start_bounded_stream_write(&self, id: u64, frame: Value) -> Result<(), RuntimeError> {
+    fn start_bounded_stream_write(
+        &self,
+        id: u64,
+        frame: Value,
+        deadline: Instant,
+    ) -> Result<(), RuntimeError> {
         let mut slot = self
             .streaming_writer
             .lock()
@@ -402,11 +407,19 @@ impl JsonLineProcess {
         // A CLI can stop reading without closing stdin. Keep the caller in
         // the deadline/cancellation-aware receive loop even while stdin is full.
         let stdin = Arc::clone(&self.stdin);
+        let closed = Arc::clone(&self.closed);
+        let cancelled = Arc::clone(&self.lifetime_cancelled);
         let version = self.jsonrpc.clone();
         let events = self.cancel_tx.clone();
         let writer = std::thread::Builder::new()
             .name("tofu-agent-runtime-writer".into())
             .spawn(move || {
+                if closed.load(Ordering::SeqCst)
+                    || cancelled.load(Ordering::SeqCst)
+                    || Instant::now() >= deadline
+                {
+                    return;
+                }
                 if let Err(error) = write_message(&stdin, version.as_deref(), frame) {
                     let _ = events.try_send(Incoming::Response {
                         id,

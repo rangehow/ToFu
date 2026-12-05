@@ -110,10 +110,14 @@ impl Reservation {
         if title.trim().is_empty() || title.contains(['\n', '\r']) || message.trim().is_empty() {
             return None;
         }
-        let content = render_notice(&json!({
-            "projectPath":self.source.project_path, "coordinatorId":self.source.coordinator_id,
-            "turnId":self.report_turn_id, "kind":kind, "title":title, "message":message,
-        }));
+        let content = render_notice_with_guidance(
+            &json!({
+                "projectPath":self.source.project_path, "coordinatorId":self.source.coordinator_id,
+                "turnId":self.report_turn_id, "kind":kind, "title":title, "message":message,
+            }),
+            "This notice includes the report title and message. Read the canonical report Turn in \
+             the Project Router conversation for attachments or other evidence.",
+        );
         Some(json!({"content":content,"origin":{
             "initiator":"peer","sourceConversationId":self.source.coordinator_id,
         }}))
@@ -142,6 +146,17 @@ pub const NOTICE_HEADER: &str =
     "[Project report relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
 
 pub fn render_notice(report: &Value) -> String {
+    render_notice_with_guidance(
+        report,
+        "The report Turn in the Project Router conversation is the canonical record; this notice already \
+holds its title, message, tasks and files, so decide from it and read the conversation with \
+get_conversation only for evidence the message does not hold. Decide whether, when and where \
+the owner needs to hear about this; output exactly [SILENT] alone when no new owner decision \
+or action is needed.",
+    )
+}
+
+fn render_notice_with_guidance(report: &Value, guidance: &str) -> String {
     let mut lines = vec![
         NOTICE_HEADER.to_string(),
         format!(
@@ -189,14 +204,7 @@ pub fn render_notice(report: &Value) -> String {
             .to_string(),
     );
     lines.push(String::new());
-    lines.push(
-        "The report Turn in the Project Router conversation is the canonical record; this notice already \
-holds its title, message, tasks and files, so decide from it and read the conversation with \
-get_conversation only for evidence the message does not hold. Decide whether, when and where \
-the owner needs to hear about this; output exactly [SILENT] alone when no new owner decision \
-or action is needed."
-            .to_string(),
-    );
+    lines.push(guidance.to_string());
     lines.join("\n")
 }
 

@@ -306,6 +306,8 @@ fn verify(sqlite: bool) {
     );
     let content = turns[0]["projection"]["content"].as_str().unwrap();
     assert!(content.contains(report_id) && content.contains("Verified internal notice body"));
+    assert!(content.contains("This notice includes the report title and message."));
+    assert!(content.contains("the Project Router conversation for attachments or other evidence."));
     assert!(
         destination["attempts"].as_array().unwrap().is_empty(),
         "{destination}"

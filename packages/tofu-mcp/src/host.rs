@@ -730,6 +730,25 @@ impl Host {
                 .await
             }
             "network_get" => crate::network::host_get(self.binding.clone(), params).await,
+            #[cfg(all(feature = "native-network", target_os = "linux"))]
+            "native_skill_metadata_admit" => {
+                self.saved_settings_owner(params)?;
+                crate::network::skill_archive::admit_metadata(
+                    self.binding.as_ref(), str_param(params, "environment")?,
+                ).await
+            }
+            #[cfg(all(feature = "native-network", target_os = "linux"))]
+            "native_skill_archive" => {
+                let (_, settings) = self.saved_settings_owner(params)?;
+                let data_root = settings.ancestors().nth(3)
+                    .ok_or_else(|| CallError::Invalid("Missing owned skill archive data directory".into()))?;
+                let network = crate::network::NetworkClient::exact(self.binding.clone(), Some("global".into()));
+                let cancel = CancellationToken::new();
+                self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
+                let result = crate::network::skill_archive::download(&network, data_root, params, &cancel).await;
+                self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
+                result
+            }
             m if m.starts_with("credentials.") => {
                 self.bridge(self.owner(params)?)
                     .credentials_host_call(&m["credentials.".len()..], params)

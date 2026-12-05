@@ -336,6 +336,30 @@ The destination can be in the current project or use a logical workspace
 address. A destination directory must already exist. Replacing a file
 requires requesting an overwrite.
 
+**Problem.** A failed preview or download could leave the owner with a
+connection error even when approving that page would make a paired route
+eligible. A cached preview's local HTTP validators also skipped the shared
+route and could return older text when a fresh copy was available.
+
+**Decision.** After a direct connection fails, the private Home resource
+control can return an exact-page review for a failed preview or download.
+It uses the existing placement policy to evaluate the proposed Home-only
+grant against current delegating nodes before offering it. This evaluation
+sends no request to the site and creates no draft. Approved but unavailable
+routes and policy denials keep their existing failure behavior. The preview
+still uses cached or recovered evidence when available. Its local cache
+validators stay on the direct route, while the approved shared route sends
+an unconditional read. In ordinary chat, a batch preview retains successful
+pages and shows one review per distinct unresolved page. A download
+awaiting approval publishes no destination file. The existing conversation
+approval dialog settles the grant before a later read can use it.
+
+**Alternatives considered.** Asking the model to query placement after
+every failed fetch repeats the lookup, and can focus it on the original URL
+when a redirect is what requires approval. Offering a draft without a live
+delegation would tie ordinary connection errors to actions unlikely to
+restore the read.
+
 ### Named HTTP services
 
 **Problem.** An HTTP endpoint can exist only on a paired node's loopback or
@@ -896,6 +920,14 @@ intent to `resource_change`. The plan supplies `execution.run_command`
 after all prerequisites are satisfied. An unavailable provider, explicit
 denial, or failed toolchain check remains a refusal. Command admission and
 each read recheck current permissions before using a route.
+
+When `run_command` is requested directly, the authenticated Home can send
+the same page reviews as a typed refusal before the command starts. Paired
+workspace commands and Home commands share the public route check. The Home
+service control returns these reviews before binding any command listeners.
+Ordinary chat opens the existing approval dialog from that refusal. The
+owner confirms each change before a later command attempt can use its route.
+Plain refusal text and received command output carry no review authority.
 
 **Alternatives considered.** Asking the model to query each network target
 separately repeats placement and leaves earlier results tied to an older

@@ -24,6 +24,14 @@ use tofu_resource_fabric::network::{
     },
     NetworkServiceExport,
 };
+#[cfg(target_os = "linux")]
+use tofu_resource_fabric::{
+    changes::{public_web_approval, DelegatedPublicWebGrant, PublicWebApproval, PublicWebReview, PublicWebReviewReason},
+    error::{codes, FabricError},
+    network::{NetworkTopology, ReachabilityState},
+    network::public_page::{PublicWebRead, PublicWebShare},
+    workspace_execution::CommandServiceReviews,
+};
 
 pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
@@ -31,6 +39,7 @@ pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 struct WebRead {
     prefers_stream: bool,
     shared_export: bool,
+    owner_review: bool,
 }
 
 struct SelectedWebProvider {
@@ -46,6 +55,8 @@ enum WebReply {
     Buffered(PublicPageReply),
     #[cfg(unix)]
     Stream(BoxBody),
+    #[cfg(target_os = "linux")]
+    ApprovalRequired(PublicWebReview),
 }
 
 impl NativeRoutes {
@@ -53,54 +64,103 @@ impl NativeRoutes {
     pub(crate) async fn admit_home_command_network(
         &self, owner: i64, services: &tofu_resource_fabric::network::relay_socket::CommandNetworkRequest,
     ) -> std::io::Result<BTreeSet<ServiceId>> {
-        let named_http = if services.ids.is_empty() {
-            BTreeSet::new()
-        } else {
-            let home = NodeId::parse("home").expect("stable Home identity");
-            let (config, _) = load_config(self, owner).await
-                .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
-            resolve_command_http(&config, &home, &services.ids)?
-        };
+        if services.ids.is_empty() && services.pages.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let (config, _) = load_config(self, owner).await
+            .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
+        let named_http = resolve_command_http(&config, &home, &services.ids)?;
         let pages = services.pages.iter().map(|url| PublicPage::parse(url).ok_or(std::io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?;
-        self.check_command_web(owner, None, pages).await?;
         self.check_command_http(owner, None, named_http.clone()).await?;
+        let reviews = self.command_web_reviews(owner, None, pages, &config, None).await?;
+        if !reviews.is_empty() {
+            let tcp = services.ids.difference(&named_http).cloned().collect::<BTreeSet<_>>();
+            if !tcp.is_empty() {
+                self.check_tcp_service_placement(owner, None, &home, &config, &tcp)
+                    .await.map_err(std::io::Error::other)?;
+            }
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, CommandServiceReviews(reviews)));
+        }
         Ok(named_http)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn command_web_reviews(
+        &self,
+        owner: i64,
+        source: Option<(&NodeId, &str)>,
+        pages: Vec<PublicPage>,
+        config: &Map<String, Value>,
+        inventory: Option<&Inventory>,
+    ) -> std::io::Result<Vec<PublicWebReview>> {
+        let pages: BTreeMap<_, _> = pages.into_iter().map(|page| (page.target().to_owned(), page)).collect();
+        let mut missing = Vec::new();
+        for page in pages.into_values() {
+            if self.command_web_provider_in_config(owner, source, &page, config).await
+                .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+                .is_none()
+            {
+                missing.push(page);
+            }
+        }
+        if missing.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current;
+        let inventory = match inventory {
+            Some(inventory) => inventory,
+            None => {
+                current = super::build_inventory(self, owner, config).await
+                    .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+                    .map_err(std::io::Error::other)?;
+                &current
+            }
+        };
+        let home = &inventory.home.node_id;
+        let consumer = source.map_or(home, |(node, _)| node);
+        let now = now_millis() as f64 / 1000.0;
+        let topology = NetworkTopology::build(inventory, now).map_err(std::io::Error::other)?;
+        missing.iter().map(|page| public_route_requirement(config, home, consumer, page, &topology, now)
+            .map_err(std::io::Error::other)).collect()
     }
 
     /// Execute a request from the authenticated Home runtime. Read the live
     /// grant, device ceiling, and credential-bound observation before dispatch.
+    #[cfg(target_os = "linux")]
     pub(crate) async fn read_shared_public_page(
         &self,
         owner: i64,
-        tenant: &str,
         page: &PublicPage,
-    ) -> Result<Option<PublicPageReply>, RouteStorageError> {
-        match self.read_public_web_for(owner, tenant, None, page, WebRead {
-            prefers_stream: false, shared_export: false,
+    ) -> Result<PublicWebRead<PublicPageReply>, RouteStorageError> {
+        match self.read_public_web_for(owner, "", None, page, WebRead {
+            prefers_stream: false, shared_export: false, owner_review: true,
         }).await? {
-            Some(WebReply::Buffered(reply)) => Ok(Some(reply)),
-            _ => Ok(None),
+            Some(WebReply::Buffered(reply)) => Ok(PublicWebRead::Response(reply)),
+            Some(WebReply::ApprovalRequired(review)) => Ok(PublicWebRead::ApprovalRequired { review }),
+            _ => Ok(PublicWebRead::Unavailable),
         }
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) async fn open_shared_public_page(&self, owner: i64, page: &PublicPage) -> std::io::Result<Option<BoxBody>> {
+    pub(crate) async fn open_shared_public_page(&self, owner: i64, page: &PublicPage) -> std::io::Result<PublicWebRead<BoxBody>> {
         let reply = self.read_public_web_for(owner, "", None, page, WebRead {
-            prefers_stream: true, shared_export: false,
+            prefers_stream: true, shared_export: false, owner_review: true,
         }).await
             .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
         let reply = match reply {
-            Some(WebReply::Stream(body)) => return Ok(Some(body)),
+            Some(WebReply::Stream(body)) => return Ok(PublicWebRead::Response(body)),
+            Some(WebReply::ApprovalRequired(review)) => return Ok(PublicWebRead::ApprovalRequired { review }),
             Some(WebReply::Buffered(reply)) => reply,
-            None => return Ok(None),
+            None => return Ok(PublicWebRead::Unavailable),
         };
         let Some((head, body)) = reply.into_complete_body()? else {
-            return Ok(None);
+            return Ok(PublicWebRead::Unavailable);
         };
         let mut bytes = head.encode()?;
         bytes.extend(body);
-        Ok(Some(crate::full_body(bytes::Bytes::from(bytes))))
+        Ok(PublicWebRead::Response(crate::full_body(bytes::Bytes::from(bytes))))
     }
 
     #[cfg(target_os = "linux")]
@@ -132,7 +192,7 @@ impl NativeRoutes {
         &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage, config: &Map<String, Value>,
     ) -> Result<Option<NodeId>, RouteStorageError> {
         self.select_public_web_provider(owner, "", source, page, WebRead {
-            prefers_stream: true, shared_export: source.is_some(),
+            prefers_stream: true, shared_export: source.is_some(), owner_review: false,
         }, &BTreeSet::new(), config).await.map(|provider| provider.map(|provider| provider.node))
     }
 
@@ -155,7 +215,14 @@ impl NativeRoutes {
             let (config, _) = load_config(self, owner).await?;
             let Some(provider) = self.select_public_web_provider(
                 owner, tenant, source, page, read, &failed, &config,
-            ).await? else { return Ok(None); };
+            ).await? else {
+                #[cfg(target_os = "linux")]
+                if read.owner_review && failed.is_empty() {
+                    return self.home_public_read_review(owner, page, &config).await
+                        .map(|review| review.map(WebReply::ApprovalRequired));
+                }
+                return Ok(None);
+            };
             #[cfg(unix)]
             if provider.stream {
                 let link = crate::routes::desktop_workspace::Link {
@@ -183,6 +250,40 @@ impl NativeRoutes {
                 None => return Ok(None),
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn home_public_read_review(
+        &self, owner: i64, page: &PublicPage, config: &Map<String, Value>,
+    ) -> Result<Option<PublicWebReview>, RouteStorageError> {
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let now = now_millis() as f64 / 1000.0;
+        if public_web_approval(config, &home, &home, page, now).map_err(super::integrity_err)?
+            != PublicWebApproval::Missing
+        {
+            return Ok(None);
+        }
+        let share = PublicWebShare::parse(page.target(), PublicWebScope::Page)
+            .expect("parsed exact public page");
+        let grant = DelegatedPublicWebGrant { target: share.target().into(), paired_nodes: false };
+        let mut exports = Vec::new();
+        let mut providers = available_web_providers(self, owner, "").await?;
+        providers.retain(|(binding, manifest, _)| {
+            if !self.desktop_commands.web_feature_available(binding, DELEGATION_FEATURE)
+                || !self.desktop_commands.public_web_scope_available(binding, share.scope())
+            {
+                return false;
+            }
+            grant.project_provider(&share, &home, manifest.node.id.clone(), &mut exports);
+            true
+        });
+        let Some((inventory, _)) = self.egress_inventory_from_live(owner, None, exports, providers).await?
+        else { return Ok(None); };
+        // Check what the exact grant would unlock without persisting it or
+        // sending a request to an unapproved provider.
+        Ok(place_public_page_for(&inventory, &home, page, |_, _, _| true, false, now)
+            .ok()
+            .map(|_| PublicWebReview::new(page, &home, &home, PublicWebReviewReason::ShareMissing)))
     }
 
     async fn select_public_web_provider(
@@ -447,6 +548,40 @@ impl NativeRoutes {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) fn public_route_requirement(
+    config: &Map<String, Value>,
+    home: &NodeId,
+    consumer: &NodeId,
+    page: &PublicPage,
+    topology: &NetworkTopology,
+    now: f64,
+) -> tofu_resource_fabric::error::Result<PublicWebReview> {
+    let target = page.target();
+    match topology.state(consumer, target, now) {
+        ReachabilityState::PolicyDenied => return Err(FabricError::new(
+            codes::POLICY_DENIED, format!("Network policy denies {target} from {consumer}."),
+        )),
+        ReachabilityState::AuthRequired => return Err(FabricError::new(
+            codes::AUTH_REQUIRED, format!("The site requires authentication for {target} from {consumer}."),
+        )),
+        _ => {}
+    }
+    let reason = match public_web_approval(config, home, consumer, page, now).map_err(|_| {
+        FabricError::new(codes::NETWORK_UNAVAILABLE, "The shared webpage permissions are unavailable.")
+    })? {
+        PublicWebApproval::Approved => return Err(FabricError::new(codes::NETWORK_UNAVAILABLE, format!(
+            "The public webpage is approved for {consumer}, but no provider is currently eligible for {target}."
+        ))),
+        PublicWebApproval::Restricted => return Err(FabricError::new(
+            codes::POLICY_DENIED, format!("The configured public webpage export policy denies {target} from {consumer}."),
+        )),
+        PublicWebApproval::Missing => PublicWebReviewReason::ShareMissing,
+        PublicWebApproval::HomeOnly => PublicWebReviewReason::PairedAudienceMissing,
+    };
+    Ok(PublicWebReview::new(page, home, consumer, reason))
+}
+
+#[cfg(target_os = "linux")]
 pub(super) fn resolve_command_http(
     config: &Map<String, Value>, consumer: &NodeId,
     ids: &BTreeSet<ServiceId>,
@@ -543,7 +678,7 @@ pub(in crate::routes::devices) async fn peer_public_page(
     };
     let reply = match routes.read_public_web_for(
         owner, &tenant, source, &page, WebRead {
-            prefers_stream, shared_export: request.shared_export,
+            prefers_stream, shared_export: request.shared_export, owner_review: false,
         },
     ).await {
         Ok(Some(reply)) => reply,
@@ -551,6 +686,8 @@ pub(in crate::routes::devices) async fn peer_public_page(
         Err(error) => return storage(&error),
     };
     match reply {
+        #[cfg(target_os = "linux")]
+        WebReply::ApprovalRequired(_) => unavailable(),
         #[cfg(unix)]
         WebReply::Stream(body) => web_stream_response(body),
         WebReply::Buffered(reply) => {

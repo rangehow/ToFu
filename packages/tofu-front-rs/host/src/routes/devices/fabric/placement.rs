@@ -1,24 +1,19 @@
 //! Read-only placement advice from the same live Home that admits resource use.
 
-use super::public_page::resolve_command_http;
+use super::public_page::{public_route_requirement, resolve_command_http};
 use super::workspace_file::WorkspaceCommandTarget;
 use super::{build_inventory, load_config, now_millis, NativeRoutes};
 use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeMap, io};
+use std::io;
 use tofu_resource_fabric::{
-    changes::{public_web_approval, ChangeIntent, PublicWebApproval},
+    changes::PublicWebReview,
     command_services::CommandServices,
     error::{codes, FabricError, Result},
-    network::{http_service, public_page::PublicPage, tcp_service, NetworkPlacementMode, NetworkTopology, ReachabilityState},
+    network::{http_service, tcp_service, NetworkPlacementMode, NetworkTopology},
     placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
     Inventory, NodeId,
 };
-
-enum PublicWebRoute {
-    Ready(NodeId),
-    Review(Value),
-}
 
 impl NativeRoutes {
     pub(crate) async fn advise_resource_placement(
@@ -65,7 +60,7 @@ impl NativeRoutes {
             if !service_reviews.is_empty() {
                 let execution = &mut advice.summary["execution"];
                 execution["state"] = json!("approval_required");
-                execution["service_reviews"] = json!(service_reviews);
+                execution["service_reviews"] = json!(service_reviews.iter().map(PublicWebReview::advice).collect::<Vec<_>>());
             }
         }
         if let Some(route) = advice.shared_route {
@@ -89,7 +84,7 @@ impl NativeRoutes {
         config: &Map<String, Value>,
         target: WorkspaceCommandTarget,
         services: &CommandServices,
-    ) -> Result<Vec<Value>> {
+    ) -> Result<Vec<PublicWebReview>> {
         let mut tcp = services.service_ids();
         let (node, link, http) = match target {
             WorkspaceCommandTarget::Local(path) => {
@@ -105,33 +100,8 @@ impl NativeRoutes {
         if !tcp.is_empty() {
             self.check_tcp_service_placement(owner, link.as_ref(), &node, config, &tcp).await?;
         }
-        let pages: BTreeMap<_, _> = services.web().map(|(_, page)| (page.target(), page)).collect();
-        let mut reviews = Vec::new();
-        for page in pages.into_values() {
-            if let PublicWebRoute::Review(review) = self
-                .advise_public_web(owner, inventory, config, &node, source, page).await?
-            {
-                reviews.push(review);
-            }
-        }
-        Ok(reviews)
-    }
-
-    async fn advise_public_web(
-        &self,
-        owner: i64,
-        inventory: &Inventory,
-        config: &Map<String, Value>,
-        consumer: &NodeId,
-        source: Option<(&NodeId, &str)>,
-        page: &PublicPage,
-    ) -> Result<PublicWebRoute> {
-        match self.command_web_provider_in_config(owner, source, page, config).await
-            .map_err(|_| network_unavailable("The shared webpage inventory is unavailable."))?
-        {
-            Some(provider) => Ok(PublicWebRoute::Ready(provider)),
-            None => public_route_requirement(inventory, config, consumer, page).map(PublicWebRoute::Review),
-        }
+        let pages = services.web().map(|(_, page)| page.clone()).collect();
+        self.command_web_reviews(owner, source, pages, config, Some(inventory)).await.map_err(command_refusal)
     }
 
     async fn advise_shared_route(
@@ -156,12 +126,17 @@ impl NativeRoutes {
         let source = link.as_ref().map(|link| (&consumer, link.credential.as_str()));
         let route_error = |error: io::Error| network_unavailable(error.to_string());
         let (address, provider, protocol) = match target {
-            SharedRouteTarget::PublicPage(page) => match self
-                .advise_public_web(owner, inventory, config, &consumer, source, &page).await?
-            {
-                PublicWebRoute::Ready(provider) => (page.target().to_owned(), provider, page.protocol().to_owned()),
-                PublicWebRoute::Review(review) => return Ok(review),
-            },
+            SharedRouteTarget::PublicPage(page) => {
+                let Some(provider) = self.command_web_provider_in_config(owner, source, &page, config).await
+                    .map_err(|_| network_unavailable("The shared webpage inventory is unavailable."))?
+                else {
+                    let now = now_millis() as f64 / 1000.0;
+                    let topology = NetworkTopology::build(inventory, now)?;
+                    return public_route_requirement(config, &inventory.home.node_id, &consumer, &page, &topology, now)
+                        .map(|review| review.advice());
+                };
+                (page.target().to_owned(), provider, page.protocol().to_owned())
+            }
             SharedRouteTarget::NamedService(id) => {
                 let address = http_service::address(&id);
                 let http = resolve_command_http(config, &consumer, &[id.clone()].into())
@@ -192,46 +167,6 @@ impl NativeRoutes {
             "protocol": protocol,
         }))
     }
-}
-
-fn public_route_requirement(
-    inventory: &Inventory, config: &Map<String, Value>, consumer: &NodeId, page: &PublicPage,
-) -> Result<Value> {
-    let now = now_millis() as f64 / 1000.0;
-    let target = page.target();
-    match NetworkTopology::build(inventory, now)?.state(consumer, target, now) {
-        ReachabilityState::PolicyDenied => return Err(FabricError::new(
-            codes::POLICY_DENIED, format!("Network policy denies {target} from {consumer}."),
-        )),
-        ReachabilityState::AuthRequired => return Err(FabricError::new(
-            codes::AUTH_REQUIRED, format!("The site requires authentication for {target} from {consumer}."),
-        )),
-        _ => {}
-    }
-    let home = &inventory.home.node_id;
-    let reason = match public_web_approval(config, home, consumer, page, now)
-        .map_err(|_| network_unavailable("The shared webpage permissions are unavailable."))?
-    {
-        PublicWebApproval::Approved => return Err(network_unavailable(format!(
-            "The public webpage is approved for {consumer}, but no provider is currently eligible for {target}."
-        ))),
-        PublicWebApproval::Restricted => return Err(FabricError::new(
-            codes::POLICY_DENIED, format!("The configured public webpage export policy denies {target} from {consumer}."),
-        )),
-        PublicWebApproval::Missing => "share_missing",
-        PublicWebApproval::HomeOnly => "paired_audience_missing",
-    };
-    Ok(json!({
-        "state": "approval_required",
-        "reason": reason,
-        "consumer": consumer,
-        "target": target,
-        "protocol": page.protocol(),
-        "review_request": ChangeIntent::SharePublicPage {
-            endpoint: target.into(), paired_nodes: consumer != home, follow_delegated_providers: true,
-        },
-        "next_action": "Use resource_change with review_request to open the owner review for this public webpage.",
-    }))
 }
 
 fn network_unavailable(message: impl Into<String>) -> FabricError {

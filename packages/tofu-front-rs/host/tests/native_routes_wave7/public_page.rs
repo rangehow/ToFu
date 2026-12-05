@@ -829,6 +829,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
     }
     if follows_delegation {
+        use tofu_resource_fabric::network::public_page::PublicWebRead;
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
             {"target":format!("public-site:{site}"), "paired_nodes":true}
@@ -847,6 +848,22 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let advice = workspace_placement(&directory.0, network).await.unwrap();
         assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"home",
             "provider":"file-provider", "target":public_file, "protocol":"http"}));
+        let pending = "http://pending-assets.example/file";
+        let placement = workspace_placement(&directory.0, json!({"network":pending})).await.unwrap();
+        let home_data = directory.0.clone();
+        let reviews = tokio::task::spawn_blocking(move || {
+            let pending = PublicPage::parse(pending).unwrap();
+            let socket = || relay_socket::connect(&home_data, Duration::from_secs(5)).unwrap();
+            let PublicWebRead::ApprovalRequired { review: preview } =
+                relay_socket::request_with_review(socket(), 1, &pending).unwrap()
+            else { panic!("The Home preview must offer the missing page approval"); };
+            let PublicWebRead::ApprovalRequired { review: download } =
+                relay_socket::request_public_stream_with_review(socket(), 1, &pending).unwrap()
+            else { panic!("The Home download must offer the same approval"); };
+            assert_eq!(preview, download);
+            preview
+        }).await.unwrap();
+        assert_eq!(reviews.advice(), placement["network"]);
         assert_eq!(heads.load(Ordering::SeqCst), 0);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
     }
@@ -1021,8 +1038,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(routes[1]["reason"], "paired_audience_missing");
         assert!(routes.iter().all(|route| route["review_request"]["paired_nodes"] == true));
         let refused = workspace_command(&directory.0, &dependencies, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
-            if detail.contains("No authorized webpage route")));
+        let WorkspaceExecReply::Refused { approval: None, service_reviews, .. } = refused else {
+            panic!("The command should ask for the same page reviews as placement.");
+        };
+        assert_eq!(service_reviews.iter().map(|review| review.advice()).collect::<Vec<_>>(), *routes);
         assert!(!provider_root.join("unexpected-execution").exists());
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":home_only})).await;
         let mut plan_input = inputs.clone();
@@ -1066,8 +1085,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
         let refused = workspace_command(&directory.0, &named_inputs, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
-            if detail.contains("is not approved for commands")));
+        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None, service_reviews }
+            if detail.contains("is not approved for commands") && service_reviews.is_empty()));
         assert!(!replacement_root.join("unexpected-execution").exists());
     }
     if follows_delegation {
@@ -1079,11 +1098,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
-        let revoked = workspace_placement(&directory.0, json!({"network":public_file})).await.unwrap();
+        let revoked = workspace_placement(&directory.0, json!({
+            "workspace":"Resource downloads", "network":public_file,
+        })).await.unwrap();
         assert_eq!(revoked["network"]["reason"], "share_missing");
         let refused = workspace_command(&directory.0, &inputs, "touch unexpected-execution").await;
-        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
-            if detail.contains("No authorized webpage route")));
+        assert!(matches!(refused, WorkspaceExecReply::Refused { approval: None, service_reviews, .. }
+            if service_reviews.len() == 1 && service_reviews[0].advice() == revoked["network"]));
         assert!(!provider_root.join("unexpected-execution").exists());
         let (mut child, loopback) = web_forward.take().unwrap();
         let (status, body) = read_forwarded_public_file(loopback).await;

@@ -249,20 +249,16 @@ pub fn request_public_page(
     response(public_page_request(page, method, timeout, false)?.call())
 }
 
-pub(crate) fn open_public_page_stream(
-    page: &PublicPage, timeout: Duration,
-) -> Result<ureq::Response, HttpError> {
-    response(public_page_request(page, "GET", timeout, true)?.call())
-}
-
 pub(crate) fn open_http_service_stream(
     service: &tofu_resource_fabric::network::http_service::HttpService,
     timeout: Duration,
-) -> Result<ureq::Response, HttpError> {
+) -> Result<ureq::Response, PublicPageFailure> {
     let url = service.endpoint();
-    response(agent_with_policy(url, false, Some(timeout))?.get(url)
-        .set("Accept-Encoding", "identity")
-        .call())
+    let request = agent_with_policy(url, false, Some(timeout))
+        .map_err(|_| PublicPageFailure::RequestFailed)?
+        .get(url)
+        .set("Accept-Encoding", "identity");
+    try_web_request(request)
 }
 
 fn public_page_request(
@@ -291,6 +287,10 @@ pub(crate) fn try_public_page(
 ) -> Result<ureq::Response, PublicPageFailure> {
     let request = public_page_request(page, "GET", timeout, stream)
         .map_err(|_| PublicPageFailure::RequestFailed)?;
+    try_web_request(request)
+}
+
+fn try_web_request(request: ureq::Request) -> Result<ureq::Response, PublicPageFailure> {
     match request.call() {
         Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
         Err(ureq::Error::Transport(error)) if can_borrow_route(&error) => {

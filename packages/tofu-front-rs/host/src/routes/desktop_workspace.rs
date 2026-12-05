@@ -17,7 +17,7 @@ use std::{
 };
 use tofu_resource_fabric::{
     migration::TreeVersion,
-    network::public_page::{PublicPage, PublicWebScope, STREAM_COMMAND},
+    network::public_page::{WebRouteFailure, STREAM_COMMAND},
     native_workspace::{
         valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, UPLOAD_FILE, VERSION,
     },
@@ -33,7 +33,7 @@ mod tcp;
 pub(in crate::routes) use tcp::TcpAdmission;
 
 use tokio::{
-    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
 };
 
@@ -71,43 +71,37 @@ impl Drop for Active<'_> {
 }
 
 impl WorkspaceBridge {
-    pub(in crate::routes) fn open_public_page(
-        self: &Arc<Self>,
-        commands: Arc<DesktopCommands>,
-        link: Link,
-        page: &PublicPage,
-        scope: PublicWebScope,
-    ) -> io::Result<BoxBody> {
-        self.open_web_read(commands, link, scope.feature(), page.target())
-    }
-
-    pub(in crate::routes) fn open_web_read(
+    /// An empty start permits another provider only with an explicit
+    /// DNS/TCP failure receipt. The first stream bytes commit the route.
+    pub(in crate::routes) async fn open_web_read(
         self: &Arc<Self>,
         commands: Arc<DesktopCommands>,
         link: Link,
         feature: &str,
         target: &str,
-    ) -> io::Result<BoxBody> {
+    ) -> io::Result<Option<BoxBody>> {
         let (reader, writer) = LocalStream::pair()?;
         reader.set_nonblocking(true)?;
-        let reader = UnixStream::from_std(reader)?;
+        let mut reader = BufReader::new(UnixStream::from_std(reader)?);
         let params = serde_json::json!({
             "target": feature, "method": "GET", "url": target,
         });
         let bridge = self.clone();
-        let task = tokio::spawn(async move {
-            let receipt = bridge.offer(&commands, &link, STREAM_COMMAND, params, Some(writer)).await?;
-            if receipt["complete"] == true {
-                Ok(())
-            } else {
-                Err(io::Error::other("The paired node did not finish the webpage stream."))
-            }
-        });
-        Ok(BodyExt::boxed(DesktopStreamBody {
-            reader: BufReader::new(reader),
-            completion: Some(StreamCompletion(task)),
+        let mut completion = StreamCompletion(tokio::spawn(async move {
+            bridge.offer(&commands, &link, STREAM_COMMAND, params, Some(writer)).await
+        }));
+        if reader.fill_buf().await?.is_empty() {
+            let receipt = (&mut completion.0).await.map_err(io::Error::other)??;
+            return match serde_json::from_value::<WebRouteFailure>(receipt) {
+                Ok(WebRouteFailure::ConnectionUnavailable) => Ok(None),
+                Err(_) => Err(io::Error::other("The paired node did not start the webpage stream.")),
+            };
+        }
+        Ok(Some(BodyExt::boxed(DesktopStreamBody {
+            reader,
+            completion: Some(completion),
             tunnel: None,
-        }))
+        })))
     }
 
     #[cfg(target_os = "linux")]
@@ -402,7 +396,7 @@ fn tcp_stream_closed() -> BoxError {
     io::Error::new(io::ErrorKind::ConnectionAborted, "TCP service access ended").into()
 }
 
-struct StreamCompletion(tokio::task::JoinHandle<io::Result<()>>);
+struct StreamCompletion(tokio::task::JoinHandle<io::Result<Value>>);
 
 impl Drop for StreamCompletion {
     fn drop(&mut self) {
@@ -445,7 +439,14 @@ impl hyper::body::Body for DesktopStreamBody {
                     return Poll::Pending;
                 };
                 self.completion = None;
-                let result = result.map_err(io::Error::other).and_then(|outcome| outcome);
+                let result = result.map_err(io::Error::other).and_then(|outcome| {
+                    let receipt = outcome?;
+                    if receipt["complete"] == true {
+                        Ok(())
+                    } else {
+                        Err(io::Error::other("The paired node did not finish the webpage stream."))
+                    }
+                });
                 Poll::Ready(result.err().map(|error| Err(error.into())))
             }
             Poll::Ready(Ok(content)) => {

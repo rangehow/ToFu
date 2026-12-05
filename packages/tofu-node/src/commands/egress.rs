@@ -428,57 +428,72 @@ pub(super) fn adapter_auth_files(
     )
 }
 
+enum WebOpenError {
+    ConnectionUnavailable,
+    Refused(String),
+}
+
+impl WebOpenError {
+    fn for_request(error: crate::http::PublicPageFailure, message: &str) -> Self {
+        match error {
+            crate::http::PublicPageFailure::ConnectionUnavailable => Self::ConnectionUnavailable,
+            crate::http::PublicPageFailure::RequestFailed => Self::Refused(message.into()),
+        }
+    }
+}
+
 /// Read one node-local webpage export with the node's ordinary route.
 fn open_public_page(
     params: &Value,
     scope: tofu_resource_fabric::network::public_page::PublicWebScope,
     stream: bool,
-) -> Result<ureq::Response, String> {
+) -> Result<ureq::Response, WebOpenError> {
     use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebShare, PAGE_REQUEST_TIMEOUT};
 
     if params["method"] != "GET" {
-        return Err("Webpage exports only support GET".into());
+        return Err(WebOpenError::Refused("Webpage exports only support GET".into()));
     }
     let Some(page) = params["url"].as_str().and_then(PublicPage::parse) else {
-        return Err("Invalid public webpage".into());
+        return Err(WebOpenError::Refused("Invalid public webpage".into()));
     };
     let share = PublicWebShare::for_request(page.clone(), scope);
     if !share.is_some_and(|share| {
         crate::inventory::network::public_web_exports(&crate::config::load()).contains(&share)
     }) {
-        return Err("This webpage is not shared by the node at the requested scope".into());
+        return Err(WebOpenError::Refused("This webpage is not shared by the node at the requested scope".into()));
     }
-    let response = if stream {
-        crate::http::open_public_page_stream(&page, PAGE_REQUEST_TIMEOUT)
+    let timeout = if stream {
+        PAGE_REQUEST_TIMEOUT
     } else {
-        let timeout = Duration::from_secs_f64(timeout_seconds(
+        Duration::from_secs_f64(timeout_seconds(
             params, PAGE_REQUEST_TIMEOUT.as_millis() as i64, 1.0, 60.0,
-        )?);
-        crate::http::request_public_page(&page, "GET", timeout)
+        ).map_err(WebOpenError::Refused)?)
     };
-    response.map_err(|_| "The node could not read the shared webpage".into())
+    crate::http::try_public_page(&page, timeout, stream)
+        .map_err(|error| WebOpenError::for_request(error, "The node could not read the shared webpage"))
 }
 
 fn public_page_request(
     params: &Value,
     scope: tofu_resource_fabric::network::public_page::PublicWebScope,
 ) -> Value {
-    match open_public_page(params, scope, false).and_then(|response| {
-        public_page_response(response).ok_or_else(|| "The node could not read the shared webpage".into())
-    }) {
-        Ok(reply) => json!(reply),
-        Err(error) => json!({"error": error}),
+    use tofu_resource_fabric::network::public_page::WebRouteFailure;
+    match open_public_page(params, scope, false) {
+        Ok(response) => public_page_response(response)
+            .map_or_else(|| json!({"error": "The node could not read the shared webpage"}), |reply| json!(reply)),
+        Err(WebOpenError::ConnectionUnavailable) => json!(WebRouteFailure::ConnectionUnavailable),
+        Err(WebOpenError::Refused(error)) => json!({"error": error}),
     }
 }
 
 #[cfg(unix)]
 pub(crate) fn stream_public_page(
     id: &str, base: &str, credential: &str, params: &Value,
-) -> Result<(), String> {
+) -> Result<Value, String> {
     use std::io::{Cursor, Read};
     use tofu_resource_fabric::{
         native_workspace::{valid_transfer_id, STREAM_PREFIX},
-        network::public_page::{PublicWebScope, FEATURE, PAGE_REQUEST_TIMEOUT, SITE_FEATURE},
+        network::public_page::{PublicWebScope, WebRouteFailure, FEATURE, PAGE_REQUEST_TIMEOUT, SITE_FEATURE},
     };
 
     if !valid_transfer_id(id) || credential.is_empty() {
@@ -492,14 +507,19 @@ pub(crate) fn stream_public_page(
                 && crate::inventory::network::http_services(&crate::config::load()).contains(offer))
             .ok_or("The node does not offer this HTTP endpoint.")?;
         crate::http::open_http_service_stream(&offer, PAGE_REQUEST_TIMEOUT)
-            .map_err(|_| "The node could not read the HTTP service.")?
+            .map_err(|error| WebOpenError::for_request(error, "The node could not read the HTTP service."))
     } else {
         let scope = match params["target"].as_str() {
         Some(FEATURE) => PublicWebScope::Page,
         Some(SITE_FEATURE) => PublicWebScope::Site,
         _ => return Err("Invalid webpage share scope.".into()),
         };
-        open_public_page(params, scope, true)?
+        open_public_page(params, scope, true)
+    };
+    let response = match response {
+        Ok(response) => response,
+        Err(WebOpenError::ConnectionUnavailable) => return Ok(json!(WebRouteFailure::ConnectionUnavailable)),
+        Err(WebOpenError::Refused(error)) => return Err(error),
     };
     let mut head = public_page_head(&response).ok_or("Invalid public webpage response headers.")?;
     if service {
@@ -509,11 +529,12 @@ pub(crate) fn stream_public_page(
     let url = format!("{base}{STREAM_PREFIX}{id}");
     crate::http::put_paired_stream(
         &url, credential, Cursor::new(prefix).chain(response.into_reader()), Some(PAGE_REQUEST_TIMEOUT),
-    )
+    )?;
+    Ok(json!({"complete": true}))
 }
 
 #[cfg(not(unix))]
-pub(crate) fn stream_public_page(_: &str, _: &str, _: &str, _: &Value) -> Result<(), String> {
+pub(crate) fn stream_public_page(_: &str, _: &str, _: &str, _: &Value) -> Result<Value, String> {
     Err("Streaming public webpage reads require a POSIX node.".into())
 }
 

@@ -201,11 +201,36 @@ fn verify(sqlite: bool, publish: bool) {
             "stop",
         );
         offer.send(receipt).unwrap();
+        let (mut wire, fresh) = receive();
+        let messages = fresh["messages"].as_array().unwrap();
+        assert!(
+            messages.iter().any(|message| message["role"] == "user"
+                && message["content"] == "Check the next project step."),
+            "{fresh}"
+        );
+        assert!(
+            messages.iter().any(|message| message["role"] == "assistant"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Project checkpoint recorded."))),
+            "{fresh}"
+        );
+        assert!(
+            !messages.iter().any(|message| message["role"] == "assistant"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(MESSAGE))),
+            "{fresh}"
+        );
+        send(
+            &mut wire,
+            json!({"content":"Next step verified.\n[END_TURN: done]"}),
+            "stop",
+        );
     });
     let receipt = observed
         .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
         .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
-    responder.join().unwrap();
     wait_for_resident_attempt(&client, attempt, &mut resident, &log);
     let settled =
         tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
@@ -216,6 +241,7 @@ fn verify(sqlite: bool, publish: bool) {
         })
     );
     if !publish {
+        responder.join().unwrap();
         let conversation_query =
             json!({"user_id":1,"conv_id":CONVERSATION,"derive_messages":false});
         let read_revision = || {
@@ -294,4 +320,16 @@ fn verify(sqlite: bool, publish: bool) {
         200,
     );
     assert_eq!(reopened["data"], reports["data"]);
+    let followup = json_response(&request_with_body(
+        cold_api.address, "POST", &path, None,
+        &json!({"commandId":"report-coordinator-followup","message":"Check the next project step.",
+            "config":{"model":MODEL,"projectPath":project,"projectPaths":[project]}}).to_string(),
+    ), 200);
+    assert_eq!(
+        followup["data"]["submittedTurn"]["parentTurnId"],
+        receipt["turnId"]
+    );
+    let attempt = followup["data"]["attempt"]["attemptId"].as_str().unwrap();
+    wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+    responder.join().unwrap();
 }

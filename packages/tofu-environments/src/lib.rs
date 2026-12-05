@@ -5,6 +5,7 @@ mod job_outputs;
 #[cfg(target_os = "linux")]
 pub mod job_runner;
 pub mod jobs;
+pub mod mcp;
 pub mod repository;
 pub mod service;
 pub mod storage_repository;

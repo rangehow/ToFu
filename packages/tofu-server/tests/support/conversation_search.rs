@@ -35,6 +35,17 @@ fn public_conversation_search_from_sqlite() {
         "foreign-transcript",
         "saffrontrail and foreignonly appear here",
     );
+    let config = read_connection_file(&root.join("search-storage-1.json")).unwrap();
+    let client = StorageV2Client::new(config).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    for operation in ["conversation.delete", "conversation.restore", "conversation.clone"] {
+        let mut payload = json!({"conv_id":"owned-transcript","user_id":1,"tenant_id":"test-tenant"});
+        if operation == "conversation.clone" {
+            payload["destination_conv_id"] = json!("unexpected-copy");
+        }
+        let result = client.command(operation, payload.as_object(), Some(operation), None);
+        assert_eq!(result.unwrap_err().code, "database_forbidden", "{operation}");
+    }
     let server = start_server_at_connection(root, owner, |_, _| {});
     let other = start_server_at_connection(
         scratch(&format!("{}-foreign-search", server.address.port())),

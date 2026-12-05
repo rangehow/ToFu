@@ -3560,6 +3560,25 @@ async fn cancel_conversation_device_waits(routes: &NativeRoutes, owner_id: i64, 
     }
 }
 
+fn conversation_lifecycle_payload(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+    principal: Option<&AuthContext>,
+) -> Map<String, Value> {
+    let mut payload = Map::from_iter([
+        ("conv_id".to_owned(), Value::from(conv_id)),
+        ("user_id".to_owned(), Value::from(owner_id)),
+    ]);
+    if routes.store.bound_sqlite_owner().is_some() {
+        let tenant = super::tenant_id_str(principal);
+        if !tenant.is_empty() {
+            payload.insert("tenant_id".to_owned(), Value::String(tenant));
+        }
+    }
+    payload
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_delete_conversation(
     routes: &NativeRoutes,
@@ -3578,9 +3597,7 @@ async fn handle_delete_conversation(
         // live resident task before deleting the conversation.
         return None;
     }
-    let mut payload = Map::new();
-    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     let cmd_id = http_idempotency_command_id(
         "conversation.delete",
         owner_id,
@@ -3638,9 +3655,7 @@ async fn handle_restore_conversation(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut payload = Map::new();
-    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     let cmd_id = http_idempotency_command_id(
         "conversation.restore",
         owner_id,
@@ -3724,13 +3739,11 @@ async fn handle_clone_conversation(
         }
     };
 
-    let mut payload = Map::new();
-    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    let mut payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     payload.insert(
         "destination_conv_id".to_owned(),
         Value::String(dest_id.clone()),
     );
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
     if let Some(title) = custom_title {
         payload.insert("title".to_owned(), Value::String(title));
     }

@@ -319,7 +319,12 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
             writer.to_str().unwrap(),
             &head,
         ]);
-        git(&["config", "--local", "tofu.integrationTestCommand", "false"]);
+        git(&[
+            "config",
+            "--local",
+            "tofu.integrationTestCommand",
+            "grep -qx 'pub const VALUE: i32 = 42;' '{workspace}/candidate.rs'",
+        ]);
         fs::write(writer.join("candidate.rs"), "pub const VALUE: i32 = 42;\n").unwrap();
 
         let storage = root.join("storage.json");
@@ -357,6 +362,19 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
         }
         let state = root.join("resident.json");
         let http = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+        let register_checker = |version: u64, argv: Value| {
+            http.request(
+                "POST",
+                "/api/v4/project/brain/checkers/register",
+                token,
+                Some(json!({"path":source,"definition":{
+                    "checkerId":"candidate-policy","version":version,"label":"Candidate policy",
+                    "argv":argv,"cwd":".","pathGlobs":["*"],"timeoutMs":5000,"enabled":true,
+                }})),
+                200,
+            );
+        };
+        register_checker(1, json!(["false"]));
         http.request(
             "POST",
             "/api/v4/project/integration/register",
@@ -402,17 +420,16 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
         };
         let refused = row_at("quarantined");
         assert!(
-            refused["error"].as_str().unwrap().contains("did not pass"),
+            refused["error"]
+                .as_str()
+                .unwrap()
+                .contains("Registered project checkers failed: Candidate policy"),
             "{refused}"
         );
         assert_eq!(git(&["for-each-ref", "refs/tofu/candidate"]), "");
         assert_eq!(send("submit", "fixture-submit")["state"], "quarantined");
-        git(&[
-            "config",
-            "--local",
-            "tofu.integrationTestCommand",
-            "grep -qx 'pub const VALUE: i32 = 42;' '{workspace}/candidate.rs'",
-        ]);
+        let read_candidate = json!(["grep", "-qx", "pub const VALUE: i32 = 42;", "candidate.rs"]);
+        register_checker(2, read_candidate.clone());
         let retried = send("retry", "fixture-retry");
         assert_ne!(retried["jobId"], queued["jobId"]);
         assert_eq!(send("retry", "fixture-retry")["jobId"], retried["jobId"]);
@@ -475,6 +492,19 @@ fn project_integration_submits_and_retries_real_verified_candidates() {
             "tofu.integrationStableTestCommand",
             "true",
         ]);
+        register_checker(
+            3,
+            json!(["git", "update-index", "--assume-unchanged", "candidate.rs"]),
+        );
+        let hidden = promote(false, 409);
+        assert!(
+            hidden
+                .to_string()
+                .contains("changed tracked candidate sources"),
+            "{hidden}"
+        );
+        assert_eq!(git(&["rev-parse", "refs/tofu/stable"]), head);
+        register_checker(4, read_candidate);
         fs::write(
             source.join("canonical.txt"),
             "independent canonical commit\n",

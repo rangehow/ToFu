@@ -2,7 +2,8 @@
 use super::swarm_dispatch::{MODEL, connect_authority, read_request, send, start_swarm_resident};
 use super::*;
 use tofu_core_rs::engine::storage_v2::{
-    WorkerClaim, claim_next_worker_job, read_attempt, read_turn_record, start_attempt,
+    WorkerClaim, claim_next_worker_job, dispatch_attempt_worker, read_attempt, read_turn_record,
+    start_attempt,
 };
 
 #[test]
@@ -16,6 +17,7 @@ fn sqlite_attended_token_budget_refuses_before_model_transport() {
             "backend":"sqlite","protocol":"storage.v1","ownerId":1,
         }),
         None,
+        Some(&sidecar),
     );
 }
 
@@ -30,6 +32,7 @@ fn tofudb_attended_token_budget_refuses_before_model_transport() {
             "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
         }),
         Some("1"),
+        None,
     );
 }
 
@@ -40,7 +43,12 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
+fn verify(
+    root: PathBuf,
+    connection: Value,
+    tenant: Option<&str>,
+    sqlite: Option<&manual_compaction_sql::Sidecar>,
+) {
     let client = connect_authority(&root, &connection);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -74,9 +82,12 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
         ("no-tools", None, Some(0), None),
         ("unbounded", None, None, None),
     ];
-    let mut attempts = Vec::new();
-    let mut old_fence = None;
-    for (name, tokens, tools, deadline) in cases {
+    let enqueue = |(name, tokens, tools, deadline): (
+        &'static str,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+    )| {
         let create = json!({"conv_id":name,"user_id":1});
         client
             .command(
@@ -103,39 +114,36 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
             read_attempt(&client, 1, &attempt, true).unwrap()["config"]["executionLimits"],
             limits
         );
-        if name == "legacy-running" {
-            let prior = claim_next_worker_job(
-                &client,
-                "expired-token-budget-worker",
-                &["conversation-attempt"],
-                now_ms(),
-                10_000,
-                "claim-expiring-token-budget",
-            )
-            .unwrap();
-            assert_eq!(prior["taskId"], task, "{prior}");
-            let claim =
-                WorkerClaim::from_job_document(&prior, "expired-token-budget-worker").unwrap();
-            let started = start_attempt(
-                &client,
-                1,
-                &attempt,
-                &task,
-                &claim,
-                None,
-                "old-token-budget-start",
-            )
-            .unwrap();
-            assert_eq!(started["status"], "running", "{started}");
-            old_fence = Some(claim.fencing_token);
-        }
-        attempts.push((
+        (
             name,
             pair["turn"]["turnId"].as_str().unwrap().to_owned(),
             attempt,
             task,
-        ));
-    }
+        )
+    };
+    let abandoned = enqueue(cases[0]);
+    let prior = claim_next_worker_job(
+        &client,
+        "expired-token-budget-worker",
+        &["conversation-attempt"],
+        now_ms(),
+        10_000,
+        "claim-expiring-token-budget",
+    )
+    .unwrap();
+    assert_eq!(prior["taskId"], abandoned.3, "{prior}");
+    let old_claim = WorkerClaim::from_job_document(&prior, "expired-token-budget-worker").unwrap();
+    let started = start_attempt(
+        &client,
+        1,
+        &abandoned.2,
+        &abandoned.3,
+        &old_claim,
+        None,
+        "old-token-budget-start",
+    )
+    .unwrap();
+    assert_eq!(started["status"], "running", "{started}");
 
     let seen = Arc::new(Mutex::new(Vec::<String>::new()));
     let finished = Arc::new(AtomicBool::new(false));
@@ -147,7 +155,12 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
     let log = root.join("resident.stderr");
     let mut resident = start_swarm_resident(&root, &log, address, "token-budget-fixture-resident");
     let mut terminal = Vec::new();
-    for (name, turn, attempt, task) in attempts {
+    for case in cases {
+        let (name, turn, attempt, task) = if case.0 == "legacy-running" {
+            abandoned.clone()
+        } else {
+            enqueue(case)
+        };
         let horizon = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
         loop {
             let saved = read_attempt(&client, 1, &attempt, false).unwrap();
@@ -171,6 +184,72 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
             thread::sleep(Duration::from_millis(25));
         }
     }
+    let (_, source, _, source_row) = terminal
+        .iter()
+        .find(|(name, ..)| *name == "legacy-running")
+        .unwrap();
+    assert_eq!(source_row["currentAttemptId"], *source, "{source_row}");
+    assert_eq!(source_row["status"], "interrupted", "{source_row}");
+    let turn = source_row["turnId"].as_str().unwrap();
+    let command = "try-unbounded-token-successor";
+    let proposal = json!({
+        "conversation_id":"legacy-running", "turn_id":turn, "user_id":1,
+        "command_id":command, "operation":"continue", "dispatch_mode":"conversation_executor",
+        "expected_projection_revision":source_row["projectionRevision"],
+        "config":{"model":MODEL},
+    });
+    let successor = match sqlite {
+        Some(sidecar) => sidecar.seed("turn.attempt.create", proposal, command),
+        None => client
+            .command(
+                "turn.attempt.create",
+                proposal.as_object(),
+                Some(command),
+                None,
+            )
+            .unwrap(),
+    };
+    let successor_id = successor["attempt"]["attemptId"].as_str().unwrap();
+    let successor_config = read_attempt(&client, 1, successor_id, true).unwrap();
+    assert_eq!(
+        successor_config["config"]["_resumeSource"]["attemptId"],
+        *source
+    );
+    assert!(
+        successor_config["config"]["executionLimits"].is_null(),
+        "{successor_config}"
+    );
+    dispatch_attempt_worker(
+        &client,
+        1,
+        successor_id,
+        now_ms(),
+        "dispatch-unbounded-token-successor",
+    )
+    .unwrap();
+    let successor_limit = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let saved = read_attempt(&client, 1, successor_id, false).unwrap();
+        if saved["status"] == "failed" {
+            let recovered = read_turn_record(&client, 1, "legacy-running", turn).unwrap();
+            assert_eq!(
+                recovered["settlement"]["error"]["detail"], "execution_budget_resume_unavailable",
+                "{recovered}"
+            );
+            assert!(
+                recovered["projection"].get("usage").is_none(),
+                "{recovered}"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < successor_limit && resident.child.try_wait().unwrap().is_none(),
+            "token budget successor did not settle: {saved}
+{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
     finished.store(true, Ordering::Release);
     provider.join().unwrap();
     let mut observed = seen.lock().unwrap().clone();
@@ -186,7 +265,7 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
             assert_eq!(row["currentAttemptId"], attempt, "{row}");
             assert_eq!(job["status"], "cancelled", "{job}");
             assert!(
-                job["fencingToken"].as_u64().unwrap() > old_fence.unwrap(),
+                job["fencingToken"].as_u64().unwrap() > old_claim.fencing_token,
                 "{job}"
             );
         } else {

@@ -23,7 +23,7 @@ use tofu_resource_fabric::{
 };
 #[cfg(target_os = "linux")]
 use tofu_resource_fabric::{
-    native_workspace::{NativeWorkspaceMutation, SEAL_MUTATION},
+    native_workspace::{NativeWorkspaceMutation, CANCEL_EXECUTION, SEAL_MUTATION},
     workspace_execution::{WorkspaceExecCommand, WorkspaceExecResult},
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
@@ -94,6 +94,15 @@ impl WorkspaceBridge {
         };
         let (receipt, _) = tokio::try_join!(self.offer(routes, link, MUTATE, params, Some(reader)), send)?;
         serde_json::from_value(receipt).map_err(io::Error::other)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn stop_execution(
+        &self, routes: &NativeRoutes, link: &Link, ticket: &MutationTicket,
+    ) -> io::Result<MutationReceipt> {
+        let params = serde_json::to_value(ticket).map_err(io::Error::other)?;
+        let result = self.offer(routes, link, CANCEL_EXECUTION, params, None).await?;
+        serde_json::from_value(result).map_err(io::Error::other)
     }
 
     #[cfg(target_os = "linux")]

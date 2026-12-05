@@ -8,8 +8,8 @@ and delivery status. Ordinary workspace publication remains independent of
 release checks; no test is re-executed merely to construct this projection.
 
 `contracts/workspace_acceptance_v1.schema.json` is the wire authority.
-`lib/project_mod/delivery_acceptance.py` owns construction and projection;
-`integration_control._gate_commands` supplies actual observations. The record
+`packages/tofu-project/src/workspace_meta.rs` validates and projects the
+persisted evidence. The record
 binds the base commit, target commit/tree, workspace checkpoint, checker digest,
 time, and two explicit checks: built-in validation and the configured project
 command. Command text, output, credentials and local paths do not enter the
@@ -37,8 +37,16 @@ visibility remain with that owner. SQLite and native TofuDB use the same named
 storage operation. No second journal, worker, retry loop or approval grant is
 introduced. Caller-supplied origin provenance cannot create a structured record.
 
-The integration status response and integration center show candidate checks independently of task/workspace
-state, includes the exact checked revision, and lists both check outcomes.
+The native `GET /api/v4/project/integration/status` reads the authenticated
+owner's workspace and event records, Git refs, and working-tree evidence for
+the same project. The integration center shows the checked revision and both
+check outcomes independently of task and workspace state. When a registered
+checkout cannot be scanned, the response carries `dirty.scanned: false`.
+Registration verifies that the writer is a distinct checkout registered to the
+same Git repository. The selected authority reserves the work ID and checkout
+ownership together. A repeat of the same registration returns its current
+state, including any later checkpoint. Discard parks the existing work item
+in storage and preserves its Git and workspace evidence.
 Delivered or merged rows without records remain visibly unverified. Acceptance
 is scoped to the recorded candidate; it does not turn working-tree delivery
 into a gated operation. Artifact/research/creative acceptance remains with its

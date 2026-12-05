@@ -351,6 +351,8 @@ fn supported_kind(
         | "research.artifacts.get"
         | "research.directions.list"
         | "research.workspace.get"
+        | "integration.status"
+        | "integration.workspace.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"
@@ -367,6 +369,8 @@ fn supported_kind(
         | "turn.append_settled"
         | "turn.create_pair"
         | "research.workspace.put"
+        | "integration.workspace.register"
+        | "integration.workspace.discard"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,

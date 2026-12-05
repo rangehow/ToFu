@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
-use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_FRAME};
+use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP};
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
@@ -150,7 +150,21 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             }
         }
         Request::Execute(request) => {
-            let reply = match routes.execute_workspace(owner, request).await {
+            let (stop, signal) = tokio::sync::watch::channel(false);
+            let run = routes.execute_workspace(owner, request, signal);
+            tokio::pin!(run);
+            let result = tokio::select! {
+                result = &mut run => result,
+                input = stream.read_u8() => {
+                    if matches!(input, Ok(byte) if byte != WORKSPACE_EXEC_STOP) {
+                        // Close the invalid control stream, then settle the operation.
+                        let _ = stream.shutdown().await;
+                    }
+                    stop.send_replace(true);
+                    run.await
+                }
+            };
+            let reply = match result {
                 Ok(reply) => reply,
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
                     WorkspaceExecReply::Unknown { detail: error.to_string() },

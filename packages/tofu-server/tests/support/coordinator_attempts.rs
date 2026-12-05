@@ -1,11 +1,13 @@
 //! Exercise bound Coordinator Attempt admission through the public route and real storage.
 #![cfg(target_os = "linux")]
 
+use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
 use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
-use super::swarm_dispatch::{connect, connect_authority, launch_server, MODEL};
+use super::swarm_dispatch::{connect, connect_authority, launch_server, read_request, send, MODEL};
 use super::*;
 use tofu_core_rs::engine::checkpoint::{build_checkpoint, CheckpointInput};
+use tofu_core_rs::engine::cost::TurnUsageTotals;
 use tofu_core_rs::engine::events::Emitter;
 use tofu_core_rs::engine::ports::{DurableStore, StoreError};
 use tofu_core_rs::engine::serve::LiveProjection;
@@ -86,6 +88,22 @@ fn verify_attempt(sqlite: bool, operation: &str) {
         "coordinator-attempt-binding",
     );
 
+    let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let mut catalog = super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1);
+    catalog["document"]["models"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+        "input":0,"output":0,"cache_read":0,"cache_write":0,
+        "currency":"USD","unit":"per_million_tokens",
+    });
+    client
+        .command(
+            "model_routing.commit",
+            catalog.as_object(),
+            Some("coordinator-attempt-model"),
+            None,
+        )
+        .unwrap();
     let server = launch_server(&root, &connection, false);
     let turns = format!("/api/v4/conversations/{CONVERSATION}/turns");
     let source = json_response(&request_with_body(
@@ -124,6 +142,15 @@ fn verify_attempt(sqlite: bool, operation: &str) {
     if operation == "continue" {
         body["resumeAnchor"] = json!({});
     }
+    let post_attempt = |request: &Value| {
+        request_with_body(server.address, "POST", &route, None, &request.to_string())
+    };
+    let mut unrelated = body.clone();
+    unrelated["config"]["projectPath"] = json!(root.join("unrelated"));
+    assert!(post_attempt(&unrelated).starts_with("HTTP/1.1 403 "));
+    let mut forged = body.clone();
+    forged["config"]["_coordinatorReportScope"] = scope.clone();
+    assert!(post_attempt(&forged).starts_with("HTTP/1.1 403 "));
     let accepted = json_response(
         &request_with_body(server.address, "POST", &route, None, &body.to_string()),
         200,
@@ -144,6 +171,109 @@ fn verify_attempt(sqlite: bool, operation: &str) {
             format!("ckpt-{}", identity.attempt_id)
         );
     }
+    assert_eq!(
+        json_response(&post_attempt(&body), 200)["data"]["attempt"]["attemptId"],
+        next
+    );
+    run_successor(&client, &root, provider, next, operation == "continue");
+    let final_turn = read_turn_record(&client, 1, CONVERSATION, &identity.turn_id).unwrap();
+    assert_eq!(final_turn["currentAttemptId"], next);
+    assert_eq!(final_turn["status"], "completed");
+    assert!(final_turn["projection"]["content"]
+        .as_str()
+        .is_some_and(|text| text.contains("Coordinator successor verified.")));
+
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.coordination.binding.v1","key":format!("1:{binding}"),
+            "user_id":1,"expected_version":1,"value":{
+                "user_id":1,"projectPath":project,"conversationId":CONVERSATION,
+            },
+        }),
+        "advance-bound-coordinator-beyond-saved-attempt",
+    );
+    let stale = post_attempt(&json!({
+        "commandId":"coordinator-regenerate-after-binding-change",
+        "operation":"regenerate","expectedProjectionRevision":final_turn["projectionRevision"],
+        "config":{"model":MODEL},
+    }));
+    assert!(stale.starts_with("HTTP/1.1 409 "), "{stale}");
+    assert_eq!(
+        read_turn_record(&client, 1, CONVERSATION, &identity.turn_id).unwrap(),
+        final_turn
+    );
+}
+
+fn run_successor(
+    client: &tofu_storage_client::StorageV2Client,
+    root: &Path,
+    provider: TcpListener,
+    attempt: &str,
+    continued: bool,
+) {
+    let state = root.join("data/execution-service.json");
+    let log = root.join("resident-coordinator-attempt.stderr");
+    let address = provider.local_addr().unwrap();
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let (observation, observed) = mpsc::channel();
+    let handler = thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        send(
+            &mut wire,
+            json!({"content":"Coordinator successor verified.\n[END_TURN: done]"}),
+            "stop",
+        );
+        observation.send(request).unwrap();
+    });
+    wait_for_resident_ready(&mut resident, &state, &log);
+    let request = observed
+        .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+        .unwrap_or_else(|error| panic!("{error}\n{}", std::fs::read_to_string(&log).unwrap()));
+    let messages = request["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message["role"] == "user" && message["content"] == MESSAGE));
+    assert_eq!(
+        messages.iter().any(|message| {
+            message["role"] == "tool"
+                && message["tool_call_id"] == "retained"
+                && message["content"] == TOOL_RESULT
+        }),
+        continued,
+        "{request}"
+    );
+    let has_reporting = request["tools"].as_array().is_some_and(|tools| {
+        tools
+            .iter()
+            .any(|tool| tool["function"]["name"] == "report_to_user")
+    });
+    assert_eq!(has_reporting, !continued, "{request}");
+    wait_for_resident_attempt(client, attempt, &mut resident, &log);
+    handler.join().unwrap();
 }
 
 fn interrupt_with_checkpoint(
@@ -198,8 +328,17 @@ fn interrupt_with_checkpoint(
     .unwrap()
     .with_publication_fence(claim.to_json(), None);
     let mut emitter = Emitter::new(&id.task_id, &id.attempt_id);
+    let usage = TurnUsageTotals::default().record_round(
+        1,
+        MODEL,
+        "R1",
+        &json!({"prompt_tokens":12,"completion_tokens":4}),
+    );
     durable
-        .record_events(&[emitter.emit("round_start", json!({"roundNum":1})).unwrap()])
+        .record_events(&[
+            emitter.emit("round_start", json!({"roundNum":1})).unwrap(),
+            emitter.emit("round_usage", usage).unwrap(),
+        ])
         .unwrap();
     let mut effect = json!({"type":"tool_effect","roundNum":1,"toolCallId":"retained",
         "toolName":"read_file","executionEffect":{"operationId":EFFECT,"state":"entered",

@@ -120,6 +120,32 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
             .any(|value| value["outcome"] == "already_admitted"),
         "{outcomes:?}"
     );
+    let replay = call("timer.update", exact.clone(), "evaluation-manual").unwrap();
+    assert_eq!(replay, outcomes[0]);
+    let suspended = call(
+        "worker_job.defer",
+        json!({
+            "task_id":job_id,"worker_id":"evaluation-worker","fencing_token":fence,
+            "now_ms":now_ms,"available_at_ms":now_ms,"replay_cursor":0,"observed_cancel_sequence":0,
+        }),
+        "evaluation-handoff",
+    )
+    .unwrap();
+    assert_eq!(suspended["ok"], true);
+    let successor = call("worker_job.claim_next", json!({
+        "user_id":1,"worker_id":"replacement-worker","now_ms":now_ms,"task_kinds":["timer-poll"],
+    }), "replacement-lease").unwrap();
+    let successor_fence = successor["fencingToken"].as_u64().unwrap();
+    assert!(successor_fence > fence);
+    assert!(call("timer.update", exact, "expired-owner").is_err());
+    let already = call(
+        "timer.update",
+        update(timer, 1, 0, "replacement-worker", successor_fence),
+        "replacement-admission",
+    )
+    .unwrap();
+    assert_eq!(already["outcome"], "already_admitted");
+
     let query = |op, request: Value| storage.query(op, request.as_object(), None, None).unwrap();
     let timer = query("timer.get", json!({"timer_id":timer,"user_id":1}));
     assert_eq!(timer["poll_count"], 0);

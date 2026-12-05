@@ -1,0 +1,101 @@
+//! Verifies password login, issued cookie, and logout through each storage backend.
+
+use super::knowledge_batch_upload::json_response;
+use super::*;
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+const OWNER: u64 = 2;
+const ACCOUNT: &str = "password-session-fixture";
+const EMAIL: &str = "password-session@example.test";
+const PASSWORD: &str = "local-password-fixture-2026";
+const PASSWORD_HASH: &str = "pbkdf2$74101d389a87b1b74d7dd752bc98bf33$2ae26dded803c030c55b0302609b8235adf98ea358af7a81da163577231fcce6";
+
+#[test]
+fn sqlite_password_session_authenticates_and_revokes() {
+    let root = scratch("sqlite-password-session");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    seed(|payload| sidecar.seed("tenant.user.create", payload, ACCOUNT));
+    verify(
+        root,
+        json!({
+            "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+            "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
+        }),
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_password_session_authenticates_and_revokes() {
+    let root = scratch("tofudb-password-session");
+    let daemon = start_native_authority_for_owner(&root, OWNER, false);
+    let port = daemon.address.port();
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        port,
+        TOKEN.as_bytes(),
+        OWNER,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    seed(|payload| client.command("tenant.user.create", payload.as_object(), Some(ACCOUNT), None).unwrap());
+    verify(
+        root,
+        json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":OWNER,"tenantId":1}),
+    );
+}
+
+fn seed(create: impl FnOnce(Value) -> Value) {
+    let account = create(json!({
+        "user_id":ACCOUNT,"email":EMAIL,"password_hash":PASSWORD_HASH,
+        "display_name":"Password fixture","role":"user","created_at":100,
+    }));
+    assert_eq!(account["owner_user_id"], OWNER);
+}
+
+fn verify(root: PathBuf, connection: Value) {
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_AUTH_MODE", "multi-user").env("TOFUDB_OWNER_ID", OWNER.to_string());
+    });
+    let login = |email, password| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/users/login",
+            None,
+            &json!({"email":email,"password":password}).to_string(),
+        )
+    };
+    let response = login(EMAIL, PASSWORD);
+    let signed_in = json_response(&response, 200);
+    let token = signed_in["data"]["token"].as_str().unwrap();
+    assert_eq!(signed_in["data"]["user"]["id"], ACCOUNT);
+    assert!(signed_in["data"]["user"].get("password_hash").is_none());
+    let (headers, _) = response.split_once("\r\n\r\n").unwrap();
+    assert!(headers.lines().any(|line| line.split_once(':').is_some_and(|(name, value)| {
+        name.eq_ignore_ascii_case("set-cookie")
+            && value.trim_start().starts_with(&format!("tofu_session={token};"))
+            && value.contains("HttpOnly")
+    })));
+    for (email, password) in [(EMAIL, "incorrect"), ("unknown@example.test", PASSWORD)] {
+        let denied = json_response(&login(email, password), 401);
+        assert_eq!(denied["detail"], "Invalid email or password");
+    }
+    let identity = |token| {
+        json_response(
+            &request_with_token(server.address, "GET", "/api/v4/keys/whoami", Some(token)),
+            200,
+        )
+    };
+    let known = identity(token);
+    assert_eq!(known["data"]["authenticated"], true);
+    assert_eq!(known["data"]["owner_id"], OWNER);
+    assert_eq!(known["data"]["account_user_id"], ACCOUNT);
+    json_response(
+        &request_with_body(server.address, "POST", "/api/v4/users/logout", Some(token), "{}"),
+        200,
+    );
+    assert_eq!(identity(token)["data"]["authenticated"], false);
+}

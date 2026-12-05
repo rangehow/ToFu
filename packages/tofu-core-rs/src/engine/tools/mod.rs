@@ -1140,7 +1140,8 @@ mod tests {
             stream.write_all(br#"{"state":"finished","node":"paired","output":{"stdout":"/srv/project/subdir\n","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false}}"#).unwrap();
         });
         assert!(matches!(port.run(&call, &cancel), ToolRun::Finished { is_error: false, output }
-            if output.contains("Node: paired") && output.contains("/srv/project/subdir")));
+            if output.starts_with("$ pwd\nNode: paired\n")
+                && output.contains("/srv/project/subdir") && output.ends_with("[exit code: 0]")));
         peer.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }

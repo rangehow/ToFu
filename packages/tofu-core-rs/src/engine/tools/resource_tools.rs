@@ -104,6 +104,14 @@ impl ProductionToolPort {
             }
             match relay_socket::request_workspace_exec(stream, endpoint.owner, &request) {
                 Ok(WorkspaceExecReply::Finished { node, output }) => {
+                    let mut stderr = output.stderr;
+                    if output.truncated {
+                        stderr.push_str("\n[Node output truncated]\n");
+                    }
+                    if let Some(error) = &output.error {
+                        stderr.push('\n');
+                        stderr.push_str(error);
+                    }
                     let result = super::command::CommandOutcome {
                         exit_code: output.exit_code,
                         signal: None,
@@ -112,19 +120,11 @@ impl ProductionToolPort {
                         backgrounded: false,
                         background_command_id: None,
                         error_kind: output.error.as_ref().map(|_| "node_command_failed".into()),
-                        stdout: output.stdout,
-                        stderr: output.stderr,
+                        stdout: format!("Node: {node}\n{}", output.stdout),
+                        stderr,
                         pid: None,
                     };
-                    let mut text = format!("Node: {node}\n{}", result.format_tool_output(command));
-                    if output.truncated {
-                        text.push_str("\n[Node output truncated]");
-                    }
-                    if let Some(error) = output.error {
-                        text.push('\n');
-                        text.push_str(&error);
-                    }
-                    ToolRun::Finished { output: text, is_error: result.is_error() }
+                    ToolRun::Finished { output: result.format_tool_output(command), is_error: result.is_error() }
                 }
                 Ok(WorkspaceExecReply::Refused { detail }) => refuse(&detail),
                 Ok(WorkspaceExecReply::Unknown { detail }) => ToolRun::LostAfterEntry { detail },

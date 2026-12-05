@@ -169,6 +169,15 @@ pub struct NewCommand {
     pub now: f64,
 }
 
+/// The pickup state of a targeted, pending command. A withdrawal and
+/// the desktop poll's claim use the same queue lock.
+#[derive(Debug, PartialEq)]
+pub enum PendingPickup {
+    WaitUntil(f64),
+    Withdrawn,
+    ObserveCompletion,
+}
+
 pub struct DesktopEngine {
     inner: Mutex<Inner>,
 }
@@ -371,16 +380,7 @@ impl DesktopEngine {
         let Some(agent) = inner.agents.get(agent_id) else {
             return Value::Null;
         };
-        if agent.get("user_id").and_then(Value::as_str) != Some(user_id) {
-            return Value::Null;
-        }
-        if now
-            - agent
-                .get("last_seen")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0)
-            >= window
-        {
+        if !Self::connection_expiry(agent, user_id, window).is_some_and(|expiry| now < expiry) {
             return Value::Null;
         }
         json!({
@@ -390,6 +390,11 @@ impl DesktopEngine {
             "connection_epoch": agent.get("connection_epoch").cloned().unwrap_or(Value::Null),
             "connected_at": agent.get("connected_at").cloned().unwrap_or(Value::Null),
         })
+    }
+
+    fn connection_expiry(agent: &Value, user_id: &str, window: f64) -> Option<f64> {
+        (agent["user_id"].as_str() == Some(user_id))
+            .then(|| agent["last_seen"].as_f64().unwrap_or(0.0) + window)
     }
 
     fn agents_liveness_snapshot(inner: &Inner) -> Value {
@@ -571,6 +576,32 @@ impl DesktopEngine {
             .unwrap_or(Value::Null);
         inner.commands.remove(cmd_id);
         snapshot
+    }
+
+    /// Check the target's current liveness and withdraw an unclaimed command
+    /// under the same lock used to deliver it in a desktop poll.
+    pub fn pending_pickup(&self, cmd_id: &str, now: f64, deadline_elapsed: bool) -> PendingPickup {
+        let mut inner = self.lock();
+        let Some(command) = inner.commands.get(cmd_id) else {
+            return PendingPickup::ObserveCompletion;
+        };
+        if command.settled || command.claimed_agent_id.is_some() {
+            return PendingPickup::ObserveCompletion;
+        }
+        let Some(target) = command.target_agent_id.as_deref() else {
+            return PendingPickup::ObserveCompletion;
+        };
+        let expiry = inner.agents.get(target).and_then(|agent| {
+            Self::connection_expiry(agent, &command.user_id, config::connected_window_s())
+        });
+        if !deadline_elapsed {
+            if let Some(expiry) = expiry.filter(|expiry| now < *expiry) {
+                return PendingPickup::WaitUntil(expiry);
+            }
+        }
+        inner.commands.remove(cmd_id);
+        inner.streams.remove(cmd_id);
+        PendingPickup::Withdrawn
     }
 
     pub fn pending_commands_count(&self) -> usize {

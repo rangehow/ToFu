@@ -1132,3 +1132,63 @@ fn state_reset_and_clear_agents_isolate_specs() {
         json!(0.0)
     );
 }
+
+#[test]
+fn pending_pickup_tracks_live_poll_and_withdraws_only_unclaimed_commands() {
+    use crate::config::connected_window_s;
+    use crate::state::{AgentRegistration, DesktopEngine, NewCommand, PendingPickup};
+
+    let engine = DesktopEngine::default();
+    let now = 10_000.0;
+    let register_at = |time| {
+        engine.register_agent(AgentRegistration {
+            agent_id: "provider",
+            user_id: "owner",
+            key_id: "credential",
+            meta: json!({
+                "agent_id": "provider",
+                "protocol_version": crate::config::protocol_version(),
+                "capabilities": {"egress": true}
+            }).as_object().unwrap(),
+            now: time,
+            merged_manifest: Value::Null,
+            resync_required: false,
+        }).unwrap();
+    };
+    let enqueue_read = |id: &str| {
+        engine.enqueue_command(NewCommand {
+            cmd_type: "egress_http".into(),
+            params: json!({}),
+            target_agent_id: Some("provider".into()),
+            user_id: "owner".into(),
+            cmd_id: id.into(),
+            ttl: None,
+            stream_limits: None,
+            fire_and_forget: false,
+            now,
+        }).unwrap();
+    };
+
+    register_at(now);
+    let expires = now + connected_window_s();
+    enqueue_read("waiting");
+    assert_eq!(engine.pending_pickup("waiting", now, false), PendingPickup::WaitUntil(expires));
+    register_at(now + 1.0);
+    assert_eq!(engine.pending_pickup("waiting", expires, false), PendingPickup::WaitUntil(expires + 1.0));
+    assert_eq!(engine.pending_pickup("waiting", expires + 1.0, false), PendingPickup::Withdrawn);
+    assert!(engine.command_snapshot("waiting", false).is_null());
+    assert!(engine.take_pending_commands("provider", "owner", tiers(), expires + 1.0)
+        .unwrap().as_array().unwrap().is_empty());
+
+    register_at(now);
+    enqueue_read("claimed");
+    let deliveries = engine.take_pending_commands("provider", "owner", tiers(), now).unwrap();
+    assert_eq!(deliveries[0]["id"], "claimed");
+    assert_eq!(engine.command_snapshot("claimed", false)["delivery_acknowledged"], false);
+    assert_eq!(engine.pending_pickup("claimed", expires, true), PendingPickup::ObserveCompletion);
+    assert_eq!(engine.command_snapshot("claimed", false)["claimed_agent_id"], "provider");
+
+    enqueue_read("deadline");
+    assert_eq!(engine.pending_pickup("deadline", now, true), PendingPickup::Withdrawn);
+    assert_eq!(engine.pending_pickup("missing", expires, true), PendingPickup::ObserveCompletion);
+}

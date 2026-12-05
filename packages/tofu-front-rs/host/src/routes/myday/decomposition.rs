@@ -1,6 +1,6 @@
 //! Detached owner-scoped model flights for My Day goal decomposition.
 
-use super::{cas_update_goal, get_goal_row, load_newest_dispatch_rows, GoalError};
+use super::{cas_update_goal, evidence, get_goal_row, goal_is_linked, GoalError};
 use crate::auth::AuthContext;
 use crate::routes::devices::DesktopCommands;
 use crate::routes::execution::SharedTaskExecutionPort;
@@ -15,7 +15,7 @@ use http::{Method, Response, StatusCode};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tofu_business_domains::myday::{dispatch, goal_view, MyDayState};
+use tofu_business_domains::myday::{dispatch, MyDayState};
 use tofu_knowledge_studio::daily_report::llm::extract_json;
 use tokio::sync::watch;
 
@@ -137,19 +137,15 @@ async fn run(
     desktop: Arc<DesktopCommands>,
 ) -> Completion {
     let (goal, _) = get_goal_row(store, *owner, goal_id).await?;
-    let mut workers = Value::Null;
-    if let (Some(project), Some(source)) = (
-        goal["link"]["projectPath"].as_str(),
-        goal["link"]["sourceAttemptId"].as_str(),
-    ) {
-        if let Ok(rows) = load_newest_dispatch_rows(store, *owner, project).await {
-            let rows: Vec<_> = rows
-                .into_iter()
-                .filter(|row| row["request"]["delegation"]["attemptId"] == source)
-                .collect();
-            workers = call("myday_evidence_worker_evidence", &json!({"rows": rows}))?;
-        }
-    }
+    let workers = if let Some(link) = goal.get("link").filter(|link| !link.is_null()) {
+        let busy = evidence::busy(store, *owner).await.map_err(GoalError::Storage)?;
+        let (workers, _) = evidence::linked_workers(store, *owner, link, &busy)
+            .await
+            .map_err(GoalError::Storage)?;
+        workers
+    } else {
+        Vec::new()
+    };
     let messages = call(
         "myday_decompose_build_messages",
         &json!({"goal": goal, "workers": workers}),
@@ -194,7 +190,12 @@ async fn run(
     if updated.get("text") != goal.get("text") || updated.get("link") != goal.get("link") {
         return Err(Failure::Stale);
     }
-    Ok(goal_view(&Value::Object(updated), None, false))
+    let busy = if goal_is_linked(&updated) {
+        evidence::busy(store, *owner).await.ok()
+    } else {
+        None
+    };
+    Ok(evidence::project_goal(store, *owner, &updated, busy.as_deref(), false).await)
 }
 
 fn call(operation: &str, payload: &Value) -> Result<Value, Failure> {

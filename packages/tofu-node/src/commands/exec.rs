@@ -540,7 +540,7 @@ pub fn start_streamed_command(
     on_exit: ExitSink,
     cancel: Stop,
 ) -> Result<(), String> {
-    start_streamed_command_with_cancel(command, cwd, timeout, shell, on_chunk, on_exit, move || cancel.is_set())
+    start_streamed_command_with_cancel(command, cwd, timeout, shell, &[], on_chunk, on_exit, move || cancel.is_set())
 }
 
 pub(crate) fn start_streamed_command_with_cancel(
@@ -548,6 +548,7 @@ pub(crate) fn start_streamed_command_with_cancel(
     cwd: &Path,
     timeout: Option<f64>,
     shell: Option<&str>,
+    envs: &[(String, String)],
     on_chunk: ChunkSink,
     on_exit: ExitSink,
     cancelled: impl Fn() -> bool + Send + 'static,
@@ -571,7 +572,7 @@ pub(crate) fn start_streamed_command_with_cancel(
             .map_err(|e| e.to_string())?
             .join(cwd)
     };
-    match spawn_supervisor(&launch, &cwd, &[]) {
+    match spawn_supervisor(&launch, &cwd, envs) {
         Ok(child) => {
             let deadline = timeout.map(|t| Instant::now() + Duration::from_secs_f64(t));
             std::thread::spawn(move || watch(child, deadline, on_chunk, on_exit, cancelled));

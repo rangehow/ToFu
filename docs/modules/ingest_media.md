@@ -224,10 +224,13 @@ survey, evaluated ideas, terminal record and list index together. Existing
 artifacts with identical content can be acknowledged again. An artifact
 conflict or stale record version rolls back the entire transaction.
 
-NativeDB and the SQL authority can settle a manuscript when shared kernel
-evidence proves the original executor exited on its recorded host, the first
-response carries a matching native Responses final-answer item with no tool
-calls, and the original request, usage and workspace revision are verified.
+`POST /api/v4/research/actions/{task_id}/resume` can settle an owned manuscript
+on TofuDB or SQLite. Recovery requires the original executor to have exited
+on its recorded host, the first response to carry a matching native Responses
+final-answer item with no tool calls, and verification of the original request,
+usage and workspace revision.
+Both authorities recheck the executor identity and the response digest in the
+original usage receipt while committing the workspace and terminal together.
 Retained reasoning items before the final answer are permitted and stay out
 of the recovered result.
 Recovery verifies the visible root answer against the concatenated native text
@@ -236,17 +239,18 @@ require the resident continuation owner.
 Disabled capabilities and bindings for other actions do not block recovery.
 The no-tool settlement path requires the recovered action to have no enabled
 applicable capability.
-The workspace update and normal action terminal result share one transaction.
 The original accounting is retained without a further model call. Actions
 with unfinished model calls, tool effects or later rounds require their
 resident continuation owner.
 
 A completed first-call analysis can also recover claims from a retained,
-accounted final answer when it cites a current run whose successful receipt
-matches an earlier owned experiment terminal. The existing analysis cleaner
-removes unverified references and the transaction rechecks the original
-analysis and experiment records before committing the claims and task result.
-This recovery path supports claims tied to one experiment run.
+accounted final answer. Its cited current runs must match independently
+successful experiment terminals for the same owner, direction and language.
+The existing analysis cleaner removes unrecognized references. SQLite and
+TofuDB recheck every named experiment terminal, its receipt and the workspace
+revision in the same transaction that saves the claims and analysis result.
+A repeated resume returns the terminal receipt. Missing, replaced or mismatched
+source receipts leave the original workspace and accounting intact.
 
 A completed auto-research direction opens an owner-scoped Research Foundry program. `contracts/research_program_v1.schema.json` is the authority for its falsification protocol, capability bindings, run/claim caps, LaTeX source tree, and compile/publication receipts. `PUT` uses compare-and-swap (409 on stale); submission readiness is derived, never a stored percentage. `research-action` jobs (`experiment`/`analyze`/`manuscript`/`compile`/`publish`) reuse the guarded Paper Agent loop with a narrower least-authority epoch: an MCP tool runs only when its exact namespaced name + schema hash are saved under a capability, and deterministic settlement requires a successful call receipt (model prose cannot assert a passing run/compile/publish). Report/Q&A/Deepen loops freeze one `PaperToolEpochV2` (provider wire projection + server-owned executable catalog); `tools.schemaBudgetTokens` applies the optional-tool cost target, and the fixed `search_tools`/`execute_tools` pair routes through the shared permission/validation/approval/settlement pipeline. These stages share one finite-progress policy: three identical call+world rounds halt before a fourth duplicate execution, and an aborted Q&A loop stays `aborted`.
 

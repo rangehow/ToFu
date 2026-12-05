@@ -190,12 +190,7 @@ pub struct ActionSettlement {
     pub analysis: Option<AnalysisEvidence>,
 }
 
-#[derive(Clone, Debug)]
-pub struct AnalysisEvidence {
-    pub request_digest: String,
-    pub experiment_task: String,
-    pub run_id: String,
-}
+pub use tofu_contracts::research_analysis_resume::AnalysisEvidence;
 
 #[derive(Clone, Debug)]
 pub enum ResearchRequest {
@@ -981,44 +976,42 @@ fn validate_analysis_source(
     {
         return Err(invalid());
     }
-    if binding["task_id"] == evidence.experiment_task {
-        return Err(invalid());
-    }
     let owner = tx.owner_user_id();
-    let experiment = json!({"task_id":evidence.experiment_task}).to_string();
-    let experiment_key = format!("{owner}:{:x}:", Sha256::digest(experiment.as_bytes()));
-    let (prior, 1) = research_action_record(database, tx, ACTION_TERMINAL, &experiment_key)?
-        .ok_or_else(invalid)? else { return Err(invalid()); };
-    if prior["schema_version"] != 1 || prior["user_id"] != owner || prior["task_id"] != evidence.experiment_task
-        || prior["direction_hash"] != binding["direction_hash"] || prior["lang"] != binding["lang"]
-        || prior["action"] != "experiment" || prior["status"] != "done"
-        || prior["replay_allowed"] != false || prior["result"]["action"] != "experiment"
-    {
-        return Err(invalid());
-    }
     let workspace = workspace_get(database, tx, binding["direction_hash"].as_str().ok_or_else(invalid)?,
         binding["lang"].as_str().ok_or_else(invalid)?)?.ok_or_else(invalid)?;
     let current: Value = serde_json::from_slice(&workspace).map_err(|_| invalid())?;
-    let runs = &current["workspace"]["runs"];
-    let matched = runs.as_array().into_iter().flatten().find(|run| {
-        run["id"] == evidence.run_id && run["task_id"] == evidence.experiment_task
-            && run["execution_status"] == "completed"
-    }).ok_or_else(invalid)?;
     let updated = &settlement.terminal["result"]["workspace"];
     if current["revision"] != binding["revision"] || updated["stage"] != "evidence"
         || ["runs", "figures", "tables", "hypothesis", "protocol", "source_files", "manuscript",
             "compilation", "publication", "capability_bindings"].iter()
             .any(|field| updated[field] != current["workspace"][field])
-        || !prior["result"]["workspace"]["runs"].as_array().is_some_and(|runs| runs.contains(matched))
-        || !matched["tool_receipts"].as_array().is_some_and(|receipts| receipts.iter().any(|row| {
-            row["status"] == "done" && row["result_digest"].as_str().is_some_and(|digest| digest.len() == 64
-                && digest.bytes().all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f')))
-                && row["artifact_ref"].as_str().is_some_and(|path| !path.is_empty())
-                && matched["artifact_refs"].as_array().is_some_and(|refs| refs.contains(&row["artifact_ref"]))
-        }))
     {
         return Err(invalid());
     }
+    let runs = current["workspace"]["runs"].as_array().ok_or_else(invalid)?;
+    if evidence.sources.len() > runs.len() {
+        return Err(invalid());
+    }
+    let mut attested = Vec::with_capacity(evidence.sources.len());
+    for source in &evidence.sources {
+        let experiment = json!({"task_id":source.experiment_task}).to_string();
+        let experiment_key = format!("{owner}:{:x}:", Sha256::digest(experiment.as_bytes()));
+        let (prior, 1) = research_action_record(database, tx, ACTION_TERMINAL, &experiment_key)?
+            .ok_or_else(invalid)? else { return Err(invalid()); };
+        let run = runs.iter().find(|run| source.matches_run(run)).ok_or_else(invalid)?;
+        if !source.attests(&prior, binding, run) {
+            return Err(invalid());
+        }
+        attested.push(run);
+    }
+    if evidence.sources.iter().any(|source| source.terminal_digest.is_some())
+        && !tofu_contracts::research_analysis_resume::claims_use_attested_runs(
+            &current["workspace"]["claims"], &updated["claims"], &attested,
+        )
+    {
+        return Err(invalid());
+    }
+
     Ok(())
 }
 

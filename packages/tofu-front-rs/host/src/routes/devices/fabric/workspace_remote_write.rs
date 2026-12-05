@@ -322,6 +322,7 @@ impl Binding<'_> {
             operation: RemoteMutation { ticket: ticket.clone(), relative: path.relative },
             command: request.command,
             timeout_seconds: request.timeout_seconds,
+            services: request.services,
             stop_receipts,
         };
         let run = routes.workspace_bridge.execute(routes, &link, command);

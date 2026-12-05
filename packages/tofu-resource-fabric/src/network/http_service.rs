@@ -1,6 +1,6 @@
 //! Named HTTP reads bind a logical address to an exact node offer and Home grant.
 
-use super::placement::{place_network_with_exports, NetworkPlacementRequest};
+use super::placement::{place_network_with_exports, PlacementPaths, NetworkPlacementRequest};
 use super::public_page::MAX_TARGET_BYTES;
 use super::{BridgeKind, DataClassification, NetworkServiceExport};
 use crate::{discovery::NodeManifest, domain::Inventory, NodeId, ServiceId};
@@ -126,7 +126,7 @@ pub fn place_http_service(
     };
     // The exact endpoint remains in the grant and observation. The alias is
     // only the caller's address and never a destination to dial.
-    let selected = place_network_with_exports(inventory, &request, now, |export| {
+    let selected = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary, |export| {
         export.data_policy.allowed_environments.is_empty()
             && HttpService::from_export(export).is_some_and(|service| {
                 service.id() == id

@@ -1,7 +1,7 @@
 //! TCP service identities and placement for explicitly shared byte streams.
 
 use super::http_service::{address, parse_address};
-use super::placement::{place_network_with_exports, NetworkPlacementRequest};
+use super::placement::{place_network_with_exports, NetworkPlacementRequest, PlacementPaths};
 use super::public_page::MAX_TARGET_BYTES;
 use super::{BridgeKind, DataClassification, NetworkServiceExport};
 use crate::{discovery::NodeManifest, domain::Inventory, NodeId, ServiceId};
@@ -146,17 +146,23 @@ pub fn place_tcp_service<'a>(
         data_classification: DataClassification::Internal,
         requires_source_egress: true,
         preferred_provider_nodes: Vec::new(),
-        excluded_provider_nodes: [consumer.clone()].into(),
+        excluded_provider_nodes: Default::default(),
     };
-    let selected = place_network_with_exports(inventory, &request, now, |export| {
-        export.data_policy.allowed_environments.is_empty()
-            && TcpService::from_export(export).is_some_and(|service| {
-                service.id() == id
-                    && inventory
-                        .manifest(&export.provider_node_id)
-                        .is_some_and(|manifest| service.is_declared_by(manifest, now))
-            })
-    })
+    let selected = place_network_with_exports(
+        inventory,
+        &request,
+        now,
+        PlacementPaths::NamedTcpRelay,
+        |export| {
+            export.data_policy.allowed_environments.is_empty()
+                && TcpService::from_export(export).is_some_and(|service| {
+                    service.id() == id
+                        && inventory
+                            .manifest(&export.provider_node_id)
+                            .is_some_and(|manifest| service.is_declared_by(manifest, now))
+                })
+        },
+    )
     .ok()?;
     let export = inventory
         .network_exports

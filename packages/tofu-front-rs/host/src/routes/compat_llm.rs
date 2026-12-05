@@ -10,7 +10,7 @@
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::{
-    request_bytes, resolve_owner_provider_target, sse_channel_response, stream_post_lines,
+    request_bytes, resolve_owner_provider_target, sse_channel_response,
 };
 use crate::routes::llm_live::{
     build_upstream_chat_request, extract_completion_parts, parse_blocking_completion,
@@ -24,6 +24,8 @@ use bytes::Bytes;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
+
+mod sse;
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST
@@ -42,18 +44,18 @@ fn openai_error(
     err_type: &str,
     message: &str,
 ) -> Response<BoxBody> {
-    raw_json_response(
-        method,
-        status,
-        &json!({
-            "error": {
-                "message": message,
-                "type": err_type,
-                "param": Value::Null,
-                "code": status.as_u16().to_string(),
-            }
-        }),
-    )
+    raw_json_response(method, status, &openai_error_body(status, err_type, message))
+}
+
+fn openai_error_body(status: StatusCode, err_type: &str, message: &str) -> Value {
+    json!({
+        "error": {
+            "message": message,
+            "type": err_type,
+            "param": Value::Null,
+            "code": status.as_u16().to_string(),
+        }
+    })
 }
 
 fn anthropic_error(
@@ -62,17 +64,17 @@ fn anthropic_error(
     err_type: &str,
     message: &str,
 ) -> Response<BoxBody> {
-    raw_json_response(
-        method,
-        status,
-        &json!({
-            "type": "error",
-            "error": {
-                "type": err_type,
-                "message": message,
-            }
-        }),
-    )
+    raw_json_response(method, status, &anthropic_error_body(err_type, message))
+}
+
+fn anthropic_error_body(err_type: &str, message: &str) -> Value {
+    json!({
+        "type": "error",
+        "error": {
+            "type": err_type,
+            "message": message,
+        },
+    })
 }
 
 fn estimate_tokens_from_value(v: &Value) -> u64 {
@@ -245,62 +247,17 @@ pub(crate) async fn handle(
             );
             if stream {
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
-                let model_id = target.model_id.clone();
-                let cid = format!(
-                    "chatcmpl-{}",
-                    random_hex(8).unwrap_or_else(|_| "0".to_owned())
-                );
-                let protocol = target.protocol.clone();
-                tokio::spawn(async move {
-                    let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
-                    let fut = tokio::spawn(async move {
-                        stream_post_lines(&url, &hdrs, req_bytes, 180, line_tx).await
-                    });
-                    while let Some(line) = line_rx.recv().await {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() || trimmed.starts_with(':') {
-                            continue;
-                        }
-                        if let Some(rest) = trimmed.strip_prefix("data:") {
-                            let d = rest.trim();
-                            if d == "[DONE]" {
-                                continue;
-                            }
-                            if protocol == "anthropic" {
-                                if let Ok(v) = serde_json::from_str::<Value>(d) {
-                                    if v.get("type").and_then(Value::as_str)
-                                        == Some("content_block_delta")
-                                    {
-                                        if let Some(txt) = v
-                                            .get("delta")
-                                            .and_then(|x| x.get("text"))
-                                            .and_then(Value::as_str)
-                                        {
-                                            let chunk = json!({
-                                                "id": cid,
-                                                "object": "chat.completion.chunk",
-                                                "created": now_seconds() as i64,
-                                                "model": model_id,
-                                                "choices": [{"index": 0, "delta": {"content": txt}, "finish_reason": Value::Null}],
-                                            });
-                                            let _ = tx
-                                                .send(Bytes::from(format!("data: {chunk}\n\n")))
-                                                .await;
-                                        }
-                                    }
-                                }
-                            } else if tx
-                                .send(Bytes::from(format!("data: {d}\n\n")))
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                    let _ = fut.await;
-                    let _ = tx.send(Bytes::from_static(b"data: [DONE]\n\n")).await;
-                });
+                tokio::spawn(sse::relay(
+                    sse::Dialect::OpenAi,
+                    sse::Dialect::from_provider(&target.protocol),
+                    format!(
+                        "chatcmpl-{}",
+                        random_hex(8).unwrap_or_else(|_| "0".to_owned())
+                    ),
+                    target.model_id,
+                    (url, hdrs, req_bytes),
+                    tx,
+                ));
                 return Some(sse_channel_response(rx, request_id, &[]));
             }
             match request_bytes(
@@ -620,74 +577,14 @@ pub(crate) async fn handle(
             let msg_id = format!("msg_{}", random_hex(12).unwrap_or_else(|_| "0".to_owned()));
             if stream {
                 let (tx, rx) = mpsc::channel::<Bytes>(64);
-                let model_id = target.model_id.clone();
-                let protocol = target.protocol.clone();
-                tokio::spawn(async move {
-                    let start = json!({
-                        "type": "message_start",
-                        "message": {
-                            "id": msg_id,
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [],
-                            "model": model_id,
-                            "stop_reason": Value::Null,
-                            "usage": {"input_tokens": 0, "output_tokens": 0},
-                        }
-                    });
-                    let _ = tx
-                        .send(Bytes::from(format!(
-                            "event: message_start\ndata: {start}\n\n"
-                        )))
-                        .await;
-                    let (line_tx, mut line_rx) = mpsc::channel::<String>(64);
-                    let fut = tokio::spawn(async move {
-                        stream_post_lines(&url, &hdrs, req_bytes, 180, line_tx).await
-                    });
-                    while let Some(line) = line_rx.recv().await {
-                        let trimmed = line.trim();
-                        if trimmed.is_empty() || trimmed.starts_with(':') {
-                            continue;
-                        }
-                        if protocol == "anthropic" {
-                            if trimmed.starts_with("data:") {
-                                let _ = tx.send(Bytes::from(format!("{trimmed}\n\n"))).await;
-                            }
-                        } else if let Some(rest) = trimmed.strip_prefix("data:") {
-                            let d = rest.trim();
-                            if d == "[DONE]" {
-                                continue;
-                            }
-                            if let Ok(v) = serde_json::from_str::<Value>(d) {
-                                if let Some(txt) = v
-                                    .get("choices")
-                                    .and_then(Value::as_array)
-                                    .and_then(|a| a.first())
-                                    .and_then(|c| c.get("delta"))
-                                    .and_then(|dl| dl.get("content"))
-                                    .and_then(Value::as_str)
-                                {
-                                    let ev = json!({
-                                        "type": "content_block_delta",
-                                        "index": 0,
-                                        "delta": {"type": "text_delta", "text": txt},
-                                    });
-                                    let _ = tx
-                                        .send(Bytes::from(format!(
-                                            "event: content_block_delta\ndata: {ev}\n\n"
-                                        )))
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                    let _ = fut.await;
-                    let _ = tx
-                        .send(Bytes::from_static(
-                            b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-                        ))
-                        .await;
-                });
+                tokio::spawn(sse::relay(
+                    sse::Dialect::Anthropic,
+                    sse::Dialect::from_provider(&target.protocol),
+                    msg_id,
+                    target.model_id,
+                    (url, hdrs, req_bytes),
+                    tx,
+                ));
                 return Some(sse_channel_response(rx, request_id, &[]));
             }
             match request_bytes(

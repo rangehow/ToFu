@@ -12,10 +12,8 @@ use crate::routes::execution::{
 use crate::routes::http_client::{PaidChatRoute, ResolvedProviderTarget};
 use crate::routes::{billing, sha256_hex, NativeRoutes};
 
-pub(super) fn enabled(routes: &NativeRoutes, auth: &AuthContext) -> bool {
-    !auth.via_open_mode
-        && !auth.account_user_id.is_empty()
-        && billing::billing_enabled(&routes.data_dir())
+pub(super) fn has_wallet(auth: &AuthContext) -> bool {
+    !auth.via_open_mode && !auth.account_user_id.is_empty()
 }
 
 pub(super) struct PreparedAdmission {

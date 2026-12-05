@@ -474,6 +474,7 @@ impl Server {
                         health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] = json!(1);
                         health[tofu_contracts::live_guidance::SQLITE_COORDINATOR_CAPABILITY] = json!(1);
                         health[tofu_contracts::live_guidance::SQLITE_MANAGED_CAPABILITY] = json!(1);
+                        health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
                         health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
                         health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
                     }
@@ -488,6 +489,7 @@ impl Server {
                     health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
                     health[tofu_contracts::account_read::WALLET_LEDGER_HEALTH_FIELD] = json!(1);
                     health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
+                    health[tofu_contracts::account_read::ADMIN_DIRECTORY_HEALTH_FIELD] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
                         health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
@@ -601,10 +603,10 @@ impl Server {
         let payload_value = account_patch_body.as_ref().unwrap_or(&payload_value);
         let payload = payload_value.as_object().expect("authority payload is an object");
         use tofu_contracts::account_read::{
-            AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD,
+            AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD,
             BILLING_SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, WALLET_GET,
         };
-        let (scope_field, other_field) = if operation == ADMIN_USER_GET {
+        let (scope_field, other_field) = if matches!(operation.as_str(), ADMIN_USER_GET | ADMIN_USER_LIST) {
             (ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD)
         } else {
             (BILLING_SCOPE_FIELD, ADMIN_USER_SCOPE_FIELD)
@@ -619,6 +621,8 @@ impl Server {
             .map_err(|_| read_scope_error())?;
         if account_read.is_some_and(|scope| {
             self.backend.backend_name() != "sqlite" || kind != "query" || !scope.permits(&operation)
+                || (operation == ADMIN_USER_LIST
+                    && payload.get("user_id").and_then(Value::as_u64) != Some(scope.owner_user_id))
         }) {
             return Err(read_scope_error());
         }

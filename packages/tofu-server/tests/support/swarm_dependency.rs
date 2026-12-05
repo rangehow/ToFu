@@ -17,6 +17,7 @@ const CALL: &str = "one-swarmed-dependency";
 
 #[derive(Clone, Copy, Debug)]
 enum Predecessor {
+    ConfirmedSuccess,
     ConfirmedFailure,
     AgentStop,
     RunStop,
@@ -27,6 +28,7 @@ enum Predecessor {
 impl Predecessor {
     fn final_status(self) -> &'static str {
         match self {
+            Self::ConfirmedSuccess => "completed",
             Self::AgentStop | Self::RunStop => "cancelled",
             Self::ConfirmedFailure | Self::LostStream | Self::LostResident => "failed",
         }
@@ -40,6 +42,7 @@ impl Predecessor {
 #[test]
 fn sqlite_swarm_releases_only_confirmed_prerequisites() {
     for predecessor in [
+        Predecessor::ConfirmedSuccess,
         Predecessor::ConfirmedFailure,
         Predecessor::AgentStop,
         Predecessor::RunStop,
@@ -53,6 +56,7 @@ fn sqlite_swarm_releases_only_confirmed_prerequisites() {
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_releases_only_confirmed_prerequisites() {
     for predecessor in [
+        Predecessor::ConfirmedSuccess,
         Predecessor::ConfirmedFailure,
         Predecessor::AgentStop,
         Predecessor::RunStop,
@@ -171,6 +175,11 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                 handlers.push(thread::spawn(move || {
                     proceed.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
                     match predecessor {
+                        Predecessor::ConfirmedSuccess => send(
+                            &mut wire,
+                            json!({"content":"The first worker observed ORANGE_7."}),
+                            "stop",
+                        ),
                         Predecessor::ConfirmedFailure => send(
                             &mut wire,
                             json!({"content":"Stopped at provider length."}),
@@ -198,7 +207,14 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                 let evidence: Value = serde_json::from_str(evidence).unwrap();
                 assert_eq!(evidence["agent_id"], "first");
                 assert_eq!(evidence["status"], predecessor.final_status());
-                assert!(evidence["result"]["error_message"].is_string());
+                if matches!(predecessor, Predecessor::ConfirmedSuccess) {
+                    assert_eq!(
+                        evidence["result"]["final_answer"],
+                        "The first worker observed ORANGE_7."
+                    );
+                } else {
+                    assert!(evidence["result"]["error_message"].is_string());
+                }
                 published.send(("dependent", evidence)).unwrap();
                 send(
                     &mut wire,

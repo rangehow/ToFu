@@ -210,6 +210,7 @@ struct Loop<'a> {
     deadline_usage_unconfirmed: bool,
     tool_limit: Option<u64>,
     admitted_tool_calls: u64,
+    bounded_tool_receipt_error: Option<StoreError>,
     trace: SessionOutcome,
 }
 
@@ -272,6 +273,7 @@ pub fn run_with_runtime(
         deadline_usage_unconfirmed: false,
         tool_limit: ports.tools.attended_tool_limit(),
         admitted_tool_calls: 0,
+        bounded_tool_receipt_error: None,
         trace: SessionOutcome {
             kind: TerminalKind::Error,
             terminal_committed: false,
@@ -470,9 +472,15 @@ impl Loop<'_> {
                         attended_tool_budget::refusal(limit, self.admitted_tool_calls, &tool_calls)
                     }) {
                         self.refuse_tool_batch(round, &tool_calls, reason);
+                        if let Some(error) = self.bounded_tool_receipt_error.take() {
+                            return self.settle_storage_failure(&error);
+                        }
                         return self.settle_failed(round, "error", "budget_exceeded", reason);
                     }
                     self.run_tools(round, &tool_calls, pre_executed);
+                    if let Some(error) = self.bounded_tool_receipt_error.take() {
+                        return self.settle_storage_failure(&error);
+                    }
                     self.checkpoint(None);
                     self.emit(
                         "round_end",
@@ -1266,7 +1274,8 @@ impl Loop<'_> {
                 result = notice.preview;
             }
         }
-        if effect.recovery != RecoveryPolicy::ReadOnly {
+
+        if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
                 "toolCallId": call.id, "executionEffect": effect.to_json(),
@@ -1274,7 +1283,11 @@ impl Loop<'_> {
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.
-            let _ = self.retry_transient(|store| store.commit_tool_settlement(&settlement));
+            if let Err(error) = self.retry_transient(|store| store.commit_tool_settlement(&settlement)) {
+                if self.tool_limit.is_some() {
+                    self.bounded_tool_receipt_error.get_or_insert(error);
+                }
+            }
         }
         self.emit(
             "tool_complete",

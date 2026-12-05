@@ -1,7 +1,10 @@
 //! Exercise a real local file tool and a nested agent request under an attended tool allowance.
 use super::swarm_dispatch::{MODEL, connect_authority, read_request, send, start_swarm_resident};
 use super::*;
-use tofu_core_rs::engine::storage_v2::{read_attempt, read_turn_record};
+use tofu_core_rs::engine::storage_v2::{
+    WorkerClaim, claim_next_worker_job, create_successor_attempt, dispatch_attempt_worker,
+    read_attempt, read_turn_record, start_attempt,
+};
 
 #[test]
 fn sqlite_attended_tool_budget_counts_flat_reads_and_blocks_nested_agents() {
@@ -29,6 +32,13 @@ const FIRST_FILE: &str = "first owned budget fixture contents";
 const SECOND_FILE: &str = "second owned budget fixture contents";
 const CHILD_OBJECTIVE: &str = "Nested tool budget fixture child.";
 
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
 fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
     let client = connect_authority(&root, &connection);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -52,7 +62,9 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
     let principal = json!({"kind":"user","subject_id":"tool-budget-owner",
         "owner_user_id":1,"tenant_id":tenant,"scopes":[]});
     let mut attempts = Vec::new();
+    let mut expired_claim = None;
     for (name, cap) in [
+        ("capped-abandoned", Some(1)),
         ("capped-read", Some(1)),
         ("capped-nested", Some(3)),
         ("uncapped-read", None),
@@ -90,6 +102,38 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
             read_attempt(&client, 1, &attempt, true).unwrap()["config"]["executionLimits"],
             config["executionLimits"]
         );
+        if name == "capped-abandoned" {
+            // A legacy low-level worker may have entered an Attempt with a
+            // short durable lease and no stored process identity.
+            let prior = claim_next_worker_job(
+                &client,
+                "fixture-expired-budget-worker",
+                &["conversation-attempt"],
+                now_ms(),
+                3_000,
+                "claim-expiring-tool-budget",
+            )
+            .unwrap();
+            assert_eq!(
+                prior["taskId"],
+                format!("conversation-attempt:{attempt}"),
+                "{prior}"
+            );
+            let claim =
+                WorkerClaim::from_job_document(&prior, "fixture-expired-budget-worker").unwrap();
+            let entered = start_attempt(
+                &client,
+                1,
+                &attempt,
+                prior["taskId"].as_str().unwrap(),
+                &claim,
+                None,
+                "start-expiring-tool-budget",
+            )
+            .unwrap();
+            assert_eq!(entered["status"], "running", "{entered}");
+            expired_claim = Some((attempt.clone(), claim.fencing_token));
+        }
         attempts.push((
             name,
             pair["turn"]["turnId"].as_str().unwrap().to_owned(),
@@ -125,6 +169,69 @@ fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
             );
             thread::sleep(Duration::from_millis(25));
         }
+    }
+    let abandoned = &outcome_rows["capped-abandoned"];
+    let (abandoned_attempt, original_fence) = expired_claim.unwrap();
+    let task = json!({"user_id":1,"task_id":format!("conversation-attempt:{abandoned_attempt}")});
+    let finish = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let job = client
+            .query("worker_job.get", task.as_object(), None, None)
+            .unwrap();
+        if job["status"] == "cancelled" {
+            assert_eq!(job["leaseDeadlineMs"], 0, "{job}");
+            assert!(
+                job["fencingToken"].as_u64().unwrap() > original_fence,
+                "{job}"
+            );
+            break;
+        }
+        assert!(Instant::now() < finish, "{job}");
+        thread::sleep(Duration::from_millis(25));
+    }
+    let turn = abandoned["turnId"].as_str().unwrap();
+    let still_retired = read_turn_record(&client, 1, "capped-abandoned", turn).unwrap();
+    assert_eq!(
+        still_retired["currentAttemptId"], abandoned_attempt,
+        "{still_retired}"
+    );
+    assert_eq!(still_retired["status"], "interrupted", "{still_retired}");
+
+    // The client-supplied continuation omits the limit, but storage anchors
+    // it to the exact interrupted source Attempt and that saved limit.
+    let retry = create_successor_attempt(
+        &client,
+        1,
+        "capped-abandoned",
+        turn,
+        "continue",
+        still_retired["projectionRevision"].as_u64().unwrap(),
+        json!({"model":MODEL}),
+        "try-bounded-checkpoint-continue",
+    )
+    .unwrap();
+    let successor = retry["attempt"]["attemptId"].as_str().unwrap();
+    dispatch_attempt_worker(
+        &client,
+        1,
+        successor,
+        now_ms(),
+        "dispatch-bounded-checkpoint-continue",
+    )
+    .unwrap();
+    let until = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let state = read_attempt(&client, 1, successor, false).unwrap();
+        if state["status"] == "failed" {
+            let refused = read_turn_record(&client, 1, "capped-abandoned", turn).unwrap();
+            assert_eq!(
+                refused["settlement"]["error"]["detail"], "execution_budget_resume_unavailable",
+                "{refused}"
+            );
+            break;
+        }
+        assert!(Instant::now() < until, "{state}");
+        thread::sleep(Duration::from_millis(25));
     }
     let swarm_key = json!({"swarm_key":"swarm:1:capped-nested","user_id":1,"include_agents":true});
     let nested = client

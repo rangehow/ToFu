@@ -130,13 +130,13 @@ impl LaunchPort {
         if args.as_object().is_none_or(|fields| fields.len() != 1) {
             return refuse("Native Swarm accepts an agent ID, role and objective");
         }
-        let Ok(mut agents) = serde_json::from_value::<Vec<NativeSwarmAgent>>(Value::Array(agents.clone())) else {
+        let Ok(agents) = serde_json::from_value::<Vec<NativeSwarmAgent>>(Value::Array(agents.clone())) else {
             return refuse("Native Swarm accepts an agent ID, role and objective");
         };
-        let Some(NativeSwarmAgent { agent_id, role, objective }) = agents.first().cloned() else {
+        let mut agents = agents.into_iter();
+        let Some(NativeSwarmAgent { agent_id, role, objective }) = agents.next() else {
             return refuse("Native Swarm requires at least one agent");
         };
-        agents.remove(0);
         let launch = NativeSwarmLaunch {
             conversation_id: self.conversation_id.clone(),
             turn_id: self.turn_id.clone(),
@@ -145,7 +145,7 @@ impl LaunchPort {
             agent_id,
             role,
             objective,
-            additional_agents: agents,
+            additional_agents: agents.collect(),
             price: self.price.clone(),
             parent_claim: self.parent_claim.clone(),
         };
@@ -242,7 +242,7 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
             )
         };
     }
-    let agents = entry.as_ref().ok().and_then(|receipt| receipt["agents"].as_array())
+    let mut agents: Vec<_> = entry.as_ref().ok().and_then(|receipt| receipt["agents"].as_array())
         .into_iter().flatten().filter_map(|member| {
             let agent_id = member["agent_id"].as_str()?;
             Some(SwarmAgentState {
@@ -252,6 +252,15 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
                 cancel:if agent_id == launch.agent_id { cancel.clone() } else { CancelToken::new() },
             })
         }).collect();
+    if agents.is_empty() {
+        // Before roster replies the acknowledged entry carried only this single Worker.
+        agents.push(SwarmAgentState {
+            agent_id:launch.agent_id.clone(),
+            role:launch.role.clone(),
+            status:"running".into(),
+            cancel:cancel.clone(),
+        });
+    }
     ctx.swarms.register_native_member(SwarmSessionState {
         owner_user_id: ctx.owner_user_id,
         swarm_id: swarm.into(),
@@ -420,7 +429,8 @@ impl WorkerStore<'_> {
         }).as_object(),Some(&format!("swarm-terminal:{}:{}",self.task_id,self.claim.fencing_token)),None)
             .map_err(|err|err.code)?;
         if response["settled"] == true {
-            if response["terminated"] == true {
+            // The older single-Worker receipt settled and terminated together.
+            if response["terminated"].as_bool().unwrap_or(true) {
                 self.ctx.swarms.unregister_run(self.ctx.owner_user_id, self.swarm, self.run);
             } else {
                 self.ctx.swarms.settle_native_member(

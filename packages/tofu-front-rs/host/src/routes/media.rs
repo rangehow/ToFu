@@ -266,6 +266,7 @@ pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {
         .to_owned();
     let media_kind = match metadata.get("media_kind").and_then(Value::as_str) {
         Some("video") => "video",
+        Some("image") => "image",
         _ => "document",
     };
     let status = match metadata.get("status").and_then(Value::as_str) {
@@ -312,6 +313,9 @@ pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {
         "sizeBytes".to_owned(),
         Value::from(val_i64(doc.get("size_bytes"))),
     );
+    if media_kind == "image" {
+        result.insert("previewUrl".to_owned(), Value::String(source_url.clone()));
+    }
     result.insert("sourceUrl".to_owned(), Value::String(source_url));
 
     if media_kind == "document" {
@@ -325,7 +329,7 @@ pub(crate) fn attachment_ref(doc: &Map<String, Value>) -> Map<String, Value> {
             "method".to_owned(),
             Value::String(truncate_chars(method_str, 255)),
         );
-    } else {
+    } else if media_kind == "video" {
         result.insert(
             "durationSeconds".to_owned(),
             Value::from(val_f64(metadata.get("duration_s"))),

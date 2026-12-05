@@ -3,7 +3,9 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::error::CoreUtilsResult;
+use crate::error::{CoreUtilsError, CoreUtilsResult};
+use crate::experiments::{builtins, contracts};
+use crate::server_config::static_document;
 
 use super::{
     bad_request, parse_bounded_int, py_str_or_empty, py_truthy, safe_int, transition_error,
@@ -11,6 +13,108 @@ use super::{
 };
 
 pub(crate) const DEFAULT_EXPERIMENT_ID: &str = "context-cost-v1";
+
+pub(crate) fn shipped_spec() -> &'static Value {
+    &static_document()["default_cost_experiment"]["spec"]
+}
+
+pub(crate) fn context_cost_spec(parameters: &Value) -> CoreUtilsResult<Value> {
+    let raw = builtins::build_context_cost_raw_spec(parameters)?;
+    let prepared = contracts::prepare_spec_resolution(&raw)?;
+    // The shipped spec pins the provider fingerprints used in existing outcomes.
+    // Configuration changes allocation and analysis settings, not the providers.
+    let native = shipped_spec();
+    let arms = raw["arms"]
+        .as_array()
+        .ok_or_else(|| CoreUtilsError::value_error("context-cost specification has no arms"))?;
+    let installed = native["arms"]
+        .as_array()
+        .ok_or_else(|| CoreUtilsError::value_error("context-cost providers are unavailable"))?;
+    let resolved_arms = arms
+        .iter()
+        .map(|arm| {
+            let mut resolved = installed
+                .iter()
+                .find(|candidate| {
+                    candidate["id"] == arm["id"]
+                        && candidate["strategy"]["pluginId"] == arm["strategy"]["pluginId"]
+                        && candidate["strategy"]["strategyId"] == arm["strategy"]["strategyId"]
+                        && candidate["strategy"]["pluginVersion"]
+                            == arm["strategy"]["pluginVersion"]
+                })
+                .cloned()
+                .ok_or_else(|| {
+                    CoreUtilsError::value_error("context-cost strategy is unavailable")
+                })?;
+            resolved["allocationBps"] = arm["allocationBps"].clone();
+            resolved["strategy"]["config"] = arm["strategy"]["config"].clone();
+            Ok(resolved)
+        })
+        .collect::<CoreUtilsResult<Vec<_>>>()?;
+    contracts::finalize_spec_resolution(&json!({
+        "prepared": prepared,
+        "resolvedArms": resolved_arms,
+        "resolvedMetrics": native["metrics"],
+        "resolvedAnalyzer": native["analyzer"],
+    }))
+}
+
+/// Normalize the context-cost configuration using the installed provider pins.
+pub fn normalize_config(raw: &Value, strict: bool) -> CoreUtilsResult<Value> {
+    let parsed = op_normalize_config_parse(&json!({"raw": raw, "strict": strict}))?;
+    let current = context_cost_spec(&json!({
+        "experiment_id": parsed["experiment_id"],
+        "traffic_percent": parsed["traffic_percent"],
+        "treatment_percent": parsed["treatment_percent"],
+        "minimum_sample_size": parsed["min_sample_size"],
+    }))?;
+    let persisted = if parsed["needs_validate_spec"] == true {
+        contracts::validate_resolved_spec(&raw["spec"], None).map(Some)
+    } else {
+        Ok(None)
+    };
+    let invalid = persisted.is_err();
+    if strict {
+        if let Err(error) = &persisted {
+            return Err(bad_request(
+                format!("invalid persisted experiment spec: {error}"),
+                "spec",
+            ));
+        }
+    }
+    let normalized = op_normalize_config_finalize(&json!({
+        "strict": strict,
+        "parsed": parsed,
+        "current_spec": current,
+        "persisted_spec": persisted.unwrap_or_default(),
+        "persisted_spec_invalid": invalid,
+    }))?;
+    Ok(normalized["config"].clone())
+}
+
+/// Validate a save against the current document while its writer holds the lock.
+/// Return only an effective change so an unchanged Save preserves the file.
+pub fn update_config(
+    previous: Option<&Value>,
+    raw: &Value,
+    transition_time: i64,
+) -> CoreUtilsResult<Option<Value>> {
+    let current = normalize_config(raw, true)?;
+    let previous = previous
+        .filter(|value| value.as_object().is_some_and(|fields| !fields.is_empty()))
+        .map(|value| normalize_config(value, false))
+        .transpose()?;
+    let updated = op_validate_transition(&json!({
+        "previous": previous,
+        "current": current,
+        "transition_time": transition_time,
+    }))?;
+    let effective_previous = match previous {
+        Some(value) => value,
+        None => normalize_config(&Value::Null, false)?,
+    };
+    Ok((updated != effective_previous).then_some(updated))
+}
 
 fn is_valid_experiment_id(s: &str) -> bool {
     (1..=80).contains(&s.len())

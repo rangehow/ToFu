@@ -6,6 +6,10 @@ mod refresh;
 mod revision;
 mod tables;
 
+// Read-boundary consumers (the Rust front host) resolve a document model id
+// through the same canonical/dated-pin keys the pricing engine uses.
+pub use tables::{canonical_model_id, fold_dated_model_id, model_lookup_keys};
+
 use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};

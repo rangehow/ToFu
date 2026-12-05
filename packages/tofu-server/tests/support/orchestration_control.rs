@@ -722,12 +722,24 @@ fn native_orchestration_sibling_inner_forks_replay_in_authored_arm_order() {
     verify_parallel_control(false, ForkLayout::Siblings);
 }
 
+#[test]
+fn sqlite_orchestration_sequential_inner_forks_replay_within_one_arm() {
+    verify_parallel_control(true, ForkLayout::InnerSequence);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_sequential_inner_forks_replay_within_one_arm() {
+    verify_parallel_control(false, ForkLayout::InnerSequence);
+}
+
 #[derive(PartialEq, Eq)]
 enum ForkLayout {
     Single,
     Sequential,
     Nested,
     Siblings,
+    InnerSequence,
 }
 
 fn enclose_second_fork(definition: &mut Value) {
@@ -744,7 +756,10 @@ fn enclose_second_fork(definition: &mut Value) {
 
 fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
     let multiple = layout != ForkLayout::Single;
-    let enclosed = matches!(layout, ForkLayout::Nested | ForkLayout::Siblings);
+    let enclosed = matches!(
+        layout,
+        ForkLayout::Nested | ForkLayout::Siblings | ForkLayout::InnerSequence
+    );
     let root = scratch("orchestration-parallel-control");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -807,7 +822,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
             enclose_second_fork(&mut definition);
         }
         let mut forks = vec![("z-fork", 3), ("fork", 2)];
-        if layout == ForkLayout::Siblings {
+        if matches!(layout, ForkLayout::Siblings | ForkLayout::InnerSequence) {
             definition["name"] = json!("Independent nested regions in sibling arms");
             definition["nodes"].as_array_mut().unwrap().extend([
                 json!({"id":"m-fork","type":"control","kind":"parallel"}),
@@ -826,6 +841,18 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
                 edges.push(json!({"from":arm,"to":"m-join"}));
             }
             edges.push(json!({"from":"m-join","to":"z-join"}));
+            if layout == ForkLayout::InnerSequence {
+                definition["name"] = json!("Sequential nested regions in the same arm");
+                let edges = definition["edges"].as_array_mut().unwrap();
+                edges
+                    .iter_mut()
+                    .find(|edge| edge["from"] == "z-middle")
+                    .unwrap()["to"] = json!("z-join");
+                edges
+                    .iter_mut()
+                    .find(|edge| edge["from"] == "join")
+                    .unwrap()["to"] = json!("m-fork");
+            }
             forks.push(("m-fork", 3));
         }
         forks
@@ -837,6 +864,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
         ForkLayout::Sequential => 12,
         ForkLayout::Nested => 6,
         ForkLayout::Siblings => 9,
+        ForkLayout::InnerSequence => 15,
     };
     let post = |path: &str, graph: &Value, input: &str| {
         request_with_body(
@@ -917,6 +945,20 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
         if layout == ForkLayout::Siblings {
             edges.swap(arms[0], arms[1]);
             reordered_forks.swap(1, 2);
+        } else if layout == ForkLayout::InnerSequence {
+            edges
+                .iter_mut()
+                .find(|edge| edge["from"] == "z-right")
+                .unwrap()["to"] = json!("m-fork");
+            edges
+                .iter_mut()
+                .find(|edge| edge["from"] == "m-join")
+                .unwrap()["to"] = json!("fork");
+            edges
+                .iter_mut()
+                .find(|edge| edge["from"] == "join")
+                .unwrap()["to"] = json!("z-join");
+            reordered_forks.swap(1, 2);
         } else {
             edges.swap(arms[0], arms[2]);
         }
@@ -930,14 +972,19 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
 
     let mut effect = definition.clone();
     effect["nodes"][2] = json!({"id":"left","type":"role","role":"worker"});
+    let removed_join = if layout == ForkLayout::InnerSequence {
+        "m-join"
+    } else {
+        "join"
+    };
     let mut without_join = definition.clone();
     without_join["nodes"]
         .as_array_mut()
         .unwrap()
-        .retain(|node| node["id"] != "join");
+        .retain(|node| node["id"] != removed_join);
     let edges = without_join["edges"].as_array_mut().unwrap();
-    edges.retain(|edge| edge["from"] != "join");
-    for edge in edges.iter_mut().filter(|edge| edge["to"] == "join") {
+    edges.retain(|edge| edge["from"] != removed_join);
+    for edge in edges.iter_mut().filter(|edge| edge["to"] == removed_join) {
         edge["to"] = if enclosed {
             json!("z-join")
         } else {
@@ -992,28 +1039,35 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
             );
         }
     }
-    if layout == ForkLayout::Siblings {
-        for (entry, join) in [("join", "z-join"), ("left", "join")] {
-            let mut outside_scope = definition.clone();
-            let edges = outside_scope["edges"].as_array_mut().unwrap();
-            edges
-                .iter_mut()
-                .find(|edge| edge["from"] == "z-middle")
-                .unwrap()["to"] = json!("z-join");
-            edges.iter_mut().find(|edge| edge["from"] == entry).unwrap()["to"] = json!("m-fork");
-            edges
-                .iter_mut()
-                .find(|edge| edge["from"] == "m-join")
-                .unwrap()["to"] = json!(join);
-            assert_eq!(
-                json_response(
-                    &post("/api/v4/orchestrations/validate", &outside_scope, ""),
-                    200
-                )["data"]["valid"],
-                true
-            );
-            unsupported.push(outside_scope);
-        }
+    if layout == ForkLayout::InnerSequence {
+        // Move the second fork before the first join, making it a third-level fork.
+        let mut deeper = definition.clone();
+        let edges = deeper["edges"].as_array_mut().unwrap();
+        edges
+            .iter_mut()
+            .find(|edge| edge["from"] == "left")
+            .unwrap()["to"] = json!("m-fork");
+        edges
+            .iter_mut()
+            .find(|edge| edge["from"] == "join")
+            .unwrap()["to"] = json!("z-join");
+        edges
+            .iter_mut()
+            .find(|edge| edge["from"] == "m-join")
+            .unwrap()["to"] = json!("join");
+        assert_eq!(
+            json_response(&post("/api/v4/orchestrations/validate", &deeper, ""), 200)["data"]
+                ["valid"],
+            true
+        );
+        assert_eq!(
+            json_response(
+                &post("/api/v4/orchestrations/validate", &unsupported[1], ""),
+                200,
+            )["data"]["valid"],
+            true
+        );
+        unsupported.push(deeper);
     }
     for graph in &unsupported {
         for path in [LIVE, DURABLE] {
@@ -1062,6 +1116,7 @@ fn verify_parallel_control(sqlite: bool, layout: ForkLayout) {
     }
     wrong_output["completed_control_flow"]["final"] = match layout {
         ForkLayout::Siblings => json!(["shared context"; 48].join("\n\n")),
+        ForkLayout::InnerSequence => json!(["shared context"; 9].join("\n\n")),
         ForkLayout::Nested => json!(["shared context"; 12].join("\n\n")),
         _ => json!("shared context"),
     };
@@ -1737,5 +1792,68 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         assert_eq!(suffix[1]["iteration"], 2);
         assert_eq!(suffix[2]["type"], "parallel_start");
         assert_eq!(suffix[3]["type"], "flow_complete");
+    }
+}
+
+#[test]
+fn owned_orchestration_definitions_round_trip_through_both_authorities() {
+    for sqlite in [true, false] {
+        let root = scratch("orchestration-definitions");
+        let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+        let native = (!sqlite).then(|| {
+            let db = AuthorityDatabase::initialize(&root.join("authority")).unwrap();
+            authority_with_database(Some(Arc::new(Mutex::new(db))))
+        });
+        let connection = if let Some(sql) = &sql {
+            json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+                "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+        } else {
+            json!({"host":"127.0.0.1","port":native.as_ref().unwrap().port,
+                "token":TOKEN,"tenantId":1,"ownerId":1})
+        };
+        let server = start_server_at_connection(root, connection, |_, cmd| {
+            cmd.env("TOFU_PROCESS_ROLE", "api");
+        });
+        let address = server.address;
+        const COLLECTION: &str = "/api/v4/orchestrations";
+        let mut graph = json!({
+            "schema":"tofu.orchestration/v1","name":"Definition fixture",
+            "nodes":[{"id":"start","type":"control","kind":"start"},
+                     {"id":"stop","type":"control","kind":"stop"}],
+            "edges":[{"from":"start","to":"stop"}],
+        });
+        let created = json_response(&request_with_body(address, "POST", COLLECTION, None,
+            &json!({"id":"native-definition-roundtrip","definition":graph}).to_string()), 201);
+        let id = created["data"]["id"].as_str().unwrap();
+        let endpoint = format!("{COLLECTION}/{id}");
+        let original = created["data"]["updatedAt"].as_i64().unwrap();
+        let listed = json_response(&get(address, COLLECTION), 200);
+        assert!(listed["data"]["items"].as_array().unwrap().iter().any(|item| item["id"] == id));
+        assert_eq!(json_response(&get(address, &endpoint), 200)["data"]["definition"], graph);
+
+        let conditional = |method, version, body: &str| {
+            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+            stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+            write!(stream, "{method} {endpoint} HTTP/1.1\r\nHost: test\r\nIf-Match: \"{version}\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        graph["name"] = json!("Updated definition fixture");
+        let body = json!({"definition":graph}).to_string();
+        let updated = json_response(&conditional("PUT", original, &body), 200);
+        let current = updated["data"]["updatedAt"].as_i64().unwrap();
+        assert!(current > original);
+        json_response(&conditional("PUT", original, &body), 409);
+        json_response(&conditional("DELETE", original, ""), 409);
+
+        let run = json_response(&request_with_body(address, "POST", DURABLE, None,
+            &json!({"id":id,"input":"stored definition input"}).to_string()), 201);
+        let run_id = run["data"]["start"]["id"].as_str().unwrap();
+        let settled = json_response(&get(address, &format!("{DURABLE}/{run_id}")), 200);
+        assert_eq!(settled["data"]["run"]["final"], "stored definition input");
+        assert_eq!(settled["data"]["run"]["name"], "Updated definition fixture");
+        json_response(&conditional("DELETE", current, ""), 200);
+        json_response(&get(address, &endpoint), 404);
     }
 }

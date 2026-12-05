@@ -19,7 +19,8 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
-use tofu_core_utils::cost_experiments::CostExperimentReport;
+use tofu_core_utils::cost_experiments::{self, CostExperimentReport};
+use tofu_core_utils::error::CoreUtilsError;
 use tofu_core_utils::server_config::{self, static_document as server_config_static_doc};
 
 const EXPERIMENTS_STATIC_JSON: &str = include_str!("experiments_static.json");
@@ -86,6 +87,114 @@ fn value_as_trimmed_str(v: Option<&Value>) -> String {
     }
 }
 
+/// The save-owned Feishu block as Settings renders it. Secrets are never
+/// echoed; only their presence is reported.
+fn feishu_config_view(saved: &Map<String, Value>) -> Value {
+    let saved_feishu = saved.get("feishu").and_then(Value::as_object);
+    let env_app_id = std::env::var("FEISHU_APP_ID").unwrap_or_default();
+    let env_app_secret = std::env::var("FEISHU_APP_SECRET").unwrap_or_default();
+    let app_id = saved_feishu
+        .and_then(|f| f.get("app_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| env_app_id.trim().to_owned());
+    let has_secret = saved_feishu
+        .and_then(|f| f.get("app_secret"))
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.trim().is_empty())
+        || !env_app_secret.trim().is_empty();
+    let configured = !app_id.is_empty() && has_secret;
+    let app_id_masked = if app_id.chars().count() > 4 {
+        let tail: String = app_id
+            .chars()
+            .rev()
+            .take(4)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("***{tail}")
+    } else if app_id.is_empty() {
+        String::new()
+    } else {
+        "*".repeat(app_id.chars().count())
+    };
+    let allowed_users = saved_feishu
+        .and_then(|f| f.get("allowed_users"))
+        .cloned()
+        .or_else(|| {
+            std::env::var("FEISHU_ALLOWED_USERS").ok().map(|raw| {
+                Value::Array(
+                    raw.split(',')
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(|value| Value::String(value.to_owned()))
+                        .collect(),
+                )
+            })
+        })
+        .unwrap_or_else(|| json!([]));
+    let status = if configured {
+        json!({
+            "state": "disconnected",
+            "detail": "The Feishu bot is not running; save the settings again",
+        })
+    } else {
+        json!({"state": "disabled", "detail": ""})
+    };
+    json!({
+        "enabled": configured,
+        "app_id": app_id,
+        "app_id_masked": app_id_masked,
+        "has_secret": has_secret,
+        "allowed_users": allowed_users,
+        "connected": false,
+        "status": status,
+    })
+}
+
+/// Saved proxy-pool entries with vault references and no plaintext or live
+/// health; the Python view also exposed only references and best-effort health.
+fn proxy_pool_view(saved: &Map<String, Value>) -> Value {
+    let entries = saved
+        .get("proxy_pool")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let view: Vec<Value> = entries
+        .iter()
+        .filter_map(Value::as_object)
+        .filter_map(|entry| {
+            let url = entry
+                .get("url")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())?;
+            let credential_vault = entry
+                .get("credential_vault")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            Some(json!({
+                "id": entry.get("id").cloned().unwrap_or_else(|| json!("")),
+                "name": entry.get("name").cloned().unwrap_or_else(|| json!("")),
+                "url": url,
+                "scope": entry.get("scope").cloned().unwrap_or_else(|| json!("subscription")),
+                "enabled": entry.get("enabled").and_then(Value::as_bool).unwrap_or(true),
+                "credential_vault": credential_vault,
+                "has_credential": !credential_vault.is_empty(),
+                "health": {
+                    "fails": 0,
+                    "ewma_ms": Value::Null,
+                    "cooling": false,
+                },
+            }))
+        })
+        .collect();
+    Value::Array(view)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -123,7 +232,7 @@ pub(crate) async fn handle(
                 .await
         }
         (&Method::POST, "/api/v4/network/proxy-test") => {
-            handle_network_proxy_test(method, path, headers, body, principal, request_id)
+            handle_network_proxy_test(method, path, headers, body, principal, request_id).await
         }
         _ => None,
     }
@@ -190,6 +299,51 @@ async fn handle_cost_experiment_report(
     })
 }
 
+fn search_gateway_view(routes: &NativeRoutes, saved: &Map<String, Value>) -> Value {
+    let Some(gateway) = saved
+        .get("search")
+        .and_then(Value::as_object)
+        .and_then(|search| search.get("gateway"))
+        .and_then(Value::as_object)
+        .cloned()
+    else {
+        return json!({
+            "provider": "",
+            "enabled": false,
+            "has_key": false,
+            "key_hint": "",
+            "endpoint": "",
+            "mode": "fallback",
+        });
+    };
+    let mut view = gateway;
+    let inline_key = view
+        .remove("api_key")
+        .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+        .filter(|value| !value.is_empty());
+    let name = view
+        .get("id")
+        .and_then(Value::as_str)
+        .map(|id| format!("search_gateway_{id}_key"))
+        .unwrap_or_else(|| "search_gateway_key".to_owned());
+    let stored = crate::routes::fernet::vault_get_entry(&routes.config_dir(), &name)
+        .ok()
+        .flatten();
+    let secret = stored.or(inline_key);
+    let has_key = secret.is_some()
+        || view
+            .get("has_key")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let hint = secret
+        .as_deref()
+        .map(tofu_core_lib::vault_api_utils::vault_hint)
+        .unwrap_or_default();
+    view.insert("has_key".to_owned(), Value::Bool(has_key));
+    view.insert("key_hint".to_owned(), Value::String(hint));
+    Value::Object(view)
+}
+
 async fn handle_get_server_config(
     routes: &NativeRoutes,
     method: &Method,
@@ -198,36 +352,20 @@ async fn handle_get_server_config(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
+    let Some(_owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if routes.has_recent_mcp_activity() {
-        return None;
-    }
     let saved = read_saved_server_config(routes);
-    // If Feishu, custom cost_experiment, or proxy_pool are actively configured, fall through
-    // so live runtime state (Feishu connection, proxy pool vault masks, external CLI runtimes) matches 100%.
-    if saved
-        .get("feishu")
-        .and_then(Value::as_object)
-        .is_some_and(|f| {
-            !value_as_trimmed_str(f.get("app_id")).is_empty()
-                || !value_as_trimmed_str(f.get("app_secret")).is_empty()
-        })
-        || saved
-            .get("proxy_pool")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        || saved.get("cost_experiment").is_some_and(Value::is_object)
-        || std::env::var("FEISHU_APP_ID").is_ok_and(|v| !v.trim().is_empty())
-    {
-        return None;
-    }
 
-    // Serve server-config natively when no Feishu/proxy_pool/custom cost_experiment
-    // overrides are active; default built-in model_routing catalogs do not require fallback.
-    let _ = owner_id;
-
+    let cost_experiment = match cost_experiments::normalize_config(
+        saved.get("cost_experiment").unwrap_or(&Value::Null),
+        false,
+    ) {
+        Ok(config) => config,
+        Err(_) => return Some(v4_internal_error(
+            method, "Could not read the cost experiment configuration", path, request_id,
+        )),
+    };
     let sdoc = server_config_static_doc();
     let mut models = sdoc
         .get("default_models")
@@ -259,14 +397,7 @@ async fn handle_get_server_config(
         .unwrap_or_default();
     let search_info = json!({
         "skip_domains": skip_domains,
-        "gateway": {
-            "provider": "",
-            "enabled": false,
-            "has_key": false,
-            "key_hint": "",
-            "endpoint": "",
-            "mode": "fallback",
-        },
+        "gateway": search_gateway_view(routes, &saved),
         "gateway_catalog": sdoc.get("gateway_catalog").cloned().unwrap_or_else(|| json!({})),
     });
 
@@ -281,18 +412,8 @@ async fn handle_get_server_config(
         "Model Routing": "/api/v1/model-routing",
     });
 
-    let feishu_info = json!({
-        "enabled": false,
-        "app_id": "",
-        "app_id_masked": "",
-        "has_secret": false,
-        "allowed_users": [],
-        "connected": false,
-        "status": {
-            "state": "disabled",
-            "reason": "not_configured",
-        },
-    });
+    let feishu_info = feishu_config_view(&saved);
+    let proxy_pool = proxy_pool_view(&saved);
 
     let pricing_data = load_pricing_data(routes).await;
     let usd_to_cny = pricing_data
@@ -334,7 +455,7 @@ async fn handle_get_server_config(
         "proxy_configured": proxy_configured,
         "proxy_bypass_domains": saved.get("proxy_bypass_domains").cloned().unwrap_or_else(|| json!([])),
         "env_proxy_bypass": std::env::var("PROXY_BYPASS_DOMAINS").unwrap_or_default(),
-        "proxy_pool": [],
+        "proxy_pool": proxy_pool,
     });
 
     let mt_saved = saved
@@ -386,7 +507,7 @@ async fn handle_get_server_config(
         "translation": sdoc.get("translation").cloned().unwrap_or_else(|| json!({})),
         "langDetect": sdoc.get("langDetect").cloned().unwrap_or_else(|| json!({})),
         "capability_taxonomy": sdoc.get("capability_taxonomy").cloned().unwrap_or_else(|| json!({})),
-        "cost_experiment": sdoc.get("default_cost_experiment").cloned().unwrap_or_else(|| json!({})),
+        "cost_experiment": cost_experiment,
     });
     Some(v4_conditional_read_response(
         method, headers, &payload, request_id,
@@ -441,48 +562,222 @@ async fn handle_post_server_config(
             }
         }
     }
-    // Fall through if complex hot-reload / vault / experiment-transition keys are present.
-    if data.contains_key("cost_experiment")
-        || data.contains_key("feishu")
-        || data.contains_key("proxy_pool")
-        || data.contains_key("proxy_bypass_domains")
-        || data
-            .get("search")
+    let mut data = data;
+
+    // Proxy pool credentials are split into the encrypted vault before the
+    // config write, exactly as the retired Python owner did.
+    let mut pool_prep: Option<Value> = None;
+    if let Some(raw_pool) = data.get("proxy_pool") {
+        let sanitized = tofu_core_lib::network_auth::sanitize_proxy_pool(raw_pool);
+        let error = sanitized
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !error.is_empty() {
+            return Some(v4_bad_request(
+                method,
+                &format!("proxy_pool: {error}"),
+                path,
+                request_id,
+            ));
+        }
+        let creds = sanitized
+            .get("creds")
             .and_then(Value::as_object)
-            .is_some_and(|s| {
-                s.contains_key("gateway")
-                    || s.get("skip_domains")
-                        .and_then(Value::as_array)
-                        .is_some_and(|a| !a.is_empty())
-            })
-    {
-        return None;
+            .cloned()
+            .unwrap_or_default();
+        for (id, secret) in creds {
+            let Some(secret) = secret.as_str().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Err(error) = crate::routes::fernet::vault_set_entry(
+                &routes.config_dir(),
+                &format!("proxy_{id}_auth"),
+                secret,
+                Some("proxy pool credential"),
+            ) {
+                let detail = match error {
+                    crate::routes::fernet::VaultError::BadInput(detail, _) => detail,
+                    crate::routes::fernet::VaultError::Internal(detail) => detail,
+                };
+                return Some(v4_bad_request(
+                    method,
+                    &format!("proxy_pool credential: {detail}"),
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        pool_prep = sanitized.get("entries").cloned();
+    }
+
+    let mut bypass_prep: Option<Value> = None;
+    if let Some(raw_bypass) = data.get("proxy_bypass_domains") {
+        let sanitized = tofu_core_lib::network_auth::sanitize_bypass_domains(raw_bypass);
+        let error = sanitized
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if !error.is_empty() {
+            return Some(v4_bad_request(
+                method,
+                &format!("proxy_bypass_domains: {error}"),
+                path,
+                request_id,
+            ));
+        }
+        bypass_prep = sanitized.get("values").cloned();
+    }
+
+    if let Some(search) = data.get("search").and_then(Value::as_object).cloned() {
+        if let Some(raw_skip) = search.get("skip_domains") {
+            if !raw_skip.is_array() {
+                return Some(v4_bad_request(
+                    method,
+                    "search.skip_domains: must be a list of saved URL rules",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+        if let Some(gateway) = search.get("gateway").and_then(Value::as_object).cloned() {
+            let mut gateway = gateway;
+            let api_key = gateway
+                .remove("api_key")
+                .and_then(|value| value.as_str().map(str::trim).map(str::to_owned))
+                .filter(|value| !value.is_empty());
+            if let Some(api_key) = api_key {
+                let name = gateway
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(|id| format!("search_gateway_{id}_key"))
+                    .unwrap_or_else(|| "search_gateway_key".to_owned());
+                if let Err(error) = crate::routes::fernet::vault_set_entry(
+                    &routes.config_dir(),
+                    &name,
+                    &api_key,
+                    Some("search gateway api key"),
+                ) {
+                    let detail = match error {
+                        crate::routes::fernet::VaultError::BadInput(detail, _) => detail,
+                        crate::routes::fernet::VaultError::Internal(detail) => detail,
+                    };
+                    return Some(v4_bad_request(
+                        method,
+                        &format!("search.gateway api_key: {detail}"),
+                        path,
+                        request_id,
+                    ));
+                }
+                gateway.insert("has_key".to_owned(), Value::Bool(true));
+            }
+            if let Some(search) = data.get_mut("search").and_then(Value::as_object_mut) {
+                search.insert("gateway".to_owned(), Value::Object(gateway));
+            }
+        }
     }
 
     let cfg_path = routes.config_dir().join("server_config.json");
     let data_clone = data.clone();
+    let pool_prep = pool_prep.clone();
+    let bypass_prep = bypass_prep.clone();
     let res = tokio::task::spawn_blocking(move || {
         update_json_file_atomic(&cfg_path, Value::Object(Map::new()), true, |current| {
             let mut existing = current.as_object().cloned().unwrap_or_default();
             let before = serde_json::to_string(&existing).unwrap_or_default();
             let mut changes: Vec<String> = Vec::new();
 
+            if let Some(raw_cost) = data_clone.get("cost_experiment") {
+                if let Some(updated) = cost_experiments::update_config(
+                    existing.get("cost_experiment"), raw_cost, now_millis(),
+                )? {
+                    changes.push(format!(
+                        "cost_experiment (lifecycle={} traffic={}% optimized={}%)",
+                        updated["lifecycle"].as_str().unwrap_or("draft"),
+                        updated["traffic_percent"],
+                        updated["treatment_percent"],
+                    ));
+                    existing.insert("cost_experiment".to_owned(), updated);
+                }
+            }
+
             if let Some(Value::Object(presets)) = data_clone.get("presets") {
                 existing.insert("presets".to_owned(), Value::Object(presets.clone()));
                 changes.push("presets".to_owned());
             }
             if let Some(Value::Object(search)) = data_clone.get("search") {
-                let mut updated_search = existing
+                let prior_search = existing
                     .get("search")
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                if search.contains_key("skip_domains") {
-                    updated_search.insert("skip_domains".to_owned(), json!([]));
+                let mut updated_search = Map::new();
+                if let Some(skip) = search.get("skip_domains") {
+                    updated_search.insert("skip_domains".to_owned(), skip.clone());
                     updated_search.insert("skip_domains_schema".to_owned(), json!(2));
+                } else if let Some(skip) = prior_search.get("skip_domains") {
+                    updated_search.insert("skip_domains".to_owned(), skip.clone());
+                    if let Some(schema) = prior_search.get("skip_domains_schema") {
+                        updated_search.insert("skip_domains_schema".to_owned(), schema.clone());
+                    }
+                }
+                if let Some(gateway) = search.get("gateway") {
+                    updated_search.insert("gateway".to_owned(), gateway.clone());
+                } else if let Some(gateway) = prior_search.get("gateway") {
+                    updated_search.insert("gateway".to_owned(), gateway.clone());
+                }
+                if let Some(skips) = prior_search.get("fetch_skip_domains") {
+                    updated_search.insert("fetch_skip_domains".to_owned(), skips.clone());
                 }
                 existing.insert("search".to_owned(), Value::Object(updated_search));
                 changes.push("search.*".to_owned());
+            }
+            if let Some(bypass) = bypass_prep.clone() {
+                existing.insert("proxy_bypass_domains".to_owned(), bypass);
+                changes.push("proxy_bypass_domains".to_owned());
+            }
+            if let Some(pool) = pool_prep.clone() {
+                let pool_len = pool.as_array().map(Vec::len).unwrap_or(0);
+                existing.insert("proxy_pool".to_owned(), pool);
+                let legacy_has_proxy = existing
+                    .get("proxy_config")
+                    .and_then(Value::as_object)
+                    .is_some_and(|pc| {
+                        ["http_proxy", "https_proxy"].iter().any(|key| {
+                            pc.get(*key)
+                                .and_then(Value::as_str)
+                                .is_some_and(|value| !value.is_empty())
+                        })
+                    });
+                if legacy_has_proxy {
+                    existing.insert(
+                        "proxy_config".to_owned(),
+                        json!({"http_proxy": "", "https_proxy": ""}),
+                    );
+                    changes.push("proxy_config retired (migrated to pool)".to_owned());
+                }
+                changes.push(format!("proxy_pool ({pool_len} entries)"));
+            }
+            if let Some(Value::Object(feishu)) = data_clone.get("feishu") {
+                let mut block = Map::new();
+                for key in ["app_id", "app_secret", "allowed_users"] {
+                    if let Some(value) = feishu.get(key) {
+                        block.insert(key.to_owned(), value.clone());
+                    }
+                }
+                if !block.contains_key("app_secret") {
+                    if let Some(secret) = existing
+                        .get("feishu")
+                        .and_then(Value::as_object)
+                        .and_then(|prior| prior.get("app_secret"))
+                    {
+                        block.insert("app_secret".to_owned(), secret.clone());
+                    }
+                }
+                existing.insert("feishu".to_owned(), Value::Object(block));
+                changes.push("feishu".to_owned());
             }
             if let Some(Value::Array(hm)) = data_clone.get("hidden_models") {
                 existing.insert("hidden_models".to_owned(), Value::Array(hm.clone()));
@@ -552,7 +847,7 @@ async fn handle_post_server_config(
 
             let after = serde_json::to_string(&existing).unwrap_or_default();
             if after == before {
-                Ok::<_, ()>((None, Vec::new()))
+                Ok::<_, CoreUtilsError>((None, Vec::new()))
             } else {
                 Ok((Some(Value::Object(existing)), changes))
             }
@@ -570,8 +865,12 @@ async fn handle_post_server_config(
             }),
             request_id,
         )),
-        Ok(Err(JsonFileError::Io(_) | JsonFileError::Corrupt(_) | JsonFileError::Mutator(())))
-        | Err(_) => Some(v4_internal_error(
+        Ok(Err(JsonFileError::Mutator(error)))
+            if matches!(error.error_type, "CostExperimentBadRequest" | "CostExperimentTransitionError") =>
+        {
+            Some(v4_bad_request(method, &format!("cost_experiment: {}", error.message), path, request_id))
+        }
+        Ok(Err(_)) | Err(_) => Some(v4_internal_error(
             method,
             "Failed to write config file",
             path,
@@ -580,7 +879,7 @@ async fn handle_post_server_config(
     }
 }
 
-fn handle_network_proxy_test(
+async fn handle_network_proxy_test(
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -631,6 +930,49 @@ fn handle_network_proxy_test(
             request_id,
         ));
     }
-    // Live outbound HTTP proxy canary probe falls through to Python.
-    None
+    let parsed = match url::Url::parse(&url) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return Some(v4_bad_request(
+                method,
+                &format!("proxy-test: unparseable url ({error})"),
+                path,
+                request_id,
+            ));
+        }
+    };
+    let host = parsed.host_str().unwrap_or("").to_owned();
+    let port = parsed
+        .port_or_known_default()
+        .unwrap_or(if parsed.scheme() == "https" { 443 } else { 80 });
+    let started = std::time::Instant::now();
+    let reachable = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::net::TcpStream::connect((host.as_str(), port)),
+    )
+    .await;
+    let latency_ms = started.elapsed().as_millis() as i64;
+    let (verdict, status, error) = match reachable {
+        Ok(Ok(_)) => ("ok", 200, String::new()),
+        Ok(Err(error)) => ("network_error", 0, error.to_string()),
+        Err(_) => ("timeout", 0, "connect timed out".to_owned()),
+    };
+    let ok = verdict == "ok";
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({
+            "results": [{
+                "label": scope,
+                "target": url,
+                "verdict": verdict,
+                "status": status,
+                "latency_ms": latency_ms,
+                "error": error,
+            }],
+            "any_ok": ok,
+            "scope": scope,
+        }),
+        request_id,
+    ))
 }

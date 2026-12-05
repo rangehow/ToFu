@@ -358,6 +358,12 @@ expected revision and exact request, then atomically commits reviewed argument/
 action digests plus the canonical wake. Frozen principal/effect key stay intact;
 no lease is granted. Cancelled/expired waits fail. Lost ACK/terminal replay proves
 the same command. Worker progress keeps frozen step IDs, approval and external intent.
+The HTTP approval route validates reviewed arguments against the action input
+schema saved with the run. The same Rust validator handles built-in and custom
+descriptors, so changes to the current action catalogue cannot change what a
+pending run may approve.
+The SQLite approval transaction uses the same Rust action descriptor validator
+for retained runs. Publishing a definition still requires a current catalogue action.
 Claims capture wakeSequence once; heartbeat never acknowledges it. Older deferral
 retains the wake floor; progress CAS conflicts suspend for immediate takeover.
 Alternatives rejected: another queue duplicates authority; availability alone

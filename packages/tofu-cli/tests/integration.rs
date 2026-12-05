@@ -2610,3 +2610,72 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
         .iter()
         .all(|request| request.path.starts_with("/api/v4/conversations/")));
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bootstrap_provider_waits_for_the_shared_server_configuration_writer() {
+    use rustix::fs::{flock, FlockOperation};
+    use std::process::Stdio;
+
+    let temp = TempDir::new("bootstrap settings writer");
+    let root = temp.path().canonicalize().unwrap();
+    let dir = root.join("config");
+    fs::create_dir(&dir).unwrap();
+    let config = dir.join("server_config.json");
+    let lock_path = dir.join("server_config.json.lock");
+    fs::write(&config, "{}").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let lock = fs::File::create(&lock_path).unwrap();
+    flock(&lock, FlockOperation::LockExclusive).unwrap();
+
+    let payload = json!({
+        "project":root,"data_root":root,"base_url":"https://fixture.invalid/v1",
+        "templates":[],"models":[{"model_id":"bootstrap-fixture"}],"default_model":"bootstrap-fixture",
+    });
+    let persist = || {
+        let mut child = Command::new(tofu_bin())
+            .args(["bootstrap", "providers", "persist"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload.to_string().as_bytes()).unwrap();
+        child
+    };
+    let mut child = persist();
+    let fd_path = format!("/proc/{}/fd", child.id());
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let waited = loop {
+        if child.try_wait().unwrap().is_some() {
+            break false;
+        }
+        if fs::read_dir(&fd_path).into_iter().flatten().flatten()
+            .any(|entry| fs::read_link(entry.path()).ok().as_ref() == Some(&lock_path))
+        {
+            break true;
+        }
+        assert!(Instant::now() < deadline, "CLI never reached the writer lock");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let pending = dir.join("fixture-pending.json");
+    fs::write(&pending, r#"{"hidden_models":["concurrent-owner-write"]}"#).unwrap();
+    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::rename(pending, &config).unwrap();
+    drop(lock);
+
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let saved: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    assert_eq!(saved["hidden_models"], json!(["concurrent-owner-write"]));
+    assert_eq!(saved["model_defaults"]["default_model"], "bootstrap-fixture");
+    assert!(waited, "CLI exited while another writer held the configuration lock");
+    assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+
+    let corrupt = b"{unfinished";
+    fs::write(&config, corrupt).unwrap();
+    let output = persist().wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid server configuration"));
+    assert_eq!(fs::read(&config).unwrap(), corrupt);
+}

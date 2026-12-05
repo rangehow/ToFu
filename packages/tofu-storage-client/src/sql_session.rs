@@ -1042,6 +1042,17 @@ impl SessionTransport for SqlSession {
         let blocking_chat_event_read = self.blocking_chat_events
             && matches!(operation, "event.bounds" | "event.list")
             && blocking_chat::event_read(payload, operation == "event.list");
+        let definition_kind = match operation {
+            "orchestration.definition.get" | "orchestration.definition.list" => Some("query"),
+            "orchestration.definition.create" | "orchestration.definition.update" | "orchestration.definition.delete" => Some("command"),
+            _ => None,
+        };
+        if definition_kind.is_some()
+            && (payload.get("user_id").or_else(|| payload.get("owner_user_id")).and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Orchestration definition escaped the configured owner"));
+        }
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.definition.get" if payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
@@ -1526,6 +1537,8 @@ impl SessionTransport for SqlSession {
             Some("query")
         } else if role_operation.is_some() {
             role_operation
+        } else if definition_kind.is_some() {
+            definition_kind
         } else {
             supported_kind(
                 operation,

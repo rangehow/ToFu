@@ -17,6 +17,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 pub const HTTP_PROBE_RESPONSE_LIMIT: usize = 64 * 1024;
+/// The SPA shell is HTML and can exceed the JSON envelope bound (the index is
+/// roughly 300 KiB). Read a bounded prefix large enough to contain its head.
+pub const HTTP_PROBE_TEXT_LIMIT: usize = 1024 * 1024;
 
 fn decode_chunked(mut body: &[u8]) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
@@ -116,7 +119,14 @@ pub fn get_json_over(
     timeout: f64,
     scheme: &str,
 ) -> Result<(u16, Object), String> {
-    let (status, body) = get_body_over(port, path, timeout, scheme, "application/json")?;
+    let (status, body) = get_body_over(
+        port,
+        path,
+        timeout,
+        scheme,
+        "application/json",
+        HTTP_PROBE_RESPONSE_LIMIT,
+    )?;
     let text = String::from_utf8(body).map_err(|e| e.to_string())?;
     let text = if text.trim().is_empty() {
         "{}".to_owned()
@@ -146,16 +156,52 @@ pub fn get_text_over(
         timeout,
         scheme,
         "text/html,application/json;q=0.9,*/*;q=0.8",
+        HTTP_PROBE_TEXT_LIMIT,
     )?;
     Ok((status, String::from_utf8(body).map_err(|e| e.to_string())?))
 }
 
 /// One bounded GET on loopback returning only the HTTP status. Surface checks
-/// must not depend on an error body's media type: a proxy or edge may answer
-/// an existing route with HTML.
+/// must not depend on an error body's media type or size: a proxy or edge may
+/// answer an existing route with a large HTML or JSON body. Read only through
+/// the header terminator and drop the connection.
 fn get_status_over(port: u16, path: &str, timeout: f64, scheme: &str) -> Result<u16, String> {
-    let (status, _) = get_body_over(port, path, timeout, scheme, "application/json")?;
-    Ok(status)
+    let mut stream = connect_stream(port, timeout, scheme)?;
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                break
+            }
+            Ok(read) => {
+                raw.extend_from_slice(&buffer[..read]);
+                if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&raw[..header_end]);
+                    return head
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .and_then(|code| code.parse().ok())
+                        .ok_or_else(|| "probe response has no status line".to_owned());
+                }
+                if raw.len() > HTTP_PROBE_RESPONSE_LIMIT {
+                    return Err(format!(
+                        "probe response headers exceed {HTTP_PROBE_RESPONSE_LIMIT} bytes"
+                    ));
+                }
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("probe response has no header terminator".into())
 }
 
 trait ReadWrite: Read + Write {}
@@ -189,9 +235,10 @@ fn get_body_over(
     timeout: f64,
     scheme: &str,
     accept: &str,
+    limit: usize,
 ) -> Result<(u16, Vec<u8>), String> {
     let mut stream = connect_stream(port, timeout, scheme)?;
-    read_response(&mut *stream, port, path, accept)
+    read_response(&mut *stream, port, path, accept, limit)
 }
 
 fn read_response(
@@ -199,6 +246,7 @@ fn read_response(
     port: u16,
     path: &str,
     accept: &str,
+    limit: usize,
 ) -> Result<(u16, Vec<u8>), String> {
     let request = format!(
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: {accept}\r\nConnection: close\r\n\r\n"
@@ -217,10 +265,8 @@ fn read_response(
             }
             Ok(read) => {
                 raw.extend_from_slice(&buffer[..read]);
-                if raw.len() > HTTP_PROBE_RESPONSE_LIMIT + 16 * 1024 {
-                    return Err(format!(
-                        "probe response exceeds {HTTP_PROBE_RESPONSE_LIMIT} bytes"
-                    ));
+                if raw.len() > limit + 16 * 1024 {
+                    return Err(format!("probe response exceeds {limit} bytes"));
                 }
             }
             Err(error) => return Err(error.to_string()),
@@ -245,10 +291,8 @@ fn read_response(
     if chunked {
         body = decode_chunked(&body)?;
     }
-    if body.len() > HTTP_PROBE_RESPONSE_LIMIT {
-        return Err(format!(
-            "probe response exceeds {HTTP_PROBE_RESPONSE_LIMIT} bytes"
-        ));
+    if body.len() > limit {
+        return Err(format!("probe response exceeds {limit} bytes"));
     }
     Ok((status, body))
 }
@@ -583,6 +627,20 @@ mod tests {
         assert_eq!(result["liveness"], json!(true));
         assert_eq!(result["ready"], json!(true));
         assert_eq!(result["url"], json!(format!("http://localhost:{port}")));
+    }
+
+    #[test]
+    fn large_shell_and_settings_body_are_ready() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let shell = format!(
+            "<script type=\"module\" src=\"static/vite/assets/main-abc.js\"></script>{}",
+            "x".repeat(200_000)
+        );
+        let config = reply(&format!("{{\"data\":\"{}\"}}", "x".repeat(200_000)));
+        serve_once(listener, ready_surface(&shell, config));
+        let result = probe_application_readiness(port, Some(42), "http", 2.0);
+        assert_eq!(result["ready"], json!(true));
     }
 
     #[test]

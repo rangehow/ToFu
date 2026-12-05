@@ -10,6 +10,7 @@
 //! Turn identity/input. Retained Python task kinds are refused with a typed
 //! `execution_operation_unsupported`; they are never proxied or spawned.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -1173,10 +1174,38 @@ impl TaskExecutionPort for NativeExecution {
         Ok(result)
     }
 
-    fn list_background_commands(&self, owner: i64) -> Vec<Value> {
-        self.commands.as_ref()
-            .and_then(|commands| u64::try_from(owner).ok().map(|owner| commands.list_background_commands_owned(owner)))
-            .unwrap_or_default()
+    fn background_activity(&self, owner: i64) -> Result<Value, TaskExecutionFailure> {
+        let owner = u64::try_from(owner)
+            .ok()
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let mut local_commands = self.commands.as_ref()
+            .map(|commands| commands.list_background_commands_owned(owner))
+            .unwrap_or_default();
+        let Some(path) = &self.resident_control else {
+            return Ok(json!({"swarms": [], "backgroundCommands": local_commands}));
+        };
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "execution_host_unavailable",
+            "Execution host unavailable", "The resident execution owner did not confirm background activity.",
+        );
+        let endpoint = ControlEndpoint::from_current_service_state(path).map_err(|_| unavailable())?;
+        let snapshot = CommandControlClient::call(
+            &endpoint, "background_activity", "", owner, json!({}), None,
+        ).map_err(|_| unavailable())?;
+        let swarms = snapshot["swarms"].as_array().ok_or_else(unavailable)?;
+        let remote_commands = snapshot["backgroundCommands"].as_array().ok_or_else(unavailable)?;
+        let mut known: HashSet<String> = local_commands.iter()
+            .filter_map(|row| row["command_id"].as_str().map(str::to_owned))
+            .collect();
+        for command in remote_commands {
+            let id = command["command_id"].as_str().filter(|id| !id.is_empty())
+                .ok_or_else(unavailable)?;
+            if known.insert(id.to_owned()) {
+                local_commands.push(command.clone());
+            }
+        }
+        Ok(json!({"swarms": swarms, "backgroundCommands": local_commands}))
     }
 
     fn interrupt_task_command(

@@ -35,11 +35,18 @@ enum BotAccountWriteFault {
     MissingReceipt,
 }
 
+#[derive(Clone, Copy)]
+enum WorkingFactWriteFault {
+    BeforeCommit,
+    AfterCommit,
+}
+
 /// Deterministic in-memory storage backing all Wave 3 & CRUD mutation tests.
 #[derive(Default)]
 struct Wave3MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
     bot_account_write_fault: Mutex<Option<BotAccountWriteFault>>,
+    working_fact_write_fault: Mutex<Option<WorkingFactWriteFault>>,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     deleted_conversations: Mutex<HashMap<(i64, String), Value>>,
     compactions: Mutex<HashMap<(i64, String), Vec<Value>>>,
@@ -609,6 +616,17 @@ impl ApiStoragePort for Wave3MockStore {
                         None => {}
                     }
                 }
+                let fault = if ns == "working_facts_v1" {
+                    self.working_fact_write_fault.lock().unwrap().take()
+                } else {
+                    None
+                };
+                let unavailable = || RouteStorageError::new(
+                    "database_timeout", "working facts fixture lost its write response", true, None, None,
+                );
+                if matches!(fault, Some(WorkingFactWriteFault::BeforeCommit)) {
+                    return Err(unavailable());
+                }
                 let mut guard = self.records.lock().unwrap();
                 let current_ver = guard
                     .get(&(ns.clone(), key.clone()))
@@ -625,6 +643,9 @@ impl ApiStoragePort for Wave3MockStore {
                 }
                 let next_ver = current_ver + 1;
                 guard.insert((ns, key), (val, next_ver));
+                if matches!(fault, Some(WorkingFactWriteFault::AfterCommit)) {
+                    return Err(unavailable());
+                }
                 Ok(json!({"version": next_ver}))
             }
             "record.delete" => {
@@ -1825,6 +1846,43 @@ async fn working_facts_revalidate_sealed_files_and_keep_historical_tool_quotes()
     std::fs::write(&file, original).unwrap();
     assert_eq!(find_fact(&read().await.json(), "file_fact")["status"], "unavailable");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn working_facts_read_back_an_ambiguous_write_without_resubmitting() {
+    let store = Wave3MockStore::new();
+    store.conversations.lock().unwrap().insert(
+        (1, "ack-facts".to_owned()), json!({"metadata":{"id":"ack-facts"}}),
+    );
+    let key = sha256_hex(br#"[1,null,"ack-facts"]"#);
+    store.seed_record("working_facts_v1", &key, json!({
+        "owner":1,"tenant":null,"conversationId":"ack-facts",
+        "facts":{"wf_original":{
+            "id":"wf_original","revision":1,"active":true,"kind":"owner_assertion",
+            "text":"Retained original","sources":[],"actor":"owner","subject":"k_owner1",
+            "createdAt":1000,"updatedAt":1000,"note":"Original note",
+        }},
+    }), 1);
+    let (server, _, _) = start_wave3_server(store.clone(), None).await;
+    let endpoint = "/api/v4/conversations/ack-facts/working-facts";
+    let auth = &[("Authorization", "Bearer tofu_live_owner1"), ("Content-Type", "application/json")];
+    let request = br#"{"action":"correct","id":"wf_original","revision":1,"text":"Retained correction","note":"Corrected evidence"}"#;
+    *store.working_fact_write_fault.lock().unwrap() = Some(WorkingFactWriteFault::BeforeCommit);
+    let absent = send_req(server.addr, "POST", endpoint, auth, request).await;
+    assert_eq!(absent.status, 503);
+    let read = send_req(server.addr, "GET", endpoint, auth, b"").await;
+    assert_eq!(read.json()["data"]["revision"], 1);
+    assert_eq!(read.json()["data"]["facts"][0]["text"], "Retained original");
+
+    *store.working_fact_write_fault.lock().unwrap() = Some(WorkingFactWriteFault::AfterCommit);
+    let recovered = send_req(server.addr, "POST", endpoint, auth, request).await;
+    assert_eq!(recovered.status, 200);
+    assert_eq!(recovered.json()["data"]["revision"], 2);
+    assert_eq!(recovered.json()["data"]["facts"][0]["text"], "Retained correction");
+    assert_eq!(send_req(server.addr, "POST", endpoint, auth, request).await.status, 409);
+    let read = send_req(server.addr, "GET", endpoint, auth, b"").await;
+    assert_eq!(read.json()["data"]["revision"], 2);
+    assert_eq!(read.json()["data"]["facts"][0]["revision"], 2);
 }
 
 #[tokio::test]

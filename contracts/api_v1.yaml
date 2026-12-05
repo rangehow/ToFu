@@ -2408,7 +2408,7 @@ paths:
                 shared_export:
                   type: boolean
                   default: false
-                  description: Use an authorized public export for an explicit command binding. The requesting node can also serve the request when covered by the approved paired-node audience.
+                  description: Use an authorized public or named HTTP export for an explicit command binding. The requesting node can also serve the request when covered by the approved paired-node audience.
       responses:
         '200':
           description: Web resource response

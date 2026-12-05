@@ -21,6 +21,43 @@ pub const WORKSPACE_UPLOAD_FRAME: u8 = 3;
 pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
 pub const PLACEMENT_FRAME: u8 = 5;
 pub const COMMAND_WEB_CHECK_FRAME: u8 = 6;
+pub const COMMAND_NETWORK_FRAME: u8 = 7;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandNetworkRequest {
+    pub ids: std::collections::BTreeSet<crate::ServiceId>,
+    pub pages: std::collections::BTreeSet<String>,
+}
+
+impl CommandNetworkRequest {
+    pub fn validate(&self) -> io::Result<()> {
+        if self.ids.iter().any(|id| crate::ids::validate_alias(id.as_str()).is_err())
+            || self.pages.iter().any(|url| PublicPage::parse(url).is_none())
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandNetworkPorts {
+    pub http: std::collections::BTreeSet<crate::ServiceId>,
+    pub tcp: std::collections::BTreeMap<crate::ServiceId, u16>,
+}
+
+impl CommandNetworkPorts {
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let body = serde_json::to_vec(self).map_err(io::Error::other)?;
+        let length = u16::try_from(body.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        let mut response = vec![0];
+        response.extend_from_slice(&length.to_be_bytes());
+        response.extend(body);
+        Ok(response)
+    }
+}
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -178,6 +215,45 @@ pub fn validate_command_tcp_ids(service_ids: &[crate::ServiceId]) -> io::Result<
         ));
     }
     Ok(())
+}
+
+pub fn request_command_network(
+    control: &mut UnixStream,
+    owner: u64,
+    services: &crate::command_services::CommandServices,
+) -> io::Result<CommandNetworkPorts> {
+    services.validate_request()?;
+    let mut payload = vec![COMMAND_NETWORK_FRAME];
+    let request = CommandNetworkRequest {
+        ids: services.service_ids(),
+        pages: services.web().map(|(_, page)| page.target().to_owned()).collect(),
+    };
+    serde_json::to_writer(&mut payload, &request).map_err(io::Error::other)?;
+    send(control, owner, &payload)?;
+    let mut status = [0];
+    control.read_exact(&mut status)?;
+    match status[0] {
+        0 => {
+            let mut length = [0; 2];
+            control.read_exact(&mut length)?;
+            let mut body = vec![0; usize::from(u16::from_be_bytes(length))];
+            control.read_exact(&mut body)?;
+            let reply: CommandNetworkPorts = serde_json::from_slice(&body).map_err(io::Error::other)?;
+            if reply.tcp.values().any(|port| *port == 0)
+                || reply.tcp.keys().any(|id| reply.http.contains(id))
+                || request.ids != reply.http.iter().chain(reply.tcp.keys()).cloned().collect()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(reply)
+        }
+        1 => {
+            let mut message = String::new();
+            control.take(u16::MAX.into()).read_to_string(&mut message)?;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 pub fn check_command_web(

@@ -2,6 +2,9 @@
 //! exports and network placement.
 
 pub mod placement;
+pub mod public_page;
+#[cfg(target_os = "linux")]
+pub mod relay_socket;
 pub mod reachability;
 pub mod service_exports;
 pub mod topology;

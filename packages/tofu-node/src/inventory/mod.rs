@@ -17,6 +17,12 @@ const RUNTIME_REFRESH_INTERVAL: Duration = Duration::from_secs(300);
 
 /// Protocol features negotiated on every poll (`AgentRegistration.protocol_features`).
 pub fn protocol_features() -> Value {
+    let mut features = manifest_protocol_features();
+    features[tofu_resource_fabric::network::public_page::FEATURE] = json!(1);
+    features
+}
+
+fn manifest_protocol_features() -> Value {
     let mut features = json!({
         "resource_manifest": 1,
         "inventory_delta": 1,
@@ -55,6 +61,7 @@ pub struct InventoryTracker {
     last_roots: Value,
     last_models: Value,
     last_services: Value,
+    last_network_exports: Vec<Value>,
     last_capabilities: Value,
     compute_cache: Value,
 }
@@ -96,6 +103,7 @@ impl InventoryTracker {
             last_roots: Value::Null,
             last_models: Value::Null,
             last_services: Value::Null,
+            last_network_exports: Vec::new(),
             last_capabilities: Value::Null,
             compute_cache: hardware::compute_facts(),
         }
@@ -138,16 +146,23 @@ impl InventoryTracker {
 
         let runtime = self.current_runtime();
         let storage = resources::storage_facts(agent_id, share_roots, permissions.allows("write"));
-        let models = Value::Array(resources::declared_models(agent_id));
-        let services = Value::Array(resources::declared_services());
+        let node_config = crate::config::load();
+        let models = Value::Array(resources::declared_models(&node_config, agent_id));
+        let services = Value::Array(resources::declared_services(&node_config));
         let caps = json!(resources::declared_capabilities(
             permissions,
             !models.as_array().is_some_and(Vec::is_empty)
         ));
 
-        if !self.sent_snapshot || self.resync_needed {
+        let network_exports = network::exported_services(&node_config);
+        if !self.sent_snapshot || self.resync_needed || self.last_network_exports != network_exports {
             self.generation += 1;
-            let network = network::network_facts(agent_id, route, now, self.generation);
+            let network = json!({
+                "connection_kind": route,
+                "reachability": network::collect_observations(&node_config, agent_id, now, self.generation),
+                "exported_services": network_exports,
+                "gateway_refs": [],
+            });
             let export_policy = if permissions.allows("egress") {
                 "declared_only"
             } else {
@@ -157,7 +172,7 @@ impl InventoryTracker {
                 "schema": "tofu.node-manifest/v1",
                 "protocol": {
                     "bridge_version": crate::contract::protocol_version(),
-                    "features": protocol_features(),
+                    "features": manifest_protocol_features(),
                 },
                 "node": {
                     "id": agent_id,
@@ -191,6 +206,7 @@ impl InventoryTracker {
             self.last_roots = storage;
             self.last_models = models;
             self.last_services = services;
+            self.last_network_exports = network_exports;
             self.last_capabilities = caps;
             self.sent_snapshot = true;
             self.resync_needed = false;
@@ -205,7 +221,7 @@ impl InventoryTracker {
         if changed {
             let base_gen = self.generation;
             self.generation += 1;
-            let observations = network::collect_observations(agent_id, now, self.generation);
+            let observations = network::collect_observations(&node_config, agent_id, now, self.generation);
             let mut delta = Map::new();
             delta.insert("schema".into(), json!("tofu.node-manifest-delta/v1"));
             delta.insert("node_id".into(), json!(agent_id));

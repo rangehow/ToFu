@@ -56,7 +56,12 @@ pub(crate) fn authorize(session: &Session<'_>, operation: &str, payload: &Payloa
         return Ok(());
     }
     let Some(request) = text("ref_id") else { return forbidden() };
-    if tofu_contracts::research_protocol_draft::request_digest(request).is_some() {
+    use tofu_contracts::timer_management::{model_check_request_owner, MODEL_CHECK_REQUEST_PREFIX};
+    if request.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        if operation != "billing.ledger.find" || model_check_request_owner(request) != Some(owner as u64) {
+            return forbidden();
+        }
+    } else if tofu_contracts::research_protocol_draft::request_digest(request).is_some() {
         crate::native_research_protocol::authorize_wallet(session, operation, payload, owner, wallet, request)?;
     } else if !request.strip_prefix(REQUEST_PREFIX).is_some_and(is_digest) {
         return forbidden();

@@ -496,6 +496,9 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
                 return fail("database_forbidden", "Model check requires the exact active owner payer");
             }
             super::identity::require_active_wallet_owner(session, &payer.wallet, owner)?;
+            if let Some(price) = &payer.price {
+                return admit_priced_evaluation(session, owner, &timer_id, &admission, payer, price);
+            }
         }
         let admitted = super::worker_jobs::admit_timer_evaluation(session, owner, &timer_id, &admission)?;
         return Ok(json!({"outcome":if admitted {"admitted"} else {"already_admitted"}}));
@@ -527,6 +530,34 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let changed =
         session.execute(&format!("UPDATE storage_timers SET {}{where_clause}", assignments.join(", ")), &params)?;
     Ok(json!({"changed": changed != 0}))
+}
+
+fn admit_priced_evaluation(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    price: &tofu_contracts::direct_model_pricing::DirectModelPriceWitness,
+) -> OpResult<Value> {
+    if super::worker_jobs::timer_evaluation_cursor(session, owner, timer, admission)? != 0 {
+        return Ok(json!({"outcome":"already_admitted"}));
+    }
+    if !price.tenant_label.is_empty() {
+        return fail("database_forbidden", "Timer model price escaped the SQLite owner");
+    }
+    let lookup = json!({"owner_user_id":owner,"tenant_id":""});
+    let catalog = (super::registry()["model_routing.get"].handler)(session, lookup.as_object().unwrap())?;
+    let Some(held) = price.verified_hold(&catalog, owner as u64) else {
+        return fail("database_forbidden", "Timer model price changed or is unavailable");
+    };
+    if !super::billing::apply_model_check_hold(session, payer, &admission.worker_claim, held)? {
+        return Ok(json!({"outcome":"insufficient_funds"}));
+    }
+    if !super::worker_jobs::admit_timer_evaluation(session, owner, timer, admission)? {
+        return fail("database_conflict", "Timer wallet hold lost its evaluation fence");
+    }
+    Ok(json!({"outcome":"admitted","held_micro":held}))
 }
 
 fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) -> OpResult<Value> {

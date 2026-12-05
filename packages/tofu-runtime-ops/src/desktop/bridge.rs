@@ -2,6 +2,7 @@
 
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::desktop::schemas::is_valid_system_facts;
 use crate::error::{OpsError, OpsResult};
@@ -30,15 +31,19 @@ pub const OP_NAMES: &[&str] = &[
     "desktop_bridge_settle_lost_claims_plan",
 ];
 
-const PROTOCOL_FEATURE_KEYS: &[&str] = &[
-    "resource_manifest",
-    "inventory_delta",
-    "network_observation",
-    "workspace_binding",
-    "service_export",
-    "execution_receipt",
-    "workspace_transfer",
-];
+fn protocol_features() -> &'static Map<String, Value> {
+    static FEATURES: OnceLock<Map<String, Value>> = OnceLock::new();
+    FEATURES.get_or_init(|| {
+        let contract: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/desktop_bridge_v3.schema.json"
+        ))
+        .expect("desktop bridge contract is valid JSON");
+        contract["$defs"]["AgentRegistration"]["properties"]["protocol_features"]["properties"]
+            .as_object()
+            .expect("desktop bridge contract declares protocol features")
+            .clone()
+    })
+}
 
 pub use tofu_contracts::desktop_device_waits::fold_selector as py_casefold;
 
@@ -309,11 +314,11 @@ fn sanitize_protocol_features(v: Option<&Value>) -> Map<String, Value> {
     let Some(obj) = v.and_then(Value::as_object) else {
         return out;
     };
-    for &key in PROTOCOL_FEATURE_KEYS {
+    for key in protocol_features().keys() {
         if let Some(raw) = obj.get(key) {
             if let Some(i) = raw.as_i64() {
                 if i >= 0 {
-                    out.insert(key.to_string(), Value::Number(i.into()));
+                    out.insert(key.clone(), Value::Number(i.into()));
                 }
             }
         }

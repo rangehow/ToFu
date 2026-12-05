@@ -10,11 +10,11 @@ use tofu_business_domains::billing::{
     },
     native_ops::{request_invoice_decode_op, request_invoice_encode_op},
 };
+use tofu_core_rs::engine::provider_routing::{single_request_note, SINGLE_REQUEST_FORMAT};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
 
 const ADMISSION_KIND: &str = "request_admission";
 const INVOICE_KIND: &str = "request_invoice";
-const SINGLE_REQUEST_FORMAT: &str = "tofu.direct-single-request/v1";
 
 /// Identity of one direct provider request and its exact wallet hold.
 pub struct DirectRequestBilling<'a> {
@@ -92,10 +92,7 @@ impl<'a> DirectRequestBilling<'a> {
             return Err(integrity("Direct request hold was not acknowledged"));
         }
         let prepared = self.validate_hold(&result["entry"])?;
-        let note = json!({
-            "format":SINGLE_REQUEST_FORMAT,"model":model,"provider":provider,"claim":claim.to_string(),
-        })
-        .to_string();
+        let note = single_request_note(model, provider, &claim.to_string());
         let payload = json!({
             "user_id":self.wallet,"kind":ADMISSION_KIND,"ref_type":"reserve","ref_id":self.request_id,
             "amount_micro":0,"note":note,"allow_negative":true,"ledger_id":prepared["ledger_id"],

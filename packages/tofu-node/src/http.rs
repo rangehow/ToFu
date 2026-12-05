@@ -6,8 +6,9 @@
 //! fact, not a destination), and never attaches ambient credentials.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{self, Read};
 use std::net::Ipv4Addr;
+use std::net::ToSocketAddrs;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -127,11 +128,25 @@ pub fn proxy_for(url: &str) -> Option<String> {
     }
 }
 
-fn build_agent(proxy: Option<&str>) -> Result<ureq::Agent, String> {
+fn build_agent(proxy: Option<&str>, public_page: bool) -> Result<ureq::Agent, String> {
     let mut builder = ureq::AgentBuilder::new().redirects(0).no_delay(true);
     if let Some(proxy) = proxy {
         builder =
             builder.proxy(ureq::Proxy::new(proxy).map_err(|e| format!("proxy {proxy}: {e}"))?);
+    }
+    if public_page && proxy.is_none() {
+        builder = builder.resolver(|host: &str| {
+            let addresses: Vec<_> = host.to_socket_addrs()?.collect();
+            if addresses.iter().any(|address| {
+                tofu_resource_fabric::network::public_page::is_forbidden_ip(address.ip())
+            }) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "non-public address",
+                ));
+            }
+            Ok(addresses)
+        });
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -142,17 +157,22 @@ fn build_agent(proxy: Option<&str>) -> Result<ureq::Agent, String> {
 }
 
 fn agent_for(url: &str) -> Result<ureq::Agent, HttpError> {
-    static AGENTS: OnceLock<Mutex<HashMap<Option<String>, ureq::Agent>>> = OnceLock::new();
-    let proxy = proxy_for(url);
+    agent_with_policy(url, false)
+}
+
+fn agent_with_policy(url: &str, public_page: bool) -> Result<ureq::Agent, HttpError> {
+    type AgentKey = (Option<String>, bool);
+    static AGENTS: OnceLock<Mutex<HashMap<AgentKey, ureq::Agent>>> = OnceLock::new();
+    let key = (proxy_for(url), public_page);
     let mut agents = AGENTS
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    if let Some(agent) = agents.get(&proxy) {
+    if let Some(agent) = agents.get(&key) {
         return Ok(agent.clone());
     }
-    let agent = build_agent(proxy.as_deref()).map_err(HttpError::Unreachable)?;
-    agents.insert(proxy, agent.clone());
+    let agent = build_agent(key.0.as_deref(), key.1).map_err(HttpError::Unreachable)?;
+    agents.insert(key, agent.clone());
     Ok(agent)
 }
 
@@ -206,6 +226,21 @@ pub fn probe_status(url: &str, timeout: Duration) -> Result<u16, HttpError> {
     response(agent_for(url)?.head(url).timeout(timeout).call()).map(|reply| reply.status())
 }
 
+pub fn request_public_page(
+    page: &tofu_resource_fabric::network::public_page::PublicPage,
+    method: &str,
+    timeout: Duration,
+) -> Result<ureq::Response, HttpError> {
+    let url = page.target();
+    response(
+        agent_with_policy(url, true)?
+            .request(method, url)
+            .timeout(timeout)
+            .set("Accept-Encoding", "identity")
+            .call(),
+    )
+}
+
 pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
     finish(
         agent_for(url)?
@@ -250,7 +285,8 @@ mod tests {
 
 #[cfg(unix)]
 pub(crate) fn get_workspace_stream(url: &str, credential: &str) -> Result<ureq::Response, String> {
-    let response = agent_for(url).map_err(|_| "The paired Home route is unavailable.")?
+    let response = agent_for(url)
+        .map_err(|_| "The paired Home route is unavailable.")?
         .get(url)
         .set("X-Bridge-Secret", credential)
         .call()
@@ -268,7 +304,8 @@ pub(crate) fn put_workspace_stream(
     credential: &str,
     stream: impl std::io::Read,
 ) -> Result<(), String> {
-    let response = agent_for(url).map_err(|_| "The paired Home route is unavailable.")?
+    let response = agent_for(url)
+        .map_err(|_| "The paired Home route is unavailable.")?
         .put(url)
         .set("X-Bridge-Secret", credential)
         .set("Content-Type", "application/octet-stream")

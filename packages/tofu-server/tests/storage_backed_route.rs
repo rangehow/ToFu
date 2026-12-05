@@ -1534,7 +1534,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker"] {
+    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker", "legacy-worker"] {
         call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
     }
     let source = call(1, "turn.append_settled", json!({
@@ -1561,6 +1561,14 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         "collection":"assignments","id":id,"expected_version":0,
         "value":{"id":id,"request":request,"grant":grant,"execution":null},
     });
+    let legacy = assignment("legacy", request("legacy-worker"))["value"].clone();
+    let read_legacy = || call(1, "record.get", json!({
+        "namespace":"project.dispatch.v1","key":project_key,
+    }), None);
+    call(1, "record.put", json!({
+        "namespace":"project.dispatch.v1","key":project_key,"expected_version":0,
+        "value":{"binding":{"owner":1,"projectPath":project},"assignments":[legacy]},
+    }), Some("legacy-project-grants"));
     let batch = |id: &str, recipients: &[&str], invalid: bool| {
         let workers: Vec<Value> = recipients.iter().map(|recipient| {
             json!({"recipientId":recipient,"brief":"Compare","model":"frozen-model","budget":budget})
@@ -1616,6 +1624,50 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     let read = |id: &str| call(1, "project.dispatch.get", json!({
         "user_id":1,"project_path":project,"collection":"assignments","id":id,
     }), None)["value"].clone();
+
+    let legacy_history = format!(
+        "/api/v4/project/coordination/assignments?path={}&assignmentId=legacy", project.display(),
+    );
+    let before = get(server.address, &legacy_history);
+    assert!(before.starts_with("HTTP/1.1 200 "), "{before}");
+    assert_eq!(read_legacy()["version"], 1, "GET must not start cutover");
+    let frozen = call(1, "project.dispatch.commit", json!({
+        "user_id":1,"project_path":project,"legacy_cutover":true,
+    }), Some("freeze-legacy-authorization"));
+    assert_eq!(frozen, json!({"ready":false}));
+    let (arrived, reached) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+        operation:"project.dispatch.commit", kind:None, disconnect:true, arrived, release:released,
+    });
+    let (first_legacy, second_legacy) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| post("assignments", "assignmentId", "legacy", 200));
+        let command = reached.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap().unwrap();
+        assert!(command.starts_with("project-dispatch-cutover:"), "{command}");
+        assert_eq!(read_legacy()["version"], 2);
+        assert_eq!(read_legacy()["value"]["original"]["assignments"][0], legacy);
+        assert!(read(&tofu_project::dispatch_repo_ext::seg_key("legacy")).is_null());
+        let during = get(server.address, &legacy_history);
+        assert!(during.starts_with("HTTP/1.1 200 "), "{during}");
+        release.send(()).unwrap();
+        let second = post("assignments", "assignmentId", "legacy", 200);
+        (first.join().unwrap(), second)
+    });
+    assert_eq!(first_legacy["data"], second_legacy["data"]);
+    let imported = read(&tofu_project::dispatch_repo_ext::seg_key("legacy"));
+    assert_eq!(imported["sequence"], 1);
+    assert_eq!(imported["record"]["grant"], legacy["grant"]);
+    assert_eq!(imported["record"]["request"], legacy["request"]);
+    assert_eq!(imported["record"]["execution"], first_legacy["data"]["execution"].as_object().map(|execution| json!({
+        "attemptId":execution["attemptId"],"turnId":execution["turnId"],
+    })).unwrap());
+    let source_receipt = read_legacy();
+    assert_eq!(source_receipt["version"], 3);
+    assert_eq!(source_receipt["value"]["sourceVersion"], 1);
+    assert_eq!(source_receipt["value"]["original"], Value::Null);
+    let after = get(server.address, &legacy_history);
+    let after: Value = serde_json::from_str(after.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(after["data"]["assignments"].as_array().unwrap().len(), 1);
 
     let unsupported = post("assignments", "assignmentId", "unsupported", 501);
     assert_eq!(unsupported["code"], "project_dispatch_scope_unavailable");
@@ -1676,9 +1728,10 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
         "user_id":1,"project_path":project,"collection":"head","id":"root",
     }), None);
     assert_eq!(head["value"]["state"]["dagPump"]["owned"], true);
-    assert_eq!(head["value"]["state"]["counts"]["assignments"], 1);
+    assert_eq!(head["value"]["state"]["phase"], "ready");
+    assert_eq!(head["value"]["state"]["counts"]["assignments"], 2);
     let index = call(1, "project.dispatch.get", json!({
-        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000001",
+        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000002",
     }), None);
     assert_eq!(index["value"]["id"], id);
     let stored = read(&tofu_project::dispatch_repo_ext::seg_key(id));

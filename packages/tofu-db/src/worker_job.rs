@@ -1300,6 +1300,15 @@ pub(crate) fn admit_timer_evaluation(
     Ok(true)
 }
 
+pub(crate) fn timer_evaluation_cursor(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> io::Result<u64> {
+    Ok(timer_evaluation_job(database, transaction, timer, admission)?.replay_cursor)
+}
+
 pub(crate) fn settle_timer_evaluation(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

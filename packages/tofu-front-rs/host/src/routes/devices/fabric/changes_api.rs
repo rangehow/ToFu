@@ -397,7 +397,21 @@ pub(in crate::routes::devices) async fn confirm(
             } else {
                 String::new()
             };
-            let candidate = match record.intent.next_config(existing, &default_trust_file) {
+            let candidate = if let ChangeIntent::SharePublicPage { endpoint } = &record.intent {
+                match super::public_page::approve_page(
+                    routes,
+                    owner,
+                    &tenant_id_str(Some(principal)),
+                    existing,
+                    endpoint,
+                ).await {
+                    Ok(result) => result,
+                    Err(error) => return storage(error),
+                }
+            } else {
+                record.intent.next_config(existing, &default_trust_file)
+            };
+            let candidate = match candidate {
                 Ok(candidate) => candidate,
                 Err(message) => return v4_bad_request(method, &message, path, request_id),
             };

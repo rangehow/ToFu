@@ -20,6 +20,8 @@
 //!   credentials.
 //! - `Debug` output redacts all secret material (`api_key`, secret headers).
 
+pub use tofu_contracts::direct_model_pricing::{single_request_note, SINGLE_REQUEST_FORMAT};
+
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};

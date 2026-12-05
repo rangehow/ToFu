@@ -11,64 +11,7 @@ use serde_json::{Map, Number, Value};
 
 use crate::error::StorageError;
 
-/// Shortest round-trip decimal digits and exponent: `value = 0.d1d2.. * 10^(exponent+1)`
-/// expressed as (digits, exponent) where the first digit has weight 10^exponent.
-fn shortest_digits(value: f64) -> (String, i32) {
-    // Rust's `{:e}` is shortest round-trip: "1.2345e-7", "1e16".
-    let formatted = format!("{:e}", value.abs());
-    let (mantissa, exponent) = formatted.split_once('e').expect("LowerExp has an exponent");
-    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
-    (digits, exponent.parse().expect("LowerExp exponent is an integer"))
-}
-
-fn fixed_notation(digits: &str, exponent: i32) -> String {
-    let count = digits.len() as i32;
-    if exponent < 0 {
-        let zeros = (-exponent - 1) as usize;
-        format!("0.{}{}", "0".repeat(zeros), digits)
-    } else if exponent + 1 >= count {
-        format!("{}{}.0", digits, "0".repeat((exponent + 1 - count) as usize))
-    } else {
-        let split = (exponent + 1) as usize;
-        format!("{}.{}", &digits[..split], &digits[split..])
-    }
-}
-
-/// orjson's float text.
-pub fn orjson_float(value: f64) -> String {
-    if value == 0.0 {
-        return if value.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let (digits, exponent) = shortest_digits(value);
-    if (-5..16).contains(&exponent) {
-        return format!("{sign}{}", fixed_notation(&digits, exponent));
-    }
-    let mantissa = if digits.len() == 1 { digits.clone() } else { format!("{}.{}", &digits[..1], &digits[1..]) };
-    let exponent_sign = if exponent < 0 { '-' } else { '+' };
-    format!("{sign}{mantissa}e{exponent_sign}{}", exponent.abs())
-}
-
-/// Python `repr(float)` (also `str(float)`).
-pub fn python_float_repr(value: f64) -> String {
-    if value.is_nan() {
-        return "nan".into();
-    }
-    if value.is_infinite() {
-        return if value > 0.0 { "inf".into() } else { "-inf".into() };
-    }
-    if value == 0.0 {
-        return if value.is_sign_negative() { "-0.0".into() } else { "0.0".into() };
-    }
-    let sign = if value < 0.0 { "-" } else { "" };
-    let (digits, exponent) = shortest_digits(value);
-    if (-4..16).contains(&exponent) {
-        return format!("{sign}{}", fixed_notation(&digits, exponent));
-    }
-    let mantissa = if digits.len() == 1 { digits.clone() } else { format!("{}.{}", &digits[..1], &digits[1..]) };
-    let exponent_sign = if exponent < 0 { '-' } else { '+' };
-    format!("{sign}{mantissa}e{exponent_sign}{:02}", exponent.abs())
-}
+pub use tofu_contracts::legacy_json::{orjson_float, python_float_repr};
 
 fn write_string(out: &mut Vec<u8>, text: &str) {
     serde_json::to_writer(&mut *out, text).expect("string serialization cannot fail");

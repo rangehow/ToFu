@@ -41,6 +41,8 @@ use tofu_contracts::scheduler_owner_control::{
 mod creator_view;
 mod manual_trigger;
 mod timer_check;
+#[cfg(unix)]
+mod timer_workspace;
 
 const TIMER_LIST_PAGE_SIZE: usize = 50;
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -1036,6 +1038,14 @@ async fn handle_timer_delivery(
             Ok(value) => value,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
+        #[cfg(unix)]
+        if checked["outcome"] == "unsupported" {
+            match timer_workspace::check_workspace(routes, principal, owner, timer_id, &timer).await {
+                Ok(Some(value)) => checked = value,
+                Ok(None) => {}
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
         if checked["outcome"] == "unsupported" {
             match timer_check::check_paid_model(routes, principal, owner, timer_id, &timer).await {
                 Ok(Some(value)) => checked = value,

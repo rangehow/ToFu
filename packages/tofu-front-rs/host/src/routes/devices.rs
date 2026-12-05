@@ -47,6 +47,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use tofu_contracts::desktop_pairing::CEILING_TIERS;
+use tofu_resource_fabric::network::public_page::PEER_PAGE_PATH;
 
 mod distribution;
 mod dispatch;
@@ -99,6 +100,7 @@ enum DevicesRoute {
     ClientDiag,
     Fabric,
     FabricConfig,
+    FabricPeerPublicPage,
     FabricSshDiscover(String),
     FabricChangeCreate,
     FabricChange(String),
@@ -112,6 +114,7 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/devices/permissions" => Some(DevicesRoute::Permissions),
         "/api/v4/devices/fabric" | "/api/v4/resources" => Some(DevicesRoute::Fabric),
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
+        PEER_PAGE_PATH => Some(DevicesRoute::FabricPeerPublicPage),
         "/api/v4/resources/changes" => Some(DevicesRoute::FabricChangeCreate),
         "/api/v4/desktop/status" => Some(DevicesRoute::DesktopStatus),
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
@@ -224,6 +227,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | DevicesRoute::DesktopPairCode
             | DevicesRoute::DesktopToken
             | DevicesRoute::ClientDiag
+            | DevicesRoute::FabricPeerPublicPage
             | DevicesRoute::FabricSshDiscover(_)
             | DevicesRoute::FabricChangeCreate
             | DevicesRoute::FabricChangeConfirm(_)
@@ -273,6 +277,12 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(fabric::put(routes, method, path, headers, body, principal, request_id).await)
+        }
+        DevicesRoute::FabricPeerPublicPage => {
+            if method != Method::POST {
+                return None;
+            }
+            Some(fabric::peer_public_page(routes, method, body, principal, request_id).await)
         }
         DevicesRoute::FabricChangeCreate if method == Method::POST => Some(
             fabric::changes_api::create(routes, method, path, headers, body, principal, request_id).await

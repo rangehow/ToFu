@@ -6,6 +6,7 @@
 
 pub(super) mod changes_api;
 mod public_page;
+pub(super) use public_page::peer_public_page;
 #[cfg(target_os = "linux")]
 mod workspace_file;
 

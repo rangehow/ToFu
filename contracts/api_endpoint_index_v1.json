@@ -246,6 +246,21 @@
       "handler": "desktop_poll"
     },
     {
+      "method": "POST",
+      "path": "/api/desktop/public-page",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "public": false,
+      "bridge": true,
+      "requiredScopes": [
+        "agents:bridge"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs",
+      "handler": "peer_public_page"
+    },
+    {
       "method": "GET",
       "path": "/api/desktop/workspace-stream/<transfer_id>",
       "transport": "http",

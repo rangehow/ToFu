@@ -2391,6 +2391,7 @@ dependencies = [
  "tofu-channels-router",
  "tofu-core-lib",
  "tofu-core-rs",
+ "tofu-core-utils",
  "tofu-db",
  "tofu-resource-fabric",
  "tofu-search-native",

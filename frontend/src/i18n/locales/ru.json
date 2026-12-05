@@ -7155,6 +7155,7 @@
   "devicesPage.change.sharePublicSite": "Поделиться публичным сайтом",
   "devicesPage.change.revokePublicSite": "Отозвать доступ к публичному сайту через сопряжённые узлы",
   "devicesPage.change.publicSiteUrl": "Источник сайта",
+  "devicesPage.change.shareWithPairedNodes": "Этим общим маршрутом смогут пользоваться как уже сопряжённые с этим Home узлы, так и те, которые будут сопряжены позже.",
   "devicesPage.change.sharePublicSiteReview": "Home может читать общедоступные страницы с той же схемой, хостом и портом через подключённые сопряжённые узлы, которые делятся этим сайтом.",
   "devicesPage.change.revokePublicSiteReview": "Отозвать разрешение на доступ к этому источнику через сопряжённые узлы.",
   "devicesPage.change.sharePublicPage": "Поделиться публичной страницей",

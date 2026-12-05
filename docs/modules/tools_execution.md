@@ -465,7 +465,7 @@ Each call settles once. Side-effect retries require idempotency, call IDs remain
 The native `POST /api/v4/mcp/connect` accepts an explicit server name or
 an empty object for all enabled servers. The API sends the selector and
 the authenticated storage scope to the current execution incarnation.
-That resident reads the caller's enabled rows from
+That resident reads the caller's saved rows from
 `config/mcp_servers/<owner>.json` and confirms the normal MCP handshake
 and tool inventory before reporting a connection. Two requests
 for the same configuration share one live session. A changed live
@@ -474,9 +474,17 @@ the current session. Configuration credentials stay inside the resident
 and its MCP child.
 
 The cached Research capability inventory uses the same live bridge.
-The catalog read only inspects the cache. An explicit connect to a
-disabled entry returns a conflict. The bulk operation leaves those
-entries untouched. It includes every successful server in the
+The catalog read only inspects the cache. An explicit connect can
+re-enable a saved disabled service. The owner-bound MCP child completes
+the handshake and tool inventory, then compares the exact saved row
+under the Settings writer's per-owner file lock. It persists
+`enabled: true` before publishing the session. A changed row rejects
+the prepared session and keeps the newer Settings edit. A failed
+handshake leaves the disabled service available for an explicit retry.
+Enabling the row before the handshake would make a failed launch look
+eligible for automatic connection.
+
+The bulk operation leaves disabled entries untouched. It includes every successful server in the
 `servers` and `execution` maps, including servers with zero tools.
 An attempted connection that fails contributes no tools or receipt to
 those maps.

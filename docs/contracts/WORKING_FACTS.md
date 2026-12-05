@@ -67,7 +67,8 @@ SQL, another backend, or a module-global user. Lost write acknowledgments are
 accepted only after exact revision and commit-digest readback. Otherwise callers
 must query; there is no blind retry or exactly-once claim. The Rust HTTP handler
 checks the exact next revision on the receipt and reads the same scoped record
-once when the write acknowledgement is uncertain.
+once when the write acknowledgement is uncertain. The Rust record contract
+builds the scoped payload and owns document validation and receipt comparison.
 
 The SQLite transport recomputes the existing aggregate key and verifies the
 consumer cursor prefix from the configured owner and named conversation. The

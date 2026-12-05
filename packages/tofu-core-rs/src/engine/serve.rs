@@ -2617,6 +2617,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    let timer_management_allowed = consultation.is_none()
+        && !attended_checkpoint
+        && !conversation_id.is_empty()
+        && ProductionToolPort::permits_timer_management(Some(&attempt_config));
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        ProductionToolPort::project_timer_management(specs, timer_management_allowed);
+    } else if timer_management_allowed {
+        attempt_config.insert(
+            "tools".into(),
+            json!([tofu_contracts::timer_management::specification()]),
+        );
+    }
+
     let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
     let response_publication = resource_tools_allowed
         .then(|| super::tools::response_documents::PublicationRoot::verify(
@@ -2775,6 +2788,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if timer_management_allowed {
+        tools = tools.with_timer_management(Some(&attempt_config));
+    }
     if resource_tools_allowed {
         tools = tools.with_resource_tools();
         if ctx.research_harvest_available {

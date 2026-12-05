@@ -68,14 +68,7 @@ impl ProductionToolPort {
     }
 
     pub fn permits_resource_execution(context: &Map<String, Value>) -> bool {
-        Self::permits_conversation_input(Some(context))
-            && context
-                .get("sessionRole")
-                .or_else(|| context.get("session_role"))
-                .and_then(Value::as_str)
-                .is_none_or(|role| {
-                    role.trim().is_empty() || role.eq_ignore_ascii_case("unspecified")
-                })
+        Self::permits_owner_conversation_tools(context)
     }
 
     pub fn resource_execute_spec() -> Value {

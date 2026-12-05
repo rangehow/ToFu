@@ -4465,6 +4465,12 @@ fn compile_record(
                 }
                 Some(claim)
             } else {
+                if namespace == tofu_contracts::scheduled_compaction::NAMESPACE
+                    && (payload.get("expected_version").and_then(Value::as_u64) != Some(0)
+                        || payload.get("value").is_some_and(|value| value.get("claim").is_some()))
+                {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
                 None
             };
             let claimed_value = claim.as_ref().map(|claim| claim.claimed_value());

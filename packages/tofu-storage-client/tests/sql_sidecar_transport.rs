@@ -390,6 +390,17 @@ fn real_sql_turn_events_bind_carriers_and_rollback_whole_batches() {
     let refuse_claim = |client: &StorageV2Client, payload: &Value, id: &str| {
         client.command("record.put", payload.as_object(), Some(id), None).unwrap_err().code
     };
+    let mut generic_claim = selector.clone();
+    generic_claim["expected_version"] = json!(0);
+    generic_claim["value"] = marker("unfenced-create-marker");
+    generic_claim["value"]["claim"] = json!({
+        "turnId":turn, "attemptId":attempt, "workerId":"event-worker",
+        "fencingToken":job["fencingToken"],
+    });
+    assert_eq!(refuse_claim(&owner, &generic_claim, "unfenced-create-marker"), "database_forbidden");
+    generic_claim["expected_version"] = json!(1);
+    generic_claim["value"] = marker("unfenced-replace-marker");
+    assert_eq!(refuse_claim(&owner, &generic_claim, "unfenced-replace-marker"), "database_forbidden");
     assert_eq!(refuse_claim(&owner, &claim_marker, "stale-marker"), "database_conflict");
     claim_marker["expected_value"] = marker("after-replacement");
     assert_eq!(refuse_claim(&foreign, &claim_marker, "foreign-marker"), "database_forbidden");

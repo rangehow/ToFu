@@ -510,7 +510,13 @@ fn scheduled_compaction_kind(owner: u64, operation: &str, payload: &Map<String, 
     }
     let version = payload.get("expected_version")?.as_u64()?;
     let marker = match operation {
-        "record.put" if version == 0 => payload.get("value")?.as_object()?,
+        "record.put" if version == 0 => {
+            let value = payload.get("value")?.as_object()?;
+            if value.contains_key("claim") {
+                return None;
+            }
+            value
+        }
         "record.delete" if version > 0 => payload.get("expected_value")?.as_object()?,
         _ => return None,
     };

@@ -716,6 +716,12 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if payload.contains_key(scheduled_compaction::CLAIM) {
         return claim_scheduled_compaction(session, payload);
     }
+    if payload.get("namespace").and_then(Value::as_str) == Some(scheduled_compaction::NAMESPACE)
+        && (payload.get("expected_version").and_then(Value::as_u64) != Some(0)
+            || payload.get("value").is_some_and(|value| value.get("claim").is_some()))
+    {
+        return protocol("Only a fenced worker can update a scheduled compaction marker");
+    }
     if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
         && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE)
     {

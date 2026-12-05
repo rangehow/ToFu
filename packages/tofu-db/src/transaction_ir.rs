@@ -6759,6 +6759,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::WorkerJobClaimState { .. }
                 | TransactionIrStep::WorkerJobRequestCancel { .. }
                 | TransactionIrStep::WorkerJobComplete { .. }
+                | TransactionIrStep::ScheduledCompactionAdmission { .. }
                 | TransactionIrStep::TaskResultCheckpoint { .. }
                 | TransactionIrStep::TaskResultRecordGet { .. }
                 | TransactionIrStep::TaskResultReplayGet { .. }
@@ -6820,6 +6821,10 @@ fn prepare_transaction_ir_mode(
             background_command_retirement_json,
             ..
         } => human_guidance_answer_json.is_some() || background_command_retirement_json.is_some(),
+        TransactionIrStep::VersionedDocumentDelete { namespace, expected_value_json, .. } => {
+            namespace == tofu_contracts::scheduled_compaction::NAMESPACE
+                && expected_value_json.is_some()
+        }
         // Every stream resolves immutable task ancestry before deciding whether
         // it is fenced. Omitting a caller claim cannot select a weaker scope.
         TransactionIrStep::IndexedStreamAppend { .. }

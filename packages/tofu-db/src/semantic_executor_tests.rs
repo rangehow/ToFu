@@ -316,14 +316,32 @@
         });
         let put = |payload, id| request("record.put", 11, payload, Some(id));
         let pending = put(claim.clone(), "not-started");
-        assert_eq!(execute(&mut database, &pending, 2_000).unwrap_err().code(), "database_conflict");
+        let error = execute(&mut database, &pending, 2_000).unwrap_err();
+        assert_eq!(error.code(), "database_conflict", "{error:?}");
         assert_eq!(execute(&mut database, &start, 2_000).unwrap()["status"], "running");
+        let mut generic_update = selector.clone();
+        generic_update["expected_version"] = json!(1);
+        generic_update["value"] = marker("different-request");
+        let generic_update = put(generic_update, "unfenced-replace-marker");
+        let error = execute(&mut database, &generic_update, 2_000).unwrap_err();
+        assert_eq!(error.code(), "database_protocol_error", "{error:?}");
 
         let mut cancel = selector.clone();
         cancel["expected_version"] = json!(1);
         cancel["expected_value"] = marker("before-cancel");
         let remove = request("record.delete", 11, cancel, Some("cancel-old"));
         assert_eq!(execute(&mut database, &remove, 2_000).unwrap()["deleted"], true);
+        let mut generic_claim = selector.clone();
+        generic_claim["expected_version"] = json!(0);
+        generic_claim["value"] = marker("forged-claim");
+        generic_claim["value"]["claim"] = json!({
+            "turnId":worker["turnId"],"attemptId":worker["attemptId"],
+            "workerId":worker["workerClaim"]["worker_id"],
+            "fencingToken":worker["workerClaim"]["fencing_token"],
+        });
+        let generic_claim = put(generic_claim, "unfenced-create-marker");
+        let error = execute(&mut database, &generic_claim, 2_000).unwrap_err();
+        assert_eq!(error.code(), "database_protocol_error", "{error:?}");
         assert_eq!(schedule(&mut database, "after-cancel")["version"], 1);
         let raced = put(claim.clone(), "raced-replacement");
         assert_eq!(execute(&mut database, &raced, 2_000).unwrap_err().code(), "database_conflict");

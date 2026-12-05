@@ -1,6 +1,9 @@
 //! Authenticated extension poll, live browser status, grants and installation
 //! routes. The composed bridge port owns transient devices and commands.
 
+mod extension_package;
+pub(super) use extension_package::download_extension;
+
 use crate::auth::AuthContext;
 use crate::auth_mode::is_loopback_ip;
 use crate::routes::{

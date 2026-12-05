@@ -898,6 +898,13 @@ terminal completion.
 SDK streaming uses that handle and reconnects to the existing task stream; it
 does not resubmit the agent request after a transport loss.
 
+With an authenticated wallet and enabled billing, standalone asynchronous
+text requests with a structured selection and empty or absent `tools` use the
+same native session, storage scope and exact-price model admission as
+client-tool requests. An `Idempotency-Key` reopens the original task, and its
+terminal event remains readable after restart. The wallet confirms the model
+round's settlement before the task reports success.
+
 Requests with a top-level catalog of explicit `custom__` client tools require
 streaming or asynchronous admission. Streaming returns `X-Tofu-Task-Id` and
 the task's canonical SSE events. Asynchronous admission returns the task

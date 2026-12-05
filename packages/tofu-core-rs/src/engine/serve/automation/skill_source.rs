@@ -53,6 +53,28 @@ fn check_packages(
     let node = installed("node")?;
     let cli = installed("mtskills")?;
     let store = skill_snapshots::open_artifacts(&controller.ctx.data_root)?;
+    let data_root = controller
+        .ctx
+        .data_root
+        .canonicalize()
+        .map_err(|_| "The skill archive data directory is unavailable")?;
+    let scratch = controller
+        .ctx
+        .skill_transfer_scratch
+        .get_or_init(|| {
+            let root = data_root.join("automation-skill-transfers");
+            let checked = tofu_knowledge_studio::skills::automation_artifacts::op_check_dir(
+                &json!({"path":root,"create":true}),
+            )
+            .map_err(|_| "The private skill transfer workspace is unavailable")?;
+            if checked["ok"] != true {
+                return Err("The skill transfer workspace is not private".into());
+            }
+            crate::engine::scratch::ScratchRoot::open_at(root)
+                .map_err(|_| "The private skill transfer workspace is unavailable".into())
+        })
+        .as_ref()
+        .map_err(Clone::clone)?;
     let owner =
         i64::try_from(controller.ctx.owner_user_id).map_err(|_| "Invalid skill source owner")?;
     let tenant = (!controller.tenant.is_empty()).then_some(controller.tenant);
@@ -62,7 +84,12 @@ fn check_packages(
             return Err("The skill-source check was withdrawn".into());
         }
         let name = name.as_str().ok_or("Invalid skill source name")?;
-        let stage = archive::ArchiveStage::open(&controller.ctx.data_root)?;
+        let stage = archive::ArchiveStage::open(
+            scratch,
+            controller.ctx.owner_user_id,
+            controller.id,
+            &data_root,
+        )?;
         let admitted = network_host(controller)?
             .request(
                 "native_skill_metadata_admit",

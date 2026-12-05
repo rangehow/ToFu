@@ -17,7 +17,8 @@ import {
 } from './labels';
 import type { DevicesSnapshot, DevicesStore } from './live';
 import {
-  KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow, type FleetSources,
+  KIND_ORDER, capabilityAvailability, summarizeFleet, type DeviceKind, type DeviceRow,
+  type DiscoveredResourceReview, type FleetSources,
 } from './model';
 import { renderTopology } from './topology';
 import { renderResourceCatalog, type ResourceCatalogSelection, type ResourceCatalogState } from './resource_catalog';
@@ -29,6 +30,7 @@ export interface DevicesPagePorts {
   openDevice(key: string): void;
   openColab?(): void;
   openResourceChange?(id: string): void;
+  prepareResourceReview?(request: DiscoveredResourceReview, focusKey: string): Promise<void>;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
   askResources?(resource?: ResourceCatalogSelection): void;
@@ -141,6 +143,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
   let relay: RelayState = 'idle';
   let dismissedRestart: number | null = null;
   let closeFilter: (() => void) | undefined;
+  let disposed = false;
   const fabricState = createFabricPanelState();
   const catalogState: ResourceCatalogState = { query: '', expanded: new Set() };
 
@@ -151,6 +154,19 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
   const focus = (key: string) => {
     const target = page.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`);
     (target ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
+  };
+
+  const prepareReview = async (request: DiscoveredResourceReview, focusKey: string) => {
+    const prepare = ports.prepareResourceReview;
+    if (disposed || catalogState.reviewing || !prepare) return;
+    catalogState.reviewing = focusKey;
+    render(store.snapshot());
+    try {
+      await prepare(request, focusKey);
+    } finally {
+      delete catalogState.reviewing;
+      if (!disposed) render(store.snapshot());
+    }
   };
 
   const render = (snapshot: DevicesSnapshot) => {
@@ -186,8 +202,11 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
         ? [active.selectionStart, active.selectionEnd] as const : null;
       const alerts = snapshot.disconnected || snapshot.staleSources.includes('fabric') ? banners(snapshot) : [];
+      const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview
+        ? (request: DiscoveredResourceReview, key: string) => void prepareReview(request, key)
+        : undefined;
       page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
-        renderResourceCatalog(center, catalogState, ask), connections, advanced);
+        renderResourceCatalog(center, catalogState, ask, review), connections, advanced);
       if (focusKey) {
         focus(focusKey);
         const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
@@ -528,6 +547,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     root: page,
     focus,
     dispose() {
+      disposed = true;
       closeFilter?.();
       unsubscribe();
       unsubscribeRelay();

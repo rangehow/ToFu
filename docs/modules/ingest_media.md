@@ -142,6 +142,15 @@ and cancellation retain their existing worker/runtime owners.
 **Alternative rejected:** swapping two route statements leaves concurrent
 check/create races and keeps lifecycle policy in an HTTP adapter.
 
+**Podcast tab reads.** Status compiles the authenticated owner's available
+speech routes from the model-routing catalog. Saved podcasts use the exact
+paper hash, mode, language and configured default voice. The lookup and
+transcript return the same cached script and media reference. Audio URLs
+require a completed row and an existing file confined to the owner's
+paper-specific upload directory. The transcript remains readable when its
+audio is unavailable. An interrupted row preserves its interrupted state
+in the browser.
+
 **Browser report reopen ownership.** Problem: a method-absence branch repeated
 live/preferred/fallback resolution in the browser beside the server resolver.
 Decision: `report-runtime.ts` calls `Api.paper.reportResolve` once. The shipped

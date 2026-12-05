@@ -169,6 +169,19 @@ done
     assert_eq!(catalog(admin)[0]["availability"], "no_route");
     std::fs::write(&state, current.to_string()).unwrap();
     assert_eq!(catalog(admin)[0]["availability"], "available");
+    let pid = resident.child.id().to_string();
+    let signal = |kind| {
+        assert!(Command::new("kill")
+            .args([kind, pid.as_str()])
+            .status()
+            .unwrap()
+            .success());
+    };
+    signal("-STOP");
+    let paused = catalog(admin);
+    signal("-CONT");
+    assert_eq!(paused[0]["availability"], "no_route");
+    assert_eq!(catalog(admin)[0]["availability"], "available");
     let denied = request_with_body(
         api.address,
         "POST",

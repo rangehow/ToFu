@@ -86,6 +86,16 @@ pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> 
         )
 }
 
+/// Probe the resident capability off the HTTP event loop for catalog reads and Turn admission.
+pub(super) async fn antigravity_turn_ready(routes: &NativeRoutes) -> bool {
+    let Some(execution) = routes.task_execution().cloned() else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || execution.antigravity_turn_ready())
+        .await
+        .unwrap_or(false)
+}
+
 /// Project the existing personal CLI binding and its reconstructible catalog for the composer.
 pub(super) async fn antigravity_runtime_catalog(
     routes: &NativeRoutes,
@@ -96,9 +106,7 @@ pub(super) async fn antigravity_runtime_catalog(
     let boundary = super::model_routing::model_routing_boundary(ctx.owner_user_id?, "");
     let routing = routes.query("model_routing.get", boundary).await.ok()?;
     tofu_core_utils::antigravity::verified_account(&routing)?;
-    let available = routes
-        .task_execution()
-        .is_some_and(|execution| execution.antigravity_turn_ready());
+    let available = antigravity_turn_ready(routes).await;
 
     let cached = tokio::fs::read(antigravity_cache_path(&routes.data_dir()))
         .await

@@ -229,7 +229,8 @@ a fresh interactive admission. Verified Antigravity model IDs
 are served from a reconstructible owner-scoped disk cache written on
 `/api/v4/oauth/antigravity/verify` and `/status` (never spawning `agy` on
 `GET /api/v4/server-config`). The composer enables the verified personal administrator's models while the
-current resident advertises Antigravity text Turns. If the resident becomes
+current resident advertises Antigravity text Turns and its authenticated
+health reply confirms the same storage authority. If the resident becomes
 unavailable or lacks this capability, those models show `no_route` and cannot
 be selected in the picker.
 

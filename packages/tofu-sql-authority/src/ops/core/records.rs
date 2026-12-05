@@ -798,7 +798,7 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
             return Ok(json!({"deleted":false}));
         };
         let raw = current.get("value_json");
-        if current.int("version") != version || load(raw)? != *expected_value {
+        if current.int("version")? != version || load(raw)? != *expected_value {
             return fail("database_conflict", "Storage record witness conflict");
         }
         // Compare the observed storage value in the write itself, including

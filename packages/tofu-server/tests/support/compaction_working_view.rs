@@ -12,6 +12,7 @@ enum ModelQuote {
     TrustedAutomatic,
     Free,
     FreeDuringActiveRetry,
+    FreeAtKnownRetryBoundary,
     FreeDuringEmptyStop,
     RepeatedEmptyStop,
     RepeatedIncompleteReply,
@@ -49,6 +50,16 @@ fn native_scheduled_compaction_applies_to_the_active_text_reply_retry() {
 #[test]
 fn sqlite_scheduled_compaction_applies_to_the_active_text_reply_retry() {
     exercise_compaction_view(true, ModelQuote::FreeDuringActiveRetry, false);
+}
+
+#[test]
+fn native_scheduled_compaction_acknowledges_the_known_retry_boundary() {
+    exercise_compaction_view(false, ModelQuote::FreeAtKnownRetryBoundary, false);
+}
+
+#[test]
+fn sqlite_scheduled_compaction_acknowledges_the_known_retry_boundary() {
+    exercise_compaction_view(true, ModelQuote::FreeAtKnownRetryBoundary, false);
 }
 
 #[test]
@@ -152,6 +163,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         ModelQuote::Paid | ModelQuote::PaidBeyondWindow { .. } => Some(1),
         ModelQuote::Free
         | ModelQuote::FreeDuringActiveRetry
+        | ModelQuote::FreeAtKnownRetryBoundary
         | ModelQuote::FreeDuringEmptyStop
         | ModelQuote::RepeatedEmptyStop
         | ModelQuote::RepeatedIncompleteReply
@@ -162,8 +174,10 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     let empty_stop = matches!(model_quote, ModelQuote::FreeDuringEmptyStop);
     let repeated_empty_stop = matches!(model_quote, ModelQuote::RepeatedEmptyStop);
     let repeated_incomplete = matches!(model_quote, ModelQuote::RepeatedIncompleteReply);
+    let known_retry_boundary = matches!(model_quote, ModelQuote::FreeAtKnownRetryBoundary);
     let schedule_during_wire = reprice_during_wire
         || empty_stop
+        || known_retry_boundary
         || matches!(model_quote, ModelQuote::FreeDuringActiveRetry);
     let scheduled_unavailable = reprice_during_wire || matches!(model_quote, ModelQuote::Paid);
     let ordinary_automatic = matches!(model_quote, ModelQuote::PaidBeyondWindow { .. });
@@ -370,19 +384,20 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             .query("record.get", marker_selector.as_object(), None, None)
             .unwrap()
     };
-    let schedule = || {
+    let schedule = |expected_boundary| {
         let scheduled = post(
             &format!("/api/v4/conversations/{CONVERSATION}/compact"),
             json!({}),
         );
         assert_eq!(scheduled["data"]["scheduled"], true);
-        assert_eq!(scheduled["data"]["appliesAt"], "next_reply");
+        assert_eq!(scheduled["data"]["appliesAt"], expected_boundary, "{scheduled}");
         let id = scheduled["data"]["requestId"].as_str().unwrap().to_owned();
         assert_eq!(read_marker()["value"]["requestId"], id);
         id
     };
     let scheduled_request =
-        (scheduled_price.is_some() && marker_requested && !schedule_during_wire).then(schedule);
+        (scheduled_price.is_some() && marker_requested && !schedule_during_wire)
+            .then(|| schedule("next_reply"));
     let (notify_first_wire, first_wire) = mpsc::channel();
     let (release_first_wire, wait_for_first_wire_release) = mpsc::channel();
     let rejected_wire = tool_schema_floor.then(|| listener.try_clone().unwrap());
@@ -520,9 +535,25 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     });
     let mut worker = spawn();
     wait_for_resident_ready(&mut worker, &state, &log_path);
-    let scheduled_request = if schedule_during_wire {
+    let scheduled_request = if known_retry_boundary {
         first_wire.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
-        let request = schedule();
+        let (arrived, arrival) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation: "turn.event.record_batch",
+            kind: Some("resend"),
+            disconnect: false,
+            arrived,
+            release: waiting,
+        });
+        release_first_wire.send(()).unwrap();
+        arrival.recv_timeout(HTTP_RESPONSE_TIMEOUT).expect("the live worker reached its resend boundary");
+        let request = schedule("next_model_call");
+        release.send(()).unwrap();
+        Some(request)
+    } else if schedule_during_wire {
+        first_wire.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+        let request = schedule("next_reply");
         if reprice_during_wire {
             let mut catalog = registered_route.unwrap();
             catalog["revision"] = json!(2);

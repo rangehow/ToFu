@@ -200,6 +200,12 @@ Refusal evidence: Anthropic `stop_reason: refusal` maps to `content_filter`, and
 
 Managed local deployment ownership lives in `lib/local_serve/_store.py`. The durable ledger has no instance-count eviction: running, stopped and failed records remain until explicit removal. Field patches read/merge inside the atomic file lock; invalid existing JSON or ledger shape refuses mutation and preserves the file. Model registration, owner checks, port/process ownership and joined shutdown still use their existing authorities.
 
+The native `GET /api/v4/local-serve/deployments` reads the personal owner's
+existing ledger and engine directory. Its response reconciles dead processes
+and interrupted starts in memory, and checks a running model through its
+generated loopback `/v1/models` endpoint. The snapshot preserves the ledger
+bytes and exposes unavailable ledgers as an error.
+
 ## Request-local candidate compilation
 
 `routing.py` preserves public imports. `selection_resolution.py` owns authority

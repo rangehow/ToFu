@@ -12,6 +12,8 @@ mod rate_limit;
 mod retention;
 mod signals;
 
+pub use common::pid_is_alive_native;
+
 use crate::error::{RpcError, RpcResult};
 use serde_json::Value;
 use std::collections::HashMap;

@@ -1040,14 +1040,31 @@ async fn orchestration_task_runs_inline_control_flow_and_refuses_effects() {
 async fn managed_local_deployments_reopen_the_owner_ledger() {
     let dir = unique_scratch_dir("managed-local-ledger");
     let ledger = dir.join("config/local_serve.json");
+    let models = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = models.local_addr().unwrap().port();
+    let model_hit = tokio::spawn(async move {
+        let (mut socket, _) = models.accept().await.unwrap();
+        let mut request = [0; 1024];
+        let count = socket.read(&mut request).await.unwrap();
+        assert!(request[..count].starts_with(b"GET /v1/models HTTP/1.1\r\n"));
+        let body = r#"{"data":[{"id":"native-test-model"}]}"#;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(body.as_bytes()).await.unwrap();
+    });
     let persisted = json!({"instances":[
         {"id":"ls_owned","owner_user_id":1,"status":"planned"},
         {"id":"ls_legacy","status":"running","pid":2147483647},
         {"id":"ls_interrupted","owner_user_id":"1","status":"starting"},
         {"id":"ls_other","owner_user_id":2,"status":"planned"},
+        {"id":"ls_ready","owner_user_id":1,"status":"running","port":port,
+         "pid":std::process::id(),"served_name":"native-test-model"},
     ]});
     let raw = persisted.to_string();
     std::fs::write(&ledger, &raw).unwrap();
+    let logs = dir.join("local_serve/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    std::fs::write(logs.join("ls_ready.log"), "native test model ready\n").unwrap();
     let srv = spawn_host(Wave6MockStore::new(), AuthMode::Private, default_tokens(), dir).await;
     let auth = [("Authorization", "Bearer tofu_admin_1")];
     let path = "/api/v4/local-serve/deployments";
@@ -1056,12 +1073,16 @@ async fn managed_local_deployments_reopen_the_owner_ledger() {
     let body = response.json();
     let rows = body["data"]["instances"].as_array().expect("native ledger rows");
     assert_eq!(rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
-        ["ls_owned", "ls_legacy", "ls_interrupted"]);
+        ["ls_owned", "ls_legacy", "ls_interrupted", "ls_ready"]);
     assert_eq!(rows[0]["status"], "planned");
     assert_eq!(rows[1]["status"], "stopped");
     assert_eq!(rows[1]["pid_alive"], false);
     assert_eq!(rows[2]["status"], "failed");
     assert!(rows[2]["diagnosis"].is_object());
+    assert_eq!(rows[3]["pid_alive"], true);
+    assert_eq!(rows[3]["serving"], true);
+    assert_eq!(rows[3]["log_tail"], "native test model ready\n");
+    model_hit.await.unwrap();
     assert_eq!(body["data"]["engines"]["llamacpp"], "llama.cpp");
     assert_eq!(srv.upstream_hits.load(Ordering::SeqCst), 0);
     assert_eq!(std::fs::read_to_string(&ledger).unwrap(), raw);

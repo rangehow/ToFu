@@ -7,7 +7,7 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_project::error::ProjectError;
-use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
+use tofu_project::git_lanes_engine::{managed_references, prepare_managed_folder, ManagedFolderOptions};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -103,6 +103,15 @@ fn preview_and_apply_preserve_files_and_record_only_the_declared_baseline() {
     let retry = checked(prepare(&root, &["--apply"]));
     assert_eq!(retry["state"], "unchanged");
     assert_eq!(retry["baseline"], applied["baseline"]);
+
+    let references = managed_references(&root).unwrap().unwrap();
+    assert!(references.contains(Path::new("reference/input.bin")));
+    assert!(!references.contains(Path::new("reference-copy/input.bin")));
+    let manifest = root.join(".git/tofu-managed.json");
+    let outside = fixture.0.join("other-manifest.json");
+    fs::rename(&manifest, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &manifest).unwrap();
+    assert!(managed_references(&root).is_err());
 }
 
 #[test]

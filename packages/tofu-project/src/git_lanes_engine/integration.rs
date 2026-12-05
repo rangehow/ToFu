@@ -14,10 +14,12 @@ mod candidate;
 mod checkpoint;
 mod create;
 mod managed_folder;
+mod managed_references;
 pub use candidate::{update_integration_refs, CandidatePreparation, CandidateTransaction, IntegrationRefAction};
 pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
 pub use create::{create_assignment_writer, create_integration_writer};
 pub use managed_folder::{prepare_managed_folder, ManagedFolderOptions};
+pub use managed_references::{managed_references, ManagedReferences};
 
 pub(crate) fn linear_checkpoint(root: &Path, env: &HashMap<String, String>) -> ProjectResult<bool> {
     let explicit = env

@@ -15,6 +15,7 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
     const BRIEF: &str = "Write and deliver the approved file";
     const DOWNSTREAM: &str = "Read the delivered prerequisite result";
     const CONTENT: &str = "Native file-grant delivery\n";
+    const REFERENCE: &str = "Source marked as a shared reference\n";
     const TOKEN: &str = "tofu_live_native_file_grant_fixture";
     const ENDPOINT: &str = "/api/v4/project/coordination/assignments";
 
@@ -40,6 +41,13 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         );
     };
     fs::write(project.join("readme.txt"), "Base\n").unwrap();
+    let file_rounds = if prepare { 3 } else { 2 };
+    let file_calls = file_rounds - 1;
+    if prepare {
+        fs::write(project.join(".gitignore"), "reference/\n").unwrap();
+        fs::create_dir(project.join("reference")).unwrap();
+        fs::write(project.join("reference/note.txt"), REFERENCE).unwrap();
+    }
     if !prepare {
         git(&["init", "-b", "main"]);
         git(&["config", "--local", "tofu.linearCheckpoint", "false"]);
@@ -115,24 +123,34 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         let call = calls.fetch_add(1, Ordering::SeqCst);
         let messages = input["messages"].as_array().unwrap();
         let (chunk, finish) =
-            if call == 2 {
+            if call == file_rounds {
                 assert_eq!(messages[0], json!({"role":"user","content":DOWNSTREAM}));
                 assert!(input["tools"].is_null() || input["tools"] == json!([]));
                 (sse_text("Prerequisite received"), "stop")
             } else {
                 assert_eq!(messages[0], json!({"role":"user","content":BRIEF}));
                 let tools = input["tools"].as_array().unwrap();
-                assert_eq!(tools.len(), 1);
-                assert_eq!(tools[0]["function"]["name"], "write_file");
-                if call == 0 {
-                    assert_eq!(messages.len(), 1);
+                assert_eq!(tools.len(), file_calls);
+                assert!(tools.iter().any(|tool| tool["function"]["name"] == "write_file"));
+                if prepare && call == 0 {
+                    assert!(tools.iter().any(|tool| tool["function"]["name"] == "read_files"));
+                    let args = json!({"path":"reference/note.txt"}).to_string();
+                    (sse_tool_call("file-read", "read_files", &args), "tool_calls")
+                } else if call + 1 == file_rounds - 1 {
+                    if prepare {
+                        assert!(messages.iter().any(|message| message["role"] == "tool"
+                            && message["tool_call_id"] == "file-read"
+                            && message["content"] == REFERENCE));
+                    } else {
+                        assert_eq!(messages.len(), 1);
+                    }
                     let args = json!({"path":"deliver.txt","content":CONTENT}).to_string();
                     (
                         sse_tool_call("file-write", "write_file", &args),
                         "tool_calls",
                     )
                 } else {
-                    assert_eq!(call, 1);
+                    assert_eq!(call, file_rounds - 1);
                     assert!(messages.iter().any(|message| message["role"] == "tool"
                         && message["tool_call_id"] == "file-write"));
                     (sse_text("The approved file is ready"), "stop")
@@ -167,9 +185,10 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         "projectPath":project,"coordinatorId":"lead","recipientId":"recipient","brief":BRIEF,"model":"gpt-4.1",
         "authorizationSource":{"conversationId":"lead","turnId":"source",
             "projectionRevision":source["turn"]["projectionRevision"]},
-        "budget":{"maxTokens":8192,"maxModelRequests":2,"deadline":now_unix_ms() as f64 / 1000.0 + 180.0},
-        "profile":{"mode":"files","tools":["write_file"],"readPaths":["deliver.txt"],"writePaths":["deliver.txt"],
-            "maxToolCalls":1,"mcpServers":[]}
+        "budget":{"maxTokens":8192,"maxModelRequests":file_rounds,"deadline":now_unix_ms() as f64 / 1000.0 + 180.0},
+        "profile":{"mode":"files","tools":if prepare { json!(["read_files","write_file"]) } else { json!(["write_file"]) },
+            "readPaths":if prepare { json!(["deliver.txt","reference/note.txt"]) } else { json!(["deliver.txt"]) },
+            "writePaths":["deliver.txt"],"maxToolCalls":file_calls,"mcpServers":[]}
     });
     let response = http.request_with_auth(
         "POST",
@@ -197,7 +216,7 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         "sqlite={sqlite} {terminal}\n{}",
         fs::read_to_string(log).unwrap_or_default()
     );
-    assert_eq!(observed.load(Ordering::SeqCst), 2);
+    assert_eq!(observed.load(Ordering::SeqCst), file_rounds);
     let storage_id = format!("{:x}", sha2::Sha256::digest(id));
     let grant_key = json!({"user_id":OWNER_ID,"project_path":project,
         "collection":"assignments","id":storage_id});
@@ -206,14 +225,17 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         .unwrap();
     let row = &grant["value"]["record"];
     let model = row["modelAttempts"].as_array().unwrap();
-    assert_eq!(model.len(), 2);
+    assert_eq!(model.len(), file_rounds);
     assert!(model.iter().all(|entry| entry["root_task_id"] == task
         && entry["phase"] == "settled"
         && entry["reported_tokens"] == 16));
     let tools = row["toolAttempts"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["tool_call_id"], "file-write");
-    assert_eq!(tools[0]["phase"], "executor_returned");
+    assert_eq!(tools.len(), file_calls);
+    assert!(tools.iter().any(|entry| entry["tool_call_id"] == "file-write"));
+    assert!(tools.iter().all(|entry| entry["phase"] == "executor_returned"));
+    if prepare {
+        assert!(tools.iter().any(|entry| entry["tool_call_id"] == "file-read"));
+    }
     let result =
         result_revision(&read_turn_record(&client, OWNER_ID, "recipient", turn).unwrap()).unwrap();
     let workspace_key = json!({"user_id":OWNER_ID,"project_root":project,"task_id":task});
@@ -256,6 +278,7 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
             &fs::read(project.join(".git/tofu-managed.json")).unwrap(),
         ).unwrap();
         assert_eq!(manifest["baseline"], staged["base_sha"]);
+        assert_eq!(manifest["shared"], json!(["reference"]));
         assert!(project.join("AGENTS.md").is_file());
         assert_eq!(fs::read_to_string(project.join("readme.txt")).unwrap(), "Base\n");
     }
@@ -315,7 +338,7 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
         waiting["data"]["dependencyStates"][0]["status"],
         "waiting_delivery"
     );
-    assert_eq!(observed.load(Ordering::SeqCst), 2);
+    assert_eq!(observed.load(Ordering::SeqCst), file_rounds);
     http.request("POST", &publish_url, TOKEN, Some(publish.clone()), 200);
     wait_until("reviewed file publication", || {
         let row = workspace();
@@ -347,5 +370,5 @@ fn exercise_file_grant(sqlite: bool, prepare: bool) {
     });
     assert_eq!(child_terminal["status"], "succeeded", "{child_terminal}");
     http.request("POST", &publish_url, TOKEN, Some(publish), 200);
-    assert_eq!(observed.load(Ordering::SeqCst), 3);
+    assert_eq!(observed.load(Ordering::SeqCst), file_rounds + 1);
 }

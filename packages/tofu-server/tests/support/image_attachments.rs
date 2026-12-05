@@ -186,30 +186,7 @@ fn assert_resident_image_requests(
     let attempt_path = format!("/api/v4/conversations/owned-image/turns/{turn}/attempts");
     let mut attempt = admitted["attempt"]["attemptId"].as_str().unwrap().to_owned();
     for index in 0..4 {
-        let start_deadline = Instant::now() + Duration::from_secs(25);
-        let mut settlement_deadline = None;
-        loop {
-            let state = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, &attempt, false).unwrap();
-            if state["status"] == "completed" {
-                break;
-            }
-            // Process readiness precedes the storage claim. Start the
-            // settlement budget only when the durable Attempt has started.
-            let (phase, deadline) = if state["startedAt"].as_u64().is_some() {
-                let deadline = settlement_deadline
-                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(20));
-                ("settlement", *deadline)
-            } else {
-                ("resident start", start_deadline)
-            };
-            assert!(
-                state["status"] != "failed" && Instant::now() < deadline
-                    && resident.child.try_wait().unwrap().is_none(),
-                "waiting for {phase}: attempt={state}\n{}",
-                std::fs::read_to_string(&log_path).unwrap(),
-            );
-            thread::sleep(Duration::from_millis(25));
-        }
+        checkpoint_continue::wait_for_resident_attempt(&client, &attempt, &mut resident, &log_path);
         let request = received.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
         let user = request["messages"].as_array().unwrap().iter()
             .find(|entry| entry["role"] == "user").unwrap();

@@ -95,13 +95,53 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         canonical["workId"] = json!("canonical");
         canonical["workspacePath"] = json!(checkout);
         http.request(register, register_path, token, Some(canonical), 400);
-        seed(
-            "integration.workspace.save_checkpoint",
-            "record-frozen-checkpoint",
-            json!({
-                "user_id":OWNER_ID,"project_root":checkout,"task_id":"work-one",
-                "base_sha":head,"checkpoint_sha":candidate,"now":now,
-            }),
+        let status_key = json!({"user_id":OWNER_ID,"project_root":checkout,"task_id":"work-one"});
+        let previous = client
+            .query(
+                "integration.workspace.get",
+                status_key.as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        let checkpoint_path = "/api/v4/project/integration/checkpoint";
+        let checkpoint_body = json!({"path":checkout,"workId":"work-one"});
+        let captured = http.request(
+            "POST",
+            checkpoint_path,
+            token,
+            Some(checkpoint_body.clone()),
+            200,
+        );
+        let checkpoint = captured["data"]["checkpointSha"].as_str().unwrap();
+        assert_ne!(checkpoint, head);
+        assert_ne!(checkpoint, candidate);
+        assert_eq!(captured["data"]["baseSha"], head);
+        let mut stale = status_key.as_object().unwrap().clone();
+        stale.extend(json!({"base_sha":head,"checkpoint_sha":candidate,"workspace_witness":previous,"now":now})
+            .as_object().unwrap().clone());
+        let changed = client
+            .command(
+                "integration.workspace.save_checkpoint",
+                Some(&stale),
+                Some("stale-checkpoint"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(changed.code, "database_conflict");
+        assert_eq!(
+            http.request("POST", checkpoint_path, token, Some(checkpoint_body), 200)["data"],
+            captured["data"]
+        );
+        let marker = format!("{checkpoint}:writer-note.txt");
+        assert_eq!(git(&["show", &marker]), "untracked writer work");
+        assert_eq!(
+            git(&["-C", writer.to_str().unwrap(), "rev-parse", "HEAD"]),
+            head
+        );
+        assert_eq!(
+            git(&["-C", writer.to_str().unwrap(), "ls-files", "--stage"]),
+            ""
         );
         let forbidden = client
             .query(
@@ -142,6 +182,7 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         assert_eq!(view["refs"]["candidateAheadStable"], 1);
         assert_eq!(view["counts"]["checkpointed"], 1);
         assert_eq!(view["workspaces"][0]["workId"], "work-one");
+        assert_eq!(view["workspaces"][0]["checkpointSha"], checkpoint);
         assert_eq!(view["workspaces"][0]["dirty"]["untracked"], 1);
         assert_eq!(view["workspaces"][0]["diffstat"]["totalFiles"], 1);
         let discard_path = "/api/v4/project/integration/discard";
@@ -156,6 +197,52 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         assert_eq!(
             fs::read_to_string(writer.join("writer-note.txt")).unwrap(),
             "untracked writer work"
+        );
+        let create_path = "/api/v4/project/integration/create";
+        let fresh = json!({"path":checkout,"workId":"fresh-writer","title":"New workspace"});
+        let created = http.request("POST", create_path, token, Some(fresh.clone()), 200);
+        let created_path = Path::new(created["data"]["workspacePath"].as_str().unwrap());
+        assert!(created_path.starts_with(root.join("data/integration/worktrees")));
+        assert_eq!(created["data"]["baseSha"], candidate);
+        assert_eq!(created["data"]["managed"], true);
+        assert_eq!(
+            fs::read_to_string(created_path.join("reviewed.txt")).unwrap(),
+            "First candidate\n"
+        );
+        assert_eq!(
+            http.request("POST", create_path, token, Some(fresh), 200)["data"],
+            created["data"]
+        );
+
+        // Simulate an exit after Git materialized the writer and before storage accepted it.
+        let recover_key = format!("{:x}", sha2::Sha256::digest(b"recover-writer"));
+        let intent = tofu_project::git_lanes_engine::create_integration_writer(
+            &checkout,
+            &root.join("data/integration/worktrees"),
+            OWNER_ID as i64,
+            &format!("recover-writer-{}", &recover_key[..10]),
+        )
+        .unwrap();
+        let recovered_path = intent.checkout.clone();
+        fs::write(
+            recovered_path.join("preserved.txt"),
+            "working bytes before registration",
+        )
+        .unwrap();
+        drop(intent);
+        let recovered = http.request(
+            "POST",
+            create_path,
+            token,
+            Some(json!({
+                "path":checkout,"workId":"recover-writer","title":"Recovered workspace",
+            })),
+            200,
+        );
+        assert_eq!(recovered["data"]["workspacePath"], json!(recovered_path));
+        assert_eq!(
+            fs::read_to_string(recovered_path.join("preserved.txt")).unwrap(),
+            "working bytes before registration"
         );
         drop(http);
         drop(client);

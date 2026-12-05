@@ -45,6 +45,7 @@ pub mod resident;
 pub mod resource_policy;
 pub mod restart_preparation;
 pub mod runtime;
+pub mod scratch_retention;
 pub mod server_binary;
 pub mod timing;
 pub mod toml_lite;

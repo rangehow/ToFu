@@ -50,6 +50,7 @@ const WORKER_TERMINATE_TIMEOUT_MARGIN: f64 = 5.0;
 const DEFAULT_EXIT_INTENT_WINDOW: f64 = 120.0;
 const DEFAULT_BOOT_HEARTBEAT_GRACE: f64 = 180.0;
 const LOG_MAINTENANCE_SECONDS: f64 = 900.0;
+const SCRATCH_MAINTENANCE_SECONDS: f64 = 3600.0;
 const CLEAN_WORKER_EXIT_REASONS: [&str; 4] = ["manual", "signal", "restart", "memory_recycle"];
 const RESTART_IN_PROGRESS: [&str; 3] = ["started", "retrying", "deferred"];
 const WORKER_BUDGET_STATUS_KEYS: [&str; 2] = ["TOFU_MAX_INFLIGHT_TASKS", "TOFU_AGENT_WORKERS"];
@@ -207,6 +208,7 @@ pub struct Inner {
     last_monitor_error: String,
     monitor_error_count: u64,
     last_log_maintenance: Option<Instant>,
+    last_scratch_maintenance: Option<Instant>,
     head_reflog: Option<PathBuf>,
     head_reflog_seen: Option<(u64, i64)>,
     /// Replica generation and bytecode namespace leases of the current worker.
@@ -294,6 +296,7 @@ impl LifecycleManager {
                 last_monitor_error: String::new(),
                 monitor_error_count: 0,
                 last_log_maintenance: None,
+                last_scratch_maintenance: None,
                 head_reflog: None,
                 head_reflog_seen: None,
                 worker_leases: Vec::new(),
@@ -793,6 +796,14 @@ impl LifecycleManager {
         s.last_log_maintenance = Some(Instant::now());
         for failure in crate::log_retention::maintain_manager_logs(&self.logs_dir) {
             mlog!(Warning, "{failure}");
+        }
+        if force
+            || s.last_scratch_maintenance
+                .map(|at| at.elapsed().as_secs_f64() >= SCRATCH_MAINTENANCE_SECONDS)
+                .unwrap_or(true)
+        {
+            s.last_scratch_maintenance = Some(Instant::now());
+            crate::scratch_retention::request_sweep();
         }
     }
 

@@ -228,8 +228,10 @@ Attempt without replaying it. Continuing or regenerating that Attempt requires
 a fresh interactive admission. Verified Antigravity model IDs
 are served from a reconstructible owner-scoped disk cache written on
 `/api/v4/oauth/antigravity/verify` and `/status` (never spawning `agy` on
-`GET /api/v4/server-config`). The projected composer availability remains
-`no_route` while browser selection undergoes separate verification.
+`GET /api/v4/server-config`). The composer enables the verified personal administrator's models while the
+current resident advertises Antigravity text Turns. If the resident becomes
+unavailable or lacks this capability, those models show `no_route` and cannot
+be selected in the picker.
 
 Not yet wired in this change:
 

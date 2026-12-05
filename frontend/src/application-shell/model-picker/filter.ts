@@ -1,5 +1,5 @@
 /** One render-local search index. Each query visits each row once and each fold/section member once; no selector scans or interpolated selectors. */
-export interface SearchRow { element: HTMLElement; haystack: string; section: string }
+export interface SearchRow { element: HTMLElement; haystack: string; section: string; selectable: boolean }
 export interface SearchFold { element: HTMLElement; control: HTMLElement; rows: SearchRow[] }
 export function createModelPickerFilter() {
   const rows: SearchRow[] = [], folds: SearchFold[] = [], labels = new Map<string, HTMLElement>();
@@ -28,7 +28,7 @@ export function createModelPickerFilter() {
       for (const [section, label] of labels) label.style.display = !query || visibleSections.has(section) ? '' : 'none';
       return visits;
     },
-    firstVisible() { return rows.find(row => row.element.style.display !== 'none')?.element; },
+    firstVisible() { return rows.find(row => row.selectable && row.element.style.display !== 'none')?.element; },
   };
 }
 export type ModelPickerFilter = ReturnType<typeof createModelPickerFilter>;

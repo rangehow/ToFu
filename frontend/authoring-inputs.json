@@ -38,6 +38,7 @@
   "entries": {
     "main": "frontend/src/main.ts",
     "admin": "frontend/src/admin.ts",
-    "plugin": "frontend/src/plugin.ts"
+    "plugin": "frontend/src/plugin.ts",
+    "tradingReplay": "frontend/src/trading-replays.ts"
   }
 }

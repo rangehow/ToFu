@@ -2,7 +2,7 @@
 
 The source installer builds the locked Rust application on the current machine.
 It uses the existing Tofu manager for storage, worker and server lifecycle.
-Install Git, make, a C compiler, Rust, Node 22 or newer and npm before starting.
+Install Git, make, a C compiler, Rust, Node 22.12+/24+/26+ and npm before starting.
 The frontend build uses a local Chromium or the supported Playwright cache.
 
 ```bash

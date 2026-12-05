@@ -4,7 +4,7 @@ Use this procedure when the user asks you to install Tofu from source on Linux
 or macOS. Choose the user’s checkout or requested destination. Installations can
 use a provider configured later in **Settings → Providers**.
 
-Check for Git, Cargo, Rust, make, a C compiler, Node 22 or newer, npm and
+Check for Git, Cargo, Rust, make, a C compiler, Node 22.12+/24+/26+, npm and
 Chromium. The [source install guide](INSTALL.md) describes the requirements
 and the `TOFU_CHROMIUM` setting for a browser outside PATH. Report a missing
 tool before running the installation.

@@ -8,7 +8,7 @@ usage() {
 Usage: install.sh [OPTIONS]
 
 Build and prepare the native Tofu application from its locked source checkout.
-Requires Git, a supported Rust toolchain, a C compiler, make, Node 22+ and npm.
+Requires Git, a supported Rust toolchain, a C compiler, make, Node 22.12+/24+/26+ and npm.
 
   --dir PATH           Install directory (the current checkout or ~/tofu)
   --no-update          Keep the selected checkout and its local edits
@@ -136,8 +136,9 @@ trap write_receipt EXIT
 for command in git make cargo rustc node npm; do
     command -v "$command" >/dev/null || fail "Required tool not found: $command"
 done
-node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)' ||
-    fail 'Node 22 or newer is required'
+node_version="$(node --version 2>/dev/null || true)"
+node -e 'const [maj, min] = process.versions.node.split(".").map(Number); process.exit((maj === 22 && min >= 12) || maj === 24 || maj >= 26 ? 0 : 1)' ||
+    fail "Node 22.12+, 24.x, or 26+ is required (found ${node_version:-none}); the frontend engines field rejects older releases."
 install_phase=checkout
 if is_checkout "$install_dir"; then
     if ! "$no_update" &&

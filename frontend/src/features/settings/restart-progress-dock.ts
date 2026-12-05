@@ -54,8 +54,6 @@ export function recordRestartDiagnostic(card: HTMLElement | null, boot: RestartB
 
 export function offerRestartReload(card: HTMLElement | null, label: string, dismissLabel: string): void {
   if (!card) return;
-  // Existing boot-ready consumers refresh catalog/model data without reload.
-  card.ownerDocument.defaultView?.dispatchEvent(new Event('tofu:boot-ready'));
   card.appendChild(createButton({label, variant: 'secondary', size: 'sm',
     onClick: () => card.ownerDocument.defaultView?.location.reload(),
   }, card.ownerDocument));

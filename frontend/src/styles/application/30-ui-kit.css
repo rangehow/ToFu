@@ -546,6 +546,7 @@ dialog.ui-drawer:not([open]){display:none}
 }
 .ui-toast__body{flex:1;min-width:0}
 .ui-toast__title{font-weight:var(--weight-semibold);margin-bottom:var(--space-1)}
+.ui-toast__action{margin-top:var(--space-2)}
 .ui-toast--success{border-left-color:var(--success-text)}
 .ui-toast--warning{border-left-color:var(--warning-text)}
 .ui-toast--error{border-left-color:var(--error-text)}

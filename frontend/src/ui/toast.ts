@@ -7,7 +7,7 @@
  * Dependencies: createIconButton (button.ts); styles from 30-ui-kit.css.
  */
 
-import { createIconButton } from './button';
+import { createButton, createIconButton } from './button';
 
 export type ToastVariant = 'default' | 'success' | 'warning' | 'error' | 'info';
 
@@ -16,6 +16,7 @@ export interface ToastOptions {
   title?: string;
   /** ms before auto-dismiss; 0 keeps the toast until dismissed manually. */
   duration?: number;
+  action?: { label: string; onClick: () => void };
 }
 
 export interface ToastHandle {
@@ -67,6 +68,15 @@ export function toast(message: string, options: ToastOptions = {}): ToastHandle 
     window.clearTimeout(timer);
     el.remove();
   };
+
+  const action = options.action;
+  if (action) {
+    const button = createButton({label: action.label, size: 'sm', variant: 'secondary', wrap: true,
+      onClick: () => { action.onClick(); dismiss(); },
+    });
+    button.classList.add('ui-toast__action');
+    body.appendChild(button);
+  }
 
   const icon = document.createElement('span');
   icon.innerHTML = CLOSE_ICON_SVG;

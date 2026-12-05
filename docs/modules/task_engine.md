@@ -433,9 +433,10 @@ shell exit code under `data/background_commands/`. A replacement resident
 checks the former launcher's kernel identity, reads the same child's result
 after exit, and retries the existing queue identity. The command stays
 single-execution even if its original resident is killed. The two SIGKILL
-resident fixtures measured 733 and 736 bytes of launch metadata. Stream
-files grow with command output and publication reads at most 512 KiB per
-stream. An absent exit sentinel never supplies a guessed exit code.
+resident fixtures measured 793 and 796 bytes of launch metadata with the
+source attempt identity. Stream files grow with command output and
+publication reads at most 512 KiB per stream. An absent exit sentinel
+never supplies a guessed exit code.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

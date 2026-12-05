@@ -248,7 +248,6 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
         .into_iter().flatten().filter_map(|member| {
             let agent_id = member["agent_id"].as_str()?;
             Some(SwarmAgentState {
-                local_native_worker:false,
                 agent_id:agent_id.into(),
                 role:member["role"].as_str()?.into(),
                 status:member["status"].as_str()?.into(),
@@ -258,7 +257,6 @@ fn run(ctx: &ServeContext, job: &Value, task_id: &str, claim: &WorkerClaim) -> R
     if agents.is_empty() {
         // Before roster replies the acknowledged entry carried only this single Worker.
         agents.push(SwarmAgentState {
-            local_native_worker:false,
             agent_id:launch.agent_id.clone(),
             role:launch.role.clone(),
             status:"running".into(),

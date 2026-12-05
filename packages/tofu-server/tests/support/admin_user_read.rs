@@ -394,19 +394,55 @@ fn verify(root: PathBuf, connection: Value) {
     let identity = json_response(&get("/api/v4/keys/whoami", Some(token)), 200);
     assert_eq!(identity["data"]["authenticated"], true);
     assert_eq!(identity["data"]["scopes"], json!(["conversations"]));
+    json_response(&request_with_body(
+        server.address, "PATCH", &path, Some(USER_TOKEN), r#"{"name":"Rejected member update"}"#,
+    ), 403);
     let updated = json_response(&request_with_body(
         server.address,
         "PATCH",
         &path,
         Some(ADMIN_TOKEN),
-        r#"{"name":"Updated operator fixture key","rate_limit_rpm":120}"#,
+        r#"{"name":"Updated operator fixture key","rate_limit_rpm":120,"rate_limit_tpd":480,"expires_at":4102444800}"#,
     ), 200);
     assert_eq!(updated["data"]["key"]["name"], "Updated operator fixture key");
     assert_eq!(updated["data"]["key"]["rate_limit_rpm"], 120);
+    assert_eq!(updated["data"]["key"]["rate_limit_tpd"], 480);
+    assert_eq!(updated["data"]["key"]["expires_at"].as_f64(), Some(4_102_444_800.0));
     assert_eq!(updated["data"]["key"]["metadata"], json!({"source":"fixture"}));
     assert_eq!(json_response(&get(&path, Some(ADMIN_TOKEN)), 200)["data"]["key"], updated["data"]["key"]);
+    let updated_metadata = json_response(&request_with_body(
+        server.address, "PATCH", &path, Some(ADMIN_TOKEN), r#"{"metadata":{"source":"updated"},"expires_at":null}"#,
+    ), 200);
+    assert_eq!(updated_metadata["data"]["key"]["metadata"], json!({"source":"updated"}));
+    assert!(updated_metadata["data"]["key"]["expires_at"].is_null());
+    if client.backend() == StorageBackend::Sqlite {
+        let payload = json!({"owner_user_id":OWNER,"tenant_id":"","credential_id":key["id"],
+            "updates":{"scopes":["conversations","admin"]}});
+        let mut signed = json!({
+            "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-admin","tenant_id":""},
+            "operator_key": payload,
+        });
+        let write = |payload: &Value, id| client.command("credential.update", payload.as_object(), Some(id), None);
+        assert_eq!(write(&payload, "operator-key:raw-patch").unwrap_err().code, "database_unsupported");
+        assert_eq!(write(&signed, "operator-key:change-tier").unwrap_err().code, "database_forbidden");
+        signed["operator_key"]["updates"] = json!({"name":"Rejected member command"});
+        signed["actor"]["credential_id"] = json!("admin-user-fixture-member");
+        assert_eq!(write(&signed, "operator-key:member-patch").unwrap_err().code, "database_forbidden");
+        assert_eq!(json_response(&get(&path, Some(ADMIN_TOKEN)), 200)["data"]["key"], updated_metadata["data"]["key"]);
+    }
     json_response(&request_with_token(server.address, "DELETE", &path, Some(ADMIN_TOKEN)), 200);
     json_response(&get("/api/v4/keys/whoami", Some(token)), 401);
+
+    let admin = json_response(&request_with_body(
+        server.address, "POST", "/api/v4/keys", Some(ADMIN_TOKEN),
+        r#"{"name":"Second administrator key","admin":true}"#,
+    ), 201);
+    let admin_path = format!("/api/v4/keys/{}", admin["data"]["key"]["id"].as_str().unwrap());
+    let admin_scopes = json_response(&request_with_body(
+        server.address, "PATCH", &admin_path, Some(ADMIN_TOKEN), r#"{"scopes":["conversations"]}"#,
+    ), 200);
+    assert_eq!(admin_scopes["data"]["key"]["scopes"], json!(["admin","conversations"]));
+    json_response(&request_with_token(server.address, "DELETE", &admin_path, Some(ADMIN_TOKEN)), 200);
 }
 
 fn verify_authority_receipts(client: &StorageV2Client) {

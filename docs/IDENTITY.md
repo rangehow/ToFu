@@ -162,6 +162,11 @@ expired, revoked, unknown, and suspended-account credentials fail closed.
 Admin privilege is a credential tier: updating scopes cannot promote a live
 credential to admin or demote an admin credential accidentally.
 
+SQLite routes ordinary API-key creation and updates through the signed,
+owner-scoped administrator credential. The credential transaction checks that
+the administrator remains active, binds a new key to the administrator's
+account, and preserves an existing key's administrator tier during scope edits.
+
 ### Credential transport and request resolution
 
 Problem: HTTP and WebSocket maintained separate precedence rules, diagnostic

@@ -122,6 +122,7 @@ impl SessionConnector for SqlConnector {
             admin_user_directory: false,
             admin_user_patch: false,
             admin_user_key_mint: false,
+            operator_keys: false,
             admin_user_create: false,
             password_session: false,
             desktop_pairing: false,
@@ -217,6 +218,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.admin_user_key_mint = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] == 1;
+        session.operator_keys = self.backend == "sqlite"
+            && health[tofu_db::account_patch::OPERATOR_KEY_HEALTH_FIELD] == 1;
         session.admin_user_create = self.backend == "sqlite"
             && health[tofu_db::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] == 1;
         session.password_session = self.backend == "sqlite"
@@ -297,6 +300,7 @@ struct SqlSession {
     admin_user_directory: bool,
     admin_user_patch: bool,
     admin_user_key_mint: bool,
+    operator_keys: bool,
     admin_user_create: bool,
     password_session: bool,
     desktop_pairing: bool,
@@ -1109,7 +1113,8 @@ impl SessionTransport for SqlSession {
         use tofu_db::account_patch::{
             AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
             ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
-            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
+            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD, OperatorKeyMutation,
+            OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
         };
         let account_patch = if operation == ADMIN_USER_PATCH {
             if !self.admin_user_patch {
@@ -1129,7 +1134,22 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT && payload.contains_key("actor") {
+        let operator_key = if payload.contains_key(OPERATOR_KEY_FIELD) {
+            if !self.operator_keys {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator key management is unavailable"));
+            }
+            let key: OperatorKeyMutation = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(key) => key,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator key request")),
+            };
+            if key.sqlite_actor_owner(operation) != Some(self.owner) || command_id.is_none() {
+                return Ok(refusal("database_forbidden", "Administrator key request escaped the configured SQLite scope"));
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let admin_user_key_mint = if operation == ADMIN_USER_KEY_MINT && payload.contains_key("actor") && operator_key.is_none() {
             if !self.admin_user_key_mint {
                 return Ok(refusal("database_unsupported", "SQL Sidecar administrator user key issuance is unavailable"));
             }
@@ -1191,7 +1211,7 @@ impl SessionTransport for SqlSession {
             }
         }
         let account_command = account_patch.is_some() || admin_user_key_mint.is_some()
-            || password_session_mint.is_some() || admin_user_create.is_some();
+            || password_session_mint.is_some() || admin_user_create.is_some() || operator_key.is_some();
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             LEDGER_LIST, PAYMENT_LIST, REDEEM_CODE_LIST, WALLET_GET,
@@ -1454,14 +1474,14 @@ impl SessionTransport for SqlSession {
             _ => None,
         };
         if owned_credential_operation.is_some()
-            && admin_user_key_mint.is_none() && password_session_mint.is_none()
+            && admin_user_key_mint.is_none() && password_session_mint.is_none() && operator_key.is_none()
             && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
             return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
         }
         if operation == "credential.create"
-            && admin_user_key_mint.is_none() && password_session_mint.is_none()
+            && admin_user_key_mint.is_none() && password_session_mint.is_none() && operator_key.is_none()
             && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
                 || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
         {
@@ -2255,6 +2275,8 @@ impl SessionTransport for SqlSession {
         let account_proof = receipt.as_deref().and_then(|receipt| {
             if let Some(patch) = account_patch {
                 Some((ADMIN_USER_PATCH_PROOF_FIELD, patch.sqlite_proof_message(receipt)))
+            } else if let Some(key) = operator_key {
+                Some((OPERATOR_KEY_PROOF_FIELD, key.sqlite_proof_message(operation, receipt)))
             } else if let Some(mint) = admin_user_key_mint {
                 Some((ADMIN_USER_KEY_MINT_PROOF_FIELD, mint.sqlite_proof_message(receipt)))
             } else if let Some(create) = admin_user_create {

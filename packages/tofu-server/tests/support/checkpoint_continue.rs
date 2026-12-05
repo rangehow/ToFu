@@ -608,6 +608,17 @@ fn tofudb_ordinary_late_human_guidance() {
 }
 
 #[test]
+fn sqlite_expired_lease_takeover_preserves_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::AutomaticTakeover { sqlite: true });
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_expired_lease_takeover_preserves_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::AutomaticTakeover { sqlite: false });
+}
+
+#[test]
 fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
     verify_guidance_http(true, GuidanceFixture::Ordinary);
 }
@@ -643,6 +654,7 @@ enum GuidanceFixture {
     Ordinary,
     SqliteOrdinary,
     TofuDbOrdinary,
+    AutomaticTakeover { sqlite: bool },
     Coordinator { sqlite: bool },
     ReboundCoordinator { sqlite: bool },
 }
@@ -663,7 +675,8 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         retire_dead_source_attempt, verify_process_dead, DeadProcessProof, RetireSourceRequest,
     };
     use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
-    use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_checkpoint_archive};
+    use tofu_core_rs::engine::serve::WORKER_LEASE_MS;
+    use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_checkpoint_archive, read_resume_source_plan};
 
     const QUESTION_INPUT_TOKENS: u64 = 12;
     const QUESTION_OUTPUT_TOKENS: u64 = 7;
@@ -672,9 +685,11 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     let root = scratch(if late { "late-guidance" } else { "scoped-live-guidance" });
     let coordinator = matches!(fixture, GuidanceFixture::Coordinator { .. } | GuidanceFixture::ReboundCoordinator { .. });
     let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true }
-        | GuidanceFixture::ReboundCoordinator { sqlite: true } | GuidanceFixture::SqliteOrdinary);
+        | GuidanceFixture::ReboundCoordinator { sqlite: true }
+        | GuidanceFixture::AutomaticTakeover { sqlite: true } | GuidanceFixture::SqliteOrdinary);
     let rebound = matches!(fixture, GuidanceFixture::ReboundCoordinator { .. });
-    let standalone_tofudb = !sqlite && (coordinator || matches!(fixture, GuidanceFixture::TofuDbOrdinary));
+    let automatic = matches!(fixture, GuidanceFixture::AutomaticTakeover { .. });
+    let standalone_tofudb = !sqlite && (coordinator || automatic || matches!(fixture, GuidanceFixture::TofuDbOrdinary));
     let registered_model = sqlite || standalone_tofudb;
     let sql = sqlite.then(|| Sidecar::start(&root));
     let standalone = standalone_tofudb.then(|| start_native_authority(&root, false));
@@ -814,7 +829,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
 
     let state = root.join("data/execution-service.json");
     let log_path = root.join("resident.stderr");
-    let spawn_worker = || {
+    let spawn_worker = |takeover| {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -825,6 +840,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env("TOFU_FIXTURE_WORKER_ID", if takeover { "checkpoint-takeover-resident" } else { "checkpoint-fixture-resident" })
             .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log_path).unwrap());
         if registered_model {
@@ -839,7 +855,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             stderr: Arc::new(Mutex::new(String::new())),
         }
     };
-    let mut worker = spawn_worker();
+    let mut worker = spawn_worker(false);
     wait_for_resident_ready(&mut worker, &state, &log_path);
     let deadline = Instant::now() + Duration::from_secs(25);
     let (current_turn, guidance_id) = loop {
@@ -869,6 +885,11 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     let route = format!("/api/v4/conversations/{conversation}/turns/{turn_id}/attempts");
     let command_id = if late { "answer-late" } else { "answer-live" };
     let answered_attempt = if late {
+        if automatic {
+            let revision = current_turn["projectionRevision"].as_u64().unwrap();
+            let running = read_resume_source_plan(&client, 1, conversation, turn_id, attempt_id, revision).unwrap();
+            assert_eq!(running, json!({"status":"source_unavailable"}));
+        }
         let pid = worker.child.id();
         worker.child.kill().unwrap();
         worker.child.wait().unwrap();
@@ -886,7 +907,26 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         let query = json!({"task_id":task_id,"user_id":1});
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
-        if sqlite {
+        if automatic {
+            worker = spawn_worker(true);
+            wait_for_resident_ready(&mut worker, &state, &log_path);
+            let deadline = Instant::now() + Duration::from_millis(WORKER_LEASE_MS) + FIXTURE_STARTUP_TIMEOUT;
+            loop {
+                let recovered = client.query("worker_job.get", query.as_object(), None, None).unwrap();
+                if !matches!(recovered["status"].as_str(), Some("pending" | "running")) {
+                    assert_eq!(recovered["status"], "cancelled", "{recovered}\n{}",
+                        std::fs::read_to_string(&log_path).unwrap());
+                    assert_eq!(recovered["error"]["code"], "server_restart_retired", "{recovered}");
+                    assert_eq!(recovered["claimOwner"], "checkpoint-takeover-resident");
+                    assert!(recovered["fencingToken"].as_u64().unwrap() > claim.fencing_token, "{recovered}");
+                    assert!(received.try_recv().is_err(), "takeover answered the human question");
+                    break;
+                }
+                assert!(Instant::now() < deadline, "waiting for real worker lease takeover: {recovered}\n{}",
+                    std::fs::read_to_string(&log_path).unwrap());
+                thread::sleep(Duration::from_millis(100));
+            }
+        } else if sqlite {
             let next_sequence = source_events.last().unwrap()["sequence"].as_u64().unwrap() + 1;
             let identity = StorageIdentity {
                 owner_user_id: 1, conversation_id: conversation.into(), turn_id: turn_id.into(),
@@ -907,13 +947,28 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
                 command_id: "retire-late-guidance-source".into(),
             }).unwrap();
         }
-        complete_worker_job(&client, &task_id, &claim, "cancelled", &task_id,
-            json!({"code":"server_restart_retired"}), now(), "close-late-guidance-source").unwrap();
+        if !automatic {
+            complete_worker_job(&client, &task_id, &claim, "cancelled", &task_id,
+                json!({"code":"server_restart_retired"}), now(), "close-late-guidance-source").unwrap();
+        }
         let held = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         let offer = &held["settlement"]["resumeOptions"][0];
         assert_eq!(offer["operation"], "answer_guidance", "{held}");
         assert_eq!(offer["anchor"]["guidanceId"], guidance_id);
         let revision = held["projectionRevision"].as_u64().unwrap();
+        if automatic {
+            let pinned = read_resume_source_plan(&client, 1, conversation, turn_id, attempt_id, revision).unwrap();
+            assert_eq!(pinned, json!({"status":"source_pinned","sourceStatus":"interrupted",
+                "conversationId":conversation,"turnId":turn_id,"attemptId":attempt_id,"projectionRevision":revision}));
+            let stale = read_resume_source_plan(&client, 1, conversation, turn_id, attempt_id, revision - 1).unwrap();
+            assert_eq!(stale, json!({"status":"stale_source"}));
+            if sqlite {
+                let foreign = json!({"user_id":2,"conversation_id":conversation,"turn_id":turn_id,
+                    "attempt_id":attempt_id,"projection_revision":revision});
+                let error = client.query("turn.resume.plan.read", foreign.as_object(), None, None).unwrap_err();
+                assert_eq!(error.code, "database_forbidden");
+            }
+        }
         let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{"model":model},
             "humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
         let mut stale = request.clone();
@@ -984,8 +1039,10 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         assert_eq!(replay["data"]["idempotentReplay"], true);
         request["humanResponse"] = json!("Different answer");
         post(&server, &route, &request, 409);
-        worker = spawn_worker();
-        wait_for_resident_ready(&mut worker, &state, &log_path);
+        if !automatic {
+            worker = spawn_worker(true);
+            wait_for_resident_ready(&mut worker, &state, &log_path);
+        }
         next
     } else {
         let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();

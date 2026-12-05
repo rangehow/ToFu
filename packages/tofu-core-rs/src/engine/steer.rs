@@ -512,6 +512,7 @@ mod tests {
     fn steers_enter_as_one_user_message_after_closed_tool_results() {
         let mut messages = vec![Message::text(Role::User, "task")];
         messages.push(Message {
+            retained_user_history: Vec::new(),
             images: Vec::new(),
             videos: Vec::new(),
             role: Role::Assistant,

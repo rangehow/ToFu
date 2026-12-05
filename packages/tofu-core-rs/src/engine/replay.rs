@@ -427,6 +427,7 @@ fn resume_messages(store: &MemoryStore) -> Option<Vec<Message>> {
                 })
                 .unwrap_or_default();
             Some(Message {
+                retained_user_history: Vec::new(),
                 images: Vec::new(),
                 videos: Vec::new(),
                 role,

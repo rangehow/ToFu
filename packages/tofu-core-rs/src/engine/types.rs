@@ -104,6 +104,7 @@ pub struct Message {
     pub videos: Vec<MessageVideo>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+    pub(crate) retained_user_history: Vec<Value>,
     /// Local provenance for a steer carrier. The provider encoders omit it.
     pub steer_blocks: Vec<String>,
 }
@@ -136,6 +137,7 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
         }
     }
@@ -148,6 +150,7 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+            retained_user_history: Vec::new(),
             steer_blocks: Vec::new(),
         }
     }

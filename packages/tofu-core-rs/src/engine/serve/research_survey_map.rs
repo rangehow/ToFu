@@ -239,6 +239,7 @@ fn run(
     }
     let outcome = provider.stream_metered_chat_once(
         &ProviderRequest {
+            allow_tools: true,
             model: request.model.clone(),
             messages,
             round: phase.ordinal().try_into().expect("Survey ordinal"),

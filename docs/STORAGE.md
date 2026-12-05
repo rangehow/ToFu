@@ -3235,6 +3235,12 @@ outside the verified project namespaces, tenant-bound SQL sessions, and worker
 operations that cannot enforce the configured owner. The public consultation
 capability requires an owner-scoped worker execution path.
 
+After a replacement worker retires an interrupted Turn Attempt under its lease,
+the SQLite transport can read the settled source plan. It binds the request to
+the configured owner and the exact conversation, Turn, Attempt, and projection
+revision. A checkpointed human question remains available for an explicit
+owner answer, which admits its successor through the ordinary Attempt route.
+
 The authenticated SQLite transport serves Project Coordination progress and
 shared-file records by exact owner-prefixed key. Task history and report
 links use one owner and project partition per listing, including both

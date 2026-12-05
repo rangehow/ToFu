@@ -1174,6 +1174,16 @@ impl SessionTransport for SqlSession {
         if project_coordination_read == Some(false) {
             return Ok(refusal("database_forbidden", "Project coordination read escaped the configured owner"));
         }
+        let report_read_update = operation == "record.put"
+            && payload.get("namespace").and_then(Value::as_str)
+                == Some(tofu_db::coordinator_report::head_namespace());
+        if report_read_update
+            && !tofu_db::coordinator_report::owned_read_update(self.owner, payload, |path| {
+                format!("{:x}", Sha256::digest(path.as_bytes()))
+            })
+        {
+            return Ok(refusal("database_forbidden", "Coordinator report acknowledgement escaped the configured owner"));
+        }
         let desktop_read = desktop_read_scope(self.owner, operation, payload);
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
@@ -1568,7 +1578,7 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || assignment_publication || account_patch.is_some() {
+        } else if integration_command || assignment_publication || account_patch.is_some() || report_read_update {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
@@ -1718,7 +1728,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1825,6 +1835,9 @@ impl SessionTransport for SqlSession {
         }
         if let Some(scope) = conversation_attempt_scope {
             body.insert(scope.into(), Value::Bool(true));
+        }
+        if report_read_update {
+            body.insert(tofu_db::coordinator_report::mark_read_flag().into(), Value::Bool(true));
         }
         if conversation_wire_read {
             body.insert(tofu_db::conversation_task_read::NATIVE_WIRE_SCOPE.into(), Value::Bool(true));

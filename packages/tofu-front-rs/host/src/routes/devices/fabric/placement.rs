@@ -83,8 +83,11 @@ impl NativeRoutes {
                 )
                 .await
                 .map_err(command_refusal)?;
+            if let WorkspaceCommandTarget::Local(path) = &target {
+                self.open_home_workspace(inventory, path).await.map_err(command_refusal)?;
+            }
             let service_reviews = self.command_service_reviews(
-                owner, inventory, config, target, &command.services,
+                owner, inventory, config, &target, &command.services,
             ).await?;
             if let Some(approval) = approval {
                 let mut requirement = approval.refusal();
@@ -113,28 +116,27 @@ impl NativeRoutes {
         Ok(advice.summary)
     }
 
-    async fn command_service_reviews(
+    pub(super) async fn command_service_reviews(
         &self,
         owner: i64,
         inventory: &Inventory,
         config: &Map<String, Value>,
-        target: WorkspaceCommandTarget,
+        target: &WorkspaceCommandTarget,
         services: &CommandServices,
     ) -> Result<Vec<PublicWebReview>> {
         let mut tcp = services.service_ids();
         let (node, link, http) = match target {
             WorkspaceCommandTarget::Local(path) => {
-                self.open_home_workspace(inventory, &path).await.map_err(command_refusal)?;
                 let http = resolve_command_http(config, &path.node_id, &tcp).map_err(command_refusal)?;
-                (path.node_id, None, http)
+                (&path.node_id, None, http)
             }
-            WorkspaceCommandTarget::Paired { path, link, http } => (path.node_id, Some(link), http),
+            WorkspaceCommandTarget::Paired { path, link, http } => (&path.node_id, Some(link), http.clone()),
         };
-        let source = link.as_ref().map(|link| (&node, link.credential.as_str()));
+        let source = link.map(|link| (node, link.credential.as_str()));
         tcp.retain(|id| !http.contains(id));
         self.check_command_http(owner, source, http).await.map_err(command_refusal)?;
         if !tcp.is_empty() {
-            self.check_tcp_service_placement(owner, link.as_ref(), &node, config, &tcp).await?;
+            self.check_tcp_service_placement(owner, link, node, config, &tcp).await?;
         }
         let pages = services.web().map(|(_, page)| page.clone()).collect();
         self.command_web_reviews(owner, source, pages, config, Some(inventory)).await.map_err(command_refusal)

@@ -162,7 +162,7 @@ fn verify(root: PathBuf, connection: Value) {
             .env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFUDB_OWNER_ID", OWNER.to_string());
     });
-    let get = |path, token| request_with_token(server.address, "GET", path, Some(token));
+    let get = |path: &str, token: &str| request_with_token(server.address, "GET", path, Some(token));
     let wallet = get("/api/v4/billing/wallet", SELF_TOKEN);
     let ledger = get("/api/v4/billing/ledger?kinds=topup", SELF_TOKEN);
     assert!(

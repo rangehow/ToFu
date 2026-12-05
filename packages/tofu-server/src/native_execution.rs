@@ -1148,7 +1148,7 @@ impl TaskExecutionPort for NativeExecution {
                 "Swarm not found in the current tenant",
             ));
         }
-        self.remote_control("swarm_status", owner, task_id, json!({}), "known")
+        self.remote_control("swarm_status", owner, task_id, json!({"tenantId":storage.tenant_id()}), "known")
     }
 
     fn control_swarm(

@@ -4,8 +4,8 @@ use super::*;
 use sha2::{Digest, Sha256};
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::resident::{
-    ActiveTurnRegistry, CommandControlServer, ResidentControlHandler, SwarmAgentState,
-    SwarmSessionState, EXECUTION_SERVICE_STATE_NAME,
+    ActiveTurnRegistry, CommandControlClient, CommandControlServer, ResidentControlHandler,
+    SwarmAgentState, SwarmSessionState, EXECUTION_SERVICE_STATE_NAME,
 };
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
@@ -35,7 +35,14 @@ fn verify_swarm_status(sqlite: bool) {
             "token":TOKEN,"tenantId":1,"ownerId":1})
     };
 
+    let config_path = root.join("fixture-authority.json");
+    std::fs::write(&config_path, connection.to_string()).unwrap();
+    let client =
+        Arc::new(StorageV2Client::new(read_connection_file(&config_path).unwrap()).unwrap());
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+
     let handler = ResidentControlHandler::new(ActiveTurnRegistry::new());
+    handler.bind_storage_client(Arc::clone(&client));
     let member = |id: &str, status: &str| SwarmAgentState {
         agent_id: id.into(),
         role: "researcher".into(),
@@ -74,6 +81,15 @@ fn verify_swarm_status(sqlite: bool) {
         });
     }
     let control = CommandControlServer::start("fixture-swarm-status", handler, None).unwrap();
+    let foreign_authority = CommandControlClient::call(
+        control.endpoint(),
+        "swarm_status",
+        "parent-worker",
+        1,
+        json!({"tenantId":2}),
+        None,
+    );
+    assert_eq!(foreign_authority.unwrap_err().code, "control_refused");
     let state_path = root.join("data").join(EXECUTION_SERVICE_STATE_NAME);
     std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
     let pid = std::process::id();
@@ -131,9 +147,6 @@ fn verify_swarm_status(sqlite: bool) {
         assert!(malformed.starts_with("HTTP/1.1 400 "), "{malformed}");
     }
 
-    let config = read_connection_file(&root.join("storage-connection.json")).unwrap();
-    let client = StorageV2Client::new(config).unwrap();
-    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let seed = |op, value: Value, command| {
         if let Some(sql) = &sql {
             sql.seed(op, value, command)

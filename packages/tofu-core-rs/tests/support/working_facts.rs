@@ -158,16 +158,17 @@ fn round_trip(sqlite: bool) {
                 assert_eq!(historical["temporality"], "historical_execution");
                 historical["quote"] = QUOTE.into();
                 (
-                        sse_tool_call(
-                            "historical-proposal",
-                            "record_working_fact",
-                            &json!({
-                                "revision":1,"kind":"observation","text":"The tool output independently retained the observed text.",
-                                "sources":[historical],
-                            }).to_string(),
-                        ),
-                        "tool_calls",
-                    )
+                    sse_tool_call(
+                        "historical-proposal",
+                        "record_working_fact",
+                        &json!({
+                            "revision":1,"kind":"observation","text":QUOTE,
+                            "sources":[historical],
+                        })
+                        .to_string(),
+                    ),
+                    "tool_calls",
+                )
             }
             5 => {
                 let result = tool_result();
@@ -288,11 +289,13 @@ fn round_trip(sqlite: bool) {
     fs::write(&source_file, "The file changed after the task settled.\n").unwrap();
     let changed = read();
     let facts = changed["facts"].as_array().unwrap();
-    let status = |text: &str| &facts.iter().find(|fact| fact["text"] == text).unwrap()["status"];
-    assert_eq!(status(QUOTE), "stale");
-    assert_eq!(
-        status("The tool output independently retained the observed text."),
-        "observed"
-    );
+    let status = |kind: &str| {
+        &facts
+            .iter()
+            .find(|fact| fact["sources"][0]["kind"] == kind)
+            .unwrap()["status"]
+    };
+    assert_eq!(status("file"), "stale");
+    assert_eq!(status("tool_result"), "observed");
     child.terminate_and_expect_clean_exit();
 }

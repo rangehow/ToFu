@@ -234,9 +234,8 @@ struct SharedState {
     metrics: RwLock<OnlineBackupMetrics>,
     epoch: EpochStatus,
     doorbell: AtomicU64,
-    /// Finished-epoch count and the latest receipt, updated together so a
-    /// waiter never observes a count without its result. Waiters clone the
-    /// receipt: every request waiting on one epoch receives it.
+    /// Highest doorbell captured before anchoring and the corresponding
+    /// epoch result. An older snapshot cannot satisfy a newer request.
     completed: Mutex<(u64, Option<Result<OnlineBackupEpochReport, String>>)>,
     completion_signal: Condvar,
     /// The owner's disabled backup task holds automatic epochs; the driver's
@@ -252,7 +251,7 @@ impl SharedState {
         }
     }
 
-    fn note_success(&self, report: OnlineBackupEpochReport, now_unix_ms: u64) {
+    fn note_success(&self, report: OnlineBackupEpochReport, now_unix_ms: u64, requested: u64) {
         if let Ok(mut metrics) = self.metrics.write() {
             metrics.replicated_sequence = Some(report.durable_sequence);
             metrics.epochs_completed += 1;
@@ -267,10 +266,10 @@ impl SharedState {
             });
             metrics.last_report = Some(report.clone());
         }
-        self.finish(Ok(report));
+        self.finish_requests(requested, Ok(report));
     }
 
-    fn note_failure(&self, error: &io::Error, phase: &str, now_unix_ms: u64) {
+    fn note_failure(&self, error: &io::Error, phase: &str, now_unix_ms: u64, requested: u64) {
         let message = format!("online backup epoch failed in phase {phase}: {error}");
         if let Ok(mut metrics) = self.metrics.write() {
             metrics.epochs_failed += 1;
@@ -278,21 +277,21 @@ impl SharedState {
             metrics.last_error = Some(message.clone());
             metrics.last_failure_unix_ms = Some(now_unix_ms);
         }
-        self.finish(Err(format!(
-            "{message}; {}",
-            self.newest_generation_summary()
-        )));
+        self.finish_requests(
+            requested,
+            Err(format!("{message}; {}", self.newest_generation_summary())),
+        );
     }
 
     /// The owner disabled the backup's scheduler task while the epoch ran: it
     /// stopped at its next block and published nothing. Not a failure; a
     /// waiting `system.backup` learns why.
-    fn note_paused(&self, phase: &str) {
+    fn note_paused(&self, phase: &str, requested: u64) {
         if let Ok(mut metrics) = self.metrics.write() {
             metrics.epochs_paused += 1;
             metrics.epoch_in_progress = false;
         }
-        self.finish(Err(format!(
+        self.finish_requests(requested, Err(format!(
             "online backup epoch stopped in phase {phase}: the owner disabled the {} scheduler task; {}",
             crate::generated_storage_v2::ONLINE_BACKUP_SCHEDULER_SYSTEM_KEY,
             self.newest_generation_summary(),
@@ -323,14 +322,16 @@ impl SharedState {
         }
     }
 
-    fn finish(&self, result: Result<OnlineBackupEpochReport, String>) {
+    fn finish_requests(&self, requested: u64, result: Result<OnlineBackupEpochReport, String>) {
         {
             let mut completed = self
                 .completed
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            completed.0 += 1;
-            completed.1 = Some(result);
+            if requested <= completed.0 {
+                return;
+            }
+            *completed = (requested, Some(result));
         }
         self.completion_signal.notify_all();
     }
@@ -430,22 +431,21 @@ impl OnlineBackupObserver {
         Ok(())
     }
 
-    /// Rings the doorbell and waits for the next finished epoch, at most
+    /// Rings the doorbell and waits for an epoch anchored after this request, at most
     /// until `deadline_unix_ms`. The epoch itself has no deadline: a wait
     /// that ends first reports the running epoch's progress (`TimedOut`),
     /// and the epoch continues. Errors otherwise carry the epoch's failure.
     pub fn run_and_wait(&self, deadline_unix_ms: u64) -> io::Result<OnlineBackupEpochReport> {
         let started = Instant::now();
-        self.shared.doorbell.fetch_add(1, Ordering::AcqRel);
+        let requested = self.shared.doorbell.fetch_add(1, Ordering::AcqRel) + 1;
         let mut completed = self
             .shared
             .completed
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let served_at_request = completed.0;
         loop {
             if let (served, Some(result)) = &*completed {
-                if *served > served_at_request {
+                if *served >= requested {
                     return result.clone().map_err(io::Error::other);
                 }
             }
@@ -769,7 +769,7 @@ impl OnlineBackupDriver {
                                         report.manifest));
                                     record_epoch_outcome(&context, &shared.epoch, Ok(&report), false);
                                     replicated_sequence = Some(report.durable_sequence);
-                                    shared.note_success(report, now_unix_ms());
+                                    shared.note_success(report, now_unix_ms(), requested);
                                 }
                                 Err(error) if paused => {
                                     // Copied blocks stay in the store; the next
@@ -780,7 +780,7 @@ impl OnlineBackupDriver {
                                         crate::generated_storage_v2::ONLINE_BACKUP_SCHEDULER_SYSTEM_KEY,
                                         progress.phase, progress.copied_blocks, progress.present_subgraphs));
                                     record_epoch_outcome(&context, &shared.epoch, Err(&error), true);
-                                    shared.note_paused(progress.phase);
+                                    shared.note_paused(progress.phase, requested);
                                 }
                                 Err(error) => {
                                     let progress = shared.epoch.report();
@@ -790,7 +790,7 @@ impl OnlineBackupDriver {
                                         now_unix_ms().saturating_sub(progress.started_unix_ms),
                                         progress.copied_blocks, progress.present_subgraphs));
                                     record_epoch_outcome(&context, &shared.epoch, Err(&error), false);
-                                    shared.note_failure(&error, progress.phase, now_unix_ms());
+                                    shared.note_failure(&error, progress.phase, now_unix_ms(), requested);
                                 }
                             }
                             // A failed epoch is retried on a bounded cadence, never

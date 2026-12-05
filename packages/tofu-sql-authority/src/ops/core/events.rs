@@ -368,14 +368,16 @@ fn conversation_wire_owns_task(
     payload: &Payload,
     task: &str,
 ) -> OpResult<bool> {
-    let conv = required_text_512(payload, "conversation_id")?;
+    let Some(conv) = payload.get("conversation_id").and_then(Value::as_str).filter(|id| char_len(id) <= 512) else {
+        return protocol("Invalid conversation wire task scope");
+    };
     let owner = integer(payload, "user_id", None, Some(1), None)?;
     let root = task.split_once("#agent:").map_or(task, |(root, _)| root);
     if session.fetch_one(
         "SELECT 1 FROM storage_generation_attempts a JOIN storage_conversation_turns t \
          ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
          WHERE a.task_id=? AND a.conversation_id=? AND t.user_id=?",
-        &params![root, &conv, owner],
+        &params![root, conv, owner],
     )?.is_some() {
         return Ok(true);
     }
@@ -384,7 +386,7 @@ fn conversation_wire_owns_task(
         session,
         lookup.as_object().expect("owned task replay lookup"),
     )?;
-    Ok(replay["conv_id"].as_str() == Some(conv.as_str()))
+    Ok(replay["conv_id"].as_str() == Some(conv))
 }
 
 pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

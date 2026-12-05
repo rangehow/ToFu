@@ -222,11 +222,8 @@ pub fn completed_control_events<'a>(
         if has_subflow {
             return None;
         }
-        let [fork] = middle else {
-            return None;
-        };
         let plan = crate::orchestration_parallel_control::plan(definition)?;
-        return (fork == &plan.event()
+        return (plan.events().eq(middle.iter().cloned())
             && start["nodes"] == nodes.len()
             && start.get("name") == definition.get("name")
             && finish["agents_run"] == 0

@@ -133,7 +133,7 @@ pub struct ServeConfig {
     pub lease_fd: Option<i32>,
 }
 
-fn now_unix_ms() -> u64 {
+pub(super) fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -2977,6 +2977,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    #[cfg(unix)]
+    if !staged_file_grant && !staged_consultation && !staged_automation_agent {
+        let tenant = payload.get("principal").and_then(|principal| principal["tenantId"].as_str())
+            .filter(|id| !id.is_empty()).map(str::to_owned);
+        tools = tools.with_working_file_sources(tenant, claim.clone());
+    }
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
     }

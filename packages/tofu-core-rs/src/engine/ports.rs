@@ -118,6 +118,15 @@ pub trait ToolPort: Send + Sync {
     fn requires_live_events(&self, _name: &str) -> bool {
         false
     }
+
+    /// Some read arguments bind task-local evidence. Such calls enter only
+    /// through the admitted round that can settle their provenance.
+    fn permits_speculation(&self, _call: &ToolCall) -> bool {
+        true
+    }
+
+    /// Notify the tool host after the canonical completion event has committed.
+    fn committed_result(&self, _event: &Value, _cancel: &CancelToken) {}
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;

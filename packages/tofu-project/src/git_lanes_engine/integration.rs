@@ -1,7 +1,7 @@
 //! Git evidence for the project integration dashboard. The lane engine owns
 //! process settings and the reader never refreshes the index or changes refs.
 
-use super::{lane_err, lanes_git, resolve_repository};
+use super::{lane_err, lanes_git, lanes_head_commit, resolve_repository};
 use crate::error::ProjectResult;
 use serde_json::{json, Value};
 use std::{
@@ -10,33 +10,79 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Read the Git evidence for the integration dashboard without refreshing
-/// the index, running a filesystem monitor, or changing integration refs.
-pub fn integration_status_facts(path: &Path) -> ProjectResult<Value> {
+fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     let env = HashMap::new();
     let canonical = fs::canonicalize(path)
         .map_err(|error| lane_err(format!("Cannot open project path: {error}")))?;
-    let roots = lanes_git(
-        &canonical,
-        &[
-            "rev-parse",
-            "--path-format=absolute",
-            "--show-toplevel",
-            "--git-common-dir",
-        ],
-        &env,
+    let locate = |flag| -> ProjectResult<PathBuf> {
+        let output = lanes_git(
+            &canonical,
+            &["rev-parse", "--path-format=absolute", flag],
+            &env,
+            &[],
+            "",
+            None,
+            true,
+        )?;
+        let response = std::str::from_utf8(&output.stdout)
+            .map_err(|_| lane_err("Project checkout path is not UTF-8"))?;
+        let path = Path::new(response.strip_suffix('\n').unwrap_or(response));
+        fs::canonicalize(path)
+            .map_err(|error| lane_err(format!("Cannot resolve project Git path: {error}")))
+    };
+    Ok((locate("--show-toplevel")?, locate("--git-common-dir")?))
+}
+
+pub fn integration_project_root(path: &Path) -> ProjectResult<PathBuf> {
+    project_identity(path).map(|(root, _)| root)
+}
+
+pub struct IntegrationWriter {
+    pub project: PathBuf,
+    pub checkout: PathBuf,
+    pub head: String,
+}
+
+pub fn integration_writer(project: &Path, checkout: &Path) -> ProjectResult<IntegrationWriter> {
+    let (project, common) = project_identity(project)?;
+    let (checkout, writer_common) = project_identity(checkout)?;
+    if project == checkout || common != writer_common {
+        return Err(lane_err(
+            "A writer must be a separate checkout of the same Git repository",
+        ));
+    }
+    let inventory = lanes_git(
+        &project,
+        &["worktree", "list", "--porcelain", "-z"],
+        &HashMap::new(),
         &[],
         "",
         None,
         true,
     )?
     .stdout_str();
-    let mut roots = roots.lines();
-    let (Some(root), Some(common), None) = (roots.next(), roots.next(), roots.next()) else {
-        return Err(lane_err("Invalid project Git identity"));
-    };
-    let root = PathBuf::from(root);
-    let common = PathBuf::from(common);
+    let path = checkout
+        .to_str()
+        .ok_or_else(|| lane_err("Writer path is not UTF-8"))?;
+    if !inventory
+        .split('\0')
+        .any(|entry| entry.strip_prefix("worktree ") == Some(path))
+    {
+        return Err(lane_err("The writer checkout is not registered with Git"));
+    }
+    let head = lanes_head_commit(&checkout)?;
+    Ok(IntegrationWriter {
+        project,
+        checkout,
+        head,
+    })
+}
+
+/// Read the Git evidence for the integration dashboard without refreshing
+/// the index, running a filesystem monitor, or changing integration refs.
+pub fn integration_status_facts(path: &Path) -> ProjectResult<Value> {
+    let env = HashMap::new();
+    let (root, common) = project_identity(path)?;
     let git = |args: &[&str], check| lanes_git(&root, args, &env, &[], "", None, check);
     let revision = |reference: &str| -> ProjectResult<Option<String>> {
         let result = git(&["rev-parse", "--verify", "--quiet", reference], false)?;

@@ -1,0 +1,133 @@
+//! Administrator user details over the HTTP entry point and durable stores.
+
+use super::knowledge_batch_upload::json_response;
+use super::*;
+use sha2::{Digest, Sha256};
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+const OWNER: u64 = 2;
+const ACCOUNT: &str = "admin-user-fixture-owner";
+const NEIGHBOR: &str = "admin-user-fixture-neighbor";
+const ADMIN_TOKEN: &str = "tofu_live_admin_user_fixture_admin";
+const USER_TOKEN: &str = "tofu_live_admin_user_fixture_member";
+
+#[test]
+fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
+    let root = scratch("sqlite-admin-user-detail");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    seed(|op, payload, id| sidecar.seed(op, payload, id));
+    verify(
+        root.clone(),
+        json!({
+            "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+            "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
+        }),
+    );
+    let client = tofu_front_host::storage_auth::open_storage_client(
+        &root.join("storage-connection.json"),
+        OWNER,
+    )
+    .unwrap();
+    let read = |account| {
+        client.query(
+            "tenant.user.get",
+            json!({"user_id":account}).as_object(),
+            None,
+            None,
+        )
+    };
+    assert_eq!(read(ACCOUNT).unwrap()["owner_user_id"], OWNER);
+    assert_eq!(read(NEIGHBOR).unwrap_err().code, "database_forbidden");
+    use tofu_db::account_read::ADMIN_USER_SCOPE_FIELD;
+    for (owner, access) in [(OWNER, "own_account"), (OWNER + 1, "admin")] {
+        let payload = json!({
+            "user_id":NEIGHBOR,
+            (ADMIN_USER_SCOPE_FIELD):{"owner_user_id":owner,"access":access},
+        });
+        let denied = client
+            .query("tenant.user.get", payload.as_object(), None, None)
+            .unwrap_err();
+        assert_eq!(denied.code, "database_forbidden");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_admin_user_detail_keeps_directory_scope() {
+    let root = scratch("tofudb-admin-user-detail");
+    let daemon = start_native_authority_for_owner(&root, OWNER, false);
+    let port = daemon.address.port();
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1",
+        port,
+        TOKEN.as_bytes(),
+        OWNER,
+        Some(1),
+    ))
+    .unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    seed(|op, body, id| {
+        client
+            .command(op, body.as_object(), Some(id), None)
+            .unwrap()
+    });
+    verify(
+        root,
+        json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":OWNER,"tenantId":1}),
+    );
+}
+
+fn seed(command: impl Fn(&str, Value, &str) -> Value) {
+    for (account, owner) in [(ACCOUNT, OWNER), (NEIGHBOR, OWNER + 1)] {
+        let row = command(
+            "tenant.user.create",
+            json!({
+                "user_id":account,"email":format!("{account}@example.test"),
+                "password_hash":"local-fixture","display_name":account,"role":"user","created_at":100,
+            }),
+            account,
+        );
+        assert_eq!(row["owner_user_id"], owner);
+    }
+    for (id, token, scope) in [
+        ("admin-user-fixture-admin", ADMIN_TOKEN, "admin"),
+        ("admin-user-fixture-member", USER_TOKEN, "conversations"),
+    ] {
+        command(
+            "credential.create",
+            json!({
+                "owner_user_id":OWNER,"credential_id":id,"account_user_id":ACCOUNT,
+                "tenant_id":"","name":id,"prefix":"tofu_live_","scopes":[scope],
+                "secret_hash":format!("{:x}", Sha256::digest(token)),
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+            }),
+            id,
+        );
+    }
+}
+
+fn verify(root: PathBuf, connection: Value) {
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command
+            .env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFUDB_OWNER_ID", OWNER.to_string());
+    });
+    let get = |path, token| request_with_token(server.address, "GET", path, token);
+    let own = format!("/api/v4/users/{ACCOUNT}");
+    let neighbor = format!("/api/v4/users/{NEIGHBOR}");
+    let missing = "/api/v4/users/admin-user-fixture-missing";
+    json_response(&get(&neighbor, None), 401);
+    json_response(&get(&own, Some(USER_TOKEN)), 403);
+    json_response(&get(&neighbor, Some(USER_TOKEN)), 403);
+    json_response(&get(missing, Some(ADMIN_TOKEN)), 404);
+    let own = json_response(&get(&own, Some(ADMIN_TOKEN)), 200);
+    assert_eq!(own["data"]["id"], ACCOUNT);
+    assert_eq!(own["data"]["owner_id"], OWNER);
+    let other = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
+    assert_eq!(other["data"]["id"], NEIGHBOR);
+    assert_eq!(other["data"]["owner_id"], OWNER + 1);
+    assert!(other["data"].get("password_hash").is_none());
+    let me = json_response(&get("/api/v4/users/me", Some(USER_TOKEN)), 200);
+    assert_eq!(me["data"]["user"]["id"], ACCOUNT);
+}

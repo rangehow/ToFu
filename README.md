@@ -70,22 +70,6 @@ static `/setup` control plane for no-code default-model configuration.
 
 **Other computers:** install the Tofu desktop app from [Releases](https://github.com/rangehow/ToFu/releases/latest) on each computer, then join your server with its pairing link; the `tofu-agent` package below is the AI runtime SDK. You can also use the full workspace in a browser connected to your Tofu server.
 
-## Install with a coding agent
-
-Paste this line into Codex, Claude Code, OpenCode, or any other coding agent
-that can run shell commands:
-
-```text
-Install Tofu on this machine: fetch https://raw.githubusercontent.com/rangehow/ToFu/main/docs/AGENT_INSTALL.md with curl and follow it.
-```
-
-The agent installs and starts the full workspace on Linux or macOS with the
-same `install.sh` as [Run the full workspace](#run-the-full-workspace), waits
-for its verification, and tells you the URL to open. No API key is involved:
-add a model provider afterwards in **Settings → Providers**. Pasting the line
-again later updates the installation. The agent follows
-[docs/AGENT_INSTALL.md](docs/AGENT_INSTALL.md).
-
 ## Start Tofu Agent in 60 seconds
 
 Install and start the runtime. A fresh installation does not require Provider
@@ -350,9 +334,8 @@ papers and media libraries, scheduling, and operational controls.
 | Platform | Start |
 |---|---|
 | Windows | Download `Tofu-Setup-*-win64.exe` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
-| macOS | Download `Tofu-<ver>-macos-arm64.dmg` or `Tofu-<ver>-macos-x86_64.dmg` from the [latest release](https://github.com/rangehow/ToFu/releases/latest), or use `install.sh`. |
-| Linux | `curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh \| bash` |
-| Coding agent | Paste the [one-line prompt](#install-with-a-coding-agent) into Codex, Claude Code, OpenCode, or another agent (Linux/macOS). |
+| macOS | Download `Tofu-<ver>-macos-arm64.dmg` or `Tofu-<ver>-macos-x86_64.dmg` from the [latest release](https://github.com/rangehow/ToFu/releases/latest). |
+| Linux | Use the source checkout with Docker Compose below. |
 | Android | Install [tofu-android.apk](https://github.com/rangehow/tofu-android/releases/latest/download/tofu-android.apk). |
 | Source / full Docker | `git clone https://github.com/rangehow/ToFu.git && cd ToFu && docker compose up -d` |
 
@@ -370,11 +353,10 @@ mv ../ToFu.old/data ./data   # keeps conversations and settings
 After that, updates are the usual `git pull --ff-only` (or the in-app updater);
 fetch release tags with `git fetch --tags`.
 
-For an existing checkout, run `bash install.sh --no-update`. Agents can use
-`bash install.sh --non-interactive --no-update --result-json /tmp/tofu-install-result.json`
-(use a new receipt path each run); add `--no-launch` for setup only. No provider
-key is needed to start. See [installation and automatic recovery](docs/INSTALL.md)
-for safe reruns, secret-file input, mirrors, and machine-readable outcomes.
+The `install.sh` bootstrap still depends on retired Python files and cannot
+install this revision. See the [Docker Compose setup](docs/INSTALL.md#docker)
+for the source checkout. You can start the workspace before configuring a
+provider key.
 
 Open <http://localhost:15000> and configure a provider under **Settings →
 Providers**, or use the existing `LLM_BASE_URL`, `LLM_API_KEYS`, and `LLM_MODEL`

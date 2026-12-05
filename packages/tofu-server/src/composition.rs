@@ -220,6 +220,8 @@ pub fn compose_with_resident(
     }));
     let routes = routes.with_slide_page_inventory(Arc::new(crate::slide_page_inventory::read));
     let routes = routes.with_slide_page_html(Arc::new(crate::slide_page_inventory::html));
+    #[cfg(target_os = "linux")]
+    let routes = routes.with_slide_page_patch(Arc::new(crate::slide_page_patch::apply));
     let resource_network = Arc::new(crate::resource_network::ResourceNetwork::new(
         config.data_dir.join("config"),
     ));

@@ -6,8 +6,8 @@ use serde_json::{json, Value};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{
-    direct_model_pricing::DirectModelPriceWitness, DirectChatAdmission, DirectChatSettlement,
-    SharedTaskExecutionPort, TaskExecutionFailure,
+    direct_model_pricing::{direct_chat_request_id, DirectModelPriceWitness},
+    DirectChatAdmission, DirectChatSettlement, SharedTaskExecutionPort, TaskExecutionFailure,
 };
 use crate::routes::http_client::{PaidChatRoute, ResolvedProviderTarget};
 use crate::routes::{billing, sha256_hex, NativeRoutes};
@@ -70,7 +70,8 @@ pub(super) fn prepare(
     let request = DirectChatAdmission {
         owner,
         wallet,
-        request_id: format!("direct-chat:{}", sha256_hex(scope.as_bytes())),
+        request_id: direct_chat_request_id(owner, &sha256_hex(scope.as_bytes()))
+            .ok_or_else(unavailable)?,
         price: DirectModelPriceWitness {
             revision: offer.revision,
             offering: offer.offering.clone(),

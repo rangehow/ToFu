@@ -9,7 +9,8 @@ use tofu_execution_host::direct_billing::{
     DirectRequestAdmission, DirectRequestBilling, DirectRequestRecovery,
 };
 use tofu_front_host::routes::execution::{
-    DirectChatAdmission, DirectChatSettlement, TaskExecutionFailure,
+    direct_model_pricing::direct_chat_request_owner, DirectChatAdmission, DirectChatSettlement,
+    TaskExecutionFailure,
 };
 use tofu_storage_client::StorageV2Client;
 
@@ -26,6 +27,9 @@ pub(crate) fn admit(
     client: Option<Arc<StorageV2Client>>,
     request: DirectChatAdmission,
 ) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
+    if direct_chat_request_owner(&request.request_id) != Some(request.owner) {
+        return Err(unavailable());
+    }
     let client = client.ok_or_else(unavailable)?;
     let scope = json!({
         "owner_user_id": request.owner,

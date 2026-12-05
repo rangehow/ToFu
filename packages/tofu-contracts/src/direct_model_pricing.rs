@@ -4,10 +4,51 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const SINGLE_REQUEST_FORMAT: &str = "tofu.direct-single-request/v1";
+pub const DIRECT_CHAT_REQUEST_PREFIX: &str = "direct-chat:";
+
+pub fn direct_chat_request_id(owner: u64, digest: &str) -> Option<String> {
+    (owner > 0 && is_digest(digest))
+        .then(|| format!("{DIRECT_CHAT_REQUEST_PREFIX}{owner}:{digest}"))
+}
+
+pub fn direct_chat_request_owner(request: &str) -> Option<u64> {
+    let (owner_text, digest) = request
+        .strip_prefix(DIRECT_CHAT_REQUEST_PREFIX)?
+        .split_once(':')?;
+    let owner: u64 = owner_text.parse().ok()?;
+    (owner > 0 && owner_text == owner.to_string() && is_digest(digest)).then_some(owner)
+}
+
+fn is_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
 
 pub fn single_request_note(model: &str, provider: &str, claim: &str) -> String {
     json!({"format":SINGLE_REQUEST_FORMAT,"model":model,"provider":provider,"claim":claim})
         .to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn direct_chat_request_ids_have_a_canonical_owner_and_digest() {
+    let digest = "a1".repeat(32);
+    let request = direct_chat_request_id(2, &digest).unwrap();
+    assert_eq!(direct_chat_request_owner(&request), Some(2));
+    assert_eq!(
+        direct_chat_request_owner(&format!("direct-chat:02:{digest}")),
+        None
+    );
+    assert_eq!(
+        direct_chat_request_owner(&format!("direct-chat:0:{digest}")),
+        None
+    );
+    assert_eq!(
+        direct_chat_request_id(2, &digest.to_ascii_uppercase()),
+        None
+    );
 }
 
 /// The caller's selected deployment and output budget, resolved by the

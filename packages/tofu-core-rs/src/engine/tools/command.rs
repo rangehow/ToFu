@@ -372,6 +372,93 @@ pub fn execute_project_gate(
     Ok(())
 }
 
+/// Execute an immutable Project Brain checker with the command owner for
+/// process-group cleanup, timeouts, and credential scrubbing.
+pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
+    let start = Instant::now();
+    let outcome = (|| -> Result<CommandOutcome, &'static str> {
+        let root = project.canonicalize().map_err(|_| "Project directory is unavailable")?;
+        let cwd = definition["cwd"].as_str().unwrap_or(".");
+        let cwd = root.join(cwd).canonicalize().map_err(|_| "Checker working directory does not exist")?;
+        if !cwd.starts_with(&root) || !cwd.is_dir() {
+            return Err("Checker working directory must stay inside the project");
+        }
+        let args = definition["argv"].as_array().ok_or("Checker arguments are missing")?;
+        let (program, arguments) = args.split_first().ok_or("Checker program is missing")?;
+        let program = Path::new(program.as_str().filter(|name| !name.is_empty()).ok_or("Checker program is invalid")?);
+        let mut command = if program.is_relative() && program.components().count() > 1 {
+            Command::new(cwd.join(program))
+        } else {
+            Command::new(program)
+        };
+        for argument in arguments {
+            command.arg(argument.as_str().ok_or("Checker argument is invalid")?);
+        }
+        let timeout = definition["timeoutMs"].as_u64().filter(|ms| (100..=3_600_000).contains(ms))
+            .ok_or("Checker timeout is invalid")?;
+        let spec = CommandSpec {
+            command: String::new(), cwd, timeout: Some(Duration::from_millis(timeout)),
+            extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
+            tool_call_id: String::new(), registry: None,
+        };
+        Ok(execute_prepared_command(&mut command, &spec, &CancelToken::new(), true))
+    })();
+    let elapsed = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    match outcome {
+        Ok(outcome) => {
+            let output: String = outcome.stdout.chars().chain(outcome.stderr.chars()).take(4000).collect();
+            let error = if outcome.timed_out {
+                "checker timed out"
+            } else if outcome.error_kind.is_some() {
+                "checker process could not finish"
+            } else {
+                ""
+            };
+            json!({"exit_code":outcome.exit_code,"timed_out":outcome.timed_out,"error":error,
+                "output":output,"duration_ms":elapsed})
+        }
+        Err(error) => json!({"exit_code":null,"timed_out":false,"error":error,"output":"","duration_ms":elapsed}),
+    }
+}
+
+/// Validate a precise Git delta under the same policy for a queued writer,
+/// canonical-history reconciliation, and stable promotion.
+pub fn verify_project_integration_gate(
+    transaction: &tofu_project::git_lanes_engine::CandidateTransaction,
+    base: &str,
+    target: &str,
+    paths: &[String],
+    retained_paths: &[String],
+    command: Option<&str>,
+    cancel: &CancelToken,
+) -> tofu_project::error::ProjectResult<()> {
+    use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
+    use tofu_project::error::ProjectError;
+
+    if !gcp_forbidden_checkpoint_paths(retained_paths, false).is_empty() {
+        return Err(ProjectError::value("The candidate changes protected paths"));
+    }
+    transaction.check_changes_from(base, target)?;
+    if command.is_none() && !gcp_semantic_gate_paths(paths).is_empty() {
+        return Err(ProjectError::value("This revision requires a configured integration test command"));
+    }
+    if let Some(command) = command {
+        transaction.check_checkout(target, |checkout| {
+            for name in retained_paths.iter().filter(|path| path.ends_with(".json")) {
+                let path = checkout.join(name).canonicalize().map_err(|_| ProjectError::value("A changed JSON file is inaccessible"))?;
+                if !path.starts_with(checkout) || !path.is_file() {
+                    return Err(ProjectError::value("A changed JSON file is outside the verification checkout"));
+                }
+                let file = std::fs::File::open(path).map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
+                serde_json::from_reader::<_, serde_json::Value>(file)
+                    .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+            }
+            execute_project_gate(command, checkout, base, target, cancel).map_err(ProjectError::value)
+        })?;
+    }
+    Ok(())
+}
+
 /// Execute an owner-selected binary with literal arguments and the same
 /// cancellation, process-group reaping and scrubbed environment as shell tools.
 /// This internal entry point creates no Turn command or handoff.

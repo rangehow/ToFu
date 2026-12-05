@@ -116,7 +116,7 @@ enum PaperRoute {
     },
     PodcastPoll,
     PodcastLookup,
-    PodcastAbort,
+    PodcastAbort(String),
     VideoLookup,
     TranslatePdfStatus,
     TranslatePoll,
@@ -218,8 +218,7 @@ fn match_route(path: &str) -> Option<PaperRoute> {
     }
     if let Some(raw_id) = path.strip_prefix("/api/v4/paper/podcast/abort/") {
         if !raw_id.is_empty() && !raw_id.contains('/') {
-            let _ = percent_decode_segment(raw_id)?;
-            return Some(PaperRoute::PodcastAbort);
+            return Some(PaperRoute::PodcastAbort(percent_decode_segment(raw_id)?));
         }
         return None;
     }
@@ -388,7 +387,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
             | PaperRoute::FoldersReorder
             | PaperRoute::LibraryPruneBroken
             | PaperRoute::PodcastLookup
-            | PaperRoute::PodcastAbort
+            | PaperRoute::PodcastAbort(_)
             | PaperRoute::TranslateLookup
             | PaperRoute::TranslateAbort
             | PaperRoute::TranslateCache
@@ -581,18 +580,11 @@ pub(crate) async fn handle(
             }
             handle_podcast_lookup(routes, method, path, headers, body, principal, request_id).await
         }
-        PaperRoute::PodcastAbort => {
-            if *method != Method::POST {
-                return None;
-            }
-            handle_paper_abort_idle(
-                routes.has_recent_paper_podcast_start(),
-                true,
-                method,
-                path,
-                principal,
-                request_id,
-            )
+        PaperRoute::PodcastAbort(task_id) => {
+            handle_paper_task_stop(
+                crate::routes::paper_pipeline::CancellablePaperKind::Podcast,
+                &task_id, method, path, principal, request_id,
+            ).await
         }
         PaperRoute::VideoLookup => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
@@ -671,26 +663,10 @@ pub(crate) async fn handle(
             handle_report_lookup(routes, method, path, headers, body, principal, request_id).await
         }
         PaperRoute::ReportAbort(task_id) => {
-            use crate::routes::paper_pipeline::{stop_paper_report, PaperReportStop};
-            if *method != Method::POST {
-                return None;
-            }
-            let Some(owner_id) = require_owner_id(principal) else {
-                return Some(v4_unauthorized(method, path, request_id));
-            };
-            let tenant = crate::routes::tenant_id_str(principal);
-            Some(match stop_paper_report(owner_id, &tenant, &task_id).await {
-                PaperReportStop::Confirmed => v4_json_response(
-                    method, StatusCode::OK, &json!({"aborted":true,"task_id":task_id}), request_id,
-                ),
-                PaperReportStop::NotFound => v4_not_found(method, "not_found", path, request_id),
-                PaperReportStop::Terminal => crate::routes::v4_status_problem(
-                    method, StatusCode::CONFLICT, "Paper report has already finished", path, request_id,
-                ),
-                PaperReportStop::Unavailable => crate::routes::v4_status_problem(
-                    method, StatusCode::SERVICE_UNAVAILABLE, "Paper report stop could not be confirmed", path, request_id,
-                ),
-            })
+            handle_paper_task_stop(
+                crate::routes::paper_pipeline::CancellablePaperKind::Report,
+                &task_id, method, path, principal, request_id,
+            ).await
         }
         PaperRoute::ReportCache => {
             if *method != Method::POST {
@@ -2013,7 +1989,7 @@ async fn handle_note_delete(
 
 // ── Wave 4 Paper Review Venues, Podcast, Caches & Prune ───────────────
 
-fn is_safe_hash_dir(phash: &str) -> bool {
+pub(super) fn is_safe_hash_dir(phash: &str) -> bool {
     (8..=64).contains(&phash.len())
         && phash
             .bytes()
@@ -2129,7 +2105,7 @@ async fn handle_podcast_script(
     ))
 }
 
-fn podcast_default_voice(routes: &NativeRoutes) -> String {
+pub(super) fn podcast_default_voice(routes: &NativeRoutes) -> String {
     std::fs::read_to_string(routes.config_dir().join("tts.json"))
         .ok()
         .and_then(|body| serde_json::from_str::<Value>(&body).ok())
@@ -2143,7 +2119,7 @@ fn podcast_default_voice(routes: &NativeRoutes) -> String {
         .unwrap_or_else(|| "alloy".to_owned())
 }
 
-fn valid_podcast_variant(mode: &str, lang: &str) -> bool {
+pub(super) fn valid_podcast_variant(mode: &str, lang: &str) -> bool {
     matches!(mode, "short" | "full") && matches!(lang, "en" | "zh")
 }
 
@@ -2172,7 +2148,7 @@ fn podcast_audio_file(
     (file.starts_with(&root) && file.is_file()).then_some(file)
 }
 
-fn cached_podcast_view(
+pub(super) fn cached_podcast_view(
     routes: &NativeRoutes,
     owner_id: i64,
     paper_hash: &str,
@@ -2550,7 +2526,7 @@ fn append_cached_report_section(report: &mut String, section: &str) {
     }
 }
 
-fn cached_report_images(routes: &NativeRoutes, phash: &str) -> Vec<Value> {
+pub(super) fn cached_report_images(routes: &NativeRoutes, phash: &str) -> Vec<Value> {
     let Some((directory, images)) = cached_report_image_manifest(routes, phash) else {
         return Vec::new();
     };
@@ -2831,7 +2807,7 @@ async fn handle_podcast_status(
     ))
 }
 
-async fn podcast_tts_models(
+pub(super) async fn podcast_tts_models(
     routes: &NativeRoutes,
     owner_id: i64,
     tenant: &str,
@@ -5938,6 +5914,40 @@ pub(crate) fn handle_paper_poll_idle(
     Some(v4_not_found(method, not_found_msg, path, request_id))
 }
 
+async fn handle_paper_task_stop(
+    kind: crate::routes::paper_pipeline::CancellablePaperKind,
+    task_id: &str,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    use crate::routes::paper_pipeline::{stop_paper_task, CancellablePaperKind, PaperTaskStop};
+    if *method != Method::POST {
+        return None;
+    }
+    let Some(owner_id) = require_owner_id(principal) else {
+        return Some(v4_unauthorized(method, path, request_id));
+    };
+    let tenant = crate::routes::tenant_id_str(principal);
+    let (terminal, unavailable) = match kind {
+        CancellablePaperKind::Report => ("Paper report has already finished", "Paper report stop could not be confirmed"),
+        CancellablePaperKind::Podcast => ("Paper podcast can no longer be stopped", "Paper podcast stop could not be confirmed"),
+    };
+    Some(match stop_paper_task(owner_id, &tenant, task_id, kind).await {
+        PaperTaskStop::Confirmed => v4_json_response(
+            method, StatusCode::OK, &json!({"aborted":true,"task_id":task_id}), request_id,
+        ),
+        PaperTaskStop::NotFound => v4_not_found(method, "not_found", path, request_id),
+        PaperTaskStop::Terminal => crate::routes::v4_status_problem(
+            method, StatusCode::CONFLICT, terminal, path, request_id,
+        ),
+        PaperTaskStop::Unavailable => crate::routes::v4_status_problem(
+            method, StatusCode::SERVICE_UNAVAILABLE, unavailable, path, request_id,
+        ),
+    })
+}
+
 fn handle_paper_abort_idle(
     _has_recent_start: bool,
     _personal_only_404: bool,
@@ -6227,10 +6237,6 @@ async fn handle_podcast_lookup(
             request_id,
         ));
     }
-    if routes.has_recent_paper_podcast_start() {
-        return None;
-    }
-
     let voice = parsed
         .get("voice")
         .and_then(Value::as_str)
@@ -6238,6 +6244,11 @@ async fn handle_podcast_lookup(
         .filter(|voice| !voice.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| podcast_default_voice(routes));
+    if let Some(task) = crate::routes::paper_pipeline::podcast::find_live(
+        owner_id, &crate::routes::tenant_id_str(principal), &phash, mode, lang, &voice,
+    ) {
+        return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
+    }
     let raw = match routes
         .query(
             "paper.podcast.get",

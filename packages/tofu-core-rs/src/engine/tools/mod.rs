@@ -1181,12 +1181,18 @@ mod tests {
         let proxy = format!("http://{}", unavailable.local_addr().unwrap());
         drop(unavailable);
         let url = "http://assets.example/data.bin";
+        let named = "tofu://service/artifact";
         let payload: Vec<u8> = (0..2_500_000).map(|position| (position % 251) as u8).collect();
         let shared = payload.clone();
         let uri = "tofu://workspace/project/files/data.bin";
 
         let peer = thread::spawn(move || {
-            for (bytes, complete) in [(shared.as_slice(), true), (b"incomplete".as_slice(), false), (shared.as_slice(), true)] {
+            for (address, bytes, complete, content_type) in [
+                (url, shared.as_slice(), true, "application/octet-stream"),
+                (url, b"incomplete".as_slice(), false, "application/octet-stream"),
+                (named, b"published artifacts today".as_slice(), true, "text/plain"),
+                (named, shared.as_slice(), true, "application/octet-stream"),
+            ] {
                 let (mut socket, _) = relay.accept().unwrap();
                 socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 let mut prefix = [0; 10];
@@ -1195,9 +1201,9 @@ mod tests {
                 let mut request = vec![0; u16::from_be_bytes(prefix[8..].try_into().unwrap()) as usize];
                 socket.read_exact(&mut request).unwrap();
                 assert_eq!(request[0], PUBLIC_STREAM_FRAME);
-                assert_eq!(&request[1..], url.as_bytes());
+                assert_eq!(&request[1..], address.as_bytes());
                 let head = PublicPageHead {
-                    status: 200, content_type: "application/octet-stream".into(),
+                    status: 200, content_type: content_type.into(),
                     location: None, content_length: Some(bytes.len() as u64),
                 }.encode().unwrap();
                 socket.write_all(&[1]).unwrap();
@@ -1240,9 +1246,15 @@ mod tests {
         assert!(fs::read(root.join("data.bin")).unwrap() == payload);
         assert!(matches!(port.run(&call(true), &cancel), ToolRun::Finished { is_error: true, .. }));
         assert!(fs::read(root.join("data.bin")).unwrap() == payload);
+        let read = ToolCall {
+            id: "named-read".into(), name: "web_fetch".into(),
+            arguments: json!({"url":named}).to_string(),
+        };
+        assert!(matches!(port.run(&read, &cancel), ToolRun::Finished { output, is_error: false }
+            if output.contains("published artifacts today")));
         let registered = ToolCall {
             id: "registered-download".into(), name: "download_file".into(),
-            arguments: json!({"url":url,"path":uri}).to_string(),
+            arguments: json!({"url":named,"path":uri}).to_string(),
         };
         assert!(matches!(port.run(&registered, &cancel), ToolRun::Finished { output, is_error: false }
             if output == format!("wrote {} bytes to {uri}", payload.len())));

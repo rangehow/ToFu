@@ -250,8 +250,12 @@ impl DesktopCommands {
         scope: tofu_resource_fabric::network::public_page::PublicWebScope,
     ) -> bool {
 
+        self.web_feature_available(binding, scope.feature())
+    }
+
+    pub(super) fn web_feature_available(&self, binding: &CommandBinding, feature: &str) -> bool {
         let agent = self.engine.agent_snapshot(&binding.agent_key);
-        agent["protocol_features"][scope.feature()].as_u64().is_some_and(|version| version >= 1)
+        agent["protocol_features"][feature].as_u64().is_some_and(|version| version >= 1)
             && agent["capabilities"]["egress"] == true
             && !self
                 .engine

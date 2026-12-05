@@ -28,10 +28,10 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use tofu_contracts::account_patch::{AccountPatch, AccountPatchActor, ADMIN_USER_PATCH, USER_ROLES, USER_STATUSES};
+use tofu_contracts::account_read::{AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD};
 use tofu_contracts::ui_language::{ui_languages, UI_LANGUAGE_NAMESPACE};
 
-const USER_ROLES: [&str; 2] = ["user", "admin"];
-const USER_STATUSES: [&str; 3] = ["active", "suspended", "deleted"];
 const RESERVED_USER_SEGMENTS: [&str; 4] = ["me", "login", "logout", "signup"];
 
 
@@ -160,7 +160,7 @@ pub(crate) async fn handle(
                 Some(handle_get_user(routes, method, path, &user_id, headers, principal, request_id).await)
             }
             Method::PATCH => Some(
-                handle_patch_user(routes, method, path, &user_id, headers, body, request_id).await,
+                handle_patch_user(routes, method, path, &user_id, headers, body, principal, request_id).await,
             ),
             _ => None,
         };
@@ -697,6 +697,18 @@ async fn handle_list_users(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
+fn admin_user_lookup_payload(routes: &NativeRoutes, owner: i64, user_id: &str) -> Map<String, Value> {
+    let mut payload = Map::new();
+    payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
+    if routes.store.bound_sqlite_owner().is_some() {
+        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), json!(AccountReadScope {
+            owner_user_id: owner as u64,
+            access: AccountReadAccess::Admin,
+        }));
+    }
+    payload
+}
+
 async fn handle_get_user(
     routes: &NativeRoutes,
     method: &Method,
@@ -706,21 +718,13 @@ async fn handle_get_user(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    use tofu_contracts::account_read::{AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD};
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
     if principal.is_none_or(|actor| !actor.has_scope("admin")) {
         return v4_forbidden(method, "Missing required scope: admin", path, request_id);
     }
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    if routes.store.bound_sqlite_owner().is_some() {
-        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), json!(AccountReadScope {
-            owner_user_id: owner as u64,
-            access: AccountReadAccess::Admin,
-        }));
-    }
+    let payload = admin_user_lookup_payload(routes, owner, user_id);
     match routes.query(ADMIN_USER_GET, payload).await {
         Ok(Value::Null) => v4_not_found(method, "user not found", path, request_id),
         Ok(row) => match user_payload(&row) {
@@ -731,6 +735,7 @@ async fn handle_get_user(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_patch_user(
     routes: &NativeRoutes,
     method: &Method,
@@ -738,73 +743,72 @@ async fn handle_patch_user(
     user_id: &str,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    let Some(actor) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !actor.has_scope(ADMIN_SCOPE) {
+        return v4_forbidden(method, "Missing required scope: admin", path, request_id);
+    }
     let parsed = match parse_json_body(body, headers, false, false, Some(&["role", "status"])) {
         Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    let mut current_row = match routes.query("tenant.user.get", get_payload).await {
+    for (field, allowed) in [
+        ("role", USER_ROLES.as_slice()),
+        ("status", USER_STATUSES.as_slice()),
+    ] {
+        if let Some(value) = parsed.get(field) {
+            if !value.as_str().is_some_and(|value| allowed.contains(&value)) {
+                return v4_bad_request(
+                    method,
+                    &format!("Invalid {field}: {}", py_value_repr(value)),
+                    path,
+                    request_id,
+                );
+            }
+        }
+    }
+
+    let role = parsed.get("role").and_then(Value::as_str).map(str::to_owned);
+    let status = parsed.get("status").and_then(Value::as_str).map(str::to_owned);
+    let changes_account = role.is_some() || status.is_some();
+    if changes_account
+        && (actor.tenant_id.is_some()
+            || (actor.via_open_mode && routes.store.bound_sqlite_owner().is_some()))
+    {
+        return v4_forbidden(method, "Account updates require an administrator in the supported tenant", path, request_id);
+    }
+    let lookup = admin_user_lookup_payload(routes, owner, user_id);
+    let current_row = match routes.query(ADMIN_USER_GET, lookup).await {
         Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) => row,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-
-    if let Some(role_val) = parsed.get("role") {
-        let Some(role) = role_val.as_str().filter(|role| USER_ROLES.contains(role)) else {
-            return v4_bad_request(
-                method,
-                &format!("Invalid role: {}", py_value_repr(role_val)),
-                path,
-                request_id,
-            );
-        };
-        let suffix = match random_hex(16) {
-            Ok(hex) => hex,
-            Err(msg) => {
-                let err =
-                    RouteStorageError::new("database_unavailable", msg, true, Some(100), None);
-                return v4_storage_problem(method, &err, path, request_id, false);
-            }
-        };
-        let mut cmd_payload = Map::new();
-        cmd_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-        cmd_payload.insert("role".to_owned(), Value::String(role.to_owned()));
-        match routes
-            .command(
-                "tenant.user.set_role",
-                cmd_payload,
-                Some(format!("tenant.user.set_role:{suffix}")),
-            )
-            .await
-        {
-            Ok(Value::Null) => {
-                return v4_bad_request(
-                    method,
-                    &format!("No such user: {user_id}"),
-                    path,
-                    request_id,
-                );
-            }
-            Ok(updated) => current_row = updated,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-        }
-    }
-
-    if let Some(status_val) = parsed.get("status") {
-        let Some(status) = status_val
-            .as_str()
-            .filter(|status| USER_STATUSES.contains(status))
+    let updated_row = if changes_account {
+        let Some(target_owner_user_id) = current_row.get("owner_user_id").and_then(Value::as_u64)
+            .filter(|owner| *owner > 0 && i64::try_from(*owner).is_ok())
         else {
-            return v4_bad_request(
-                method,
-                &format!("Invalid status: {}", py_value_repr(status_val)),
-                path,
-                request_id,
+            let error = RouteStorageError::new(
+                "database_integrity", "Invalid account target owner", false, None, None,
             );
+            return v4_storage_problem(method, &error, path, request_id, false);
         };
+        let actor = if actor.via_open_mode {
+            AccountPatchActor::PersonalOpen
+        } else {
+            AccountPatchActor::Credential {
+                owner_user_id: owner as u64,
+                credential_id: actor.key_id.clone(),
+                tenant_id: actor.tenant_id.clone().unwrap_or_default(),
+            }
+        };
+        let request = AccountPatch { user_id: user_id.to_owned(), target_owner_user_id, actor, role, status };
         let suffix = match random_hex(16) {
             Ok(hex) => hex,
             Err(msg) => {
@@ -813,31 +817,18 @@ async fn handle_patch_user(
                 return v4_storage_problem(method, &err, path, request_id, false);
             }
         };
-        let mut cmd_payload = Map::new();
-        cmd_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-        cmd_payload.insert("status".to_owned(), Value::String(status.to_owned()));
-        match routes
-            .command(
-                "tenant.user.set_status",
-                cmd_payload,
-                Some(format!("tenant.user.set_status:{suffix}")),
-            )
-            .await
-        {
-            Ok(Value::Null) => {
-                return v4_bad_request(
-                    method,
-                    &format!("No such user: {user_id}"),
-                    path,
-                    request_id,
-                );
-            }
-            Ok(updated) => current_row = updated,
+        let Value::Object(payload) = json!(request) else {
+            unreachable!("account patches serialize as objects");
+        };
+        match routes.command(ADMIN_USER_PATCH, payload, Some(format!("{ADMIN_USER_PATCH}:{suffix}"))).await {
+            Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
+            Ok(row) => row,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         }
-    }
-
-    match user_payload(&current_row) {
+    } else {
+        current_row
+    };
+    match user_payload(&updated_row) {
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }

@@ -397,7 +397,14 @@ pub(in crate::routes::devices) async fn confirm(
             } else {
                 String::new()
             };
-            let candidate = if let Some((scope, endpoint, true)) = record.intent.public_web_request() {
+            let candidate = if let ChangeIntent::ShareHttpService { service_id, endpoint, paired_nodes } = &record.intent {
+                match super::public_page::approve_http_service(
+                    routes, owner, &tenant_id_str(Some(principal)), existing, service_id, endpoint, *paired_nodes,
+                ).await {
+                    Ok(result) => result,
+                    Err(error) => return storage(error),
+                }
+            } else if let Some((scope, endpoint, true)) = record.intent.public_web_request() {
                 match super::public_page::approve_web_share(
                     routes,
                     owner,

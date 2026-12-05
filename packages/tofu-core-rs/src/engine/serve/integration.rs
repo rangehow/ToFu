@@ -2,12 +2,11 @@
 //! intent, while tofu-project owns the scoped Git changes and verification.
 
 use super::*;
-use crate::engine::tools::command::execute_project_gate;
+use crate::engine::tools::command::verify_project_integration_gate;
 use tofu_contracts::integration_execution::{
     CandidateIntent, IntegrationAdvance, IntegrationExecution, IntegrationLease,
     IntegrationProgress, ADVANCE_OPERATION, EXECUTION_FIELD, JOB_CONTRACT,
 };
-use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
 use tofu_project::error::ProjectError;
 use tofu_project::git_lanes_engine::{
     integration_project_root, CandidatePreparation, CandidateTransaction,
@@ -209,21 +208,16 @@ impl IntegrationWorker<'_> {
                     )));
                 }
             };
-        if !gcp_forbidden_checkpoint_paths(&retained_paths, false).is_empty() {
-            return Err(ProjectError::value("The candidate changes protected paths"));
-        }
-        candidate.check_changes(&target)?;
         let command = candidate.gate_command()?;
-        if let Some(command) = &command {
-            candidate.check_checkout(&target, |checkout| {
-                execute_project_gate(command, checkout, &candidate.base, &target, &self.cancel)
-                    .map_err(ProjectError::value)
-            })?;
-        } else if !gcp_semantic_gate_paths(&paths).is_empty() {
-            return Err(ProjectError::value(
-                "This checkpoint requires a configured integration test command",
-            ));
-        }
+        verify_project_integration_gate(
+            candidate,
+            &candidate.base,
+            &target,
+            &paths,
+            &retained_paths,
+            command.as_deref(),
+            &self.cancel,
+        )?;
         if candidate.gate_command()? != command {
             return Err(ProjectError::workspace_busy(
                 "The integration gate changed during verification",

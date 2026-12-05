@@ -8,6 +8,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
+use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{
     PeerPageRequest, PublicPage, PublicPageHead, PublicPageReply, PAGE_REQUEST_TIMEOUT,
 };
@@ -42,11 +43,16 @@ pub(crate) fn run(args: &[String]) -> ExitCode {
             }
         }
     }
-    let Some(page) = url.and_then(PublicPage::parse) else {
-        eprintln!("Use a public HTTP(S) URL without credentials, a query or a fragment.\n{USAGE}");
-        return ExitCode::from(2);
+    let url = url.unwrap_or_default();
+    let result = match PublicPage::parse(url) {
+        Some(page) => fetch(&page, home, as_json),
+        None if http_service::parse_address(url).is_some() => borrow(url, home, as_json, true),
+        _ => {
+            eprintln!("Use a public HTTP(S) URL or a tofu://service address.\n{USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    match fetch(&page, home, as_json) {
+    match result {
         Ok(status) if status < 400 => ExitCode::SUCCESS,
         Ok(_) => ExitCode::from(1),
         Err(message) => {
@@ -72,31 +78,41 @@ fn fetch(page: &PublicPage, home: Option<&str>, as_json: bool) -> Result<u16, St
             Err("The ordinary public page request failed on this node.".into())
         }
         Err(PublicPageFailure::ConnectionUnavailable) => {
-            let attachments = config::attachments()?;
-            let attachment = select_home(&attachments, home)?;
-            let base = attachment["url"]
-                .as_str()
-                .and_then(|url| pairing::http_base(url).ok())
-                .ok_or("The saved Home address is invalid.")?;
-            let secret = attachment["secret"]
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .ok_or("The saved Home pairing has no credential.")?;
-            let identity = config::node_identity()?;
-            let node_id = tofu_resource_fabric::NodeId::parse(identity.node_id)
-                .map_err(|error| error.message)?;
-            let request = PeerPageRequest {
-                node_id,
-                url: page.target().into(),
-            };
-            match http::borrow_public_page(&base, secret, &request, !as_json)? {
-                BorrowedPage::Buffered(reply) => display(reply, true, as_json),
-                BorrowedPage::Stream(response) => {
-                    let mut body = response.into_reader();
-                    let head = PublicPageHead::read(&mut body)
-                        .map_err(|_| "The shared webpage stream has no valid response headers.")?;
-                    display_stream(head, body)
-                }
+            borrow(page.target(), home, as_json, false)
+        }
+    }
+}
+
+fn borrow(url: &str, home: Option<&str>, as_json: bool, service: bool) -> Result<u16, String> {
+    let attachments = config::attachments()?;
+    let attachment = select_home(&attachments, home)?;
+    let base = attachment["url"]
+        .as_str()
+        .and_then(|url| pairing::http_base(url).ok())
+        .ok_or("The saved Home address is invalid.")?;
+    let secret = attachment["secret"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("The saved Home pairing has no credential.")?;
+    let identity = config::node_identity()?;
+    let node_id = tofu_resource_fabric::NodeId::parse(identity.node_id)
+        .map_err(|error| error.message)?;
+    let request = PeerPageRequest {
+        node_id,
+        url: url.into(),
+    };
+    match http::borrow_public_page(&base, secret, &request, service || !as_json)? {
+        BorrowedPage::Buffered(reply) => display(reply, true, as_json),
+        BorrowedPage::Stream(response) => {
+            let mut body = response.into_reader();
+            let head = PublicPageHead::read(&mut body)
+                .map_err(|_| "The shared webpage stream has no valid response headers.")?;
+            if as_json {
+                let reply = crate::commands::egress::read_page_response(head, body)
+                    .ok_or("The shared HTTP response ended early.")?;
+                display(reply, true, true)
+            } else {
+                display_stream(head, body)
             }
         }
     }

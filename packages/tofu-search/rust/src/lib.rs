@@ -9,9 +9,8 @@
 //! `html` (`html.parser`/BeautifulSoup tree and the extractor's document
 //! assembly), and `rerank` (the pure text-representation and entity/domain
 //! diversity helpers after BM25). `pyurl`/`pyre` reproduce the CPython library
-//! behaviour those owners depend on. The optional `python` feature exposes them as the
-//! `tofu_search._native` extension. Kernels are single-threaded and release
-//! the GIL; callers own concurrency.
+//! behaviour those owners depend on. Kernels are single-threaded; callers own
+//! concurrency.
 
 #![forbid(unsafe_code)]
 
@@ -56,13 +55,3 @@ pub mod unicode_tables;
 pub mod urlkey;
 pub mod vertical_parsers;
 
-#[cfg(feature = "python")]
-mod python;
-#[cfg(feature = "python")]
-mod python_layers;
-#[cfg(feature = "python")]
-mod python_pipeline;
-#[cfg(feature = "python")]
-mod python_rerank;
-#[cfg(feature = "python")]
-mod python_structured;

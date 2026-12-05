@@ -1002,11 +1002,52 @@ impl TaskExecutionPort for NativeExecution {
         self.orchestration_job_availability(owner, job_kind, capability, DurableJobAvailability::Unsupported)
     }
 
+    fn run_project_checker(
+        &self, owner: i64, project: &std::path::Path, definition: &Value,
+    ) -> Result<Value, TaskExecutionFailure> {
+        let authenticated = u64::try_from(owner).is_ok_and(|owner| {
+            self.compaction_storage.as_ref().is_some_and(|(client, _)| client.owner_id() == owner)
+        });
+        if !authenticated {
+            return Err(Self::failure(HostError::UnauthorizedOwner));
+        }
+        Ok(tofu_core_rs::engine::tools::command::execute_registered_checker(project, definition))
+    }
+
     fn integration_worker_available(&self, owner: i64) -> bool {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedProjectIntegration");
         self.supports_orchestration_jobs(owner, tofu_front_host::PROJECT_INTEGRATION_JOB_KIND, capability)
+    }
+
+    fn update_project_integration_refs(
+        &self,
+        owner: i64,
+        project: &std::path::Path,
+        action: tofu_project::git_lanes_engine::IntegrationRefAction,
+    ) -> Result<Value, TaskExecutionFailure> {
+        use tofu_core_rs::engine::cancel::CancelToken;
+        use tofu_core_rs::engine::tools::command::verify_project_integration_gate;
+        use tofu_project::git_lanes_engine::update_integration_refs;
+
+        let authenticated = u64::try_from(owner).is_ok_and(|owner| {
+            self.compaction_storage.as_ref().is_some_and(|(client, _)| client.owner_id() == owner)
+        });
+        if !authenticated {
+            return Err(Self::failure(HostError::UnauthorizedOwner));
+        }
+        let cancel = CancelToken::new();
+        update_integration_refs(project, action, || {
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default().as_millis().try_into().unwrap_or(u64::MAX)
+        }, |transaction, base, target, command| {
+            let (paths, retained) = transaction.change_inventory(base, target)?;
+            verify_project_integration_gate(transaction, base, target, &paths, &retained, command, &cancel)
+        }).map_err(|error| TaskExecutionFailure::new(
+            StatusCode::CONFLICT, "integration_ref_update_refused",
+            "Integration ref update refused", error.to_string(),
+        ))
     }
 
     fn compact_idle_conversation(

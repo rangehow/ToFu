@@ -2375,8 +2375,8 @@ paths:
   /api/desktop/public-page:
     post:
       operationId: desktop_borrow_public_page
-      summary: Read a public webpage through an approved paired node
-      description: Accepts an active paired consumer and a public HTTP(S) URL. Clients may request a streamed reply with Accept application/vnd.tofu.public-page-stream. Legacy providers return JSON.
+      summary: Read a web resource through an approved paired node
+      description: Accepts an active paired consumer and a public HTTP(S) URL or an approved tofu://service/<id> address. Named services require Accept application/vnd.tofu.public-page-stream. Public pages support this stream and legacy JSON.
       requestBody:
         required: true
         content:
@@ -2393,7 +2393,7 @@ paths:
                   maxLength: 512
       responses:
         '200':
-          description: Public webpage response
+          description: Web resource response
           content:
             application/vnd.tofu.public-page-stream:
               schema:
@@ -39599,6 +39599,21 @@ paths:
                 properties:
                   operation: {enum: [share_public_page, revoke_public_page, share_public_site, revoke_public_site]}
                   endpoint: {type: string, format: uri}
+                  paired_nodes: {type: boolean}
+              - type: object
+                required: [operation, service_id, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_http_service}
+                  service_id: {type: string}
+                  endpoint: {type: string, format: uri}
+                  paired_nodes: {type: boolean}
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: revoke_http_service}
+                  service_id: {type: string}
               - type: object
                 required: [operation]
                 additionalProperties: false

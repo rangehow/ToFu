@@ -90,6 +90,8 @@ mod tests {
             "python3 -m lib.",
             "scripts/engine_certify.py",
             ".venv/bin/python3",
+            "lib.turn_lifecycle",
+            "tofu.storage.",
         ];
         for entry in constants::TITLES {
             for (language, hint) in [("cn", entry.cn_hint), ("en", entry.en_hint)] {

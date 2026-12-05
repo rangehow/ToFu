@@ -9,6 +9,13 @@ use tofu_model_routing::native_route::{
 use tofu_model_routing::selection::CompiledAuthority;
 use tofu_model_routing::traversal::{compile_candidates, CompileOptions};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RoutePolicy {
+    Owned,
+    FreeLocal,
+    ExplicitZeroLocal,
+}
+
 pub(super) async fn resolve(
     routes: &NativeRoutes,
     row: &Value,
@@ -17,7 +24,9 @@ pub(super) async fn resolve(
     requested_model: Option<&str>,
     preferred_provider: Option<&str>,
     structured: Option<&NativeModelSelection>,
+    policy: RoutePolicy,
 ) -> Result<ResolvedProviderTarget, String> {
+    let free_local_only = policy != RoutePolicy::Owned;
     let model = requested_model
         .map(str::trim)
         .filter(|name| !name.is_empty());
@@ -35,6 +44,8 @@ pub(super) async fn resolve(
             .map(str::to_owned)
             .collect(),
         required_context: 1,
+        max_input_price: free_local_only.then_some(0.0),
+        max_output_price: free_local_only.then_some(0.0),
         price_currency: "USD".into(),
         now: crate::routes::now_seconds(),
         ..CompileOptions::default()
@@ -87,7 +98,23 @@ pub(super) async fn resolve(
         let candidates = compile_candidates(&authority, &selection, &options, None)
             .map_err(|_| unavailable())?;
         for candidate in candidates.candidates {
+            if free_local_only {
+                let price = &candidate.offering["actual_pricing"];
+                if price["currency"].as_str() != Some("USD")
+                    || price["input"].as_f64() != Some(0.0)
+                    || price["output"].as_f64() != Some(0.0)
+                {
+                    continue;
+                }
+            }
             let candidate = candidate.to_json();
+            if policy == RoutePolicy::ExplicitZeroLocal
+                && tofu_contracts::direct_model_pricing::usd_rates(
+                    &candidate["offering"]["actual_pricing"],
+                ) != Some([0.0; 4])
+            {
+                continue;
+            }
             let Ok(prepared) = native_route_prepare(
                 std::slice::from_ref(&candidate),
                 owner,
@@ -98,6 +125,31 @@ pub(super) async fn resolve(
             ) else {
                 continue;
             };
+            if free_local_only {
+                let host = prepared["base_url"]
+                    .as_str()
+                    .and_then(|base| url::Url::parse(base).ok());
+                let loopback =
+                    host.as_ref()
+                        .and_then(url::Url::host)
+                        .is_some_and(|host| match host {
+                            url::Host::Ipv4(ip) => ip.is_loopback(),
+                            url::Host::Ipv6(ip) => ip.is_loopback(),
+                            url::Host::Domain(host) => host == "localhost",
+                        });
+                if !loopback
+                    || !matches!(
+                        prepared["protocol"].as_str(),
+                        Some("openai" | "local")
+                    )
+                    || candidate["credential"]["kind"] != "local_identity"
+                    || prepared["secret_reference"]
+                        .as_str()
+                        .is_some_and(|secret| !secret.is_empty())
+                {
+                    continue;
+                }
+            }
             let reference = prepared["secret_reference"].as_str().unwrap_or_default();
             let secret = if reference.is_empty() {
                 None
@@ -135,6 +187,11 @@ pub(super) async fn resolve(
 
             let metadata = &binding["metadata"];
             let private = &binding["private"];
+            if free_local_only
+                && (metadata["local_inference"] != true || !private["oauth"].is_null())
+            {
+                continue;
+            }
             let protocol = metadata["protocol"].as_str().ok_or_else(unavailable)?;
             let base = prepared["base_url"].as_str().ok_or_else(unavailable)?;
             let suffix = if protocol == "anthropic" {

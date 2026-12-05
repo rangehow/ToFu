@@ -6,6 +6,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
     socket_address, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
@@ -60,6 +61,7 @@ impl Drop for Listener {
 enum Request {
     PublicPage(PublicPage),
     PublicStream(PublicPage),
+    HttpService(tofu_resource_fabric::ServiceId),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
     Upload(WorkspaceUploadRequest),
@@ -84,6 +86,7 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     if bytes.first() == Some(&PUBLIC_STREAM_FRAME) {
         let url = std::str::from_utf8(&bytes[1..]).map_err(io::Error::other)?;
         return PublicPage::parse(url).map(Request::PublicStream)
+            .or_else(|| http_service::parse_address(url).map(Request::HttpService))
             .ok_or_else(|| io::ErrorKind::InvalidInput.into());
     }
     if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
@@ -125,28 +128,10 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             }
         }
         Request::PublicStream(page) => {
-            let (mut incoming, mut outgoing) = stream.into_split();
-            let send = async {
-                let Some(mut body) = routes.open_shared_public_page(owner, &page).await? else {
-                    return outgoing.write_u8(0).await;
-                };
-                outgoing.write_u8(1).await?;
-                while let Some(frame) = body.frame().await {
-                    let frame = frame.map_err(io::Error::other)?;
-                    if let Ok(bytes) = frame.into_data() {
-                        if !bytes.is_empty() {
-                            let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
-                            outgoing.write_u32(length).await?;
-                            outgoing.write_all(&bytes).await?;
-                        }
-                    }
-                }
-                outgoing.write_u32(0).await
-            };
-            tokio::select! {
-                _ = send => {},
-                _ = incoming.read_u8() => {},
-            }
+            send_web_stream(stream, routes.open_shared_public_page(owner, &page)).await;
+        }
+        Request::HttpService(id) => {
+            send_web_stream(stream, routes.open_shared_http_service(owner, &id)).await;
         }
         Request::Workspace(request) => {
             let read = routes.read_workspace(owner, "", request);
@@ -213,6 +198,34 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
     }
 }
 
+
+async fn send_web_stream(
+    stream: tokio::net::UnixStream,
+    open: impl std::future::Future<Output = io::Result<Option<crate::BoxBody>>>,
+) {
+    let (mut incoming, mut outgoing) = stream.into_split();
+    let send = async {
+        let Some(mut body) = open.await? else {
+            return outgoing.write_u8(0).await;
+        };
+        outgoing.write_u8(1).await?;
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(io::Error::other)?;
+            if let Ok(bytes) = frame.into_data() {
+                if !bytes.is_empty() {
+                    let length = u32::try_from(bytes.len()).map_err(io::Error::other)?;
+                    outgoing.write_u32(length).await?;
+                    outgoing.write_all(&bytes).await?;
+                }
+            }
+        }
+        outgoing.write_u32(0).await
+    };
+    tokio::select! {
+        _ = send => {},
+        _ = incoming.read_u8() => {},
+    }
+}
 
 async fn mutation_reply(
     output: &mut (impl tokio::io::AsyncWrite + Unpin),

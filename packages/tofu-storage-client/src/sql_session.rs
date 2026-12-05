@@ -100,6 +100,7 @@ impl SessionConnector for SqlConnector {
             manual_compaction: false,
             billing_read: false,
             admin_user_read: false,
+            admin_user_patch: false,
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
@@ -114,6 +115,7 @@ impl SessionConnector for SqlConnector {
             blocking_chat_events: false,
             chat_stream_checkpoint: false,
             chat_stream_stop: false,
+            free_agent_checkpoint: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -168,6 +170,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.billing_read = self.backend == "sqlite" && health[tofu_db::account_read::BILLING_HEALTH_FIELD] == 1;
         session.admin_user_read = self.backend == "sqlite" && health[tofu_db::account_read::ADMIN_USER_HEALTH_FIELD] == 1;
+        session.admin_user_patch = self.backend == "sqlite"
+            && health[tofu_db::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -189,6 +193,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::headless_completion_sqlite::STREAM_CAPABILITY] == 1;
         session.chat_stream_stop = session.chat_stream_checkpoint
             && health[tofu_db::headless_completion_sqlite::STOP_CAPABILITY] == 1;
+        session.free_agent_checkpoint = session.blocking_chat_events
+            && health[tofu_db::headless_completion_sqlite::FREE_AGENT_CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -228,6 +234,7 @@ struct SqlSession {
     manual_compaction: bool,
     billing_read: bool,
     admin_user_read: bool,
+    admin_user_patch: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
@@ -242,6 +249,7 @@ struct SqlSession {
     blocking_chat_events: bool,
     chat_stream_checkpoint: bool,
     chat_stream_stop: bool,
+    free_agent_checkpoint: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -279,6 +287,10 @@ fn paper_cache_read(operation: &str) -> bool {
 
 fn paper_library_write(operation: &str) -> bool {
     matches!(operation, "paper.library.put" | "paper.library.delete")
+}
+
+fn paper_podcast_write(operation: &str) -> bool {
+    operation == "paper.podcast.upsert"
 }
 
 fn conversation_lifecycle_write(operation: &str) -> bool {
@@ -322,7 +334,7 @@ fn supported_kind(
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
         operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
-        operation if paper_library_write(operation) => Some("command"),
+        operation if paper_library_write(operation) || paper_podcast_write(operation) => Some("command"),
         operation if conversation_lifecycle_write(operation) => Some("command"),
         "system.schema_version"
         | "credential.exists"
@@ -359,6 +371,7 @@ fn supported_kind(
         | "research.workspace.get"
         | "integration.status"
         | "integration.workspace.get"
+        | "project_brain.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"
@@ -378,6 +391,8 @@ fn supported_kind(
         | "integration.workspace.register"
         | "integration.workspace.discard"
         | "integration.workspace.save_checkpoint"
+        | "project_brain.checker.register"
+        | "project_brain.checker.result"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,
@@ -755,6 +770,25 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        use tofu_db::account_patch::{AccountPatch, ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD};
+        let account_patch = if operation == ADMIN_USER_PATCH {
+            if !self.admin_user_patch {
+                return Ok(refusal("database_unsupported", "SQL Sidecar administrator account patch is unavailable"));
+            }
+            if command_id.is_none() {
+                return Ok(refusal("database_protocol_error", "Administrator account patch requires a command receipt"));
+            }
+            let patch: AccountPatch = match serde_json::from_value(Value::Object(payload.clone())) {
+                Ok(patch) => patch,
+                Err(_) => return Ok(refusal("database_protocol_error", "Invalid administrator account patch")),
+            };
+            if !patch.valid() || patch.sqlite_actor_owner() != Some(self.owner) {
+                return Ok(refusal("database_forbidden", "Administrator account patch escaped the configured SQLite scope"));
+            }
+            Some(patch)
+        } else {
+            None
+        };
         use tofu_db::account_read::{
             AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD, BILLING_SCOPE_FIELD,
             PAYMENT_LIST, REDEEM_CODE_LIST,
@@ -856,6 +890,8 @@ impl SessionTransport for SqlSession {
         }
         let streaming_chat_checkpoint = blocking_chat_checkpoint
             && payload.get("value").is_some_and(|record| record[blocking_chat::STREAM_RECORD_SCOPE] == true);
+        let free_agent_checkpoint = blocking_chat_checkpoint
+            && payload.get("value").is_some_and(|record| record[blocking_chat::FREE_AGENT_RECORD_SCOPE] == true);
         let streaming_chat_delta = operation == "event.append" && payload.contains_key(blocking_chat::DELTA_SCOPE);
         if streaming_chat_delta && !blocking_chat::delta(payload, self.owner) {
             return Ok(refusal("database_forbidden", "Invalid owner-scoped streaming completion delta"));
@@ -1182,7 +1218,7 @@ impl SessionTransport for SqlSession {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || assignment_publication {
+        } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
@@ -1236,7 +1272,11 @@ impl SessionTransport for SqlSession {
             chat_stop_kind
         } else if (streaming_chat_checkpoint || streaming_chat_delta) && self.chat_stream_checkpoint {
             Some("command")
-        } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && self.blocking_chat_completion {
+        } else if free_agent_checkpoint && self.free_agent_checkpoint {
+            Some("command")
+        } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && !free_agent_checkpoint
+            && self.blocking_chat_completion
+        {
             Some("command")
         } else if blocking_chat_replay || blocking_chat_event_read {
             Some("query")
@@ -1306,25 +1346,31 @@ impl SessionTransport for SqlSession {
                 "SQL Sidecar operation has no verified owner-scoped transport",
             ));
         }
-        if payload
-            .get("owner_user_id")
-            .is_some_and(|id| id.as_u64() != Some(self.owner))
-            || (!wallet && !account_selector_read
-                && payload
-                    .get("user_id")
-                    .is_some_and(|id| id.as_u64() != Some(self.owner)))
+        // This command already bound the credential owner to this connection.
+        // Its separately signed account selectors belong to the target.
+        let unscoped_owner = account_patch.is_none()
+            && (payload
+                .get("owner_user_id")
+                .is_some_and(|id| id.as_u64() != Some(self.owner))
+                || (!wallet && !account_selector_read
+                    && payload
+                        .get("user_id")
+                        .is_some_and(|id| id.as_u64() != Some(self.owner))));
+        if unscoped_owner
+            || (operation.starts_with("project_brain.")
+                && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet
                 && !payload
                     .get("user_id")
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || ((paper_library_write(operation) || paper_cache_read(operation))
+            || ((paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation))
                 && payload.get("user_id").and_then(Value::as_u64) != Some(self.owner))
             || (conversation_lifecycle_write(operation)
                 && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                     || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
-            || ((paper_library_read(operation) || paper_library_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
+            || ((paper_library_read(operation) || paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && automation_kind.is_none()
@@ -1418,7 +1464,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !conversation_watch && !wallet && !scoped_read
+        if !timer_watch && !conversation_watch && !wallet && !scoped_read && account_patch.is_none()
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1435,6 +1481,17 @@ impl SessionTransport for SqlSession {
                 Sha256::digest(id.as_bytes())
             )
         });
+        if let (Some(patch), Some(receipt)) = (account_patch, receipt.as_deref()) {
+            use hmac::{Hmac, Mac};
+            use sha2::Sha256;
+
+            let message = patch.sqlite_proof_message(receipt)
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes())
+                .map_err(|error| TransportError::Protocol(error.to_string()))?;
+            mac.update(&message);
+            body.insert(ADMIN_USER_PATCH_PROOF_FIELD.into(), Value::String(format!("{:x}", mac.finalize().into_bytes())));
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         // One contiguous write carries the length prefix and body together.
         let mut framed = vec![0; 4];

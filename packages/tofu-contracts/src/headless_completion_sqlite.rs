@@ -6,6 +6,8 @@ pub const CAPABILITY: &str = "ownerScopedBlockingChatCompletion";
 pub const EVENTS_CAPABILITY: &str = "ownerScopedBlockingChatEvents";
 pub const STREAM_CAPABILITY: &str = "ownerScopedStreamingChatCompletion";
 pub const STOP_CAPABILITY: &str = "ownerScopedStreamingChatStop";
+pub const FREE_AGENT_CAPABILITY: &str = "ownerScopedFreeBlockingAgent";
+pub const FREE_AGENT_RECORD_SCOPE: &str = "_nativeFreeBlockingAgent";
 pub const STOP_SCOPE: &str = "_nativeStreamingChatStop";
 pub const STREAM_RECORD_SCOPE: &str = "_nativeStreamingChatCompletion";
 pub const DELTA_SCOPE: &str = "_nativeStreamingChatDelta";
@@ -15,7 +17,15 @@ pub const REPLAY_SCOPE: &str = "_nativeBlockingChatReplay";
 pub const RECORD_SCOPE: &str = "_nativeBlockingChatCompletion";
 
 fn is_task_id(id: &str) -> bool {
-    id.strip_prefix("task_").is_some_and(|nonce| {
+    scoped_nonce(id.strip_prefix("task_"))
+}
+
+fn is_agent_id(id: &str) -> bool {
+    scoped_nonce(id.strip_prefix("agent_"))
+}
+
+fn scoped_nonce(value: Option<&str>) -> bool {
+    value.is_some_and(|nonce| {
         nonce.len() == 24
             && nonce
                 .bytes()
@@ -24,14 +34,17 @@ fn is_task_id(id: &str) -> bool {
 }
 
 fn task_id(payload: &Map<String, Value>) -> Option<&str> {
-    payload.get("key")?.as_str().filter(|id| is_task_id(id))
+    payload
+        .get("key")?
+        .as_str()
+        .filter(|id| is_task_id(id) || is_agent_id(id))
 }
 
 pub fn event_read(payload: &Map<String, Value>, page: bool) -> bool {
     payload
         .get("task_id")
         .and_then(Value::as_str)
-        .is_some_and(is_task_id)
+        .is_some_and(|id| is_task_id(id) || is_agent_id(id))
         && payload.keys().all(|key| {
             matches!(key.as_str(), "task_id" | "user_id" | EVENTS_SCOPE)
                 || (page && matches!(key.as_str(), "after_sequence" | "limit"))
@@ -49,6 +62,12 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
         return false;
     };
     let streaming = record[STREAM_RECORD_SCOPE] == true;
+    let free_agent = record[FREE_AGENT_RECORD_SCOPE] == true;
+    if (free_agent && (streaming || !is_agent_id(id)))
+        || (!free_agent && (!is_task_id(id) || record.get(FREE_AGENT_RECORD_SCOPE).is_some()))
+    {
+        return false;
+    }
     let phase = match (
         payload.get("expected_version").and_then(Value::as_u64),
         record["status"].as_str(),
@@ -76,6 +95,7 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
                     key.as_str(),
                     RECORD_SCOPE
                         | STREAM_RECORD_SCOPE
+                        | FREE_AGENT_RECORD_SCOPE
                         | "task_id"
                         | "user_id"
                         | "conv_id"

@@ -3,13 +3,15 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
-use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+use tofu_db::account_patch::ADMIN_USER_PATCH;
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageBackend, StorageV2Client};
 
 const OWNER: u64 = 2;
 const ACCOUNT: &str = "admin-user-fixture-owner";
 const NEIGHBOR: &str = "admin-user-fixture-neighbor";
 const ADMIN_TOKEN: &str = "tofu_live_admin_user_fixture_admin";
 const USER_TOKEN: &str = "tofu_live_admin_user_fixture_member";
+const NAMED_TENANT_ADMIN: &str = "tofu_live_admin_user_fixture_named_tenant";
 
 #[test]
 fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
@@ -23,6 +25,17 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
             "port":sidecar.authority.port,"token":TOKEN,"ownerId":OWNER,
         }),
     );
+    use tofu_db::account_patch::ADMIN_USER_PATCH_PROOF_FIELD;
+    {
+        let dispatched = sidecar.authority.seen.lock().unwrap();
+        assert!(!dispatched.iter().any(|(operation, _)| {
+            matches!(operation.as_str(), "tenant.user.set_role" | "tenant.user.set_status")
+        }));
+        let commands = dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH);
+        assert!(commands.count() >= 3);
+        assert!(dispatched.iter().filter(|(operation, _)| operation == ADMIN_USER_PATCH)
+            .all(|(_, payload)| payload[ADMIN_USER_PATCH_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64)));
+    }
     let client = tofu_front_host::storage_auth::open_storage_client(
         &root.join("storage-connection.json"),
         OWNER,
@@ -90,15 +103,16 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
         );
         assert_eq!(row["owner_user_id"], owner);
     }
-    for (id, token, scope) in [
-        ("admin-user-fixture-admin", ADMIN_TOKEN, "admin"),
-        ("admin-user-fixture-member", USER_TOKEN, "conversations"),
+    for (id, token, scope, tenant) in [
+        ("admin-user-fixture-admin", ADMIN_TOKEN, "admin", ""),
+        ("admin-user-fixture-member", USER_TOKEN, "conversations", ""),
+        ("admin-user-fixture-named-tenant", NAMED_TENANT_ADMIN, "admin", "named-fixture-tenant"),
     ] {
         command(
             "credential.create",
             json!({
                 "owner_user_id":OWNER,"credential_id":id,"account_user_id":ACCOUNT,
-                "tenant_id":"","name":id,"prefix":"tofu_live_","scopes":[scope],
+                "tenant_id":tenant,"name":id,"prefix":"tofu_live_","scopes":[scope],
                 "secret_hash":format!("{:x}", Sha256::digest(token)),
                 "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
             }),
@@ -108,6 +122,18 @@ fn seed(command: impl Fn(&str, Value, &str) -> Value) {
 }
 
 fn verify(root: PathBuf, connection: Value) {
+    let mut config = ClientConfig::new(
+        "127.0.0.1",
+        u16::try_from(connection["port"].as_u64().unwrap()).unwrap(),
+        TOKEN.as_bytes(),
+        OWNER,
+        connection["tenantId"].as_u64(),
+    );
+    if connection["backend"] == "sqlite" {
+        config.backend = StorageBackend::Sqlite;
+    }
+    let client = StorageV2Client::new(config).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
@@ -130,4 +156,104 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(other["data"].get("password_hash").is_none());
     let me = json_response(&get("/api/v4/users/me", Some(USER_TOKEN)), 200);
     assert_eq!(me["data"]["user"]["id"], ACCOUNT);
+
+    let patch = |token, body| {
+        request_with_body(server.address, "PATCH", &neighbor, Some(token), body)
+    };
+    let rejected = json_response(
+        &patch(ADMIN_TOKEN, r#"{"role":"admin","status":"invalid-fixture-status"}"#),
+        400,
+    );
+    assert_eq!(rejected["detail"], "Invalid status: 'invalid-fixture-status'");
+    assert_eq!(
+        json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200)["data"],
+        other["data"]
+    );
+
+    let valid = r#"{"role":"admin","status":"suspended"}"#;
+    let denied = json_response(&patch(USER_TOKEN, valid), 403);
+    assert_eq!(denied["detail"], "Missing required scope: admin");
+    assert_eq!(
+        json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200)["data"],
+        other["data"]
+    );
+
+    let denied = json_response(&patch(NAMED_TENANT_ADMIN, valid), 403);
+    assert_eq!(denied["code"], "permission_denied");
+    assert_eq!(
+        json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200)["data"],
+        other["data"]
+    );
+
+    let patched = json_response(&patch(ADMIN_TOKEN, valid), 200);
+    let stored = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
+    assert_eq!(patched["data"], stored["data"]);
+    assert_eq!(stored["data"]["role"], "admin");
+    assert_eq!(stored["data"]["status"], "suspended");
+
+    verify_authority_receipts(&client);
+    let final_account = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
+    assert_eq!(final_account["data"]["role"], "user");
+    assert_eq!(final_account["data"]["status"], "active");
+
+    let concurrent = |body| patch(ADMIN_TOKEN, body);
+    let ready = std::sync::Barrier::new(2);
+    thread::scope(|scope| {
+        let ready = &ready;
+        let role = scope.spawn(move || {
+            ready.wait();
+            concurrent(r#"{"role":"admin"}"#)
+        });
+        let status = scope.spawn(move || {
+            ready.wait();
+            concurrent(r#"{"status":"suspended"}"#)
+        });
+        json_response(&role.join().unwrap(), 200);
+        json_response(&status.join().unwrap(), 200);
+    });
+    let final_account = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
+    assert_eq!(final_account["data"]["role"], "admin");
+    assert_eq!(final_account["data"]["status"], "suspended");
+}
+
+fn verify_authority_receipts(client: &StorageV2Client) {
+    let write = |payload: &Value, id| client.command(ADMIN_USER_PATCH, payload.as_object(), Some(id), None);
+    let mut patch = json!({
+        "user_id":NEIGHBOR,
+        "owner_user_id":OWNER + 1,
+        "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-admin","tenant_id":""},
+        "role":"user",
+    });
+    let first = write(&patch, "admin-patch:set-role").unwrap();
+    assert_eq!(first["role"], "user");
+    assert_eq!(first["status"], "suspended");
+
+    let mut status = patch.clone();
+    status.as_object_mut().unwrap().remove("role");
+    status["status"] = json!("active");
+    let second = write(&status, "admin-patch:set-status").unwrap();
+    assert_eq!(second["role"], "user");
+    assert_eq!(second["status"], "active");
+    assert_eq!(write(&patch, "admin-patch:set-role").unwrap(), first);
+
+    patch["role"] = json!("admin");
+    assert_eq!(
+        write(&patch, "admin-patch:set-role").unwrap_err().code,
+        "database_conflict"
+    );
+    let mut invalid_status = patch.clone();
+    invalid_status["status"] = json!("not-a-status");
+    assert!(write(&invalid_status, "admin-patch:invalid-status").is_err());
+
+    let mut wrong_owner = patch.clone();
+    wrong_owner["owner_user_id"] = json!(OWNER);
+    assert_eq!(
+        write(&wrong_owner, "admin-patch:wrong-owner").unwrap_err().code,
+        "database_forbidden",
+    );
+    patch["actor"]["credential_id"] = json!("admin-user-fixture-member");
+    assert_eq!(
+        write(&patch, "admin-patch:member").unwrap_err().code,
+        "database_forbidden",
+    );
 }

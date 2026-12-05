@@ -1,13 +1,12 @@
 //! The timer authority accepts only one evaluation under the exact live Worker lease.
 
 use super::*;
-use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
 use tofu_storage_client::StorageV2Client;
 
 fn open_fixture(root: &Path, connection: Value) -> Arc<StorageV2Client> {
     let connection_path = root.join("evaluation-storage.json");
     std::fs::write(&connection_path, connection.to_string()).unwrap();
-    Arc::new(tofu_front_host::storage_auth::open_storage_client(&connection_path, 1).unwrap())
+    tofu_front_host::storage_auth::open_storage_client(&connection_path, 1).unwrap()
 }
 
 fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str)) {
@@ -43,7 +42,7 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
         json!({"timer_id":"inactive","user_id":1,"now":now}),
         "cancel-evaluation",
     );
-    let job_id = evaluation_job_id(1, timer, 0);
+    let job_id = "timer-poll:1:0:evaluation";
     let call = |op, request: Value, id| storage.command(op, request.as_object(), Some(id), None);
     let update = |timer: &str, owner, count, worker: &str, fence| {
         json!({
@@ -54,7 +53,7 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
     call(
         "worker_job.enqueue",
         json!({
-            "task_id":job_id,"task_kind":EVALUATION_JOB_KIND,"user_id":1,"now_ms":now_ms,
+            "task_id":job_id,"task_kind":"timer-poll","user_id":1,"now_ms":now_ms,
             "idempotency_key":job_id,"payload":{"timerId":timer,"pollCount":0},
         }),
         "evaluation-job",
@@ -68,7 +67,7 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
     .is_err());
 
     let lease = call("worker_job.claim_next", json!({
-        "user_id":1,"worker_id":"evaluation-worker","now_ms":now_ms,"task_kinds":[EVALUATION_JOB_KIND],
+            "user_id":1,"worker_id":"evaluation-worker","now_ms":now_ms,"task_kinds":["timer-poll"],
     }), "evaluation-lease").unwrap();
     assert_eq!(lease["taskId"], job_id);
     let fence = lease["fencingToken"].as_u64().unwrap();

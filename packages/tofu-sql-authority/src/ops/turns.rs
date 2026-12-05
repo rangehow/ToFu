@@ -12,6 +12,7 @@ mod automation;
 mod background;
 mod branch;
 mod context;
+pub(crate) mod coordinator_report;
 mod core;
 mod dispatch;
 mod events;
@@ -48,6 +49,11 @@ pub(crate) fn append_settled_with_change(
 const HEADER_PAGE_ROWS: i64 = 1000;
 
 pub fn register(registry: &mut Registry) {
+    add(
+        registry,
+        tofu_contracts::coordinator_report::PUBLISH_OPERATION,
+        OperationSpec::command(true, coordinator_report::publish),
+    );
     add(registry, "turn.create_pair", OperationSpec::command(false, write::turn_create_pair).with_after(capture));
     add(registry, "turn.queue.activate", OperationSpec::command(false, write::turn_queue_activate).with_after(capture));
     add(registry, "turn.queue.cancel", OperationSpec::command(false, write::turn_queue_cancel).with_after(capture));

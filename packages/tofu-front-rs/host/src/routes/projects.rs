@@ -1529,6 +1529,22 @@ pub(crate) async fn coordinator_conversation_id(
         .then_some(binding.conversation_id)
 }
 
+pub(super) async fn coordinator_turn_scope(
+    routes: &NativeRoutes,
+    owner: i64,
+    project_path: &str,
+    conversation_id: &str,
+) -> Result<Option<Value>, ProjectRouteError> {
+    let binding = read_coordination_binding(routes, owner, project_path).await?;
+    Ok((binding.availability == "available" && binding.conversation_id == conversation_id)
+        .then(|| json!({
+            "owner": owner,
+            "projectPath": binding.project_path,
+            "coordinatorId": binding.conversation_id,
+            "bindingRevision": binding.revision,
+        })))
+}
+
 async fn read_coordination_binding(
     routes: &NativeRoutes,
     owner: i64,

@@ -5577,6 +5577,22 @@ pub(crate) fn create_pair(
         return encode_response(&result);
     }
 
+    if let Some(scope) = request.config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE) {
+        let scope: tofu_contracts::coordinator_report::ReportScope =
+            serde_json::from_value(scope.clone())
+                .map_err(|_| invalid_input("Invalid Coordinator Turn scope"))?;
+        if scope.owner != transaction.owner_user_id()
+            || scope.coordinator_id != request.conversation_id
+            || request.lane_id != "main"
+            || request.input_actor != "human"
+            || request.output_actor != "assistant"
+            || request.dispatch_principal.is_none()
+            || request.require_new_conversation
+        {
+            return Err(invalid_input("Coordinator scope requires an attended reply in its current conversation"));
+        }
+        crate::coordinator_report_publication::require_scope(database, transaction, &scope)?;
+    }
     if pending_stop_matches(
         database, transaction, &request.conversation_id,
         request.config.get("_dispatchRequestStartedAtMs"), request.created_at_ms,

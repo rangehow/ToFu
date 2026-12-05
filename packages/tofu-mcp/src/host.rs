@@ -791,13 +791,13 @@ impl Host {
             }
             #[cfg(all(feature = "native-network", target_os = "linux"))]
             "native_skill_archive" => {
-                let (_, settings) = self.saved_settings_owner(params)?;
+                let (owner, settings) = self.saved_settings_owner(params)?;
                 let data_root = settings.ancestors().nth(3)
                     .ok_or_else(|| CallError::Invalid("Missing owned skill archive data directory".into()))?;
                 let network = crate::network::NetworkClient::exact(self.binding.clone(), Some("global".into()));
                 let cancel = CancellationToken::new();
                 self.calls.lock().unwrap_or_else(|error| error.into_inner()).insert(id.into(), cancel.clone());
-                let result = crate::network::skill_archive::download(&network, data_root, params, &cancel).await;
+                let result = crate::network::skill_archive::download(&network, data_root, owner, params, &cancel).await;
                 self.calls.lock().unwrap_or_else(|error| error.into_inner()).remove(id);
                 result
             }

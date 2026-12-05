@@ -33,6 +33,22 @@ fn identity_contract() -> &'static IdentityContract {
 }
 
 pub(super) use tofu_contracts::conversation_dispatch::{meaningful, protected};
+use crate::routes::projects::{coordinator_turn_scope, project_error_response};
+use tofu_contracts::coordinator_report::ATTEMPT_SCOPE as COORDINATOR_REPORT_SCOPE;
+
+fn coordinator_workspace_matches(settings: &Map<String, Value>, project: &str, stored: bool) -> bool {
+    let mut other = settings.clone();
+    let selected = other.remove("projectPath");
+    let roots = other.remove("projectPaths");
+    let read_only = other.remove("readOnlyPaths");
+    if stored {
+        other.remove("_coordinatorProvision");
+    }
+    !protected("", &other)
+        && selected.as_ref().filter(|value| meaningful(value)).is_none_or(|path| path == project)
+        && roots.as_ref().filter(|value| meaningful(value)).is_none_or(|roots| roots == &json!([project]))
+        && read_only.as_ref().is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
+}
 
 struct TextInput<'a> {
     text: &'a str,
@@ -429,9 +445,7 @@ pub(super) async fn submit(
     let raw_settings = requested_defaults
         .and_then(|defaults| defaults.get("settings"))
         .and_then(Value::as_object);
-    if protected(conversation_id, config)
-        || raw_settings.is_some_and(|settings| protected(conversation_id, settings))
-        || config.get("autoTranslate") == Some(&Value::Bool(true))
+    if config.get("autoTranslate") == Some(&Value::Bool(true))
             && text.chars().any(
                 |character| matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'),
             )
@@ -467,11 +481,42 @@ pub(super) async fn submit(
         .and_then(|doc| doc.get("settings"))
         .or_else(|| metadata.and_then(|meta| meta.get("settings")))
         .and_then(Value::as_object);
-    if stored_settings.is_some_and(|settings| protected(conversation_id, settings))
-        || metadata.is_some_and(|meta| protected(conversation_id, meta))
+    let protected_selection = protected(conversation_id, config)
+        || raw_settings.is_some_and(|settings| protected(conversation_id, settings))
+        || stored_settings.is_some_and(|settings| protected(conversation_id, settings))
+        || metadata.is_some_and(|meta| protected(conversation_id, meta));
+    let coordinator = if protected_selection
+        && principal.has_scope("conversations")
+        && !conversation_id.starts_with("worker-")
+        && parsed.get("laneId").is_none_or(|lane| lane == "main")
     {
+        let Some(project) = stored_settings
+            .and_then(|settings| settings.get("projectPath"))
+            .and_then(Value::as_str)
+            .filter(|project| !project.is_empty())
+        else {
+            return unsupported("This conversation requires its declared execution owner");
+        };
+        match coordinator_turn_scope(routes, owner, project, conversation_id).await {
+            Ok(Some(scope)) => {
+                let canonical = scope["projectPath"].as_str().expect("binding project path");
+                if !coordinator_workspace_matches(config, canonical, false)
+                    || raw_settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, false))
+                    || stored_settings.is_some_and(|settings| !coordinator_workspace_matches(settings, canonical, true))
+                    || metadata.is_some_and(|meta| !coordinator_workspace_matches(meta, canonical, true))
+                {
+                    return v4_forbidden(method, "Coordinator request exceeds its bound project scope", path, request_id);
+                }
+                Some(scope)
+            }
+            Ok(None) => return unsupported("This conversation requires its declared execution owner"),
+            Err(error) => return project_error_response(method, path, request_id, error),
+        }
+    } else if protected_selection {
         return unsupported("This conversation requires its declared execution owner");
-    }
+    } else {
+        None
+    };
     let expected_revision = metadata
         .and_then(|meta| meta.get("rev"))
         .and_then(Value::as_u64);
@@ -543,6 +588,9 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    if let Some(scope) = coordinator {
+        config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
+    }
     let mut input_projection = json!({
         "role":"user","content":text,"timestamp":request_started_at_ms,"_msgId":command,
     });

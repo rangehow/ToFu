@@ -366,6 +366,22 @@ pub(super) fn create_pair(session: &Session<'_>, payload: &Payload) -> OpResult<
         }
         return Ok(Value::Object(result));
     }
+    if let Some(scope) = get(payload, "config").get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE) {
+        let scope: tofu_contracts::coordinator_report::ReportScope =
+            serde_json::from_value(scope.clone())
+                .map_err(|_| crate::error::StorageError::protocol("Invalid Coordinator Turn scope"))?;
+        if scope.owner != user_id as u64
+            || scope.coordinator_id != conv_id
+            || lane_id != "main"
+            || input_actor != "human"
+            || output_actor != "assistant"
+            || dispatch_principal.is_none()
+            || get(payload, "require_new_conversation") == true
+        {
+            return fail("database_protocol_error", "Coordinator scope requires an attended reply in its current conversation");
+        }
+        super::coordinator_report::require_scope(session, &scope)?;
+    }
     if pending_stop_matches(
         session, user_id, &conv_id,
         get(payload, "config").get("_dispatchRequestStartedAtMs"), now_ms(),

@@ -1454,6 +1454,7 @@ struct ServeContext {
     research_harvest_available: bool,
     native_swarm: bool,
     automation_execution: bool,
+    coordinator_report_available: bool,
     device_wait_available: bool,
     device_wait_selector_available: bool,
     worker_id: String,
@@ -1471,6 +1472,8 @@ struct ServeContext {
     pyhost: Option<Arc<PyHostClient>>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
     scratch: Option<ScratchBinding>,
+    #[cfg(target_os = "linux")]
+    skill_transfer_scratch: std::sync::OnceLock<Result<ScratchRoot, String>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -1732,6 +1735,14 @@ fn load_initial_messages(
         }
         let parent = read_turn_record(client, owner_user_id, conversation_id, &parent_id)
             .map_err(|err| format!("failed reading parent turn {parent_id}: {}", err.message))?;
+        cursor = parent
+            .get("parentTurnId")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if tofu_contracts::coordinator_report::is_report_turn(&parent) {
+            continue;
+        }
         let actor = parent.get("actor").and_then(Value::as_str).unwrap_or("");
         let projection = parent["projection"].as_object();
         let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
@@ -1825,11 +1836,6 @@ fn load_initial_messages(
             message.videos = videos;
             chain.push(message);
         }
-        cursor = parent
-            .get("parentTurnId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
     }
     chain.reverse();
     let mut messages = Vec::new();
@@ -2812,8 +2818,28 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = !restricted_project
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
+    let coordinator_report = if ctx.coordinator_report_available
+        && conversation_input_allowed
+        && !attended_checkpoint
+    {
+        attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE)
+            .and_then(|scope| serde_json::from_value::<tofu_contracts::coordinator_report::ReportScope>(scope.clone()).ok())
+            .filter(|scope| scope.owner == ctx.owner_user_id && scope.coordinator_id == conversation_id)
+            .map(|scope| super::tools::coordinator_report::Binding {
+                scope,
+                turn_id: turn_id.to_owned(),
+                attempt_id: attempt_id.to_owned(),
+                worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                    worker_id: claim.worker_id.clone(),
+                    fencing_token: claim.fencing_token,
+                },
+            })
+    } else {
+        None
+    };
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
+        builtins.insert(super::tools::coordinator_report::NAME.to_owned());
         builtins.insert("produce_research".to_owned());
         builtins.insert(swarm_native::TOOL.to_owned());
         builtins.insert(super::tools::swarm_archive::NAME.to_owned());
@@ -2835,6 +2861,15 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     json!({"code": "client_tools_invalid", "detail": detail}));
                 return;
             }
+        }
+    }
+
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != super::tools::coordinator_report::NAME);
+    }
+    if coordinator_report.is_some() {
+        if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
+            specs.push(super::tools::coordinator_report::specification().clone());
         }
     }
 
@@ -3166,6 +3201,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     }
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
+    }
+    if let Some(binding) = coordinator_report {
+        tools = tools.with_coordinator_report(binding);
     }
     if device_wait_allowed {
         tools = tools.with_device_wait(super::tools::device_wait::Binding {
@@ -4152,6 +4190,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         research_harvest_available,
         native_swarm,
         automation_execution,
+        coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
         device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
@@ -4180,6 +4219,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 )))
             }
         },
+        #[cfg(target_os = "linux")]
+        skill_transfer_scratch: std::sync::OnceLock::new(),
         shutdown: Arc::clone(&shutdown),
     });
 

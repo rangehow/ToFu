@@ -1,6 +1,7 @@
 //! Authenticated answer to the current ask_human gate. The resident owns its write and wake.
 use tofu_conversation_sync::command_policy::validate_create_attempt_request;
 use tofu_contracts::coordinator_report;
+use tofu_contracts::live_guidance::managed_source;
 
 use super::turn_submit::{attended_tenant, AdmissionError};
 use super::*;
@@ -168,14 +169,26 @@ pub(super) async fn answer(
     };
     if tenant.is_none() {
         let private_config = attempt.as_object_mut().and_then(|attempt| attempt.remove("config"));
-        let Some(scope) = private_config.as_ref()
-            .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
-            .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
-        else {
+        let Some(config) = private_config.as_ref().and_then(Value::as_object) else {
             return unavailable();
         };
-        if u64::try_from(owner).ok() != Some(scope.owner) || scope.coordinator_id != conversation_id {
-            return missing();
+        let Ok(owner_id) = u64::try_from(owner) else { return missing() };
+        if let Some(saved) = config.get(coordinator_report::ATTEMPT_SCOPE) {
+            let scope = serde_json::from_value::<coordinator_report::ReportScope>(saved.clone()).ok();
+            if !scope.is_some_and(|scope| scope.owner == owner_id && scope.coordinator_id == conversation_id) {
+                return missing();
+            }
+        } else {
+            #[cfg(unix)]
+            if !managed_source(config, owner_id, conversation_id)
+                || super::turn_submit::verify_managed_owner_workspace(
+                    routes, principal, config, owner_id, conversation_id,
+                ).is_none()
+            {
+                return unavailable();
+            }
+            #[cfg(not(unix))]
+            return unavailable();
         }
     }
 

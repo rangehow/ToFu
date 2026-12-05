@@ -2845,6 +2845,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = !restricted_project
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
+    let managed_owner_guidance = conversation_input_allowed
+        && ctx.client.backend() == StorageBackend::Sqlite
+        && tofu_contracts::live_guidance::managed_source(&attempt_config, ctx.owner_user_id, conversation_id)
+        && super::tools::response_documents::verified_attended_workspace(
+            &ctx.data_root, ctx.owner_user_id, conversation_id, &ctx.client, &attempt_config,
+        ).is_some();
     let mut coordinator_report = if ctx.coordinator_report_available
         && conversation_input_allowed
         && !attended_checkpoint
@@ -3265,7 +3271,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         tools = tools.with_command_stdin().with_owner_command_background(
             &attempt_config, &ctx.data_root, attempt_id, Arc::clone(&ctx.shutdown),
         )
-            .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id);
+            .with_conversation_human_gates(Arc::clone(&ctx.human_gates), turn_id, managed_owner_guidance);
     }
     let no_tools = project_consultation::NoTools;
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {

@@ -38,54 +38,50 @@ impl PublicationRoot {
         config: &Map<String, Value>,
         created_at_ms: Option<u64>,
     ) -> Option<Self> {
-        static IDENTITY: OnceLock<IdentityContract> = OnceLock::new();
-        let contract = IDENTITY.get_or_init(|| {
-            IdentityContract::from_value(
-                &serde_json::from_str(include_str!(
-                    "../../../../../contracts/conversation_execution_identity_v1.json"
-                ))
-                .expect("execution identity JSON"),
-            )
-            .expect("execution identity contract")
-        });
-        if owner != client.owner_id()
-            || config.get("chatMode").and_then(Value::as_str) != Some("chat")
-            || !config.contains_key(&contract.config_key)
-            || !ProductionToolPort::permits_resource_execution(config)
-        {
+        if config.get("chatMode").and_then(Value::as_str) != Some("chat")
+            || !ProductionToolPort::permits_resource_execution(config) {
             return None;
         }
-        let owner = i64::try_from(owner).ok()?;
-        let principal = validate_restore_execution_identity(contract, config, owner).ok()?;
-        if principal["kind"] != "user" {
-            return None;
-        }
-        let tenant = match client.backend() {
-            StorageBackend::Sqlite => None,
-            StorageBackend::TofuDb | StorageBackend::Postgres => {
-                Some(client.tenant_id()?.to_string())
-            }
-        };
-        if principal["tenant_id"].as_str() != tenant.as_deref() {
-            return None;
-        }
-        let tenant_key = format!(
-            "{:x}",
-            Sha256::digest(tenant.as_deref().unwrap_or_default())
-        );
-        let runtime_base = root
-            .canonicalize()
-            .ok()?
-            .join("conversation-tenants")
-            .join(tenant_key);
-        let path =
-            verify_workspace_binding(config, runtime_base.to_str()?, conversation, owner, false)
-                .ok()?;
         Some(Self {
-            path: PathBuf::from(path),
+            path: verified_attended_workspace(root, owner, conversation, client, config)?,
             created_at_ms: created_at_ms.filter(|ms| *ms > 0)?,
         })
     }
+}
+
+pub(in crate::engine) fn verified_attended_workspace(
+    root: &Path,
+    owner: u64,
+    conversation: &str,
+    client: &StorageV2Client,
+    config: &Map<String, Value>,
+) -> Option<PathBuf> {
+    static IDENTITY: OnceLock<IdentityContract> = OnceLock::new();
+    let contract = IDENTITY.get_or_init(|| {
+        IdentityContract::from_value(
+            &serde_json::from_str(include_str!(
+                "../../../../../contracts/conversation_execution_identity_v1.json"
+            )).expect("execution identity JSON"),
+        ).expect("execution identity contract")
+    });
+    if owner != client.owner_id() || !config.contains_key(&contract.config_key) {
+        return None;
+    }
+    let owner = i64::try_from(owner).ok()?;
+    let principal = validate_restore_execution_identity(contract, config, owner).ok()?;
+    let tenant = match client.backend() {
+        StorageBackend::Sqlite => None,
+        StorageBackend::TofuDb | StorageBackend::Postgres => Some(client.tenant_id()?.to_string()),
+    };
+    if principal["kind"] != "user" || principal["tenant_id"].as_str() != tenant.as_deref() {
+        return None;
+    }
+    let tenant_key = format!("{:x}", Sha256::digest(tenant.as_deref().unwrap_or_default()));
+    let runtime_base = root.canonicalize().ok()?
+        .join("conversation-tenants")
+        .join(tenant_key);
+    verify_workspace_binding(config, runtime_base.to_str()?, conversation, owner, false)
+        .ok().map(PathBuf::from)
 }
 
 pub(in crate::engine) fn specification() -> Value {

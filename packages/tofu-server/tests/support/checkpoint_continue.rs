@@ -945,13 +945,11 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             }),None).unwrap();
             assert!(response.is_null());
         }
-        if coordinator || !sqlite {
-            let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
-                "response":"stale worker frame","liveCommand":{"target":{"tenantId":tenant,"conversationId":conversation,
-                    "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
-            }),None).unwrap_err();
-            assert_eq!(stale.code, "turn_projection_stale");
-        }
+        let stale = CommandControlClient::call(&endpoint, "guidance_answer", &guidance_id, 1, json!({
+            "response":"stale worker frame","liveCommand":{"target":{"tenantId":tenant,"conversationId":conversation,
+                "turnId":turn_id,"attemptId":attempt_id},"commandId":"stale-frame","expectedProjectionRevision":revision - 1},
+        }),None).unwrap_err();
+        assert_eq!(stale.code, "turn_projection_stale");
         let mut request = json!({"commandId":command_id,"operation":"answer_guidance","config":{},
             "guidanceId":guidance_id,"humanResponse":" Keep my exact answer ","expectedProjectionRevision":revision});
         let mut wrong_question = request.clone();

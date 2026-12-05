@@ -88,9 +88,11 @@ impl ProductionToolPort {
         mut self,
         gates: Arc<PendingHumanGateRegistry>,
         turn_id: impl Into<String>,
+        managed_owner_guidance: bool,
     ) -> Self {
         self.human_gates = Some(gates);
         self.guidance_turn_id = Some(turn_id.into());
+        self.managed_owner_guidance = managed_owner_guidance;
         self
     }
 
@@ -161,7 +163,7 @@ impl ProductionToolPort {
         let tenant_id = client.tenant_id();
         let target = self.task_id.strip_prefix("conversation-attempt:")
             .filter(|_| tenant_id.is_some() || (client.backend() == StorageBackend::Sqlite
-                && self.coordinator_report.is_some()))
+                && (self.coordinator_report.is_some() || self.managed_owner_guidance)))
             .map(|attempt| LiveGuidanceTarget {
                 tenant_id, conversation_id: conversation.clone(), turn_id: turn.clone(),
                 attempt_id: attempt.to_owned(),

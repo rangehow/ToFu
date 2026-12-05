@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 mod client_task;
 mod direct_chat_billing;
 pub(crate) mod task_journal;
-use task_journal::{SqliteChatMode, TaskJournal};
+use task_journal::{TaskJournalMode, TaskJournal};
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
@@ -385,11 +385,11 @@ async fn persist_task_upsert(
     model: &str,
     messages: &[Value],
     provider_id: Option<&str>,
-    sqlite_chat_mode: Option<SqliteChatMode>,
+    journal_mode: Option<TaskJournalMode>,
 ) -> Result<TaskJournal, RouteStorageError> {
     let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
-    if let Some(mode) = sqlite_chat_mode {
-        journal.scope_sqlite_completion(mode);
+    if let Some(mode) = journal_mode {
+        journal.configure_headless(mode);
     }
     let mut details = json!({"model": model});
     if let Some(provider_id) = provider_id {
@@ -725,12 +725,12 @@ async fn handle_chat_completions(
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let completion_id = format!("chatcmpl-{task_id}");
-    let sqlite_chat_mode = if conv_id.as_deref().is_none_or(str::is_empty)
+    let journal_mode = if conv_id.as_deref().is_none_or(str::is_empty)
         && routes.route_store().bound_sqlite_owner().is_some()
     {
         match (stream, target.protocol.as_str()) {
-            (false, _) => Some(SqliteChatMode::Blocking),
-            (true, "openai") => Some(SqliteChatMode::Streaming),
+            (false, _) => Some(TaskJournalMode::Blocking),
+            (true, "openai") => Some(TaskJournalMode::Streaming),
             _ => None,
         }
     } else {
@@ -739,7 +739,7 @@ async fn handle_chat_completions(
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
         Some(&target.provider_id),
-        sqlite_chat_mode,
+        journal_mode,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1087,28 +1087,40 @@ async fn handle_agent_run(
     let preferred_provider = obj.get("routing").and_then(|routing| routing["preferred_provider_id"].as_str())
         .or(preferred_provider);
     let tenant = tenant_id_str(Some(ctx));
-    let sqlite_client_tools = client_tools.is_some() && routes.route_store().bound_sqlite_owner().is_some();
-    let prefix = if sqlite_client_tools {
+    let store = routes.route_store();
+    let sqlite_client_tools = client_tools.is_some() && store.bound_sqlite_owner().is_some();
+    let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
+        obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
+    });
+    let tofudb_tenant = if client_tools.is_some() && direct_chat_billing::has_wallet(ctx)
+        && super::billing::billing_enabled(&routes.data_dir())
+    {
+        store.bound_tofudb_tenant()
+    } else { None };
+    let scoped_client_tools = sqlite_client_tools || tofudb_tenant.is_some();
+    let prefix = if scoped_client_tools {
         tofu_contracts::headless_client_sqlite::TASK_PREFIX
     } else {
         "agent_"
     };
     let mut task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
     if let Some(tools) = client_tools {
-        let target = if sqlite_client_tools {
-            let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
-                obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
-            });
+        let target = if scoped_client_tools {
             if !tenant.is_empty() || conversation_bound {
+                let detail = if sqlite_client_tools {
+                    "SQLite client tools require a standalone owner request."
+                } else {
+                    "Wallet-backed client tools require a standalone request under the configured owner."
+                };
                 return super::v4_problem_with_code(
                     method, StatusCode::UNPROCESSABLE_ENTITY, "database_unsupported",
-                    "SQLite client tools require a standalone owner request.", path, request_id,
+                    detail, path, request_id,
                 );
             }
             let mut birth_nonce = None;
             let mut replay_digest = None;
             if headers.contains_key("idempotency-key") {
-                match direct_chat_billing::sqlite_headless_birth(owner_id, ctx, headers) {
+                match direct_chat_billing::scoped_headless_birth(owner_id, ctx, headers, tofudb_tenant) {
                     Ok((id, nonce)) => {
                         task_id = id;
                         birth_nonce = Some(nonce);
@@ -1125,13 +1137,18 @@ async fn handle_agent_run(
             }
             let selection = match structured_chat_selection(&obj) {
                 Ok(Some(selection)) => selection,
-                Ok(None) => return v4_bad_request(method, "SQLite client tools require a structured model selection.", path, request_id),
+                Ok(None) => return v4_bad_request(method, "Scoped client tools require a structured model selection.", path, request_id),
                 Err(detail) => return v4_bad_request(method, detail, path, request_id),
             };
-            let target = match super::http_client::resolve_owner_direct_chat_target(
-                routes, owner_id, &tenant, None, None, Some(&selection), direct_chat_billing::has_wallet(ctx),
+            let target = match super::http_client::resolve_owner_headless_chat_target(
+                routes, owner_id, &tenant, &selection, direct_chat_billing::has_wallet(ctx), tofudb_tenant.is_some(),
             ).await {
                 Ok(target) => target,
+                Err(detail) if tofudb_tenant.is_some() => return v4_problem_with_code(
+                    method, StatusCode::SERVICE_UNAVAILABLE, "headless_wallet_route_unavailable",
+                    &format!("{detail} Standalone wallet requests need an explicit zero-price deployment or a priced OpenAI Chat deployment on a local identity."),
+                    path, request_id,
+                ),
                 Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),
             };
             let billing = if let Some(offer) = &target.paid_chat {
@@ -1139,12 +1156,12 @@ async fn handle_agent_run(
                 if output == 0 {
                     return v4_bad_request(method, "max_tokens must be positive.", path, request_id);
                 }
-                let Some(paid) = direct_chat_billing::paid_headless_route(routes, ctx, owner_id, &target, offer, output) else {
+                let Some(paid) = direct_chat_billing::paid_headless_route(routes, ctx, owner_id, &target, offer, output, tofudb_tenant) else {
                     return v4_service_unavailable(method, "The native wallet owner cannot admit this request.", path, request_id);
                 };
                 Some(Box::new(paid))
             } else { None };
-            client_task::Provider::SqliteClientTools { target, billing, birth_nonce, replay_digest }
+            client_task::Provider::ScopedClientTools { target, billing, birth_nonce, replay_digest, tofudb_tenant }
         } else {
             match obj.get("model").and_then(Value::as_object) {
                 Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
@@ -1204,7 +1221,7 @@ async fn handle_agent_run(
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
         (free_standalone_agent && routes.route_store().bound_sqlite_owner().is_some())
-            .then_some(SqliteChatMode::FreeAgent),
+            .then_some(TaskJournalMode::FreeAgent),
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

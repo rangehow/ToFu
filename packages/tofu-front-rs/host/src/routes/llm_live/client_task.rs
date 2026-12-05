@@ -68,11 +68,12 @@ async fn task_response(
 
 pub(super) enum Provider<'a> {
     Direct(ResolvedProviderTarget),
-    SqliteClientTools {
+    ScopedClientTools {
         target: ResolvedProviderTarget,
         billing: Option<Box<PaidRoute>>,
         birth_nonce: Option<String>,
         replay_digest: Option<String>,
+        tofudb_tenant: Option<u64>,
     },
     OwnerRoute { model: &'a str, selection: Value },
 }
@@ -149,7 +150,7 @@ pub(super) async fn start(
         messages.insert(0, json!({"role": "system", "content": system}));
     }
     let (model, provider_id, mut provider, route) = match &target {
-        Provider::Direct(target) | Provider::SqliteClientTools { target, .. } => (
+        Provider::Direct(target) | Provider::ScopedClientTools { target, .. } => (
             target.model_id.as_str(),
             Some(target.provider_id.as_str()),
             json!({
@@ -166,8 +167,10 @@ pub(super) async fn start(
         ),
     };
     let (mode, paid_route, replay_digest) = match &target {
-        Provider::SqliteClientTools { billing, birth_nonce, replay_digest, .. } => (
-            Some(SqliteChatMode::ClientTools { birth_nonce: birth_nonce.clone(), replay_digest: replay_digest.clone() }),
+        Provider::ScopedClientTools { billing, birth_nonce, replay_digest, tofudb_tenant, .. } => (
+            Some(TaskJournalMode::ClientTools {
+                birth_nonce: birth_nonce.clone(), replay_digest: replay_digest.clone(), tofudb_tenant: *tofudb_tenant,
+            }),
             billing.as_deref(), replay_digest.as_deref(),
         ),
         _ => (None, None, None),

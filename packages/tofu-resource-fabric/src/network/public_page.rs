@@ -315,6 +315,14 @@ pub struct PeerPageRequest {
     pub url: String,
 }
 
+/// A serving node can authorize trying another route only after DNS or TCP
+/// connection failure. A received HTTP response always settles placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "failure", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WebRouteFailure {
+    ConnectionUnavailable,
+}
+
 /// The paired node returns only fields needed to extract a page. The relay
 /// never forwards browser cookies, authentication headers, or request bodies.
 #[derive(Debug, Clone, Serialize, Deserialize)]

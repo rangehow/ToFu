@@ -207,18 +207,23 @@ page, every new path on the site requires a separate approval.
 
 **Decision.** On Linux Home, `web_fetch` and `fetch_url` try the ordinary
 connection first. After a DNS or TCP connection failure, Resource Fabric
-selects one eligible paired node. Its grant, current credential, egress
+selects an eligible paired node. Its grant, current credential, egress
 ceiling, live connection, and matching reachability evidence must support the
 request. The node also checks its current local declaration before reading
-the page with its existing outbound route.
+the page with its existing outbound route. A serving node reporting a DNS or
+TCP connection failure lets Home select another currently authorized node
+for the same URL. Home attempts each provider at most once per read. Older
+nodes return a generic failure, which ends placement.
 
 Public reads use credential-free HTTP(S) GET requests. Eligible URLs contain
 no query, fragment, or credentials. A page share covers one canonical URL.
 A site share covers an HTTP origin defined by scheme, host, and effective
 port. Its root probe has a distinct target identity from a page probe at the
 same URL. A recorded denial for a requested page still applies to a site
-route for that page. A received HTTP response ends route selection. A
-redirect is admitted and authorized independently at its new destination.
+route for that page. A received HTTP response ends route selection. For
+streaming reads, Home commits to the provider on the first stream bytes and
+requires the existing completion receipt. A redirect is admitted and
+authorized independently at its new destination.
 
 On the paired node, use `tofu node config share-site <URL>` or
 `tofu node config share-page <URL>` to advertise the scope. The node probes
@@ -249,6 +254,12 @@ The Home accepts the request only from the active pairing's credential.
 The placement check uses the requesting node as consumer and applies current
 reachability denials and the owner grant. The serving node performs one
 outbound request using its own network policy. This completes the single hop.
+
+**Alternatives considered.** Keeping the first provider for every failure
+leaves other approved exits unused when a probe becomes stale. Racing or
+replaying complete requests can send duplicate reads and switch away from a
+site's response. A typed connection failure keeps retries before the HTTP
+response and the first bytes of a stream.
 
 The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or

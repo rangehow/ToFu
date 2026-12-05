@@ -68,7 +68,8 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     let mut attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
     let mut unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
     let mut borrower = make_principal(1, "borrower-key", &["agents:bridge"], false);
-    for principal in [&mut admin, &mut attached, &mut unrelated, &mut borrower] {
+    let mut standby = make_principal(1, "standby-key", &["agents:bridge"], false);
+    for principal in [&mut admin, &mut attached, &mut unrelated, &mut borrower, &mut standby] {
         principal.tenant_id = None;
     }
     let now = SystemTime::now()
@@ -305,6 +306,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
                 tokens: HashMap::from([
                     ("wire-token".into(), borrower.clone()),
                     ("wire-provider".into(), attached.clone()),
+                    ("wire-standby".into(), standby.clone()),
                 ]),
             }),
             AuthMode::MultiUser,
@@ -390,6 +392,85 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
                 assert!(remaining.unwrap().is_err());
             }
         }
+
+        // Both live nodes have previously proved reachability. Select the
+        // next eligible provider only after a connection failure receipt.
+        let standby_record = ("desktop.node.v1".into(), "1:gpu-02".into());
+        {
+            let mut records = store.records.lock().unwrap();
+            records.insert(standby_record.clone(), (json!({
+                "version":1,"owner":1,"nodeId":"gpu-02","state":"active",
+                "credentialId":"standby-key","name":"Standby"
+            }), 1));
+            let (policy, _) = records.get_mut(&("desktop.device_policy.v1".into(), "1".into())).unwrap();
+            policy["ceilings"]["gpu-02"] = policy["ceilings"]["gpu-01"].clone();
+        }
+        let mut standby_agent = manifest_update.clone();
+        standby_agent["agent_id"] = json!("gpu-02");
+        standby_agent["protocol_features"][STREAM_FEATURE] = json!(1);
+        standby_agent["manifest"]["node"]["id"] = json!("gpu-02");
+        standby_agent["manifest"]["node"]["boot_id"] = json!("standby-boot");
+        standby_agent["manifest"]["network"]["reachability"][0]["source_node_id"] = json!("gpu-02");
+        let first_poll = poll(&standby, standby_agent.clone(), json!([])).await;
+        assert_eq!(first_poll["manifest_resync_required"], false, "{first_poll}");
+        standby_agent.as_object_mut().unwrap().remove("manifest");
+        confirm_change(share_operation).await;
+        let standby_command = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let batch = poll(&standby, standby_agent.clone(), json!([])).await;
+                    if let Some(command) = batch["commands"].as_array().and_then(|commands| commands.first()) {
+                        return command.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("The approved standby serves a failed route.")
+        };
+        let unavailable = json!({"failure":"connection_unavailable"});
+        let buffered = read(1, page.clone());
+        let failed = next_command().await;
+        poll(&attached, agent.clone(), json!([{"id":failed["id"],"error":null,"result":unavailable}])).await;
+        let backup = standby_command().await;
+        assert_eq!(backup["params"], failed["params"]);
+        let denial = json!({
+            "status":403,"content_type":"text/plain","location":null,"body_b64":"","truncated":false
+        });
+        poll(&standby, standby_agent.clone(), json!([{"id":backup["id"],"error":null,"result":denial}])).await;
+        assert_eq!(buffered.await.unwrap().unwrap().unwrap().status, 403);
+
+        let buffered = read(1, page.clone());
+        let refused = next_command().await;
+        poll(&attached, agent.clone(), json!([{"id":refused["id"],"error":null,"result":denial}])).await;
+        assert_eq!(buffered.await.unwrap().unwrap().unwrap().status, 403);
+        assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
+
+        let streaming = tokio::spawn(request_stream(address, target));
+        let failed = next_command().await;
+        assert_eq!(failed["type"], STREAM_COMMAND);
+        poll(&attached, agent.clone(), json!([{"id":failed["id"],"error":null,"result":unavailable}])).await;
+        let backup = standby_command().await;
+        let upload_path = format!("/api/desktop/workspace-stream/{}", backup["id"].as_str().unwrap());
+        let payload = b"standby bytes";
+        let head = PublicPageHead {
+            status: 200, content_type: "application/octet-stream".into(), location: None,
+            content_length: Some(payload.len() as u64),
+        };
+        let mut encoded = head.encode().unwrap();
+        encoded.extend(payload);
+        assert_eq!(send_raw(address, "PUT", &upload_path, &[("X-Bridge-Secret", "wire-standby")], &encoded).await.0, 204);
+        poll(&standby, standby_agent.clone(), json!([{"id":backup["id"],"error":null,"result":{"complete":true}}])).await;
+        let received = streaming.await.unwrap().collect().await.unwrap().to_bytes();
+        assert_eq!(received.as_ref(), encoded.as_slice());
+
+        let buffered = read(1, page.clone());
+        let failed = next_command().await;
+        confirm_change(revoke_operation).await;
+        poll(&attached, agent.clone(), json!([{"id":failed["id"],"error":null,"result":unavailable}])).await;
+        assert!(buffered.await.unwrap().unwrap().is_none());
+        assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
+        store.records.lock().unwrap().remove(&standby_record);
+        confirm_change(share_operation).await;
+
         stop.send(()).unwrap();
         front.await.unwrap();
 

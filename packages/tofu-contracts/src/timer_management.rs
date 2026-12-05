@@ -1,13 +1,14 @@
 //! Shared typed arguments and public tool output for owner-scoped timer controls.
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 pub const EVALUATION_JOB_KIND: &str = "timer-poll";
 pub const EVALUATION_JOB_PREFIX: &str = "timer-poll:";
 pub const EVALUATION_WORKER_LEASE_MS: u64 = 60_000;
 pub const EVALUATION_CANCEL_REASON: &str = "Timer cancelled";
 pub const CREATE_NAME: &str = "timer_create";
+pub const CREATOR_EVIDENCE_NAMESPACE: &str = "timer.creator-evidence.v1";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -59,6 +60,55 @@ impl LiteralTimerCreation {
             "created_at":now, "updated_at":now, "origin":"background",
         })
     }
+
+    /// Reference the immutable, accepted Attempt. The resident must still
+    /// verify its full identity and managed workspace before admitting work.
+    pub fn creator_evidence(
+        &self,
+        owner: u64,
+        tenant: Option<&str>,
+        config: &Value,
+    ) -> Option<Value> {
+        let identity = &config["_conversationExecutionIdentity"];
+        let principal = &identity["principal"];
+        let binding = &config["_conversationWorkspace"];
+        let path = binding["path"].as_str().filter(|path| !path.is_empty())?;
+        (config["chatMode"] == "chat"
+            && identity["version"] == 1 && identity["attended"] == true
+            && principal["kind"] == "user" && principal["owner_user_id"] == owner
+            && principal["subject_id"].as_str().is_some_and(|subject| !subject.is_empty())
+            && principal["tenant_id"] == json!(tenant)
+            && config["_turnPrincipalTenantId"] == tenant.unwrap_or("")
+            && binding["version"] == 1 && binding["kind"] == "managed"
+            && binding["ownerUserId"] == owner && binding["conversationId"] == self.conversation_id
+            && config["projectPath"] == path && config["projectPaths"] == json!([path])
+            && config["readOnlyPaths"].as_array().is_some_and(Vec::is_empty))
+        .then(|| json!({
+            "version":1,"owner_user_id":owner,"conversation_id":self.conversation_id,
+            "turn_id":self.turn_id,"attempt_id":self.attempt_id,
+        }))
+    }
+}
+
+pub fn permits_timer_creator_evidence(conversation: &str, settings: &Value) -> bool {
+    settings["schedulerEnabled"] == true
+        && permits_literal_conversation(conversation, settings)
+        && ["projectPath", "projectPaths", "readOnlyPaths"].iter().all(|key| {
+            settings[*key].is_null() || settings[*key] == ""
+                || settings[*key].as_array().is_some_and(Vec::is_empty)
+        })
+}
+
+pub fn matches_timer_creator_evidence(timer: &Map<String, Value>, evidence: &Value) -> bool {
+    evidence["version"] == 1
+        && timer.get("user_id") == evidence.get("owner_user_id")
+        && timer.get("conv_id") == evidence.get("conversation_id")
+        && evidence["turn_id"].as_str().is_some_and(|id| !id.is_empty())
+        && evidence["attempt_id"].as_str().is_some_and(|attempt| {
+            !attempt.is_empty()
+                && timer.get("source_task_id").and_then(Value::as_str)
+                    == Some(format!("conversation-attempt:{attempt}").as_str())
+        })
 }
 
 pub fn permits_literal_creation(config: &Value) -> bool {

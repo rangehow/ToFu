@@ -3,7 +3,7 @@
 use chrono::NaiveDate;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::num::NonZeroUsize;
 use std::os::unix::net::UnixStream;
@@ -401,7 +401,20 @@ fn trading_cli_runs_and_replays_an_owned_scenario_without_emitting_twice() {
         assert_eq!(events[3]["status"], "complete");
         assert_eq!(events[2]["receipt"]["report"]["cash"], 940.0);
 
-        let replay = command("run").arg(&spec_path).output().unwrap();
+        let mut resumed = command("run")
+            .arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        resumed
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(scenario.to_string().as_bytes())
+            .unwrap();
+        let replay = resumed.wait_with_output().unwrap();
         assert!(
             replay.status.success(),
             "{}",

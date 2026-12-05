@@ -29,6 +29,21 @@ return HTTP 200 in the fixture. Six audit tests passed. The remaining mocked
 failures were 12 HTTP 500 and four HTTP 503 responses. The billing HTTP
 fixture also passed on SQLite and standalone TofuDB.
 
+The v4 dispatch inventory on `2945ebae1` matched all 759 indexed
+operations (316 reads and 443 writes), including the two separately mounted
+FrontHost streams. Its mock authority and fixture requests returned 13 HTTP
+500, two HTTP 502 and four HTTP 503 responses. The accompanying conversation
+and Flow Trace route test also passed. The storage-backed cases below exercise
+application state and the selected authority.
+
+The frozen `storage_backed_route` run on `2945ebae1` finished with 301 passed,
+104 ignored and zero failed among 405 cases. Its server and test executable
+were built from that revision. The standalone TofuDB executable came from
+`1ac9c7c50`. The intervening diff changes only the Antigravity browser test.
+All three executable hashes matched before and after the run. The SQLite
+document regeneration and three SQLite Research cases that timed out during
+resident startup on the earlier `50d5824bb` run passed in this rerun.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

@@ -261,6 +261,11 @@ Responses expose one canonical envelope. Runtime start identity lives under
 under `write`. Do not add top-level aliases or frontend fallback scanners.
 Unknown explicit formats fail closed.
 
+Durable run details and terminal event pages project historical graph layouts
+in Rust. The layout uses the saved graph topology when positions are missing
+and preserves complete authored coordinates. The read leaves the stored run
+snapshot, cursor and summary pagination intact.
+
 Generated browser artifacts are rebuilt with:
 
 ```bash

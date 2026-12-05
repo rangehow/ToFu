@@ -212,7 +212,7 @@ result Turn are written in one storage transaction. The Turn contains the
 verified final result and the existing run identity, so the normal conversation
 sync path can display it immediately. It uses the existing Turn indexes and
 creates one settled presentation per run. The integration fixture's 30-byte
-result produces a 67-byte serialized assistant projection before Turn metadata
+result produces a 48-byte serialized assistant projection before Turn metadata
 and sync indexes. That transaction verifies the automation effect,
 current worker lease, cancellation state and source definition digest. Both IDs
 derive from the frozen effect. A restarted worker can reconcile the same result

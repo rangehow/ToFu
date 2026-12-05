@@ -113,7 +113,7 @@ impl Identity {
         ResultTurn {
             id: format!("{}:result", self.run_id),
             status,
-            projection: json!({"role":"assistant","content":content}),
+            projection: json!({"content":content}),
             settlement: json!({"outcome":status,"cause":"ingested","resumeOptions":[]}),
         }
     }

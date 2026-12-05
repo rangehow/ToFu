@@ -1062,14 +1062,6 @@ pub(super) fn tool_run_command_with_background(
         }
     }
 
-    #[cfg(target_os = "linux")]
-    if let CommandDirectory::Approved { runtimes, .. } = &directory {
-        if let Err(reason) = tofu_resource_fabric::toolchain_discovery::check_home(
-            runtimes, &cwd, extra_env.get("PATH").map(String::as_str),
-        ) {
-            return ToolRun::RefusedBeforeEntry { reason };
-        }
-    }
     let services = match super::command_services::bind(
         args.get("services"), &mut extra_env, home_resources, resource_timeout, cancel,
     ) {
@@ -1080,7 +1072,12 @@ pub(super) fn tool_run_command_with_background(
     #[cfg(target_os = "linux")]
     let services = match directory {
         CommandDirectory::Project(_) => services,
-        CommandDirectory::Approved { directory, .. } => {
+        CommandDirectory::Approved { directory, runtimes } => {
+            if let Err(reason) = tofu_resource_fabric::toolchain_discovery::check_home(
+                runtimes, &cwd, extra_env.get("PATH").map(String::as_str),
+            ) {
+                return ToolRun::RefusedBeforeEntry { reason };
+            }
             let mut lease = services.unwrap_or_default();
             lease.workspace = Some(directory);
             Some(lease)

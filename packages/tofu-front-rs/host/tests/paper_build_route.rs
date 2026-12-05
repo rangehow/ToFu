@@ -10,12 +10,17 @@ use bytes::Bytes;
 use http::header::{HeaderValue, CONTENT_TYPE};
 use http::{HeaderMap, Method, StatusCode};
 use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
 use serde_json::{json, Map, Value};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
     PaperBuildExecutionRequest, TaskExecutionFailure, TaskExecutionPort,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
+use tofu_paper::overleaf_build::OverleafMcp;
+use tofu_paper::paper_build::{
+    run_overleaf_paper_build, OverleafPaperBuildRequest, PaperBuildStore,
+};
 
 struct Store;
 
@@ -40,6 +45,68 @@ impl ApiStoragePort for Store {
 
 struct FakeExecution;
 
+struct MockMcp;
+
+impl OverleafMcp for MockMcp {
+    fn call(&self, tool: &str, payload: &Value) -> Result<Value, String> {
+        let project = payload["project_id"].as_str().unwrap_or_default();
+        let request = payload["request_id"].as_str().unwrap_or_default();
+        if tool.ends_with("paper_build_bundle") {
+            let sha = format!("{:x}", Sha256::digest(b"pdf"));
+            return Ok(json!({
+                "schema_version": 1,
+                "owner_user_id": 7,
+                "project_id": project,
+                "request_id": request,
+                "lease_token": "e".repeat(64),
+                "remote_build_id": request,
+                "compile_status": "success",
+                "version_verified": false,
+                "source_digest": null,
+                "expires_in_seconds": 120,
+                "main_file": "main.tex",
+                "artifacts": [{"name": "document.pdf", "sha256": sha, "size_bytes": 3}],
+            }));
+        }
+        if tool.ends_with("paper_read_artifact") {
+            return Ok(json!({
+                "schema_version": 1,
+                "owner_user_id": 7,
+                "project_id": project,
+                "request_id": request,
+                "artifact": "document.pdf",
+                "offset": 0,
+                "data": "cGRm",
+                "eof": true,
+            }));
+        }
+        if tool.ends_with("paper_release_build") {
+            return Ok(json!({"released": true}));
+        }
+        Err(format!("unexpected tool {tool}"))
+    }
+}
+
+struct RetainingStore;
+
+impl PaperBuildStore for RetainingStore {
+    fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
+        match operation {
+            "paper.document.register" => Ok(json!({"document_id": "d".repeat(64)})),
+            "paper.document.request" => Ok(json!({"generation": 1})),
+            "paper.artifact.prepare" => Ok(json!({"next_sequence": 0})),
+            "paper.artifact.append" => Ok(json!({"next_sequence": 1})),
+            "paper.artifact.seal" => Ok(json!({"sealed": true})),
+            "paper.document.finish" => Ok(json!({
+                "current": true,
+                "published": payload.get("proof").is_some(),
+            })),
+            "paper.document.abandon" => Ok(json!({"abandoned": true})),
+            other => Err(format!("unexpected operation {other}")),
+        }
+    }
+}
+
 impl TaskExecutionPort for FakeExecution {
     fn start_task(&self, _owner: i64, _body: &Value) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
@@ -63,28 +130,24 @@ impl TaskExecutionPort for FakeExecution {
         &self,
         request: &PaperBuildExecutionRequest,
     ) -> Result<Value, TaskExecutionFailure> {
-        assert_eq!(request.owner_user_id, 7);
-        assert_eq!(request.conversation_id, "conv-paper");
-        assert_eq!(request.project_id, "0123456789abcdef01234567");
-        assert_eq!(request.mcp_server, "overleaf");
-        assert_eq!(request.main_file, "main.tex");
-        Ok(json!({
-            "receipt": {
-                "schema_version": 1,
-                "owner_user_id": 7,
-                "document_id": "d".repeat(64),
-                "build_id": "b".repeat(32),
-                "target": "overleaf",
-                "status": "success",
-                "main_file": "main.tex",
-                "artifacts": [],
-                "diagnostics": [],
-            },
-            "document_id": "d".repeat(64),
-            "generation": 1,
-            "published": true,
-            "artifacts": ["document.pdf"],
-        }))
+        let build = OverleafPaperBuildRequest {
+            owner_user_id: request.owner_user_id as u64,
+            conversation_id: request.conversation_id.clone(),
+            project_id: request.project_id.clone(),
+            mcp_server: request.mcp_server.clone(),
+            main_file: request.main_file.clone(),
+            label: request.main_file.clone(),
+            build_id: "b".repeat(32),
+            now_ms: 1_800_000_000_000,
+        };
+        run_overleaf_paper_build(&MockMcp, &RetainingStore, &build).map_err(|error| {
+            TaskExecutionFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "paper_build_failed",
+                "Paper build failed",
+                error.message.clone(),
+            )
+        })
     }
 }
 

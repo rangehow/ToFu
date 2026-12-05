@@ -365,6 +365,7 @@ pub(super) fn compile(
                             namespace: contract::DOCUMENTS.to_owned(),
                             logical_key,
                             expected_version: Some(expected + 1),
+                            expected_value_json: None,
                             slot: changes.len() + index + 1,
                         });
                     }

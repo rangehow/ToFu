@@ -119,7 +119,10 @@ tofu-server
   └─ execution port       native owner for supported start/abort operations
 ```
 
-`tofu-server serve` is the production HTTP/API entrypoint. It accepts the
+`tofu-server serve` is the production HTTP/API entrypoint. Native routes use the
+configured `TOFU_PROJECT_PATH` as the project root for assets and managed
+dependencies. When the launcher leaves it unset, the startup working directory
+serves as the root. The server accepts the
 launcher's `PORT` + `BIND_HOST` pair, or the explicit front-door
 `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid), and runs the front host in
 `standalone` mode. It writes the same `data/.server.lock` (`<pid>@<host>`) that

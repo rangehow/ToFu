@@ -7218,6 +7218,28 @@ fn exercise_fenced_project_consultation(
 
     let staged = birth("after-review-changed", "birth-before-review-changes").unwrap();
     let attempt = &staged["projectExecution"]["attemptId"];
+    let head_identity = json!({"user_id":OWNER_ID,"project_path":project,"collection":"head","id":"root"});
+    let before_link = client.query("project.dispatch.get", head_identity.as_object(), None, None).unwrap();
+    let mut next_head = before_link["value"]["state"].clone();
+    let sequence = next_head["nextSequence"].as_u64().unwrap() + 1;
+    next_head["nextSequence"] = json!(sequence);
+    next_head["counts"]["assignments"] = json!(next_head["counts"]["assignments"].as_u64().unwrap() + 1);
+    let mut denied = request("linked-rework");
+    denied["reworkOf"] = dependency.clone();
+    let denied = assignment("unreviewed-linked-grant", denied);
+    let changes = tofu_project::dispatch_repo_ext::seg_build_changes(
+        "assignments", &denied["value"], sequence as i64, 0, true, &json!({}),
+    );
+    assert!(client.command("project.dispatch.commit", json!({
+        "user_id":OWNER_ID,"project_path":project,"expected_revision":before_link["version"],
+        "head":next_head,"changes":changes,"verify_linked_rework":true,
+    }).as_object(), Some("unreviewed-linked-grant"), None).is_err());
+    assert_eq!(client.query("project.dispatch.get", head_identity.as_object(), None, None).unwrap(), before_link);
+    assert!(client.query("project.dispatch.get", json!({
+        "user_id":OWNER_ID,"project_path":project,"collection":"assignments",
+        "id":seg_key("unreviewed-linked-grant"),
+    }).as_object(), None, None).unwrap().is_null());
+
     assert!(birth("linked-rework", "linked-rework-before-review").is_err());
     assert!(read_assignment(&client, "linked-rework")["value"]["execution"].is_null());
     review("consult", "rework", revision, "request-prerequisite-rework");

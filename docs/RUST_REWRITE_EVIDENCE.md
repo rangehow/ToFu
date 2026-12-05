@@ -6,19 +6,22 @@
 > The inventories and per-phase tables below describe historical milestones.
 
 On 2026-12-05, `audit_endpoint_coverage_inventory` on source revision
-`5f16d3c6e` recorded native responses for 752 of 752 documented v4 operations
+`6268c70e4` recorded native responses for 752 of 752 documented v4 operations
 (310 reads and 442 writes), with two streaming reads audited separately.
 The test uses a mock storage authority and generic request bodies. A valid
 error response satisfies the routing assertion. Behavioral parity requires
 operation-specific evidence for persistence, authorization, execution and
 recovery where applicable.
 
-On source revision `f559659e8`, the local `tofu-server` release suite passed
-180 storage-backed HTTP cases, with the internal resident child fixture
+On source revision `5ce89c16f`, the local `tofu-server` release suite passed
+184 storage-backed HTTP cases, with the internal resident child fixture
 filtered from top-level execution. The companion execution gate audit passed
 both cases. The server, standalone TofuDB, MCP host and both test runners had
 matching hashes before and after verification. These results describe that
 revision's local build and the exercised workflows.
+
+The SQLite authority suite passed 183 tests on source revision
+`0ee5aba22`. The Rust contract check passed on source revision `da39e4fb6`.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

@@ -504,8 +504,16 @@ impl NativeRoutes {
         id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>,
     ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
         let (config, _) = load_config(self, owner).await?;
+        self.select_http_service_in_config(owner, tenant, source, id, shared_export, failed, &config).await
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn select_http_service_in_config(
+        &self, owner: i64, tenant: &str, source: Option<(&NodeId, &str)>,
+        id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>, config: &Map<String, Value>,
+    ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
         let exports: Vec<NetworkServiceExport> =
-            registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
+            registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
         let candidates = exports.into_iter().filter(|export| {
             !failed.contains(&export.provider_node_id)
                 && HttpService::from_export(export).is_some_and(|service| service.id() == id)

@@ -19,7 +19,7 @@ const PUSH_CHANNEL: &str = "orchestration";
 struct CompletedRun {
     owner: i64,
     tenant: String,
-    events: [Value; 3],
+    events: Vec<Value>,
     result: Value,
     request_id: String,
     finished_ms: i64,
@@ -87,13 +87,9 @@ pub(super) fn publish(
     task_id: &str,
     request_id: &str,
     result: Value,
-    [start, finish]: [Value; 2],
+    mut events: Vec<Value>,
 ) {
-    let mut events = [
-        start,
-        finish,
-        json!({"type":"done","status":"done","workerActive":false,"result":result}),
-    ];
+    events.push(json!({"type":"done","status":"done","workerActive":false,"result":result}));
     for (seq, event) in events.iter_mut().enumerate() {
         event["seq"] = json!(seq);
         event["taskId"] = json!(task_id);

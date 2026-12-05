@@ -1230,6 +1230,11 @@ pub(crate) async fn handle(
             }
             let val = row.get("value")?;
             let mut projected = project_terminal_record_if_clean(val)?;
+            if row["version"].as_u64().is_some_and(|version| version > 0)
+                && super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
+            {
+                projected["resumable"] = Value::Bool(true);
+            }
             if let Some((candidate, mapped_papers)) =
                 tofu_contracts::research_survey_map::retained_synthesis_candidate(&task_id, val)
             {

@@ -190,6 +190,17 @@ fn audit_log(event: &str, details: Value) {
     slog!(Info, "[audit] {event} {}", py_repr(&details));
 }
 
+struct PendingReload {
+    request: Object,
+    image: std::fs::File,
+}
+
+impl PendingReload {
+    fn executable(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.image.as_raw_fd()))
+    }
+}
+
 pub struct Server {
     pub config: Config,
     pub managers: BTreeMap<String, Arc<LifecycleManager>>,
@@ -197,7 +208,7 @@ pub struct Server {
     pub source_fingerprint: String,
     pub executable: PathBuf,
     binary_sha256: String,
-    reload_request: Mutex<Option<Object>>,
+    reload_request: Mutex<Option<PendingReload>>,
     deferred: Mutex<BTreeSet<String>>,
     shutdown: AtomicBool,
     pub shutdown_signal: AtomicI32,
@@ -323,7 +334,7 @@ impl Server {
                 );
             }
         }
-        let source_fingerprint = fingerprint::supervisor_source_fingerprint(&config.source_root);
+        let source_fingerprint = fingerprint::installed_source_fingerprint().to_owned();
         let executable = std::env::current_exe().map_err(|error| format!("Resolve manager executable: {error}"))?;
         Ok(Arc::new(Server {
             config,
@@ -344,7 +355,11 @@ impl Server {
     }
 
     pub fn reload_request(&self) -> Option<Object> {
-        self.reload_request.lock().unwrap().clone()
+        self.reload_request.lock().unwrap().as_ref().map(|reload| reload.request.clone())
+    }
+
+    pub fn pending_exec(&self) -> Option<(Object, PathBuf)> {
+        self.reload_request.lock().unwrap().as_ref().map(|reload| (reload.request.clone(), reload.executable()))
     }
 
     fn manager(&self, project: &str) -> Option<Arc<LifecycleManager>> {
@@ -536,15 +551,24 @@ impl Server {
             })
             .unwrap_or_default();
         let expected = expected.trim().to_owned();
-        let disk = fingerprint::supervisor_source_fingerprint(&self.config.source_root);
-        if expected.is_empty() || expected != disk {
+        let disk = match fingerprint::checkout_source_fingerprint(&self.config.source_root) {
+            Ok(disk) => disk,
+            Err(error) => return (409, json!({"ok":false,"message":format!("Cannot fingerprint native manager source: {error}")})),
+        };
+        if expected.len() != 64 || !expected.bytes().all(|byte| byte.is_ascii_hexdigit())
+            || disk.as_ref().is_some_and(|disk| disk != &expected)
+        {
             return (
                 409,
-                json!({"ok": false, "message": "Supervisor reload fingerprint does not match disk.",
+                json!({"ok": false, "message": "Supervisor reload fingerprint does not match native source.",
                        "expectedFingerprint": expected, "diskFingerprint": disk}),
             );
         }
-        let Ok(candidate_sha256) = crate::certification::sha256_file(&self.executable) else {
+        let Ok(image) = std::fs::File::open(&self.executable) else {
+            return (409, json!({"ok": false, "message": "Could not open the installed lifecycle manager executable."}));
+        };
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", image.as_raw_fd()));
+        let Ok(candidate_sha256) = crate::certification::sha256_file(&pinned) else {
             return (409, json!({"ok": false, "message": "Could not read the installed lifecycle manager executable."}));
         };
         if expected == self.source_fingerprint && candidate_sha256 == self.binary_sha256 {
@@ -553,6 +577,21 @@ impl Server {
                 json!({"ok": true, "reloading": false, "sourceFingerprint": expected,
                        "binarySha256": candidate_sha256}),
             );
+        }
+        let candidate_source = std::process::Command::new(&self.executable)
+            .arg("source-fingerprint")
+            .output()
+            .ok()
+            .filter(|output| output.status.success())
+            .and_then(|output| String::from_utf8(output.stdout).ok());
+        if candidate_source.as_deref().map(str::trim) != Some(expected.as_str())
+            || crate::certification::sha256_file(&self.executable).ok().as_deref() != Some(candidate_sha256.as_str())
+            || crate::certification::sha256_file(&pinned).ok().as_deref() != Some(candidate_sha256.as_str())
+        {
+            return (409, json!({
+                "ok":false,"message":"The installed manager must be built from the expected native source before reloading.",
+                "expectedFingerprint":expected,
+            }));
         }
         let mut pending = self.reload_request.lock().unwrap();
         if pending.is_some() {
@@ -564,7 +603,7 @@ impl Server {
         let request = json!({"projectPath": realpath(project), "expectedFingerprint": expected,
             "binarySha256": candidate_sha256, "source": source, "requestedAt": now()});
         audit_log("supervisor_reload_requested", request.clone());
-        *pending = request.as_object().cloned();
+        *pending = Some(PendingReload { request: request.as_object().unwrap().clone(), image });
         drop(pending);
         // The accept loop exits after this response flushes; main re-execs.
         self.request_shutdown();
@@ -807,12 +846,26 @@ mod tests {
         let (status, unchanged) = server.reload("test", payload.as_object().unwrap(), "test");
         assert_eq!(status, 200);
         assert_eq!(unchanged["reloading"], false);
-        std::fs::write(&server.executable, b"replacement image").unwrap();
+        let write_candidate = |digest: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&server.executable, format!("#!/bin/sh\nprintf '%s\\n' '{digest}'\n")).unwrap();
+            std::fs::set_permissions(&server.executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        };
+        write_candidate(&"0".repeat(64));
+        let (status, refused) = server.reload("test", payload.as_object().unwrap(), "test");
+        assert_eq!(status, 409, "{refused}");
+        assert!(server.reload_request().is_none());
+        write_candidate(&server.source_fingerprint);
         let (status, changed) = server.reload("test", payload.as_object().unwrap(), "test");
         assert_eq!(status, 202);
         assert_eq!(changed["reloading"], true);
         assert_ne!(changed["binarySha256"], unchanged["binarySha256"]);
         assert_eq!(server.reload_request().unwrap()["binarySha256"], changed["binarySha256"]);
+        let replacement = root.join("other-image");
+        std::fs::write(&replacement, b"another publication").unwrap();
+        std::fs::rename(replacement, &server.executable).unwrap();
+        let (_, pinned) = server.pending_exec().unwrap();
+        assert_eq!(changed["binarySha256"], crate::certification::sha256_file(&pinned).unwrap());
         std::fs::remove_dir_all(root).unwrap();
     }
 

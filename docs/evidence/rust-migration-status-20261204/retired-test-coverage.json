@@ -127,7 +127,7 @@
       "functions": 298,
       "decision": "gap",
       "suites": [],
-      "note": "Native replay, risk, fee, equity and owned storage suites cover next-open fills, historical row identities, atomic batches, cancellation fencing and replay settlement after restart through TofuDB and SQLite. The native browser page reads owned holdings, cash and transactions, replay status and accepted daily receipts. The same page saves available cash and adds, edits and removes positions. Purchases and sales commit with their holdings, journal entries and idempotent receipts. The runner accepts retained market bars through both authorities. The trading-sim task runtime, model-driven simulation, live market acquisition and full backtest workflows still need executable replacements."
+      "note": "Native replay, risk, fee, equity and owned storage suites cover next-open fills, historical row identities, atomic batches, cancellation fencing and replay settlement after restart through TofuDB and SQLite. The native browser page reads owned holdings, cash and transactions, replay status and accepted daily receipts. The same page saves available cash and adds, edits and removes positions. Purchases and sales commit with their holdings, journal entries and idempotent receipts. The runner and native market history API read the same validated archive through both authorities. The trading-sim task runtime, model-driven simulation, live market acquisition and full backtest workflows still need executable replacements."
     },
     {
       "owner": "scripts",

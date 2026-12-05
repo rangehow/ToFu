@@ -59,6 +59,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 
 pub(super) mod scope_change_history;
 
@@ -67,7 +68,6 @@ const REPORT_HEAD_NAMESPACE: &str = "project.coordinator.reports.v1";
 const REPORT_LINK_NAMESPACE: &str = "project.coordinator.report_links.v1";
 const PROGRESS_HEAD_NAMESPACE: &str = "project.coordinator.progress.v1";
 const PROGRESS_HISTORY_NAMESPACE: &str = "project.coordinator.progress.history.v1";
-const RESPONSIBILITIES_NAMESPACE: &str = "project.responsibilities.v1";
 const SHARED_FILES_NAMESPACE: &str = "project.shared-files.v1";
 const REPORT_TRANSLATED_TITLE_MAX: usize = 120;
 const PROVISION_SETTING: &str = "_coordinatorProvision";
@@ -5976,6 +5976,24 @@ async fn handle_coordination_scope_changes(
 
 // ── Wave 5.11: GET/HEAD /api/v4/project/coordination/responsibilities
 
+async fn responsibility_record(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+) -> Result<Value, RouteStorageError> {
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("namespace".into(), json!(RESPONSIBILITIES_NAMESPACE)),
+        ("key".into(), json!(dispatch_project_key(owner, project))),
+    ]);
+    let row = routes.query("record.get", payload).await?;
+    if !row.is_null() {
+        tofu_project::dispatch_repo_ext::resp_check_project_record(&row["value"], owner, project)
+            .map_err(|error| RouteStorageError::new("database_integrity", error.to_string(), false, None, None))?;
+    }
+    Ok(row)
+}
+
 async fn handle_coordination_responsibilities(
     routes: &NativeRoutes,
     method: &Method,
@@ -5999,16 +6017,7 @@ async fn handle_coordination_responsibilities(
     }
     let tenant = tenant_id_str(principal);
 
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(dispatch_project_key(owner, &project)),
-    );
-    let raw = match routes.query("record.get", gp).await {
+    let raw = match responsibility_record(routes, owner, &project).await {
         Ok(v) => v,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
@@ -6063,16 +6072,7 @@ async fn handle_coordination_responsibilities_read(
     let resp_id = &q["responsibilityId"];
     let tenant = tenant_id_str(principal);
 
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(dispatch_project_key(owner, &project)),
-    );
-    let raw = match routes.query("record.get", gp).await {
+    let raw = match responsibility_record(routes, owner, &project).await {
         Ok(v) => v,
         Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
     };
@@ -6439,13 +6439,7 @@ async fn handle_coordination_responsibilities_control(
     let key = dispatch_project_key(owner, &project);
 
     for _ in 0..8 {
-        let mut gp = Map::new();
-        gp.insert(
-            "namespace".to_owned(),
-            Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
-        );
-        gp.insert("key".to_owned(), Value::String(key.clone()));
-        let raw = match routes.query("record.get", gp).await {
+        let raw = match responsibility_record(routes, owner, &project).await {
             Ok(v) => v,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
         };
@@ -6629,16 +6623,7 @@ async fn handle_coordination_responsibilities_reconcile(
         .map(Value::String)
         .unwrap_or(Value::Null);
     let tenant_opt = principal.and_then(|c| c.tenant_id.as_deref());
-    let mut gp = Map::new();
-    gp.insert(
-        "namespace".to_owned(),
-        Value::String(RESPONSIBILITIES_NAMESPACE.to_owned()),
-    );
-    gp.insert(
-        "key".to_owned(),
-        Value::String(dispatch_project_key(owner, &project)),
-    );
-    let raw = match routes.query("record.get", gp).await {
+    let raw = match responsibility_record(routes, owner, &project).await {
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };

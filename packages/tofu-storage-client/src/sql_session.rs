@@ -401,6 +401,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
                 | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
+                | tofu_db::RESPONSIBILITIES_NAMESPACE
         )
     ) && suffix.len() == 64
         && suffix

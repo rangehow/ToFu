@@ -419,6 +419,15 @@ hold and a repeated check for that poll returns `timer_usage_pending` without
 making another provider request. A complete metered response that lacks a
 valid verdict can be billed without publishing readiness.
 
+An attended Check can recover a complete observation after an API restart
+and the original Worker lease expires. The authenticated wallet and timer
+frontier identify the private observation. That record supplies the original
+fence and frozen price. The authority can retire the original Worker only
+while its fence still matches the recorded Worker and the timer has the same
+poll frontier. Concurrent checks share the committed readiness and delivery
+outcome. Cancellation allows the incurred charge and retires the matching
+Worker with the poll and continuation untouched.
+
 **Problem:** equal command output can hide model recovery or semantic changes; negative agreement does not validate a future positive edge. **Decision:** predicates use zero LLM calls; hybrid/semantic watchers retain verification and require JSON booleans. Cancellation fences model/tool boundaries; the shared no-progress guard stops repeated tool/result loops. **Alternatives rejected:** permanent output caching and promotion after three negative agreements can miss or falsely accept readiness; code-only errors never acquire an ungrounded model fallback.
 
 **Problem:** a hybrid proactive agent's poll LLM has no tools and its status snapshot never carried the predicate result, so its authoritative verdict was blind and hybrid-to-code promotion depended on chance agreement. **Decision:** code and hybrid polls evaluate the predicate once, before the LLM, and append its verdict, note and fenced output to the status snapshot that the poll LLM, the reconcile and the poll ledger all use (`proactive.predicate_status`). **Alternatives rejected:** a second evaluation for the prompt (two runs can disagree with the reconciled one). Specification: `tests/scheduler/test_proactive_status_budget.py`.

@@ -5,7 +5,8 @@ use super::{build_inventory, load_config, now_millis, workspace_lease, NativeRou
 use super::workspace_remote_write::{Binding, MutationInput};
 use crate::routes::{desktop_workspace, devices::registered_resource_node_link};
 use rustix::fs::FlockOperation;
-use std::{io, os::fd::OwnedFd, path::Path};
+use serde_json::{Map, Value};
+use std::{collections::BTreeSet, io, os::fd::{AsRawFd, OwnedFd}, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_EXEC, WORKSPACE_READ, WORKSPACE_WRITE},
     command_services::CommandServices,
@@ -13,6 +14,7 @@ use tofu_resource_fabric::{
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
     network::relay_socket::{CommandNetworkRequest, HomeWorkspaceCommand, WorkspaceDispatch},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
+    placement_advice::WorkspaceCandidates,
     registered::config_list,
     workspace::{logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath, WorkspaceSelector},
     workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest, WorkspaceExecutionApproval},
@@ -27,6 +29,43 @@ pub(super) enum WorkspaceCommandTarget {
         path: ResolvedPath,
         link: desktop_workspace::Link,
         http: std::collections::BTreeSet<tofu_resource_fabric::ServiceId>,
+    },
+}
+
+struct LeasedCommandWorkspace {
+    workspace: WorkspaceId,
+    alias: String,
+    lease: OwnedFd,
+    uri: String,
+}
+
+struct WorkspaceCommandInventory {
+    config: Map<String, Value>,
+    revision: i64,
+    inventory: Inventory,
+}
+
+fn workspace_inventory_unavailable() -> io::Error {
+    io::Error::other("The registered workspace inventory is unavailable.")
+}
+
+fn unentered_workspace_stop() -> WorkspaceDispatch {
+    WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false })
+}
+
+enum CommandAdmission {
+    Accepted(PreparedWorkspaceCommand),
+    Review(WorkspaceExecReply),
+}
+
+enum PreparedWorkspaceCommand {
+    Local(HomeWorkspaceCommand),
+    Paired {
+        workspace: LeasedCommandWorkspace,
+        path: ResolvedPath,
+        root: String,
+        link: desktop_workspace::Link,
+        http: BTreeSet<tofu_resource_fabric::ServiceId>,
     },
 }
 
@@ -84,15 +123,20 @@ impl NativeRoutes {
             }
             (workspace, alias, uri)
         };
+        let lease = self.lease_workspace_binding(owner, workspace.clone(), alias.clone()).await?;
+        Ok((workspace, alias, lease, uri))
+    }
+
+    async fn lease_workspace_binding(
+        &self, owner: i64, workspace: WorkspaceId, alias: String,
+    ) -> io::Result<OwnedFd> {
         let data = self.data_dir();
-        let leased_workspace = workspace.clone();
-        let leased_alias = alias.clone();
-        let lease = tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || {
             workspace_lease::acquire(
                 &data,
                 owner as u64,
-                &leased_workspace,
-                &leased_alias,
+                &workspace,
+                &alias,
                 FlockOperation::NonBlockingLockShared,
             )
         })
@@ -104,8 +148,7 @@ impl NativeRoutes {
             } else {
                 error
             }
-        })?;
-        Ok((workspace, alias, lease, uri))
+        })
     }
 
     pub(super) async fn workspace_command_target(
@@ -181,65 +224,195 @@ impl NativeRoutes {
         stop: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<WorkspaceDispatch> {
         request.validate()?;
+        if owner <= 0 {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        if let Some(candidates) = request.workspace_candidates.take() {
+            return self.execute_workspace_alternatives(owner, request, candidates, stop).await;
+        }
         let selection = request.selection.take();
         let (workspace, alias, lease, uri) = self
-            .lease_registered_workspace(owner, request.uri, selection.as_ref(), false).await?;
-        request.uri = uri;
-        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
-        let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
+            .lease_registered_workspace(owner, std::mem::take(&mut request.uri), selection.as_ref(), false).await?;
+        let (config, revision) = load_config(self, owner).await.map_err(|_| workspace_inventory_unavailable())?;
+        let view = self.workspace_command_inventory(owner, config, revision).await?;
+        let leased = LeasedCommandWorkspace { workspace, alias, lease, uri };
+        let admission = self.prepare_workspace_command(
+            owner, &view, &request, leased, false, selection.is_some(),
+        ).await;
+        if *stop.borrow() {
+            return Ok(unentered_workspace_stop());
+        }
+        match admission? {
+            CommandAdmission::Review(reply) => Ok(WorkspaceDispatch::Remote(reply)),
+            CommandAdmission::Accepted(prepared) => {
+                self.dispatch_workspace_command(owner, request, prepared, false, stop).await
+            }
+        }
+    }
+
+    async fn workspace_command_inventory(
+        &self, owner: i64, config: Map<String, Value>, revision: i64,
+    ) -> io::Result<WorkspaceCommandInventory> {
         let inventory = build_inventory(self, owner, &config).await
-            .map_err(|_| unavailable())?.map_err(io::Error::other)?;
+            .map_err(|_| workspace_inventory_unavailable())?.map_err(io::Error::other)?;
+        Ok(WorkspaceCommandInventory { config, revision, inventory })
+    }
+
+    async fn execute_workspace_alternatives(
+        &self, owner: i64, request: WorkspaceExecRequest, candidates: WorkspaceCandidates,
+        stop: tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<WorkspaceDispatch> {
+        let (config, revision) = load_config(self, owner).await.map_err(|_| workspace_inventory_unavailable())?;
+        let mut view = self.workspace_command_inventory(owner, config, revision).await?;
+        let alternatives = candidates.resolve(&view.inventory, now_millis() as f64 / 1000.0)
+            .map_err(io::Error::other)?;
+        let mut reasons = alternatives.unresolved;
+        let mut pending = None;
+        for uri in alternatives.addresses {
+            if *stop.borrow() {
+                return Ok(unentered_workspace_stop());
+            }
+            let (workspace, alias, _) = parse_workspace_uri(&uri).map_err(io::Error::other)?;
+            let lease = match self.lease_workspace_binding(owner, workspace.clone(), alias.clone()).await {
+                Ok(lease) => lease,
+                Err(error) => {
+                    reasons.push(format!("{uri}: {error}"));
+                    continue;
+                }
+            };
+            // Check the reviewed configuration after acquiring the migration
+            // lease. Rebuild the projection only if the authority changed it.
+            let (config, revision) = load_config(self, owner).await.map_err(|_| workspace_inventory_unavailable())?;
+            if revision != view.revision {
+                view = self.workspace_command_inventory(owner, config, revision).await?;
+            }
+            let leased = LeasedCommandWorkspace { workspace, alias, lease, uri: uri.clone() };
+            let admission = self.prepare_workspace_command(owner, &view, &request, leased, true, true).await;
+            if *stop.borrow() {
+                return Ok(unentered_workspace_stop());
+            }
+            match admission {
+                Ok(CommandAdmission::Accepted(prepared)) => {
+                    return self.dispatch_workspace_command(owner, request, prepared, true, stop).await;
+                }
+                Ok(CommandAdmission::Review(reply)) if alternatives.may_review => { pending.get_or_insert(reply); }
+                Ok(CommandAdmission::Review(_)) => reasons.push(format!("{uri}: owner approval is required")),
+                Err(error) => reasons.push(format!("{uri}: {error}")),
+            }
+        }
+        if *stop.borrow() {
+            return Ok(unentered_workspace_stop());
+        }
+        if let Some(reply) = pending {
+            return Ok(WorkspaceDispatch::Remote(reply));
+        }
+        Err(io::Error::new(io::ErrorKind::NotFound, tofu_resource_fabric::error::FabricError::new(
+            tofu_resource_fabric::error::codes::NO_CANDIDATE,
+            "No workspace candidate can currently run the command.",
+        ).with_reasons(reasons)))
+    }
+
+    async fn prepare_workspace_command(
+        &self, owner: i64, view: &WorkspaceCommandInventory, request: &WorkspaceExecRequest,
+        leased: LeasedCommandWorkspace, flexible: bool, check_tcp: bool,
+    ) -> io::Result<CommandAdmission> {
+        let WorkspaceCommandInventory { config, inventory, .. } = view;
         let now = now_millis() as f64 / 1000.0;
         let (target, approval) = self.workspace_command_target(
-            owner, &inventory, &config, &request.uri, &request.services, now,
+            owner, inventory, config, &leased.uri, &request.services, now,
             request.home_only,
         ).await?;
-        let (path, link, http) = match target {
+        let directory = match &target {
             WorkspaceCommandTarget::Local(path) => {
-                let directory = self.open_home_workspace(&inventory, &path).await?;
-                if *stop.borrow() {
-                    return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false }));
+                Some(self.open_home_workspace(inventory, path).await?)
+            }
+            WorkspaceCommandTarget::Paired { .. } => None,
+        };
+        let service_reviews = if flexible {
+            match (&target, &directory) {
+                (WorkspaceCommandTarget::Local(_), Some(directory)) => {
+                    let directory_path = format!("/proc/self/fd/{}", directory.as_raw_fd());
+                    tofu_resource_fabric::toolchain_discovery::check_home(
+                        &request.runtimes, Path::new(&directory_path), request.home_runtime_path.as_deref(),
+                    ).map_err(io::Error::other)?;
                 }
-                if let Some(approval) = approval {
+                (WorkspaceCommandTarget::Paired { path, .. }, _) => {
+                    check_runtime_requirements(inventory, &path.node_id, &request.runtimes, now).map_err(io::Error::other)?;
+                }
+                _ => unreachable!("a Home candidate already has an open directory"),
+            }
+            self.command_service_reviews(owner, inventory, config, &target, &request.services)
+                .await.map_err(io::Error::other)?
+        } else {
+            match &target {
+                WorkspaceCommandTarget::Local(_) if approval.is_none() => Vec::new(),
+                WorkspaceCommandTarget::Local(_) => {
                     let network = CommandNetworkRequest::from_services(&request.services);
-                    let reviews = match self.admit_home_command_network(owner, &network).await {
+                    match self.admit_home_command_network(owner, &network).await {
                         Ok(_) => Vec::new(),
                         Err(error) => error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>())
                             .map(|reviews| reviews.0.clone()).ok_or(error)?,
-                    };
-                    return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::refused_for_reviews(Some(approval), reviews)));
+                    }
                 }
-                return Ok(WorkspaceDispatch::Local(HomeWorkspaceCommand::new(directory, lease)));
+                WorkspaceCommandTarget::Paired { path, link, http } => {
+                    let consumer = Some((&path.node_id, link.credential.as_str()));
+                    self.check_command_http(owner, consumer, http.clone()).await?;
+                    check_runtime_requirements(inventory, &path.node_id, &request.runtimes, now).map_err(io::Error::other)?;
+                    let pages = request.services.web().map(|(_, page)| page.clone()).collect();
+                    let reviews = self.command_web_reviews(owner, consumer, pages, config, Some(inventory)).await?;
+                    if check_tcp || approval.is_some() || !reviews.is_empty() {
+                        let tcp: BTreeSet<_> = request.services.service_ids().difference(http).cloned().collect();
+                        if !tcp.is_empty() {
+                            self.check_tcp_service_placement(owner, Some(link), &path.node_id, config, &tcp)
+                                .await.map_err(io::Error::other)?;
+                        }
+                    }
+                    reviews
+                }
             }
-            WorkspaceCommandTarget::Paired { path, link, http } => (path, link, http),
         };
-        let node = path.node_id.clone();
-        let consumer = Some((&node, link.credential.as_str()));
-        let pages = request.services.web().map(|(_, page)| page.clone()).collect();
-        request.services.resolve_http(&http)?;
-        self.check_command_http(owner, consumer, http).await?;
-        check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
-        let service_reviews = self.command_web_reviews(owner, consumer, pages, &config, Some(&inventory)).await?;
-        let tcp = request.services.service_ids();
-        if !tcp.is_empty() && (selection.is_some() || approval.is_some() || !service_reviews.is_empty()) {
-            self.check_tcp_service_placement(owner, Some(&link), &node, &config, &tcp)
-                .await.map_err(io::Error::other)?;
-        }
-        if *stop.borrow() {
-            return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false }));
-        }
         if approval.is_some() || !service_reviews.is_empty() {
-            return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::refused_for_reviews(approval, service_reviews)));
+            return Ok(CommandAdmission::Review(WorkspaceExecReply::refused_for_reviews(approval, service_reviews)));
         }
-        let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
-        let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
+        let accepted = match target {
+            WorkspaceCommandTarget::Local(_) => {
+                let directory = directory.expect("a Home command already has an open directory");
+                let command = HomeWorkspaceCommand::new(directory, leased.lease);
+                PreparedWorkspaceCommand::Local(if flexible { command.with_workspace_address(leased.uri) } else { command })
+            }
+            WorkspaceCommandTarget::Paired { path, link, http } => {
+                let root = inventory.resource(&path.resource_id).and_then(|(_, resource)| resource.workspace_root())
+                    .ok_or_else(workspace_inventory_unavailable)?.root.path.clone();
+                PreparedWorkspaceCommand::Paired { workspace: leased, path, root, link, http }
+            }
+        };
+        Ok(CommandAdmission::Accepted(accepted))
+    }
+
+    async fn dispatch_workspace_command(
+        &self, owner: i64, mut request: WorkspaceExecRequest, prepared: PreparedWorkspaceCommand,
+        flexible: bool, stop: tokio::sync::watch::Receiver<bool>,
+    ) -> io::Result<WorkspaceDispatch> {
+        if *stop.borrow() {
+            return Ok(unentered_workspace_stop());
+        }
+        let (workspace, path, root, link, http) = match prepared {
+            PreparedWorkspaceCommand::Local(command) => return Ok(WorkspaceDispatch::Local(command)),
+            PreparedWorkspaceCommand::Paired { workspace, path, root, link, http } => (workspace, path, root, link, http),
+        };
+        let LeasedCommandWorkspace { workspace, alias, lease, uri } = workspace;
+        let selected = flexible.then(|| uri.clone());
+        request.uri = uri;
+        request.services.resolve_http(&http)?;
+        let node = path.node_id.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };
+        // Do not try another workspace after handing off the operation.
         let result = binding.execute(self, link, path, root, request, stop).await;
         drop(lease);
         let result = result?;
         let reply = match (result.receipt, result.output) {
             (MutationReceipt::Applied { .. } | MutationReceipt::CommandFinished { .. }, Some(output)) => {
-                WorkspaceExecReply::Finished { node, output }
+                WorkspaceExecReply::Finished { node, output, workspace: selected }
             }
             (MutationReceipt::CommandFinished { cancelled: true }, None) => {
                 WorkspaceExecReply::Stopped { entered: true }
@@ -247,7 +420,10 @@ impl NativeRoutes {
             (MutationReceipt::Refused { detail }, _) => WorkspaceExecReply::Refused { detail, approval: None, service_reviews: Vec::new() },
             (MutationReceipt::NotStarted, _) => WorkspaceExecReply::Stopped { entered: false },
             _ => WorkspaceExecReply::Unknown {
-                detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),
+                detail: match selected {
+                    Some(address) => format!("The command in {address} on {node} has no confirmed output. Inspect the workspace before retrying."),
+                    None => format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),
+                },
             },
         };
         Ok(WorkspaceDispatch::Remote(reply))

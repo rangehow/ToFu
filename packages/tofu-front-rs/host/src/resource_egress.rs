@@ -248,7 +248,12 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             };
             let reply = match result {
                 Ok(WorkspaceDispatch::Local(command)) => {
-                    let _ = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                    let sent = stream.async_io(tokio::io::Interest::WRITABLE, || command.send(&stream)).await;
+                    if sent.is_ok() {
+                        if let Some(address) = command.workspace_address() {
+                            let _ = stream.write_all(address.as_bytes()).await;
+                        }
+                    }
                     return;
                 }
                 Ok(WorkspaceDispatch::Remote(reply)) => reply,

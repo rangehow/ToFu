@@ -22,13 +22,7 @@ pub fn schema() -> Value {
         "properties":{
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
-            "workspace_candidates":{
-                "description":"With execute, find a runnable workspace only when the command may use any of these alternatives. Supply workspace names, IDs or exact binding addresses in preference order, or use registered to find an already-approved workspace. Omit workspace, workspace_id and path.",
-                "anyOf":[
-                    {"type":"array","minItems":1,"items":{"type":"string"}},
-                    {"type":"string","enum":["registered"]}
-                ]
-            },
+            "workspace_candidates":WorkspaceCandidates::schema("With execute, find a runnable workspace. Omit workspace, workspace_id and path."),
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
             "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node. If execution.review_request is returned, use it with resource_change to open the owner review."},
             "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to tofu://service addresses or public HTTP(S) URLs. For each execution.service_reviews item, use its review_request with resource_change to open the owner review."},
@@ -76,14 +70,14 @@ enum Network {
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(untagged)]
-enum WorkspaceCandidates {
+pub enum WorkspaceCandidates {
     Explicit(Vec<String>),
     Scope(WorkspaceCandidateScope),
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-enum WorkspaceCandidateScope {
+pub enum WorkspaceCandidateScope {
     Registered,
 }
 
@@ -135,51 +129,7 @@ impl AdviceRequest {
                 "Use workspace_candidates with execute in place of workspace, workspace_id, and path.",
             ));
         }
-        match candidates {
-            WorkspaceCandidates::Explicit(references) => {
-                if references.is_empty() {
-                    return Err(FabricError::invalid("Provide at least one workspace candidate."));
-                }
-                let mut seen = BTreeSet::new();
-                let mut addresses = Vec::new();
-                let mut unresolved = Vec::new();
-                for reference in references {
-                    let (id, alias, relative) = match WorkspaceSelector::resolve_reference(
-                        &reference, None, &inventory.workspaces,
-                    ) {
-                        Ok(location) => location,
-                        Err(error) => {
-                            unresolved.push(format!("{reference:?}: {error}"));
-                            continue;
-                        }
-                    };
-                    let address = logical_workspace_uri(&id, &alias, &relative);
-                    if seen.insert(address.clone()) {
-                        addresses.push(address);
-                    }
-                }
-                Ok(Some(WorkspaceAlternatives { addresses, unresolved, may_review: true }))
-            }
-            WorkspaceCandidates::Scope(WorkspaceCandidateScope::Registered) => {
-                let mut candidates = Vec::new();
-                for workspace in &inventory.workspaces {
-                    for binding in &workspace.bindings {
-                        if binding.mode != WorkspaceMode::ReadWrite {
-                            continue;
-                        }
-                        let address = logical_workspace_uri(&workspace.id, &binding.alias, "");
-                        if resolve_workspace_uri_for(inventory, &address, WORKSPACE_EXEC, now).is_ok() {
-                            candidates.push((
-                                binding.node_id != inventory.home.node_id, !binding.primary, address,
-                            ));
-                        }
-                    }
-                }
-                candidates.sort_unstable();
-                let addresses = candidates.into_iter().map(|(_, _, address)| address).collect();
-                Ok(Some(WorkspaceAlternatives { addresses, unresolved: Vec::new(), may_review: false }))
-            }
-        }
+        candidates.resolve(inventory, now).map(Some)
     }
 
     pub fn for_workspace_candidate(&self, address: String) -> Self {
@@ -214,6 +164,70 @@ impl AdviceRequest {
             path
         };
         Ok(Some((locate(inventory, id, &path)?, path)))
+    }
+}
+
+impl WorkspaceCandidates {
+    pub fn schema(context: &str) -> Value {
+        json!({
+            "description":format!("{context} Use only when any of the alternatives can run the task. Supply registered workspace names, IDs or exact binding addresses in preference order, or use registered for any already-approved workspace."),
+            "anyOf":[
+                {"type":"array","minItems":1,"items":{"type":"string"}},
+                {"type":"string","enum":["registered"]}
+            ]
+        })
+    }
+
+    pub fn allows_review(&self) -> bool {
+        matches!(self, Self::Explicit(_))
+    }
+
+    pub fn resolve(self, inventory: &Inventory, now: f64) -> Result<WorkspaceAlternatives> {
+        match self {
+            Self::Explicit(references) => {
+                if references.is_empty() {
+                    return Err(FabricError::invalid("Provide at least one workspace candidate."));
+                }
+                let mut seen = BTreeSet::new();
+                let mut addresses = Vec::new();
+                let mut unresolved = Vec::new();
+                for reference in references {
+                    let (id, alias, relative) = match WorkspaceSelector::resolve_reference(
+                        &reference, None, &inventory.workspaces,
+                    ) {
+                        Ok(location) => location,
+                        Err(error) => {
+                            unresolved.push(format!("{reference:?}: {error}"));
+                            continue;
+                        }
+                    };
+                    let address = logical_workspace_uri(&id, &alias, &relative);
+                    if seen.insert(address.clone()) {
+                        addresses.push(address);
+                    }
+                }
+                Ok(WorkspaceAlternatives { addresses, unresolved, may_review: true })
+            }
+            Self::Scope(WorkspaceCandidateScope::Registered) => {
+                let mut candidates = Vec::new();
+                for workspace in &inventory.workspaces {
+                    for binding in &workspace.bindings {
+                        if binding.mode != WorkspaceMode::ReadWrite {
+                            continue;
+                        }
+                        let address = logical_workspace_uri(&workspace.id, &binding.alias, "");
+                        if resolve_workspace_uri_for(inventory, &address, WORKSPACE_EXEC, now).is_ok() {
+                            candidates.push((
+                                binding.node_id != inventory.home.node_id, !binding.primary, address,
+                            ));
+                        }
+                    }
+                }
+                candidates.sort_unstable();
+                let addresses = candidates.into_iter().map(|(_, _, address)| address).collect();
+                Ok(WorkspaceAlternatives { addresses, unresolved: Vec::new(), may_review: false })
+            }
+        }
     }
 }
 

@@ -22,10 +22,13 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tofu_agent_runtime::{acp::AcpRuntime, RuntimeBinding};
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
+// Settings handshake and logout request deadlines in docs/modules/auth_providers_billing.md.
+const ANTIGRAVITY_ACP_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_LEGACY_STORE_BYTES: usize = 1024 * 1024;
 
@@ -160,12 +163,12 @@ fn run_antigravity_cli_at(
         return json!({"state":"unavailable"});
     };
     if matches!(operation, AntigravityCliOperation::Logout) {
-        return match runtime.logout() {
+        return match runtime.logout(ANTIGRAVITY_ACP_CONNECT_TIMEOUT) {
             Ok(()) => json!({"state":"login_required"}),
             Err(_) => json!({"state":"unavailable"}),
         };
     }
-    let probe = runtime.probe();
+    let probe = runtime.probe_until(Instant::now() + ANTIGRAVITY_ACP_CONNECT_TIMEOUT);
     let mut status = json!({"state":probe.state});
     if status["state"] == "ready" {
         let models = tofu_oauth::flow_manager::antigravity_normalize_models(&json!(probe.models));

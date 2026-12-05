@@ -159,7 +159,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         | "delete_memory" | "merge_memories" | "read_working_facts" | "record_working_fact"
         | "schedule_create" | "schedule_list"
         | "schedule_manage" | "timer_manage" | tofu_contracts::timer_management::CREATE_NAME
-        | super::device_wait::NAME | super::coordinator_report::NAME
+        | super::device_wait::NAME | super::coordinator_report::NAME | super::coordinator_board::NAME
         | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
         | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" | "resource_execute" => Some(ToolRoute::Storage),

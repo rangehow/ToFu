@@ -3775,18 +3775,42 @@ async fn handle_router_office(
     Some(v4_conditional_read_response(method, headers, &snapshot, request_id))
 }
 
-struct OfficeReportProjection {
+struct OfficeFactGroup {
     facts: BTreeMap<String, Value>,
     coverage: &'static str,
 }
 
-async fn read_office_reports(
+impl OfficeFactGroup {
+    fn record(&mut self, operation: &str, payload: &Value) -> Option<String> {
+        let fact = tofu_channels_router::router::dispatch(operation, payload)
+            .ok()
+            .and_then(|wire| wire.get("fact").cloned());
+        if let Some((key, fact)) = fact.and_then(|fact| {
+            fact["key"].as_str().map(str::to_owned).map(|key| (key, fact))
+        }) {
+            self.facts.insert(key.clone(), fact);
+            Some(key)
+        } else {
+            self.coverage = "unavailable";
+            None
+        }
+    }
+}
+
+struct OfficeProjection {
+    reports: OfficeFactGroup,
+    boards: OfficeFactGroup,
+    board_bindings: BTreeMap<String, i64>,
+}
+
+async fn read_office_facts(
     routes: &NativeRoutes,
     owner_id: i64,
-) -> Result<OfficeReportProjection, RouteStorageError> {
+) -> Result<OfficeProjection, RouteStorageError> {
     let watchdog = watchdog_location(routes, owner_id);
-    let mut facts = BTreeMap::new();
-    let mut coverage = "unsupported";
+    let mut reports = OfficeFactGroup { facts: BTreeMap::new(), coverage: "unsupported" };
+    let mut boards = OfficeFactGroup { facts: BTreeMap::new(), coverage: "complete" };
+    let mut board_bindings = BTreeMap::new();
     let mut after_key = String::new();
     loop {
         let rows = coordination_binding_page(routes, owner_id, &after_key).await?;
@@ -3800,38 +3824,37 @@ async fn read_office_reports(
                 Ok(binding) if binding.availability == "available" => binding,
                 Ok(_) => continue,
                 Err(_) => {
-                    coverage = "unavailable";
+                    reports.coverage = "unavailable";
+                    boards.coverage = "unavailable";
                     continue;
                 }
             };
-            let report = match super::projects::coordinator_report_metadata(routes, owner_id, &binding)
-                .await
-            {
-                Ok(report) => report,
-                Err(_) => {
-                    coverage = "unavailable";
-                    continue;
-                }
-            };
-            let mut pointer = report["latest"].clone();
-            if pointer.is_null() {
-                continue;
-            }
-            pointer["unread"] = report["unread"].clone();
-            let wire = json!({
-                "lead":{"conversationId":binding.conversation_id,"projectPath":binding.project_path},
-                "pointer":pointer,
-            });
-            match tofu_channels_router::router::dispatch("office_facts.report_fact", &wire) {
-Ok(wire) => {
-                    let fact = &wire["fact"];
-                    if let Some(key) = fact["key"].as_str() {
-                        facts.insert(key.to_owned(), fact.clone());
+            let lead = json!({"conversationId":binding.conversation_id,"projectPath":binding.project_path});
+            match super::projects::read_progress_head(
+                routes, owner_id, &binding.project_path, &binding.conversation_id, binding.revision,
+            ).await {
+                Ok(Some(head)) => {
+                    let revision = head.get("board").and_then(|board| board["revision"].as_u64());
+                    if let Some(revision) = revision.filter(|revision| *revision > 0) {
+                        let wire = json!({"lead":lead,"revision":revision});
+                        if let Some(key) = boards.record("office_facts.board_fact", &wire) {
+                            board_bindings.insert(key, binding.revision);
+                        }
                     } else {
-                        coverage = "unavailable";
+                        boards.coverage = "unavailable";
                     }
                 }
-                Err(_) => coverage = "unavailable",
+                Ok(None) => {}
+                Err(_) => boards.coverage = "unavailable",
+            }
+            match super::projects::coordinator_report_metadata(routes, owner_id, &binding).await {
+                Ok(report) if !report["latest"].is_null() => {
+                    let mut pointer = report["latest"].clone();
+                    pointer["unread"] = report["unread"].clone();
+                    reports.record("office_facts.report_fact", &json!({"lead":lead,"pointer":pointer}));
+                }
+                Ok(_) => {}
+                Err(_) => reports.coverage = "unavailable",
             }
         }
         if rows.len() <= PAGE_ROWS {
@@ -3842,7 +3865,7 @@ Ok(wire) => {
             .expect("validated binding key")
             .to_owned();
     }
-    Ok(OfficeReportProjection { facts, coverage })
+    Ok(OfficeProjection { reports, boards, board_bindings })
 }
 
 #[cfg(test)]

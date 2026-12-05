@@ -302,6 +302,9 @@ fn supported_kind(
         | "model_routing.get"
         | "model_routing.secret.get"
         | "turn.get"
+        | "turn.sync.changes"
+        | "turn.sync.page"
+        | "turn.sync.round_directory"
         | "turn.sync.snapshot"
         | "turn.image.get"
         | "turn.attempt.get"
@@ -715,6 +718,10 @@ impl SessionTransport for SqlSession {
             && command_id.is_none()
             && payload.len() == 2 && payload.contains_key("cursor")
             && payload.get("timer_schedule") == Some(&Value::Bool(true));
+        let conversation_watch = operation == crate::contract::contract().conversation_watch_operation
+            && command_id.is_none()
+            && payload.len() == 1
+            && payload.contains_key("cursor");
         let is_chain_id = |id: &Value| {
             id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
         };
@@ -916,11 +923,11 @@ impl SessionTransport for SqlSession {
         if automation_read == Some(false) {
             return Ok(refusal("database_forbidden", "Automation read escaped the configured owner"));
         }
-        if operation == "turn.sync.snapshot"
+        if matches!(operation, "turn.sync.changes" | "turn.sync.page" | "turn.sync.round_directory" | "turn.sync.snapshot")
             && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
         {
-            return Ok(refusal("database_forbidden", "Conversation snapshot escaped the configured owner"));
+            return Ok(refusal("database_forbidden", "Conversation sync read escaped the configured owner"));
         }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
@@ -1047,7 +1054,7 @@ impl SessionTransport for SqlSession {
         }
         let kind = if mailbox_transport.is_some() {
             mailbox_transport
-        } else if billing_read || timer_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
+        } else if billing_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1256,7 +1263,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !wallet && !billing_read
+        if !timer_watch && !conversation_watch && !wallet && !billing_read
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -1310,6 +1317,11 @@ impl SessionTransport for SqlSession {
                     let mut value = response["result"].clone();
                     if timer_watch {
                         value = json!({"cursor":value["cursor"]});
+                    }
+                    if conversation_watch {
+                        if let Some(scopes) = value.get_mut("conversations").and_then(Value::as_array_mut) {
+                            scopes.retain(|scope| scope["userId"].as_u64() == Some(self.owner));
+                        }
                     }
                     // The existing schema marker only describes durable
                     // staging. Advertise dispatch after the authenticated

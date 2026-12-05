@@ -909,7 +909,10 @@ fixture is not an adapter.
 The endpoint defaults to `segmentPayload=full` and a complete Turn set for
 independent and older clients. The SQLite client binds snapshot reads to the
 configured owner before the authority returns the Turn set and replay cursor
-from one transaction. Missing and foreign conversations return HTTP 404. The generated browser client fixes
+from one transaction. History pages, the round directory and durable replay
+use the same owner-bound transport. An idle stream waits on the sidecar's
+existing commit watch and reads committed changes after a wake. Missing and
+foreign conversations return HTTP 404. The generated browser client fixes
 `segmentPayload=refs&toolPayload=lazy&turnWindow=tail-96&artifactHint=has-any`. The artifact
 selector is an additive wire-shape opt-in: the owner-scoped snapshot transaction
 uses a bounded `LIMIT 1` existence query on SQLite and returns `hasArtifacts`,

@@ -1,5 +1,6 @@
 //! One native writer transaction validates a live Coordinator and publishes its report.
 
+use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
@@ -21,6 +22,48 @@ fn digest(input: &str) -> String {
 
 fn integrity(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
+}
+
+fn create_files(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    report: &Publication,
+    report_turn: &str,
+    now_ms: u64,
+) -> io::Result<Vec<Value>> {
+    report
+        .files
+        .iter()
+        .map(|file| {
+            let id = digest(&format!("{report_turn}\0{}", file.path));
+            let created = crate::artifact::create(
+                database,
+                tx,
+                crate::artifact::CreateRequest {
+                    artifact_id: format!("report-file-{}", &id[..48]),
+                    conv_id: report.scope.coordinator_id.clone(),
+                    task_id: report.task_id.clone(),
+                    msg_id: report_turn.to_owned(),
+                    source: "response_file".into(),
+                    source_ref: json!({}),
+                    format: file.stored_format().to_owned(),
+                    title: file.info["filename"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                    content: file.content.clone(),
+                    parent_id: String::new(),
+                    meta: file.metadata(report.scope.owner),
+                    created_at: now_ms,
+                },
+            )?;
+            let artifact: Value = serde_json::from_slice(&created)?;
+            file.receipt(&artifact["artifact"], report.scope.owner)
+                .ok_or_else(|| {
+                    conflict_fence("Report file collided with incompatible artifact evidence")
+                })
+        })
+        .collect()
 }
 
 pub(crate) fn require_scope(
@@ -100,6 +143,15 @@ pub(crate) fn publish(
         Some("conversation_executor"),
     )?.filter(|config| report.authorized_attempt(config)).ok_or_else(|| conflict_fence(DENIED))?;
     require_scope(database, tx, scope)?;
+    if !report.valid_files(
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
+        |data| STANDARD.decode(data).ok(),
+    ) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Invalid Coordinator report file snapshot",
+        ));
+    }
     let namespace = coordinator_report::head_namespace();
     let logical_key = coordinator_report::head_key(owner, &scope.project_path, digest);
     let key = versioned_document::record_key(tenant, owner, namespace, &logical_key)?;
@@ -120,12 +172,27 @@ pub(crate) fn publish(
     let report_turn = report.report_turn_id(digest);
     let existing = crate::turn::get(database, tx, conversation, &report_turn)?;
     let appended = existing.is_none();
-    let turn = match existing {
-        Some(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|_| integrity("Invalid Coordinator report Turn"))?,
+    let (turn, files) = match existing {
+        Some(bytes) => {
+            let turn: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| integrity("Invalid Coordinator report Turn"))?;
+            let ingest = turn["currentAttemptId"]
+                .as_str()
+                .ok_or_else(|| integrity("Missing Coordinator report ingest Attempt"))?;
+            let attempt = crate::turn::attempt_get_with_config(database, tx, ingest, true)?
+                .ok_or_else(|| integrity("Missing Coordinator report ingest Attempt"))?;
+            let attempt: Value = serde_json::from_slice(&attempt)?;
+            let files = report
+                .replay_files(&attempt["config"], digest)
+                .ok_or_else(|| {
+                    conflict_fence("Report idempotency key conflicts with its original files")
+                })?;
+            (turn, files)
+        }
         None => {
+            let files = create_files(database, tx, report, &report_turn, now_ms)?;
             let bytes =
-                crate::turn::append_settled_with_receipt_proof(
+                crate::turn::append_settled_with_config(
                     database,
                     tx,
                     &AppendSettledRequest {
@@ -152,11 +219,12 @@ pub(crate) fn publish(
                             created_at_ms: now_ms,
                         },
                     },
+                    report.file_config(&files, digest),
                 )?
                 .into_bytes();
             let result: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| integrity("Invalid appended Coordinator report Turn"))?;
-            result["turn"].clone()
+            (result["turn"].clone(), files)
         }
     };
     let pointer = report.pointer(&turn, &report_turn).ok_or_else(|| {
@@ -181,5 +249,7 @@ pub(crate) fn publish(
     } else if change.is_some() {
         return Err(integrity(coordinator_report::INVALID_HEAD));
     }
-    Ok(serde_json::to_vec(&report.receipt(&report_turn))?)
+    Ok(serde_json::to_vec(
+        &report.receipt_with_files(&report_turn, files),
+    )?)
 }

@@ -136,6 +136,7 @@ fn verify(sqlite: bool) {
             worker_id: "relay-fixture-worker".into(),
             fencing_token: job["fencingToken"].as_u64().unwrap(),
         },
+        files: Vec::new(),
     };
     seed(
         "turn.attempt.start",

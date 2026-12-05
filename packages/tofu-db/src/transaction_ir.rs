@@ -7321,6 +7321,7 @@ fn prepare_transaction_ir_mode(
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
                         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
                         (tofu_contracts::router_report_notice::CAPABILITY): 1,
+                        (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY): 1
                     }))

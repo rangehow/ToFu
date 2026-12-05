@@ -109,6 +109,8 @@ struct Evidence {
     receipt: Value,
     turn: Value,
     head: Value,
+    attached_report: Value,
+    attached_receipt: Value,
 }
 
 #[derive(Default)]
@@ -125,8 +127,59 @@ impl Evidence {
         assert_eq!(read_head(client), self.head);
         assert_eq!(read_turn(client, &self.report), self.turn);
         assert_eq!(report_command(client, &self.report).unwrap(), self.receipt);
+        let replay = client
+            .command(
+                PUBLISH_OPERATION,
+                self.attached_report.as_object(),
+                Some("attached-report-success"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(replay, self.attached_receipt);
+        let stale = client
+            .command(
+                PUBLISH_OPERATION,
+                self.attached_report.as_object(),
+                Some("attached-report-stale-worker"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(stale.code, "database_conflict");
+        let rows = read_report_artifacts(client);
+        assert_eq!(rows.as_array().unwrap().len(), 2);
         assert_eq!(read_head(client), self.head);
     }
+}
+
+fn report_attachment(path: &str, content: &str) -> Value {
+    json!({
+        "path":path, "format":"markdown", "content":content,
+        "info":{"version":1,"kind":"document","filename":path,"mime":"text/markdown",
+            "sizeBytes":content.len(),"sha256":digest(content),"scriptRisk":false},
+    })
+}
+
+fn pdf_attachment() -> Value {
+    const CONTENT: &str = "%PDF-1.4\n";
+    let envelope = json!({
+        "data":"JVBERi0xLjQK","encoding":"base64","kind":"response_file","version":1,
+    });
+    json!({
+        "path":"decision.pdf", "format":"file", "content":envelope.to_string(),
+        "info":{"version":1,"kind":"attachment","filename":"decision.pdf","mime":"application/pdf",
+            "sizeBytes":CONTENT.len(),"sha256":digest(CONTENT),"scriptRisk":false},
+    })
+}
+
+fn read_report_artifacts(client: &StorageV2Client) -> Value {
+    client
+        .query(
+            "artifact.list",
+            json!({"user_id":1,"conv_id":CONVERSATION}).as_object(),
+            None,
+            None,
+        )
+        .unwrap()
 }
 
 fn verify(
@@ -195,6 +248,7 @@ fn verify(
             worker_id: "coordinator-report-worker".into(),
             fencing_token: 1,
         },
+        files: Vec::new(),
     };
     let job = seed(
         "worker_job.claim_next",
@@ -345,16 +399,119 @@ fn verify(
     let inconsistent = write_head(3, &impossible, "report-inconsistent-attention");
     let mut third = report.clone();
     third.request.idempotency_key = "rolled-back-report".into();
-    assert_eq!(code(&third), "database_integrity");
+    let mut attached_report = serde_json::to_value(&third).unwrap();
+    attached_report["files"] = json!([
+        report_attachment("findings.md", "# Findings\nVerified evidence"),
+        pdf_attachment(),
+    ]);
+    assert_eq!(
+        client
+            .command(
+                PUBLISH_OPERATION,
+                attached_report.as_object(),
+                Some("attached-report-fault"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_integrity",
+    );
     assert_eq!(
         turn(&third),
         Value::Null,
         "an invalid attention witness rolled back the staged append"
     );
+    assert_eq!(
+        read_report_artifacts(client),
+        json!([]),
+        "failed report leaked an artifact"
+    );
     assert_eq!(head()["version"], inconsistent["version"]);
     let restored = write_head(4, &second_head["value"], "report-restore-attention");
     let second_head = head();
     assert_eq!(second_head["version"], restored["version"]);
+    let mut forged_file = attached_report.clone();
+    forged_file["files"][1]["info"]["sha256"] = json!("0".repeat(64));
+    assert!(client
+        .command(
+            PUBLISH_OPERATION,
+            forged_file.as_object(),
+            Some("attached-report-forged-digest"),
+            None,
+        )
+        .is_err());
+    assert_eq!(head(), second_head);
+    assert_eq!(turn(&third), Value::Null);
+    assert_eq!(read_report_artifacts(client), json!([]));
+    let attached_receipt = client
+        .command(
+            PUBLISH_OPERATION,
+            attached_report.as_object(),
+            Some("attached-report-success"),
+            None,
+        )
+        .unwrap();
+    assert_eq!(attached_receipt["published"], true);
+    assert_eq!(attached_receipt["turnId"], third.report_turn_id(digest));
+    let files = attached_receipt["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let artifacts = read_report_artifacts(client);
+    let artifacts = artifacts.as_array().unwrap();
+    assert_eq!(artifacts.len(), 2);
+    for (file, (filename, kind)) in files
+        .iter()
+        .zip([("findings.md", "document"), ("decision.pdf", "file")])
+    {
+        assert_eq!(file["filename"], filename);
+        assert_eq!(file["kind"], kind);
+        assert!(artifacts
+            .iter()
+            .any(|artifact| artifact["id"] == file["artifactId"]));
+    }
+    let attached_head = head();
+    assert_eq!(
+        client
+            .command(
+                PUBLISH_OPERATION,
+                attached_report.as_object(),
+                Some("attached-report-replay-without-outer-receipt"),
+                None,
+            )
+            .unwrap(),
+        attached_receipt,
+    );
+    let mut reordered_metadata = attached_report.clone();
+    let info = reordered_metadata["files"][1]["info"].as_object_mut().unwrap();
+    let mut entries: Vec<_> = std::mem::take(info).into_iter().collect();
+    entries.reverse();
+    info.extend(entries);
+    assert_eq!(
+        client
+            .command(
+                PUBLISH_OPERATION,
+                reordered_metadata.as_object(),
+                Some("attached-report-reordered-metadata"),
+                None,
+            )
+            .unwrap(),
+        attached_receipt,
+    );
+    let mut changed_files = attached_report.clone();
+    changed_files["files"][0] = report_attachment("findings.md", "# Replacement");
+    assert_eq!(
+        client
+            .command(
+                PUBLISH_OPERATION,
+                changed_files.as_object(),
+                Some("attached-report-changed"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_conflict",
+    );
+    assert_eq!(head(), attached_head);
+    assert_eq!(read_report_artifacts(client).as_array().unwrap().len(), 2);
     // The envelope revision is authoritative even if an old projected field
     // still contains the previous value.
     put_binding(1, "report-binding-replaced");
@@ -362,11 +519,13 @@ fn verify(
     stale.request.idempotency_key = "stale-publication".into();
     assert_eq!(code(&stale), "database_conflict");
     assert_eq!(turn(&stale), Value::Null);
-    assert_eq!(head(), second_head);
+    assert_eq!(head(), attached_head);
     Evidence {
         report,
         receipt: published,
         turn: first_turn,
-        head: second_head,
+        head: attached_head,
+        attached_report,
+        attached_receipt,
     }
 }

@@ -1,4 +1,5 @@
 //! Ordinary attended Turn -> resident publication tool -> immutable HTTP download.
+use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use tofu_core_rs::engine::storage_v2::read_attempt;
@@ -104,6 +105,7 @@ fn verify_publication(root: PathBuf, connection: Value) {
     });
 
     let log_path = root.join("publish-resident.stderr");
+    let state_path = root.join("data/execution-service.json");
     let mut resident = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -114,7 +116,8 @@ fn verify_publication(root: PathBuf, connection: Value) {
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
-            .stdout(Stdio::null())
+            .env("TOFU_TEST_GUIDANCE_STATE", &state_path)
+            .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log_path).unwrap())
             .spawn()
             .unwrap(),
@@ -122,20 +125,21 @@ fn verify_publication(root: PathBuf, connection: Value) {
         data_dir: root.clone(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
-    let next = || {
+    wait_for_resident_ready(&mut resident, &state_path, &log_path);
+    let next = |phase| {
         received
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
             .unwrap_or_else(|error| {
-                panic!("{error}: {}", std::fs::read_to_string(&log_path).unwrap())
+                panic!("waiting for provider {phase}: {error}: {}", std::fs::read_to_string(&log_path).unwrap())
             })
     };
-    let first = next();
+    let first = next("tool call");
     assert!(first["tools"]
         .as_array()
         .unwrap()
         .iter()
         .any(|tool| tool["function"]["name"] == "publish_response_file"));
-    let second = next();
+    let second = next("tool receipt");
     let results = second["messages"].as_array().unwrap();
     let tool_result = |id| {
         results
@@ -159,30 +163,7 @@ fn verify_publication(root: PathBuf, connection: Value) {
         hard_link_result.contains("unchanged regular workspace file"),
         "expected the hard-linked file to be refused: {hard_link_result}"
     );
-    let deadline = Instant::now() + Duration::from_secs(20);
-    loop {
-        let current = read_attempt(&client, 1, attempt_id, false).unwrap();
-        if current["status"] == "completed" {
-            break;
-        }
-        let job = client
-            .query(
-                "worker_job.get",
-                json!({"task_id":current["taskId"]}).as_object(),
-                None,
-                None,
-            )
-            .unwrap();
-        assert!(
-            current["status"] != "failed"
-                && job["status"] != "failed"
-                && Instant::now() < deadline
-                && resident.child.try_wait().unwrap().is_none(),
-            "{current}; worker job: {job}; {}",
-            std::fs::read_to_string(&log_path).unwrap()
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    wait_for_resident_attempt(&client, attempt_id, &mut resident, &log_path);
 
     std::fs::remove_file(published_src).unwrap();
     let id = receipt["id"].as_str().unwrap();

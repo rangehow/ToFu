@@ -220,6 +220,7 @@ fn health_payload(observers: &ControlObservers) -> Value {
         "ready": ready,
         (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
         (tofu_contracts::router_report_notice::CAPABILITY): 1,
+        (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
         "ownerScopedOrchestrationRoleChain": 1,
         "ownerScopedDesktopConnectionObservation": 1,
         "ownerScopedDesktopDeviceWaitSelector": 1,

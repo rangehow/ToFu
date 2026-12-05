@@ -507,29 +507,61 @@ async fn save_paper_library_entry(
     owner_id: i64,
     paper_id: &str,
     entry: &Map<String, Value>,
-) {
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
-    payload.insert("paper_id".to_owned(), Value::String(paper_id.to_owned()));
-    payload.insert("paper".to_owned(), Value::Object(entry.clone()));
-    let _ = routes.command("paper.library.upsert", payload, None).await;
+) -> Result<String, String> {
+    let unavailable = || "Paper library storage is unavailable".to_owned();
+    let identity = Map::from_iter([
+        ("user_id".to_owned(), Value::from(owner_id)),
+        ("id".to_owned(), Value::String(paper_id.to_owned())),
+    ]);
+    let previous = routes.query("paper.library.get", identity).await.map_err(|_| unavailable())?;
+    if !previous.is_null() && !previous.is_object() {
+        return Err(unavailable());
+    }
+    let retained = if previous["paperHash"] == entry["paper_hash"] { &previous } else { &Value::Null };
+    let title = retained["title"].as_str().filter(|title| !title.is_empty())
+        .or_else(|| entry["title"].as_str()).unwrap_or_default().to_owned();
+    let now = now_millis();
+    let payload = json!({
+        "user_id":owner_id, "id":paper_id, "title":title,
+        "pdf_url":entry["pdf_url"], "pdf_filename":entry["filename"], "paper_hash":entry["paper_hash"],
+        "arxiv_id":entry.get("arxiv_id").and_then(Value::as_str)
+            .or_else(|| retained["arxivId"].as_str()).unwrap_or_default(),
+        "parsed_text":entry["parsed_text"], "parser_version":"native_pdf_parser",
+        "qa_history":retained["qaHistory"].as_array().map(|_| retained["qaHistory"].to_string())
+            .unwrap_or_else(|| "[]".to_owned()),
+        "images":entry["images"].to_string(),
+        "babel_cache":retained["babelCache"].as_object().map(|_| retained["babelCache"].to_string())
+            .unwrap_or_else(|| "{}".to_owned()),
+        "page_count":entry["pages"], "folder_id":previous["folderId"].as_str().unwrap_or_default(),
+        "created_at":previous["createdAt"].as_i64().filter(|clock| *clock > 0).unwrap_or(now),
+        "updated_at":now,
+    });
+    let receipt = format!("paper-upload:{owner_id}:{}", sha256_hex(payload.to_string().as_bytes()));
+    let Value::Object(payload) = payload else { unreachable!() };
+    let saved = routes.command("paper.library.put", payload, Some(receipt)).await.map_err(|_| unavailable())?;
+    if saved["saved"] != true {
+        return Err(unavailable());
+    }
+    Ok(title)
 }
 
 async fn ingest_pdf_bytes_into_library(
     routes: &NativeRoutes,
     owner_id: i64,
+    paper_id: Option<&str>,
     pdf_bytes: Vec<u8>,
     filename: String,
     title_hint: Option<String>,
     arxiv_id: Option<String>,
     authors: Vec<String>,
     abstract_text: Option<String>,
-) -> Result<Map<String, Value>, String> {
+) -> Result<Map<String, Value>, (StatusCode, String)> {
     if pdf_bytes.len() < 16 || !pdf_bytes.starts_with(b"%PDF-") {
-        return Err("Invalid PDF file (missing %PDF header)".to_owned());
+        return Err((StatusCode::BAD_REQUEST, "Invalid PDF file (missing %PDF header)".to_owned()));
     }
     let full_hash = sha256_hex(&pdf_bytes);
     let phash = full_hash[..16.min(full_hash.len())].to_owned();
+    let paper_id = paper_id.unwrap_or(&phash);
     let safe_name = format!(
         "{}_{}.pdf",
         phash,
@@ -546,31 +578,35 @@ async fn ingest_pdf_bytes_into_library(
     let img_dir = paper_images_dir(routes, &phash);
     let phash_clone = phash.clone();
     let pdf_len = pdf_bytes.len();
+    let save_failed = || (StatusCode::INTERNAL_SERVER_ERROR, "Could not save the PDF".to_owned());
     let (pages, text, images) =
-        tokio::task::spawn_blocking(move || -> Result<(usize, String, Vec<Value>), String> {
-            std::fs::create_dir_all(&pdir)
-                .map_err(|e| format!("Failed creating papers dir: {e}"))?;
-            std::fs::write(&pdf_path, &pdf_bytes).map_err(|e| format!("Failed saving PDF: {e}"))?;
+        tokio::task::spawn_blocking(move || -> std::io::Result<(usize, String, Vec<Value>)> {
+            std::fs::create_dir_all(&pdir)?;
+            std::fs::write(&pdf_path, &pdf_bytes)?;
             let (pages, text) = inspect_pdf_bytes(&pdf_bytes);
             let images = extract_embedded_jpegs(&pdf_bytes, &img_dir, &phash_clone);
             Ok((pages, text, images))
         })
         .await
-        .map_err(|e| e.to_string())??;
+        .map_err(|_| save_failed())?
+        .map_err(|_| save_failed())?;
 
     let title = title_hint
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| filename.trim_end_matches(".pdf").to_owned());
     let now = now_seconds();
     let mut out = Map::new();
-    out.insert("id".to_owned(), Value::String(phash.clone()));
+    out.insert("ok".to_owned(), Value::Bool(true));
+    out.insert("id".to_owned(), Value::String(paper_id.to_owned()));
     out.insert("paper_hash".to_owned(), Value::String(phash.clone()));
     out.insert("sha256".to_owned(), Value::String(full_hash));
     out.insert("filename".to_owned(), Value::String(safe_name.clone()));
     out.insert("original_filename".to_owned(), Value::String(filename));
     out.insert("title".to_owned(), Value::String(title));
     out.insert("pages".to_owned(), Value::from(pages));
+    out.insert("total_pages".to_owned(), Value::from(pages));
     out.insert("size_bytes".to_owned(), Value::from(pdf_len));
+    out.insert("text_length".to_owned(), Value::from(text.chars().count()));
     out.insert("text".to_owned(), Value::String(text.clone()));
     out.insert("parsed_text".to_owned(), Value::String(text));
     out.insert("images".to_owned(), Value::Array(images));
@@ -593,7 +629,9 @@ async fn ingest_pdf_bytes_into_library(
     out.insert("created_at".to_owned(), Value::from(now));
     out.insert("updated_at".to_owned(), Value::from(now));
 
-    save_paper_library_entry(routes, owner_id, &phash, &out).await;
+    let title = save_paper_library_entry(routes, owner_id, paper_id, &out).await
+        .map_err(|message| (StatusCode::SERVICE_UNAVAILABLE, message))?;
+    out.insert("title".to_owned(), Value::String(title));
     Ok(out)
 }
 
@@ -875,9 +913,17 @@ pub(crate) async fn handle(
                 .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "paper.pdf".to_owned());
+            let paper_id = match parts.iter().find(|part| part.name == "paper_id") {
+                None => None,
+                Some(part) => match std::str::from_utf8(&part.data) {
+                    Ok(id) if super::paper::is_valid_paper_id(id) => Some(id),
+                    _ => return Some(v4_bad_request(method, "Invalid paper_id", path, request_id)),
+                },
+            };
             match ingest_pdf_bytes_into_library(
                 routes,
                 owner_id,
+                paper_id,
                 file_part.data.clone(),
                 filename,
                 None,
@@ -892,7 +938,7 @@ pub(crate) async fn handle(
                     StatusCode::OK,
                     &Value::Object(doc),
                 )),
-                Err(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
+                Err((status, msg)) => Some(v4_status_problem(method, status, &msg, path, request_id)),
             }
         }
         "/api/paper/fetch-arxiv-stream" => {
@@ -982,6 +1028,7 @@ pub(crate) async fn handle(
                         match ingest_pdf_bytes_into_library(
                             &bg_routes,
                             owner_id,
+                            None,
                             r.body,
                             format!("{arxiv_id}.pdf"),
                             title,
@@ -994,7 +1041,7 @@ pub(crate) async fn handle(
                             Ok(doc) => {
                                 emit(&tx, "done", Value::Object(doc)).await;
                             }
-                            Err(err) => {
+                            Err((_, err)) => {
                                 emit(&tx, "error", json!({"error": err})).await;
                             }
                         }
@@ -1106,6 +1153,7 @@ pub(crate) async fn handle(
             match ingest_pdf_bytes_into_library(
                 routes,
                 owner_id,
+                None,
                 pdf_resp,
                 format!("{arxiv_id}.pdf"),
                 title,
@@ -1121,7 +1169,7 @@ pub(crate) async fn handle(
                     &Value::Object(doc),
                     request_id,
                 )),
-                Err(msg) => Some(v4_bad_request(method, &msg, path, request_id)),
+                Err((status, msg)) => Some(v4_status_problem(method, status, &msg, path, request_id)),
             }
         }
         "/api/v4/paper/search-arxiv" => {

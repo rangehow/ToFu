@@ -526,7 +526,9 @@ data refreshes the cached response.
 
 `contracts/conversation_lifecycle_v1.yaml` is the machine-readable authority
 for delete, restore, clone, purge, and trash retention. Delete, restore and
-clone use the configured storage authority's owner-scoped transactions.
+clone use the configured storage authority's owner-scoped transactions. A
+restore request outside the caller's active or recoverable records returns
+404.
 
 | Action | Endpoint | Success |
 |---|---|---|

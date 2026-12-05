@@ -109,6 +109,7 @@ fn verify_catalog_cache(address: SocketAddr) {
     let restored = json_response(&request(address, "POST", &format!("{CATALOG}/{hidden}/restore")), 200);
     assert_eq!(restored["data"]["restored"], true);
     assert_eq!(restored["data"]["turnCount"], 1);
+    json_response(&request(address, "POST", &format!("{CATALOG}/{hidden}/restore")), 409);
     let clone = request_with_body(address, "POST", &format!("{CATALOG}/{hidden}/clone"),
         None, r#"{"conversationId":"catalog-copy","title":"Retained copy"}"#);
     let clone = json_response(&clone, 200);

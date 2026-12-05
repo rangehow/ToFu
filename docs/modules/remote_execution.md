@@ -1043,7 +1043,16 @@ an already queued human or Goal continuation, or a newer Stop blocks the
 observed connection. The v3 desktop poll forwards only new accepted connection
 observations for the active registry binding. It reads the known device’s
 pending-index prefix and keeps the normal command response even if wait
-delivery fails. The resident agent tool still needs wiring.
+delivery fails. Each accepted v3 poll replaces at most one positive observation
+per owned node, without a heartbeat receipt. Registration checks that
+observation and the current bridge credential in the same transaction that
+would add the wait. The liveness window comes from
+`contracts/device_routing_v1.schema.json`. A fresh observation returns
+`online` without adding a wait. An accepted observation that commits after
+registration scans the pending index. If a poll was accepted before the wait
+was created, the next heartbeat checks for waits newer than its preceding
+observation. Expired or revoked observations confer
+no positive liveness evidence. The resident agent tool still needs wiring.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

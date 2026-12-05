@@ -5,9 +5,10 @@ use std::io;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tofu_contracts::desktop_device_waits::{
-    Registration,
-    RegistrationRecord::{Get, Put},
+    Observation, Registration,
+    RegistrationRecord::{Get, Online, Put},
     RegistrationRejection::{self, Forbidden, Integrity, Invalid},
+    OBSERVATIONS,
 };
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
@@ -59,6 +60,19 @@ pub(crate) fn register(
         },
         |operation| {
             let bytes = match operation {
+                Online(node) => {
+                    let owner_key = format!("{owner}:{agent_id}");
+                    let row = read_record(database, transaction, OBSERVATIONS, &owner_key)?;
+                    let observation =
+                        Observation::load(owner, agent_id, &row).map_err(rejection)?;
+                    let online = match observation {
+                        Some(observation) if observation.fresh_at(now_ms) => {
+                            usable_bridge(database, transaction, &observation, node, now_ms)?
+                        }
+                        _ => false,
+                    };
+                    return Ok(Value::Bool(online));
+                }
                 Get(namespace, key) => versioned_document::get(
                     database,
                     transaction,
@@ -263,4 +277,97 @@ pub(crate) fn deliver(
         return Err(integrity());
     }
     encode(json!({"outcome":outcome,"wait":pending.wait,"execution_task_id":execution}))
+}
+
+fn read_record(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    namespace: &str,
+    key: &str,
+) -> io::Result<Value> {
+    let key_bytes = record_key(tx.tenant_id(), tx.owner_user_id(), namespace, key)?;
+    versioned_document::get(database, tx, &key_bytes, namespace, key)?
+        .map(|bytes| serde_json::from_slice::<Value>(&bytes).map_err(io::Error::other))
+        .transpose()
+        .map(|row| row.unwrap_or(Value::Null))
+}
+
+fn usable_bridge(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    observation: &Observation,
+    node: &Value,
+    now_ms: u64,
+) -> io::Result<bool> {
+    use tofu_contracts::desktop_pairing::{binding_version, NODE_CREDENTIALS};
+    let owner = tx.owner_user_id();
+    if !observation.matches_node(owner, node)
+        || (!observation.tenant_label.is_empty()
+            && observation.tenant_label != tx.tenant_id().to_string())
+    {
+        return Ok(false);
+    }
+    let key = format!("{owner}:{}", observation.credential_id);
+    let reverse = read_record(database, tx, NODE_CREDENTIALS, &key)?;
+    if binding_version(
+        &reverse,
+        owner,
+        &observation.credential_id,
+        &observation.agent_id,
+    )
+    .is_none()
+    {
+        return Ok(false);
+    }
+    let boundary = crate::credential::Boundary {
+        owner_user_id: owner,
+        tenant_label: observation.tenant_label.clone(),
+    };
+    let Some(credential) =
+        crate::credential::get(database, tx, &boundary, &observation.credential_id)?
+    else {
+        return Ok(false);
+    };
+    let credential: Value = serde_json::from_slice(&credential).map_err(io::Error::other)?;
+    Ok(observation.permits_credential(&credential, now_ms))
+}
+
+pub(crate) fn observe(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    observation: &Observation,
+    now_ms: u64,
+) -> io::Result<Vec<u8>> {
+    use serde_json::json;
+    use tofu_contracts::desktop_pairing::NODES;
+    let owner = tx.owner_user_id();
+    let key = observation.key(owner);
+    let node = read_record(database, tx, NODES, &key)?;
+    if !usable_bridge(database, tx, observation, &node["value"], now_ms)? {
+        return Err(rejection(Forbidden(
+            "Desktop observation requires the active owner bridge binding",
+        )));
+    }
+    let row = read_record(database, tx, OBSERVATIONS, &key)?;
+    let previous = Observation::load(owner, &observation.agent_id, &row).map_err(rejection)?;
+    let Some((next, new_connection, previous_observed_at)) =
+        observation.clone().publish(owner, previous, now_ms)
+    else {
+        return serde_json::to_vec(&json!({"observed":false,"newConnection":false}))
+            .map_err(io::Error::other);
+    };
+    versioned_document::put(
+        database,
+        tx,
+        PutRequest {
+            key: record_key(tx.tenant_id(), owner, OBSERVATIONS, &key)?,
+            namespace: OBSERVATIONS.into(),
+            logical_key: key,
+            value_json: serde_json::to_vec(&next).map_err(io::Error::other)?,
+            expected_version: Some(row["version"].as_u64().unwrap_or(0)),
+            updated_at_ms: now_ms,
+        },
+    )?;
+    serde_json::to_vec(&json!({"observed":true,"newConnection":new_connection,"previousObservedAt":previous_observed_at}))
+        .map_err(io::Error::other)
 }

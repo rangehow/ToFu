@@ -119,7 +119,7 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
     else {
         return fail("database_conflict", "Desktop wait requires the current running conversation attempt");
     };
-    use waits::RegistrationRecord::{Get, Put};
+    use waits::RegistrationRecord::{Get, Online, Put};
 
     let settings = load(current.get("settings_json"))?;
     let config = load(current.get("config_json"))?;
@@ -139,6 +139,18 @@ fn register(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Va
             format!("dw-{created_at:013}-{}", &nonce[..12])
         },
         |operation| match operation {
+            Online(node) => {
+                let key = format!("{owner}:{agent_id}");
+                let row = get(session, waits::OBSERVATIONS, &key)?;
+                let stamp = waits::Observation::load(owner, agent_id, &row).map_err(registration_error)?;
+                let online = match stamp {
+                    Some(stamp) if stamp.fresh_at(created_at) => {
+                        usable_bridge(session, owner, &stamp, node, created_at)?
+                    }
+                    _ => false,
+                };
+                Ok(Value::Bool(online))
+            }
             Get(namespace, key) => get(session, namespace, key),
             Put(namespace, key, value, version) => put(session, namespace, key, value, version),
         },
@@ -299,4 +311,57 @@ fn deliver(session: &Session<'_>, owner: u64, payload: &Payload) -> OpResult<Val
     } else {
         Ok(value)
     }
+}
+
+fn usable_bridge(
+    session: &Session<'_>,
+    owner: u64,
+    observation: &waits::Observation,
+    node: &Value,
+    now_ms: u64,
+) -> OpResult<bool> {
+    use tofu_contracts::desktop_pairing::{binding_version, NODE_CREDENTIALS};
+    if !observation.tenant_label.is_empty() || !observation.matches_node(owner, node) {
+        return Ok(false);
+    }
+    let key = format!("{owner}:{}", observation.credential_id);
+    let reverse = get(session, NODE_CREDENTIALS, &key)?;
+    if binding_version(&reverse, owner, &observation.credential_id, &observation.agent_id).is_none() {
+        return Ok(false);
+    }
+    let credential = credential_get(
+        session,
+        json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":observation.credential_id,
+        })
+        .as_object()
+        .unwrap(),
+    )?;
+    Ok(observation.permits_credential(&credential, now_ms))
+}
+
+pub(crate) fn observe(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::desktop_pairing::NODES;
+    let Some(owner) = payload.get("owner_user_id").and_then(Value::as_u64) else {
+        return fail("database_forbidden", "Desktop observation has no configured owner");
+    };
+    let Some(observation) = waits::observed_sqlite(owner, payload) else {
+        return fail("database_forbidden", "Desktop observation escaped its configured owner");
+    };
+    let now_ms = records::now_ms() as u64;
+    if !observation.valid(now_ms) {
+        return fail("database_protocol_error", "Invalid desktop connection observation");
+    }
+    let key = observation.key(owner);
+    let node = get(session, NODES, &key)?;
+    if !usable_bridge(session, owner, &observation, &node["value"], now_ms)? {
+        return fail("database_forbidden", "Desktop observation requires the active owner bridge binding");
+    }
+    let row = get(session, waits::OBSERVATIONS, &key)?;
+    let previous = waits::Observation::load(owner, &observation.agent_id, &row).map_err(registration_error)?;
+    let Some((next, new_connection, previous_observed_at)) = observation.publish(owner, previous, now_ms) else {
+        return Ok(json!({"observed":false,"newConnection":false}));
+    };
+    put(session, waits::OBSERVATIONS, &key, &next, row["version"].as_u64().unwrap_or(0))?;
+    Ok(json!({"observed":true,"newConnection":new_connection,"previousObservedAt":previous_observed_at}))
 }

@@ -4065,6 +4065,9 @@ fn compile_record(
     }
     let namespace = required_text(&payload, "namespace", 128)?.to_owned();
     let namespace_for_guard = namespace.clone();
+    if namespace == tofu_contracts::desktop_device_waits::OBSERVATIONS {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     if matches!(
         namespace.as_str(),
         crate::generated_project_dispatch_storage::HEADS
@@ -11183,6 +11186,26 @@ fn compile_credential(
             }],
             result(),
         ),
+        "credential.touch" if payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE) => {
+            use tofu_contracts::desktop_device_waits::{Observation, OBSERVE};
+            if payload.keys().any(|key| !matches!(key.as_str(), "owner_user_id" | "user_id" | OBSERVE))
+                || payload.get("owner_user_id").and_then(Value::as_u64) != Some(admitted.request.owner_id)
+                || payload.get("user_id").is_some_and(|id| id.as_u64() != Some(admitted.request.owner_id))
+            {
+                return Err(SemanticExecutionError::AuthorityScopeMismatch);
+            }
+            let observation: Observation = serde_json::from_value(payload[OBSERVE].clone())
+                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            if !observation.valid(authority_now_ms) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            (
+                vec![TransactionIrStep::DesktopConnectionObservation {
+                    observation: Box::new(observation), now_unix_ms: authority_now_ms, slot: 0,
+                }],
+                result(),
+            )
+        }
         "credential.touch" => (
             vec![TransactionIrStep::CredentialTouch {
                 boundary: boundary()?,

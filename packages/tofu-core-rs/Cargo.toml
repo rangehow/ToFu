@@ -46,6 +46,7 @@ tofu-paper = { path = "../tofu-paper" }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-scheduler = { path = "../tofu-scheduler" }
 tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
+tofu-agent-core = { path = "../tofu-agent-core" }
 tofu-tasks-core = { path = "../tofu-tasks-core" }
 tofu-tasks-runtime = { path = "../tofu-tasks-runtime" }
 tofu-tools = { path = "../tofu-tools" }

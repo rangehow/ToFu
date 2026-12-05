@@ -178,6 +178,7 @@ fn sqlite_timer_check_delivers_recorded_readiness_without_an_extra_poll() {
         }),
         |_, _| {},
     );
+    super::timer_recovery::wait_for_timer_recovery(&server);
     let now = "2026-12-04T09:00:00";
     sidecar.seed(
         "conversation.create",

@@ -9,6 +9,7 @@
 //! `run_check` composes the same graph without binding, so an operator or a
 //! test can inspect the truthful composition report.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::net::TcpListener;
@@ -90,9 +91,20 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     });
 
     let host = Arc::clone(&composition.host);
-    tofu_front_host::serve(listener, host, shutdown_rx)
-        .await
-        .map_err(|error| ServerError::Serve(error.to_string()))?;
+    let composition = Arc::new(composition);
+    let stop_timer_recovery = Arc::new(AtomicBool::new(false));
+    let timer_recovery = {
+        let composition = Arc::clone(&composition);
+        let logger = Arc::clone(&logger);
+        let stopping = Arc::clone(&stop_timer_recovery);
+        tokio::spawn(async move {
+            composition.recover_saved_ready_timers(&logger, || stopping.load(Ordering::Acquire)).await
+        })
+    };
+    let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
+    stop_timer_recovery.store(true, Ordering::Release);
+    let _ = timer_recovery.await;
+    served.map_err(|error| ServerError::Serve(error.to_string()))?;
     composition.execution.shutdown();
     composition.lifecycle.transition(LifecycleState::Stopped);
     logger.info(

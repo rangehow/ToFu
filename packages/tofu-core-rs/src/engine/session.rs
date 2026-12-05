@@ -33,7 +33,7 @@ use super::cancel::CancelToken;
 use super::checkpoint::{build_checkpoint, settle_plan, CheckpointInput};
 use super::context::{
     enforce_context_before_round, maybe_offload_large_tool_result, ArtifactOffloadPort,
-    ContextBudgetConfig, ContextEnforcement, DEFAULT_MAX_INLINE_TOOL_CHARS,
+    ContextBudgetConfig, ContextEnforcement, ScheduledSummary, DEFAULT_MAX_INLINE_TOOL_CHARS,
 };
 use super::cost::TurnUsageTotals;
 use super::events::Emitter;
@@ -96,6 +96,8 @@ pub struct Ports<'a> {
 pub struct RuntimeOptions<'a> {
     /// Automatic context budget enforcement & L2 summary compaction.
     pub context_budget: Option<ContextBudgetConfig>,
+    /// Fenced owner's first-round summary using an exact zero-cost exchange.
+    pub scheduled_summary: Option<ScheduledSummary<'a>>,
     /// Durable artifact offloader for oversized tool results (`tool_compacted`).
     pub artifact_offloader: Option<&'a dyn ArtifactOffloadPort>,
     /// Repair & schema-validate malformed tool arguments before effect entry.
@@ -296,7 +298,13 @@ impl Loop<'_> {
                 return self.settle_storage_failure(&error);
             }
             let mut compacted = false;
-            if let Some(ref budget_cfg) = self.runtime.context_budget {
+            let mut applied_scheduled_request = None;
+            let scheduled = self.runtime.scheduled_summary.as_ref().filter(|_| round == 1);
+            let budgets = [
+                scheduled.map(|summary| (&summary.budget, Some(summary))),
+                self.runtime.context_budget.as_ref().map(|budget| (budget, None)),
+            ];
+            for (budget_cfg, scheduled) in budgets.into_iter().flatten() {
                 let active_model = self.fallback.model_for_request(false).to_owned();
                 let mut summary_usage = None;
                 let enforcement = enforce_context_before_round(
@@ -308,6 +316,7 @@ impl Loop<'_> {
                     self.ports.store,
                     self.cancel,
                     &mut summary_usage,
+                    scheduled,
                 );
                 if let Some(usage) = summary_usage {
                     let fields = self.trace.usage_totals.record_round(
@@ -328,6 +337,10 @@ impl Loop<'_> {
                             self.emit(ev_type, fields);
                         }
                         self.flush_events();
+                        if adopted {
+                            applied_scheduled_request = scheduled.map(|summary| summary.request_id);
+                            break;
+                        }
                     }
                     ContextEnforcement::Cancelled => {
                         return self.settle_stopped("");
@@ -426,6 +439,7 @@ impl Loop<'_> {
                                     &self.trace.content,
                                     &self.trace.messages,
                                     compacted,
+                                    applied_scheduled_request,
                                 );
                             }
                             return self.settle_done(round, &finish_reason);

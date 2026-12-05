@@ -1287,6 +1287,7 @@ fn context_l1_artifact_offload_and_l2_summary_compaction_with_real_tofudb() {
         },
         &RuntimeOptions {
             context_budget: Some(ctx_cfg),
+            scheduled_summary: None,
             artifact_offloader: Some(&offloader),
             enable_tool_input_repair: true,
             tool_schemas: Some(&tools.tool_schemas),
@@ -1423,6 +1424,7 @@ fn tool_input_repair_salvages_malformed_json_and_blocks_schema_violation_before_
         },
         &RuntimeOptions {
             context_budget: None,
+            scheduled_summary: None,
             artifact_offloader: None,
             enable_tool_input_repair: true,
             tool_schemas: Some(&schemas),
@@ -1603,6 +1605,7 @@ fn concurrent_streaming_executes_readonly_during_stream_and_barriers_mutating() 
         },
         &RuntimeOptions {
             context_budget: None,
+            scheduled_summary: None,
             artifact_offloader: None,
             enable_tool_input_repair: true,
             tool_schemas: None,

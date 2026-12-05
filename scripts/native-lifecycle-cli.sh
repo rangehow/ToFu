@@ -17,7 +17,7 @@ exec_native_lifecycle() {
     "$(type -P tofu || true)"
   do
     if [[ -f "$candidate" && -x "$candidate" ]]; then
-      exec "$candidate" ctl "$action" --project "$project" --ensure --require-approval --check-inherited-env "$@"
+      exec "$candidate" ctl "$action" --project "$project" --check-inherited-env "$@"
     fi
   done
   echo "tofu CLI not found for $project. Build it with make build-native or add tofu to PATH." >&2

@@ -190,15 +190,15 @@ fn verify_swarm_status(sqlite: bool) {
         );
         assert_eq!(unrelated["data"]["known"], false);
     }
-    let terminal = |key, user_id: Value| {
+    let terminal = |key, run_id, user_id: Value| {
         json!({
-            "swarm_key":key,"conv_id":key,"task_id":"ended-run",
+            "swarm_key":key,"conv_id":key,"task_id":run_id,
             "status":"terminated","now_ms":1,"specs":[],"config":{"user_id":user_id}
         })
     };
     seed(
         "swarm.session.save",
-        terminal("cold-swarm", json!(1)),
+        terminal("cold-swarm", "ended-run", json!(1)),
         "swarm-status-terminated",
     );
     seed(
@@ -212,7 +212,7 @@ fn verify_swarm_status(sqlite: bool) {
     if sql.is_some() {
         seed(
             "swarm.session.save",
-            terminal("foreign-cold-swarm", json!(2)),
+            terminal("foreign-cold-swarm", "foreign-ended-run", json!(2)),
             "swarm-status-foreign-terminated",
         );
         for op in ["swarm.session.get", "swarm.agents.page"] {

@@ -64,10 +64,13 @@ It avoids the CLI's extraction-before-validation path. The installation owner
 validates ZIP policy, unambiguous guide/frontmatter and complete resource seals
 in private staging, without mutating the installed catalog.
 
-`SkillArtifactStore` copies every sealed file into an explicit private owned
+The Rust `SkillArtifactStore` in the knowledge-studio skills domain copies
+every sealed file into an explicit private owned
 scope, verifies copied bytes, fsyncs files and directories, then atomically
-publishes immutable content. Its manifest lives beside the package. An existing
-digest is reverified and synced before reuse; a changed package fails closed.
+publishes immutable content. Its manifest lives beside the package. Linux
+publishes with an atomic no-replace rename. A concurrent publisher reuses the
+winner only after verifying the complete scoped bytes and syncing the directory.
+An invalid guide or changed package fails closed.
 Deployment supplies package and volume-headroom bounds. Promotion alone grants
 no database acceptance, activation, filesystem writes in a project or script
 execution. Durable accepted artifacts are never implicitly reclaimed here.

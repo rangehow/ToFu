@@ -1,5 +1,10 @@
 //! Private frozen skill artifact verification and durable staging (pure-Rust FS).
 
+#[cfg(target_os = "linux")]
+mod store;
+#[cfg(target_os = "linux")]
+pub use store::{FrozenSkillArtifact, SkillArtifactStore};
+
 use crate::error::{StudioError, StudioResult};
 #[cfg(unix)]
 use crate::skills::installer::resolve_current_uid;

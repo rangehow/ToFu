@@ -86,6 +86,13 @@ images for the submitted Turn. Edit and resend can replace the image list
 under the submitted Turn's revision fence. The same storage transaction
 resolves and retains any replacement image IDs under the signed-in owner.
 
+An ordinary video Turn retains the selected Knowledge video by owner, ID and
+digest. The resident verifies the original and projects its bytes to the
+selected Gemini native route. The request follows the provider's inline
+video size limit, which covers the entire encoded request. The Turn and
+checkpoint keep the reference, and other model protocols continue to use
+their own video admission rules.
+
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the
 displayed attachment from its own record, and promotes any draft in the same

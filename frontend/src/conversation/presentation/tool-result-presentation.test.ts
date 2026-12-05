@@ -122,6 +122,27 @@ it('opens a page review only for an exact shared-route authorization requirement
   }
 });
 
+it('only opens a service-access review for its inspected recipient', () => {
+  const request = { operation: 'extend_named_service_access', service_id: 'tofu://service/reports',
+    consumer: 'gpu-01', grant: 'a'.repeat(64) };
+  const network = { state: 'approval_required', reason: 'consumer_access_missing',
+    consumer: request.consumer, target: request.service_id, review_request: request };
+  const render = (result: object) => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status: 'done', roundNum: 1,
+    toolContent: JSON.stringify({ evidence: 'authorized_resource_placement', network: result }),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  inspect(render(network), document => {
+    expect(JSON.parse(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || 'null')).toEqual(request);
+  });
+  inspect(render({ ...network, consumer: 'gpu-02' }), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+  inspect(render({ ...network, review_request: { ...request, grant: 'unknown' } }), document => {
+    expect(document.querySelector(selector)).toBeNull();
+  });
+});
+
 it('shows each distinct workspace and service review from one preflight', () => {
   const workspaceRequest = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
   const pageReview = (target: string) => ({ state: 'approval_required', reason: 'share_missing', target,

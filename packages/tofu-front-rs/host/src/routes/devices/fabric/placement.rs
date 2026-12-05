@@ -1,4 +1,4 @@
-//! Read-only placement advice from the same live Home that admits resource use.
+//! Owner-scoped command network admission and read-only resource placement.
 
 use super::public_page::{available_web_providers, observed_route_is_usable, public_route_requirement};
 use super::workspace_file::WorkspaceCommandTarget;
@@ -7,7 +7,7 @@ use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeSet, io};
 use tofu_resource_fabric::{
-    changes::{ChangeIntent, NamedServiceRequest},
+    changes::{ChangeIntent, NamedServiceAccess, NamedServiceRequest},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
@@ -34,6 +34,7 @@ impl NativeRoutes {
     async fn named_access(
         &self, owner: i64, home: &NodeId, consumer: &NodeId,
         config: &Map<String, Value>, ids: &BTreeSet<ServiceId>,
+        link: Option<&crate::routes::desktop_workspace::Link>,
     ) -> io::Result<NamedAccess> {
         let empty = NamedAccess { http: BTreeSet::new(), tcp: BTreeSet::new(), pending_http: false, reviews: Vec::new() };
         if ids.is_empty() {
@@ -48,19 +49,34 @@ impl NativeRoutes {
         if missing.is_empty() {
             return Ok(access);
         }
-        // A policy or audience on an existing grant cannot be expanded by
-        // an automatic suggestion for a new share.
+        // Existing services receive a recipient-only review. Resolving a
+        // fresh share could replace the approved endpoint or its providers.
         let registered: BTreeSet<_> = exports.iter().filter_map(|export| {
             http_service::HttpService::from_export(export).map(|service| service.id().clone())
                 .or_else(|| tcp_service::TcpService::from_export(export).map(|service| service.id().clone()))
         }).collect();
-        let providers = available_web_providers(self, owner, "").await
-            .map_err(|_| io::Error::other("Command service offers are unavailable."))?;
+        let mut providers = None;
         for id in missing {
             let unapproved = || CommandServices::missing_approval(id, home, consumer);
             if registered.contains(id) {
-                return Err(unapproved());
+                let link = link.ok_or_else(unapproved)?;
+                let plan = NamedServiceAccess::from_exports(&exports, id, home, consumer, now)
+                    .map_err(io::Error::other)?.ok_or_else(unapproved)?;
+                let candidate = plan.apply(config.clone(), now).map_err(io::Error::other)?;
+                if !self.named_access_extension_ready(owner, link, &plan, &candidate).await
+                    .map_err(|_| io::Error::other("Command service placement is unavailable."))?
+                {
+                    return Err(unapproved());
+                }
+                access.pending_http |= plan.protocol() != tcp_service::PROTOCOL;
+                access.reviews.push(CommandServiceReview::Named(NamedServiceReview::extend_access(&plan)));
+                continue;
             }
+            if providers.is_none() {
+                providers = Some(available_web_providers(self, owner, "").await
+                    .map_err(|_| io::Error::other("Command service offers are unavailable."))?);
+            }
+            let providers = providers.as_deref().expect("providers loaded for the new service");
             let request = NamedServiceRequest {
                 service_id: http_service::address(id), endpoint: None, offer: None, paired_nodes: consumer != home,
             };
@@ -94,6 +110,27 @@ impl NativeRoutes {
         Ok(access)
     }
 
+    /// Use the ordinary placement authority on an in-memory candidate.
+    /// A recipient-specific denial still applies after the grant is added.
+    pub(super) async fn named_access_extension_ready(
+        &self, owner: i64, link: &crate::routes::desktop_workspace::Link,
+        plan: &NamedServiceAccess, candidate: &Map<String, Value>,
+    ) -> std::result::Result<bool, super::RouteStorageError> {
+        let consumer = &plan.request.consumer;
+        let id = plan.service_id();
+        if plan.protocol() == tcp_service::PROTOCOL {
+            let now = now_millis() as f64 / 1000.0;
+            let inventory = self.live_tcp_inventory(owner, Some(link), consumer, candidate, |current| current == id).await?;
+            return Ok(inventory.is_some_and(|(inventory, _)| {
+                tcp_service::place_tcp_service(&inventory, consumer, id, now)
+                    .is_some_and(|(provider, _, _)| plan.providers().contains(&provider))
+            }));
+        }
+        let source = Some((consumer, link.credential.as_str()));
+        Ok(self.select_http_service_in_config(owner, &link.tenant, source, id, true, &BTreeSet::new(), candidate)
+            .await?.is_some_and(|(provider, _, _)| plan.providers().contains(&provider)))
+    }
+
     pub(super) async fn command_network_admission(
         &self, owner: i64, config: &Map<String, Value>, node: &NodeId,
         link: Option<&crate::routes::desktop_workspace::Link>,
@@ -104,7 +141,7 @@ impl NativeRoutes {
         use tofu_resource_fabric::network::public_page::PublicPage;
         let home = NodeId::parse("home").expect("stable Home identity");
         let NamedAccess { http, tcp, pending_http, mut reviews } =
-            self.named_access(owner, &home, node, config, &request.ids).await?;
+            self.named_access(owner, &home, node, config, &request.ids, link).await?;
         let source = link.map(|link| (node, link.credential.as_str()));
         if let Some(link) = link.filter(|_| !request.ids.is_empty() || !request.pages.is_empty()) {
             let minimum = if !http.is_empty() || pending_http { EXEC_SERVICES_NAMED_HTTP_VERSION }
@@ -272,7 +309,7 @@ impl NativeRoutes {
             }
             SharedRouteTarget::NamedService(id) => {
                 let address = http_service::address(&id);
-                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into())
+                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into(), link.as_ref())
                     .await.map_err(command_refusal)?;
                 if let Some(review) = access.reviews.first() {
                     return Ok(review.advice());

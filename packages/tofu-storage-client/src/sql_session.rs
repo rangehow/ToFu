@@ -320,6 +320,7 @@ fn supported_kind(
         "turn.event.record" | "turn.event.record_batch" if turn_event_owner_scope => {
             Some("command")
         }
+        "model_continuation.get" | "turn.context.read" if turn_event_owner_scope => Some("query"),
         "worker_job.active.list" | "worker_job.claim_horizon" | "worker_job.claim_state"
             if worker_owner_scope =>
         {
@@ -1602,7 +1603,12 @@ impl SessionTransport for SqlSession {
                     && payload
                         .get("user_id")
                         .is_some_and(|id| id.as_u64() != Some(self.owner))));
+        let continuation_read_escaped = matches!(operation, "model_continuation.get" | "turn.context.read")
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+                || payload.contains_key("continue_plan"));
         if unscoped_owner
+            || continuation_read_escaped
             || (operation.starts_with("project_brain.")
                 && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet

@@ -8,10 +8,52 @@ pub const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
 pub const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
 pub const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 pub const SEGMENTED_GRANTS_CAPABILITY: &str = "projectConsultationSegmentedGrants";
+pub const SCOPE_WRITES_CAPABILITY: &str = "projectScopeChangesWrite";
+pub const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
 pub const LINKED_REWORK_CAPABILITY: &str = "projectConsultationLinkedRework";
 pub const LINKED_REWORK_CONFIG: &str = "_projectLinkedRework";
 pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";
 pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
+
+/// Exact retired grant association required to publish a cancellation-only job.
+pub struct ScopeCancellation<'a> {
+    pub owner: u64,
+    pub tenant: &'a Value,
+    pub project: &'a str,
+    pub assignment: &'a str,
+    pub recipient: &'a str,
+    pub turn: &'a str,
+    pub attempt: &'a str,
+}
+
+impl ScopeCancellation<'_> {
+    pub fn authorizes(&self, scope: &Value, change_id: &str, assignment: &Value) -> bool {
+        let tenant = self.tenant.as_str().unwrap_or_default();
+        let owned = |row: &Value| {
+            row["owner"] == self.owner
+                && (row["tenant"].is_null() || row["tenant"].is_string())
+                && row["tenant"].as_str().unwrap_or_default() == tenant
+        };
+        let execution = json!({"turnId":self.turn,"attemptId":self.attempt});
+        scope["changeId"] == change_id
+            && scope["request"]["projectPath"] == self.project
+            && owned(scope)
+            && assignment["id"] == self.assignment
+            && assignment["request"]["projectPath"] == self.project
+            && assignment["request"]["recipientId"] == self.recipient
+            && assignment["execution"] == execution
+            && owned(&assignment["grant"])
+            && assignment["grant"]["revoked"] == true
+            && scope["revocations"].as_array().is_some_and(|revocations| {
+                revocations.iter().any(|entry| {
+                    entry["assignmentId"] == self.assignment
+                        && entry["recipientId"] == self.recipient
+                        && entry["execution"] == execution
+                        && entry["revokedRevision"] == assignment["grant"]["revision"]
+                })
+            })
+    }
+}
 
 /// A dispatch document resolved by its public identity. Keep the envelope when
 /// updating a segmented record so its sequence and other index evidence survive.

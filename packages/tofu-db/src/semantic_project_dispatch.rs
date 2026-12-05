@@ -214,6 +214,19 @@ pub(super) fn compile(
                     Some(Value::Bool(true)) if !headless => true,
                     _ => return Err(SemanticExecutionError::InvalidPayload),
                 };
+                if payload.contains_key("coordination_binding_version") {
+                    use tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE as namespace;
+                    let version = revision(&payload, "coordination_binding_version")?;
+                    if headless || version == 0 {
+                        return Err(SemanticExecutionError::InvalidPayload);
+                    }
+                    steps.push(TransactionIrStep::VersionedDocumentRequireVersion {
+                        key: record_key(tenant, owner, namespace, &project_key)?,
+                        namespace: namespace.to_owned(),
+                        logical_key: project_key.clone(),
+                        version,
+                    });
+                }
                 let mut linked_rework_rows = 0;
                 if let Some(witnesses) = payload.get("turn_witnesses") {
                     let witnesses = witnesses

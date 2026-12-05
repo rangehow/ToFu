@@ -9,12 +9,13 @@ const ACCOUNT: &str = "password-session-fixture";
 const EMAIL: &str = "password-session@example.test";
 const PASSWORD: &str = "local-password-fixture-2026";
 const PASSWORD_HASH: &str = "pbkdf2$74101d389a87b1b74d7dd752bc98bf33$2ae26dded803c030c55b0302609b8235adf98ea358af7a81da163577231fcce6";
+const LEGACY_BCRYPT_HASH: &str = "bcrypt$$2b$04$abcdefghijklmnopqrstuuYqUj3vO3IUSd1eu.X5lWxMKrbHLov9W";
 
 #[test]
 fn sqlite_password_session_authenticates_and_revokes() {
     let root = scratch("sqlite-password-session");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
-    seed(|payload| sidecar.seed("tenant.user.create", payload, ACCOUNT));
+    seed(PASSWORD_HASH, |payload| sidecar.seed("tenant.user.create", payload, ACCOUNT));
     verify(
         root,
         json!({
@@ -28,7 +29,19 @@ fn sqlite_password_session_authenticates_and_revokes() {
 #[test]
 #[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_password_session_authenticates_and_revokes() {
-    let root = scratch("tofudb-password-session");
+    verify_native("tofudb-password-session", PASSWORD_HASH);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_legacy_bcrypt_session_authenticates_and_revokes() {
+    verify_native("tofudb-legacy-bcrypt-session", LEGACY_BCRYPT_HASH);
+}
+
+#[cfg(target_os = "linux")]
+fn verify_native(fixture: &str, password_hash: &str) {
+    let root = scratch(fixture);
     let daemon = start_native_authority_for_owner(&root, OWNER, false);
     let port = daemon.address.port();
     let client = StorageV2Client::new(ClientConfig::new(
@@ -40,16 +53,16 @@ fn tofudb_password_session_authenticates_and_revokes() {
     ))
     .unwrap();
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-    seed(|payload| client.command("tenant.user.create", payload.as_object(), Some(ACCOUNT), None).unwrap());
+    seed(password_hash, |payload| client.command("tenant.user.create", payload.as_object(), Some(ACCOUNT), None).unwrap());
     verify(
         root,
         json!({"host":"127.0.0.1","port":port,"token":TOKEN,"ownerId":OWNER,"tenantId":1}),
     );
 }
 
-fn seed(create: impl FnOnce(Value) -> Value) {
+fn seed(password_hash: &str, create: impl FnOnce(Value) -> Value) {
     let account = create(json!({
-        "user_id":ACCOUNT,"email":EMAIL,"password_hash":PASSWORD_HASH,
+        "user_id":ACCOUNT,"email":EMAIL,"password_hash":password_hash,
         "display_name":"Password fixture","role":"user","created_at":100,
     }));
     assert_eq!(account["owner_user_id"], OWNER);

@@ -1595,14 +1595,14 @@ async fn handle_login(
             request_id,
         ));
     }
-    if stored_hash.starts_with("bcrypt$") {
-        // Legacy bcrypt rows fall through cleanly to Python's bcrypt.checkpw.
-        return None;
-    }
     let pw_owned = password.clone();
     let hash_owned = stored_hash.to_owned();
     let verified = tokio::task::spawn_blocking(move || {
-        verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
+        if let Some(hash) = hash_owned.strip_prefix("bcrypt$") {
+            bcrypt::verify(pw_owned.as_bytes(), hash).unwrap_or(false)
+        } else {
+            verify_password_pbkdf2(&pw_owned, &hash_owned).unwrap_or(false)
+        }
     })
     .await
     .unwrap_or(false);

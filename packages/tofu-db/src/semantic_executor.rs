@@ -7795,6 +7795,7 @@ fn compile_timer(
         }
         "timer.get" => crate::timer::Request::Get {
             timer_id: timer_id(&payload)?,
+            creator_evidence: payload.get("creator_evidence").and_then(Value::as_bool) == Some(true),
         },
         "timer.list" => {
             let limit = usize::try_from(optional_nonnegative_integer(&payload, "limit", 50)?)

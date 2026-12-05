@@ -922,6 +922,8 @@ fn exercise_public_canonical_chat_completion(
     if sqlite {
         let mut attached = request.clone();
         attached["conversation_id"] = json!(CONVERSATION);
+        app.request("POST", endpoint, TOKEN, Some(attached.clone()), 422);
+        attached["stream"] = json!(true);
         app.request("POST", endpoint, TOKEN, Some(attached), 422);
     }
     assert_eq!(calls.load(Ordering::SeqCst), 0);
@@ -1205,6 +1207,10 @@ fn public_sqlite_chat_stream_settles_and_replays_after_client_disconnect() {
         observed.fetch_add(1, Ordering::SeqCst);
         socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
         sse_chunk(&mut socket, &sse_text("first ")).unwrap();
+        if request["messages"][0]["content"] == "Truncate the stream." {
+            socket.write_all(b"0\r\n\r\n").unwrap();
+            return;
+        }
         if released.lock().unwrap().recv_timeout(WATCHDOG).is_err() {
             return;
         }
@@ -1318,6 +1324,26 @@ fn public_sqlite_chat_stream_settles_and_replays_after_client_disconnect() {
         ["delta", "done"]
     );
     foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
+
+    let (failed_task, mut failed_stream) = open_chat_completion_stream(
+        &reopened,
+        json!({
+            "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+            "messages":[{"role":"user","content":"Truncate the stream."}],
+            "stream":true,
+        }),
+    );
+    let mut body = String::new();
+    failed_stream.read_to_string(&mut body).unwrap();
+    assert!(body.contains(r#""error":{"message":"#));
+    assert!(!body.contains(r#""finish_reason":"stop""#));
+    let failure = reopened.request("GET", &format!("/api/v4/tasks/{failed_task}/events"), TOKEN, None, 200);
+    let failure_events = failure["data"]["events"].as_array().unwrap();
+    assert_eq!(
+        failure_events.iter().map(|event| event["type"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["start", "delta", "error"],
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 
     drop(reopened);
     drop(foreign_http);

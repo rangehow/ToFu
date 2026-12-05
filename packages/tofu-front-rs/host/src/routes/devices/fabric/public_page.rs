@@ -27,6 +27,12 @@ use tofu_resource_fabric::network::{
 
 pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
+#[derive(Clone, Copy)]
+struct WebRead {
+    prefers_stream: bool,
+    shared_export: bool,
+}
+
 struct SelectedWebProvider {
     binding: CommandBinding,
     node: NodeId,
@@ -51,7 +57,9 @@ impl NativeRoutes {
         tenant: &str,
         page: &PublicPage,
     ) -> Result<Option<PublicPageReply>, RouteStorageError> {
-        match self.read_public_web_for(owner, tenant, None, page, false).await? {
+        match self.read_public_web_for(owner, tenant, None, page, WebRead {
+            prefers_stream: false, shared_export: false,
+        }).await? {
             Some(WebReply::Buffered(reply)) => Ok(Some(reply)),
             _ => Ok(None),
         }
@@ -59,7 +67,9 @@ impl NativeRoutes {
 
     #[cfg(target_os = "linux")]
     pub(crate) async fn open_shared_public_page(&self, owner: i64, page: &PublicPage) -> std::io::Result<Option<BoxBody>> {
-        let reply = self.read_public_web_for(owner, "", None, page, true).await
+        let reply = self.read_public_web_for(owner, "", None, page, WebRead {
+            prefers_stream: true, shared_export: false,
+        }).await
             .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
         let reply = match reply {
             Some(WebReply::Stream(body)) => return Ok(Some(body)),
@@ -74,17 +84,43 @@ impl NativeRoutes {
         Ok(Some(crate::full_body(bytes::Bytes::from(bytes))))
     }
 
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn check_command_web<'a>(
+        &self,
+        owner: i64,
+        source: Option<(&NodeId, &str)>,
+        pages: impl IntoIterator<Item = &'a PublicPage>,
+    ) -> std::io::Result<()> {
+        let mut checked = BTreeSet::new();
+        let failed = BTreeSet::new();
+        for page in pages {
+            if !checked.insert(page.target()) {
+                continue;
+            }
+            if self.select_public_web_provider(owner, "", source, page, WebRead {
+                prefers_stream: true, shared_export: source.is_some(),
+            }, &failed).await
+                .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+                .is_none()
+            {
+                return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                    format!("No authorized webpage route is available to the command for {}.", page.target())));
+            }
+        }
+        Ok(())
+    }
+
     async fn read_public_web_for(
         &self,
         owner: i64,
         tenant: &str,
         source: Option<(&NodeId, &str)>,
         page: &PublicPage,
-        prefers_stream: bool,
+        read: WebRead,
     ) -> Result<Option<WebReply>, RouteStorageError> {
         let mut failed = BTreeSet::new();
         while let Some(provider) = self.select_public_web_provider(
-            owner, tenant, source, page, prefers_stream, &failed,
+            owner, tenant, source, page, read, &failed,
         ).await? {
             #[cfg(unix)]
             if provider.stream {
@@ -122,7 +158,7 @@ impl NativeRoutes {
         tenant: &str,
         source: Option<(&NodeId, &str)>,
         page: &PublicPage,
-        prefers_stream: bool,
+        read: WebRead,
         failed: &BTreeSet<NodeId>,
     ) -> Result<Option<SelectedWebProvider>, RouteStorageError> {
         if owner <= 0 {
@@ -141,7 +177,8 @@ impl NativeRoutes {
                 !failed.contains(&export.provider_node_id)
                     && scopes.iter().any(|scope| scope.matches_export(export))
                     && source.is_none_or(|(id, _)| {
-                        export.allows_consumer(id) && export.provider_node_id != *id
+                        export.allows_consumer(id)
+                            && (read.shared_export || export.provider_node_id != *id)
                     })
             })
             .collect();
@@ -162,7 +199,9 @@ impl NativeRoutes {
             let mut providers = Vec::new();
             for (binding, manifest, credential) in available_web_providers(self, owner, tenant).await? {
                 let node = &manifest.node.id;
-                if failed.contains(node) || source.is_some_and(|(consumer, _)| consumer == node) {
+                if failed.contains(node)
+                    || (!read.shared_export && source.is_some_and(|(consumer, _)| consumer == node))
+                {
                     continue;
                 }
                 let pinned = exports.iter().any(|export| &export.provider_node_id == node);
@@ -197,10 +236,10 @@ impl NativeRoutes {
                             && (!stream || self.desktop_commands.public_web_stream_available(binding))
                     })
                 },
-                now,
+                read.shared_export, now,
             )
         };
-        let selected = prefers_stream.then(|| select(true).ok()).flatten()
+        let selected = read.prefers_stream.then(|| select(true).ok()).flatten()
             .or_else(|| select(false).ok());
         let Some((decision, scope, delegated)) = selected else {
             return Ok(None);
@@ -208,7 +247,7 @@ impl NativeRoutes {
         let Some((binding, credential)) = bindings.remove(&decision.provider_node_id) else {
             return Ok(None);
         };
-        let stream = prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
+        let stream = read.prefers_stream && self.desktop_commands.public_web_stream_available(&binding);
         Ok(Some(SelectedWebProvider { binding, node: decision.provider_node_id, credential, scope, stream, delegated }))
     }
 
@@ -423,7 +462,9 @@ pub(in crate::routes::devices) async fn peer_public_page(
         return bad_page();
     };
     let reply = match routes.read_public_web_for(
-        owner, &tenant, source, &page, prefers_stream,
+        owner, &tenant, source, &page, WebRead {
+            prefers_stream, shared_export: request.shared_export,
+        },
     ).await {
         Ok(Some(reply)) => reply,
         Ok(None) => return unavailable(),

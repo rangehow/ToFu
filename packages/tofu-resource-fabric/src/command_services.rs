@@ -1,6 +1,10 @@
 //! Stable service bindings shared by local and paired-node command execution.
 
-use crate::{ids::validate_alias, network::http_service::parse_address, ServiceId};
+use crate::{
+    ids::validate_alias,
+    network::{http_service, public_page::PublicPage},
+    ServiceId,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -9,26 +13,61 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
 };
 
-/// Shell names mapped to registered service IDs. Tool input uses the public
-/// service address; the authenticated execution protocol carries only IDs.
+/// The wire keeps the existing bare TCP IDs and carries canonical public URLs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+enum Binding {
+    Tcp(ServiceId),
+    Web(PublicPage),
+}
+
+impl TryFrom<String> for Binding {
+    type Error = String;
+
+    fn try_from(address: String) -> Result<Self, Self::Error> {
+        if let Some(page) = PublicPage::parse(&address) {
+            return Ok(Self::Web(page));
+        }
+        validate_alias(&address).map_err(|error| error.to_string())?;
+        ServiceId::parse(address)
+            .map(Self::Tcp)
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl From<Binding> for String {
+    fn from(binding: Binding) -> Self {
+        match binding {
+            Binding::Tcp(service) => service.to_string(),
+            Binding::Web(page) => page.target().to_owned(),
+        }
+    }
+}
+
+/// Environment names for approved command-local addresses.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(transparent)]
-pub struct CommandServices(BTreeMap<String, ServiceId>);
+pub struct CommandServices(BTreeMap<String, Binding>);
 
 impl CommandServices {
     pub fn from_tool(requested: Option<&Value>) -> io::Result<Self> {
         let Some(requested) = requested else {
             return Ok(Self::default());
         };
-        let values = requested
-            .as_object()
-            .ok_or_else(|| invalid("Map command environment names to tofu://service addresses."))?;
+        let values = requested.as_object().ok_or_else(|| {
+            invalid(
+                "Map command environment names to tofu://service addresses or public HTTP(S) URLs.",
+            )
+        })?;
         let bindings = values
             .iter()
             .map(|(name, address)| {
-                let service = address.as_str().and_then(parse_address).ok_or_else(|| {
-                    invalid(format!("Provide a tofu://service address for {name}."))
-                })?;
+                let service = address.as_str().and_then(|address| {
+                    http_service::parse_address(address).map(Binding::Tcp)
+                        .or_else(|| PublicPage::parse(address).map(Binding::Web))
+                }).ok_or_else(|| invalid(format!(
+                    "Provide a tofu://service address or a public HTTP(S) URL without credentials, a query or fragment for {name}."
+                )))?;
                 Ok((name.clone(), service))
             })
             .collect::<io::Result<_>>()?;
@@ -38,7 +77,7 @@ impl CommandServices {
     }
 
     pub fn validate(&self) -> io::Result<()> {
-        for (name, service) in &self.0 {
+        for name in self.0.keys() {
             let mut characters = name.bytes();
             let valid_name = characters
                 .next()
@@ -49,7 +88,6 @@ impl CommandServices {
                     "Use a valid shell environment name for the service binding {name:?}."
                 )));
             }
-            validate_alias(service.as_str()).map_err(|error| invalid(error.to_string()))?;
         }
         Ok(())
     }
@@ -61,17 +99,42 @@ impl CommandServices {
     pub fn addresses(&self) -> BTreeMap<&str, String> {
         self.0
             .iter()
-            .map(|(name, service)| {
+            .map(|(name, binding)| {
                 (
                     name.as_str(),
-                    crate::network::http_service::address(service),
+                    match binding {
+                        Binding::Tcp(service) => http_service::address(service),
+                        Binding::Web(page) => page.target().to_owned(),
+                    },
                 )
             })
             .collect()
     }
 
     pub fn service_ids(&self) -> BTreeSet<ServiceId> {
-        self.0.values().cloned().collect()
+        self.0
+            .values()
+            .filter_map(|binding| match binding {
+                Binding::Tcp(service) => Some(service.clone()),
+                Binding::Web(_) => None,
+            })
+            .collect()
+    }
+
+    pub fn web(&self) -> impl Iterator<Item = (&str, &PublicPage)> {
+        self.0.iter().filter_map(|(name, binding)| match binding {
+            Binding::Tcp(_) => None,
+            Binding::Web(page) => Some((name.as_str(), page)),
+        })
+    }
+
+    pub fn check_environment(&self, environment: &BTreeMap<String, String>) -> io::Result<()> {
+        if let Some(name) = self.0.keys().find(|name| environment.contains_key(*name)) {
+            return Err(invalid(format!(
+                "Use a distinct shell environment name for the service binding {name:?}."
+            )));
+        }
+        Ok(())
     }
 
     pub fn add_environment(
@@ -79,12 +142,11 @@ impl CommandServices {
         environment: &mut BTreeMap<String, String>,
         ports: &BTreeMap<ServiceId, u16>,
     ) -> io::Result<()> {
-        for (name, service) in &self.0 {
-            if environment.contains_key(name) {
-                return Err(invalid(format!(
-                    "Use a distinct shell environment name for the service binding {name:?}."
-                )));
-            }
+        self.check_environment(environment)?;
+        for (name, binding) in &self.0 {
+            let Binding::Tcp(service) = binding else {
+                continue;
+            };
             let port = ports
                 .get(service)
                 .filter(|port| **port != 0)
@@ -98,4 +160,35 @@ impl CommandServices {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_web_binding_round_trips_without_changing_the_legacy_tcp_wire() {
+        let input = json!({
+            "DB":"tofu://service/db",
+            "DATA_URL":"HTTPS://DATA.EXAMPLE:443/data.bin",
+        });
+        let services = CommandServices::from_tool(Some(&input)).unwrap();
+        let wire = json!({"DB":"db", "DATA_URL":"https://data.example/data.bin"});
+        assert_eq!(serde_json::to_value(&services).unwrap(), wire);
+        let services: CommandServices = serde_json::from_value(wire).unwrap();
+        assert_eq!(
+            serde_json::to_value(services.addresses()).unwrap(),
+            json!({"DB":"tofu://service/db", "DATA_URL":"https://data.example/data.bin"})
+        );
+        assert_eq!(
+            services.service_ids(),
+            BTreeSet::from([ServiceId::parse("db").unwrap()])
+        );
+        assert_eq!(services.web().next().unwrap().0, "DATA_URL");
+        for url in ["https://data.example/?key=private", "http://127.0.0.1/file"] {
+            assert!(CommandServices::from_tool(Some(&json!({"URL":url}))).is_err());
+            assert!(serde_json::from_value::<CommandServices>(json!({"URL":url})).is_err());
+        }
+    }
 }

@@ -86,8 +86,12 @@ test-ops-tools: ## Verify native packaging and operational tools
 
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 
+# Each resident test owns a server, an engine, a storage authority and often a
+# worker or MCP host. Unbounded libtest parallelism on a many-core host turns
+# the suite into fixture contention and its fixed deadlines expire, so bound
+# concurrent fixtures; this is a test-harness bound, never a product limit.
 test-engine-recovery: ## Exercise the resident engine and its recovery contracts
-	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --test engine_resident_serve --test engine_restart_projection --test engine_storage_v2
+	RUST_TEST_THREADS=8 $(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --test engine_resident_serve --test engine_restart_projection --test engine_storage_v2
 
 test-storage-recovery: ## Verify that an acknowledged write survives abrupt storage exit
 	$(RUST_TEST) --manifest-path $(NATIVE_STORAGE_MANIFEST) --test online_backup_process restarted_daemon_recovers_an_acknowledged_write_and_can_back_it_up

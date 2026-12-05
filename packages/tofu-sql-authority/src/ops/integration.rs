@@ -585,7 +585,10 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
-    if origin_document(row.get("origin_json"))["_projectDispatchAdmission"].is_object() {
+    if origin_document(row.get("origin_json"))
+        .get("_projectDispatchAdmission")
+        .is_some_and(Value::is_object)
+    {
         return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
     }
     if delivery_denied(&origin_document(row.get("origin_json"))) {
@@ -631,7 +634,10 @@ fn retry_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
-    if origin_document(row.get("origin_json"))["_projectDispatchAdmission"].is_object() {
+    if origin_document(row.get("origin_json"))
+        .get("_projectDispatchAdmission")
+        .is_some_and(Value::is_object)
+    {
         return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
     }
     if delivery_denied(&origin_document(row.get("origin_json"))) {

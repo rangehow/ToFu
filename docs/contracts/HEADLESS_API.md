@@ -847,8 +847,8 @@ material through the same configured `data_dir/config` directory as the HTTP
 model-routing owner. Static asset placement and the execution workspace do
 not select the key directory.
 
-SQLite supports standalone blocking text requests for explicitly free local
-inference. The structured model selection must resolve in the owner's catalog
+TofuDB and SQLite support standalone blocking text requests for explicitly free
+local inference. The structured model selection must resolve in the owner's catalog
 to a loopback connection with a local identity and explicit zero USD rates for
 input, output, cache reads, and cache writes. The request accepts text messages,
 optional generation settings, and an empty or absent tools array. The task uses

@@ -412,13 +412,13 @@ impl McpHostClient {
             let Some(row) = rows.get(name) else {
                 return Ok(json!({"error":"mcp_server_not_found"}));
             };
-            match saved_server_enabled(row) {
-                Some(false) => return Ok(json!({"error":"mcp_server_disabled"})),
-                Some(true) => {}
+            let operation = match saved_server_enabled(row) {
+                Some(false) => "reenable_saved_server",
+                Some(true) => "connect_saved_server",
                 None => return Ok(json!({"error":"mcp_config_unavailable"})),
-            }
+            };
             (
-                "connect_saved_server",
+                operation,
                 json!({"owner_user_id":owner,"name":name,"config":row}),
             )
         } else {

@@ -4,15 +4,27 @@ use super::*;
 
 #[test]
 fn tofudb_literal_timer_create_and_check() {
-    create_and_check(false);
+    create_and_check(false, false);
 }
 
 #[test]
 fn sqlite_literal_timer_create_and_check() {
-    create_and_check(true);
+    create_and_check(true, false);
 }
 
-fn create_and_check(sqlite: bool) {
+#[cfg(target_os = "linux")]
+#[test]
+fn tofudb_workspace_file_timer_create_and_check() {
+    create_and_check(false, true);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn sqlite_workspace_file_timer_create_and_check() {
+    create_and_check(true, true);
+}
+
+fn create_and_check(sqlite: bool, workspace_predicate: bool) {
     let root = unique_test_dir("timer-create-check");
     let storage = root.join("storage.json");
     let mut db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
@@ -55,7 +67,7 @@ fn create_and_check(sqlite: bool) {
         let body = read_http_post_json(&mut socket);
         let last = body["messages"].as_array().unwrap().last().unwrap();
         let phase = provider_phase.load(Ordering::Acquire);
-        let output = if last["role"] == "tool" || phase == 3 {
+        let output = if last["role"] == "tool" || phase == 4 {
             sse_text("Timer fixture finished.") + &sse_finish("stop")
         } else {
             let advertised = body["tools"]
@@ -64,7 +76,15 @@ fn create_and_check(sqlite: bool) {
                 .flatten()
                 .any(|tool| tool["function"]["name"] == "timer_create");
             reported.lock().unwrap().push((phase, advertised));
-            let code = if phase == 1 { "true;false" } else { "true" };
+            let code = if phase == 1 && workspace_predicate {
+                "test -f ../ready.txt"
+            } else if phase == 1 {
+                "true;false"
+            } else if workspace_predicate {
+                "test -f ready.txt"
+            } else {
+                "true"
+            };
             sse_tool_call("make-literal-timer", "timer_create", &json!({
                 "condition_command":code,"continuation_message":"Resume the literal timer fixture",
             }).to_string()) + &sse_finish("tool_calls")
@@ -104,20 +124,22 @@ fn create_and_check(sqlite: bool) {
             .unwrap()
     };
     let mut source = None;
-    for (index, (label, enabled, count)) in [
+    let mut phases = vec![
         ("disabled", false, 0),
         ("unsupported", true, 0),
         ("valid", true, 1),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ];
+    if workspace_predicate {
+        phases.push(("cancel-valid", true, 2));
+    }
+    let cancel_conv = "owned-cancelled-file-condition";
+    for (index, (label, enabled, count)) in phases.into_iter().enumerate() {
         phase.store(index, Ordering::Release);
         let command = format!("create-literal-{label}");
-        let target = if label == "valid" {
-            conv
-        } else {
-            "other-timer-creation"
+        let target = match label {
+            "valid" => conv,
+            "cancel-valid" => cancel_conv,
+            _ => "other-timer-creation",
         };
         let payload = json!({
             "conversation_id":target,"user_id":OWNER_ID,"command_id":command,
@@ -126,7 +148,7 @@ fn create_and_check(sqlite: bool) {
             "dispatch_mode":"conversation_executor","dispatch_worker":true,"now":now_unix_ms(),
             "conversation_defaults":{"allowCreate":true,"title":"Timer fixture","settings":{}},
         });
-        let pair = if label == "valid" {
+        let pair = if matches!(label, "valid" | "cancel-valid") {
             app.request(
                 "POST",
                 &format!("/api/v4/conversations/{target}/turns"),
@@ -167,11 +189,18 @@ fn create_and_check(sqlite: bool) {
     drop(calls);
 
     let list = read_timers();
-    let timer = &list[0];
+    let timer = list.as_array().unwrap().iter().find(|timer| timer["conv_id"] == conv).unwrap();
     let timer_id = timer["id"].as_str().unwrap();
     assert_eq!(timer["conv_id"], conv);
     assert_eq!(timer["condition_kind"], "code");
-    assert_eq!(timer["condition_command"], "true");
+    assert_eq!(
+        timer["condition_command"],
+        if workspace_predicate {
+            "test -f ready.txt"
+        } else {
+            "true"
+        }
+    );
     assert_eq!(timer["poll_count"], 0);
     let source = source.unwrap();
     assert_eq!(timer["source_task_id"], source["taskId"]);
@@ -254,6 +283,40 @@ fn create_and_check(sqlite: bool) {
         Path::new(&accepted).canonicalize().unwrap(),
         Path::new(&accepted)
     );
+    let check_path = format!("/api/v4/timer/{timer_id}/check");
+    #[cfg(unix)]
+    if workspace_predicate {
+        let reply = app.request("POST", &check_path, token, Some(json!({})), 200);
+        assert_eq!(reply["data"]["decision"], "wait");
+        let file = Path::new(&accepted).join("ready.txt");
+        let outside = root.join("outside-workspace");
+        fs::write(&outside, "fixture outside workspace").unwrap();
+        std::os::unix::fs::symlink(&outside, &file).unwrap();
+        let denied = app.request("POST", &check_path, token, Some(json!({})), 503);
+        assert_eq!(denied["code"], "timer_readiness_unavailable");
+        fs::remove_file(&file).unwrap();
+        fs::write(file, "fixture ready").unwrap();
+
+        let cancel_timer = list.as_array().unwrap().iter().find(|timer| timer["conv_id"] == cancel_conv).unwrap();
+        let cancel_id = cancel_timer["id"].as_str().unwrap();
+        let cancel_evidence = read_creator(cancel_id);
+        assert_eq!(cancel_evidence["conversation_id"], cancel_conv);
+        app.request("POST", &format!("/api/v4/timer/{cancel_id}/cancel"), token, Some(json!({})), 200);
+        let cancelled = app.request("POST", &format!("/api/v4/timer/{cancel_id}/check"), token, Some(json!({})), 409);
+        assert_eq!(cancelled["code"], "timer_inactive");
+        let late = client.command("timer.update", json!({
+            "timer_id":cancel_id,"user_id":OWNER_ID,
+            "workspace_check":{
+                "check":{"poll_count":0,"now":"2026-12-05T00:00:00Z","worker_id":"timer-check:late-fixture"},
+                "condition_command":"test -f ready.txt","creator_evidence":cancel_evidence,"ready":true,
+            },
+        }).as_object(), Some("cancelled-file-observation"), None).unwrap();
+        assert_eq!(late["outcome"], "inactive");
+        let status = app.request("GET", &format!("/api/v4/timer/{cancel_id}/status"), token, None, 200);
+        assert_eq!(status["data"]["timer"]["status"], "cancelled");
+        assert_eq!(status["data"]["timer"]["poll_count"], 0);
+        assert_eq!(status["data"]["poll_log"], json!([]));
+    }
     let fixture_command = |operation: &str, id: &str, body: Value| {
         if let Some(sidecar) = &sidecar {
             sqlite_fixture_command(&sidecar.backend, operation, id, body);
@@ -268,12 +331,17 @@ fn create_and_check(sqlite: bool) {
         "legacy-with-forged-creator",
         json!({
             "timer_id":"legacy-with-forged-creator","user_id":OWNER_ID,"conv_id":conv,
-            "source_task_id":source["taskId"],"condition_kind":"code","condition_command":"false",
+            "source_task_id":source["taskId"],"condition_kind":"code",
+            "condition_command":if workspace_predicate { "test -f ready.txt" } else { "false" },
             "continuation_message":"Legacy fixture", "creator_evidence":evidence,
             "tools_config":{"creator_evidence":evidence},
         }),
     );
     assert!(read_creator("legacy-with-forged-creator").is_null());
+    if workspace_predicate {
+        let forged = app.request("POST", "/api/v4/timer/legacy-with-forged-creator/check", token, Some(json!({})), 503);
+        assert_eq!(forged["code"], "timer_readiness_unavailable");
+    }
     let update_settings = |id: &str, updates: Value| {
         fixture_command(
             "conversation.settings.update",
@@ -283,6 +351,10 @@ fn create_and_check(sqlite: bool) {
     };
     update_settings("withdraw-schedule", json!({"schedulerEnabled":false}));
     assert!(read_creator(timer_id).is_null());
+    if workspace_predicate {
+        let revoked = app.request("POST", &check_path, token, Some(json!({})), 503);
+        assert_eq!(revoked["code"], "timer_readiness_unavailable");
+    }
     update_settings(
         "select-project",
         json!({
@@ -315,7 +387,7 @@ fn create_and_check(sqlite: bool) {
         .command("timer.create", late.as_object(), Some("late-timer"), None)
         .is_err());
 
-    phase.store(3, Ordering::Release);
+    phase.store(4, Ordering::Release);
     let response = app.request(
         "POST",
         &format!("/api/v4/timer/{timer_id}/check"),
@@ -325,6 +397,10 @@ fn create_and_check(sqlite: bool) {
     );
     assert_eq!(response["data"]["ready"], true);
     assert_eq!(response["data"]["delivery"], "started");
+    if workspace_predicate {
+        let repeated = app.request("POST", &check_path, token, Some(json!({})), 409);
+        assert_eq!(repeated["code"], "timer_inactive");
+    }
     let continuation = client
         .query(
             "worker_job.get",
@@ -345,7 +421,7 @@ fn create_and_check(sqlite: bool) {
         200,
     );
     assert_eq!(status["data"]["timer"]["status"], "triggered");
-    assert_eq!(status["data"]["poll_log"].as_array().unwrap().len(), 1);
+    assert_eq!(status["data"]["poll_log"].as_array().unwrap().len(), if workspace_predicate { 2 } else { 1 });
     assert!(read_creator(timer_id).is_null());
     drop(app);
     drop(provider);

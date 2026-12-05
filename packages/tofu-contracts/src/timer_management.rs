@@ -22,7 +22,8 @@ pub struct LiteralTimerArguments {
 
 impl LiteralTimerArguments {
     pub fn valid(&self) -> bool {
-        matches!(self.condition_command.as_str(), "true" | "false")
+        (matches!(self.condition_command.as_str(), "true" | "false")
+            || (cfg!(unix) && workspace_file_path(&self.condition_command).is_some()))
             && !self.continuation_message.trim().is_empty()
             && self.continuation_message.chars().count() <= 20_000
             && self.max_polls.is_none_or(|count| count >= 0)
@@ -140,11 +141,11 @@ pub fn create_specification() -> Value {
         "type":"function",
         "function":{
             "name":CREATE_NAME,
-            "description":"Save a literal timer for this conversation. The server checks it on the saved interval, and the user can run Check sooner.",
+            "description":"Save a readiness timer for this conversation. The server checks true and false on the saved interval. For a managed workspace, the user can use Check with a regular-file predicate.",
             "parameters":{
                 "type":"object",
                 "properties":{
-                    "condition_command":{"type":"string","enum":["true","false"]},
+                    "condition_command":{"type":"string","description":"Use exact true, false, or test -f RELATIVE_PATH in a managed workspace. The file test takes one plain relative path with no shell expansions."},
                     "continuation_message":{"type":"string"},
                     "max_polls":{"type":"integer","minimum":0,"default":120},
                 },
@@ -172,6 +173,51 @@ impl LiteralCheck {
             && self.now.chars().count() <= 64
             && self.worker_id.starts_with("timer-check:")
             && self.worker_id.len() <= 256
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceFileCheck {
+    pub check: LiteralCheck,
+    pub condition_command: String,
+    pub creator_evidence: Value,
+    pub ready: bool,
+}
+
+impl WorkspaceFileCheck {
+    pub fn valid(&self) -> bool {
+        self.check.valid()
+            && !self.check.due
+            && workspace_file_path(&self.condition_command).is_some()
+            && self.creator_evidence["version"] == 1
+    }
+}
+
+pub fn workspace_file_path(command: &str) -> Option<&str> {
+    let path = command.strip_prefix("test -f ")?;
+    path.split('/').all(|component| {
+        !component.is_empty() && !matches!(component, "." | "..")
+            && component.chars().all(|character| {
+                character.is_alphanumeric() || matches!(character, '_' | '-' | '.')
+            })
+    }).then_some(path)
+}
+
+pub fn workspace_file_condition(timer: &Value) -> Option<&str> {
+    if timer["condition_kind"] != "code"
+        || !(timer["condition_regex"].is_null() || timer["condition_regex"] == "")
+    {
+        return None;
+    }
+    workspace_file_path(timer["condition_command"].as_str()?)
+}
+
+pub fn workspace_file_result(ready: bool) -> (&'static str, &'static str) {
+    if ready {
+        ("ready", "Regular file exists in the managed workspace")
+    } else {
+        ("wait", "Regular file is absent from the managed workspace")
     }
 }
 

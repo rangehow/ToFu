@@ -33,6 +33,8 @@ mod stop;
 mod live_guidance;
 mod turn_attempt;
 mod turn_submit;
+#[cfg(unix)]
+pub(crate) use turn_submit::verify_managed_owner_workspace;
 mod turn_references;
 
 #[derive(Clone, Copy)]

@@ -1619,24 +1619,27 @@ async fn handle_get_task(
         return Some(v4_unauthorized(method, path, request_id));
     };
 
-    if !durable_only {
-        if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
-            match current_attempt::read(routes, owner, task_id, attempt).await {
-                Ok(current_attempt::Read::Current(snapshot)) => {
-                    return Some(v4_conditional_read_response(
-                        method,
-                        headers,
-                        &snapshot.public_task_json(),
-                        request_id,
-                    ));
-                }
-                Ok(current_attempt::Read::Missing) => {
-                    return Some(v4_not_found(method, "Task not found", path, request_id));
-                }
-                Ok(current_attempt::Read::Fallback) => {}
-                Err(error) => {
-                    return Some(v4_storage_problem(method, &error, path, request_id, false));
-                }
+    if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+        let view = if durable_only {
+            current_attempt::View::Durable
+        } else {
+            current_attempt::View::CurrentOrDurable
+        };
+        match current_attempt::read(routes, owner, task_id, attempt, view).await {
+            Ok(current_attempt::Read::Snapshot(snapshot)) => {
+                return Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &snapshot.public_task_json(),
+                    request_id,
+                ));
+            }
+            Ok(current_attempt::Read::Missing) if !durable_only => {
+                return Some(v4_not_found(method, "Task not found", path, request_id));
+            }
+            Ok(current_attempt::Read::Missing | current_attempt::Read::Fallback) => {}
+            Err(error) => {
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
             }
         }
     }
@@ -1889,22 +1892,26 @@ async fn handle_task_events(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let requested_cursor = safe_replay_cursor(query);
-    if !durable_only {
-        if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
-            match current_attempt::read(routes, owner, task_id, attempt).await {
-                Ok(current_attempt::Read::Current(snapshot)) => {
-                    return read_task_event_page(
-                        routes, method, path, headers, request_id, requested_cursor, snapshot,
-                    )
-                    .await;
-                }
-                Ok(current_attempt::Read::Missing) => {
-                    return Some(v4_not_found(method, "Task not found", path, request_id));
-                }
-                Ok(current_attempt::Read::Fallback) => {}
-                Err(error) => {
-                    return Some(v4_storage_problem(method, &error, path, request_id, false));
-                }
+    if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+        let view = if durable_only {
+            current_attempt::View::Durable
+        } else {
+            current_attempt::View::CurrentOrDurable
+        };
+        match current_attempt::read(routes, owner, task_id, attempt, view).await {
+            Ok(current_attempt::Read::Snapshot(snapshot)) => {
+                return read_task_event_page(
+                    routes, method, path, headers, request_id, requested_cursor,
+                    TaskEventSnapshot::Native(snapshot),
+                )
+                .await;
+            }
+            Ok(current_attempt::Read::Missing) if !durable_only => {
+                return Some(v4_not_found(method, "Task not found", path, request_id));
+            }
+            Ok(current_attempt::Read::Missing | current_attempt::Read::Fallback) => {}
+            Err(error) => {
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
             }
         }
     }
@@ -1964,9 +1971,15 @@ async fn handle_task_events(
     }
 
     read_task_event_page(
-        routes, method, path, headers, request_id, requested_cursor, snapshot,
+        routes, method, path, headers, request_id, requested_cursor,
+        TaskEventSnapshot::Legacy(snapshot),
     )
     .await
+}
+
+enum TaskEventSnapshot {
+    Native(DurableSnapshot),
+    Legacy(DurableSnapshot),
 }
 
 async fn read_task_event_page(
@@ -1976,8 +1989,12 @@ async fn read_task_event_page(
     headers: &HeaderMap,
     request_id: &str,
     requested_cursor: i64,
-    snapshot: DurableSnapshot,
+    snapshot: TaskEventSnapshot,
 ) -> Option<Response<BoxBody>> {
+    let (snapshot, needs_terminal_payload) = match snapshot {
+        TaskEventSnapshot::Native(snapshot) => (snapshot, false),
+        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true),
+    };
     let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
     let boundary = snapshot.next_cursor;
@@ -2080,12 +2097,13 @@ async fn read_task_event_page(
     }
 
     let mut projected = project_bounded_replay_payload(&replay);
-    if snapshot.is_terminal()
-        && projected
-            .get("caught_up")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
+    let terminal_caught_up = snapshot.is_terminal()
+        && projected.get("caught_up").and_then(Value::as_bool).unwrap_or(false);
+    if terminal_caught_up && !needs_terminal_payload {
+        let enriched = enrich_terminal_replay(&snapshot, &replay);
+        projected = project_bounded_replay_payload(&enriched);
+    }
+    if terminal_caught_up && needs_terminal_payload {
         let retired_conv =
             snapshot.status == RECOVERY_RETIRED_STATUS && !snapshot.conv_id.is_empty();
         let owner = snapshot.user_id;
@@ -4061,8 +4079,8 @@ pub(super) async fn handle_task_stream(
     let requested_cursor = safe_replay_cursor(query);
     let mut current_owned_attempt = false;
     if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
-        match current_attempt::read(routes, owner, task_id, attempt).await {
-            Ok(current_attempt::Read::Current(_)) => current_owned_attempt = true,
+        match current_attempt::read(routes, owner, task_id, attempt, current_attempt::View::Current).await {
+            Ok(current_attempt::Read::Snapshot(_)) => current_owned_attempt = true,
             Ok(current_attempt::Read::Missing) => {
                 return Some(v4_not_found(method, "Task not found", path, request_id));
             }

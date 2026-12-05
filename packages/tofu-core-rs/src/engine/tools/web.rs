@@ -41,7 +41,7 @@ use crate::engine::types::ToolRun;
 
 use super::command::scrubbed_child_environment;
 use super::mcp::McpHostClient;
-use super::web_records::AshbyPosting;
+use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
 /// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
 pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
@@ -96,7 +96,7 @@ pub fn advertise_search(specs: &mut Vec<Value>) {
     if !specs.iter().any(is_search_spec) {
         specs.push(json!({"type":"function","function":{
             "name":"web_search",
-            "description":"Discover sources across public search engines. Batch independent queries for distinct questions or source domains. Verify promising results in original pages. Missing or partial search coverage does not establish absence.",
+            "description":"Discover sources across public search engines. Batch independent queries for distinct questions or sources. When you know an official domain or path, use site: to search that scope. Verify promising results in original pages. Missing or partial search coverage does not establish absence.",
             "parameters":search_parameters()
         }}));
     }
@@ -1455,6 +1455,42 @@ fn read_public_feed(config: &WebToolConfig, url: &str, cancel: &CancelToken) -> 
     serde_json::from_slice(&response.body).ok()
 }
 
+fn project_published_posting(
+    url: &str,
+    source: &str,
+    posting: PublishedPosting,
+    query: Option<&str>,
+    max_chars: usize,
+) -> ToolRun {
+    let (metadata, clipped) = truncate_chars(&posting.metadata, max_chars);
+    let available = max_chars.saturating_sub(metadata.chars().count() + 2);
+    let is_excerpt = clipped || posting.description.chars().count() > available;
+    let description =
+        if let Some(query) = query.filter(|query| !query.trim().is_empty() && is_excerpt) {
+            select_relevant_passages(
+                &posting.description,
+                query,
+                available as i64,
+                1_200,
+                true,
+                false,
+            )
+        } else {
+            truncate_chars(&posting.description, available).0
+        };
+    let extent = if is_excerpt {
+        "focused description excerpt"
+    } else {
+        "published description"
+    };
+    ToolRun::Finished {
+        output: format!(
+            "URL: {url}\nSource: {source}\nEvidence: exact public posting record, {extent}.\n\n{metadata}\n\n{description}"
+        ),
+        is_error: false,
+    }
+}
+
 fn fetch_single_url(
     config: &WebToolConfig,
     url: &str,
@@ -1476,15 +1512,7 @@ fn fetch_single_url(
             if cancel.is_cancelled() {
                 return ToolRun::Cancelled { entered: true };
             }
-            let (body, clipped) = truncate_chars(&evidence, max_chars);
-            let mut output = format!("URL: {url}\nSource: {}\n\n{body}", posting.feed);
-            if clipped {
-                output.push_str("\n\n[Content truncated]");
-            }
-            return ToolRun::Finished {
-                output,
-                is_error: false,
-            };
+            return project_published_posting(url, &posting.feed, evidence, query, max_chars);
         }
     }
     let resp = match http_fetch(config, "GET", url, &[], None, false, cancel) {
@@ -1527,6 +1555,17 @@ fn project_web_response(
             ),
             is_error: true,
         };
+    }
+    if !resp.truncated && resp.status == 200 && content_type == "application/json" {
+        if let Some(posting) = greenhouse_posting(&resp.final_url, &resp.body) {
+            return project_published_posting(
+                &resp.final_url,
+                &resp.final_url,
+                posting,
+                query,
+                max_chars,
+            );
+        }
     }
 
     if resp.body.starts_with(b"%PDF-")

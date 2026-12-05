@@ -12458,6 +12458,22 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "handle",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/holdings"),
+        rule: "/api/v4/trading/holdings",
+        operation_id: Some("addTradingHolding"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}"),
         rule: "/api/v4/trading/replays/<run_id>",
@@ -13401,6 +13417,27 @@ pub struct TradingPortfolio {
     pub available_cash: serde_json::Number,
     #[serde(rename = "cash_version")]
     pub cash_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingHoldingCreate {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(
+        rename = "asset_name",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub asset_name: Option<String>,
+    #[serde(rename = "shares", default, skip_serializing_if = "Option::is_none")]
+    pub shares: Option<serde_json::Number>,
+    #[serde(rename = "buy_price", default, skip_serializing_if = "Option::is_none")]
+    pub buy_price: Option<serde_json::Number>,
+    #[serde(rename = "buy_date", default, skip_serializing_if = "Option::is_none")]
+    pub buy_date: Option<String>,
+    #[serde(rename = "note", default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58414,6 +58451,50 @@ pub type SetTradingCashResponseN502 = Problem;
 
 /// `503` JSON response of `POST /api/v4/trading/cash`.
 pub type SetTradingCashResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingRequest = TradingHoldingCreate;
+
+/// `200` JSON response of `POST /api/v4/trading/holdings`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddTradingHoldingResponseN200 {
+    #[serde(rename = "data")]
+    pub data: AddTradingHoldingResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddTradingHoldingResponseN200Data {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+}
+
+/// `400` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN403 = Problem;
+
+/// `409` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN409 = Problem;
+
+/// `429` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN500 = Problem;
+
+/// `502` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/trading/holdings`.
+pub type AddTradingHoldingResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/trading/holdings`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

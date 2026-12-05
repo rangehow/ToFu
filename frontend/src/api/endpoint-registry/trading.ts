@@ -11,6 +11,15 @@ export interface TradingHolding {
   note: string;
 }
 
+export interface TradingHoldingInput {
+  symbol: string;
+  asset_name: string;
+  shares: number;
+  buy_price: number;
+  buy_date: string;
+  note: string;
+}
+
 export interface TradingPortfolio {
   holdings: TradingHolding[];
   available_cash: number;
@@ -55,6 +64,10 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     base: () => _resolve(_TRADING_BASE),
     holdings: (signal?: AbortSignal) => request<TradingPortfolio>(
       `${_TRADING_BASE}/holdings`, {method: 'GET', parse: 'json', signal},
+    ),
+    addHolding: (input: TradingHoldingInput, key: string, signal?: AbortSignal) => request<{holding_id: string}>(
+      `${_TRADING_BASE}/holdings`,
+      {method: 'POST', json: input, headers: {'Idempotency-Key': key}, parse: 'json', signal},
     ),
     cash: (signal?: AbortSignal) => request<TradingCash>(
       `${_TRADING_BASE}/cash`, {method: 'GET', parse: 'json', signal},

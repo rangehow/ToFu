@@ -7481,5 +7481,7 @@
   "trading.transactionDate": "Transaction date",
   "trading.buy": "Buy",
   "trading.sell": "Sell",
-  "trading.transactionsEmpty": "No transactions"
+  "trading.transactionsEmpty": "No transactions",
+  "trading.addHolding": "Add holding",
+  "trading.assetName": "Asset name"
 }

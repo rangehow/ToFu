@@ -12985,22 +12985,30 @@
         )
         .unwrap();
         assert_eq!(
-            response,
-            json!({
-                "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
-                "projectConsultationDispatch": 1,
-                "projectConsultationTextDependencies": 1,
-                "projectFileGrantDispatch": 1,
-                "projectFileGrantDependencies": 1,
-                (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
-                (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
-                (tofu_contracts::project_dispatch_cutover::CAPABILITY): 1,
-                (tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY): 1,
-                (tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY): 1,
-                (tofu_contracts::coordinator_report::FILES_CAPABILITY): 1,
-                (tofu_contracts::router_report_notice::CAPABILITY): 1,
-            })
+            response["version"],
+            crate::generated_storage_operations::STORAGE_SCHEMA_VERSION
         );
+        // Capability negotiation is additive. Every supported contract still
+        // needs its exact revision, while newer authorities may expose more.
+        for capability in [
+            "projectConsultationDispatch",
+            "projectConsultationTextDependencies",
+            "projectFileGrantDispatch",
+            "projectFileGrantDependencies",
+            tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY,
+            tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY,
+            tofu_contracts::project_dispatch_cutover::CAPABILITY,
+            tofu_contracts::project_dispatch::SCOPE_WRITES_CAPABILITY,
+            tofu_contracts::coordinator_board::CAPABILITY,
+            tofu_contracts::coordinator_deadline::CAPABILITY,
+            tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY,
+            tofu_contracts::coordinator_deadline::DUE_WITNESS_CAPABILITY,
+            tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY,
+            tofu_contracts::coordinator_report::FILES_CAPABILITY,
+            tofu_contracts::router_report_notice::CAPABILITY,
+        ] {
+            assert_eq!(response[capability], json!(1), "capability {capability}");
+        }
         assert_eq!(
             execute(
                 &mut database,

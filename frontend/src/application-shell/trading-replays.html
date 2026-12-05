@@ -33,6 +33,18 @@
             <tbody id="tradingPortfolioRows"></tbody>
           </table>
         </div>
+        <details class="trading-holding-editor">
+          <summary class="ui-disclosure" data-i18n="trading.addHolding">新增持仓</summary>
+          <form id="tradingAddHolding" class="trading-holding-form">
+            <label><span data-i18n="trading.asset">标的</span><input name="symbol" type="text" required></label>
+            <label><span data-i18n="trading.assetName">标的名称</span><input name="asset_name" type="text"></label>
+            <label><span data-i18n="trading.shares">份额</span><input name="shares" type="number" min="0" step="any" required></label>
+            <label><span data-i18n="trading.buyPrice">买入价</span><input name="buy_price" type="number" min="0" step="any" required></label>
+            <label><span data-i18n="trading.buyDate">买入日期</span><input name="buy_date" type="date"></label>
+            <label><span data-i18n="trading.note">备注</span><input name="note" type="text"></label>
+            <button type="submit" data-i18n="editMsg.save">保存</button>
+          </form>
+        </details>
       </div>
     </details>
     <details id="tradingTransactions" class="trading-panel">

@@ -7481,5 +7481,7 @@
   "trading.transactionDate": "取引日",
   "trading.buy": "買い",
   "trading.sell": "売り",
-  "trading.transactionsEmpty": "取引履歴はありません"
+  "trading.transactionsEmpty": "取引履歴はありません",
+  "trading.addHolding": "保有銘柄を追加",
+  "trading.assetName": "銘柄名"
 }

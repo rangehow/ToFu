@@ -2,20 +2,20 @@
 //! authorizes and places every path requested by the local listener.
 
 use crate::http::{self, BorrowedPage};
-use crate::peer_page::{self, PairedHome};
+use crate::peer_page::PairedHome;
 use std::io::{self, Cursor, Write};
 use std::sync::Arc;
 use tofu_resource_fabric::network::{
-    public_page::{PeerPageRequest, PublicPage, PublicPageHead},
+    public_page::{PeerPageRequest, PublicPageHead},
     web_forward::{PageRead, PageReader, WebForward, WebTarget},
 };
 
-pub(super) fn listen(page: PublicPage, port: u16, home: Option<&str>) -> Result<(), String> {
-    let target = WebTarget::Public(page);
+pub(super) fn listen(target: WebTarget, port: u16, home: Arc<PairedHome>) -> Result<(), String> {
+    let shared_export = matches!(target, WebTarget::Named(_));
     let forward = WebForward::bind(
         target.clone(),
         port,
-        reader(Arc::new(peer_page::paired_home(home)?), false),
+        reader(home, shared_export),
     )
     .map_err(|error| format!("Could not bind the loopback listener: {error}"))?;
     println!("{}", forward.url(&target));

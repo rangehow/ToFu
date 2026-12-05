@@ -6,6 +6,7 @@ use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect, connect_authority};
 use super::*;
+use sha2::{Digest, Sha256};
 use std::os::unix::fs::PermissionsExt;
 
 const CONVERSATION: &str = "personal-antigravity-conversation";
@@ -51,6 +52,7 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","models":{"currentModelId":"fixture-acp-model","availableModels":[{"modelId":"fixture-acp-model","name":"Fixture ACP Model"}]}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*'Return the fixture answer via ACP.'*)
+      printf '%s\n' prompt >> "$0.calls"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP answered through the resident."}}}}'
       printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
@@ -65,7 +67,7 @@ done
     std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
     let previous = std::env::var_os("PATH").unwrap_or_default();
     let executable_path = std::env::join_paths(
-        std::iter::once(executable_dir).chain(std::env::split_paths(&previous)),
+        std::iter::once(executable_dir.clone()).chain(std::env::split_paths(&previous)),
     )
     .unwrap();
     let api = start_server_at_connection(root.clone(), connection, |_, command| {
@@ -101,24 +103,6 @@ done
     let endpoint = format!("/api/v4/conversations/{CONVERSATION}/turns");
     let input = json!({"commandId":"submit-personal-acp","message":PROMPT,
         "config":{"model":MODEL,"externalRuntime":{"runtime":"acp","subscription":"antigravity"}}});
-    let response = json_response(
-        &request_with_body(api.address, "POST", &endpoint, None, &input.to_string()),
-        200,
-    );
-    let attempt = response["data"]["attempt"]["attemptId"].as_str().unwrap();
-    let turn = response["data"]["turn"]["turnId"].as_str().unwrap();
-    let observed =
-        tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
-    assert_eq!(
-        observed["config"]["_conversationExecutionIdentity"]["capabilities"],
-        json!(["external_runtime.local_cli.antigravity"]),
-        "{observed}"
-    );
-    assert_eq!(
-        observed["config"]["_conversationExecutionIdentity"]["capabilityBinding"],
-        json!({"conversationId":CONVERSATION,"turnId":turn,"attemptId":attempt}),
-        "{observed}"
-    );
     let state = root.join("data/execution-service.json");
     let log = root.join("resident-antigravity.stderr");
     let mut resident = RunningServer {
@@ -143,8 +127,58 @@ done
         stderr: Arc::new(Mutex::new(String::new())),
     };
     wait_for_resident_ready(&mut resident, &state, &log);
+    let token = "tofu_chat_personal_acp_fixture";
+    let key = json!({"credential_id":"acp-chat-fixture","owner_user_id":1,"name":"Chat only",
+        "prefix":"tofu_chat_","secret_hash":format!("{:x}", Sha256::digest(token)),
+        "scopes":["chat"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0});
+    if let Some(sql) = &sql {
+        sql.seed("credential.create", key, "acp-chat-fixture");
+    } else {
+        client
+            .command(
+                "credential.create",
+                key.as_object(),
+                Some("acp-chat-fixture"),
+                None,
+            )
+            .unwrap();
+    }
+    let denied = request_with_body(
+        api.address,
+        "POST",
+        &endpoint,
+        Some(token),
+        &input.to_string(),
+    );
+    assert!(denied.starts_with("HTTP/1.1 403 "), "{denied}");
+    let mut scheduled = input.clone();
+    scheduled["config"]["_scheduledJob"] = json!({"jobId":"not-an-interactive-request"});
+    let denied = request_with_body(api.address, "POST", &endpoint, None, &scheduled.to_string());
+    assert!(denied.starts_with("HTTP/1.1 501 "), "{denied}");
+    let calls = executable_dir.join("agy.calls");
+    assert!(!calls.exists());
+
+    let response = json_response(
+        &request_with_body(api.address, "POST", &endpoint, None, &input.to_string()),
+        200,
+    );
+    let attempt = response["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let turn = response["data"]["turn"]["turnId"].as_str().unwrap();
+    let observed =
+        tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
+    assert_eq!(
+        observed["config"]["_conversationExecutionIdentity"]["capabilities"],
+        json!(["external_runtime.local_cli.antigravity"]),
+        "{observed}"
+    );
+    assert_eq!(
+        observed["config"]["_conversationExecutionIdentity"]["capabilityBinding"],
+        json!({"conversationId":CONVERSATION,"turnId":turn,"attemptId":attempt}),
+        "{observed}"
+    );
     wait_for_resident_attempt(&client, attempt, &mut resident, &log);
     let stored =
         tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, CONVERSATION, turn).unwrap();
     assert!(stored.to_string().contains(REPLY), "{stored}");
+    assert_eq!(std::fs::read_to_string(calls).unwrap(), "prompt\n");
 }

@@ -182,12 +182,15 @@ receipt-page heads before returning them. A live receipt-progress pointer
 resolves through the same run scope. The read verifies its checkpoint digest,
 its published receipt boundary, and both source and job index roots.
 
-The Rust owner draft save accepts stage, hypothesis, protocol and manuscript
-text through the same workspace revision CAS. It retains omitted draft fields
-and recomputes normalization and readiness. Stale requests return
-`research_workspace_stale` and leave the committed revision untouched. Source
-changes, selection, existing observations or bindings, and artifacts remain
-owned by their evidence and publication workflows.
+The Rust owner draft save accepts stage, hypothesis, protocol, manuscript
+text and a portable LaTeX source tree through the same workspace revision
+CAS. When supplied, the source array replaces the entire prior tree. An empty
+array clears it and omission retains it. The Paper source owner validates
+paths before commit, and the server calculates digests and timestamps for
+changed files. Stale requests return `research_workspace_stale` and leave the
+committed revision untouched. Selection, stored observations, capability
+bindings and compilation/publication artifacts keep their existing
+workflows.
 
 The Rust manuscript scaffold uses the same owner and revision CAS for draft
 workspaces, including drafts with an existing source tree. It validates the

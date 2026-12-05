@@ -147,7 +147,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }
 
         // ── Web search/fetch ──────────────────────────────────────────────────
-        "web_search" | "web_fetch" | "fetch_url" => Some(ToolRoute::Web),
+        "web_search" | "web_fetch" | "fetch_url" | super::resource_download::NAME => Some(ToolRoute::Web),
 
         // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts) ──
         "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"

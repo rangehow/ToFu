@@ -18,7 +18,7 @@ pub struct CheckpointPin {
     pub base: String,
 }
 
-fn git(
+pub(super) fn git(
     project: &Path,
     args: &[&str],
     check: bool,
@@ -26,7 +26,7 @@ fn git(
     lanes_git(project, args, &HashMap::new(), &[], "", None, check)
 }
 
-fn revision(project: &Path, reference: &str) -> ProjectResult<Option<String>> {
+pub(super) fn revision(project: &Path, reference: &str) -> ProjectResult<Option<String>> {
     let result = git(
         project,
         &["rev-parse", "--verify", "--quiet", reference],
@@ -39,7 +39,7 @@ fn revision(project: &Path, reference: &str) -> ProjectResult<Option<String>> {
     }
 }
 
-fn checked_oid(value: &str) -> ProjectResult<&str> {
+pub(super) fn checked_oid(value: &str) -> ProjectResult<&str> {
     if matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         Ok(value)
     } else {
@@ -139,6 +139,7 @@ pub fn prepare_integration_checkpoint(
             "diff",
             "--name-only",
             "--no-renames",
+            "--diff-filter=ACMRT",
             "-z",
             base,
             tree,

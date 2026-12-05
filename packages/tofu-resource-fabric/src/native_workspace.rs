@@ -2,7 +2,7 @@
 //! version travels in the command result. File bytes use the paired link.
 use crate::{
     migration::TreeVersion, workspace_directory::DirectoryRead, workspace_file::FileRead,
-    workspace_mutation::RemoteMutation,
+    workspace_mutation::{RemoteMutation, RemoteUpload},
     ResourceId,
 };
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ pub const LIST_FEATURE: &str = "workspace_list";
 pub const LIST: &str = "resource_workspace_list";
 pub const MUTATION_FEATURE: &str = "workspace_mutation";
 pub const MUTATE: &str = "resource_workspace_mutate";
+pub const UPLOAD_FEATURE: &str = "workspace_file_upload";
+pub const UPLOAD_FILE: &str = "resource_workspace_upload_file";
 pub const SEAL_MUTATION: &str = "resource_workspace_seal_mutation";
 pub const EXEC_FEATURE: &str = "workspace_exec";
 pub const EXECUTE: &str = "resource_workspace_execute";
@@ -57,12 +59,21 @@ pub struct NativeWorkspaceMutation {
     pub mutation: RemoteMutation,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWorkspaceUpload {
+    pub root_id: ResourceId,
+    pub root_path: String,
+    pub upload: RemoteUpload,
+}
+
 pub fn feature_for_command(name: &str) -> Option<&'static str> {
     match name {
         VERSION | EXPORT | IMPORT => Some(FEATURE),
         READ => Some(READ_FEATURE),
         LIST => Some(LIST_FEATURE),
         MUTATE | SEAL_MUTATION => Some(MUTATION_FEATURE),
+        UPLOAD_FILE => Some(UPLOAD_FEATURE),
         EXECUTE => Some(EXEC_FEATURE),
         CANCEL_EXECUTION => Some(EXEC_CANCEL_FEATURE),
         _ => None,

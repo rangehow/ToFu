@@ -136,7 +136,7 @@ fn verify(root: PathBuf, connection: Value) {
     let short = json_response(&read("short-paper"), 200);
     assert_eq!(short["data"]["paper"]["pdfFilename"], "short.pdf");
     json_response(&read("truncated-paper"), 404);
-    json_response(&read(&legacy_paper_id()), 404);
+    json_response(&read(&legacy_paper_id()), 400);
 
     for path in [LIBRARY.to_owned(), format!("{LIBRARY}/summaries")] {
         let result = json_response(&get(server.address, &path), 200);
@@ -153,6 +153,10 @@ fn verify(root: PathBuf, connection: Value) {
     assert!(papers.join("envelope-only.pdf").is_file());
 
     let client = tofu_front_host::storage_auth::open_storage_client(&connection_file, 1).unwrap();
+    let lookup_legacy = || {
+        client.query("paper.library.get", json!({"id":legacy_paper_id(),"user_id":1}).as_object(), None, None).unwrap()
+    };
+    assert_eq!(lookup_legacy()["pdfFilename"], "envelope-only.pdf");
     let stale = json!({
         "id":"short-paper","user_id":1,
         "expected_reference":{"pdf_filename":"short.pdf","paper_hash":"","updated_at":0}
@@ -177,6 +181,7 @@ fn verify(root: PathBuf, connection: Value) {
         ids,
         vec![json!(legacy_paper_id()), json!("truncated-paper")]
     );
+    assert!(lookup_legacy().is_null());
     json_response(&read("short-paper"), 200);
     json_response(&read("regular-paper"), 200);
     assert!(papers.join("truncated.pdf").is_file());

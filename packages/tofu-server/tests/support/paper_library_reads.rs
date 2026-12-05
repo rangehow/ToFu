@@ -132,8 +132,8 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
         assert_eq!(refusal.code, "database_forbidden");
     }
 
-    let editable_id = "p".repeat(240);
-    let editable = format!("{LIBRARY}/{editable_id}");
+    let editable_id = "纸".repeat(80);
+    let editable = format!("{LIBRARY}/{}", "%E7%BA%B8".repeat(80));
     let put =
         |body: Value| request_with_body(server.address, "PUT", &editable, None, &body.to_string());
     let view = || json_response(&get(server.address, &editable), 200)["data"]["paper"].clone();

@@ -14,7 +14,7 @@
 
 mod binding;
 mod headless;
-pub use headless::{owns_sqlite_headless_tool_record, paid_headless_round_id, HeadlessTaskStore, PaidHeadlessRoute, PAID_CONTEXT};
+pub use headless::{is_sqlite_headless_tool_task_id, owns_sqlite_headless_tool_record, paid_headless_round_id, HeadlessTaskStore, PaidHeadlessRoute, PAID_CONTEXT};
 pub(crate) use binding::{commit_human_guidance_answer, start_attempt_with_project_grant};
 pub use binding::{
     claim_horizon, claim_next_worker_job, complete_worker_job, create_successor_attempt,

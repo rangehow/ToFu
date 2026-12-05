@@ -20,6 +20,7 @@ pub mod llm_sanitize;
 pub mod mcp_settings;
 pub mod model_catalog;
 pub mod pricing;
+pub mod provider_endpoint;
 pub mod repo_map;
 pub mod rpc;
 pub mod self_update;

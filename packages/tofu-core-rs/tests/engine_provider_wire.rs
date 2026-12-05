@@ -52,10 +52,18 @@ fn decoded(body: String) -> ProviderReport {
 
 #[test]
 fn openai_round_preserves_the_resolved_chat_endpoint() {
-    let mut options = options(Protocol::OpenAi);
-    options.route = RouteSpec::plain("http://127.0.0.1:1/v1/chat/completions", "scratch-key");
-    let prepared = prepare(&request(), &options).unwrap();
-    assert_eq!(prepared.sealed.url, "http://127.0.0.1:1/v1/chat/completions");
+    for (protocol, base, expected) in [
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/", "http://127.0.0.1:1/v1/chat/completions"),
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/?profile=local", "http://127.0.0.1:1/v1/chat/completions?profile=local"),
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/chat/completions", "http://127.0.0.1:1/v1/chat/completions"),
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/chat/completions/?profile=local", "http://127.0.0.1:1/v1/chat/completions/?profile=local"),
+        (Protocol::Anthropic, "http://127.0.0.1:1/v1/", "http://127.0.0.1:1/v1/messages"),
+        (Protocol::Anthropic, "http://127.0.0.1:1/v1/messages", "http://127.0.0.1:1/v1/messages"),
+    ] {
+        let mut options = options(protocol);
+        options.route = RouteSpec::plain(base, "scratch-key");
+        assert_eq!(prepare(&request(), &options).unwrap().sealed.url, expected);
+    }
 }
 
 #[test]

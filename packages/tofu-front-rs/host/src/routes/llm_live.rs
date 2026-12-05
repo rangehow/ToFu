@@ -259,11 +259,7 @@ pub(crate) fn build_upstream_chat_request(
             body.insert("tools".to_owned(), tl.clone());
         }
     }
-    let url = if target.base_url.ends_with("/chat/completions") {
-        target.base_url.clone()
-    } else {
-        format!("{}/chat/completions", target.base_url)
-    };
+    let url = tofu_core_utils::provider_endpoint::openai_chat(&target.base_url);
     let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
     (url, hdrs, bytes)
 }

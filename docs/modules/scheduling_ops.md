@@ -49,6 +49,15 @@ committed reason with the worker task. It leaves poll history and budget
 untouched. A timer that still needs a new readiness poll returns
 `timer_readiness_unavailable` until a native poll executor is composed.
 
+The resident `timer_manage` tool is available in owner conversations with
+scheduling enabled through a full-access conversation submission. Plan mode
+and delegated roles are refused before storage entry. The tool uses the
+calling Turn's authenticated storage owner for
+listing, status, history, and cancellation. Cancellation uses the tool call's
+stable command identity. The authority stamps newly cancelled timers, so
+replay returns the original receipt without changing
+the timestamp or touching another owner's timer.
+
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
 Owned task polling uses one terminal snapshot renderer in `lib/scheduler/executor/_await.py`: all status/wait paths return complete terminal evidence, errors/aborts remain partial output, and unavailable or nonterminal states never imply success. Waits require a handle, respect parent cancellation, return early on completion or pending turn input, and are bounded by the caller (60 seconds for the retired `await_task`, `POLL_WAIT_CAP_S` for `poll`); no-ID polling is a dashboard. This replaces length-only/tail-only results that contradicted the tool promise. Executable contract: `tests/scheduler/test_poll_task_results.py`.
@@ -697,6 +706,10 @@ he checks items off himself.
   Counted items are owner items, adopted suggestions, and Worker evidence that
   is not cancelled; every counted item weighs the same. Floor means 100 only
   when everything counted is done. The server computes it on every view.
+- The My Day request picker walks the owner's Coordinator bindings and reads
+  each project's newest assignment history page. SQLite restricts the binding
+  list and its cursors to that owner. A storage failure produces an API error
+  so the picker cannot mistake an unavailable history page for an empty one.
 - A goal can map to one Coordinator request (`link`: project, Coordinator,
   `request.delegation.attemptId`, the owner's request Turn). The native link
   and goal-list routes read the selected owner's exact source cohort and

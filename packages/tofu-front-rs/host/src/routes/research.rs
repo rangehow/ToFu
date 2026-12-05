@@ -4,8 +4,8 @@
 //! - `GET` / `HEAD` `/api/v4/research/lookup`
 //! - `GET` / `HEAD` `/api/v4/research/list`
 //! - `GET` / `HEAD` `/api/v4/research/workspace` (absent/empty fast-path; populated/paged falls through)
-//! - `GET` / `HEAD` `/api/v4/research/records` (terminal `done`/`degraded` fast-path; active/recoverable falls through)
-//! - `GET` / `HEAD` `/api/v4/research/records/{task_id}` (missing or terminal fast-path)
+//! - `GET` / `HEAD` `/api/v4/research/records` (compact owner index and terminal records)
+//! - `GET` / `HEAD` `/api/v4/research/records/{task_id}` (owned detail and pending Survey evidence)
 //! - `GET` / `HEAD` `/api/v4/research/actions/unfinished` (empty/all-settled fast-path)
 //! - `GET` / `HEAD` `/api/v4/research/actions/{task_id}/terminal`
 //! - `GET` / `HEAD` `/api/v4/research/actions/{task_id}/observations`
@@ -1229,7 +1229,14 @@ pub(crate) async fn handle(
                 ));
             }
             let val = row.get("value")?;
-            let projected = project_terminal_record_if_clean(val)?;
+            let mut projected = project_terminal_record_if_clean(val)?;
+            if let Some((candidate, mapped_papers)) =
+                tofu_contracts::research_survey_map::retained_synthesis_candidate(&task_id, val)
+            {
+                if let Some(detail) = tofu_research::research::survey::pending_evidence_detail(&candidate, &mapped_papers) {
+                    projected["survey_evidence"] = detail;
+                }
+            }
             Some(v4_conditional_read_response(
                 method,
                 headers,

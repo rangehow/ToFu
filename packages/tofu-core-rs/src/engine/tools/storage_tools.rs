@@ -88,30 +88,7 @@ fn now_unix_ms() -> u64 {
         .unwrap_or(1_700_000_000_000)
 }
 
-/// Format Unix epoch seconds into an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`)
-/// without external datetime crates (exact Gregorian civil conversion).
-pub fn format_utc_iso8601(unix_secs: i64) -> String {
-    let days = unix_secs.div_euclid(86_400);
-    let secs_of_day = unix_secs.rem_euclid(86_400);
-    let hour = secs_of_day / 3_600;
-    let minute = (secs_of_day % 3_600) / 60;
-    let second = secs_of_day % 60;
-
-    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    if month <= 2 {
-        year += 1;
-    }
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
+pub use tofu_contracts::utc::format_utc_iso8601;
 
 fn now_utc_iso() -> String {
     let secs = (now_unix_ms() / 1000) as i64;
@@ -762,6 +739,73 @@ pub fn tool_merge_memories(
 }
 
 // ── Schedule tools (`scheduler.task.*` + `scheduler.poll.log`) ───────────────
+
+pub fn tool_timer_manage(
+    ctx: &StorageToolContext<'_>,
+    args: &Value,
+    cancel: &CancelToken,
+) -> ToolRun {
+    use tofu_contracts::timer_management::{format_manage_outcome, validate_manage_tool};
+
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
+    let mut arguments = args.as_object().cloned().unwrap_or_default();
+    arguments.insert("_user_id".into(), json!(ctx.owner_user_id));
+    let parsed = validate_manage_tool(&Value::Object(arguments));
+    if parsed["ok"] != true {
+        return ToolRun::Finished {
+            output: parsed["error_text"].as_str().unwrap_or("Invalid timer action").to_owned(),
+            is_error: true,
+        };
+    }
+
+    let action = parsed["action"].as_str().expect("validated timer action");
+    let timer_id = parsed["timer_id"].as_str().expect("validated timer ID");
+    let owner = ctx.owner_user_id;
+    let (operation, payload) = match action {
+        "list" => ("timer.list", json!({"user_id":owner,"limit":50})),
+        "status" => ("timer.get", json!({"user_id":owner,"timer_id":timer_id})),
+        "log" => ("timer.poll.log", json!({
+            "user_id":owner,"timer_id":timer_id,"limit":parsed["limit"],
+        })),
+        "cancel" => ("timer.cancel", json!({
+            "user_id":owner,"timer_id":timer_id,
+        })),
+        _ => unreachable!("validated timer action"),
+    };
+    let result = if action == "cancel" {
+        // The storage transaction sets the clock for a replay-stable request.
+        let command = ctx.cmd_id("tool-timer-cancel");
+        ctx.client.command(operation, payload.as_object(), Some(&command), None)
+    } else {
+        ctx.client.query(operation, payload.as_object(), None, None)
+    };
+    let result = match result {
+        Ok(result) => result,
+        Err(error) => return storage_err_run(operation, error),
+    };
+    let data = if action == "cancel" { &result["changed"] } else { &result };
+    let valid = match action {
+        "cancel" => data.is_boolean(),
+        "list" | "log" => data.is_array(),
+        "status" => data.is_object() || data.is_null(),
+        _ => unreachable!("validated timer action"),
+    };
+    if !valid {
+        return ToolRun::Finished {
+            output: "Error: storage returned an invalid timer response".into(),
+            is_error: true,
+        };
+    }
+    ToolRun::Finished {
+        output: format_manage_outcome(action, timer_id, data),
+        is_error: (action == "cancel" && data == false) || (action == "status" && data.is_null()),
+    }
+}
 
 pub fn tool_schedule_create(
     ctx: &StorageToolContext<'_>,

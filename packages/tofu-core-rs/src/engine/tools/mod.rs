@@ -38,7 +38,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
@@ -191,6 +191,32 @@ impl ProductionToolPort {
     pub(super) fn with_research_discovery(mut self, model: &str) -> Self {
         self.research_discovery_model = Some(model.to_owned());
         self.tool_schemas.insert("produce_research".into(), research_discovery::specification()["function"]["parameters"].clone());
+        self
+    }
+
+    pub fn permits_timer_management(context: Option<&Map<String, Value>>) -> bool {
+        context.is_some_and(|config| {
+            config.get("schedulerEnabled").and_then(Value::as_bool) == Some(true)
+                && config.get("plan_mode").or_else(|| config.get("planMode"))
+                    .and_then(Value::as_bool) != Some(true)
+                && Self::permits_owner_conversation_tools(config)
+        })
+    }
+
+    pub fn project_timer_management(specs: &mut Vec<Value>, allowed: bool) {
+        specs.retain(|spec| spec["function"]["name"] != "timer_manage");
+        if allowed {
+            specs.push(tofu_contracts::timer_management::specification());
+        }
+    }
+
+    pub fn with_timer_management(mut self, context: Option<&Map<String, Value>>) -> Self {
+        if Self::permits_timer_management(context) {
+            self.tool_schemas.insert(
+                "timer_manage".into(),
+                tofu_contracts::timer_management::specification()["function"]["parameters"].clone(),
+            );
+        }
         self
     }
 
@@ -600,6 +626,14 @@ impl ToolPort for ProductionToolPort {
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_manage(ctx, &args, cancel)
                 }),
+                "timer_manage" => {
+                    if !self.tool_schemas.contains_key("timer_manage") {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Timer management is unavailable for this Turn.".into(),
+                        };
+                    }
+                    self.run_storage_tool(call, |ctx| storage_tools::tool_timer_manage(ctx, &args, cancel))
+                }
                 "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_spawn_agents(ctx, &args, cancel)
                 }),

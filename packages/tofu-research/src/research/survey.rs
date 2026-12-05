@@ -126,6 +126,54 @@ impl VerifiedEvidenceCards {
     }
 }
 
+/// The public detail offers frozen excerpt references for a pending candidate.
+pub fn pending_evidence_detail(synthesis: &Value, first_map_papers: &[String]) -> Option<Value> {
+    if synthesis["gap_evidence_verified"] != false {
+        return None;
+    }
+    let gaps = synthesis["gap_map"]["open_gaps"].as_array()?;
+    let mut seen = HashSet::new();
+    let references = synthesis["bound_evidence_refs"].as_array().into_iter().flatten()
+        .filter_map(|reference| {
+            let index = usize::try_from(reference["gap_index"].as_u64()?).ok()?;
+            let gap = gaps.get(index)?;
+            let claim = gap["gap"].as_str().filter(|claim| !claim.trim().is_empty())?;
+            let claim_sha256 = sha256_hex(python_json_dumps_ascii_sorted(gap).as_bytes());
+            if reference["claim_sha256"] != claim_sha256 {
+                return None;
+            }
+            let span = &reference["source_span"];
+            let paper = span["arxiv_id"].as_str()?;
+            let quote = span["quote"].as_str()?;
+            let start = span["start"].as_u64()?;
+            let end = span["end"].as_u64()?;
+            let card_id = span["card_id"].as_str()?;
+            let mut card = span.as_object()?.clone();
+            card.remove("card_id")?;
+            if span["source"] != "parsed_text"
+                || span["verification"] != "snapshot_span_verified"
+                || span["entailment"] != "unverified"
+                || !first_map_papers.iter().any(|id| id == paper)
+                || quote.is_empty()
+                || end.checked_sub(start) != Some(quote.chars().count() as u64)
+                || evidence_card_id(&Value::Object(card)) != card_id
+                || !seen.insert((index, card_id))
+            {
+                return None;
+            }
+            Some(json!({
+                "gap_index":index,"gap":claim,"claim_sha256":claim_sha256,
+                "source_span":{
+                    "card_id":card_id,"arxiv_id":paper,"source":"parsed_text","source_version":span["source_version"].as_str()?,
+                    "paper_hash":span["paper_hash"].as_str()?,"snapshot_sha256":span["snapshot_sha256"].as_str()?,
+                    "start":start,"end":end,"quote":quote,"verification":"snapshot_span_verified",
+                    "entailment":"unverified"
+                }
+            }))
+        }).collect::<Vec<_>>();
+    Some(json!({"status":"semantic_assessment_pending","references":references}))
+}
+
 /// `json.dumps(batch, ensure_ascii=False)` length in characters.
 fn dumped_chars(value: &Value) -> usize {
     chars_len(&python_json_dumps_default(value))
@@ -445,7 +493,7 @@ mod tests {
         let text = "前証拠後";
         let sources = json!({"test":{"source":"parsed_text","source_version":"v1","paper_hash":"fixture","content":text}});
         let card = json!({"arxiv_id":"test","source":"parsed_text","source_version":"v1","paper_hash":"fixture",
-            "start":1,"end":3,"quote":"証拠","snapshot_sha256":sha256_hex(text.as_bytes())});
+            "start":1,"end":3,"quote":"証拠","snapshot_sha256":sha256_hex(text.as_bytes()),"verification":"snapshot_span_verified","entailment":"unverified"});
         let stamp = |card: Value| stamp_evidence_cards(&[json!({"evidence_cards":[card]})]);
         let cards = stamp(card.clone());
         let id = &cards[0]["card_id"];
@@ -462,6 +510,23 @@ mod tests {
             "source_span":cards[0]
         }]));
         assert!(verified.bind_gap_refs(&json!({"gap_map":{"open_gaps":[gap]}})).is_empty());
+        let owner_papers = ["test".to_owned()];
+        let mut stored = json!({
+            "gap_map":{"open_gaps":[gap]},
+            "gap_evidence_verified":false,
+            "bound_evidence_refs":verified.bind_gap_refs(&candidate),
+        });
+        let detail = pending_evidence_detail(&stored, &owner_papers).unwrap();
+        assert_eq!(detail["status"], "semantic_assessment_pending");
+        assert_eq!(detail["references"][0]["gap"], "A claim in a chosen gap.");
+        assert_eq!(detail["references"][0]["source_span"], cards[0]);
+        assert_eq!(pending_evidence_detail(&stored, &[]).unwrap()["references"], json!([]));
+        stored["gap_map"]["open_gaps"][0]["gap"] = json!("Different claim");
+        assert_eq!(pending_evidence_detail(&stored, &owner_papers).unwrap()["references"], json!([]));
+        let legacy = json!({"gap_map":{"open_gaps":[gap]},"gap_evidence_verified":false});
+        assert_eq!(pending_evidence_detail(&legacy, &owner_papers).unwrap(), json!({
+            "status":"semantic_assessment_pending","references":[]
+        }));
         let mut stale = sources.clone();
         stale["test"]["content"] = json!("別証拠後");
         assert!(VerifiedEvidenceCards::verify(cards, &stale).is_none());

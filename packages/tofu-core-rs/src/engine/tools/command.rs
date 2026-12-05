@@ -372,6 +372,55 @@ pub fn execute_project_gate(
     Ok(())
 }
 
+/// Execute an immutable Project Brain checker with the command owner for
+/// process-group cleanup, timeouts, and credential scrubbing.
+pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
+    let start = Instant::now();
+    let outcome = (|| -> Result<CommandOutcome, &'static str> {
+        let root = project.canonicalize().map_err(|_| "Project directory is unavailable")?;
+        let cwd = definition["cwd"].as_str().unwrap_or(".");
+        let cwd = root.join(cwd).canonicalize().map_err(|_| "Checker working directory does not exist")?;
+        if !cwd.starts_with(&root) || !cwd.is_dir() {
+            return Err("Checker working directory must stay inside the project");
+        }
+        let args = definition["argv"].as_array().ok_or("Checker arguments are missing")?;
+        let (program, arguments) = args.split_first().ok_or("Checker program is missing")?;
+        let program = Path::new(program.as_str().filter(|name| !name.is_empty()).ok_or("Checker program is invalid")?);
+        let mut command = if program.is_relative() && program.components().count() > 1 {
+            Command::new(cwd.join(program))
+        } else {
+            Command::new(program)
+        };
+        for argument in arguments {
+            command.arg(argument.as_str().ok_or("Checker argument is invalid")?);
+        }
+        let timeout = definition["timeoutMs"].as_u64().filter(|ms| (100..=3_600_000).contains(ms))
+            .ok_or("Checker timeout is invalid")?;
+        let spec = CommandSpec {
+            command: String::new(), cwd, timeout: Some(Duration::from_millis(timeout)),
+            extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
+            tool_call_id: String::new(), registry: None,
+        };
+        Ok(execute_prepared_command(&mut command, &spec, &CancelToken::new(), true))
+    })();
+    let elapsed = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
+    match outcome {
+        Ok(outcome) => {
+            let output: String = outcome.stdout.chars().chain(outcome.stderr.chars()).take(4000).collect();
+            let error = if outcome.timed_out {
+                "checker timed out"
+            } else if outcome.error_kind.is_some() {
+                "checker process could not finish"
+            } else {
+                ""
+            };
+            json!({"exit_code":outcome.exit_code,"timed_out":outcome.timed_out,"error":error,
+                "output":output,"duration_ms":elapsed})
+        }
+        Err(error) => json!({"exit_code":null,"timed_out":false,"error":error,"output":"","duration_ms":elapsed}),
+    }
+}
+
 /// Validate a precise Git delta under the same policy for a queued writer,
 /// canonical-history reconciliation, and stable promotion.
 pub fn verify_project_integration_gate(

@@ -360,6 +360,7 @@ fn supported_kind(
         | "research.workspace.get"
         | "integration.status"
         | "integration.workspace.get"
+        | "project_brain.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"
@@ -379,6 +380,8 @@ fn supported_kind(
         | "integration.workspace.register"
         | "integration.workspace.discard"
         | "integration.workspace.save_checkpoint"
+        | "project_brain.checker.register"
+        | "project_brain.checker.result"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,
@@ -1307,6 +1310,8 @@ impl SessionTransport for SqlSession {
                 && payload
                     .get("user_id")
                     .is_some_and(|id| id.as_u64() != Some(self.owner)))
+            || (operation.starts_with("project_brain.")
+                && payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner))
             || (wallet
                 && !payload
                     .get("user_id")

@@ -11,7 +11,7 @@ publish = false
 
 [lib]
 name = "tofu_scheduler"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 # Standalone pure-Rust CLI / persistent JSON-lines daemon (zero libpython link).
 [[bin]]
@@ -20,13 +20,11 @@ path = "src/bin/tofu_scheduler_cli.rs"
 
 [features]
 default = []
-python = ["dep:pyo3"]
 
 [dependencies]
 tofu-contracts = { path = "../tofu-contracts" }
 chrono = "0.4"
 chrono-tz = "0.10"
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 regex = "1"
 serde_json = "1"
 sha2 = "0.10"

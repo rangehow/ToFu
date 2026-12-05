@@ -11,10 +11,9 @@ publish = false
 
 [lib]
 name = "tofu_storage_client"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [features]
-python = ["dep:pyo3"]
 
 [dependencies]
 # Framing, message types and the Hello token derivation come from the engine
@@ -32,7 +31,6 @@ base64 = "0.22"
 blake3 = "1"
 # The Python boundary (lib/storage/v2_client.py) drives this client through
 # one abi3 extension module; the core crate stays usable without it.
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 
 [dev-dependencies]
 tempfile = "3"

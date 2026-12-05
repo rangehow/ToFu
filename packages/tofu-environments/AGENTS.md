@@ -11,5 +11,10 @@ Never retry an uncertain external write. Every owner/project is explicit.
 The host adapter alone imports Tofu application ports. Other modules remain
 standalone; repository implementations must preserve CAS and durability.
 
-Verify with pytest packages/tofu-environments/tests, then plugin/storage and
-export boundaries. No import may start a worker, daemon, login or network call.
+The Linux `tofu-job-runner` binary invokes the shared
+`tofu_runtime::process_supervisor`. Its file output receipts are generated from
+the pinned working-directory descriptor after all job descendants are reaped.
+Run `make test-environment-runner` and the root `tofu-runtime` supervisor tests.
+Inspect the provider composition and storage entries in `docs/ENVIRONMENT_PROVIDERS.md`
+before adding a provider or launch path. SDK initialization starts no workers or
+network requests.

@@ -280,13 +280,13 @@ Hope run ID type, and rejects unconfigured ports. Host composition and live
 acceptance remain outstanding; installing the package alone cannot allocate.
 The SDK contains no Hope hosts, login mechanism or platform credentials.
 
-The public POSIX `job_runner` entrypoint executes real argv under a wall deadline
-and reclaims its process group, including descendants that retain output pipes.
-Captured stdout/stderr and declared result reads share the approved result-byte
-bound. File hashes and the real exit code are emitted as a machine-readable
-receipt. This does not enforce scheduler resources or temporary disk use, and
-is not an untrusted-code sandbox; platform preparation must enforce allocation
-and bind source/operation identity before declaring admission.
+The Linux `tofu-job-runner` entry point executes validated argv through the
+shared Rust process supervisor. Its deadline covers the process tree,
+including descendants holding output pipes, and the final declared output
+reads. Captured stdout, stderr and output files draw from one approved byte
+allowance. The runner opens output files relative to the pinned working
+directory and emits the exit code and SHA-256 receipts. Platform preparation
+owns source and operation admission, resource allocation and sandboxing.
 
 Cancellation has its own durable CAS claim. Unknown stop outcomes remain
 `cancel_uncertain`; queued/running status cannot erase that claim and permit

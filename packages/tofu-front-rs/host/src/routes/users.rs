@@ -151,7 +151,7 @@ pub(crate) async fn handle(
             return None;
         }
         return Some(
-            handle_mint_user_key(routes, method, path, &user_id, headers, body, request_id).await,
+            handle_mint_user_key(routes, method, path, &user_id, headers, body, principal, request_id).await,
         );
     }
     if let Some(user_id) = match_user_id_path(path) {
@@ -932,11 +932,38 @@ async fn handle_mint_user_key(
     user_id: &str,
     headers: &HeaderMap,
     body: &[u8],
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    let user_row = match routes.query("tenant.user.get", get_payload).await {
+    let sqlite = routes.store.bound_sqlite_owner().is_some();
+    let sqlite_actor = if sqlite {
+        let Some(actor) = principal else {
+            return v4_unauthorized(method, path, request_id);
+        };
+        let Some(owner) = require_owner_id(principal) else {
+            return v4_unauthorized(method, path, request_id);
+        };
+        if actor.tenant_id.is_some() || actor.via_open_mode {
+            return v4_forbidden(
+                method,
+                "User key issuance requires an administrator in the supported tenant",
+                path,
+                request_id,
+            );
+        }
+        Some((owner, AccountPatchActor::Credential {
+            owner_user_id: owner as u64,
+            credential_id: actor.key_id.clone(),
+            tenant_id: String::new(),
+        }))
+    } else {
+        None
+    };
+    let lookup = sqlite_actor.as_ref().map_or_else(
+        || Map::from_iter([("user_id".into(), Value::String(user_id.into()))]),
+        |(owner, _)| admin_user_lookup_payload(routes, *owner, user_id),
+    );
+    let user_row = match routes.query(ADMIN_USER_GET, lookup).await {
         Ok(Value::Null) => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) => row,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1045,34 +1072,39 @@ async fn handle_mint_user_key(
     let prefix = plaintext[..TOKEN_PREFIX_DISPLAY_LEN].to_owned();
     let key_id = format!("k_{key_rand}");
     let secret_hash = sha256_hex(plaintext.as_bytes());
-    let sorted_scopes: Vec<Value> = scope_set.into_iter().map(Value::String).collect();
-
-    let mut payload = Map::new();
-    payload.insert("owner_user_id".to_owned(), Value::from(owner_user_id));
-    payload.insert("tenant_id".to_owned(), Value::String(String::new()));
-    payload.insert("credential_id".to_owned(), Value::String(key_id.clone()));
-    payload.insert("account_user_id".to_owned(), Value::String(account_user_id));
-    payload.insert("name".to_owned(), Value::String(name));
-    payload.insert("prefix".to_owned(), Value::String(prefix));
-    payload.insert("secret_hash".to_owned(), Value::String(secret_hash));
-    payload.insert("scopes".to_owned(), Value::Array(sorted_scopes));
-    payload.insert("rate_limit_rpm".to_owned(), Value::from(rpm));
-    payload.insert("rate_limit_tpd".to_owned(), Value::from(tpd));
-    payload.insert("created_at".to_owned(), Value::from(now_seconds()));
-    payload.insert("expires_at".to_owned(), Value::Null);
-    payload.insert(
-        "metadata".to_owned(),
-        json!({"origin": "admin_mint", "email": user_email}),
-    );
-
-    let row = match routes
-        .command(
-            "credential.create",
-            payload,
-            Some(format!("credential.create:{key_id}")),
-        )
-        .await
-    {
+    use tofu_contracts::account_patch::{AdminUserKey, AdminUserKeyMint, ADMIN_USER_KEY_MINT};
+    let credential = AdminUserKey {
+        account_user_id,
+        credential_id: key_id.clone(),
+        name,
+        prefix,
+        secret_hash,
+        scopes: scope_set.into_iter().collect(),
+        rate_limit_rpm: rpm,
+        rate_limit_tpd: tpd,
+        created_at: now_seconds(),
+    };
+    let (operation, request) = if let Some((owner, actor)) = sqlite_actor {
+        let mint = AdminUserKeyMint {
+            requester_owner_user_id: owner as u64,
+            target_owner_user_id: owner_user_id as u64,
+            actor,
+            credential,
+        };
+        (ADMIN_USER_KEY_MINT, json!(mint))
+    } else {
+        let mut request = json!(credential);
+        request["owner_user_id"] = json!(owner_user_id);
+        request["tenant_id"] = json!("");
+        request["expires_at"] = Value::Null;
+        request["metadata"] = json!({"origin":"admin_mint","email":user_email});
+        ("credential.create", request)
+    };
+    let Value::Object(payload) = request else {
+        unreachable!("user key requests serialize as objects");
+    };
+    let row = match routes.command(operation, payload, Some(format!("{operation}:{key_id}"))).await {
+        Ok(Value::Null) if sqlite => return v4_not_found(method, "user not found", path, request_id),
         Ok(row) if !row.is_null() => row,
         Ok(_) => {
             let err = RouteStorageError::new(

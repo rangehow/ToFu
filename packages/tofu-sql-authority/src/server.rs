@@ -493,6 +493,7 @@ impl Server {
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
                         health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
+                        health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] = json!(1);
                         health["ownerScopedAutomationExecution"] = json!(1);
                         health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedDesktopDeviceWaits"] = json!(1);
@@ -576,31 +577,47 @@ impl Server {
         let Value::Object(payload) = &payload_value else {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
-        use tofu_contracts::account_patch::{AccountPatch, ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD};
-        let account_patch_body = if operation == ADMIN_USER_PATCH {
+        use tofu_contracts::account_patch::{
+            AccountPatch, AdminUserKeyMint, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
+            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
+        };
+        let account_proof_field = match operation.as_str() {
+            ADMIN_USER_PATCH => Some(ADMIN_USER_PATCH_PROOF_FIELD),
+            ADMIN_USER_KEY_MINT if payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD) => {
+                Some(ADMIN_USER_KEY_MINT_PROOF_FIELD)
+            }
+            _ => None,
+        };
+        let admin_account_body = if let Some(proof_field) = account_proof_field {
             use hmac::{Hmac, Mac};
-            let refused = || StorageError::new("database_forbidden", "Invalid administrator account patch proof");
+            let refused = || StorageError::new("database_forbidden", "Invalid administrator account command proof");
             if kind != "command" || self.backend.backend_name() != "sqlite" {
                 return Err(refused());
             }
             let mut body = payload.clone();
-            let proof = body.remove(ADMIN_USER_PATCH_PROOF_FIELD).ok_or_else(refused)?;
+            let proof = body.remove(proof_field).ok_or_else(refused)?;
             let signature = proof.as_str().filter(|text| text.len() == 64)
                 .and_then(|text| hex::decode(text).ok()).ok_or_else(refused)?;
             let command_id = request.get("command_id").and_then(Value::as_str).ok_or_else(refused)?;
-            let patch: AccountPatch = serde_json::from_value(Value::Object(body.clone())).map_err(|_| refused())?;
-            let message = patch.sqlite_proof_message(command_id).map_err(|_| refused())?;
+            let signed_body = Value::Object(body);
+            let message = if operation == ADMIN_USER_PATCH {
+                let patch: AccountPatch = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
+                patch.sqlite_proof_message(command_id)
+            } else {
+                let mint: AdminUserKeyMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
+                mint.sqlite_proof_message(command_id)
+            }.map_err(|_| refused())?;
             let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).map_err(|_| refused())?;
             mac.update(&message);
             mac.verify_slice(&signature).map_err(|_| refused())?;
-            Some(Value::Object(body))
+            Some(signed_body)
         } else {
-            if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD) {
-                return Err(StorageError::new("database_forbidden", "Unexpected administrator account patch proof"));
+            if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD) || payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD) {
+                return Err(StorageError::new("database_forbidden", "Unexpected administrator account command proof"));
             }
             None
         };
-        let payload_value = account_patch_body.as_ref().unwrap_or(&payload_value);
+        let payload_value = admin_account_body.as_ref().unwrap_or(&payload_value);
         let payload = payload_value.as_object().expect("authority payload is an object");
         use tofu_contracts::account_read::{
             AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD,
@@ -693,6 +710,8 @@ impl Server {
                 crate::ops::desktop_device_waits::observe(session, payload)?
             } else if device_wait {
                 crate::ops::desktop_device_waits::execute(session, &operation, payload)?
+            } else if account_proof_field == Some(ADMIN_USER_KEY_MINT_PROOF_FIELD) {
+                crate::ops::identity::tenant_user_key_mint(session, payload)?
             } else {
                 (spec.handler)(session, payload)?
             };

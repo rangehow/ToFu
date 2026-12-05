@@ -159,7 +159,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage or site sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage or site sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Set paired_nodes only when the owner asks to let this Home’s paired nodes borrow the shared public route too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -467,6 +467,7 @@ fn change_schema() -> Value {
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
             "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
+            "paired_nodes":{"type":"boolean","description":"For share_public_page or share_public_site, allow current and future paired nodes of this Home to borrow this public route after confirmation."},
             "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
             "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
                 "properties":{"node_id":{"type":"string"},"root_id":{"type":"string"},"filesystem_id":{"type":"string"}},

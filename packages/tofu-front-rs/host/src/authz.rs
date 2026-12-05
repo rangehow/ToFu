@@ -304,7 +304,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_bridge_scope_is_reserved_for_workspace_streams() {
+    fn explicit_bridge_scope_is_reserved_for_paired_resource_operations() {
         let mut scoped_routes = OPERATIONS
             .iter()
             .filter(|operation| {
@@ -315,6 +315,7 @@ mod tests {
         scoped_routes.sort_unstable();
         assert_eq!(scoped_routes, [
             ("GET", "/api/desktop/workspace-stream/<transfer_id>", true),
+            ("POST", "/api/desktop/public-page", true),
             ("PUT", "/api/desktop/workspace-stream/<transfer_id>", true),
         ]);
     }

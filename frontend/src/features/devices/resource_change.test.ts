@@ -203,7 +203,9 @@ it.each([
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
-    preview: { intent: { operation, endpoint } },
+    preview: { intent: operation === 'share_public_site'
+      ? { operation, endpoint, paired_nodes: true }
+      : { operation, endpoint } },
   };
   const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
   const store = { client: { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm }, refresh: vi.fn() };
@@ -212,6 +214,9 @@ it.each([
     const dialog = document.querySelector('dialog');
     await vi.waitFor(() => expect(dialog?.textContent).toContain(endpoint));
     expect(dialog?.textContent).toContain(t(description));
+    const peerScope = t('devicesPage.change.shareWithPairedNodes');
+    if (operation === 'share_public_site') expect(dialog?.textContent).toContain(peerScope);
+    else expect(dialog?.textContent).not.toContain(peerScope);
     expect(confirm).not.toHaveBeenCalled();
     const button = [...dialog!.querySelectorAll('button')]
       .find(node => node.textContent === t('devicesPage.wizard.confirm'));

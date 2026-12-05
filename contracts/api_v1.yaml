@@ -2372,6 +2372,69 @@ paths:
         documented: false
         owner: routes/desktop.py
         handler: desktop_poll
+  /api/desktop/public-page:
+    post:
+      operationId: desktop_borrow_public_page
+      summary: Read a public webpage through an approved paired node
+      description: Accepts an active paired consumer and a public HTTP(S) URL. The reply carries the upstream response status and bounded body.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id, url]
+              properties:
+                node_id:
+                  type: string
+                url:
+                  type: string
+                  maxLength: 512
+      responses:
+        '200':
+          description: Bounded public webpage response
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [status, content_type, location, body_b64, truncated]
+                properties:
+                  status:
+                    type: integer
+                    minimum: 100
+                    maximum: 599
+                  content_type:
+                    type: string
+                  location:
+                    type: string
+                    nullable: true
+                  body_b64:
+                    type: string
+                  truncated:
+                    type: boolean
+        '400':
+          description: Invalid node identity or public webpage URL
+        '401':
+          description: Paired bridge credential required
+        '403':
+          description: Pairing is unavailable to this credential
+        '404':
+          description: No authorized provider for the consumer and URL
+        '503':
+          description: Resource authority unavailable
+      x-tofu-route:
+        rule: /api/desktop/public-page
+        transport: http
+        responseContract: null
+        rawSuccess: true
+        public: false
+        bridge: true
+        requiredScopes: [agents:bridge]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs
+        handler: peer_public_page
   /api/desktop/workspace-stream/{transfer_id}:
     get:
       operationId: desktop_receive_workspace_stream

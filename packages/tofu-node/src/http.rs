@@ -6,11 +6,15 @@
 //! fact, not a destination), and never attaches ambient credentials.
 
 use std::collections::HashMap;
+use std::error::Error;
 use std::io::{self, Read};
 use std::net::Ipv4Addr;
 use std::net::ToSocketAddrs;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+use tofu_resource_fabric::network::public_page::{
+    PeerPageRequest, PublicPage, PublicPageReply, MAX_REPLY_BYTES, PEER_PAGE_PATH,
+};
 
 #[derive(Debug)]
 pub struct Response {
@@ -227,18 +231,118 @@ pub fn probe_status(url: &str, timeout: Duration) -> Result<u16, HttpError> {
 }
 
 pub fn request_public_page(
-    page: &tofu_resource_fabric::network::public_page::PublicPage,
+    page: &PublicPage,
     method: &str,
     timeout: Duration,
 ) -> Result<ureq::Response, HttpError> {
+    response(public_page_request(page, method, timeout)?.call())
+}
+
+fn public_page_request(
+    page: &PublicPage,
+    method: &str,
+    timeout: Duration,
+) -> Result<ureq::Request, HttpError> {
     let url = page.target();
-    response(
-        agent_with_policy(url, true)?
-            .request(method, url)
-            .timeout(timeout)
-            .set("Accept-Encoding", "identity")
-            .call(),
+    Ok(agent_with_policy(url, true)?
+        .request(method, url)
+        .timeout(timeout)
+        .set("Accept-Encoding", "identity"))
+}
+
+#[derive(Debug)]
+pub(crate) enum PublicPageFailure {
+    ConnectionUnavailable,
+    RequestFailed,
+}
+
+pub(crate) fn try_public_page(
+    page: &PublicPage,
+    timeout: Duration,
+) -> Result<ureq::Response, PublicPageFailure> {
+    let request =
+        public_page_request(page, "GET", timeout).map_err(|_| PublicPageFailure::RequestFailed)?;
+    match request.call() {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
+        Err(ureq::Error::Transport(error)) if can_borrow_route(&error) => {
+            Err(PublicPageFailure::ConnectionUnavailable)
+        }
+        Err(ureq::Error::Transport(_)) => Err(PublicPageFailure::RequestFailed),
+    }
+}
+
+fn can_borrow_route(error: &ureq::Transport) -> bool {
+    // The public resolver reports forbidden answers via PermissionDenied.
+    // Only DNS and TCP availability permit trying another node. Proxy HTTP
+    // refusals, TLS errors, and failures after connection stay on this path.
+    let io_kind = error
+        .source()
+        .and_then(|cause| cause.downcast_ref::<io::Error>())
+        .map(io::Error::kind);
+    match error.kind() {
+        ureq::ErrorKind::Dns => !matches!(
+            io_kind,
+            Some(
+                io::ErrorKind::PermissionDenied
+                    | io::ErrorKind::InvalidInput
+                    | io::ErrorKind::InvalidData
+            )
+        ),
+        ureq::ErrorKind::ConnectionFailed => matches!(
+            io_kind,
+            Some(
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::NetworkDown
+                    | io::ErrorKind::AddrNotAvailable
+            )
+        ),
+        _ => false,
+    }
+}
+
+pub(crate) fn borrow_public_page(
+    base: &str,
+    credential: &str,
+    request: &PeerPageRequest,
+) -> Result<PublicPageReply, String> {
+    let url = format!("{base}{PEER_PAGE_PATH}");
+    let ttl = crate::contract::bridge()["x-resource-limits"]["replay_retention_seconds"]
+        .as_f64()
+        .expect("desktop command lifetime is a number");
+    let body = serde_json::to_vec(request).expect("public page request serializes");
+    let reply = response(
+        agent_for(&url)
+            .map_err(|_| "The paired Home route is unavailable.")?
+            .post(&url)
+            .timeout(Duration::from_secs_f64(ttl))
+            .set("Content-Type", "application/json")
+            .set("Accept", "application/json")
+            .set("X-Bridge-Secret", credential)
+            .send_bytes(&body),
     )
+    .map_err(|_| "The paired Home route is unavailable.")?;
+    match reply.status() {
+        200 => {}
+        401 | 403 => return Err("This node has no active pairing with the selected Home.".into()),
+        404 => {
+            return Err("The selected Home has no authorized paired route for this page.".into())
+        }
+        _ => return Err("The paired Home could not read this public page.".into()),
+    }
+    let mut body = Vec::new();
+    reply
+        .into_reader()
+        .take(MAX_REPLY_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|_| "The shared webpage response ended early.")?;
+    if body.len() > MAX_REPLY_BYTES {
+        return Err("The shared webpage response exceeds the bridge limit.".into());
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| "The paired Home returned an invalid public webpage response.".into())
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {

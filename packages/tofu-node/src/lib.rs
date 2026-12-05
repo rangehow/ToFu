@@ -10,6 +10,7 @@ pub mod config;
 pub mod contract;
 pub mod host_identity;
 pub mod http;
+mod peer_page;
 pub mod inventory;
 pub mod journal;
 pub mod links;

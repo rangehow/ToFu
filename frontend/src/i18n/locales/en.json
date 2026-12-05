@@ -7155,6 +7155,7 @@
   "devicesPage.change.sharePublicSite": "Share a public site",
   "devicesPage.change.revokePublicSite": "Withdraw paired access to a public site",
   "devicesPage.change.publicSiteUrl": "Site origin",
+  "devicesPage.change.shareWithPairedNodes": "This permits current and future nodes paired with this Home to use the shared route.",
   "devicesPage.change.sharePublicSiteReview": "Home can read public pages on the same scheme, host and port through connected paired nodes that share this site.",
   "devicesPage.change.revokePublicSiteReview": "Withdraw the paired-node grant for this site origin.",
   "devicesPage.change.sharePublicPage": "Share a public page",

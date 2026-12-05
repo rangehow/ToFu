@@ -87,12 +87,16 @@ pub enum ChangeIntent {
     },
     SharePublicPage {
         endpoint: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paired_nodes: bool,
     },
     RevokePublicPage {
         endpoint: String,
     },
     SharePublicSite {
         endpoint: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        paired_nodes: bool,
     },
     RevokePublicSite {
         endpoint: String,
@@ -681,12 +685,19 @@ impl ChangeIntent {
 
     pub fn public_web_request(&self) -> Option<(PublicWebScope, &str, bool)> {
         match self {
-            Self::SharePublicPage { endpoint } => Some((PublicWebScope::Page, endpoint, true)),
+            Self::SharePublicPage { endpoint, .. } => Some((PublicWebScope::Page, endpoint, true)),
             Self::RevokePublicPage { endpoint } => Some((PublicWebScope::Page, endpoint, false)),
-            Self::SharePublicSite { endpoint } => Some((PublicWebScope::Site, endpoint, true)),
+            Self::SharePublicSite { endpoint, .. } => Some((PublicWebScope::Site, endpoint, true)),
             Self::RevokePublicSite { endpoint } => Some((PublicWebScope::Site, endpoint, false)),
             _ => None,
         }
+    }
+
+    pub fn shares_with_paired_nodes(&self) -> bool {
+        matches!(self,
+            Self::SharePublicPage { paired_nodes: true, .. }
+            | Self::SharePublicSite { paired_nodes: true, .. }
+        )
     }
 
     pub fn needs_default_known_hosts(&self) -> bool {
@@ -714,14 +725,17 @@ pub fn share_public_web(
     share: &PublicWebShare,
     home: &NodeId,
     providers: impl IntoIterator<Item = NodeId>,
+    paired_nodes: bool,
 ) -> Result<Map<String, Value>, String> {
     let mut exports =
         crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
-    for provider in providers {
-        let id = id_for("page-share", &format!("{provider}\0{}", share.target()));
-        exports.retain(|export| export.id != id);
+    let share_id = |provider: &NodeId| id_for("page-share", &format!("{provider}\0{}", share.target()));
+    // A renewal replaces this review's provider set as well as its audience.
+    // An offline provider must not regain an earlier audience on reconnect.
+    exports.retain(|export| export.id != share_id(&export.provider_node_id));
+    for provider in providers.into_iter().collect::<std::collections::BTreeSet<_>>() {
         exports.push(NetworkServiceExport {
-            id,
+            id: share_id(&provider),
             provider_node_id: provider,
             owner_home_id: Some(home.clone()),
             bridge_kind: BridgeKind::ServiceRelay,
@@ -731,7 +745,9 @@ pub fn share_public_web(
             home_allowed: true,
             node_exported: true,
             resource_allowed: true,
-            allowed_consumers: [home.clone()].into(),
+            // An empty allowlist admits all registered consumers. The node
+            // request boundary still enforces the live owner/credential binding.
+            allowed_consumers: if paired_nodes { Default::default() } else { [home.clone()].into() },
             allowed_task_scopes: Default::default(),
             max_hops: 1,
             data_policy: DataPolicy::default(),
@@ -990,5 +1006,30 @@ impl ChangeRecord {
             });
         }
         Ok(response)
+    }
+}
+
+#[cfg(test)]
+mod public_web_review_tests {
+    use super::*;
+
+    #[test]
+    fn changing_the_audience_removes_prior_provider_grants_at_that_scope() {
+        let home = NodeId::parse("home").unwrap();
+        let first = NodeId::parse("first-node").unwrap();
+        let offline = NodeId::parse("offline-node").unwrap();
+        let consumer = NodeId::parse("consumer").unwrap();
+        let site = PublicWebShare::parse("https://pages.example/", PublicWebScope::Site).unwrap();
+        let page = PublicWebShare::parse("https://pages.example/docs", PublicWebScope::Page).unwrap();
+        let config = share_public_web(Map::new(), &site, &home, [first.clone(), offline.clone()], true).unwrap();
+        let config = share_public_web(config, &page, &home, [offline.clone()], false).unwrap();
+        let config = share_public_web(config, &site, &home, [first.clone()], false).unwrap();
+        let exports: Vec<NetworkServiceExport> = crate::registered::config_list(&config, "network_exports").unwrap();
+        let sites: Vec<_> = exports.iter().filter(|grant| site.matches_export(grant)).collect();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].provider_node_id, first);
+        assert!(sites[0].allows_consumer(&home));
+        assert!(!sites[0].allows_consumer(&consumer));
+        assert!(exports.iter().any(|grant| page.matches_export(grant) && grant.provider_node_id == offline));
     }
 }

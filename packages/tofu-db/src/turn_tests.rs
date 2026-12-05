@@ -3112,7 +3112,7 @@
         );
         assert_eq!(
             serde_json::from_slice::<Value>(
-                &timing_trace_list(&database, &mut read, "cascade-conversation", None, 10,)
+                &timing_trace_list(&database, &mut read, "cascade-conversation", None, 10, false)
                     .unwrap(),
             )
             .unwrap(),

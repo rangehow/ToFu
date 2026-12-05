@@ -302,8 +302,8 @@ stops calling tools, orphaning the process and its result). Direct relays
 execute no server tool, so they never reach a deferred lane. Specs:
 `tests/api/test_headless_no_saved_conversation.py`.
 
-The native v4 direct relay requires a successful upstream status and a provider
-terminal event. A refusal or truncated stream emits a JSON error event before
+The native v4 direct relay requires a completed upstream transport, a successful
+HTTP status and a provider terminal event. A refusal or truncated stream emits a JSON error event before
 the final `[DONE]` delimiter.
 
 A structured `model` selection on `/api/v4/chat/stream-direct` uses the

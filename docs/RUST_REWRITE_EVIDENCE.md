@@ -6,12 +6,13 @@
 > The inventories and per-phase tables below describe historical milestones.
 
 On 2026-12-05, `audit_endpoint_coverage_inventory` on source revision
-`6268c70e4` recorded native responses for 752 of 752 documented v4 operations
-(310 reads and 442 writes), with two streaming reads audited separately.
-The test uses a mock storage authority and generic request bodies. A valid
-error response satisfies the routing assertion. Behavioral parity requires
-operation-specific evidence for persistence, authorization, execution and
-recovery where applicable.
+`6268c70e4` counted native ownership for all 752 indexed v4 operations
+(310 reads and 442 writes). The count includes two FrontHost streaming reads
+outside the test's mock dispatcher. The other operations use a mock storage
+authority and generic request bodies. A valid error response satisfies the
+routing assertion. Behavioral parity requires operation-specific evidence
+for persistence, authorization, execution and recovery where applicable.
+The v4 index entries are identical on source revision `a5c420249`.
 
 On source revision `5ce89c16f`, the local `tofu-server` release suite passed
 184 storage-backed HTTP cases, with the internal resident child fixture
@@ -21,15 +22,16 @@ matching hashes before and after verification. These results describe that
 revision's local build and the exercised workflows.
 
 The SQLite authority suite passed 183 tests on source revision
-`0ee5aba22`. The Rust contract check passed on source revision `da39e4fb6`.
+`0ee5aba22`. The Rust contract check and offline Linux dependency resolution
+for all 64 supported Cargo manifests passed on source revision `a5c420249`.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and
 parity-gated by the existing tests. Phase 0's `api_v1` projections are current
-as of 2026-11-30 (`gen_api_v1_contract.py` and `tofu-xtask contracts --check`
-are green), but `make contracts-check` still stops at the pre-existing
-config-knob inventory, so Phase 0 is not fully green at this HEAD. The generator
-part of Phase 7 has started (see "Progress" below). Phase 2 (manager and
+at the 2026-11-30 milestone (`gen_api_v1_contract.py` and
+`tofu-xtask contracts --check` passed). The config-knob inventory prevented
+`make contracts-check` from passing at that milestone. The generator part of
+Phase 7 has started (see "Progress" below). Phase 2 (manager and
 lifecycle) is **cut over and complete**: Rust `packages/tofu-manager` is the
 sole lifecycle manager and the Python supervisor daemon (`supervisor.py` HTTP
 server + `server_manager.LifecycleManager`) has been retired and deleted; see

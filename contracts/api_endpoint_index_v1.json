@@ -12785,6 +12785,24 @@
       "handler": "handle"
     },
     {
+      "method": "POST",
+      "path": "/api/v4/trading/holdings",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Add an owned holding to the trading book",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs",
+      "handler": "handle"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/trading/replays/<run_id>",
       "transport": "http",

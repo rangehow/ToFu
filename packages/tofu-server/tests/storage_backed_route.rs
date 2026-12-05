@@ -101,6 +101,9 @@ mod myday_linked;
 mod document_attachments;
 #[path = "support/usage_recovery_read.rs"]
 mod usage_recovery_read;
+#[cfg(target_os = "linux")]
+#[path = "support/attended_deadline.rs"]
+mod attended_deadline;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]

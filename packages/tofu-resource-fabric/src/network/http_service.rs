@@ -8,7 +8,16 @@ use url::Url;
 
 pub const FEATURE: &str = "fabric_http_service";
 pub const ADDRESS_PREFIX: &str = "tofu://service/";
+pub const PROTOCOL_MEDIA_TYPE: &str = "application/vnd.tofu.service-protocol+json";
 const TARGET_PREFIX: &str = "http-service:";
+
+/// Protocol selected from an active consumer's existing named-service grants.
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForwardProtocol {
+    Http,
+    Tcp,
+}
 
 pub fn parse_address(raw: &str) -> Option<ServiceId> {
     let name = raw.strip_prefix(ADDRESS_PREFIX)?;

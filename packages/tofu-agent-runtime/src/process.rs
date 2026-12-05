@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const DEFAULT_NOTIFICATION_BUFFER: usize = 1024;
@@ -60,8 +60,20 @@ impl CancelHandle {
     /// concurrent control operations such as `turn/steer` while `run_turn`
     /// owns the turn loop on another thread.
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
+        self.request_with_deadline(method, params, None)
+    }
+
+    fn request_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Option<Instant>,
+    ) -> Result<Value, RuntimeError> {
         if self.closed.load(Ordering::SeqCst) {
             return Err(RuntimeError::unavailable("agent_cli_closed"));
+        }
+        if deadline.is_some_and(|deadline| deadline <= Instant::now()) {
+            return Err(RuntimeError::unavailable("agent_cli_request_timeout"));
         }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let (sender, receiver) = mpsc::channel();
@@ -69,15 +81,34 @@ impl CancelHandle {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .insert(id, sender);
-        write_message(
+        let result = write_message(
             &self.stdin,
             self.jsonrpc.as_deref(),
             serde_json::json!({"id": id, "method": method, "params": params}),
-        )?;
-        match receiver.recv() {
-            Ok(value) => value,
-            Err(_) => Err(RuntimeError::unavailable("agent_cli_closed")),
+        )
+        .and_then(|()| match deadline {
+            Some(deadline) => {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(value) => value,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Err(RuntimeError::unavailable("agent_cli_request_timeout"))
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err(RuntimeError::unavailable("agent_cli_closed"))
+                    }
+                }
+            }
+            None => receiver
+                .recv()
+                .unwrap_or_else(|_| Err(RuntimeError::unavailable("agent_cli_closed"))),
+        });
+        if result.is_err() {
+            self.pending
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id);
         }
+        result
     }
 
     pub fn notify(&self, method: &str, params: Option<Value>) -> Result<(), RuntimeError> {
@@ -246,6 +277,16 @@ impl JsonLineProcess {
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
         self.cancel_handle().request(method, params)
+    }
+
+    /// Limit the response wait and discard any late reply to the expired request.
+    pub fn request_until(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: Instant,
+    ) -> Result<Value, RuntimeError> {
+        self.cancel_handle().request_with_deadline(method, params, Some(deadline))
     }
 
     /// One request whose intermediate notifications are delivered to the

@@ -43,28 +43,30 @@
 }
 
 .trading-replay-query :is(input, button),
-.trading-portfolio-cash :is(input, button) {
+.trading-portfolio-cash :is(input, button),
+.trading-holding-form :is(input, button) {
   min-height: var(--control-h-lg);
   border-radius: var(--radius-xs);
   font: inherit;
   padding-inline: var(--space-3);
 }
 
-.trading-replay-query input, .trading-portfolio-cash input {
+.trading-replay-query input, .trading-portfolio-cash input, .trading-holding-form input {
   min-width: 0;
   border: 1px solid var(--border);
   background: var(--bg-primary);
   color: var(--text-primary);
 }
 
-.trading-replay-query button, .trading-portfolio-cash button {
+.trading-replay-query button, .trading-portfolio-cash button, .trading-holding-form button {
   border: 1px solid var(--chat-primary-border);
   background: var(--chat-primary-background);
   color: var(--chat-primary-ink);
   cursor: pointer;
 }
 
-.trading-replay-query button:disabled, .trading-portfolio-cash button:disabled {
+.trading-replay-query button:disabled, .trading-portfolio-cash button:disabled,
+.trading-holding-form button:disabled {
   color: var(--text-secondary);
   cursor: wait;
 }
@@ -120,4 +122,21 @@
   padding: var(--space-2);
   text-align: start;
   border-block-end: 1px solid var(--border);
+}
+
+.trading-holding-editor {
+  margin-block-start: var(--space-4);
+}
+
+.trading-holding-form {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: var(--space-3);
+  margin-block-start: var(--space-3);
+}
+
+.trading-holding-form label {
+  display: grid;
+  gap: var(--space-2);
 }

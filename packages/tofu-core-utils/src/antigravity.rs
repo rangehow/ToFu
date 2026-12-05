@@ -1,10 +1,39 @@
 //! Shared non-secret checks for personal Antigravity conversation execution.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const ATTEMPT_ACCOUNT: &str = "_antigravityAccountId";
 pub const RESIDENT_CAPABILITY: &str = "antigravity_text_turn";
+
+/// Locate the CLI visible to the personal host's processes.
+pub fn find_cli() -> Option<PathBuf> {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let home_bin = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".local").join("bin"));
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .chain(home_bin)
+        .map(|directory| directory.join("agy"))
+        .find(|candidate| {
+            let Ok(metadata) = std::fs::metadata(candidate) else {
+                return false;
+            };
+            if !metadata.is_file() {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                metadata.permissions().mode() & 0o111 != 0
+            }
+            #[cfg(not(unix))]
+            {
+                true
+            }
+        })
+}
 
 /// The selected model-routing document's verified personal CLI account.
 pub fn verified_account(authority: &Value) -> Option<&str> {

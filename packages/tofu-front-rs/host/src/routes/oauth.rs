@@ -21,12 +21,15 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tofu_agent_runtime::{
     acp::AcpRuntime, process::CancelHandle, RuntimeBinding, RuntimeError, TurnStatus,
 };
+use tofu_core_utils::antigravity::find_cli;
 
 const EGRESS_AGENT_PATH: &str = "/api/v4/oauth/egress-agent";
 const ANTIGRAVITY_PATH: &str = "/api/v4/oauth/antigravity";
@@ -38,40 +41,8 @@ const ANTIGRAVITY_PERSONAL_LOGIN: &str = "oauth-personal";
 const MAX_AGENT_ID_CHARS: usize = 128;
 const MAX_LEGACY_STORE_BYTES: usize = 1024 * 1024;
 
-fn find_antigravity_cli() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(path_env) = std::env::var("PATH") {
-        for part in std::env::split_paths(&path_env) {
-            if part.is_absolute() {
-                dirs.push(part);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            dirs.push(PathBuf::from(home).join(".local").join("bin"));
-        }
-    }
-    for dir in dirs {
-        let candidate = dir.join("agy");
-        if let Ok(meta) = std::fs::metadata(&candidate) {
-            if meta.is_file() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        return Some(candidate);
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
-}
+pub type AntigravityInstaller =
+    dyn Fn(u64) -> Pin<Box<dyn Future<Output = Value> + Send>> + Send + Sync;
 
 pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
     data_dir
@@ -292,7 +263,7 @@ pub(super) async fn run_antigravity_cli(
     )
     .then(CancelCliOnDrop::default);
     let cancellable_request = cancel.as_ref().map(|cancel| Arc::clone(&cancel.0));
-    tokio::task::spawn_blocking(move || match find_antigravity_cli() {
+    tokio::task::spawn_blocking(move || match find_cli() {
         Some(executable) => {
             run_antigravity_cli_at(&executable, &data_dir, operation, cancellable_request)
         }

@@ -225,6 +225,18 @@ pub fn compose_with_resident(
     let resource_network = Arc::new(crate::resource_network::ResourceNetwork::new(
         config.data_dir.join("config"),
     ));
+    #[cfg(unix)]
+    let routes = {
+        let install_data = config.data_dir.clone();
+        let install_network = resource_network.clone();
+        routes.with_antigravity_installer(Arc::new(move |owner| {
+            Box::pin(crate::antigravity_install::install(
+                install_data.clone(),
+                install_network.clone(),
+                owner,
+            ))
+        }))
+    };
     let routes = routes.with_colab_transport(resource_network.clone())
         .with_resource_endpoint_probe(resource_network)
         .with_resource_oci_runtime(Arc::new(crate::oci_runtime::DockerRuntime::default()));

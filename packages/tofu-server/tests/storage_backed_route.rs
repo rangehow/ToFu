@@ -315,6 +315,8 @@ fn scratch(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_dir_all(&path);
     std::fs::create_dir_all(path.join("data")).expect("create data dir");
+    // The server and storage authorities use canonical paths as durable identities.
+    let path = path.canonicalize().expect("resolve test scratch directory");
     std::fs::write(path.join("index.html"), "<!doctype html><title>t</title>")
         .expect("write index");
     path

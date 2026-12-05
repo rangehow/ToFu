@@ -8,8 +8,7 @@
 //!   storage outage falls through cleanly to Python's incident-journal fallback)
 //! - `POST` `/api/v4/logs/clean` (pure 7-pass log-noise cleaning pipeline)
 //! - `GET` / `HEAD` `/api/v4/logs/diagnostics` (admin, storage-independent
-//!   `incident.jsonl` + inventory + maintenance + byte-budgeted report; legacy
-//!   `error.log` text fallback falls through to Python)
+//!   `incident.jsonl` + bounded legacy `error.log` fallback + inventory + maintenance)
 //! - `POST` `/api/v4/messages/cost` (pure single cost engine via `pricing::compute_cost`)
 //! - `POST` `/api/v4/messages/cost/batch` (batch cost calculation up to 5,000 items)
 //! - `POST` `/api/v4/logs/compress` (validates empty text natively; non-empty falls through to LLM)
@@ -32,6 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
+use tofu_server_platform::logging_pkg::{fingerprint_text, replay_log_lines_slice};
 
 const VALID_LEVELS: [&str; 5] = ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"];
 const VALID_SORTS: [&str; 3] = ["count", "last_seen", "level"];
@@ -3032,6 +3032,33 @@ fn utc_iso_from_f64(secs: f64) -> String {
     format!("{}+00:00", civil_from_unix_secs(s, us).format_iso())
 }
 
+#[derive(Default)]
+struct DiagScan {
+    remaining: usize,
+    scanned: usize,
+    paths: Vec<String>,
+    truncated: bool,
+    read_errors: i64,
+}
+
+impl DiagScan {
+    fn read(&mut self, file: &Path) -> Option<Vec<String>> {
+        if self.remaining == 0 {
+            self.truncated = true;
+            return None;
+        }
+        let (lines, used, omitted, failed) = diag_tail_lines(file, self.remaining);
+        self.remaining = self.remaining.saturating_sub(used);
+        self.scanned += used;
+        self.truncated |= omitted;
+        if failed {
+            self.read_errors += 1;
+        }
+        self.paths.push(file.to_string_lossy().into_owned());
+        Some(lines)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn diagnose_logs_native(
     log_dir: &Path,
@@ -3068,28 +3095,89 @@ fn diagnose_logs_native(
     let sel_keys = ["request_id", "conversation_id", "task_id", "trace_id"];
     let mut buckets: HashMap<String, DiagBucket> = HashMap::new();
     let mut timeline: Vec<(f64, i64, Value)> = Vec::new();
-    let mut scanned = 0usize;
     let mut invalid = 0i64;
     let mut records = 0i64;
-    let mut paths: Vec<String> = Vec::new();
-    let mut scan_truncated = false;
-    let mut scan_read_errors = 0i64;
     let mut corr_occ = [0i64; 4];
-    let mut remaining = scan_limit;
+    let mut scan = DiagScan {
+        remaining: scan_limit,
+        ..DiagScan::default()
+    };
+
+    let mut add_entry = |buckets: &mut HashMap<String, DiagBucket>,
+                         fp: &str,
+                         entry: &Map<String, Value>,
+                         ts: f64,
+                         delta: i64| {
+        let lvl = {
+            let s = val_str(entry.get("level"));
+            if s.is_empty() {
+                "WARNING".to_owned()
+            } else {
+                s
+            }
+        };
+        let logger_name = {
+            let s = val_str(entry.get("logger"));
+            if s.is_empty() {
+                "unknown".to_owned()
+            } else {
+                s
+            }
+        };
+        let bucket = buckets.entry(fp.to_owned()).or_insert_with(|| DiagBucket {
+            fingerprint: fp.chars().take(64).collect(),
+            level: lvl.chars().take(16).collect(),
+            logger: logger_name.chars().take(256).collect(),
+            template: bound_diag_text(&val_str(entry.get("template")), 300),
+            exception: bound_diag_text(&val_str(entry.get("exception")), 160),
+            source: val_str(entry.get("source")).chars().take(200).collect(),
+            event: val_str(entry.get("event")).chars().take(128).collect(),
+            count: 0,
+            checkpoints: 0,
+            first_seen_epoch: ts,
+            last_seen_epoch: ts,
+            sample: bound_diag_text(&val_str(entry.get("sample")), 700),
+            correlations: Default::default(),
+        });
+        bucket.count += delta;
+        bucket.checkpoints += 1;
+        if ts < bucket.first_seen_epoch {
+            bucket.first_seen_epoch = ts;
+        }
+        if ts >= bucket.last_seen_epoch {
+            bucket.last_seen_epoch = ts;
+            bucket.sample = bound_diag_text(&val_str(entry.get("sample")), 700);
+            let src = val_str(entry.get("source"));
+            if !src.is_empty() {
+                bucket.source = src.chars().take(200).collect();
+            }
+            let exc = val_str(entry.get("exception"));
+            if !exc.is_empty() {
+                bucket.exception = exc.chars().take(200).collect();
+            }
+            let ev = val_str(entry.get("event"));
+            if !ev.is_empty() {
+                bucket.event = ev.chars().take(200).collect();
+            }
+        }
+        if diag_level_number(&lvl) > diag_level_number(&bucket.level) {
+            bucket.level = lvl.clone();
+        }
+        for (k_idx, key) in sel_keys.iter().enumerate() {
+            let val: String = val_str(entry.get(*key)).chars().take(128).collect();
+            if !val.is_empty() {
+                corr_occ[k_idx] += delta;
+                if bucket.correlations[k_idx].len() < 8 {
+                    bucket.correlations[k_idx].insert(val);
+                }
+            }
+        }
+    };
 
     for file_path in diag_rotation_family(&root.join("incident.jsonl")) {
-        if remaining == 0 {
-            scan_truncated = true;
+        let Some(lines) = scan.read(&file_path) else {
             break;
-        }
-        let (lines, used, omitted, failed) = diag_tail_lines(&file_path, remaining);
-        scan_truncated = scan_truncated || omitted;
-        if failed {
-            scan_read_errors += 1;
-        }
-        remaining = remaining.saturating_sub(used);
-        scanned += used;
-        paths.push(file_path.to_string_lossy().into_owned());
+        };
         for line in lines {
             let Ok(Value::Object(entry)) = serde_json::from_str::<Value>(&line) else {
                 invalid += 1;
@@ -3120,70 +3208,7 @@ fn diagnose_logs_native(
                 return None;
             }
             let delta = val_i64(entry.get("occurrence_delta")).clamp(1, 1_000_000_000);
-            let lvl = {
-                let s = val_str(entry.get("level"));
-                if s.is_empty() {
-                    "WARNING".to_owned()
-                } else {
-                    s
-                }
-            };
-            let logger_name = {
-                let s = val_str(entry.get("logger"));
-                if s.is_empty() {
-                    "unknown".to_owned()
-                } else {
-                    s
-                }
-            };
-            let bucket = buckets.entry(fp.clone()).or_insert_with(|| DiagBucket {
-                fingerprint: fp.chars().take(64).collect(),
-                level: lvl.chars().take(16).collect(),
-                logger: logger_name.chars().take(256).collect(),
-                template: bound_diag_text(&val_str(entry.get("template")), 300),
-                exception: bound_diag_text(&val_str(entry.get("exception")), 160),
-                source: val_str(entry.get("source")).chars().take(200).collect(),
-                event: val_str(entry.get("event")).chars().take(128).collect(),
-                count: 0,
-                checkpoints: 0,
-                first_seen_epoch: ts,
-                last_seen_epoch: ts,
-                sample: bound_diag_text(&val_str(entry.get("sample")), 700),
-                correlations: Default::default(),
-            });
-            bucket.count += delta;
-            bucket.checkpoints += 1;
-            if ts < bucket.first_seen_epoch {
-                bucket.first_seen_epoch = ts;
-            }
-            if ts >= bucket.last_seen_epoch {
-                bucket.last_seen_epoch = ts;
-                bucket.sample = bound_diag_text(&val_str(entry.get("sample")), 700);
-                let src = val_str(entry.get("source"));
-                if !src.is_empty() {
-                    bucket.source = src.chars().take(200).collect();
-                }
-                let exc = val_str(entry.get("exception"));
-                if !exc.is_empty() {
-                    bucket.exception = exc.chars().take(200).collect();
-                }
-                let ev = val_str(entry.get("event"));
-                if !ev.is_empty() {
-                    bucket.event = ev.chars().take(200).collect();
-                }
-            }
-            if diag_level_number(&lvl) > diag_level_number(&bucket.level) {
-                bucket.level = lvl.clone();
-            }
-            for (k_idx, key) in sel_keys.iter().enumerate() {
-                let val: String = val_str(entry.get(*key)).chars().take(128).collect();
-                if !val.is_empty() {
-                    corr_occ[k_idx] += delta;
-                    if bucket.correlations[k_idx].len() < 8 {
-                        bucket.correlations[k_idx].insert(val);
-                    }
-                }
-            }
+            add_entry(&mut buckets, &fp, &entry, ts, delta);
             records += 1;
             let checkpoint = json!({
                 "timestamp": entry.get("timestamp").cloned().unwrap_or(Value::Null),
@@ -3197,15 +3222,32 @@ fn diagnose_logs_native(
         }
     }
 
-    // Legacy error.log fallback: if incident.jsonl produced no buckets and fallback is allowed
-    // and error.log files exist, fall through to Python's `replay_log_lines` fallback.
     let fallback_allowed =
         selectors.is_empty() && (requesting_user_id.is_empty() || include_all_users);
-    if buckets.is_empty()
-        && fallback_allowed
-        && !diag_rotation_family(&root.join("error.log")).is_empty()
-    {
-        return None;
+    let mut used_legacy = false;
+    if buckets.is_empty() && fallback_allowed && scan.remaining > 0 {
+        for file_path in diag_rotation_family(&root.join("error.log")) {
+            let Some(lines) = scan.read(&file_path) else {
+                break;
+            };
+            used_legacy = true;
+            for (level, logger, text, timestamp_ms) in replay_log_lines_slice(&lines) {
+                let ts = timestamp_ms as f64 / 1000.0;
+                if ts < cutoff {
+                    continue;
+                }
+                let sample = bound_diag_text(&text, 2_000);
+                let (fingerprint, template) = fingerprint_text(&level, &logger, &sample, None);
+                let entry = Map::from_iter([
+                    ("level".to_owned(), Value::String(level)),
+                    ("logger".to_owned(), Value::String(logger)),
+                    ("template".to_owned(), Value::String(template)),
+                    ("sample".to_owned(), Value::String(sample)),
+                ]);
+                add_entry(&mut buckets, &fingerprint, &entry, ts, 1);
+                records += 1;
+            }
+        }
     }
 
     let mut ordered: Vec<DiagBucket> = buckets.into_values().collect();
@@ -3470,21 +3512,25 @@ fn diagnose_logs_native(
             "max_output_bytes": max_output_bytes,
         },
         "summary": {
-            "source": "incident_journal",
+            "source": if used_legacy { "error_log_fallback" } else { "incident_journal" },
             "storage_independent": true,
-            "bytes_scanned": scanned,
+            "bytes_scanned": scan.scanned,
             "physical_checkpoints": records,
             "occurrences": total_occurrences,
             "unique_fingerprints": unique_fingerprints,
             "returned_fingerprints": incidents.len(),
             "invalid_lines": invalid,
-            "scan_truncated": scan_truncated,
-            "scan_read_errors": scan_read_errors,
-            "correlation_occurrences": {
-                "request_id": corr_occ[0],
-                "conversation_id": corr_occ[1],
-                "task_id": corr_occ[2],
-                "trace_id": corr_occ[3],
+            "scan_truncated": scan.truncated,
+            "scan_read_errors": scan.read_errors,
+            "correlation_occurrences": if used_legacy {
+                Value::Null
+            } else {
+                json!({
+                    "request_id": corr_occ[0],
+                    "conversation_id": corr_occ[1],
+                    "task_id": corr_occ[2],
+                    "trace_id": corr_occ[3],
+                })
             },
         },
         "incidents": incidents,
@@ -3506,7 +3552,7 @@ fn diagnose_logs_native(
             "total_budget_bytes": budget_bytes,
         },
         "action_hints": hints,
-        "evidence_paths": paths,
+        "evidence_paths": scan.paths,
         "truncated": false,
     });
 

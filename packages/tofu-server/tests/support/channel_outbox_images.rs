@@ -7,9 +7,13 @@ const OUTBOX: &str = "ob1234567890abcdef1234567890abcdef";
 const OTHER_OUTBOX: &str = "obfedcba0987654321fedcba0987654321";
 const CONVERSATION: &str = "channel-image-attachment-conversation";
 const ARTIFACT: &str = "channel-published-original-image";
+const CORRUPT_ARTIFACT: &str = "channel-corrupt-original-image";
 const PNG_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNYuOkwAAQOAhfr5VroAAAAAElFTkSuQmCC";
+const PNG_SHA: &str = "e5dc9c0a3298e2b077ec4a3b3155713a0af20d362c890fd40d80ea75995816de";
+const INVALID_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR412P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC";
-const PNG_SHA: &str = "4baa48551652c78c81ac1ef6da7850670b04d5bf506d8ac2cba0fbffedebeb59";
+const INVALID_PNG_SHA: &str = "4baa48551652c78c81ac1ef6da7850670b04d5bf506d8ac2cba0fbffedebeb59";
 
 #[test]
 fn sqlite_channel_downloads_a_published_outbox_image() {
@@ -61,8 +65,11 @@ fn outbox(owner: u64, id: &str) -> Value {
     changed["sha256"] = json!("0".repeat(64));
     let mut other_conversation = original.clone();
     other_conversation["source"]["conversationId"] = json!("a-different-conversation");
+    let mut corrupt = original.clone();
+    corrupt["source"]["artifact"] = json!(CORRUPT_ARTIFACT);
+    corrupt["sha256"] = json!(INVALID_PNG_SHA);
     json!({"namespace":"channels.v1","user_id":owner,"key":format!("u{owner}/outbox/{id}"),
-        "expected_version":0,"value":{"id":id,"attachments":[original,changed,other_conversation]}})
+        "expected_version":0,"value":{"id":id,"attachments":[original,changed,other_conversation,corrupt]}})
 }
 
 fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> Value) {
@@ -71,19 +78,25 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         json!({"conv_id":CONVERSATION,"user_id":1}),
         CONVERSATION,
     );
-    let stored_envelope = json!({"version":1,"data":PNG_BASE64}).to_string();
-    let result = seed(
-        "artifact.create",
-        json!({
-            "user_id":1,"artifact_id":ARTIFACT,"conv_id":CONVERSATION,"source":"response_asset",
-        "format":"markdown","title":"Published original","content":stored_envelope,
-        "task_id":"historical-channel-image-publication","created_at":2500,
-            "meta":{"responseAsset":{"version":1,"ownerUserId":1,"alt":"Published original",
-                "mime":"image/png","width":1,"height":1,"sizeBytes":69,"sha256":PNG_SHA}},
-        }),
-        ARTIFACT,
-    );
-    assert_eq!(result["artifact"]["id"], ARTIFACT);
+    for (artifact, data, sha256) in [
+        (ARTIFACT, PNG_BASE64, PNG_SHA),
+        // Dimensions and both digests match this version. Its PNG data CRC is invalid.
+        (CORRUPT_ARTIFACT, INVALID_PNG_BASE64, INVALID_PNG_SHA),
+    ] {
+        let result = seed(
+            "artifact.create",
+            json!({
+                "user_id":1,"artifact_id":artifact,"conv_id":CONVERSATION,"source":"response_asset",
+                "format":"markdown","title":"Published original",
+                "content":json!({"version":1,"data":data}).to_string(),
+                "task_id":"historical-channel-image-publication","created_at":2500,
+                "meta":{"responseAsset":{"version":1,"ownerUserId":1,"alt":"Published original",
+                    "mime":"image/png","width":1,"height":1,"sizeBytes":69,"sha256":sha256}},
+            }),
+            artifact,
+        );
+        assert_eq!(result["artifact"]["id"], artifact);
+    }
     seed("record.put", outbox(1, OUTBOX), OUTBOX);
     let server = start_server_at_connection(root, connection, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
@@ -97,7 +110,11 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     let headers = std::str::from_utf8(&response[..split])
         .unwrap()
         .to_ascii_lowercase();
-    assert!(headers.starts_with("http/1.1 200 "), "{headers}");
+    assert!(
+        headers.starts_with("http/1.1 200 "),
+        "{}",
+        String::from_utf8_lossy(&response)
+    );
     assert!(headers.contains("content-type: image/png"));
     assert!(headers.contains("content-length: 69"));
     assert!(headers.contains("cache-control: private, no-store"));
@@ -112,6 +129,8 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     assert_eq!(changed["code"], "attachment_changed");
     let mismatched = json_response(&get(server.address, &attachment(OUTBOX, 2)), 409);
     assert_eq!(mismatched["code"], "attachment_not_found");
+    let corrupt = json_response(&get(server.address, &attachment(OUTBOX, 3)), 409);
+    assert_eq!(corrupt["code"], "attachment_not_found");
     let foreign = json_response(&get(server.address, &attachment(OTHER_OUTBOX, 0)), 404);
     assert_eq!(foreign["code"], "not_found");
 }

@@ -1,6 +1,7 @@
-//! Request framing for the local Home connection used by managed webpage reads.
+//! Framing for the private Home resource connection.
 
 use super::public_page::{PublicPage, PublicPageReply, MAX_REPLY_BYTES};
+use crate::workspace_file::{FilePrefix, WorkspaceFileRequest};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -15,8 +16,7 @@ pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(format!("tofu.public-page.v1.{digest:x}"))
 }
 
-/// A request has an eight-byte owner and a two-byte length followed by the
-/// target URL. Authenticate the process at each end before exchanging data.
+/// Authenticate the process at each end before exchanging data.
 pub fn connect(data_dir: &Path, timeout: Duration) -> io::Result<UnixStream> {
     let stream = UnixStream::connect_addr(&socket_address(data_dir)?)?;
     let peer = rustix::net::sockopt::socket_peercred(&stream)?;
@@ -33,11 +33,7 @@ pub fn request(
     owner: u64,
     page: &PublicPage,
 ) -> io::Result<Option<PublicPageReply>> {
-    let target = page.target().as_bytes();
-    let length = u16::try_from(target.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
-    stream.write_all(&owner.to_be_bytes())?;
-    stream.write_all(&length.to_be_bytes())?;
-    stream.write_all(target)?;
+    send(&mut stream, owner, page.target().as_bytes())?;
     let mut reply = Vec::new();
     stream
         .take(MAX_REPLY_BYTES as u64 + 1)
@@ -46,4 +42,32 @@ pub fn request(
         return Err(io::ErrorKind::InvalidData.into());
     }
     serde_json::from_slice(&reply).map_err(io::Error::other)
+}
+
+pub fn request_workspace_file(
+    mut stream: UnixStream,
+    owner: u64,
+    request: &WorkspaceFileRequest,
+) -> io::Result<FilePrefix> {
+    let payload = serde_json::to_vec(request).map_err(io::Error::other)?;
+    send(&mut stream, owner, &payload)?;
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
+    match status[0] {
+        0 => FilePrefix::read(stream, request.max_bytes),
+        1 => {
+            let mut message = String::new();
+            stream.take(u16::MAX.into()).read_to_string(&mut message)?;
+            Err(io::Error::other(message))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// The owner and a two-byte payload length precede the target URL or typed JSON.
+fn send(stream: &mut UnixStream, owner: u64, payload: &[u8]) -> io::Result<()> {
+    let length = u16::try_from(payload.len()).map_err(|_| io::ErrorKind::InvalidInput)?;
+    stream.write_all(&owner.to_be_bytes())?;
+    stream.write_all(&length.to_be_bytes())?;
+    stream.write_all(payload)
 }

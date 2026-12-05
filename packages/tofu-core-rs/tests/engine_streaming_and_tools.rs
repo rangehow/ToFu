@@ -2583,7 +2583,7 @@ done
 fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     use std::os::unix::net::UnixListener;
     use tofu_resource_fabric::network::relay_socket::socket_address;
-    use tofu_core_rs::engine::tools::web::PublicPageEgress;
+    use tofu_core_rs::engine::tools::web::HomeResourceEndpoint;
 
     let root = unique_test_dir("web-fetch-shared-page");
     let socket = socket_address(&root).unwrap();
@@ -2606,10 +2606,10 @@ fn web_fetch_uses_a_paired_page_after_connect_failure_and_keeps_http_denials() {
     let offline_proxy = TcpListener::bind("127.0.0.1:0").unwrap();
     let offline = offline_proxy.local_addr().unwrap();
     drop(offline_proxy);
-    let owner = PublicPageEgress { data_dir: root.clone(), owner: 9 };
+    let owner = HomeResourceEndpoint { data_dir: root.clone(), owner: 9 };
     let mut config = WebToolConfig {
         proxy_url: Some(format!("http://{offline}")),
-        public_page_egress: Some(owner),
+        home_resources: Some(owner),
         ..WebToolConfig::default()
     };
     let cancel = CancelToken::new();

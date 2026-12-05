@@ -268,7 +268,6 @@
   "browserExt.protocolMismatch": "L’extension de navigateur utilise un protocole obsolète (v{old} → v{new}) ; le serveur a donc refusé les commandes par sécurité. Téléchargez le fichier ZIP de l’extension et décompressez-le dans le dossier chargé à l’origine en écrasant son contenu — l’extension se recharge automatiquement pour rétablir le fonctionnement :",
   "browserExt.stranded": "Une ancienne version de l’extension ne peut plus se connecter, car son identifiant n’est plus valide (elle ne peut pas se rétablir seule) — téléchargez le fichier ZIP de l’extension (déjà associée, aucune configuration) et décompressez-le dans le dossier chargé à l’origine en écrasant son contenu ; elle se recharge automatiquement et se rétablit :",
   "browserExt.unreachable": "Impossible de joindre le serveur",
-  "buildWatch.body": "Une nouvelle version a été déployée. L’onglet se rechargera pour l’appliquer une fois les tâches terminées et la zone de saisie vide.",
   "buildWatch.title": "Nouvelle version disponible",
   "cc.captured": "Session pour {domain} enregistrée — réessayez pour récupérer le contenu",
   "chat.bilingualOriginal": "Original",

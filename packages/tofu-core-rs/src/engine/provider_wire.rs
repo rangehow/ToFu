@@ -14,9 +14,8 @@
 //! harnesses and tests; `HttpStreamingTransport` provides outbound HTTP/1.1 and
 //! HTTPS/TLS (rustls + ring + webpki-roots) incremental streaming with strict
 //! certificate verification and immediate `CancelToken` socket shutdown.
-//! Supports the text/tool history expressible by engine `Message` and the three
-//! API-key wire protocols within canonical/wire's declared scope. No OAuth,
-//! images or native reasoning-history replay is synthesized.
+//! Projects engine `Message` text, tools and owner-verified images through
+//! the selected API-key protocol.
 //!
 //! `ProviderReport` preserves parser evidence and received bytes because engine
 //! outcomes cannot represent every usage/refusal/error attribute. In particular
@@ -59,6 +58,91 @@ pub struct PreparedRequest {
     pub max_tokens: i64,
 }
 
+#[cfg(test)]
+mod owned_image_wire_tests {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use tofu_contracts::image_attachments::ImageReference;
+
+    use super::*;
+    use crate::engine::types::{Message, MessageImage, Role};
+
+    const PNG: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+    fn image_request() -> ProviderRequest {
+        let reference = ImageReference::from_projection(&json!({
+            "kind":"image", "attachmentId":"owned-image",
+            "imageDigest":"431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
+        })).unwrap();
+        let mut message = Message::text(Role::User, "Look at this image");
+        message.images.push(MessageImage::verified(reference, "image/png", STANDARD.decode(PNG).unwrap()));
+        ProviderRequest { model: "fixture-model".into(), messages: vec![message], round: 1 }
+    }
+
+    #[test]
+    fn owned_image_wire_projects_the_verified_bytes_for_each_protocol() {
+        let request = image_request();
+        let uri = format!("data:image/png;base64,{PNG}");
+        let expected = [
+            (Protocol::OpenAi, "/messages/0/content", json!([
+                {"type":"text","text":"Look at this image"},
+                {"type":"image_url","image_url":{"url":uri}},
+            ])),
+            (Protocol::Anthropic, "/messages/0/content", json!([
+                {"type":"text","text":"Look at this image"},
+                {"type":"image","source":{"type":"base64","media_type":"image/png","data":PNG}},
+            ])),
+            (Protocol::Responses, "/input/0/content", json!([
+                {"type":"input_text","text":"Look at this image"},
+                {"type":"input_image","image_url":uri},
+            ])),
+            (Protocol::Gemini, "/contents/0/parts", json!([
+                {"text":"Look at this image"},
+                {"inlineData":{"mimeType":"image/png","data":PNG}},
+            ])),
+        ];
+        for (protocol, pointer, expected) in expected {
+            let options = RequestOptions {
+                protocol, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
+                max_tokens: 64, temperature: None, tools: None, reasoning: None,
+            };
+            let prepared = prepare(&request, &options).unwrap_or_else(|error| panic!("{protocol:?}: {error:?}"));
+            let payload: Value = serde_json::from_slice(&prepared.sealed.payload).unwrap();
+            assert_eq!(payload.pointer(pointer), Some(&expected), "{protocol:?}");
+        }
+    }
+
+    #[test]
+    fn owned_image_wire_refuses_unresolved_and_raw_inputs() {
+        let mut request = image_request();
+        let image = &mut request.messages[0].images[0];
+        *image = MessageImage::Reference(image.reference().clone());
+        for (protocol, name) in [
+            (Protocol::OpenAi, "openai"),
+            (Protocol::Anthropic, "anthropic"),
+            (Protocol::Responses, "responses"),
+            (Protocol::Gemini, "gemini"),
+        ] {
+            let options = RequestOptions {
+                protocol, route: RouteSpec::plain("http://127.0.0.1:1/v1", "local-key"),
+                max_tokens: 64, temperature: None, tools: None, reasoning: None,
+            };
+            let Err(error) = prepare(&request, &options) else {
+                panic!("{protocol:?} accepted an unresolved image");
+            };
+            assert!(error.to_string().contains("not resolved under the current owner"), "{error}");
+            let raw = json!({
+                "protocol": name, "model": "fixture-model",
+                "messages": [{"role":"user","content":[
+                    {"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG}")}}
+                ]}],
+                "base_url":"http://127.0.0.1:1/v1","api_key":"local-key",
+            });
+            assert!(wire::prepare_request_json(&raw).is_err(), "{protocol:?}");
+        }
+    }
+}
+
 pub fn prepare(
     request: &ProviderRequest,
     options: &RequestOptions<'_>,
@@ -67,11 +151,6 @@ pub fn prepare(
         canonical::Error::Unsupported("max_tokens exceeds stream parser i64 range".into())
     })?;
     let has_images = request.messages.iter().any(|message| !message.images.is_empty());
-    if has_images && options.protocol != Protocol::OpenAi {
-        return Err(canonical::Error::Unsupported(
-            "Owned image inputs require OpenAI Chat Completions".into(),
-        ));
-    }
     let messages = request
         .messages
         .iter()
@@ -126,7 +205,11 @@ pub fn prepare(
     } else {
         canonical::build_body(&messages, &spec)?
     };
-    let sealed = wire::prepare(body, options.protocol, &options.route)?;
+    let sealed = if has_images {
+        wire::prepare_with_owned_images(body, options.protocol, &options.route)?
+    } else {
+        wire::prepare(body, options.protocol, &options.route)?
+    };
     Ok(PreparedRequest {
         sealed,
         protocol: options.protocol,

@@ -2121,6 +2121,29 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
 
     assert_eq!(store.records.lock().unwrap()[&config_key].0["workspaces"][0]["bindings"][0]["resource_id"], "target");
     assert_eq!(store.records.lock().unwrap()[&config_key].1, 2);
+    #[cfg(target_os = "linux")]
+    {
+        use tofu_resource_fabric::{
+            network::relay_socket,
+            workspace_file::WorkspaceFileRequest,
+        };
+        let _listener = tofu_front_host::resource_egress::Listener::bind(
+            &data, 1, Arc::clone(&routes), |pid| pid == std::process::id(),
+        ).unwrap();
+        let dir = data.clone();
+        std::fs::remove_file(source.join("payload.bin")).unwrap();
+        let result = tokio::task::spawn_blocking(move || {
+            let socket = relay_socket::connect(&dir, std::time::Duration::from_secs(15))?;
+            relay_socket::request_workspace_file(socket, 1, &WorkspaceFileRequest {
+                uri: "tofu://workspace/project/files/payload.bin".into(),
+                max_bytes: 2,
+            })
+        }).await.unwrap();
+        std::fs::write(source.join("payload.bin"), [0, 0x80, 0xff]).unwrap();
+        let prefix = result.unwrap();
+        assert_eq!(prefix.total_bytes, 3);
+        assert_eq!(prefix.bytes, [0, 0x80]);
+    }
 
     let (_, draft) = resource_change_request(&routes, Method::POST, collection, &reader,
         json!({"operation":"rollback_workspace","change_id":id})).await;

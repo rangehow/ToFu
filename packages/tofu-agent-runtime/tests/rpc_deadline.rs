@@ -5,6 +5,7 @@ use serde_json::json;
 use std::time::{Duration, Instant};
 use tofu_agent_runtime::approval::ApprovalMode;
 use tofu_agent_runtime::process::JsonLineProcess;
+use tofu_agent_runtime::RuntimeError;
 
 #[test]
 fn an_expired_rpc_discards_its_late_response() {
@@ -38,9 +39,41 @@ done
             Instant::now() + Duration::from_millis(100),
         )
         .unwrap_err();
-    assert_eq!(error.kind(), "agent_cli_request_timeout");
+    assert!(
+        matches!(error, RuntimeError::Unavailable { kind } if kind == "agent_cli_request_timeout")
+    );
     let result = process
         .request_until("logout", json!({}), Instant::now() + Duration::from_secs(5))
         .unwrap();
     assert_eq!(result, json!("signed-out"));
+}
+
+#[test]
+fn a_probe_reaps_a_cli_that_never_acknowledges_initialization() {
+    use std::os::unix::fs::PermissionsExt;
+    use tofu_agent_runtime::{acp::AcpRuntime, RuntimeBinding};
+
+    let storage = tempfile::tempdir().unwrap();
+    let executable = storage.path().join("agy");
+    std::fs::write(
+        &executable,
+        "#!/bin/sh\nread -r request\n: > started\n/bin/sleep 4\n: > finished\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut runtime = AcpRuntime::new(RuntimeBinding {
+        runtime_instance_id: "stalled-test-probe".to_owned(),
+        driver: "acp".to_owned(),
+        environment_id: "local".to_owned(),
+        executable: executable.to_str().unwrap().to_owned(),
+        cwd: storage.path().to_str().unwrap().to_owned(),
+        model_provider: String::new(),
+        options: Default::default(),
+    })
+    .unwrap();
+    let probe = runtime.probe_until(Instant::now() + Duration::from_secs(1));
+    assert_eq!(probe.state, "unavailable");
+    assert!(storage.path().join("started").is_file());
+    drop(runtime);
+    assert!(!storage.path().join("finished").exists());
 }

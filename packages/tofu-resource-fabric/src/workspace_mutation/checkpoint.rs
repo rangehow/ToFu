@@ -180,7 +180,8 @@ fn machine_boot() -> io::Result<String> {
 pub fn execute_remote_command(
     directory: &Path,
     ticket: &MutationTicket,
-    execute: impl FnOnce() -> io::Result<Result<CommandOutput, String>>,
+    stop_receipts: bool,
+    execute: impl FnOnce() -> io::Result<Result<Option<CommandOutput>, String>>,
 ) -> io::Result<WorkspaceExecResult> {
     let entering = MutationReceipt::CommandRunning {
         boot: machine_boot()?,
@@ -192,12 +193,16 @@ pub fn execute_remote_command(
         entering,
         Some(|| {
             Ok(match execute()? {
-                Ok(result) => {
+                Ok(Some(result)) => {
+                    let cancelled = result.cancelled;
                     output = Some(result);
-                    MutationReceipt::Applied {
-                        summary: "The command supervisor settled.".into(),
+                    if stop_receipts && cancelled {
+                        MutationReceipt::CommandFinished { cancelled }
+                    } else {
+                        MutationReceipt::Applied { summary: "The command supervisor settled.".into() }
                     }
                 }
+                Ok(None) => MutationReceipt::NotStarted,
                 Err(detail) => MutationReceipt::Refused { detail },
             })
         }),
@@ -293,6 +298,31 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn a_cancelled_command_has_a_durable_terminal_receipt_without_output() {
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path().join("receipts");
+        let ticket = MutationTicket { stream: "c".repeat(32), sequence: 1 };
+        let result = execute_remote_command(&directory, &ticket, true, || {
+            Ok(Ok(Some(CommandOutput {
+                stdout: "temporary output".into(),
+                stderr: String::new(),
+                exit_code: None,
+                timed_out: false,
+                cancelled: true,
+                truncated: false,
+                error: None,
+            })))
+        }).unwrap();
+        assert_eq!(result.receipt, MutationReceipt::CommandFinished { cancelled: true });
+        assert!(result.output.is_some());
+        let replay = execute_remote_command(&directory, &ticket, true, || unreachable!()).unwrap();
+        assert_eq!(replay.receipt, result.receipt);
+        assert!(replay.output.is_none());
+        assert_eq!(seal_remote_mutation(&directory, &ticket).unwrap(), result.receipt);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn an_unsettled_command_cannot_be_sealed_on_the_same_machine_boot() {
         let scratch = tempfile::tempdir().unwrap();
         let directory = scratch.path().join("receipts");
@@ -300,7 +330,7 @@ mod tests {
             stream: "2".repeat(32),
             sequence: 1,
         };
-        let result = execute_remote_command(&directory, &ticket, || {
+        let result = execute_remote_command(&directory, &ticket, true, || {
             Err(io::Error::other("The supervisor receipt went missing."))
         });
         assert!(result.is_err());
@@ -309,7 +339,7 @@ mod tests {
             .may_still_change_files());
         ticket.sequence += 1;
         assert!(
-            execute_remote_command(&directory, &ticket, || unreachable!())
+            execute_remote_command(&directory, &ticket, true, || unreachable!())
                 .unwrap()
                 .receipt
                 .may_still_change_files()

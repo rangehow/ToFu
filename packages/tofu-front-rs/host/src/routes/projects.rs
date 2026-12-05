@@ -32,7 +32,7 @@
 //! - `GET` / `HEAD` `/api/v4/project/coordination/progress/history`
 //! - `POST` `/api/v4/project/coordination/report-links`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/progress` (unbound/empty-board fast-path)
-//! - `GET` / `HEAD` `/api/v4/project/coordination/deliverables` (empty-conversation fast-path)
+//! - `GET` / `HEAD` `/api/v4/project/coordination/deliverables`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/assignments`
 //! - `GET` / `HEAD` `/api/v4/project/coordination/scope-changes` (empty-dispatch fast-path)
 //! - `GET` / `HEAD` `/api/v4/project/coordination/responsibilities`
@@ -61,6 +61,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 
+mod lead_deliverables;
 pub(super) mod scope_change_history;
 
 const COORDINATION_NAMESPACE: &str = "project.coordination.binding.v1";
@@ -5096,15 +5097,31 @@ async fn load_committed_history_entries(
     let Some(board) = head.get("board") else {
         return Ok(Some((state.binding, state.head, Vec::new())));
     };
-    let Some(task_keys) = head.get("taskKeys").and_then(Value::as_array) else {
-        // Legacy head without taskKeys: fall through to Python's SequenceMatcher/transcript fallback.
+    let legacy_keys: Vec<Value>;
+    let is_legacy = head.get("taskKeys").and_then(Value::as_array).is_none();
+    let task_keys = if let Some(keys) = head.get("taskKeys").and_then(Value::as_array) {
+        keys
+    } else if conversation_filter.is_some() {
+        legacy_keys = tofu_turn_lifecycle::task_history::plan_transition_in_memory(
+            &Value::Null,
+            &[],
+            board,
+            &Map::new(),
+            false,
+        )
+        .into_iter()
+        .map(Value::String)
+        .collect();
+        &legacy_keys
+    } else {
         return Ok(None);
     };
     // If any board task has `due` without precomputed `dueAt` on record, fall through for ISO parser.
-    if board
-        .get("tasks")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|t| t.get("due").is_some()))
+    if conversation_filter.is_none()
+        && board
+            .get("tasks")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| arr.iter().any(|t| t.get("due").is_some()))
     {
         return Ok(None);
     }
@@ -5116,40 +5133,42 @@ async fn load_committed_history_entries(
         state.binding.revision,
     );
     let mut shown: HashMap<String, Value> = HashMap::new();
-    let mut after = String::new();
-    loop {
-        let mut lp = Map::new();
-        lp.insert(
-            "namespace".to_owned(),
-            Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
-        );
-        lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
-        lp.insert("limit".to_owned(), Value::from(1000));
-        if !after.is_empty() {
-            lp.insert("after_key".to_owned(), Value::String(after.clone()));
-        }
-        let rows = routes.query("record.list", lp).await?;
-        let arr = rows.as_array().cloned().unwrap_or_default();
-        let count = arr.len();
-        for row in &arr {
-            let rkey = row.get("key").and_then(Value::as_str).unwrap_or("");
-            let Some(val) = row.get("value") else {
-                continue;
-            };
-            let short_key = rkey.strip_prefix(&prefix).unwrap_or(rkey).to_owned();
-            shown.insert(short_key, val.clone());
-        }
-        if count < 1000 {
-            break;
-        }
-        after = arr
-            .last()
-            .and_then(|r| r.get("key"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if after.is_empty() {
-            break;
+    if !is_legacy {
+        let mut after = String::new();
+        loop {
+            let mut lp = Map::new();
+            lp.insert(
+                "namespace".to_owned(),
+                Value::String(PROGRESS_HISTORY_NAMESPACE.to_owned()),
+            );
+            lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
+            lp.insert("limit".to_owned(), Value::from(1000));
+            if !after.is_empty() {
+                lp.insert("after_key".to_owned(), Value::String(after.clone()));
+            }
+            let rows = routes.query("record.list", lp).await?;
+            let arr = rows.as_array().cloned().unwrap_or_default();
+            let count = arr.len();
+            for row in &arr {
+                let rkey = row.get("key").and_then(Value::as_str).unwrap_or("");
+                let Some(val) = row.get("value") else {
+                    continue;
+                };
+                let short_key = rkey.strip_prefix(&prefix).unwrap_or(rkey).to_owned();
+                shown.insert(short_key, val.clone());
+            }
+            if count < 1000 {
+                break;
+            }
+            after = arr
+                .last()
+                .and_then(|r| r.get("key"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if after.is_empty() {
+                break;
+            }
         }
     }
 
@@ -5786,26 +5805,6 @@ async fn handle_coordination_progress(
 
 // ── Wave 5.8: GET/HEAD /api/v4/project/coordination/deliverables ─────
 
-fn validate_deliverables_query(task: Option<&str>, cursor: Option<&str>) -> Result<(), String> {
-    if let Some(t) = task {
-        if t != "other" && !is_lower_hex_exact(t, 32) {
-            return Err("Invalid deliverables task filter".to_owned());
-        }
-    }
-    if let Some(c) = cursor {
-        let Some((ts_part, hex_part)) = c.split_once(':') else {
-            return Err("Invalid deliverables cursor".to_owned());
-        };
-        if ts_part.is_empty()
-            || !ts_part.bytes().all(|b| b.is_ascii_digit())
-            || !is_lower_hex_exact(hex_part, 16)
-        {
-            return Err("Invalid deliverables cursor".to_owned());
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_coordination_deliverables(
     routes: &NativeRoutes,
@@ -5831,17 +5830,21 @@ async fn handle_coordination_deliverables(
     }
     let task_opt = query_param(query, "task").filter(|s| !s.is_empty());
     let cursor_opt = query_param(query, "cursor").filter(|s| !s.is_empty());
-    if let Err(msg) = validate_deliverables_query(task_opt.as_deref(), cursor_opt.as_deref()) {
-        return Some(v4_bad_request(method, &msg, path, request_id));
-    }
+    let after = match tofu_turn_lifecycle::deliverables::validate_deliverables_query(
+        &json!(task_opt),
+        &json!(cursor_opt),
+    ) {
+        Ok(after) => after,
+        Err(error) => return Some(v4_bad_request(method, &error.message, path, request_id)),
+    };
     let proj_path = decode_proxy_path_arg(query, "path");
 
     let mut cg = Map::new();
     cg.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
     cg.insert("user_id".to_owned(), Value::from(owner));
     cg.insert("derive_messages".to_owned(), Value::Bool(false));
-    let conv = match routes.query("conversation.get", cg).await {
-        Ok(Value::Object(obj)) => obj,
+    match routes.query("conversation.get", cg).await {
+        Ok(Value::Object(_)) => {}
         Ok(_) => return Some(v4_forbidden(method, "forbidden", path, request_id)),
         Err(err)
             if matches!(
@@ -5853,51 +5856,19 @@ async fn handle_coordination_deliverables(
         }
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let meta = conv
-        .get("metadata")
-        .and_then(Value::as_object)
-        .unwrap_or(&conv);
-    let msg_count = meta
-        .get("msg_count")
-        .or_else(|| meta.get("messageCount"))
-        .and_then(is_strict_int)
-        .unwrap_or(0);
-    if msg_count > 0 {
-        // Conversation has turns: fall through to Python for turn-facts + relay projection.
-        return None;
-    }
-
-    let mut aq = Map::new();
-    aq.insert("conv_id".to_owned(), Value::String(conv_id.clone()));
-    aq.insert("user_id".to_owned(), Value::from(owner));
-    aq.insert("include_deleted".to_owned(), Value::Bool(false));
-    let has_artifacts = match routes.query("artifact.list", aq).await {
-        Ok(Value::Array(arr)) => !arr.is_empty(),
-        Ok(Value::Object(obj)) => obj
-            .get("artifacts")
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty()),
-        _ => return None,
+    let data = match lead_deliverables::read(
+        routes,
+        owner,
+        &conv_id,
+        &proj_path,
+        task_opt.as_deref(),
+        after,
+    )
+    .await
+    {
+        Ok(data) => data,
+        Err(error) => return Some(project_error_response(method, path, request_id, error)),
     };
-    if has_artifacts {
-        return None;
-    }
-    if !proj_path.is_empty() {
-        let norm = normalize_project_path(&proj_path);
-        match read_progress_current(routes, owner, &norm).await {
-            Ok(state) if state.head.is_some() => return None,
-            Ok(_) => {}
-            Err(_) => return None,
-        }
-    }
-
-    let data = json!({
-        "conversationId": conv_id,
-        "items": [],
-        "nextCursor": Value::Null,
-        "tasks": [],
-        "otherCount": 0,
-    });
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))

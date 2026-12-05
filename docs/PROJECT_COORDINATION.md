@@ -4394,10 +4394,11 @@ clicking a deliverable only opened the lead's conversation.
 Decision: a read-time projection over the owners that already hold the
 deliverables, with no store of its own (owner direction 2026-11-16: reuse the
 existing report/delivery owners, no parallel store)
-(`lib/conversations/lead_deliverables.py`; `deliverableItem`/`deliverablePage`
+(`tofu-front-host` composes the reads, `tofu-turn-lifecycle` owns the
+projection, and `deliverableItem`/`deliverablePage` are
 in `contracts/project_coordination_v1.schema.json`). Each read of
 `GET /api/v4/project/coordination/deliverables` projects the lead's main-lane
-Turns (through the per-Turn facts below) and the conversation's artifact rows:
+Turns and the conversation's artifact rows:
 
 - reports of every kind (owner request 2026-11-17; before, deliveries only):
   the lead's own canonical `coordinator_report.*` Turns (`CoordinatorReports`);
@@ -4405,13 +4406,13 @@ Turns (through the per-Turn facts below) and the conversation's artifact rows:
   `title\n\nmessage` content, and its `files` the `reportFile`s the publishing
   `report_to_user` call's receipt names (found in the reply that made the call,
   segment result or round `toolContent`). The Global Router's relayed reports
-  are the report relay notices in its Turns: `lib/router/relay.py` owns both
+  are the report relay notices in its Turns: `tofu-channels-router` owns both
   the notice format (`render_notice`, whose `Files:` line carries the attached
   files) and its parser (`notice_references`); each named report is read from
   the Project Router's canonical Turn, so a forged or deleted reference lists
   nothing.
 - published files, decks and documents: the artifact rows
-  (`lib.artifacts.core.list_artifacts`) from `publish_response_file`, rich
+  from the selected storage authority, published by `publish_response_file`, rich
   responses and long-form reports. A `.pptx`/`.pptd` file is a deck, another
   file a file, a rich response or long-form report a document; workspace
   writes, inline images and scanner snippets are not deliverables. The source
@@ -4438,41 +4439,14 @@ and `rich_response` for a published artifact. A Worker result a finished request
 merged reaches the list through the delivery report the finish requires; the
 studio's trophy shelf opens such a result as a `merge` item it builds itself.
 
-Cost (2026-11-18, owner: "switching projects, the lead's board and each
-task's reports and files take long to load"). Problem: every read walked the
-whole main lane, one bounded `turn.sync.page` per Turn, and scanned every
-string of every projection. The tofu lead (158 Turns, 49 MB of projections)
-answered in 1-4 s on a quiet host and 8-18 s under load, once for the board's
-summary on each project switch and again for each expanded task; the scan also
-held the GIL inside the API process. Decision: the projection reads per-Turn
-facts (`lead_deliverables.turn_facts`: the report a Turn is, its
-`report_to_user` receipts, its `artifactId`s, its relay notice references),
-kept by `lib/conversations/lead_turn_facts.py`. The first read of a
-conversation in the API process walks the lane as before, but one
-`turn.sync.page` now carries the authority's own default page bound (64
-Turns, halved on a resource-bound refusal) instead of one storage round trip
-per Turn; every later read
-sends the projection revision of each Turn it holds to `turn.list_delta`
-(`turn_lifecycle.turns_changed_since`), which returns only the Turns updated
-since the previous read's watermark whose revision advanced, plus the Turns
-deleted since (tombstones), so a read costs one indexed storage read plus the
-changed Turns. Invalidation is the authority's own (projection revision,
-updated-at watermark with its overlap margin, tombstones): an entry is rebuilt
-by the walk when the delta is refused at the authority's row or response bound
-and when it was last validated longer ago than both authorities keep
-tombstones (seven days, `TURN_TOMBSTONE_RETENTION_SECONDS`). Concurrent reads
-of one conversation share one advance. Entries are reconstructible and dropped
-by memory-pressure relief (`lib.ttl_cache`); their size is a few hundred bytes
-per Turn (identity, revision, the report's title/message, receipt and
-artifact ids), never a projection. Artifact rows, task history and report
-links are still read fresh on each read; each is one storage read.
-Alternatives rejected: replaying `turn.sync.changes` after the last read
-(the change feed carries every streamed attempt event, about 60 MB in 15
-minutes of the active tofu lead, more than the walk); caching the whole page
-by the conversation's sync head (it moves with every streamed event, so an
-active lead never hits); multi-Turn walk pages (a page size or byte budget
-nothing here defines, the reason the walk reads one Turn per page); a
-derived deliverables store (rejected above).
+The Rust front host reads the owned main lane through bounded
+`turn.sync.page` calls. It folds each page into the report, receipt, artifact
+and relay facts needed by the projection. A storage frame refusal reduces the
+page size, and a changed sync sequence restarts the lane read so facts from
+different sequences do not mix. Artifact metadata, committed task history
+and report links are read from the selected authority on each request.
+A report named by a relay is resolved under the caller's ownership and checked
+against the notice's source conversation and report kind.
 
 One item model and one opener serve both modes
 (`frontend/src/features/lead-deliverables/`). Opening an item shows the

@@ -37,6 +37,23 @@ pub struct WorktreeReceipt {
     pub commit: String,
     pub head: String,
     pub checkpoint: String,
+    #[serde(default, skip_serializing_if = "DeliveryMode::is_working_tree")]
+    pub mode: DeliveryMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryMode {
+    #[default]
+    WorkingTree,
+    Committed,
+    Unchanged,
+}
+
+impl DeliveryMode {
+    pub fn is_working_tree(&self) -> bool {
+        *self == Self::WorkingTree
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -235,9 +252,18 @@ impl AssignmentPublication {
             origin[WORKSPACE_PUBLICATION_FIELD]["phase"] = json!("delivered");
             origin[WORKSPACE_PUBLICATION_FIELD]["receipt"] = json!(receipt);
             origin["delivery"]["state"] = json!("delivered");
-            origin["delivery"]["publicationMode"] = json!("working_tree");
+            origin["delivery"]["publicationMode"] = if receipt.mode.is_working_tree() {
+                json!("working_tree")
+            } else {
+                json!("committed")
+            };
             origin["delivery"]["headSha"] = json!(receipt.head);
-            origin["delivery"]["targetSha"] = json!(receipt.commit);
+            origin["delivery"]["targetSha"] = if receipt.mode == DeliveryMode::Unchanged {
+                origin["delivery"]["phase"] = json!("no_changes");
+                json!(receipt.head)
+            } else {
+                json!(receipt.commit)
+            };
             origin["delivery"]["updatedAt"] = json!(now_ms as f64 / 1000.0);
         } else if phase == "queued" {
             if approved && self.ready_workspace(workspace) {

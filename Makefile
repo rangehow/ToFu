@@ -62,12 +62,15 @@ check-rust-locks: ## Verify every tracked Rust lockfile for the local host witho
 
 test-full: check-rust-locks test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-environment-runner test-trading test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
 
-.PHONY: test-environment-runner
+.PHONY: test-environment-runner test-trading
 
 test-environment-runner: ## Verify the native environment SDK, storage checkpoints and batch runner
 	$(RUST_TEST) --manifest-path packages/tofu-environments/Cargo.toml
+
+test-trading: ## Verify native historical fee, fill and equity calculations
+	$(RUST_TEST) --manifest-path plugins/tofu-trading/Cargo.toml
 
 test-unit: test ## Run the root workspace tests
 

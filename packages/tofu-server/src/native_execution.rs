@@ -998,11 +998,12 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
-    fn supports_durable_research_review(&self, owner: i64) -> bool {
+    fn research_review_worker_availability(&self, owner: i64) -> DurableJobAvailability {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
             .map(|_| "ownerScopedWorkerClaims");
-        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_REVIEW_JOB_KIND, capability)
+        self.orchestration_job_availability(owner, tofu_front_host::RESEARCH_REVIEW_JOB_KIND, capability,
+            DurableJobAvailability::ProbeUnavailable)
     }
 
     fn survey_worker_availability(&self, owner: i64, job_kind: &str) -> DurableJobAvailability {

@@ -1244,6 +1244,11 @@ conflict once the worker has stopped. This path requires three acknowledged
 stages and an evaluation plan bound to their actual model ledger. Survey and
 ideation are still needed to reach that stage from a new cached harvest.
 
+A review with no active job needs the live worker's capability before queue
+admission. If the probe is temporarily unavailable, resume returns HTTP 503
+with `research_review_runtime_unavailable`. Existing active jobs and held usage
+intents are resolved from the selected storage authority first.
+
 The transition adds at most three retained review response and usage pairs to
 the run, plus the existing two physical journal records per entered slot. In
 the authority fixture the encoded review state is 775 bytes after the first

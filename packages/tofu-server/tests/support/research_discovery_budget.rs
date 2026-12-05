@@ -280,7 +280,8 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
         )
         .unwrap();
         let status = resume();
-        assert!(status.starts_with("HTTP/1.1 501"), "{status}");
+        assert!(status.starts_with("HTTP/1.1 503")
+            && status.contains("research_review_runtime_unavailable"), "{status}");
         old.kill().unwrap();
         old.wait().unwrap();
         let scores = Value::Object(
@@ -315,7 +316,8 @@ fn verify_budgeted_publication(sqlite: bool, scenario: Scenario) {
             );
             assert_eq!(ack["attempt_ordinal"], 3 + u64::from(slot));
             let pending = resume();
-            assert!(pending.starts_with("HTTP/1.1 501"), "{pending}");
+            assert!(pending.starts_with("HTTP/1.1 409")
+                && pending.contains("unconfirmed usage"), "{pending}");
             let response = json!({"scores":scores,"worth_following_up":true,"confidence":0.8});
             let usage = json!({"calls":1,"prompt_tokens":tokens-1,"completion_tokens":1,"total_tokens":tokens});
             send(

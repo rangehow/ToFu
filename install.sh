@@ -140,7 +140,9 @@ node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 22 ? 1 : 0)'
     fail 'Node 22 or newer is required'
 install_phase=checkout
 if is_checkout "$install_dir"; then
-    if ! "$no_update" && git -C "$install_dir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if ! "$no_update" &&
+        checkout_root=$(git -C "$install_dir" rev-parse --show-toplevel 2>/dev/null) &&
+        [[ "$install_dir" -ef "$checkout_root" ]]; then
         GIT_TERMINAL_PROMPT=0 git -C "$install_dir" pull --ff-only
     fi
 elif [[ ! -e "$install_dir" || -d "$install_dir" && -z "$(ls -A -- "$install_dir")" ]]; then

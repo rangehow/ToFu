@@ -1,7 +1,192 @@
-//! Coordinator report identity and scoped storage writes for acknowledgements and task links.
+//! Coordinator report publication, attention acknowledgement, and task-link contracts.
 
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
+
+pub const PUBLISH_OPERATION: &str = "project.coordinator.report.publish";
+pub const ATTEMPT_SCOPE: &str = "_coordinatorReportScope";
+pub const PUBLICATION_CAPABILITY: &str = "ownerScopedCoordinatorReportPublication";
+
+/// A report cannot replace another binding at the same revision or a newer
+/// binding's head. An older binding's unread state does not cross replacement.
+pub const INVALID_HEAD: &str = "Coordinator report head has conflicting identity";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct ReportScope {
+    pub owner: u64,
+    pub project_path: String,
+    pub coordinator_id: String,
+    pub binding_revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReportRequest {
+    pub kind: String,
+    pub title: String,
+    pub message: String,
+    pub idempotency_key: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerClaim {
+    pub worker_id: String,
+    pub fencing_token: u64,
+}
+
+/// The resident supplies its invoker and Worker claim from durable execution context.
+/// A tool caller supplies only the fields in `request`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    pub scope: ReportScope,
+    pub request: ReportRequest,
+    pub turn_id: String,
+    pub attempt_id: String,
+    pub task_id: String,
+    pub worker_claim: WorkerClaim,
+}
+
+impl Publication {
+    pub fn valid(&self) -> bool {
+        let definitions = &contract()["$defs"];
+        let scope = &definitions["reportScope"]["properties"];
+        let report = &definitions["reportRequest"]["properties"];
+        self.scope.owner > 0
+            && self.scope.binding_revision > 0
+            && valid_text(&self.scope.project_path, &scope["projectPath"])
+            && valid_text(&self.scope.coordinator_id, &scope["coordinatorId"])
+            && valid_text(&self.request.title, &report["title"])
+            && !self.request.title.contains(['\r', '\n'])
+            && valid_text(&self.request.message, &report["message"])
+            && valid_text(&self.request.idempotency_key, &report["idempotency_key"])
+            && report["kind"]["enum"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == &self.request.kind))
+            && [
+                &self.turn_id,
+                &self.attempt_id,
+                &self.task_id,
+                &self.worker_claim.worker_id,
+            ]
+            .into_iter()
+            .all(|id| !id.trim().is_empty() && id.chars().count() <= 256)
+            && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
+    }
+
+    pub fn authorized_attempt(&self, config: &Value) -> bool {
+        config.get(ATTEMPT_SCOPE) == Some(&json!(self.scope))
+    }
+
+    pub fn receipt(&self, report_turn_id: &str) -> Value {
+        json!({"conversationId": self.scope.coordinator_id, "turnId": report_turn_id, "published": true})
+    }
+
+    pub fn command_id(&self, digest: impl FnOnce(&str) -> String) -> String {
+        let payload = serde_json::to_string(self).expect("serialize report publication");
+        format!("coordinator-report-publication:{}", digest(&payload))
+    }
+
+    /// The identity survives a Worker or Attempt change and is separate from
+    /// the receipt for a particular fenced storage command.
+    pub fn report_turn_id(&self, digest: impl FnOnce(&str) -> String) -> String {
+        let identity = serde_json::to_string(&(&self.scope, &self.request.idempotency_key))
+            .expect("serialize report scope");
+        format!("coordinator-report:{}", digest(&identity))
+    }
+
+    pub fn report_kind(&self) -> String {
+        format!("coordinator_report.{}", self.request.kind)
+    }
+
+    pub fn projection(&self) -> Value {
+        let content = format!("{}\n\n{}", self.request.title, self.request.message);
+        json!({"content":content, "origin":{"initiator":"brain"}})
+    }
+
+    /// Consume the authority's actual settled Turn identity, kind, and ordinal.
+    pub fn pointer(&self, turn: &Value, report_turn_id: &str) -> Option<Value> {
+        if turn["turnId"] != report_turn_id
+            || turn["conversationId"] != self.scope.coordinator_id
+            || turn["actor"] != "assistant"
+            || turn["kind"] != self.report_kind()
+            || turn["laneId"] != "main"
+            || turn["status"] != "completed"
+            || turn["projection"]["content"] != self.projection()["content"]
+            || turn["projection"]["origin"]["initiator"] != "brain"
+        {
+            return None;
+        }
+        Some(json!({
+            "turnId": report_turn_id,
+            "ordinal": turn["ordinal"].as_u64()?,
+            "title": self.request.title,
+            "kind": self.request.kind,
+            "createdAt": turn["createdAt"].as_u64()?,
+        }))
+    }
+
+    pub fn advance_head(
+        &self,
+        original: &Value,
+        pointer: &Value,
+    ) -> Result<Option<Value>, &'static str> {
+        let scope = json!(self.scope);
+        if original.is_null() {
+            return Ok(Some(
+                json!({"scope":scope, "latest":pointer, "readOrdinal":-1}),
+            ));
+        }
+        let previous = &original["scope"];
+        let revision = previous["bindingRevision"]
+            .as_u64()
+            .filter(|revision| *revision > 0);
+        if previous["owner"] != self.scope.owner
+            || previous["projectPath"] != self.scope.project_path
+            || revision.is_none_or(|revision| revision > self.scope.binding_revision)
+        {
+            return Err(INVALID_HEAD);
+        }
+        if revision != Some(self.scope.binding_revision) {
+            return Ok(Some(
+                json!({"scope":scope, "latest":pointer, "readOrdinal":-1}),
+            ));
+        }
+        if previous != &scope {
+            return Err(INVALID_HEAD);
+        }
+        let latest = &original["latest"];
+        let old_ordinal = latest["ordinal"]
+            .as_i64()
+            .filter(|ordinal| *ordinal >= 0)
+            .ok_or(INVALID_HEAD)?;
+        let new_ordinal = pointer["ordinal"].as_i64().ok_or(INVALID_HEAD)?;
+        let read_ordinal = original["readOrdinal"]
+            .as_i64()
+            .filter(|ordinal| (-1..=old_ordinal).contains(ordinal))
+            .ok_or(INVALID_HEAD)?;
+        if new_ordinal == old_ordinal && pointer != latest {
+            return Err(INVALID_HEAD);
+        }
+        Ok((new_ordinal > old_ordinal)
+            .then(|| json!({"scope":scope, "latest":pointer, "readOrdinal":read_ordinal})))
+    }
+}
+
+fn valid_text(value: &str, field: &Value) -> bool {
+    !value.trim().is_empty()
+        && field["maxLength"]
+            .as_u64()
+            .is_some_and(|limit| value.chars().count() as u64 <= limit)
+}
+
+pub fn head_key(owner: u64, project: &str, digest: impl FnOnce(&str) -> String) -> String {
+    let json_path = serde_json::to_string(project).expect("serialize project path");
+    format!("{owner}:{}", digest(&json_path))
+}
 
 fn contract() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();

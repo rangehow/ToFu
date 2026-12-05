@@ -27,6 +27,11 @@ The HTTP response returns the plaintext token once. A SQLite server accepts
 the key when it is configured for the target owner. Generic owner-scoped key
 creation on the Sidecar uses the existing bridge token contract.
 
+In open or private mode, the personal administrator's machine-vault listing
+imports legacy GitHub and PyPI credentials into the encrypted vault. The
+import keeps existing entries and leaves the source files in place. Ordinary
+vault listings return redacted entries without triggering the import.
+
 ## Ownership
 
 | Concern | Owner |

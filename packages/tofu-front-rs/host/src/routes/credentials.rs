@@ -9,13 +9,13 @@
 //! - `PATCH` `/api/v4/keys/{key_id}`
 //! - `DELETE` `/api/v4/keys/{key_id}`
 //!
-//! Intentionally kept proxied to Python:
-//! - `/api/v4/credentials*` (the separate Fernet-encrypted local machine-secret
-//!   vault in `lib/credentials_vault.py`, not bearer API keys).
+//! Operator vault routes use the local Fernet-encrypted machine-secret store.
 
-use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES};
+use crate::auth::{AuthContext, ADMIN_SCOPE, ALL_SCOPES, PERSONAL_USER_ID};
+use crate::auth_mode::AuthMode;
 use crate::routes::fernet::{
-    vault_delete_entry, vault_get_entry, vault_normalize_name, vault_set_entry, VaultError,
+    vault_create_entry_unique, vault_delete_entry, vault_get_entry, vault_normalize_name,
+    vault_set_entry, VaultError,
 };
 use crate::routes::{
     now_seconds, optional_bool, optional_int, optional_list_str, optional_str, parse_json_body,
@@ -28,6 +28,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use std::path::Path;
 
 const KEY_CREATE_FIELDS: [&str; 7] = [
     "admin",
@@ -215,36 +216,24 @@ async fn handle_list_vault_credentials(
     if require_owner_id(principal).is_none() {
         return Some(v4_unauthorized(method, instance, request_id));
     }
-    let vault_path = routes.config_dir().join("credentials_vault.json");
-    let legacy_secrets_dir = routes
-        .data_dir()
-        .parent()
-        .and_then(|p| p.parent())
-        .map(|p| p.join(".secrets"));
+    let config_dir = routes.config_dir();
+    let import_allowed = matches!(routes.auth_mode_state().mode, AuthMode::Open | AuthMode::Private)
+        && principal.is_some_and(|actor| {
+            actor.owner_user_id == Some(PERSONAL_USER_ID)
+                && actor.tenant_id.is_none()
+                && actor.has_scope(ADMIN_SCOPE)
+        });
+    let legacy_secrets_dir = if import_allowed {
+        routes.data_dir().parent().and_then(Path::parent).map(|p| p.join(".secrets"))
+    } else {
+        None
+    };
     let result = tokio::task::spawn_blocking(move || -> Option<Vec<Value>> {
-        let entries_map: Map<String, Value> = match std::fs::read_to_string(&vault_path) {
-            Ok(text) => {
-                let parsed: Value = serde_json::from_str(&text).ok()?;
-                parsed
-                    .as_object()
-                    .and_then(|o| o.get("entries"))
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default()
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
-            Err(_) => return None,
-        };
-        // If legacy .secrets/ files exist and have not yet been imported into the vault,
-        // fall through to Python so `_bootstrap()` can Fernet-encrypt and import them.
+        let vault_path = config_dir.join("credentials_vault.json");
+        let mut entries_map = read_vault_entries(&vault_path)?;
         if let Some(secrets_dir) = legacy_secrets_dir {
-            let legacy_gh = secrets_dir.join("github_token");
-            if legacy_gh.is_file() && !entries_map.contains_key("github_token") {
-                return None;
-            }
-            let legacy_pypi = secrets_dir.join("pypirc");
-            if legacy_pypi.is_file() && !entries_map.contains_key("pypi_token") {
-                return None;
+            if import_legacy_vault_entries(&config_dir, &secrets_dir, &entries_map) {
+                entries_map = read_vault_entries(&vault_path)?;
             }
         }
         let mut rows = Vec::new();
@@ -281,6 +270,46 @@ async fn handle_list_vault_credentials(
         &json!({ "credentials": result }),
         request_id,
     ))
+}
+
+fn read_vault_entries(path: &Path) -> Option<Map<String, Value>> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(Map::new()),
+        Err(_) => return None,
+    };
+    let vault: Value = serde_json::from_str(&text).ok()?;
+    Some(vault.get("entries").and_then(Value::as_object).cloned().unwrap_or_default())
+}
+
+fn import_legacy_vault_entries(
+    config_dir: &Path,
+    secrets_dir: &Path,
+    entries: &Map<String, Value>,
+) -> bool {
+    let mut attempted = false;
+    for (name, filename) in [("github_token", "github_token"), ("pypi_token", "pypirc")] {
+        let path = secrets_dir.join(filename);
+        if entries.contains_key(name) || !path.is_file() {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let secret = if name == "pypi_token" {
+            tofu_core_lib::vault_api_utils::vault_parse_pypirc_password(&content)
+        } else {
+            Some(content)
+        };
+        let Some(secret) = secret.filter(|value| !value.trim().is_empty()) else {
+            continue;
+        };
+        let note = format!("imported from {filename}");
+        // An explicit vault write wins even if it races this best-effort import.
+        let _ = vault_create_entry_unique(config_dir, name, &secret, Some(&note));
+        attempted = true;
+    }
+    attempted
 }
 
 async fn handle_set_vault_credential(

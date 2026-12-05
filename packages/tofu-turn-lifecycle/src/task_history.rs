@@ -1226,6 +1226,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn committed_history_keeps_legacy_board_task_identity() {
+        let head = json!({
+            "board":{"revision":1,"updatedAt":17,
+                "tasks":[{"title":"Legacy board title","status":"completed"}]},
+        });
+        let records = committed_history_records(head.as_object().unwrap(), BTreeMap::new());
+        let [(record, Some(task))] = records.as_slice() else { panic!("{records:?}") };
+        assert_eq!(record["key"], title_key("Legacy board title"));
+        assert_eq!(record["title"], task["title"]);
+        assert_eq!(record["changedAt"], 17);
+    }
+
+    #[test]
     fn sequence_matcher_rename_preserves_identity() {
         let scope =
             json!({"owner": 1, "projectPath": "/p", "coordinatorId": "c1", "bindingRevision": 1});

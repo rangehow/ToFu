@@ -55,6 +55,9 @@ The memory panel uses the same `SKILL.md` update for its package toggle.
 It resolves the authenticated owner's installed packages, including the
 personal owner's legacy global directory, and packages in the selected
 project's `.tofu/skills`. An omitted `enabled` value inverts the current flag.
+The toggle reads nested frontmatter and `agents/openai.yaml` policy through
+the Rust memory metadata parser. It preserves the remaining instructions and
+sidecar files byte for byte.
 
 ## Alternatives considered
 

@@ -570,6 +570,32 @@ fn read_skill_package_record(
     skill_id: &str,
     owner_user_id: i64,
 ) -> SkillReadOutcome {
+    read_skill_package_record_with_metadata(
+        data_dir,
+        skill_md,
+        scope,
+        package_dir,
+        skill_id,
+        owner_user_id,
+        SkillMetadataRead::Standard,
+    )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkillMetadataRead {
+    Standard,
+    MemoryToggle,
+}
+
+fn read_skill_package_record_with_metadata(
+    data_dir: &Path,
+    skill_md: &Path,
+    scope: &str,
+    package_dir: &Path,
+    skill_id: &str,
+    owner_user_id: i64,
+    metadata: SkillMetadataRead,
+) -> SkillReadOutcome {
     let Ok(link_meta) = fs::symlink_metadata(skill_md) else {
         return SkillReadOutcome::Skip;
     };
@@ -579,9 +605,15 @@ fn read_skill_package_record(
     let Ok(text) = fs::read_to_string(skill_md) else {
         return SkillReadOutcome::Skip;
     };
-    let (meta, body) = match parse_frontmatter(&text) {
-        FrontmatterOutcome::Parsed(m, b) => (m, b),
-        FrontmatterOutcome::NeedsYamlFallback => return SkillReadOutcome::Fallback,
+    let (mut meta, body) = match metadata {
+        SkillMetadataRead::Standard => match parse_frontmatter(&text) {
+            FrontmatterOutcome::Parsed(m, b) => (m, b),
+            FrontmatterOutcome::NeedsYamlFallback => return SkillReadOutcome::Fallback,
+        },
+        SkillMetadataRead::MemoryToggle => {
+            let (meta, body) = tofu_memory::frontmatter::parse_frontmatter(&text);
+            (meta.into_iter().collect(), body)
+        }
     };
 
     // If `agents/openai.yaml` sidecar exists and `allow_implicit_invocation` is not explicit,
@@ -590,7 +622,18 @@ fn read_skill_package_record(
         let sidecar = package_dir.join("agents").join("openai.yaml");
         if let Ok(m) = fs::symlink_metadata(&sidecar) {
             if m.is_file() && !m.file_type().is_symlink() {
-                return SkillReadOutcome::Fallback;
+                if metadata == SkillMetadataRead::Standard {
+                    return SkillReadOutcome::Fallback;
+                }
+                if m.len() > SKILL_MD_MAX_BYTES {
+                    return SkillReadOutcome::Skip;
+                }
+                let Ok(raw) = fs::read_to_string(&sidecar) else {
+                    return SkillReadOutcome::Skip;
+                };
+                if let Some(policy) = tofu_memory::frontmatter::parse_openai_yaml_policy(&raw) {
+                    meta.insert("allow_implicit_invocation".to_owned(), Value::Bool(policy));
+                }
             }
         }
     }
@@ -1116,17 +1159,24 @@ pub(super) fn toggle_memory_skill_package(
     }
     let filepath = package_dir.join("SKILL.md");
     check_skill_instruction_file(&filepath)?;
-    let SkillReadOutcome::Ok(skill) = read_skill_package_record(
+    let SkillReadOutcome::Ok(skill) = read_skill_package_record_with_metadata(
         data_dir,
         &filepath,
         scope,
         &package_dir,
         skill_id,
         owner_user_id,
+        SkillMetadataRead::MemoryToggle,
     ) else {
         return Err(SkillToggleError::Unavailable);
     };
-    toggle_skill_record(data_dir, &skill, owner_user_id, requested_enabled)
+    toggle_skill_record(
+        data_dir,
+        &skill,
+        owner_user_id,
+        requested_enabled,
+        SkillMetadataRead::MemoryToggle,
+    )
 }
 
 fn toggle_skill_record(
@@ -1134,6 +1184,7 @@ fn toggle_skill_record(
     skill: &Map<String, Value>,
     owner_user_id: i64,
     requested_enabled: Option<bool>,
+    metadata: SkillMetadataRead,
 ) -> Result<Value, SkillToggleError> {
     let current_enabled = skill.get("enabled").map(py_truthy).unwrap_or(true);
     let next_enabled = requested_enabled.unwrap_or(!current_enabled);
@@ -1202,13 +1253,14 @@ fn toggle_skill_record(
     if rendered_text != text {
         write_text_atomic(filepath, &rendered_text).map_err(SkillToggleError::Io)?;
     }
-    let SkillReadOutcome::Ok(mut updated) = read_skill_package_record(
+    let SkillReadOutcome::Ok(mut updated) = read_skill_package_record_with_metadata(
         data_dir,
         filepath,
         scope,
         Path::new(pkg_dir_str),
         skill.get("id").and_then(Value::as_str).ok_or(SkillToggleError::Unavailable)?,
         owner_user_id,
+        metadata,
     ) else {
         return Err(SkillToggleError::Unavailable);
     };
@@ -1810,7 +1862,13 @@ async fn handle_toggle(
         let Some(skill) = found else {
             return Outcome::NotFound;
         };
-        match toggle_skill_record(&data_dir, &skill, owner_user_id, requested_enabled) {
+        match toggle_skill_record(
+            &data_dir,
+            &skill,
+            owner_user_id,
+            requested_enabled,
+            SkillMetadataRead::Standard,
+        ) {
             Ok(updated) => Outcome::Ok(updated),
             Err(_) => Outcome::Fallback,
         }

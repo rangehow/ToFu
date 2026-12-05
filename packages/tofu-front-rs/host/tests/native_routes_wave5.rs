@@ -2290,6 +2290,82 @@ async fn memory_toggle_persists_only_the_enabled_field_of_visible_skill_packages
 }
 
 #[tokio::test]
+async fn memory_toggle_preserves_nested_skill_metadata_and_openai_sidecars() {
+    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let project = data_dir.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("project_path", project.to_str().unwrap())
+        .finish();
+    let cases = [
+        (
+            "nested-demo",
+            concat!(
+                "---\nname: Nested demo\n",
+                "allow_implicit_invocation: false\n",
+                "metadata:\n  openclaw:\n    always: true\n",
+                "  unknown:\n    owner_note: preserve this\n",
+                "---\nParagraph stays intact.\n",
+            ),
+            None,
+        ),
+        (
+            "policy-demo",
+            "---\nname: Sidecar demo\n---\nBody stays intact.\n",
+            Some(concat!(
+                "policy:\n  allow_implicit_invocation: false\n",
+                "unknown:\n  nested:\n    untouched: true\n",
+            )),
+        ),
+    ];
+    let mut replies = Vec::new();
+    for (id, skill, sidecar) in cases {
+        let package = data_dir.join("skills/users/1").join(id);
+        let agents = package.join("agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let instruction = package.join("SKILL.md");
+        let policy = agents.join("openai.yaml");
+        std::fs::write(&instruction, skill).unwrap();
+        if let Some(text) = sidecar {
+            std::fs::write(&policy, text).unwrap();
+        }
+        let route = format!("/api/v4/memory/{id}/toggle?{query}");
+        replies.push((
+            send(server.addr, "POST", &route, &[AUTH1]).await,
+            id,
+            instruction,
+            skill,
+            policy,
+            sidecar,
+        ));
+    }
+    assert!(
+        replies.iter().all(|(reply, ..)| reply.status == 200),
+        "{:?}",
+        replies
+            .iter()
+            .map(|(reply, id, ..)| (id, reply.status, reply.text()))
+            .collect::<Vec<_>>()
+    );
+    for (reply, id, instruction, skill, policy, sidecar) in replies {
+        let response = reply.json();
+        assert_eq!(response["data"]["id"], id);
+        assert_eq!(response["data"]["enabled"], false);
+        assert_eq!(response["data"]["allow_implicit_invocation"], false);
+        assert_eq!(response["data"]["always"], id == "nested-demo");
+        let expected = skill.replacen("\n---\n", "\nenabled: false\n---\n", 1);
+        let persisted = std::fs::read_to_string(instruction).unwrap();
+        assert_eq!(persisted, expected);
+        let (cold_metadata, _) = tofu_memory::frontmatter::parse_frontmatter(&persisted);
+        assert_eq!(cold_metadata["enabled"], false);
+        if let Some(text) = sidecar {
+            assert_eq!(std::fs::read(policy).unwrap(), text.as_bytes());
+        }
+    }
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn wave5_memory_writes_and_user_context_profile_owner_memory() {
     let store = Wave5MockStore::new();
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;

@@ -1751,30 +1751,37 @@ phantom Stop. A first fix refused such roots early with `git init`/`git commit`
 instructions; the owner rejected that, because the people using these folders
 never run Git (decision 2026-10-25).
 
-Decision: Tofu prepares the folder itself. `workspace_delivery.isolated_workspace_refusal`
-first calls `managed_repository.prepare_managed_repository`, then checks the one
-root contract: the accepted project path resolves to the real top level of a primary
-local checkout with at least one commit. Preparation turns a plain folder, or an
-unborn repository with an empty index, into a Tofu-managed repository: one
-baseline commit by `Tofu Integration` with a matching index (the folder reads
-clean), `tofu.managedRepository=true`, and a create-only default `AGENTS.md`
-when the folder has no root guide (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`,
-`COPILOT.md`). User files are never modified, moved or deleted. The repository
-is assembled in a `.tofu_git_init_*` directory and appears as `.git` only when
-complete; a crashed attempt is discarded by the next one; preparation that may
-create or refresh a managed repository holds the per-root
-`integration_control._repo_lock`. A primary repository with its own committed
-history is read-only: recognition and `user_repository` return never take that
-mutating-admission lock, so dispatch does not queue behind unrelated snapshots
-or publication. A managed repository's refresh still revalidates under the lock.
-Its whole-tree Git (`ls-files`,
+The Rust file-grant worker calls `tofu_project::git_lanes_engine::prepare_managed_folder`
+before creating its writer. It requires the real root of a primary local
+checkout. A plain folder or an unborn repository with an empty index gets a
+baseline commit by `Tofu Integration`, a matching index, and the managed
+repository settings. Tofu creates `AGENTS.md` exclusively when the folder has
+no existing root guide (`CLAUDE.md`, `.cursorrules`, `AGENTS.md`, `COPILOT.md`).
+It preserves user files. For a plain folder it builds Git metadata in a private
+staging directory and exclusively installs `.git`.
+
+For an unborn repository, Tofu keeps the existing Git directory, branch, object
+format, user configuration and ignore rules. The native publication journal
+records the exact preimages of the configuration, excludes, manifest and index.
+It installs the matching index before comparing and creating the missing
+branch ref. A retry or `tofu-project-cli recover-landing` resumes that record,
+including after the index is installed. Treating the directory as a fresh
+repository would discard the existing Git metadata. An existing stage or a
+concurrent Git writer produces a refusal without replacing their bytes.
+Creation and refresh take a per-root lease and revalidate the store's accepted
+work immediately before publication. Recognition of a primary user repository
+with committed history leaves its files and Git state alone.
+
+The previous implementation used whole-tree Git (`ls-files`,
 `add -A`, `read-tree`, `write-tree`, `check-ignore`) has no total deadline: like
 the integration snapshot it runs under the shared `GIT_STALL_SECONDS` window
 ([project integration](modules/project_integration.md)), so a large folder takes
 as long as its volume needs and only a Git tree that stopped executing for a whole
 window fails the preparation as a typed `volume_stalled` refusal. The caller
 observes each advance as its liveness (above) and its Stop ends the preparation; a
-failed or stopped preparation leaves the folder as it was. The content policy
+failed or stopped preparation leaves the folder as it was. Native discovery
+still needs the per-volume progress and restart behavior described below.
+The content policy
 lives in `.git/tofu-managed.json` and a managed section of `.git/info/exclude`,
 which linked worktrees share:
 

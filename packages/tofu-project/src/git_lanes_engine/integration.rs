@@ -42,6 +42,15 @@ pub fn integration_project_root(path: &Path) -> ProjectResult<PathBuf> {
     project_identity(path).map(|(root, _)| root)
 }
 
+/// Let Git retire stale administrative entries without touching any checkout.
+pub fn prune_integration_worktrees(path: &Path) -> ProjectResult<()> {
+    let root = integration_project_root(path)?;
+    lanes_git(
+        &root, &["worktree", "prune", "--expire=now"], &HashMap::new(), &[], "", None, true,
+    )?;
+    Ok(())
+}
+
 pub struct IntegrationWriter {
     pub project: PathBuf,
     pub checkout: PathBuf,

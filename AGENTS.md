@@ -8,6 +8,12 @@
 > Use `tofu-land preview-landing --branch <branch>` to diagnose blockers.
 > Use `tofu-project-cli land <branch> --into <checkout>` for native publication
 > and `tofu-project-cli recover-landing` to resume an interrupted publication.
+> A task that must land is complete when its verified source commit is in the
+> destination branch. Confirm with `git merge-base --is-ancestor <source> <target>`.
+> Keep ownership while a submission is pending. Follow the [native landing
+> workflow](docs/modules/project_integration.md#landing-worktree-branches) to
+> resolve conflicts and retry. Report a concrete blocker if publication requires
+> owner action.
 
 # Repository guidance
 
@@ -86,11 +92,9 @@ verification.
   A `[Concurrent change]` notice means another conversation's unlanded work
   or a landing touches your files: read their change (the notice prints the
   command) and merge the current branch before verifying. A task is not
-  complete until its landing is accepted by the shared checkout: merged into
-  the current branch, or durably queued (`lane.py list` / `lane.py queue`
-  shows `landed`, `queued` or `blocked`). The merge commit's first parent is the pre-integration backup; the
-  tool prints it, so record that SHA in the final answer instead of creating
-  `backup/*` branches.
+  complete once its verified source commit is in the destination branch.
+  A queued or blocked submission still needs follow-through. Record the merge
+  commit's first parent as the pre-integration backup in the final answer.
 - Start unfamiliar work with one bounded discovery batch over the owning
   modules, contracts, tests, and current changes: use `rg`/`rg --files` and
   targeted ranges instead of repeatedly reading one file at a time. Do not

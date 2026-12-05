@@ -22,6 +22,8 @@ use std::process::{Child, Command, Stdio};
 
 #[path = "support/project_integration_status.rs"]
 mod project_integration_status;
+#[path = "support/project_checker.rs"]
+mod project_checker;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Barrier, Mutex};
 use std::thread::{self, JoinHandle};

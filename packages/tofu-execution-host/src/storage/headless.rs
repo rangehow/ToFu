@@ -71,7 +71,7 @@ impl NativeEnginePortsFactory {
                 .ok_or_else(|| HostError::LaunchFailed {
                     detail: "Headless model routing requires configured storage.".into(),
                 })?;
-        let config = config_dir(&self.config.data_root);
+        let config = self.model_routing_config_dir();
         let oauth = OAuthTokenManager::new(
             Arc::new(Arc::clone(client)),
             Arc::new(RustlsOAuthRefreshTransport {

@@ -42,6 +42,11 @@ criterion generations, with request-local deduplication; they do not reread
 unchanged artifact bodies. A timeout or failed source query is not evidence of
 withdrawal or success. No missing source silently deletes durable facts.
 
+HTTP reads and resident tools use the same requirement evidence reader. It
+loads the owned artifact lineage or ordinary Turn, checks any retained original
+Attempt binding, and projects the exact criterion generation from its
+requirements record. Acquisitions keep one result per distinct target.
+
 Criterion sources default to artifact ownership. Optional `targetKind: "turn"`
 selects an ordinary main-lane assistant Turn in the same owned conversation;
 `id` then identifies that Turn and `criterionId` its requirement. The common

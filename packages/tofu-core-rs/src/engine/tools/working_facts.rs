@@ -418,13 +418,22 @@ impl Acquisition<'_, '_> {
         }
         let mut result = Evidence::default();
         let mut artifacts = BTreeMap::new();
+        let mut criteria = BTreeMap::new();
         // Content is acquired once per artifact and only for a new proposal quote.
         for (source, admit_quote) in selection.values().copied() {
-            if let Some((Target::Artifact, id)) = source_key(source) {
-                artifacts
-                    .entry(id)
-                    .and_modify(|include| *include |= admit_quote)
-                    .or_insert(admit_quote);
+            match source_key(source) {
+                Some((Target::Artifact, id)) => {
+                    artifacts
+                        .entry(id)
+                        .and_modify(|include| *include |= admit_quote)
+                        .or_insert(admit_quote);
+                }
+                Some(key @ (Target::ArtifactCriterion | Target::TurnCriterion, _))
+                    if !criteria.contains_key(&key) =>
+                {
+                    criteria.insert(key, self.criteria(key.0, key.1)?);
+                }
+                _ => {}
             }
         }
         let artifacts = artifacts
@@ -467,6 +476,33 @@ impl Acquisition<'_, '_> {
                         quote: sealed,
                     }
                 }
+                Some("criterion") => {
+                    match source_key(source)
+                        .and_then(|key| criteria.get(&key))
+                        .and_then(Option::as_ref)
+                    {
+                        Some(rows) => {
+                            match source["criterionId"].as_str().and_then(|id| rows.get(id)) {
+                                Some(criterion) => Binding {
+                                    state: if criterion["digest"] == source["version"] {
+                                        OBSERVED
+                                    } else {
+                                        CHANGED
+                                    },
+                                    quote: proposed && criterion["text"] == source["quote"],
+                                },
+                                None => Binding {
+                                    state: ("stale", "criterion_removed"),
+                                    quote: false,
+                                },
+                            }
+                        }
+                        None => Binding {
+                            state: UNAVAILABLE,
+                            quote: false,
+                        },
+                    }
+                }
                 Some("artifact") => {
                     let artifact = source["id"]
                         .as_str()
@@ -496,6 +532,72 @@ impl Acquisition<'_, '_> {
         }
         self.check()?;
         Ok(result)
+    }
+
+    fn criteria(&self, target: Target, id: &str) -> Result<Option<BTreeMap<String, Value>>, Fault> {
+        use tofu_contracts::acceptance_records::{self as review, RequirementReadError};
+        let conversation = self.ctx.conversation_id;
+        let target = match target {
+            Target::TurnCriterion => review::Target::Turn {
+                conversation,
+                turn: id,
+            },
+            Target::ArtifactCriterion => review::Target::Artifact(id),
+            Target::Artifact => return Ok(None),
+        };
+        let view = review::read_requirements(
+            self.ctx.owner_user_id,
+            self.task.tenant.as_deref(),
+            conversation,
+            target,
+            |operation, payload| {
+                self.check()?;
+                match self.ctx.client.query_with_wait(
+                    operation,
+                    Some(&payload),
+                    Some(self.remaining()),
+                    None,
+                    false,
+                ) {
+                    Ok(row) => Ok(row),
+                    Err(error)
+                        if matches!(
+                            error.code.as_str(),
+                            "database_not_found" | "database_forbidden"
+                        ) =>
+                    {
+                        Err(fault(
+                            "source_unavailable",
+                            "The requirement source is unavailable",
+                        ))
+                    }
+                    Err(_) => Err(fault(
+                        "working_facts_unavailable",
+                        "A requirement source could not be acquired",
+                    )),
+                }
+            },
+            digest,
+        );
+        match view {
+            Ok(mut view) => {
+                let rows = view["criteria"]
+                    .take()
+                    .as_array_mut()
+                    .map(std::mem::take)
+                    .unwrap_or_default();
+                Ok(Some(
+                    rows.into_iter()
+                        .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row)))
+                        .collect(),
+                ))
+            }
+            Err(
+                RequirementReadError::Unavailable
+                | RequirementReadError::Storage(("source_unavailable", _)),
+            ) => Ok(None),
+            Err(RequirementReadError::Storage(error)) => Err(error),
+        }
     }
 
     fn artifact(&self, id: &str, include_content: bool) -> Result<Option<Value>, Fault> {

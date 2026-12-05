@@ -2,10 +2,16 @@
 //! The command registry and durable receipt queue remain the read authorities.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex, Weak};
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use crate::engine::resident::BackgroundCommandScope;
+use serde_json::Value;
+use tofu_storage_client::{Cancellation, StorageV2Client};
+
+use crate::engine::cancel::{CancelGuard, CancelToken};
+use crate::engine::resident::{now_unix_ms, BackgroundCommandScope};
 
 #[derive(Default)]
 pub(in crate::engine) struct BackgroundPollEvents {
@@ -107,6 +113,79 @@ impl BackgroundPollSubscription {
 
     pub(super) fn take_changed(&self) -> BTreeSet<String> {
         std::mem::take(&mut *self.listener.changed.lock().unwrap_or_else(|error| error.into_inner()))
+    }
+}
+
+/// Bridges committed changes of one owned run into the local Poll wake slot.
+/// Poll rereads the authoritative roster after a notification or cursor gap.
+pub(super) struct DurableSwarmWatch {
+    token: Arc<Cancellation>,
+    _cancel_guard: CancelGuard,
+    worker: Option<JoinHandle<()>>,
+    failed: Arc<AtomicBool>,
+}
+
+impl DurableSwarmWatch {
+    pub(super) fn attach(
+        storage: Arc<StorageV2Client>, conversation: &str, run: &str,
+        deadline: Instant, cancel: &CancelToken, waiter: &BackgroundPollSubscription,
+    ) -> Option<Self> {
+        let token = Arc::new(Cancellation::new());
+        let cancel_token = Arc::clone(&token);
+        let cancel_guard = cancel.on_cancel(move || cancel_token.cancel());
+        let observe = move |token: &Cancellation, storage: &StorageV2Client,
+                            conversation: &str, run: &str, cursor: Value, budget: u64| {
+            let remaining = deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+            storage.swarm_result_watch(conversation, run, cursor,
+                now_unix_ms().saturating_add(remaining.min(budget)), token)
+        };
+        let first = observe(&token, &storage, conversation, run, Value::Null,
+            crate::engine::serve::ACTION_WAIT_MS).ok()?;
+        let (conversation, run) = (conversation.to_owned(), run.to_owned());
+        let failed = Arc::new(AtomicBool::new(false));
+        let watch_failed = Arc::clone(&failed);
+        let watch_token = Arc::clone(&token);
+        let wake = waiter.listener.wake.clone();
+        let worker = std::thread::Builder::new().name("tofu-swarm-poll-watch".into()).spawn(move || {
+            let mut cursor = first["cursor"].clone();
+            while !watch_token.is_cancelled() && Instant::now() < deadline {
+                let started_at = Instant::now();
+                let request_budget = deadline.saturating_duration_since(started_at)
+                    .min(Duration::from_millis(crate::engine::serve::HORIZON_REANCHOR_MS));
+                match observe(
+                    &watch_token, &storage, &conversation, &run, cursor.clone(),
+                    request_budget.as_millis() as u64,
+                ) {
+                    Ok(reply) => {
+                        cursor = reply["cursor"].clone();
+                        if reply["results"].as_array().is_none_or(|results| !results.is_empty()) {
+                            let _ = wake.try_send(());
+                        }
+                    }
+                    Err(error) if error.code == "database_timeout"
+                        && started_at.elapsed() >= request_budget => {}
+                    Err(_) => {
+                        if !watch_token.is_cancelled() {
+                            watch_failed.store(true, Ordering::Release);
+                            let _ = wake.try_send(());
+                        }
+                        break;
+                    }
+                }
+            }
+        }).ok()?;
+        Some(Self { token, _cancel_guard: cancel_guard, worker: Some(worker), failed })
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for DurableSwarmWatch {
+    fn drop(&mut self) {
+        self.token.cancel();
+        let _ = self.worker.take().expect("admitted Swarm watch").join();
     }
 }
 

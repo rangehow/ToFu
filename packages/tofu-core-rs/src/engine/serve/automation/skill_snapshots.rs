@@ -2,6 +2,7 @@
 use super::*;
 use serde::{Deserialize, Serialize};
 use tofu_business_domains::automations::transitions_and_approval::validate_approved_dispatch_op;
+use tofu_contracts::automation_agent::{activated_skill_output, AttemptBinding};
 use tofu_knowledge_studio::skills::automation_artifacts::{
     FrozenSkillArtifact, SkillArtifactStore,
 };
@@ -103,12 +104,56 @@ fn find_revisions(
                 .then_some(output)
         })
         .ok_or("The requested skill snapshot is unavailable in this run")?;
+    revisions_from_output(owner, tenant, snapshot, output)
+}
+
+fn revisions_from_output(
+    owner: u64,
+    tenant: &str,
+    snapshot: &str,
+    output: &Value,
+) -> Result<Vec<Revision>, String> {
     let revisions = serde_json::from_value::<Vec<Revision>>(output["revisions"].clone())
         .map_err(|_| "The stored skill snapshot is malformed")?;
     if revisions.is_empty() || identity(owner, tenant, &revisions) != snapshot {
         return Err("The stored skill snapshot content no longer matches its identity".into());
     }
     Ok(revisions)
+}
+
+pub(super) fn agent_material(
+    ctx: &ServeContext,
+    run: &Value,
+    tenant: &str,
+    binding: &AttemptBinding,
+    snapshot: &str,
+    tokens: u64,
+) -> Result<String, String> {
+    let output = activated_skill_output(run, &binding.step_id, snapshot)
+        .ok_or("The Agent requires a completed skill activation in its dependency chain")?;
+    let owner = ctx.owner_user_id;
+    let revisions = revisions_from_output(owner, tenant, snapshot, output)?;
+    let store = open_artifacts(&ctx.data_root)?;
+    let mut input = String::from(
+        "Use the owner-approved skill material below for the automation objective. +         Each package lists sealed text files and identifies any binary members by digest.\n",
+    );
+    for (revision, artifact) in revisions
+        .iter()
+        .zip(verify_packages(&store, owner, tenant, &revisions)?)
+    {
+        let materials = artifact
+            .model_material()
+            .map_err(|_| "The frozen skill material no longer matches its seal")?;
+        let package =
+            json!({"skillId":revision.skill_id,"digest":revision.digest,"files":materials});
+        input.push_str(&package.to_string());
+        input.push('\n');
+        // The resident Agent charges every input byte conservatively before transport.
+        if input.len() as u64 >= tokens {
+            return Err("The activated skill material exceeds the Agent token allowance".into());
+        }
+    }
+    Ok(input)
 }
 
 pub(super) fn verify_packages(

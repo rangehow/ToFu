@@ -112,7 +112,13 @@ pub(super) fn archive_native_agent(
         "agentId":agent_id,"role":agent["role"],"objective":agent["objective"],
         "status":agent["status"],"result":archive_result(&agent["result"], agent["rounds_used"].as_u64().unwrap_or(0)),
     });
-    record_put(database, tx, RUN_RESULT_NAMESPACE, &run_result_key(owner, run, agent_id), &value, 0, now_ms)
+    record_put(database, tx, RUN_RESULT_NAMESPACE, &run_result_key(owner, run, agent_id), &value, 0, now_ms)?;
+    if let Some(scope) = identity["conversation_id"].as_str()
+        .and_then(|conversation| crate::swarm_result_watch::Scope::new(owner, conversation, run))
+    {
+        tx.note_swarm_result(scope);
+    }
+    Ok(())
 }
 
 /// Exact archive evidence used only inside a fenced dependency transition.

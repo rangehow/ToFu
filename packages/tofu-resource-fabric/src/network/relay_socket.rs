@@ -1,6 +1,7 @@
 //! Framing for the private Home resource connection.
 
-use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, MAX_REPLY_BYTES};
+use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, PublicWebRead, MAX_REPLY_BYTES};
+use crate::changes::PublicWebReview;
 use crate::placement_advice::AdviceRequest;
 use crate::workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
@@ -171,19 +172,26 @@ pub fn connect(data_dir: &Path, timeout: Duration) -> io::Result<UnixStream> {
 }
 
 pub fn request(
-    mut stream: UnixStream,
+    stream: UnixStream,
     owner: u64,
     page: &PublicPage,
 ) -> io::Result<Option<PublicPageReply>> {
+    request_with_review(stream, owner, page).map(PublicWebRead::response)
+}
+
+pub const PUBLIC_STREAM_REVIEW_STATUS: u8 = 2;
+
+pub fn request_with_review(
+    mut stream: UnixStream,
+    owner: u64,
+    page: &PublicPage,
+) -> io::Result<PublicWebRead<PublicPageReply>> {
     send(&mut stream, owner, page.target().as_bytes())?;
-    let mut reply = Vec::new();
-    stream
-        .take(MAX_REPLY_BYTES as u64 + 1)
-        .read_to_end(&mut reply)?;
-    if reply.len() > MAX_REPLY_BYTES {
-        return Err(io::ErrorKind::InvalidData.into());
+    let reply = read_web_reply(stream)?;
+    if let PublicWebRead::ApprovalRequired { review } = &reply {
+        validate_web_review(review, page)?;
     }
-    serde_json::from_slice(&reply).map_err(io::Error::other)
+    Ok(reply)
 }
 
 /// Request complete page bytes. A frame of length zero is written only after
@@ -193,7 +201,15 @@ pub fn request_public_stream(
     owner: u64,
     page: &PublicPage,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
-    request_web_stream(stream, owner, page.target())
+    request_public_stream_with_review(stream, owner, page).map(PublicWebRead::response)
+}
+
+pub fn request_public_stream_with_review(
+    stream: UnixStream,
+    owner: u64,
+    page: &PublicPage,
+) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream)>> {
+    request_web_stream(stream, owner, page.target(), Some(page))
 }
 
 pub fn request_http_service(
@@ -202,21 +218,22 @@ pub fn request_http_service(
     id: &crate::ServiceId,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
     let address = super::http_service::address(id);
-    request_web_stream(stream, owner, &address)
+    request_web_stream(stream, owner, &address, None).map(PublicWebRead::response)
 }
 
 fn request_web_stream(
     mut stream: UnixStream,
     owner: u64,
     target: &str,
-) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
+    page: Option<&PublicPage>,
+) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream)>> {
     let mut request = vec![PUBLIC_STREAM_FRAME];
     request.extend_from_slice(target.as_bytes());
     send(&mut stream, owner, &request)?;
     let mut status = [0];
     stream.read_exact(&mut status)?;
     match status[0] {
-        0 => Ok(None),
+        0 => Ok(PublicWebRead::Unavailable),
         1 => {
             let mut body = PublicStream {
                 stream,
@@ -224,10 +241,32 @@ fn request_web_stream(
                 finished: false,
             };
             let head = PublicPageHead::read(&mut body)?;
-            Ok(Some((head, body)))
+            Ok(PublicWebRead::Response((head, body)))
+        }
+        PUBLIC_STREAM_REVIEW_STATUS => {
+            let page = page.ok_or(io::ErrorKind::InvalidData)?;
+            let review = read_web_reply(stream)?;
+            validate_web_review(&review, page)?;
+            Ok(PublicWebRead::ApprovalRequired { review })
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
+}
+
+fn read_web_reply<T: serde::de::DeserializeOwned>(stream: UnixStream) -> io::Result<T> {
+    let mut reply = Vec::new();
+    stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut reply)?;
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&reply).map_err(io::Error::other)
+}
+
+fn validate_web_review(review: &PublicWebReview, page: &PublicPage) -> io::Result<()> {
+    if !review.for_home() || review.target() != page.target() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 pub struct PublicStream {

@@ -2584,6 +2584,17 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    let automation_skill_material = match automation_budget {
+        Some(budget) => match automation::load_skill_material(ctx, &job, &attempt["config"], budget) {
+            Ok(material) => material,
+            Err(detail) => {
+                eprintln!("tofu-engine serve: automation skill input refused for {attempt_id}: {detail}");
+                settle_pending("automation_agent_skill_input_invalid");
+                return;
+            }
+        },
+        None => None,
+    };
     // A legacy grant cannot enter the generic Turn runner.
     if attempt["config"]
         .as_object()
@@ -3392,7 +3403,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 };
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
-                    Ok(messages) => {
+                    Ok(mut messages) => {
+                        if let Some(material) = automation_skill_material {
+                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            messages.insert(end, material);
+                        }
                         let projection = Arc::new(LiveProjection::new(
                             base_revision,
                             1,
@@ -3655,16 +3670,34 @@ fn settle_checkpoint_refusal(
     }
 }
 
-fn propagate_cancel_hints(client: &StorageV2Client, registry: &ActiveTurnRegistry, reply: &Value) {
-    let Some(tasks) = reply.get("cancelTasks").and_then(Value::as_array) else {
-        return;
+fn propagate_cancel_hints(
+    client: &StorageV2Client, registry: &ActiveTurnRegistry, worker_id: &str, reply: &Value,
+) {
+    let Some(hints) = reply.get("cancelTasks") else { return };
+    let tasks = match hints {
+        Value::Array(tasks) if tasks.is_empty() => return,
+        Value::Array(tasks) => Some(tasks),
+        Value::Null => None,
+        _ => return,
     };
-    for task_id in tasks.iter().filter_map(Value::as_str) {
-        if !task_id.is_empty() {
+    let owner = client.owner_id();
+    for turn in registry.list_owned(owner) {
+        let Some(task_id) = turn["id"].as_str() else { continue };
+        if turn["aborted"] == true || tasks.is_some_and(|tasks| {
+            !tasks.iter().any(|task| task.as_str() == Some(task_id))
+        }) {
+            continue;
+        }
+        // A missed notification invalidates the cache, and every hint must
+        // still agree with the owned durable job before it stops local work.
+        let query = json!({"task_id":task_id,"user_id":owner});
+        if client.query("worker_job.get", query.as_object(), None, None).is_ok_and(|job| {
+            job["taskId"] == task_id && job["claimOwner"] == worker_id
+                && job["status"] == "running" && worker_cancellation_requested(&job)
+        }) {
             let _ = registry.cancel_task(task_id, "attempt_stopped_by_user");
         }
     }
-    let _ = client;
 }
 
 /// Coordinates waking an in-flight `worker_watch` call without permanently
@@ -4237,7 +4270,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                         if let Some(cursor) = reply.get("cursor") {
                             watch_cursor = cursor.clone();
                         }
-                        propagate_cancel_hints(&authority.client, &registry, &reply);
+                        propagate_cancel_hints(&authority.client, &registry, &worker_id, &reply);
                     }
                     Err(err) => {
                         if shutdown.load(Ordering::SeqCst) {

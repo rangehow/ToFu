@@ -412,6 +412,32 @@ pub struct PublicPageReply {
     pub truncated: bool,
 }
 
+/// The private Home read result. Remote nodes return only page or stream
+/// receipts and cannot supply an approval request.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum PublicWebRead<T> {
+    Response(T),
+    ApprovalRequired { review: crate::changes::PublicWebReview },
+    Unavailable,
+}
+
+impl<T> PublicWebRead<T> {
+    #[cfg(target_os = "linux")]
+    pub(super) fn response(self) -> Option<T> {
+        match self {
+            Self::Response(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+impl<T> From<Option<T>> for PublicWebRead<T> {
+    fn from(value: Option<T>) -> Self {
+        value.map(Self::Response).unwrap_or(Self::Unavailable)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

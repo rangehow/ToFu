@@ -101,6 +101,13 @@ requires the lease to belong to the selected owner. Temporary archive, unpacked
 package and CLI files are removed at the end of the transfer. A later worker
 reclaims a dead worker's scratch after checking for live process references.
 
+An Agent can select an exact snapshot from a completed activation in its frozen
+dependency chain. Both storage authorities check that dependency when admitting
+the Agent Attempt. The execution host rechecks the scoped run and complete
+package seals before model entry. UTF-8 package members enter the metered model
+context alongside the objective. Binary members are identified by size and digest,
+and the package grants no tool or script execution capability.
+
 `make test-skill-runtime` exercises the private Node subprocess and both selected
 storage authorities using local provider fixtures. The native MCP tests cover
 route admission, private staging and exact archive publication.

@@ -1,7 +1,7 @@
 //! Private identity of an automation's staged conversation Attempt.
 //! Storage verifies the current run and worker claim before binding a job.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -82,6 +82,8 @@ pub struct AttemptBinding {
     pub effect_key: String,
     pub conversation_id: String,
     pub objective_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_snapshot_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -123,6 +125,7 @@ impl AttemptBinding {
         let action = ConversationAction::from_step(run, step_id)?;
         let arguments = &run["steps"][step_id]["arguments"];
         let objective = action.objective(arguments)?;
+        let skill_snapshot_id = arguments["skillSnapshotId"].as_str().map(str::to_owned);
         let conversation_id = if action.creates_conversation(arguments) {
             new_conversation_id(run_key, effect_key, &digest)
         } else if arguments["conversationPolicy"] == "reuse" {
@@ -142,6 +145,7 @@ impl AttemptBinding {
             effect_key: effect_key.into(),
             conversation_id,
             objective_digest: digest(objective.as_bytes()),
+            skill_snapshot_id,
         })
     }
 
@@ -187,6 +191,9 @@ impl AttemptBinding {
                 Some("dispatching" | "waiting_agent" | "reconciliation_required")
             )
             && Self::from_step(&self.run_key, run, &self.step_id, digest).as_ref() == Some(self)
+            && self.skill_snapshot_id.as_ref().is_none_or(|snapshot| {
+                activated_skill_output(run, &self.step_id, snapshot).is_some()
+            })
             && (state["output"].is_null()
                 || state["output"]["conversationId"] == self.conversation_id)
             && run["principal"]["scopes"]
@@ -194,6 +201,45 @@ impl AttemptBinding {
                 .is_some_and(|scopes| scopes.iter().any(|scope| scope == "conversation.execute"))
             && child_principal(run, owner, tenant).as_ref() == Some(principal)
     }
+}
+
+/// Resolve only an activation in the frozen dependency chain of this Agent.
+pub fn activated_skill_output<'a>(
+    run: &'a Value,
+    step_id: &str,
+    snapshot: &str,
+) -> Option<&'a Value> {
+    let steps = run["snapshot"]["steps"].as_array()?;
+    let step = |id: &str| steps.iter().find(|step| step["id"] == id);
+    let parents = |step: &'a Value| {
+        step["after"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+    };
+    let mut pending: Vec<_> = parents(step(step_id)?).collect();
+    let mut visited = HashSet::new();
+    while let Some(id) = pending.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(step) = step(id) else {
+            continue;
+        };
+        let state = &run["steps"][id];
+        let output = &state["output"];
+        if step["action"] == "skills.activate"
+            && state["status"] == "succeeded"
+            && state["arguments"]["snapshotId"] == snapshot
+            && output["snapshotId"] == snapshot
+            && output["activated"] == true
+        {
+            return Some(output);
+        }
+        pending.extend(parents(step));
+    }
+    None
 }
 
 pub fn new_conversation_id(
@@ -266,6 +312,27 @@ mod tests {
         let mut changed = run.clone();
         changed["steps"]["ask"]["arguments"]["conversationId"] = json!("other");
         assert!(!binding.authorizes(&changed, &principal, 24_999, &claim, digest));
+        let mut skilled = run.clone();
+        skilled["snapshot"]["steps"] = json!([
+            {"id":"activate","action":"skills.activate","after":[]},
+            {"id":"intermediate","action":"condition.value","after":["activate"]},
+            {"id":"ask","action":"agent.run","after":["intermediate"]},
+        ]);
+        skilled["steps"]["ask"]["arguments"]["skillSnapshotId"] = json!("skills:owned");
+        skilled["steps"]["activate"] = json!({
+            "status":"succeeded","arguments":{"snapshotId":"skills:owned"},
+            "output":{"snapshotId":"skills:owned","activated":true},
+        });
+        let skilled_binding =
+            AttemptBinding::from_step("owned-run-key", &skilled, "ask", digest).unwrap();
+        assert_eq!(
+            skilled_binding.skill_snapshot_id.as_deref(),
+            Some("skills:owned")
+        );
+        assert!(skilled_binding.authorizes(&skilled, &principal, 24_999, &claim, digest));
+        assert!(!binding.authorizes(&skilled, &principal, 24_999, &claim, digest));
+        skilled["snapshot"]["steps"][1]["after"] = json!([]);
+        assert!(!skilled_binding.authorizes(&skilled, &principal, 24_999, &claim, digest));
         changed = run.clone();
         changed["cancelCommand"] = json!({"id":"stopped"});
         assert!(!binding.authorizes(&changed, &principal, 24_999, &claim, digest));

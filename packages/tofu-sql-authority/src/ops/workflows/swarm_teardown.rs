@@ -566,6 +566,11 @@ pub(super) fn put_native_worker_archive(
         "user_id":owner,"value":value,"expected_version":0,"now_ms":now_ms,
     });
     put_archive_owned(session, request.as_object().expect("Swarm archive request object"))?;
+    if let Some(scope) = identity["conversation_id"].as_str().and_then(|conversation| {
+        tofu_contracts::swarm_result_watch::Scope::new(owner as u64, conversation, run)
+    }) {
+        session.hint_swarm_result(scope);
+    }
     Ok(())
 }
 

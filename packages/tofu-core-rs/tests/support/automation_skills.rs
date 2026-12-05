@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[test]
 #[ignore = "requires Node for the installed metadata fixture"]
-fn skill_inventory_establishes_a_baseline_and_activates_changed_bytes_on_both_stores() {
+fn skill_inventory_activates_and_supplies_exact_agent_material_on_both_stores() {
     for sqlite in [true, false] {
         exercise(sqlite);
     }
@@ -12,6 +12,7 @@ fn skill_inventory_establishes_a_baseline_and_activates_changed_bytes_on_both_st
 
 fn exercise(sqlite: bool) {
     const TOKEN: &str = "tofu_live_native_skill_inventory_fixture";
+    const OBJECTIVE: &str = "Use the approved skill reference";
     const DEFINITION: &str = "/api/v4/automations/definitions/native-skill-inventory";
     const RUNS: &str = "/api/v4/automations/definitions/native-skill-inventory/runs";
     let root = unique_test_dir("native-automation-skills");
@@ -26,7 +27,7 @@ fn exercise(sqlite: bool) {
     };
     let credential = json!({
         "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"inventory-owner","name":"Inventory fixture",
-        "prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read","skills:install"],
+        "prefix":"tofu_live_","scopes":["automations:read","automations:manage","automations:execute","skills:read","skills:install","conversation.execute"],
         "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64/1000.0,
         "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)),
     });
@@ -53,6 +54,28 @@ fn exercise(sqlite: bool) {
     let bin = root.join("bin");
     for directory in [&cfg, &bin] {
         fs::create_dir_all(directory).unwrap();
+    }
+    fs::write(
+        cfg.join("server_config.json"),
+        br#"{"model_defaults":{"default_model":"gpt-4.1"}}"#,
+    )
+    .unwrap();
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let requests = Arc::clone(&observed);
+    let provider = MockHttpServer::start(move |mut socket| {
+        requests
+            .lock()
+            .unwrap()
+            .push(read_http_post_json(&mut socket));
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text("Confirmed the approved reference")).unwrap();
+        sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":140,\"completion_tokens\":5,\"total_tokens\":145}}\n\n").unwrap();
+        sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let provider_url = provider.base_url();
+    if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &cfg, &provider_url);
     }
     let repack = |reference: &str| {
         use tofu_research::zip_util::{build_deterministic_zip, ZipEntryOut};
@@ -121,15 +144,29 @@ for await (const line of createInterface({input:process.stdin})) {
                 {"id":"activate","action":"skills.activate","after":["check"],
                     "when":{"source":{"from":"steps/check","pointer":"/changed"},"operator":"eq","value":true},
                     "arguments":{"snapshotId":{"$source":{"from":"steps/check","pointer":"/snapshotId"}}}},
-            ],"policy":{"maxRuntimeSeconds":120,"maxModelTokens":0,"overlap":"serialize","permissionMode":"auto","maxStepAttempts":1},
+                {"id":"agent","action":"agent.run","after":["activate"],
+                    "when":{"source":{"from":"steps/check","pointer":"/changed"},"operator":"eq","value":true},
+                    "arguments":{"objective":OBJECTIVE,"conversationPolicy":"new",
+                        "skillSnapshotId":{"$source":{"from":"steps/activate","pointer":"/snapshotId"}}}},
+            ],"policy":{"maxRuntimeSeconds":120,"maxModelTokens":2048,"overlap":"serialize","permissionMode":"auto","maxStepAttempts":1},
         }
     })), 200);
     let stderr_path = root.join("resident.stderr");
     let parent_path = std::env::var_os("PATH").unwrap();
     let path =
         std::env::join_paths([bin].into_iter().chain(std::env::split_paths(&parent_path))).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-engine"))
-        .args(["serve", "--storage-config"])
+    let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-engine"));
+    if !sqlite {
+        command.args([
+            "serve",
+            "--provider-base-url",
+            &provider_url,
+            "--storage-config",
+        ]);
+    } else {
+        command.args(["serve", "--storage-config"]);
+    }
+    let mut child = command
         .arg(&storage)
         .arg("--data-root")
         .arg(&data)
@@ -181,6 +218,7 @@ for await (const line of createInterface({input:process.stdin})) {
     assert_eq!(first["changed"], true);
     assert_eq!(first["baselineEstablished"], true);
     assert_eq!(initial["steps"]["activate"]["output"]["activated"], true);
+    assert_eq!(initial["steps"]["agent"]["status"], "succeeded");
     let duplicate = run("unchanged-inventory");
     assert_eq!(
         duplicate["steps"]["check"]["output"]["snapshotId"],
@@ -188,6 +226,7 @@ for await (const line of createInterface({input:process.stdin})) {
     );
     assert_eq!(duplicate["steps"]["check"]["output"]["changed"], false);
     assert_eq!(duplicate["steps"]["activate"]["status"], "skipped");
+    assert_eq!(duplicate["steps"]["agent"]["status"], "skipped");
     repack("Updated complete reference.");
     let revised = run("changed-inventory");
     let changed = &revised["steps"]["check"]["output"];
@@ -202,6 +241,27 @@ for await (const line of createInterface({input:process.stdin})) {
         changed["snapshotId"]
     );
     assert_eq!(revised["steps"]["activate"]["output"]["activated"], true);
+    assert_eq!(revised["steps"]["agent"]["status"], "succeeded");
+    let observed = observed.lock().unwrap();
+    assert_eq!(observed.len(), 2);
+    for (request, reference) in observed
+        .iter()
+        .zip(["First complete reference.", "Updated complete reference."])
+    {
+        let messages = request["messages"].as_array().unwrap();
+        assert_eq!(messages.last().unwrap()["content"], OBJECTIVE);
+        let context = messages.iter().find(|message| {
+            message["role"] == "system"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains(reference))
+        });
+        assert!(
+            context.is_some(),
+            "The exact sealed skill reference reaches the provider"
+        );
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+    }
     let store = tofu_knowledge_studio::skills::automation_artifacts::SkillArtifactStore::open(
         data.canonicalize()
             .unwrap()

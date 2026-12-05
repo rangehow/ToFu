@@ -3,6 +3,7 @@ import { t } from '../../i18n';
 import { createButton, createDisclosureSummary, createField } from '../../ui';
 import { el } from './dom';
 import { reachabilityBadgeClass, reachabilityLabel } from './labels';
+import type { OpenResourceObservations } from './resource_observations';
 import type {
   DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
   FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary,
@@ -39,6 +40,7 @@ interface ResourceRow extends ResourceCatalogSelection {
   capabilities: readonly string[];
   details: readonly string[];
   bindings?: readonly string[];
+  observationNode?: string;
   providers?: readonly (FabricNetworkResourceProvider & { name: string; reviewable?: boolean })[];
   review?: DiscoveredResourceReview;
 }
@@ -95,6 +97,7 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
         kind: t('devicesPage.resources.compute'), location: node.name,
         status: t(node.online ? 'devicesPage.fabric.discovered' : 'devicesPage.resources.offline'),
         capabilities: [], details: [String(accelerator.count) + ' × ' + accelerator.kind],
+        observationNode: node.id,
       });
     }
   }
@@ -182,6 +185,7 @@ export function renderResourceCatalog(
   state: ResourceCatalogState,
   ask: (resource: ResourceCatalogSelection) => void,
   review?: (request: DiscoveredResourceReview, focusKey: string) => void,
+  observe?: OpenResourceObservations,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
   section.setAttribute('aria-label', t('devicesPage.resources.inventory'));
@@ -275,6 +279,26 @@ export function renderResourceCatalog(
         });
         action.dataset.focusKey = 'ask-resource:' + row.key;
         detail.append(action);
+      }
+      if (observe && (row.observationNode || row.bindings?.length)) {
+        const targets = row.observationNode
+          ? [{ scope: { node: row.observationNode }, subject: row.location }]
+          : (row.bindings?.includes(entered) ? [entered] : row.bindings ?? [])
+            .map(binding => ({ scope: { workspace: binding }, subject: binding }));
+        const actions = el('div', 'ui-row ui-row--wrap');
+        for (const { scope, subject } of targets) {
+          const label = t('devicesPage.observations.open');
+          const key = 'observe:' + row.key + ':' + subject;
+          const button = createButton({
+            label: targets.length === 1 ? label : t('devicesPage.observations.openBinding', { binding: subject }),
+            variant: 'secondary', size: 'sm', wrap: true,
+            onClick: () => observe(scope, key),
+          });
+          button.dataset.focusKey = key;
+          button.setAttribute('aria-label', t('devicesPage.observations.openBinding', { binding: subject }));
+          actions.append(button);
+        }
+        detail.append(actions);
       }
       item.append(summary, detail);
       return item;

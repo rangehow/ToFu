@@ -1,6 +1,8 @@
 //! Public dispatch for existing, finite tool-free project consultation grants.
 
+mod admission;
 mod history;
+pub(super) use admission::authorize;
 pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};
 
 use super::*;
@@ -749,14 +751,7 @@ pub(super) async fn dispatch(
 ) -> Response<BoxBody> {
     let result = async {
         let id = identity(&input[id_field])?;
-        let mut context = context(routes, auth, input)?;
-        let capability = routes.query("system.schema_version", Map::new()).await?;
-        if capability["projectConsultationDispatch"] != 1
-            || (capability["projectConsultationOwnerOnly"] == true && auth.tenant_id.is_some())
-        {
-            return Err(Error::Unsupported);
-        }
-        context.text_dependencies = capability["projectConsultationTextDependencies"] == 1;
+        let context = available_context(routes, auth, input).await?;
         if batch {
             context.batch(id).await
         } else {
@@ -768,4 +763,20 @@ pub(super) async fn dispatch(
         Ok(data) => v4_json_response(method, StatusCode::OK, &data, request_id),
         Err(error) => error.problem(method, path, request_id),
     }
+}
+
+async fn available_context<'a>(
+    routes: &'a NativeRoutes,
+    auth: &'a AuthContext,
+    input: &Map<String, Value>,
+) -> Result<Dispatch<'a>, Error> {
+    let mut context = context(routes, auth, input)?;
+    let capability = routes.query("system.schema_version", Map::new()).await?;
+    if capability["projectConsultationDispatch"] != 1
+        || (capability["projectConsultationOwnerOnly"] == true && auth.tenant_id.is_some())
+    {
+        return Err(Error::Unsupported);
+    }
+    context.text_dependencies = capability["projectConsultationTextDependencies"] == 1;
+    Ok(context)
 }

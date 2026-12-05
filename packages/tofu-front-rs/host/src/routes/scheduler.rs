@@ -1078,6 +1078,10 @@ async fn handle_timer_delivery(
                 }
                 v4_json_response(method, StatusCode::OK, &response, request_id)
             }
+            Some("project_follow_up_suspended") => v4_problem_with_code(
+                method, StatusCode::CONFLICT, "project_follow_up_suspended",
+                "Restore project follow-up before starting scheduled work", path, request_id,
+            ),
             Some("not_ready") => timer_readiness_unavailable(method, path, request_id),
             Some("missing") => v4_not_found(method, "Timer not found", path, request_id),
             Some("inactive") => v4_problem_with_code(
@@ -1146,6 +1150,24 @@ async fn deliver_timer(
         Err(error) if error.code == "database_not_found" => None,
         Err(error) => return Err(TimerDeliveryError::Read(error)),
     };
+    if let Some(project) = metadata.as_ref()
+        .and_then(|metadata| metadata.pointer("/settings/projectPath"))
+        .and_then(Value::as_str)
+        .map(crate::routes::normalize_project_path)
+        .filter(|project| !project.is_empty())
+    {
+        let owner = i64::try_from(owner).map_err(|_| TimerDeliveryError::Identity)?;
+        match crate::project_dispatch_service::admits_new_project_work(routes, owner, &project).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(json!({"outcome":"project_follow_up_suspended"})),
+            Err(crate::project_dispatch_service::DispatchError::Storage(error)) => {
+                return Err(TimerDeliveryError::Read(error));
+            }
+            Err(error) => return Err(TimerDeliveryError::Read(RouteStorageError::new(
+                "project_follow_up_unavailable", error.message(), false, None, None,
+            ))),
+        }
+    }
     let config = scheduled_config(
         routes,
         &timer["tools_config"],
@@ -1248,7 +1270,8 @@ pub async fn advance_due_timers(
                     return Ok(next_due);
                 }
                 match deliver_timer(routes, owner, id, &current, true).await {
-                    Ok(value) if value["outcome"] == "busy" => retry(),
+                    Ok(value) if matches!(value["outcome"].as_str(),
+                        Some("busy" | "project_follow_up_suspended")) => retry(),
                     Ok(value) if matches!(
                         value["outcome"].as_str(),
                         Some("started" | "inactive" | "not_ready" | "missing")
@@ -1281,6 +1304,30 @@ pub async fn advance_due_timers(
         payload.insert("before".into(), before);
     }
     Ok(next_due)
+}
+
+async fn project_follow_up_refusal(
+    routes: &NativeRoutes, owner: i64, metadata: Option<&Value>,
+    method: &Method, path: &str, request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let project = metadata?.pointer("/settings/projectPath")?.as_str()?.trim_end_matches('/');
+    if project.is_empty() {
+        return None;
+    }
+    match crate::project_dispatch_service::admits_new_project_work(routes, owner, project).await {
+        Ok(true) => None,
+        Ok(false) => Some(v4_problem_with_code(
+            method, StatusCode::CONFLICT, "project_follow_up_suspended",
+            "Restore project follow-up before starting scheduled work", path, request_id,
+        )),
+        Err(crate::project_dispatch_service::DispatchError::Storage(error)) => {
+            Some(v4_storage_problem(method, &error, path, request_id, false))
+        }
+        Err(error) => Some(v4_problem_with_code(
+            method, StatusCode::CONFLICT, "project_follow_up_unavailable",
+            &error.message(), path, request_id,
+        )),
+    }
 }
 
 fn scheduled_config(

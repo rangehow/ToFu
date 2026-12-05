@@ -1004,6 +1004,15 @@ then publishes the prepared index, then advances the target branch with
 compare-and-swap. The receipt gives the previous HEAD and carried paths.
 Unrelated staged changes and the source branch are retained.
 
+For a requested merge, use the publisher's commit receipt and confirm the
+verified source is an ancestor of the destination branch with
+`git merge-base --is-ancestor <source-commit> <target-branch>`. If publication
+is refused, use its reason to choose the next step. Update the source worktree
+for a committed conflict, prepare a resolution bundle for overlapping local
+text, or retry after a competing publication releases the index. A queue
+submission records work awaiting delivery. Automatic retries require the
+configured integration driver described below.
+
 Before the first write, the publisher syncs a mode-0600 recovery record in
 the checkout's Git directory. Its size is proportional to the affected
 file contents plus the prepared index, and it is removed on success.

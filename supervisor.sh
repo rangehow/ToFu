@@ -206,10 +206,10 @@ cmd_watchdog() {
         fi
         # The checkout path is this daemon's explicit ownership boundary. If
         # it is removed or moved away, tofu-manager's ownership check retires
-        # it (watching the supervisor.py sentinel) and the watchdog must not
+        # it (watching the Rust manager manifest) and the watchdog must not
         # manufacture an immortal deleted-tree process by trying to restart
         # from a checkout that no longer exists.
-        if [[ ! -f "$BASE_DIR/supervisor.py" || ! -f "$BASE_DIR/supervisor.sh" ]]; then
+        if [[ ! -f "$BASE_DIR/packages/tofu-manager/Cargo.toml" || ! -f "$BASE_DIR/supervisor.sh" ]]; then
             echo "[watchdog] source checkout disappeared — retiring."
             break
         fi

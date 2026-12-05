@@ -8,7 +8,7 @@ const CONVERSATION: &str = "current-task-read";
 const PARTIAL: &str = "This task is still running";
 const FOLLOWUP: [&str; 2] = [" and the next delta", " after the first read"];
 
-fn open_task_stream(app: &ComposedHttp, path: &str) -> BufReader<TcpStream> {
+fn open_task_sse(app: &ComposedHttp, path: &str) -> (BufReader<TcpStream>, bool) {
     let mut socket = TcpStream::connect(app.address).unwrap();
     socket.set_read_timeout(Some(WATCHDOG)).unwrap();
     write!(
@@ -35,7 +35,12 @@ fn open_task_stream(app: &ComposedHttp, path: &str) -> BufReader<TcpStream> {
         headers.push_str(&line.to_ascii_lowercase());
     }
     assert!(headers.contains("content-type: text/event-stream"));
-    assert!(headers.contains("transfer-encoding: chunked"));
+    (reader, headers.contains("transfer-encoding: chunked"))
+}
+
+fn open_task_stream(app: &ComposedHttp, path: &str) -> BufReader<TcpStream> {
+    let (reader, chunked) = open_task_sse(app, path);
+    assert!(chunked);
     reader
 }
 
@@ -72,6 +77,20 @@ fn read_task_stream_event(
         reader.read_exact(&mut end).unwrap();
         assert_eq!(&end, b"\r\n");
     }
+}
+
+fn completed_stream_events(app: &ComposedHttp, path: &str) -> Vec<Value> {
+    let (mut reader, chunked) = open_task_sse(app, path);
+    if chunked {
+        let mut pending = Vec::new();
+        return std::iter::from_fn(|| read_task_stream_event(&mut reader, &mut pending)).collect();
+    }
+    let mut body = String::new();
+    reader.read_to_string(&mut body).unwrap();
+    body.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
 }
 
 fn exercise(
@@ -331,6 +350,30 @@ fn exercise(
     let completed = reopened.request("GET", &format!("{path}?view=durable"), TOKEN, None, 200);
     assert_eq!(completed["data"]["content"], content);
     assert_eq!(completed["data"]["status"], "done");
+
+    let replayed_stream =
+        completed_stream_events(&reopened, &format!("{stream_path}?cursor={caught_up}"));
+    let stream_terminal = replayed_stream.last().unwrap();
+    assert_eq!(stream_terminal["type"], "done");
+    let observed: Vec<_> = replayed_stream
+        .iter()
+        .map(|event| event["seq"].clone())
+        .collect();
+    let expected: Vec<_> = replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| event["seq"].clone())
+        .collect();
+    assert_eq!(observed, expected);
+    let next_cursor = replay["next_cursor"].as_u64().unwrap();
+    let settled_stream =
+        completed_stream_events(&reopened, &format!("{stream_path}?cursor={next_cursor}"));
+    assert_eq!(settled_stream.len(), 1);
+    assert_eq!(settled_stream[0]["type"], "done");
+    assert_eq!(settled_stream[0]["status"], "done");
+    assert_eq!(settled_stream[0]["content"], content);
+    assert!(settled_stream[0]["seq"].is_null());
 
     let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).unwrap();
     let regenerated = reopened.request(

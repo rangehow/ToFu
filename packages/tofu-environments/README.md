@@ -33,7 +33,49 @@ The binding shares the SDK's actor, repository, provider resolvers and exact
 approval policy. MCP exposes the tool families with configured resolvers.
 The connection joins in-flight calls before running the binding's cleanup.
 
-## Docker
+## Native Docker deployment
+
+Build the optional executable on Linux. `BINDING.json` is trusted operator
+configuration. It binds a manager-issued connection, the Settings directory,
+a project root and one local Docker socket.
+
+```sh
+cargo build --locked --offline --bin tofu-environments-mcp
+tofu-environments-mcp BINDING.json
+```
+
+```json
+{
+  "storage_connection_file": "/path/to/storage-connection.json",
+  "settings_dir": "/path/to/data/config",
+  "project_root": "/path/to/project",
+  "docker": {
+    "executable": "/usr/bin/docker",
+    "socket": "/var/run/docker.sock",
+    "operation_timeout_seconds": 900,
+    "output_bytes": 1048576,
+    "context_bytes": 268435456,
+    "context_files": 20000
+  }
+}
+```
+
+The stdio connection can plan and inspect operations. To advance one stage,
+the operator invokes the same tool with the displayed plan, operation ID and
+plan hash in the arguments file and repeats the approved hash on the command
+line. Each invocation admits one matching approval.
+
+```sh
+tofu-environments-mcp BINDING.json invoke environment_plan PLAN_INPUT.json
+tofu-environments-mcp BINDING.json invoke environment_apply APPROVED_PLAN.json --approve PLAN_HASH
+```
+
+The same selected Rust storage authority serves the stdio and operator
+invocations. Docker runs through the shared process worker and loopback
+readiness uses the Settings-owned outbound network policy. Deployments that
+provide their own gateway approval port can embed the SDK directly.
+
+## Docker SDK
 
 Use `docker::DockerProvider` with `docker::DockerCli` to select an explicit
 local Docker socket. The embedding supplies the native process worker,

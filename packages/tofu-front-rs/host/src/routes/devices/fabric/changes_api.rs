@@ -4,6 +4,7 @@ mod colab_allocation;
 mod command_access;
 mod model_endpoint;
 mod oci_service;
+mod review_origin;
 mod service_endpoint;
 #[cfg(unix)]
 mod workspace_migration;
@@ -209,11 +210,15 @@ pub(in crate::routes::devices) async fn create(
     let Some(user) = may_view(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let value = match parse_json_body(body, headers, true, true, None) {
-        Ok(map) => Value::Object(map),
+    let mut value = match parse_json_body(body, headers, true, true, None) {
+        Ok(map) => map,
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let request = match DraftRequest::parse(&value, "Invalid resource change request.") {
+    let origin = match review_origin::ReviewOrigin::take(user as u64, &tenant_id_str(principal), &mut value) {
+        Ok(origin) => origin,
+        Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
+    let request = match DraftRequest::parse(&Value::Object(value), "Invalid resource change request.") {
         Ok(request) => request,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
@@ -222,6 +227,25 @@ pub(in crate::routes::devices) async fn create(
             return v4_bad_request(method, &message, path, request_id);
         }
     }
+    let anchored_id = if let Some(origin) = origin {
+        if !matches!(&request,
+            DraftRequest::ApproveCommandAccess(_) | DraftRequest::ShareNamedService(_)
+                | DraftRequest::ExtendNamedServiceAccess(_)
+                | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. })
+        ) {
+            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites.", path, request_id);
+        }
+        match origin.open(routes, user as u64).await {
+            Ok(Ok(review_origin::ReviewSlot::Existing(record))) => return response(
+                method, path, request_id, &record, owner(principal).is_some(), StatusCode::OK,
+            ),
+            Ok(Ok(review_origin::ReviewSlot::Create(id))) => Some(id),
+            Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        }
+    } else {
+        None
+    };
     let (config, base_revision) = if request.needs_config() {
         match load_config(routes, user).await {
             Ok(pair) => pair,
@@ -292,15 +316,18 @@ pub(in crate::routes::devices) async fn create(
         Ok(review) => review,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
-    let suffix = match random_hex(16) {
-        Ok(suffix) => suffix,
-        Err(message) => {
-            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
-        }
+    let id = match anchored_id.as_ref() {
+        Some(id) => id.clone(),
+        None => match random_hex(16) {
+            Ok(suffix) => format!("rch-{suffix}"),
+            Err(message) => {
+                return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
+            }
+        },
     };
     let record = ChangeRecord {
         owner: user as u64,
-        id: format!("rch-{suffix}"),
+        id,
         base_revision,
         conversation_id: None,
         intent,
@@ -319,6 +346,15 @@ pub(in crate::routes::devices) async fn create(
             owner(principal).is_some(),
             StatusCode::CREATED,
         ),
+        Err(error) if anchored_id.is_some() && error.code == "database_conflict" => {
+            match read_change(routes, user as u64, &record.id).await {
+                Ok(Some((saved, _))) => response(
+                    method, path, request_id, &saved, owner(principal).is_some(), StatusCode::OK,
+                ),
+                Ok(None) => v4_storage_problem(method, &error, path, request_id, false),
+                Err(read_error) => v4_storage_problem(method, &read_error, path, request_id, false),
+            }
+        }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }

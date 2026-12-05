@@ -231,3 +231,210 @@ fn tofudb_keeps_exact_claims_after_storage_restart() {
         );
     });
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn native_docker_binding_uses_durable_plans_and_requires_an_explicit_approval() {
+    use std::fs;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::time::Instant;
+
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    let settings = root.path().join("settings");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&settings).unwrap();
+    fs::write(project.join("input.txt"), b"owned fixture").unwrap();
+    fs::write(settings.join("server_config.json"), b"{}").unwrap();
+    let docker = root.path().join("docker-fixture");
+    let image = format!("sha256:{}", "1".repeat(64));
+    let catalog = json!({"ID":image,"Digest":image,"Repository":"base","Tag":"pinned"});
+    fs::write(
+        &docker,
+        format!(
+            r#"#!/bin/sh
+[ "$1" = "--host" ] && [ "$2" = "unix:///fixture/docker.sock" ] || exit 7
+shift 2
+case "$1:$2" in
+  image:ls) printf '%s\n' '{}' ;;
+  image:inspect) /bin/cat "$0.image-inspect.json" ;;
+  build:*) printf '%s\n' built >> "$0.builds" ;;
+  create:*) printf '%s\n' '0000000000000000000000000000000000000000000000000000000000000003' ;;
+  start:*) : > "$0.started" ;;
+  container:inspect)
+    if [ -f "$0.started" ]; then
+      /bin/cat "$0.container-running.json"
+    else
+      /bin/cat "$0.container-created.json"
+    fi ;;
+  *) exit 8 ;;
+esac
+"#,
+            catalog
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o700)).unwrap();
+
+    sqlite(root.path(), |port| {
+        let storage_file = root.path().join("storage.json");
+        fs::write(
+            &storage_file,
+            json!({
+                "backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+                "port":port,"owner_user_id":OWNER,"token":TOKEN,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let binding_file = root.path().join("binding.json");
+        fs::write(&binding_file, json!({
+            "storage_connection_file":storage_file,"settings_dir":settings,"project_root":project,
+            "docker":{"executable":docker,"socket":"/fixture/docker.sock",
+                "operation_timeout_seconds":20,"output_bytes":4096,"context_bytes":4096,"context_files":10},
+        }).to_string()).unwrap();
+        let argument_file = root.path().join("arguments.json");
+        let call = |name: &str, payload: Value, approve: Option<&str>| {
+            fs::write(&argument_file, payload.to_string()).unwrap();
+            let mut command = Command::new(env!("CARGO_BIN_EXE_tofu-environments-mcp"));
+            command
+                .arg(&binding_file)
+                .args(["invoke", name])
+                .arg(&argument_file);
+            if let Some(hash) = approve {
+                command.args(["--approve", hash]);
+            }
+            command.output().unwrap()
+        };
+        let accepted = |output: std::process::Output| {
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            serde_json::from_slice::<Value>(&output.stdout).unwrap()
+        };
+        let catalog = accepted(call(
+            "environment_catalog",
+            json!({
+                "provider":"docker","project":"demo","query":"",
+            }),
+            None,
+        ));
+        assert_eq!(catalog["images"][0]["reference"], "base:pinned");
+        let planned = accepted(call(
+            "environment_plan",
+            json!({
+                "provider":"docker","request_id":"env-entry",
+                "spec":{"profile":"tofu_service","project":"demo",
+                    "image":{"base":image,"name":"demo","instructions":"RUN true","context":"."},
+                    "workspace":{"name":"demo","cpu":1,"memory_gib":1,"service_port":8080,"readiness_path":"/api/ready"},
+                },
+            }),
+            None,
+        ));
+        let hash = planned["plan_hash"].as_str().unwrap();
+        let args =
+            json!({"operation_id":planned["operation_id"],"plan_hash":hash,"plan":planned["plan"]});
+        let refused = call("environment_apply", args.clone(), None);
+        assert!(!refused.status.success());
+        assert!(!root.path().join("docker-fixture.builds").exists());
+
+        accepted(call("environment_apply", args.clone(), Some(hash)));
+        let observed = accepted(call(
+            "environment_status",
+            json!({"operation_id":planned["operation_id"]}),
+            None,
+        ));
+        assert_eq!(observed["operation_id"], planned["operation_id"]);
+        let wrong_hash = "0".repeat(64);
+        let refused = call("environment_apply", args.clone(), Some(&wrong_hash));
+        assert!(!refused.status.success());
+        assert!(!root.path().join("docker-fixture.builds").exists());
+
+        assert_eq!(
+            accepted(call("environment_apply", args.clone(), Some(hash)))["phase"],
+            "building"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("docker-fixture.builds")).unwrap(),
+            "built\n"
+        );
+
+        let op = &planned["operation_id"];
+        let actor = Actor::new(OWNER as i64, String::new(), &project).unwrap();
+        let identity = json!({"Labels":{"tofu.environment.owner":actor.scope(),"tofu.environment.operation":op}});
+        fs::write(
+            root.path().join("docker-fixture.image-inspect.json"),
+            json!([{
+                "Id":format!("sha256:{}", "2".repeat(64)),"Config":identity,
+            }])
+            .to_string(),
+        )
+        .unwrap();
+        let status = || accepted(call("environment_status", json!({"operation_id":op}), None));
+        assert_eq!(status()["phase"], "image_ready");
+
+        let probe = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        let container_id = format!("{:064}", 3);
+        for (name, running) in [("created", false), ("running", true)] {
+            fs::write(root.path().join(format!("docker-fixture.container-{name}.json")), json!([{
+                "Id": container_id, "Config":identity, "State":{"Running":running,"Status":name},
+                "NetworkSettings":{"Ports":{"8080/tcp":[{"HostIp":"127.0.0.1","HostPort":port.to_string()}]}},
+            }]).to_string()).unwrap();
+        }
+        assert_eq!(
+            accepted(call("environment_apply", args.clone(), Some(hash)))["phase"],
+            "workspace_created"
+        );
+        assert_eq!(
+            accepted(call("environment_apply", args, Some(hash)))["phase"],
+            "activating"
+        );
+
+        probe.set_nonblocking(true).unwrap();
+        let listener = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let mut stream = loop {
+                match probe.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::WouldBlock
+                            && Instant::now() < deadline =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("native loopback readiness did not arrive: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut request = String::new();
+            let mut reader = BufReader::new(&stream);
+            reader.read_line(&mut request).unwrap();
+            assert!(request.starts_with("GET /api/ready "));
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+                    break;
+                }
+            }
+            let response = r#"{"data":{"ready":true}}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        });
+        let ready = status();
+        listener.join().unwrap();
+        assert_eq!(ready["phase"], "ready");
+        assert_eq!(ready["operation_id"], op.clone());
+    });
+}

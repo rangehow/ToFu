@@ -1292,3 +1292,88 @@ async fn read_forwarded_public_file(loopback: std::net::SocketAddr) -> (u16, Vec
     connection.await.unwrap().unwrap();
     (status, bytes)
 }
+
+#[tokio::test]
+async fn tool_round_reopens_the_same_record_and_refreshes_stale_reviews_explicitly() {
+    use super::resource_change_request;
+    use tofu_resource_fabric::{changes::NAMESPACE, registered::CONFIG_NAMESPACE};
+
+    const REVIEWS: &str = "/api/v4/resources/changes";
+    let store = Wave7MockStore::new();
+    let routes = NativeRoutes::with_store(store.clone());
+    let mut admin = make_principal(1, "admin", &["admin"], false);
+    admin.tenant_id = None;
+    let request = json!({
+        "operation": "approve_command_access",
+        "review_origin": {"conversation_id":"reports", "turn_id":"assistant-test", "round":4},
+        "changes": [
+            {"operation":"share_public_page", "endpoint":"https://example.test/one", "follow_delegated_providers":true},
+            {"operation":"share_public_page", "endpoint":"https://example.test/two", "follow_delegated_providers":true}
+        ]
+    });
+    let (left, right) = tokio::join!(
+        resource_change_request(&routes, Method::POST, REVIEWS, &admin, request.clone()),
+        resource_change_request(&routes, Method::POST, REVIEWS, &admin, request.clone()),
+    );
+    assert!(matches!((left.0, right.0), (StatusCode::CREATED, StatusCode::OK) | (StatusCode::OK, StatusCode::CREATED)));
+    assert_eq!(left.1["data"], right.1["data"]);
+    let first = left.1["data"]["id"].as_str().unwrap();
+    let first_confirm = format!("{REVIEWS}/{first}/confirm");
+    let draft_count = || {
+        store.records.lock().unwrap().keys().filter(|(namespace, _)| namespace == NAMESPACE).count()
+    };
+    assert_eq!(draft_count(), 1);
+
+    // Advance the configuration while the original review is still open.
+    let (_, ordinary) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, json!({
+        "operation":"register_service", "name":"Metrics", "endpoint":"https://metrics.example.test/api"
+    })).await;
+    let ordinary_confirm = format!("{REVIEWS}/{}/confirm", ordinary["data"]["id"].as_str().unwrap());
+    assert_eq!(resource_change_request(&routes, Method::POST, &ordinary_confirm, &admin, json!({})).await.0, StatusCode::OK);
+    let approve = json!({"follow_delegated_providers":true});
+    let (_, stale) = resource_change_request(&routes, Method::POST, &first_confirm, &admin, approve.clone()).await;
+    assert_eq!(stale["data"]["state"], "revision_changed");
+    let (_, reopened) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, request.clone()).await;
+    assert_eq!(reopened["data"], stale["data"]);
+    assert_eq!(draft_count(), 2);
+
+    let mut different = request.clone();
+    different["changes"][0]["endpoint"] = json!("https://example.test/another");
+    different["replace_review"] = json!(first);
+    assert_eq!(resource_change_request(&routes, Method::POST, REVIEWS, &admin, different.clone()).await.0, StatusCode::BAD_REQUEST);
+    different.as_object_mut().unwrap().remove("replace_review");
+    let (status, separate) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, different).await;
+    assert_eq!(status, StatusCode::CREATED, "{separate}");
+    assert_ne!(separate["data"]["id"], first);
+
+    let mut replace = request.clone();
+    replace["replace_review"] = json!(first);
+    let (status, draft) = resource_change_request(&routes, Method::POST, REVIEWS, &admin, replace.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{draft}");
+    let next = draft["data"]["id"].as_str().unwrap();
+    assert_ne!(first, next);
+    assert_eq!(draft["data"]["base_revision"], 1);
+    let (_, original) = resource_change_request(&routes, Method::POST, &first_confirm, &admin, approve.clone()).await;
+    assert_eq!(original["data"]["state"], "revision_changed");
+    let confirm = format!("{REVIEWS}/{next}/confirm");
+    store.lose_resource_receipt.store(true, Ordering::SeqCst);
+    let (status, _) = resource_change_request(&routes, Method::POST, &confirm, &admin, approve).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+
+    let restarted = NativeRoutes::with_store(store.clone());
+    let (_, pending) = resource_change_request(&restarted, Method::POST, REVIEWS, &admin, request.clone()).await;
+    assert_eq!(pending["data"]["id"], next);
+    assert_eq!(pending["data"]["state"], "applying");
+    let (status, applied) = resource_change_request(&restarted, Method::POST, &confirm, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{applied}");
+    assert_eq!(applied["data"]["state"], "applied");
+    assert_eq!(applied["data"]["revision"], 2);
+
+    for body in [request, replace] {
+        let (status, receipt) = resource_change_request(&restarted, Method::POST, REVIEWS, &admin, body).await;
+        assert_eq!(status, StatusCode::OK, "{receipt}");
+        assert_eq!(receipt["data"], applied["data"]);
+    }
+    assert_eq!(draft_count(), 4);
+    assert_eq!(store.records.lock().unwrap()[&(CONFIG_NAMESPACE.into(), "1".into())].1, 2);
+}

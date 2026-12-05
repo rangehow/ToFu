@@ -101,7 +101,7 @@
       "functions": 108,
       "decision": "gap",
       "suites": [],
-      "note": "Native SDK, Docker, source/archive, job runner, MCP and durable repository suites cover the implemented paths. The deployed host binding and the configured private platform provider workflows still need native end-to-end specifications."
+      "note": "Native SDK, Docker, source/archive, job runner, MCP and durable repository suites cover the implemented paths. The standalone Docker binding verifies operator approval and loopback readiness through the shared network authority. Application gateway binding for environment writes and configured private platform provider workflows still need native end-to-end specifications."
     },
     {
       "owner": "packages/tofu-harness-py",

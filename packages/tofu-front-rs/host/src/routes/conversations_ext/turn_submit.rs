@@ -9,6 +9,7 @@ use tofu_conversation_sync::command_policy::{
     ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY,
 };
 use tofu_contracts::document_attachments::submitted_document_ids;
+use tofu_contracts::image_attachments::submitted_image_ids;
 use tofu_conversation_sync::execution_identity::{capture_execution_identity, IdentityContract};
 use tofu_conversation_sync::workspace::resolve_workspace_config;
 
@@ -77,7 +78,9 @@ struct TextInput<'a> {
     text: &'a str,
     quotes: Option<&'a Value>,
     references: Option<&'a Value>,
-    attachments: Option<&'a Value>,}
+    attachments: Option<&'a Value>,
+    images: Option<&'a Value>,
+}
 
 fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
     let input = parsed.get("inputTurn").filter(|input| !input.is_null());
@@ -88,7 +91,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
         _ => return None,
     };
     if let Some(text) = input.as_str() {
-        return Some(TextInput { text, quotes: None, references: None, attachments: None });
+        return Some(TextInput { text, quotes: None, references: None, attachments: None, images: None });
     } else {
         let input = input.as_object()?;
         if input.iter().any(|(key, value)| match key.as_str() {
@@ -96,9 +99,10 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             | "replyQuotes" | "convRefs" | "attachments" => false,
             "role" => value != "user",
             "type" => value != "text" && value != "message",
-            "images" | "pdfTexts" | "videos" => {
-                meaningful(value)
-            }
+            "images" => meaningful(value) && value.as_array().is_none_or(|entries| {
+                entries.iter().any(|entry| entry["kind"] != "image" || entry.get("base64").is_some())
+            }),
+            "pdfTexts" | "videos" => meaningful(value),
             _ => true,
         }) {
             return None;
@@ -108,6 +112,7 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             quotes: input.get("replyQuotes").filter(|quotes| !quotes.is_null()),
             references: input.get("convRefs").filter(|refs| !refs.is_null()),
             attachments: input.get("attachments"),
+            images: input.get("images"),
         })
     }
 }
@@ -394,8 +399,8 @@ pub(super) async fn submit(
     }) {
         return bad_request("Invalid Turn lane or parent");
     }
-    let Some(TextInput { text, quotes, references, attachments }) = text_input(&parsed) else {
-        return unsupported("Only ordinary text Turns are available here");
+    let Some(TextInput { text, quotes, references, attachments, images }) = text_input(&parsed) else {
+        return unsupported("This Turn input requires its declared execution owner");
     };
     if quotes.is_some_and(|quotes| !valid_reply_quotes(quotes)) {
         return bad_request("replyQuotes must be an array of strings");
@@ -407,6 +412,10 @@ pub(super) async fn submit(
         return unsupported("This attachment requires its declared execution owner");
     }
     let attachment_ids = match submitted_document_ids(attachments) {
+        Ok(ids) => ids,
+        Err(message) => return bad_request(message),
+    };
+    let image_ids = match submitted_image_ids(images.unwrap_or(&Value::Null)) {
         Ok(ids) => ids,
         Err(message) => return bad_request(message),
     };
@@ -479,8 +488,9 @@ pub(super) async fn submit(
     };
     if text.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
         && attachment_ids.is_empty()
+        && image_ids.is_empty()
     {
-        return bad_request("A message, document attachment or conversation reference is required");
+        return bad_request("A message, attachment or conversation reference is required");
     }
     let mut config = match ordinary_config(
         routes,
@@ -548,6 +558,11 @@ pub(super) async fn submit(
     if !attachment_ids.is_empty() {
         input_projection["attachments"] = Value::Array(attachment_ids.into_iter().map(|id| {
             json!({"kind":"document", "attachmentId":id})
+        }).collect());
+    }
+    if !image_ids.is_empty() {
+        input_projection["images"] = Value::Array(image_ids.into_iter().map(|id| {
+            json!({"kind":"image","attachmentId":id})
         }).collect());
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();

@@ -223,6 +223,10 @@ pub fn message_json(message: &Message) -> Value {
     let mut object = Map::new();
     object.insert("role".into(), Value::from(message.role.as_str()));
     object.insert("content".into(), Value::from(message.content.as_str()));
+    if !message.images.is_empty() {
+        let references = message.images.iter().map(|image| image.reference().checkpoint_entry()).collect();
+        object.insert("_ownedImageRefs".into(), Value::Array(references));
+    }
     if !message.tool_calls.is_empty() {
         let calls = message
             .tool_calls
@@ -446,6 +450,7 @@ mod tests {
 
     fn assistant_calls(ids: &[&str]) -> Message {
         Message {
+            images: Vec::new(),
             role: Role::Assistant,
             content: String::new(),
             tool_calls: ids.iter().map(|id| call(id)).collect(),

@@ -193,6 +193,7 @@ fn verify_attended_resume(operation: &str) {
         let messages = [
             ModelMessage::text(Role::User, "Use the saved result"),
             ModelMessage {
+                images: Vec::new(),
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: vec![ToolCall {

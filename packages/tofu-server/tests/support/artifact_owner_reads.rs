@@ -713,16 +713,9 @@ fn verify_legacy_file_fact(address: SocketAddr, path: &Path) {
         .all(|fact| fact["status"] == "stale"));
 }
 
-fn verify_reads(
-    root: PathBuf,
-    owner: Value,
-    foreign: Value,
-    browser: Option<&Path>,
-    _storage: &StorageV2Client,
-) {
-    #[cfg(unix)]
-    let sealed_file = seed_legacy_file_fact(&root, _storage);
-    let browser_cache = root.join("pdf-browser-cache");
+/// Make the selected binary visible after the child server isolates HOME.
+pub(super) fn managed_browser_fixture(root: &Path, browser: Option<&Path>) -> PathBuf {
+    let browser_cache = root.join("managed-browser-cache");
     if let Some(browser) = browser {
         let installed =
             browser_cache.join("chromium_headless_shell-fixture/chrome-headless-shell-linux64");
@@ -733,6 +726,19 @@ fn verify_reads(
         )
         .unwrap();
     }
+    browser_cache
+}
+
+fn verify_reads(
+    root: PathBuf,
+    owner: Value,
+    foreign: Value,
+    browser: Option<&Path>,
+    _storage: &StorageV2Client,
+) {
+    #[cfg(unix)]
+    let sealed_file = seed_legacy_file_fact(&root, _storage);
+    let browser_cache = managed_browser_fixture(&root, browser);
     let browser_env = |command: &mut Command| {
         command
             .env("PLAYWRIGHT_BROWSERS_PATH", &browser_cache)

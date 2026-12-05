@@ -1058,6 +1058,7 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "tenant.user.create",
     "tenant.user.get",
     "tenant.user.list",
+    "tenant.user.patch",
     "tenant.user.record_login",
     "tenant.user.set_role",
     "tenant.user.set_status",

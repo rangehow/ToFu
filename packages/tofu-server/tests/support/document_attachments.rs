@@ -1,6 +1,6 @@
 //! Browser upload and atomic document submission through the resident model request.
 use super::*;
-use tofu_core_rs::engine::storage_v2::{read_attempt, read_turn_record};
+use tofu_core_rs::engine::storage_v2::read_turn_record;
 use tofu_storage_client::{read_connection_file, StorageV2Client};
 
 #[test]
@@ -245,21 +245,7 @@ fn check_submission(root: &Path, connection: Value) {
         .unwrap()
         .to_owned();
     for round in 0..2 {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        let state = loop {
-            let state = read_attempt(&client, 1, &attempt, false).unwrap();
-            if state["status"] == "completed" {
-                break state;
-            }
-            assert!(
-                state["status"] != "failed"
-                    && Instant::now() < deadline
-                    && resident.child.try_wait().unwrap().is_none(),
-                "attempt={state}\n{}",
-                std::fs::read_to_string(&log_path).unwrap()
-            );
-            thread::sleep(Duration::from_millis(25));
-        };
+        let state = checkpoint_continue::wait_for_resident_attempt(&client, &attempt, &mut resident, &log_path);
         let prompt = received.recv_timeout(Duration::from_secs(1)).unwrap()["messages"].to_string();
         assert!(
             prompt.contains("The durable source's hidden word is capybara."),

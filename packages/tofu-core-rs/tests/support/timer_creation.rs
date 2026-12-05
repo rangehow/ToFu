@@ -178,12 +178,12 @@ fn create_and_check(sqlite: bool) {
     child.terminate_and_expect_clean_exit();
     drop(app);
     let app = ComposedHttp::start(&root, &storage);
-    let read_creator = || {
+    let read_creator = |id: &str| {
         client
             .query(
                 "timer.get",
                 json!({
-                    "timer_id":timer_id,"user_id":OWNER_ID,"creator_evidence":true,
+                    "timer_id":id,"user_id":OWNER_ID,"creator_evidence":true,
                 })
                 .as_object(),
                 None,
@@ -192,7 +192,7 @@ fn create_and_check(sqlite: bool) {
             .unwrap()["creator_evidence"]
             .clone()
     };
-    let evidence = read_creator();
+    let evidence = read_creator(timer_id);
     assert_eq!(
         evidence,
         json!({
@@ -205,10 +205,26 @@ fn create_and_check(sqlite: bool) {
     }).as_object(), None, None).unwrap();
     assert_eq!(replay_scope["taskId"], source["taskId"]);
     let cfg = replay_scope["config"].as_object().unwrap();
+    let (identity_contract, _) =
+        tofu_conversation_sync::execution_identity::IdentityContract::load_from_repo_root(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../.."
+        ))
+        .unwrap();
+    let creator = tofu_conversation_sync::execution_identity::validate_restore_execution_identity(
+        &identity_contract,
+        cfg,
+        OWNER_ID as i64,
+    )
+    .unwrap();
+    assert_eq!(creator["owner_user_id"], OWNER_ID);
     let tenant = if sqlite {
+        assert!(creator["tenant_id"].is_null());
         String::new()
     } else {
-        client.tenant_id().unwrap().to_string()
+        let tenant = client.tenant_id().unwrap().to_string();
+        assert_eq!(creator["tenant_id"], tenant);
+        tenant
     };
     let runtime_root = data
         .canonicalize()
@@ -227,6 +243,44 @@ fn create_and_check(sqlite: bool) {
         Path::new(&accepted).canonicalize().unwrap(),
         Path::new(&accepted)
     );
+    let fixture_command = |operation: &str, id: &str, body: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, body);
+        } else {
+            client
+                .command(operation, body.as_object(), Some(id), None)
+                .unwrap();
+        }
+    };
+    fixture_command(
+        "timer.create",
+        "legacy-with-forged-creator",
+        json!({
+            "timer_id":"legacy-with-forged-creator","user_id":OWNER_ID,"conv_id":conv,
+            "source_task_id":source["taskId"],"condition_kind":"code","condition_command":"false",
+            "continuation_message":"Legacy fixture", "creator_evidence":evidence,
+            "tools_config":{"creator_evidence":evidence},
+        }),
+    );
+    assert!(read_creator("legacy-with-forged-creator").is_null());
+    let update_settings = |id: &str, updates: Value| {
+        fixture_command(
+            "conversation.settings.update",
+            id,
+            json!({"conv_id":conv,"user_id":OWNER_ID,"updates":updates}),
+        )
+    };
+    update_settings("withdraw-schedule", json!({"schedulerEnabled":false}));
+    assert!(read_creator(timer_id).is_null());
+    update_settings(
+        "select-project",
+        json!({
+            "schedulerEnabled":true,"projectPath":"/explicit-workspace-fixture",
+        }),
+    );
+    assert!(read_creator(timer_id).is_null());
+    update_settings("restore-managed-workspace", json!({"projectPath":null}));
+    assert_eq!(read_creator(timer_id), evidence);
     let worker = client
         .query(
             "worker_job.get",
@@ -281,7 +335,7 @@ fn create_and_check(sqlite: bool) {
     );
     assert_eq!(status["data"]["timer"]["status"], "triggered");
     assert_eq!(status["data"]["poll_log"].as_array().unwrap().len(), 1);
-    assert!(read_creator().is_null());
+    assert!(read_creator(timer_id).is_null());
     drop(app);
     drop(provider);
     drop(db);

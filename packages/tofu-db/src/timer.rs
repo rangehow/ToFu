@@ -8,6 +8,9 @@
 use std::io;
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::timer_management::{
+    matches_timer_creator_evidence, permits_timer_creator_evidence, CREATOR_EVIDENCE_NAMESPACE,
+};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -581,6 +584,7 @@ pub enum Request {
     },
     Get {
         timer_id: String,
+        creator_evidence: bool,
     },
     List {
         limit: usize,
@@ -682,7 +686,7 @@ impl Request {
                 serde_json::to_vec(creation).map_or(0, |raw| raw.len())
                     + serde_json::to_vec(document).map_or(0, |raw| raw.len())
             }
-            Self::Get { timer_id } => timer_id.len(),
+            Self::Get { timer_id, .. } => timer_id.len(),
             Self::AdmitEvaluation { timer_id, admission } if admission.valid() => {
                 timer_id.len() + admission.worker_claim.worker_id.len()
             }
@@ -776,7 +780,7 @@ impl Request {
         match self {
             Self::CreateLiteral { creation, .. } => Some(&creation.timer_id),
             Self::Create { timer_id, .. }
-            | Self::Get { timer_id }
+            | Self::Get { timer_id, .. }
             | Self::Cancel { timer_id, .. }
             | Self::Update { timer_id, .. }
             | Self::Deliver { timer_id, .. }
@@ -934,14 +938,22 @@ pub(crate) fn execute(
                 database, tx, &creation.conversation_id,
             )?.ok_or_else(refused)?;
             if !permits_literal_creation(&config)
-                || !permits_literal_conversation(&creation.conversation_id, &Value::Object(settings))
+                || !permits_literal_conversation(&creation.conversation_id, &Value::Object(settings.clone()))
             {
                 return Err(refused());
             }
-            execute(database, tx, &Request::Create {
+            let receipt = execute(database, tx, &Request::Create {
                 timer_id: creation.timer_id.clone(), document: document.clone(),
                 updated_at_ms: *updated_at_ms,
-            })
+            })?;
+            let tenant = tx.tenant_id().to_string();
+            if permits_timer_creator_evidence(&creation.conversation_id, &Value::Object(settings)) {
+                if let Some(evidence) = creation.creator_evidence(tx.owner_user_id(), Some(&tenant), &config) {
+                    let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, creation.timer_id.as_bytes())?;
+                    database.entity_put(tx, key, serde_json::to_vec(&evidence)?)?;
+                }
+            }
+            Ok(receipt)
         }
         Request::Create {
             timer_id,
@@ -973,8 +985,24 @@ pub(crate) fn execute(
                     .map_err(|_| invalid_data("timer create response cannot be encoded"))?,
             ))
         }
-        Request::Get { timer_id } => read_document(database, tx, timer_id)?
-            .map(|document| {
+        Request::Get { timer_id, creator_evidence } => read_document(database, tx, timer_id)?
+            .map(|mut document| {
+                if *creator_evidence && document["status"] == "active" {
+                    let conversation = text_field(&document, "conv_id")?;
+                    let settings = crate::conversation_header::sync_header(database, tx, conversation)?;
+                    if settings.is_some_and(|(_, settings)| {
+                        permits_timer_creator_evidence(conversation, &Value::Object(settings))
+                    }) {
+                        let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, timer_id.as_bytes())?;
+                        if let Some(bytes) = database.entity_get(tx, &key)? {
+                            let evidence = serde_json::from_slice(&bytes)?;
+                            if !matches_timer_creator_evidence(&document, &evidence) {
+                                return Err(invalid_data("Timer creator evidence identity mismatch"));
+                            }
+                            document.insert("creator_evidence".to_owned(), evidence);
+                        }
+                    }
+                }
                 serde_json::to_vec(&document)
                     .map_err(|_| invalid_data("timer get response cannot be encoded"))
             })

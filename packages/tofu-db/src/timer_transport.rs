@@ -5,7 +5,7 @@ use std::io;
 use serde_json::{json, Value};
 use tofu_contracts::timer_management::{
     evaluation_job_id, evaluation_refusal, ModelTransportAction, ModelTransportRequest,
-    MODEL_TRANSPORT_NAMESPACE,
+    PaidTimerRecovery, MODEL_TRANSPORT_NAMESPACE,
 };
 
 use crate::{
@@ -13,7 +13,7 @@ use crate::{
     worker_job::{self, CompleteRequest},
 };
 
-use super::{conflict, invalid_data, invalid_input, owner_key, read_document};
+use super::{conflict, invalid_data, invalid_input, owner_key, read_document, ModelPollAuthority};
 
 pub(super) fn recover(
     database: &AuthorityDatabase,
@@ -65,6 +65,75 @@ pub(super) fn execute(
     request: &ModelTransportRequest,
     at_ms: u64,
 ) -> io::Result<Option<Vec<u8>>> {
+    execute_transport(
+        database,
+        tx,
+        timer_id,
+        request,
+        at_ms,
+        ModelPollAuthority::Live,
+    )
+}
+
+pub(super) fn recover_paid_check(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    recovery: &PaidTimerRecovery,
+    at_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let encode = |value: Value| Ok(Some(serde_json::to_vec(&value)?));
+    let owner = tx.owner_user_id();
+    let Some(timer) = read_document(database, tx, timer_id)?.map(Value::Object) else {
+        return encode(json!({"outcome":"missing"}));
+    };
+    if timer["status"] == "active" {
+        if let Some(outcome) = evaluation_refusal(&timer, recovery.poll_count) {
+            return encode(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
+        }
+    } else if timer["status"] != "cancelled" || timer["poll_count"] != recovery.poll_count {
+        return encode(json!({"outcome":"inactive"}));
+    }
+    if !recovery.valid()
+        || !crate::tenant_user::account_is_active_owner(database, tx, &recovery.wallet, owner)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Timer recovery requires the active payer",
+        ));
+    }
+    let key = owner_key(
+        tx,
+        MODEL_TRANSPORT_NAMESPACE,
+        recovery.observation_key(owner, timer_id).as_bytes(),
+    )?;
+    let Some(bytes) = database.entity_get(tx, &key)? else {
+        return encode(json!({"outcome":"no_observation"}));
+    };
+    let receipt = serde_json::from_slice(&bytes)?;
+    let request = recovery
+        .publication(owner, timer_id, &receipt)
+        .ok_or_else(|| {
+            conflict("Timer model observation is owned by a different payer or Worker")
+        })?;
+    execute_transport(
+        database,
+        tx,
+        timer_id,
+        &request,
+        at_ms,
+        ModelPollAuthority::Recovered,
+    )
+}
+
+fn execute_transport(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    request: &ModelTransportRequest,
+    at_ms: u64,
+    authority: ModelPollAuthority,
+) -> io::Result<Option<Vec<u8>>> {
     let owner = tx.owner_user_id();
     let evaluation = &request.evaluation;
     let payer = evaluation
@@ -96,6 +165,7 @@ pub(super) fn execute(
                         evaluation,
                         &receipt["observation"],
                         at_ms,
+                        authority,
                     )?
                 } else {
                     json!({"outcome":"settled","cost_micro":invoice["cost_micro"]})
@@ -207,11 +277,15 @@ fn publish_observation(
     evaluation: &tofu_contracts::timer_management::EvaluationAdmission,
     observation: &Value,
     at_ms: u64,
+    authority: ModelPollAuthority,
 ) -> io::Result<Value> {
     let timer = read_document(database, tx, timer_id)?
         .map(Value::Object)
         .ok_or_else(|| conflict("Timer model publication target is missing"))?;
     if timer["status"] != "active" {
+        if timer["status"] == "cancelled" && matches!(authority, ModelPollAuthority::Recovered) {
+            worker_job::retire_recovered_timer(database, tx, timer_id, evaluation, None, at_ms)?;
+        }
         return Ok(json!({"outcome":"inactive"}));
     }
     let now = tofu_contracts::utc::format_timestamp_millis(at_ms);
@@ -229,7 +303,7 @@ fn publish_observation(
             timer_id: timer_id.to_owned(),
             poll,
             evaluation: Some(evaluation.clone()),
-            settled_model: true,
+            settled_model: Some(authority),
             updated_at_ms: at_ms,
         },
     )?;

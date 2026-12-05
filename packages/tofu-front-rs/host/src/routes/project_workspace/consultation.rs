@@ -3,6 +3,7 @@
 mod admission;
 mod history;
 mod migration;
+pub(super) mod scope_change;
 pub(super) use admission::authorize;
 pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};
 
@@ -190,6 +191,10 @@ impl Dispatch<'_> {
     }
 
     async fn record(&self, namespace: &str, identity: &str) -> Result<Value, Error> {
+        Ok(self.record_envelope(namespace, identity).await?["value"].clone())
+    }
+
+    async fn record_envelope(&self, namespace: &str, identity: &str) -> Result<Value, Error> {
         let key = format!(
             "{}:{:x}",
             self.principal.owner,
@@ -204,7 +209,7 @@ impl Dispatch<'_> {
                 })),
             )
             .await?;
-        Ok(record["value"].clone())
+        Ok(record)
     }
 
     async fn dispatch_document(&self, collection: &str, id: &str) -> Result<Option<DispatchDocument>, Error> {

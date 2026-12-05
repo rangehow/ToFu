@@ -322,19 +322,33 @@ impl Host {
                     .map(|tools| json!(tools))
                     .map_err(CallError::Error)
             }
-            "connect_saved_server" => {
+            "connect_saved_server" | "connect_saved_servers" => {
                 let owner = owner_param(params)?;
                 if owner.is_none() || owner != self.bound_owner {
                     return Err(CallError::Invalid(
                         "Saved MCP connection requires the host's bound owner".into(),
                     ));
                 }
-                let name = str_param(params, "name")?;
-                let config = params
-                    .get("config")
-                    .filter(|value| value.is_object())
-                    .ok_or_else(|| CallError::Invalid("Missing saved MCP configuration".into()))?;
-                Ok(self.bridge(owner).connect_saved_server(name, config.clone()).await)
+                let bridge = self.bridge(owner);
+                if method == "connect_saved_server" {
+                    let name = str_param(params, "name")?;
+                    let config = params
+                        .get("config")
+                        .filter(|value| value.is_object())
+                        .ok_or_else(|| CallError::Invalid("Missing saved MCP configuration".into()))?;
+                    return Ok(bridge.connect_saved_server(name, config.clone()).await);
+                }
+                let configs = params.get("configs").and_then(Value::as_object)
+                    .filter(|map| map.values().all(Value::is_object))
+                    .ok_or_else(|| CallError::Invalid("Missing saved MCP configurations".into()))?;
+                let settled = futures::future::join_all(configs.iter().map(|(name, config)| {
+                    let bridge = &bridge;
+                    async move { (name.clone(), bridge.connect_saved_server(name, config.clone()).await) }
+                })).await;
+                let connected: Map<_, _> = settled.into_iter()
+                    .filter(|(_, receipt)| receipt["tools"].is_array())
+                    .collect();
+                Ok(json!({"connections": connected}))
             }
             "configure_server" => {
                 let bridge = self.bridge(self.owner(params)?);

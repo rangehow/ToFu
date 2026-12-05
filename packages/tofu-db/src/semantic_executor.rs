@@ -2134,11 +2134,17 @@ fn compile_turn(
             .and_then(Value::as_object)
             .ok_or(SemanticExecutionError::InvalidPayload)?;
         let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
+        let project_scope_change_id = payload.get("project_scope_change_id").map(|_| {
+            required_text(&payload, "project_scope_change_id", 128).map(str::to_owned)
+        }).transpose()?;
+        if project_assignment.is_some() && project_scope_change_id.is_some() {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
         let priority = optional_nonnegative_integer(&payload, "priority", 100)?;
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
         }
-        let now_ms = if project_assignment.is_some() {
+        let now_ms = if project_assignment.is_some() || project_scope_change_id.is_some() {
             if payload.contains_key("now_ms") {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -2155,6 +2161,7 @@ fn compile_turn(
                 request: crate::turn::AttemptDispatchWorkerRequest {
                     attempt_id,
                     project_assignment,
+                    project_scope_change_id,
                     user_id,
                     principal: Value::Object(principal.clone()),
                     tenant_label,
@@ -7865,6 +7872,16 @@ fn compile_timer(
                 timer_id: timer_id(&payload)?, request, updated_at_ms: now_unix_ms.max(1),
             }
         }
+        "timer.update" if payload.contains_key("paid_recover") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_recover")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let request = serde_json::from_value(payload["paid_recover"].clone())
+                .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            crate::timer::Request::RecoverPaidCheck {
+                timer_id: timer_id(&payload)?, request, updated_at_ms: now_unix_ms.max(1),
+            }
+        }
         "timer.update" if payload.contains_key("paid_check") => {
             if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "paid_check")) {
                 return Err(SemanticExecutionError::InvalidPayload);
@@ -7984,7 +8001,7 @@ fn compile_timer(
                     serde_json::from_value(value.clone())
                         .map_err(|_| SemanticExecutionError::InvalidPayload)
                 }).transpose()?,
-                settled_model: false,
+                settled_model: None,
                 updated_at_ms: now_unix_ms.max(1),
             }
         }

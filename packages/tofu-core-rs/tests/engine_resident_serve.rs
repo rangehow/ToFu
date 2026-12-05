@@ -7423,6 +7423,49 @@ fn exercise_fenced_project_consultation(
         });
         assert_eq!(done["value"]["modelAttempts"].as_array().unwrap().len(), 1);
         assert_eq!(done["value"]["modelAttempts"][0]["reported_tokens"], 16);
+
+        let scope = "/api/v4/project/coordination/scope-changes";
+        let command = "browser-withdraw-completed-and-unstarted";
+        let request = json!({
+            "projectPath":project,"coordinatorId":"lead","authorizationSource":source_witness,
+            "kind":"shrink","note":"Close the comparison and cancel the unstarted consultation",
+            "targets":[{"assignmentId":browser_grant,"grantRevision":1},{"assignmentId":"after-withdrawal","grantRevision":2}],
+        });
+        http.request("POST", scope, SQL_TENANT_TOKEN, Some(request.clone()), 501);
+        let attempt_id = &to_queue["projectExecution"]["attemptId"];
+        let task_id = format!("conversation-attempt:{}", attempt_id.as_str().unwrap());
+        assert!(read_worker_job(&client, &task_id).is_null());
+        let unauthorized = client.command("turn.attempt.dispatch_worker", json!({
+            "user_id":OWNER_ID,"attempt_id":attempt_id,"project_scope_change_id":"uncommitted-scope",
+            "principal":{"kind":"user","subject_id":OWNER_ID.to_string(),"owner_user_id":OWNER_ID,"tenant_id":null,"scopes":[]},
+        }).as_object(), Some("no-scope-no-cancellation-job"), None).unwrap_err();
+        assert_eq!(unauthorized.code, "database_conflict");
+        assert!(read_worker_job(&client, &task_id).is_null());
+        let response = post(scope, command, request.clone(), 200);
+        assert_eq!(response["data"]["revocations"][0]["cancellation"]["state"], "terminal", "{response}");
+        assert!(matches!(response["data"]["revocations"][1]["cancellation"]["state"].as_str(), Some("signaled" | "terminal")), "{response}");
+        let queued = read_worker_job(&client, &task_id);
+        assert!(queued["cancelRequestedAtMs"].as_u64().is_some_and(|at| at > 0), "{queued}");
+        let retry = format!("{scope}/retry");
+        let view = wait_until("scope cancellation settles the unstarted Attempt", || {
+            let response = http.request("POST", &retry, SQL_PROJECT_TOKEN, Some(json!({
+                "projectPath":project,"changeId":response["data"]["changeId"],
+            })), 200);
+            (response["data"]["stopConfirmed"] == true).then(|| response["data"].clone())
+        });
+        assert_eq!(view["revocations"][1]["cancellation"]["state"], "terminal", "{view}");
+        assert_eq!(view["notifications"].as_array().unwrap().len(), 2);
+        for notice in view["notifications"].as_array().unwrap() {
+            assert_eq!(notice["state"], "submitted", "{view}");
+            assert_eq!(notice["messageEvidence"]["id"], notice["messageId"], "{view}");
+            assert_eq!(notice["messageEvidence"]["state"], "submitted");
+        }
+        assert_eq!(post(scope, command, request, 200)["data"], view);
+        let history = format!("{scope}?path=%2Fproject&commandId={command}");
+        assert_eq!(http.request("GET", &history, SQL_PROJECT_TOKEN, None, 200)["data"]["scopeChanges"], json!([view]));
+        assert_eq!(http.request("GET", &history, SQL_TENANT_TOKEN, None, 200)["data"]["scopeChanges"], json!([]));
+        assert!(read_assignment(&client, "after-withdrawal")["value"]["modelAttempts"].as_array().unwrap().is_empty());
+        assert!(!calls.lock().unwrap().iter().any(|prompt| prompt == "after-withdrawal"));
     }
     child.terminate_and_expect_clean_exit();
     drop(provider);

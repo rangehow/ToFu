@@ -640,10 +640,13 @@ pub fn is_message_id(value: &Value) -> bool {
     Uuid::parse_str(s).is_ok_and(|u| u.hyphenated().to_string() == s)
 }
 
-pub fn mailbox_binding_key(owner: i64, project: &str, recipient: &str) -> String {
+pub fn mailbox_binding_json(owner: i64, project: &str, recipient: &str) -> String {
     let binding = json!({"owner": owner, "project": project, "recipient": recipient});
-    let raw = py_json_dumps(&binding, true, false, true);
-    sha256_hex(raw.as_bytes())
+    py_json_dumps(&binding, true, false, true)
+}
+
+pub fn mailbox_binding_key(owner: i64, project: &str, recipient: &str) -> String {
+    sha256_hex(mailbox_binding_json(owner, project, recipient).as_bytes())
 }
 
 pub fn valid_messages(

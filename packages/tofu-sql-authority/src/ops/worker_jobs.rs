@@ -830,22 +830,69 @@ fn timer_evaluation_job(
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
     cancelled: bool,
 ) -> OpResult<(String, Value)> {
-    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+    use tofu_contracts::timer_management::evaluation_job_id;
 
     let job_id = evaluation_job_id(owner as u64, timer, admission.poll_count);
     let job = claimed_job(session, &job_id, owner, &json!({
         "worker_id": admission.worker_claim.worker_id,
         "fencing_token": admission.worker_claim.fencing_token,
     }))?;
-    if job["taskKind"] != EVALUATION_JOB_KIND
-        || job["payload"]["timerId"] != timer
-        || job["payload"]["pollCount"] != admission.poll_count
-        || job["payload"]["payer"] != json!(&admission.payer)
+    if !timer_evaluation_identity(&job, timer, admission)
         || (job["cancelRequestedAtMs"] != 0) != cancelled
     {
         return fail("database_conflict", "Worker claim cannot evaluate this timer");
     }
     Ok((job_id, job))
+}
+
+fn timer_evaluation_identity(
+    job: &Value,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> bool {
+    job["taskKind"] == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && job["payload"]["timerId"] == timer
+        && job["payload"]["pollCount"] == admission.poll_count
+        && job["payload"]["payer"] == json!(&admission.payer)
+}
+
+/// Retire the exact original Worker after its durable observation was verified.
+pub(crate) fn retire_recovered_timer(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    poll_id: Option<&str>,
+) -> OpResult<()> {
+    let task = tofu_contracts::timer_management::evaluation_job_id(owner as u64, timer, admission.poll_count);
+    session.lock_key("worker_job", &task);
+    let Some(row) = scoped_job_row(session, &task, Some(owner), true)? else {
+        return fail("database_conflict", "Recovered timer Worker is missing");
+    };
+    let job = job_document(&row)?;
+    let claim = &admission.worker_claim;
+    if admission.payer.is_none()
+        || !timer_evaluation_identity(&job, timer, admission)
+        || job["claimOwner"] != claim.worker_id
+        || job["fencingToken"] != claim.fencing_token
+        || job["replayCursor"] != claim.fencing_token
+        || (job["cancelRequestedAtMs"] != 0) != poll_id.is_none()
+    {
+        return fail("database_conflict", "Recovered timer Worker claim changed");
+    }
+    if job["status"] == "cancelled" && poll_id.is_none() {
+        return Ok(());
+    }
+    let request = json!({
+        "task_id":task,"user_id":owner,"worker_id":claim.worker_id,"fencing_token":claim.fencing_token,
+        "terminal_status":if poll_id.is_some() {"succeeded"} else {"cancelled"},
+        "result_ref":poll_id.unwrap_or_default(),"replay_cursor":claim.fencing_token,"now_ms":wall_ms(),
+    });
+    let epoch = col_str(&row, "lease_authority_epoch")?;
+    if complete_job_with_claim(session, request.as_object().unwrap(), Some(&epoch))?["ok"] != true {
+        return fail("database_conflict", "Recovered timer Worker claim changed");
+    }
+    Ok(())
 }
 
 pub(crate) fn admit_timer_evaluation(
@@ -1072,6 +1119,14 @@ fn complete_timer_evaluation_cancellation(session: &Session<'_>, payload: &Paylo
 }
 
 pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    complete_job_with_claim(session, payload, None)
+}
+
+fn complete_job_with_claim(
+    session: &Session<'_>,
+    payload: &Payload,
+    recovered_epoch: Option<&str>,
+) -> OpResult<Value> {
     let task_id = required_text(payload, "task_id", 256)?;
     let worker_id = required_text(payload, "worker_id", 256)?;
     let fence = integer(payload, "fencing_token", None, Some(1), None)?;
@@ -1093,11 +1148,18 @@ pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult
     }
     session.lock_key("worker_job", &task_id);
     let row = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)?;
-    let authority = lease_authority(session)?;
-    if !live_claim(row.as_ref(), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
-        return Ok(json!({"ok": false, "error": "stale_fence_or_cancelled"}));
-    }
-    let current = row.as_ref().expect("live claim has a row");
+    let Some(current) = row.as_ref() else {
+        return Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));
+    };
+    let epoch = if let Some(epoch) = recovered_epoch {
+        epoch.to_owned()
+    } else {
+        let authority = lease_authority(session)?;
+        if !live_claim(Some(current), &worker_id, fence, &authority.epoch, authority.lease_now_ms)? {
+            return Ok(json!({"ok":false,"error":"stale_fence_or_cancelled"}));
+        }
+        authority.epoch
+    };
     if col_str(current, "task_kind")? == crate::ops::workflows::text_role::TASK_KIND {
         let owner = col_int(current, "user_id")?;
         let Some(run_id) = task_id.strip_prefix("orchestration-role:") else {
@@ -1135,7 +1197,7 @@ pub(crate) fn complete_job(session: &Session<'_>, payload: &Payload) -> OpResult
             &task_id,
             &worker_id,
             fence,
-            &authority.epoch,
+            &epoch,
             &terminal_status,
         ],
     )?;

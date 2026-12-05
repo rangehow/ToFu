@@ -518,6 +518,8 @@ export type ResourceChangeIntent =
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
+  | { operation: 'move_named_service'; service_id: string; sources: [string, string][];
+      destination: string; destination_node: string; endpoint: string }
   | { operation: 'rollback_service'; change_id: string; health_endpoint?: string }
   | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
   | { operation: 'rollback_model_endpoint'; change_id: string }

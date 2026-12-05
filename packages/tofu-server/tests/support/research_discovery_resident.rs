@@ -138,6 +138,14 @@ pub(super) fn verify(
     std::fs::copy(config, root.join("resident-storage.json")).unwrap();
     let state = root.join("data/execution-service.json");
     let log = root.join("review-resident.stderr");
+    let path = format!("/api/v4/research/records/{task}/resume");
+    let resume = || request_with_body(server.address, "POST", &path, None, "{}");
+    let unavailable = resume();
+    assert!(
+        unavailable.starts_with("HTTP/1.1 503")
+            && unavailable.contains("research_review_runtime_unavailable"),
+        "{unavailable}"
+    );
     let mut worker = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -158,9 +166,17 @@ pub(super) fn verify(
         stderr: Arc::new(Mutex::new(String::new())),
     };
     checkpoint_continue::wait_for_resident_ready(&mut worker, &state, &log);
-    let path = format!("/api/v4/research/records/{task}/resume");
-    let resume = || request_with_body(server.address, "POST", &path, None, "{}");
-    let queued = resume();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let queued = loop {
+        let response = resume();
+        if !response.starts_with("HTTP/1.1 503")
+            || !response.contains("research_review_runtime_unavailable")
+            || Instant::now() >= deadline
+        {
+            break response;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
     assert!(queued.starts_with("HTTP/1.1 202"), "{queued}");
     let request = received
         .recv_timeout(Duration::from_secs(15))

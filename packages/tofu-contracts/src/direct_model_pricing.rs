@@ -166,6 +166,15 @@ impl DirectModelPriceWitness {
     }
 
     pub fn verified_terms(&self, authority: &Value, owner: u64) -> Option<DirectModelPriceTerms> {
+        self.verified_terms_for_protocol(authority, owner, None)
+    }
+
+    pub fn verified_terms_for_protocol(
+        &self,
+        authority: &Value,
+        owner: u64,
+        protocol: Option<&str>,
+    ) -> Option<DirectModelPriceTerms> {
         if !self.valid()
             || authority["owner_user_id"] != owner
             || authority["revision"] != self.revision
@@ -204,6 +213,7 @@ impl DirectModelPriceWitness {
                 connection["connection_id"] == deployment["connection_id"]
                     && connection["provider_access_id"] == access["provider_access_id"]
                     && connection["enabled"] == true
+                    && protocol.is_none_or(|protocol| connection["protocol"] == protocol)
             })?;
         let context = offer["context_window"].as_u64()?;
         let limit = deployment["max_output_tokens"]

@@ -36,6 +36,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+mod automation_read;
+
 /// `MCP_DEGRADED_TIMEOUT_STREAK` default (the oracle's contract value).
 pub const MCP_DEGRADED_TIMEOUT_STREAK: u32 = 3;
 /// `TOOL_WAIT_COMPLETION_ALLOWANCE_MS` (lib/tools/execution_deadlines.py).
@@ -688,9 +690,13 @@ impl Bridge {
         arguments: &Map<String, Value>,
         timeout: Option<Budget>,
         options: &CallOptions,
+        automation_read: Option<&automation_read::ScopedRead>,
     ) -> Result<ToolResult, CallError> {
         let session = {
             let state = self.lock();
+            if let Some(read) = automation_read {
+                automation_read::require_current(&state, server, tool, read)?;
+            }
             state.servers.get(server).and_then(|h| h.session.clone())
         }
         .ok_or_else(|| CallError::Transport("Connection closed".into()))?;
@@ -723,6 +729,16 @@ impl Bridge {
         arguments: Value,
         options: CallOptions,
     ) -> Result<CallOutput, CallError> {
+        self.call_tool_authorized(namespaced, arguments, options, None).await
+    }
+
+    async fn call_tool_authorized(
+        &self,
+        namespaced: &str,
+        arguments: Value,
+        options: CallOptions,
+        automation_read: Option<&automation_read::ScopedRead>,
+    ) -> Result<CallOutput, CallError> {
         if Self::cancelled(&options) {
             return Err(CallError::Cancelled("MCP call cancelled".into()));
         }
@@ -742,6 +758,9 @@ impl Bridge {
                 .as_ref()
                 .and_then(|i| i.get("tool_name").and_then(Value::as_str))
                 .map_or(parsed_tool.clone(), str::to_string);
+            if let Some(read) = automation_read {
+                automation_read::require_current(&state, &server, &raw_tool, read)?;
+            }
             if disabled_tools(&state.configs, &server).contains(&raw_tool) {
                 return Err(CallError::Invalid(format!(
                     "MCP tool disabled by user: {namespaced} (re-enable it in Settings → MCP)"
@@ -941,7 +960,7 @@ impl Bridge {
 
         let started = Instant::now();
         let result = match self
-            .attempt(&server, &tool_name, &arguments_map, timeout, &options)
+            .attempt(&server, &tool_name, &arguments_map, timeout, &options, automation_read)
             .await
         {
             Ok(result) => result,
@@ -975,7 +994,7 @@ impl Bridge {
                         return Err(error);
                     }
                     return match self
-                        .attempt(&server, &tool_name, &arguments_map, timeout, &options)
+                        .attempt(&server, &tool_name, &arguments_map, timeout, &options, automation_read)
                         .await
                     {
                         Ok(result) => {
@@ -1021,7 +1040,7 @@ impl Bridge {
             &format!("[MCP:Call] {server}.{tool_name} repeating once with the renewed credential"),
         );
         match self
-            .attempt(&server, &tool_name, &arguments_map, timeout, &options)
+            .attempt(&server, &tool_name, &arguments_map, timeout, &options, automation_read)
             .await
         {
             Ok(result) => Ok(CallOutput::Result(result)),

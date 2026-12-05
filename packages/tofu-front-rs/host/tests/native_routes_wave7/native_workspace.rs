@@ -245,6 +245,11 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             ["native_roots"]
             .is_array()
     );
+    let (_, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+    let offered = &catalog["data"]["resource_center"]["discovered"]["workspaces"][0];
+    assert_eq!(offered["node_id"], "fixture-native");
+    assert_eq!(offered["directory_id"], "fixture-native.destination");
+    assert!(!offered.to_string().contains(target.to_str().unwrap()));
     let adopt = json!({
         "operation":"register_workspace",
         "paired_workspace":{"node":"Native fixture","name":"Project destination","workspace_write":true},
@@ -255,6 +260,8 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         address, "POST", collection, &admin, unknown.to_string().as_bytes(),
     ).await;
     assert_eq!(status, 400);
+    let mut adopt = adopt;
+    adopt["paired_workspace"]["directory_id"] = offered["directory_id"].clone();
     let (status, _, draft) = send_raw(
         address,
         "POST",
@@ -285,6 +292,13 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied");
+    let (_, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+    let center = &catalog["data"]["resource_center"];
+    assert!(center["discovered"]["workspaces"].is_null());
+    let approved = center["workspaces"].as_array().unwrap().iter()
+        .find(|workspace| workspace["id"] == workspace_id).unwrap();
+    assert_eq!(approved["bindings"][0]["uri"], preview["address"]);
+    assert_eq!(approved["bindings"][0]["primary"], true);
     let root = store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0
         ["native_roots"][0]
         .clone();

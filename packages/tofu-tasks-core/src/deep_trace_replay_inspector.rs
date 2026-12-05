@@ -2444,6 +2444,34 @@ impl PureSnapshotRebuilder {
     }
 }
 
+/// Fold the existing request snapshot format for the conversation wire feed.
+#[derive(Default)]
+pub struct WireSnapshots {
+    rebuilder: Option<PureSnapshotRebuilder>,
+    messages: Option<Vec<Value>>,
+    incomplete: bool,
+}
+
+impl WireSnapshots {
+    pub fn observe(&mut self, event: Value) {
+        let is_snapshot = event["type"] == SNAPSHOT_TYPE;
+        let replay = self.rebuilder.get_or_insert_with(PureSnapshotRebuilder::new);
+        if let Some(mut frame) = replay.process_row(&json!({"payload":event})) {
+            if is_snapshot {
+                self.incomplete = frame["degraded"] == true;
+                self.messages = match frame["messages"].take() {
+                    Value::Array(messages) => Some(messages),
+                    _ => None,
+                };
+            }
+        }
+    }
+
+    pub fn finish(self) -> (Option<Vec<Value>>, bool) {
+        (self.messages, self.incomplete)
+    }
+}
+
 fn snapshot_delta_restore_lineage_and_rebuild(payload: &Value) -> RpcResult<Value> {
     let mode = payload
         .get("mode")

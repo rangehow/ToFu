@@ -684,8 +684,26 @@ Expanding it reveals the providers, each provider’s approved uses when they
 differ, and the latest reachability state. Online means the provider is
 connected. Reachability comes from recorded evidence for that scope. A
 confirmed site or page can stay visible while waiting for a delegated node.
-Connection settings and topology open on demand. Open in Chat puts the URL
-or `tofu://service/<id>` in the existing draft for the user to send.
+Connection settings and topology open on demand. Open in Chat puts the
+logical address in the existing draft for the user to send. Registered
+workspaces supply the canonical URI for each binding and use the primary
+binding, or the sole binding, for the default chat action. Searching for
+another exact binding URI passes that binding to chat.
+
+The same catalog includes recent paired-node directory and named service
+declarations in `resource_center.discovered`. These are displayed as
+discovered until the owner approves access. Other offers for an approved
+service appear under its existing address. The browser passes the directory
+ID and node ID or the named service address into the normal conversation
+for registration. The directory selector `directory_id` disambiguates
+identical labels without putting a filesystem path into the conversation.
+The review still shows the exact destination and current permissions.
+`resource_query` with `discoveries: true` uses the same compact projection
+and can filter by resource, node or protocol. It makes no probes or grants.
+The directory and service declarations contain no physical paths, endpoints
+or credentials. Showing all declared endpoints in the default query was
+rejected because selecting one for approval only needs its logical identity.
+
 `resource_query` uses the same registration projection and omits live route
 evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.

@@ -28,7 +28,7 @@ pub fn schema() -> Value {
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
             "service_id":{"type":"string","description":"Optional registered dependency service."},
             "network":{
-                "description":"Find an approved shared route by public HTTP(S) URL or tofu://service address. Add workspace to check its current node instead of Home. Uses existing evidence without making a request.",
+                "description":"Find an approved shared route by public HTTP(S) URL or tofu://service address. Add workspace to check its current node instead of Home. If network.review_request is returned, use it with resource_change to open the owner review. Queries do not connect to the target.",
                 "anyOf":[
                     {"type":"string"},
                     {"type":"object","description":"Look up an exact target from registered network observations.","properties":{

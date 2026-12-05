@@ -9,8 +9,8 @@ use crate::{
     model_cutover::ModelCutover,
     network::{
         http_service::{self, HttpService},
-        public_page::{PublicWebScope, PublicWebShare},
-        service_exports::{BridgeKind, DataPolicy, NetworkServiceExport},
+        public_page::{public_web_shares, PublicPage, PublicWebScope, PublicWebShare},
+        service_exports::{evaluate_export_permission, BridgeKind, DataClassification, DataPolicy, NetworkServiceExport},
         tcp_service::{self, TcpService},
     },
     oci_service::{OciService, OciServiceSpec},
@@ -1079,6 +1079,55 @@ pub fn delegated_public_web(
     Ok(grants)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicWebApproval {
+    Approved,
+    Missing,
+    HomeOnly,
+    Restricted,
+}
+
+/// Compare the current consumer to confirmed page and site scopes. Provider
+/// availability is checked separately by the live placement owner.
+pub fn public_web_approval(
+    config: &Map<String, Value>, home: &NodeId, consumer: &NodeId, page: &PublicPage, now: f64,
+) -> Result<PublicWebApproval, String> {
+    let scopes: Vec<_> = public_web_shares(page).collect();
+    let mut home_only = false;
+    for grant in delegated_public_web(config)? {
+        if scopes.iter().any(|scope| scope.target() == grant.target) {
+            if consumer == home || grant.paired_nodes {
+                return Ok(PublicWebApproval::Approved);
+            }
+            home_only = true;
+        }
+    }
+
+    let mut restricted = false;
+    for export in crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")? {
+        if !scopes.iter().any(|scope| scope.matches_export(&export)) {
+            continue;
+        }
+        let permits = |node| {
+            export.data_policy.allowed_environments.is_empty()
+                && export.data_policy.permits(DataClassification::Public, false)
+                && evaluate_export_permission(&export, home, node, None, None, &[], now).0.effective
+        };
+        if permits(consumer) {
+            return Ok(PublicWebApproval::Approved);
+        }
+        if !export.allows_consumer(consumer) && permits(home) {
+            home_only = true;
+        } else {
+            restricted = true;
+        }
+    }
+
+    Ok(if restricted { PublicWebApproval::Restricted }
+        else if home_only { PublicWebApproval::HomeOnly }
+        else { PublicWebApproval::Missing })
+}
+
 fn remove_delegated_public_web(
     config: &mut Map<String, Value>,
     share: &PublicWebShare,
@@ -1506,6 +1555,24 @@ mod public_web_review_tests {
         assert!(exports
             .iter()
             .any(|grant| page.matches_export(grant) && grant.provider_node_id == offline));
+    }
+
+    #[test]
+    fn web_approval_distinguishes_missing_paired_access_and_explicit_policy() {
+        let home = NodeId::parse("home").unwrap();
+        let peer = NodeId::parse("peer").unwrap();
+        let site = PublicWebShare::parse("https://pages.example/", PublicWebScope::Site).unwrap();
+        let page = PublicPage::parse("https://pages.example/docs").unwrap();
+        let other = PublicPage::parse("https://pages.example:8080/docs").unwrap();
+        let config = share_public_web_following_delegation(Map::new(), &site, &home, [], false).unwrap();
+        assert_eq!(public_web_approval(&config, &home, &home, &page, 1.0).unwrap(), PublicWebApproval::Approved);
+        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::HomeOnly);
+        assert_eq!(public_web_approval(&config, &home, &home, &other, 1.0).unwrap(), PublicWebApproval::Missing);
+
+        let mut config = share_public_web(Map::new(), &site, &home, [peer.clone()], true).unwrap();
+        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::Approved);
+        config.get_mut("network_exports").unwrap()[0]["resource_allowed"] = false.into();
+        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::Restricted);
     }
 
     #[test]

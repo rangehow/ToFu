@@ -228,7 +228,12 @@ from a successful process restart.
   in-memory orchestrator or, without one, from the durable rows, and deletes
   the rows only after every record is acknowledged; otherwise the rows stay.
   A new run claiming a conversation key first records and reclaims rows an
-  earlier run left there. `get_agent_result(swarm_run_id, agent_id|agent_ids)`
+  earlier run left there. The Rust conversation resident reads terminal archives
+  through the same record address and identity checks as HTTP status. An exact
+  tool read binds the owner's selected storage tenant and the current
+  conversation, and returns the archived outcome after replacement or restart.
+  An unavailable record cannot resolve to the newer run's same-named member.
+  `get_agent_result(swarm_run_id, agent_id|agent_ids)`
   admits only the named run: the live session when it is that run, then that
   run's durable rows, then its record, which must match the caller's owner
   (record key and value), conversation and tenant. Tenants compare through

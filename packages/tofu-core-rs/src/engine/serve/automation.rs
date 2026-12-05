@@ -7,6 +7,7 @@ mod clock;
 mod event;
 mod flow;
 mod responsibility;
+mod verification;
 pub(super) use agent::AgentProvider;
 pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
@@ -164,7 +165,10 @@ fn run(
                 .and_then(|steps| steps.iter().find(|step| step["id"] == step_id))
                 .and_then(|step| step["action"].as_str())
                 .ok_or("Automation step is absent from the frozen definition")?;
-            if !matches!(action, "task.show_time" | responsibility::ACTION | flow::ACTION)
+            if !matches!(
+                action,
+                "task.show_time" | responsibility::ACTION | flow::ACTION | verification::ACTION
+            )
                 && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
             {
                 return controller.defer(actual);
@@ -233,6 +237,7 @@ impl Run<'_> {
                 "arguments":run["steps"][step_id]["arguments"],"event":run["trigger"],
             }))
             .map_err(|error| error.message),
+            verification::ACTION => verification::execute(self, run, step_id),
             _ => Err(format!(
                 "The resident cannot dispatch automation action {action}"
             )),

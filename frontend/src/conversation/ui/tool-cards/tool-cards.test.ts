@@ -138,12 +138,13 @@ describe('delegate_project_work', () => {
 
 it('opens one execution review and tracks the conversation that requested it', async () => {
   const workspace = 'tofu://workspace/reports/files/';
+  const request = { operation: 'enable_workspace_execution', workspace };
   const button = document.createElement('button');
-  button.dataset.toolWorkspaceExecutionReview = workspace;
+  button.dataset.toolResourceReview = JSON.stringify(request);
   const openConversation = vi.fn();
   let finishReview!: () => void;
   const pending = new Promise<void>((resolve) => { finishReview = resolve; });
-  const openReview = vi.fn((_address: string, _isCurrent: () => boolean) => pending);
+  const openReview = vi.fn((_request: { operation: string }, _isCurrent: () => boolean) => pending);
   const location = document.defaultView!.location;
   const originalRoute = location.hash;
   const click = () => {
@@ -158,8 +159,8 @@ it('opens one execution review and tracks the conversation that requested it', a
     expect(button.disabled).toBe(true);
     click();
     expect(openReview).toHaveBeenCalledTimes(1);
-    const [address, isCurrent] = openReview.mock.calls[0];
-    expect(address).toBe(workspace);
+    const [reviewRequest, isCurrent] = openReview.mock.calls[0];
+    expect(reviewRequest).toEqual(request);
     expect(isCurrent()).toBe(true);
     location.hash = '#/c/other';
     expect(isCurrent()).toBe(false);

@@ -3250,6 +3250,25 @@ async fn handle_router_projects(
                     project_execution_health(routes, owner_id, &binding.conversation_id)
                         .await
                         .unwrap_or_else(|| json!({"state":"unknown"}));
+                match super::projects::coordinator_report_summary(routes, owner_id, &binding).await {
+                    Ok(report) => project["lastReport"] = report,
+                    Err(_) => project["activityError"] = json!("The Coordinator report could not be read"),
+                }
+                match super::projects::coordinator_progress_summary(routes, owner_id, &binding).await {
+                    Ok(Some(summary)) => project.as_object_mut().expect("project object").extend(summary),
+                    Ok(None) => {}
+                    Err(_) => project["activityError"] = json!("The Coordinator progress could not be read"),
+                }
+                match super::project_workspace::read_router_worker_summary(
+                    routes,
+                    principal.expect("authenticated owner"),
+                    &binding,
+                )
+                .await
+                {
+                    Ok(summary) => project.as_object_mut().expect("project object").extend(summary),
+                    Err(_) => project["activityError"] = json!("The Coordinator Worker history could not be read"),
+                }
             }
             match follow_up {
                 Ok(state) => project["followUpState"] = state,

@@ -1,7 +1,7 @@
 /** Advanced coordinator management. Replacement is a revision-bound explicit
  * confirmation, never context maintenance. Uncertain writes only offer a read.
  */
-import { createAlert, createButton, createDialog } from '../ui';
+import { createAlert, createButton, createDialog, createDisclosureSummary } from '../ui';
 import { t } from '../i18n';
 import type { CoordinationBinding } from '../api/project-coordination.generated';
 import type { ProjectCoordinationPorts } from './project-coordination';
@@ -77,7 +77,7 @@ export function createCoordinationManagement(ports: ProjectCoordinationPorts, op
     section.className = 'coordination-management-section';
     const status = document.createElement('div');
     status.setAttribute('role', 'status');
-    section.append(text(t('projectCoordination.followUp.title'), 'summary'), status);
+    section.append(createDisclosureSummary(document, t('projectCoordination.followUp.title')), status);
     root.prepend(section);
     const actionLabels = {
       pause: 'projectCoordination.followUp.pause',

@@ -565,8 +565,12 @@ pub(crate) fn settle_model_check(
         "release_id":format!("{}:release", payer.request_id),
         "debit_id":format!("{}:debit", payer.request_id),
     });
-    let applied = wallet_apply_inner(session, invoice.as_object().unwrap(), true)?;
-    let recorded = applied["entry"]["note"].as_str()
+    let existing = ledger_find_row(session, &payer.wallet, "request_invoice", "reserve", &payer.request_id)?;
+    let entry = match existing {
+        Some(row) => ledger_document(&row)?,
+        None => wallet_apply_inner(session, invoice.as_object().unwrap(), true)?["entry"].clone(),
+    };
+    let recorded = entry["note"].as_str()
         .and_then(|note| serde_json::from_str::<Value>(note).ok());
     if recorded.as_ref() != Some(proof) {
         return fail("database_conflict", "Timer invoice differs from its ledger evidence");

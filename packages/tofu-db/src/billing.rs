@@ -1043,8 +1043,14 @@ pub(crate) fn settle_model_check(
         debit_id: format!("{}:debit", payer.request_id),
         occurred_at: at_seconds,
     };
-    let applied: Value = serde_json::from_slice(&wallet_apply_inner(db, t, &invoice)?)?;
-    let recorded: Value = serde_json::from_str(applied["entry"]["note"].as_str().ok_or_else(invalid)?)?;
+    let existing = find_timer_ledger(db, t, &payer.wallet, BILLING_REQUEST_INVOICE_KIND, "reserve", &payer.request_id)?;
+    let entry = if existing.is_null() {
+        let applied: Value = serde_json::from_slice(&wallet_apply_inner(db, t, &invoice)?)?;
+        applied["entry"].clone()
+    } else {
+        existing
+    };
+    let recorded: Value = serde_json::from_str(entry["note"].as_str().ok_or_else(invalid)?)?;
     if &recorded != proof {
         return Err(invalid());
     }

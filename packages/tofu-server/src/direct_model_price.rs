@@ -78,6 +78,7 @@ impl DirectModelPrice {
 mod tests {
     use super::*;
     use serde_json::json;
+    use tofu_business_domains::billing::core_ops::cost_breakdown_op;
 
     #[test]
     fn exact_offer_prices_cache_tokens_without_charging_them_as_uncached() {
@@ -105,5 +106,28 @@ mod tests {
             "prompt_tokens":3,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":4},
         }),0.2, ProviderDialect::Chat).is_none());
         assert_eq!(prices.reserve(100, 10, 0.2), Some(458));
+    }
+
+    #[test]
+    fn direct_quote_matches_wallet_component_and_margin_rounding() {
+        let quote = direct_request_quote(
+            [0.5, 1.5, 0.5, 1.5],
+            "model",
+            "provider",
+            0.37,
+            [1, 1, 1, 1],
+            json!({"prompt_tokens":3,"completion_tokens":1}),
+        )
+        .unwrap();
+        let wallet = cost_breakdown_op(&json!({
+            "model":"model","margin":0.37,"cc":{
+                "inputCostUsd":0.0000005,"outputCostUsd":0.0000015,
+                "cacheReadCostUsd":0.0000005,"cacheWriteCostUsd":0.0000015,
+            },
+        }))
+        .unwrap();
+        assert_eq!(quote["snapshot"]["componentsMicro"], wallet["components"]);
+        assert_eq!(quote["snapshot"]["marginMicro"], wallet["margin_micro"]);
+        assert_eq!(quote["cost_micro"], wallet["micro"]);
     }
 }

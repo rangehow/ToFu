@@ -71,6 +71,7 @@ impl NativeRoutes {
 
     pub(crate) async fn execute_workspace(
         &self, owner: i64, request: WorkspaceExecRequest,
+        stop: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<WorkspaceExecReply> {
         request.validate()?;
         let (workspace, alias, lease) = self.lease_registered_workspace(owner, &request.uri, false).await?;
@@ -103,15 +104,18 @@ impl NativeRoutes {
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };
-        let result = binding.execute(self, link, path, root, request).await;
+        let result = binding.execute(self, link, path, root, request, stop).await;
         drop(lease);
         let result = result?;
         match (result.receipt, result.output) {
-            (MutationReceipt::Applied { .. }, Some(output)) => Ok(WorkspaceExecReply::Finished { node, output }),
+            (MutationReceipt::Applied { .. } | MutationReceipt::CommandFinished { .. }, Some(output)) => {
+                Ok(WorkspaceExecReply::Finished { node, output })
+            }
+            (MutationReceipt::CommandFinished { cancelled: true }, None) => {
+                Ok(WorkspaceExecReply::Stopped { entered: true })
+            }
             (MutationReceipt::Refused { detail }, _) => Ok(WorkspaceExecReply::Refused { detail }),
-            (MutationReceipt::NotStarted, _) => Ok(WorkspaceExecReply::Refused {
-                detail: "The workspace command stopped before entry.".into(),
-            }),
+            (MutationReceipt::NotStarted, _) => Ok(WorkspaceExecReply::Stopped { entered: false }),
             _ => Ok(WorkspaceExecReply::Unknown {
                 detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),
             }),
@@ -167,7 +171,7 @@ impl NativeRoutes {
             MutationReceipt::Applied { summary } => Ok(format!("{summary} to {uri}")),
             MutationReceipt::Refused { detail } => Err(io::Error::other(detail)),
             MutationReceipt::NotStarted => Err(io::Error::other("The remote write ended before it changed the file.")),
-            MutationReceipt::Unknown | MutationReceipt::Busy | MutationReceipt::CommandRunning { .. } => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
+            MutationReceipt::Unknown | MutationReceipt::Busy | MutationReceipt::CommandRunning { .. } | MutationReceipt::CommandFinished { .. } => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
                 format!("The write to {uri} is unconfirmed. Read the file before retrying."))),
         }
     }

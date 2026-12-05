@@ -229,7 +229,12 @@ fn exercise(
     let cursor = first["next_cursor"].as_u64().unwrap();
     assert_eq!(cursor, task["event_replay"]["next_cursor"]);
 
-    let inspector_path = format!("{path}/requests/1");
+    let inspector_list_path = format!("{path}/requests");
+    let inspector_path = format!("{inspector_list_path}/1");
+    let live_inspection_list = matches!(exit, Exit::Completed).then(|| {
+        app.request_with_auth("GET", &inspector_list_path, "", None, &[401]);
+        app.request_one_of("GET", &inspector_list_path, TOKEN, None, &[200, 404, 503])
+    });
     let live_inspection = matches!(exit, Exit::Completed).then(|| {
         app.request_with_auth("GET", &inspector_path, "", None, &[401]);
         assert!(first_events
@@ -410,6 +415,7 @@ fn exercise(
         let foreign_http = foreign_task_reader(root, storage, &seed_credential);
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &inspector_list_path, FOREIGN_TOKEN, None, 404);
         let foreign_rounds = foreign
             .query(
                 "event.list",
@@ -485,6 +491,34 @@ fn exercise(
     let settled_inspection =
         reopened.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503]);
     let live_inspection = live_inspection.unwrap();
+    let settled_inspection_list = reopened.request_one_of(
+        "GET",
+        &inspector_list_path,
+        TOKEN,
+        None,
+        &[200, 404, 503],
+    );
+    let live_inspection_list = live_inspection_list.unwrap();
+    assert_eq!(
+        (
+            inspection_status(&live_inspection_list),
+            inspection_status(&settled_inspection_list)
+        ),
+        (200, 200),
+        "owned request list status while live and after reopening"
+    );
+    for (list, round) in [
+        (&live_inspection_list["data"], &live_inspection["data"]),
+        (&settled_inspection_list["data"], &settled_inspection["data"]),
+    ] {
+        assert_eq!(list["taskId"], task_id);
+        assert_eq!(list["requestCount"], 1);
+        assert_eq!(list["eventsAvailable"], true);
+        assert_eq!(list["coverage"], "full");
+        assert!(list["requests"]
+            .as_array()
+            .is_some_and(|rows| rows.as_slice() == std::slice::from_ref(round)));
+    }
     assert_eq!(
         (
             inspection_status(&live_inspection),
@@ -578,6 +612,18 @@ fn exercise(
     let successor = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).unwrap();
     assert_eq!(successor["currentAttemptId"], successor_id);
     assert_ne!(successor["projection"]["content"], content);
+    let predecessor_list = reopened.request("GET", &inspector_list_path, TOKEN, None, 200);
+    assert!(predecessor_list["data"] == settled_inspection_list["data"]);
+    let successor_task_id = regenerated["data"]["attempt"]["taskId"].as_str().unwrap();
+    let successor_list = reopened.request(
+        "GET",
+        &format!("/api/v4/tasks/{successor_task_id}/requests"),
+        TOKEN,
+        None,
+        200,
+    );
+    assert_eq!(successor_list["data"]["requestCount"], 0);
+    assert!(successor_list["data"]["requests"].as_array().is_some_and(Vec::is_empty));
 
     // A legacy snapshot may still be present for the predecessor. If served,
     // its content must stay bound to the predecessor after regeneration.

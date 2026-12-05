@@ -1273,6 +1273,65 @@ fn exercise_public_resident_await_device(
         )
     };
     poll("online-node", ONLINE_TOKEN, "Online Workstation");
+    // A real desktop client keeps its 15-second presence window fresh while a
+    // Turn waits to be claimed. Under a parallel suite the claim can take
+    // longer than the window, so mirror that heartbeat here. The guard joins on
+    // drop, including when an assertion panics before the explicit stop.
+    struct Heartbeat {
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        worker: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Heartbeat {
+        fn stop(mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    impl Drop for Heartbeat {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
+    }
+    let heartbeat = {
+        let address = app.address;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = std::sync::Arc::clone(&stop);
+        let worker = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let body = json!({"agent":{
+                "agent_id":"online-node","name":"Online Workstation",
+                "protocol_version":3,"execution_slots":1,"active_command_ids":[],
+                "protocol_features":{"resource_manifest":1},
+            }})
+            .to_string();
+            while !worker_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                // Best-effort heartbeat: a refused or slow connection is the
+                // same as a desktop client that dropped off the network.
+                if let Ok(mut socket) = std::net::TcpStream::connect(address) {
+                    let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                    let header = format!("X-Bridge-Secret: {ONLINE_TOKEN}");
+                    let _ = write!(socket,
+                        "POST /api/desktop/poll HTTP/1.1\r\nHost: {address}\r\n{header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let mut response = [0_u8; 64];
+                    let _ = socket.read(&mut response);
+                }
+                for _ in 0..50 {
+                    if worker_stop.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+        });
+        Heartbeat { stop, worker: Some(worker) }
+    };
     let submit = |case: &str, advertised: usize, expected: &str| {
         let conversation = format!("await-{case}");
         let accepted = app.request(
@@ -1381,6 +1440,7 @@ fn exercise_public_resident_await_device(
     assert_eq!(selector_wait(), selected);
     submit("ambiguous", 1, "Pass its agent ID");
     assert_eq!(history().len(), 2);
+    heartbeat.stop();
     child.terminate_and_expect_clean_exit();
     drop(app);
     drop(provider);

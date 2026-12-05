@@ -264,15 +264,25 @@ export function createWorldLive(onChange: () => void, push: PushPort | null): Wo
       factsInFlight = false;
       // An older server has no office facts: the derived reads stay the source.
       factsFailureStatus = typeof error?.status === 'number' ? error.status : 0;
-      if (factsFailureStatus === 404) factsSupported = false;
-      state.factsStatus = 'error';
-      state.factsError = factsFailureStatus ? `HTTP ${factsFailureStatus}` : '';
-      // A denial or an unsupported endpoint withdraws the snapshot. A
-      // retryable 500/network failure keeps the last authorized facts for
-      // reading while its error and retry remain visible.
-      if (factsFailureStatus === 404 || factsFailureStatus === 401 || factsFailureStatus === 403) {
+      if (factsFailureStatus === 404) {
+        // An older native server has no office facts endpoint. Its absence is
+        // a supported fallback, not an office failure: hints and each team's
+        // derived reads stay the source, so do not block the office on retry.
+        factsSupported = false;
+        state.factsStatus = 'ready';
+        state.factsError = '';
         store.clear();
         heldFrames.length = 0;
+      } else {
+        state.factsStatus = 'error';
+        state.factsError = factsFailureStatus ? `HTTP ${factsFailureStatus}` : '';
+        // A denial withdraws the snapshot. A retryable 500/network failure
+        // keeps the last authorized facts for reading while its error and
+        // retry remain visible.
+        if (factsFailureStatus === 401 || factsFailureStatus === 403) {
+          store.clear();
+          heldFrames.length = 0;
+        }
       }
     }).finally(() => {
       if (!valid()) return;

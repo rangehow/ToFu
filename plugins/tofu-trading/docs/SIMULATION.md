@@ -1,5 +1,25 @@
 # Historical simulation
 
+## Native replay
+
+The Rust `market` module validates immutable bar inputs and indexes them by
+symbol and date. `replay::Replay` stages the next trading day. It settles
+previously admitted orders at that day's open, updates valuations from that
+day's close, and queues fixed or adaptive risk exits on decision days. New
+decisions can then be evaluated against the staged cash and positions. A missing
+open produces a rejection on the next symbol bar. The replay records the
+decision and execution dates separately and calculates redemption fee tiers
+from the actual dates of the fills.
+
+A caller may drop a staged day without changing cash, holdings, pending orders
+or the replay date. Callers with durable settlement must persist the day before
+committing it to the in-memory replay or publishing its events. Final
+liquidation is explicit and uses the last available mark. `make test-trading`
+proves these boundaries with fixed local bars, including an overnight gap that
+reverses the stop or target outcome, an abandoned day and a failed fee
+calculation. The following sections document the retired runtime and the
+behavioral references for the remaining composition work.
+
 `tofu_trading/trading/llm_simulator.py::run_simulation` coordinates one run with
 an explicit owner identity and its owner-bound `TradingConnection`. Model output
 proposes decisions; deterministic admission, fill resolution and fee rules decide

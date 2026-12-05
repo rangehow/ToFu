@@ -17,6 +17,19 @@ pub struct ScopedFilesystem<'a> {
     authorize: &'a dyn Fn(FileAccess<'_>) -> io::Result<()>,
 }
 
+pub struct FileTextSnapshot {
+    pub prefix: FilePrefix,
+    pub sha256: String,
+    pub root_identity: [u64; 2],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileQuoteMatch {
+    Exact,
+    VersionChanged,
+    QuoteMissing,
+}
+
 impl<'a> ScopedFilesystem<'a> {
     pub fn open(
         root: &'a Path,
@@ -42,25 +55,81 @@ impl<'a> ScopedFilesystem<'a> {
         &self,
         relative: &str,
         root_identity: [u64; 2],
-        mut check: impl FnMut() -> io::Result<()>,
+        check: impl FnMut() -> io::Result<()>,
     ) -> io::Result<String> {
+        self.require_root(root_identity)?;
+        self.with_read_file(relative, |file| {
+            stream_digest(file, check, |_| Ok(())).map(|(digest, _)| digest)
+        })
+    }
+
+    /// Capture one rendered prefix and the whole-file digest from the same
+    /// authorized physical file. A source witness requires complete UTF-8 text.
+    pub fn capture_text_file(
+        &self,
+        request: &FileRead,
+        check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<FileTextSnapshot> {
+        validate_limit(request.max_bytes)?;
+        let root_identity = self.root_identity()?;
+        self.with_read_file(&request.relative, |file| {
+            let mut text = TextWindow::new(None);
+            let mut bytes = Vec::new();
+            let (sha256, total_bytes) = stream_digest(file, check, |chunk| {
+                text.accept(chunk)?;
+                let count = request
+                    .max_bytes
+                    .saturating_sub(bytes.len())
+                    .min(chunk.len());
+                bytes.extend_from_slice(&chunk[..count]);
+                Ok(())
+            })?;
+            text.finish()?;
+            if let Err(tail) = std::str::from_utf8(&bytes) {
+                bytes.truncate(tail.valid_up_to());
+            }
+            Ok(FileTextSnapshot {
+                prefix: FilePrefix { total_bytes, bytes },
+                sha256,
+                root_identity,
+            })
+        })
+    }
+
+    /// Check a new quote and complete version against the original workspace.
+    pub fn verify_text_quote(
+        &self,
+        relative: &str,
+        root_identity: [u64; 2],
+        expected_sha256: &str,
+        quote: &str,
+        check: impl FnMut() -> io::Result<()>,
+    ) -> io::Result<FileQuoteMatch> {
+        self.require_root(root_identity)?;
+        self.with_read_file(relative, |file| {
+            let mut text = TextWindow::new(Some(quote));
+            let (sha256, _) = stream_digest(file, check, |chunk| text.accept(chunk))?;
+            let has_quote = text.finish()?;
+            Ok(if expected_sha256 != sha256 {
+                FileQuoteMatch::VersionChanged
+            } else if has_quote {
+                FileQuoteMatch::Exact
+            } else {
+                FileQuoteMatch::QuoteMissing
+            })
+        })
+    }
+
+    fn root_identity(&self) -> io::Result<[u64; 2]> {
         let root = fstat(&self.directory)?;
-        if root_identity != [root.st_dev as u64, root.st_ino as u64] {
+        Ok([root.st_dev as u64, root.st_ino as u64])
+    }
+
+    fn require_root(&self, expected: [u64; 2]) -> io::Result<()> {
+        if self.root_identity()? != expected {
             return Err(io::Error::other("The file witness workspace changed"));
         }
-        self.with_read_file(relative, |mut file| {
-            let mut digest = Sha256::new();
-            let mut buffer = [0; 8192];
-            loop {
-                check()?;
-                let count = file.read(&mut buffer)?;
-                if count == 0 {
-                    break;
-                }
-                digest.update(&buffer[..count]);
-            }
-            Ok(format!("{:x}", digest.finalize()))
-        })
+        Ok(())
     }
 
     fn with_read_file<T>(
@@ -159,6 +228,78 @@ impl<'a> ScopedFilesystem<'a> {
     }
 }
 
+fn stream_digest(
+    mut file: &File,
+    mut check: impl FnMut() -> io::Result<()>,
+    mut consume: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<(String, u64)> {
+    let mut digest = Sha256::new();
+    let mut bytes = 0;
+    let mut buffer = [0; 8192];
+    loop {
+        check()?;
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            return Ok((format!("{:x}", digest.finalize()), bytes));
+        }
+        let chunk = &buffer[..count];
+        consume(chunk)?;
+        digest.update(chunk);
+        bytes += count as u64;
+    }
+}
+
+struct TextWindow<'a> {
+    quote: Option<&'a str>,
+    retained: Vec<u8>,
+    has_quote: bool,
+}
+
+impl<'a> TextWindow<'a> {
+    fn new(quote: Option<&'a str>) -> Self {
+        Self {
+            quote,
+            retained: Vec::new(),
+            has_quote: false,
+        }
+    }
+
+    fn accept(&mut self, chunk: &[u8]) -> io::Result<()> {
+        if chunk.contains(&0) {
+            return Err(invalid("A file witness requires text without NUL bytes"));
+        }
+        self.retained.extend_from_slice(chunk);
+        let text = match std::str::from_utf8(&self.retained) {
+            Ok(text) => text,
+            Err(error) if error.error_len().is_none() => {
+                std::str::from_utf8(&self.retained[..error.valid_up_to()])
+                    .expect("UTF-8 validator returned a valid prefix")
+            }
+            Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        };
+        if let Some(quote) = self.quote {
+            if !quote.is_empty() && text.contains(quote) {
+                self.has_quote = true;
+                self.quote = None;
+            }
+        }
+        let overlap = self.quote.map_or(0, |quote| quote.len().saturating_sub(1));
+        let mut pending = text.len().saturating_sub(overlap);
+        while !text.is_char_boundary(pending) {
+            pending -= 1;
+        }
+        self.retained.drain(..pending);
+        Ok(())
+    }
+
+    fn finish(self) -> io::Result<bool> {
+        // Retained data contains the quote overlap and any incomplete UTF-8 tail.
+        std::str::from_utf8(&self.retained)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        Ok(self.has_quote)
+    }
+}
+
 fn same_directory(before: &Stat, current: &Stat) -> bool {
     before.st_dev == current.st_dev && before.st_ino == current.st_ino
 }
@@ -227,6 +368,49 @@ mod tests {
         assert!(replacement
             .digest_file("result.txt", identity, || Ok(()))
             .is_err());
+    }
+
+    #[test]
+    fn a_text_snapshot_binds_the_prefix_and_cross_chunk_quotes_to_the_full_file() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let file = root.join("result.txt");
+        let quote = "资料\n🦀";
+        let text = format!("{}{}", "x".repeat(8191), quote);
+        fs::write(&file, &text).unwrap();
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Read("result.txt") => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        };
+        let scope = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let request = FileRead {
+            relative: "result.txt".into(),
+            max_bytes: 8192,
+        };
+        let snapshot = scope.capture_text_file(&request, || Ok(())).unwrap();
+        assert_eq!(snapshot.prefix.bytes, vec![b'x'; 8191]);
+        assert_eq!(snapshot.prefix.total_bytes, text.len() as u64);
+        assert_eq!(
+            snapshot.sha256,
+            format!("{:x}", Sha256::digest(text.as_bytes()))
+        );
+        let verify = |quote| {
+            scope
+                .verify_text_quote(
+                    &request.relative,
+                    snapshot.root_identity,
+                    &snapshot.sha256,
+                    quote,
+                    || Ok(()),
+                )
+                .unwrap()
+        };
+        assert_eq!(verify(quote), FileQuoteMatch::Exact);
+        assert_eq!(verify("fabricated text"), FileQuoteMatch::QuoteMissing);
+        fs::write(&file, format!("{text} updated")).unwrap();
+        assert_eq!(verify(quote), FileQuoteMatch::VersionChanged);
+        fs::write(&file, [b'a', 0xf0, 0x9f]).unwrap();
+        assert!(scope.capture_text_file(&request, || Ok(())).is_err());
     }
 
     #[test]

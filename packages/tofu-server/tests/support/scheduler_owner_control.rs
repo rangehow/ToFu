@@ -18,6 +18,14 @@ fn exercise(
     });
     let tools = json!({"creatorGrant":grant,"providerHint":"retained"});
     let now = "2026-12-05T00:00:00Z";
+    seed(
+        "conversation.create",
+        json!({
+            "conv_id":"schedule-history-target","user_id":1,
+            "title":"Scheduled history target","settings":{"model":"gpt-4.1"},
+        }),
+        "schedule-history-target",
+    );
     for (id, owner, kind, config) in [
         ("ordinary", 1, "agent", json!({"providerHint":"retained"})),
         ("project", 1, "prompt", tools.clone()),
@@ -32,6 +40,7 @@ fn exercise(
                 "task_id":id,"user_id":owner,"name":id,"schedule":"0 9 * * *",
                 "task_type":kind,"command":"Review the plan","enabled":true,
                 "tools_config":config,"created_at":now,"updated_at":now,
+                "target_conv_id":"schedule-history-target",
             }),
             id,
         );
@@ -60,6 +69,62 @@ fn exercise(
             .map(|raw| serde_json::from_str(raw).unwrap())
             .unwrap_or_else(|| value.clone())
     };
+
+    let history = |id| {
+        let response = request(
+            server.address,
+            "GET",
+            &format!("/api/v4/scheduler/tasks/{id}/history"),
+        );
+        json_response(&response, 200)["data"]["history"].clone()
+    };
+    assert_eq!(history("ordinary"), json!([]));
+    if foreign {
+        seed(
+            "scheduler.task.record_result",
+            json!({
+                "task_id":"foreign","user_id":2,"now":now,
+                "result":"Another owner's result","success":true,
+            }),
+            "foreign-run-result",
+        );
+    }
+    assert_eq!(history("foreign"), json!([]));
+    seed(
+        "scheduler.task.record_result",
+        json!({
+            "task_id":"project","user_id":1,"now":now,
+            "result":"Review failed","success":false,
+        }),
+        "project-run-result",
+    );
+    assert_eq!(
+        history("project"),
+        json!([{
+            "task_id":"project","user_id":1,"task_name":"project","time":now,
+            "success":false,"result":"Review failed",
+        }]),
+    );
+
+    if !foreign {
+        let started = request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/scheduler/tasks/ordinary/trigger",
+            None,
+            "{}",
+        );
+        let execution = json_response(&started, 200);
+        let persisted = task("ordinary", 1);
+        assert_eq!(
+            history("ordinary"),
+            json!([{
+                "task_id":"ordinary","user_id":1,"task_name":"ordinary",
+                "time":persisted["last_execution_at"],"status":"running",
+                "execution_task_id":execution["data"]["execution_task_id"],
+            }]),
+        );
+    }
 
     control("ordinary", "pause", 200);
     assert_eq!(task("ordinary", 1)["enabled"], 0);

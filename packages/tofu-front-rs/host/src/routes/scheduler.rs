@@ -18,7 +18,6 @@
 //! - `POST` `/api/v4/timer/{timer_id}/trigger`
 //!
 //! Dynamic fallthroughs to Python:
-//! - `GET /scheduler/tasks/{id}/history` when `execution_count > 0` (reads in-process ring buffer)
 //! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
 //! - `POST /timer/{id}/check` when timer is `active` (runs the readiness check)
 
@@ -179,12 +178,12 @@ pub(crate) async fn handle(
             )
             .await
         }
-        SchedulerRoute::TaskHistory(task_id) => {
+        SchedulerRoute::TaskHistory(task_id) => Some(
             handle_task_history(
                 routes, method, path, &task_id, headers, principal, request_id,
             )
-            .await
-        }
+            .await,
+        ),
         SchedulerRoute::PollLog(task_id) => Some(
             handle_poll_log(
                 routes, method, path, &task_id, query, headers, principal, request_id,
@@ -832,6 +831,54 @@ async fn handle_timer_status(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
+// Older deployments kept prior history in memory. The durable task row
+// witnesses the latest execution or the latest recorded scheduler run.
+fn latest_persisted_history(task: &Map<String, Value>) -> Option<Value> {
+    let text = |key| {
+        task.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+    };
+    let mut entry = json!({
+        "task_id": text("id")?,
+        "user_id": task.get("user_id").and_then(Value::as_i64)?,
+        "task_name": task.get("name").and_then(Value::as_str).unwrap_or_default(),
+    });
+    if task.get("execution_count").and_then(Value::as_i64).unwrap_or(0) > 0 {
+        if let (Some(time), Some(execution_id), Some(status @ ("running" | "ok" | "error"))) = (
+            text("last_execution_at"),
+            text("last_execution_task_id"),
+            text("last_execution_status"),
+        ) {
+            entry["time"] = json!(time);
+            entry["execution_task_id"] = json!(execution_id);
+            entry["status"] = json!(status);
+            match status {
+                "ok" => entry["success"] = json!(true),
+                "error" => entry["success"] = json!(false),
+                _ => {}
+            }
+            return Some(entry);
+        }
+    }
+
+    if task.get("run_count").and_then(Value::as_i64).unwrap_or(0) <= 0 {
+        return None;
+    }
+    entry["time"] = json!(text("last_run")?);
+    entry["success"] = match text("last_status")? {
+        "ok" => json!(true),
+        "failed" => json!(false),
+        _ => return None,
+    };
+    let result = task
+        .get("last_result")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    entry["result"] = json!(result.chars().take(2000).collect::<String>());
+    Some(entry)
+}
+
 async fn handle_task_history(
     routes: &NativeRoutes,
     method: &Method,
@@ -840,44 +887,24 @@ async fn handle_task_history(
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
+) -> Response<BoxBody> {
     let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("scheduler.task.get", get_payload).await {
-        Ok(Value::Null) => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({"history": []}),
-            request_id,
-        )),
-        Ok(Value::Object(obj)) => {
-            let exec_count = obj
-                .get("execution_count")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if exec_count == 0 {
-                Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"history": []}),
-                    request_id,
-                ))
-            } else {
-                // Task has executions that may live in Python's in-process ring buffer.
-                None
-            }
+    let payload = Map::from_iter([
+        ("task_id".to_owned(), Value::from(task_id)),
+        ("user_id".to_owned(), Value::from(owner_id)),
+    ]);
+    match routes.query("scheduler.task.get", payload).await {
+        Ok(task) => {
+            let history: Vec<_> = task
+                .as_object()
+                .and_then(latest_persisted_history)
+                .into_iter()
+                .collect();
+            v4_conditional_read_response(method, headers, &json!({"history":history}), request_id)
         }
-        Ok(_) => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({"history": []}),
-            request_id,
-        )),
-        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
 

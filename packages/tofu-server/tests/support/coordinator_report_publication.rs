@@ -10,30 +10,44 @@ const CONVERSATION: &str = "coordinator-native-report-publication";
 const TITLE: &str = "Verified project checkpoint";
 const MESSAGE: &str = "The staged prototype passed the scoped verification.";
 const CALL: &str = "publish-report-fixture";
+const BOARD_TASK: &str = "a1111111111111111111111111111111";
+const ARCHIVED_TASK: &str = "b1111111111111111111111111111111";
+const STALE_TASK: &str = "c1111111111111111111111111111111";
 
 #[test]
 fn sqlite_coordinator_tool_publishes_a_visible_report() {
-    verify(true, true);
+    verify(true, true, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_tool_publishes_a_visible_report() {
-    verify(false, true);
+    verify(false, true, false);
 }
 
 #[test]
 fn sqlite_coordinator_turn_reaches_the_model() {
-    verify(true, false);
+    verify(true, false, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_coordinator_turn_reaches_the_model() {
-    verify(false, false);
+    verify(false, false, false);
 }
 
-fn verify(sqlite: bool, publish: bool) {
+#[test]
+fn sqlite_coordinator_report_links_task_titles_through_the_receipt() {
+    verify(true, true, true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_coordinator_report_links_task_titles_through_the_receipt() {
+    verify(false, true, true);
+}
+
+fn verify(sqlite: bool, publish: bool, task_links: bool) {
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -75,6 +89,46 @@ fn verify(sqlite: bool, publish: bool) {
         }),
         "report-coordinator-binding",
     );
+
+    if task_links {
+        use tofu_turn_lifecycle::task_history::scope_prefix;
+        let scope = json!({
+            "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
+        });
+        let board_path = serde_json::to_string(project).unwrap();
+        let board_key = tofu_project::dispatch_repo_ext::seg_key(&board_path);
+        seed("record.put", json!({
+            "namespace":"project.coordinator.progress.v1","key":format!("1:{board_key}"),
+            "user_id":1,"expected_version":0,"value":{
+                "scope":scope,
+                "board":{"summary":"Prototype verification","revision":7,"updatedAt":5,
+                    "tasks":[{"title":"Review prototype","status":"completed"}]},
+                "taskKeys":[BOARD_TASK],
+                "historyDelta":[{"key":BOARD_TASK,"title":"Review prototype","formerTitles":["Prototype draft"],
+                    "status":"completed","changedRevision":7,"changedAt":5}],
+            },
+        }), "report-progress-head");
+        let active_prefix = scope_prefix(&scope);
+        let mut prior_scope = scope;
+        prior_scope["bindingRevision"] = json!(2);
+        let stale_prefix = scope_prefix(&prior_scope);
+        for (prefix, key, record, command) in [
+            (active_prefix.as_str(), BOARD_TASK,
+                json!({"key":BOARD_TASK,"title":"Old cached label","changedRevision":6,"changedAt":4}),
+                "report-progress-index-behind"),
+            (active_prefix.as_str(), ARCHIVED_TASK,
+                json!({"key":ARCHIVED_TASK,"title":"Archive findings","status":"completed",
+                    "changedRevision":6,"changedAt":4}), "report-progress-indexed-history"),
+            (stale_prefix.as_str(), STALE_TASK,
+                json!({"key":STALE_TASK,"title":"Wrong binding task","changedRevision":6,"changedAt":4}),
+                "report-progress-index-other-binding"),
+        ] {
+            seed("record.put", json!({
+                "namespace":"project.coordinator.progress.history.v1",
+                "key":format!("{prefix}{key}"),"user_id":1,"expected_version":0,"value":record,
+            }), command);
+        }
+    }
 
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = provider.local_addr().unwrap();
@@ -181,7 +235,14 @@ fn verify(sqlite: bool, publish: bool) {
             offer.send(None).unwrap();
             return;
         }
-        let arguments = json!({"title":TITLE,"message":MESSAGE,"kind":"progress"});
+        let mut arguments = json!({"title":TITLE,"message":MESSAGE,"kind":"progress"});
+        if task_links {
+            arguments["kind"] = json!("delivery");
+            arguments["tasks"] = json!([
+                " prototype   DRAFT ", "Review prototype", "Archive findings",
+                "Unknown title", "Wrong binding task",
+            ]);
+        }
         send(
             &mut wire,
             json!({"tool_calls":[{"index":0,"id":CALL,"type":"function",
@@ -320,6 +381,27 @@ fn verify(sqlite: bool, publish: bool) {
         200,
     );
     assert_eq!(reopened["data"], reports["data"]);
+    if task_links {
+        let tasks = json!([
+            {"key":BOARD_TASK,"title":"Review prototype"},
+            {"key":ARCHIVED_TASK,"title":"Archive findings"},
+        ]);
+        assert_eq!(receipt["tasks"], tasks, "{receipt}");
+        assert_eq!(receipt["unlinked_tasks"], json!(["Unknown title", "Wrong binding task"]));
+        let turn_id = receipt["turnId"].as_str().unwrap();
+        for key in [BOARD_TASK, ARCHIVED_TASK] {
+            let deliverables = json_response(&get(cold_api.address, &format!(
+                "/api/v4/project/coordination/deliverables?path={encoded}&conversationId={CONVERSATION}&task={key}"
+            )), 200);
+            let report = deliverables["data"]["items"].as_array().unwrap().iter()
+                .find(|item| item["id"] == format!("report:{turn_id}"))
+                .unwrap_or_else(|| panic!("Missing/report in task-filtered deliverables: {deliverables}"));
+            assert_eq!(report["tasks"], tasks, "{deliverables}");
+        }
+        let prefix = tofu_turn_lifecycle::task_history::report_links_prefix(1, project, CONVERSATION);
+        let query = json!({"namespace":"project.coordinator.report_links.v1","prefix":prefix,"user_id":1});
+        assert_eq!(client.query("record.list", query.as_object(), None, None).unwrap(), json!([]));
+    }
     let followup = json_response(&request_with_body(
         cold_api.address, "POST", &path, None,
         &json!({"commandId":"report-coordinator-followup","message":"Check the next project step.",

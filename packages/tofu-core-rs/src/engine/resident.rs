@@ -268,8 +268,12 @@ impl ControlEndpoint {
         Self::read_service_state(path, true, None).map(|state| state.map(|(endpoint, _)| endpoint))
     }
 
-    pub fn current_service_has_capability(path: &Path, capability: &str) -> bool {
-        matches!(Self::read_service_state(path, true, Some(capability)), Ok(Some(_)))
+    /// Locate the current ready incarnation only when it declares the requested capability.
+    pub fn current_service_with_capability(path: &Path, capability: &str) -> Option<Self> {
+        Self::read_service_state(path, true, Some(capability))
+            .ok()
+            .flatten()
+            .map(|(endpoint, _)| endpoint)
     }
 
     /// Return the verified PID of the manager's current ready execution process.

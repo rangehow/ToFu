@@ -589,6 +589,19 @@ pub(in crate::routes::devices) async fn confirm(
             };
             let tenant = tenant_id_str(Some(principal));
             let candidate = match &record.intent {
+                ChangeIntent::SetPublicWebAudience { endpoint, scope, paired_nodes } => {
+                    if !cfg!(target_os = "linux") || !tenant.is_empty() {
+                        return v4_bad_request(method, "Shared page reading requires a personal Home on Linux.", path, request_id);
+                    }
+                    tofu_resource_fabric::changes::parse_public_web_share(endpoint, *scope)
+                        .and_then(|share| tofu_resource_fabric::changes::set_public_web_audience(
+                            existing,
+                            &share,
+                            &tofu_resource_fabric::NodeId::parse("home").expect("stable Home identity"),
+                            *paired_nodes,
+                            crate::routes::now_millis() as f64 / 1000.0,
+                        ))
+                }
                 ChangeIntent::MoveNamedService { plan } => match Box::pin(
                     super::public_page::verify_named_service_move(routes, owner, &tenant, plan)
                 ).await {

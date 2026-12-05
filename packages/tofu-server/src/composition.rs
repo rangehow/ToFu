@@ -201,6 +201,7 @@ pub fn compose_with_resident(
             .with_task_execution(Arc::clone(&task_execution))
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
+    let routes = routes.with_project_root(crate::config::project_root());
     let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())

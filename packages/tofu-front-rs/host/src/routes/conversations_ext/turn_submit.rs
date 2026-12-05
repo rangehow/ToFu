@@ -536,7 +536,7 @@ pub(super) async fn submit(
         let Some(account) = antigravity::verified_account(&routing) else {
             return v4_forbidden(method, "A verified Antigravity CLI account is required", path, request_id);
         };
-        if !routes.task_execution().is_some_and(|execution| execution.antigravity_turn_ready()) {
+        if !super::super::oauth::antigravity_turn_ready(routes).await {
             return unavailable();
         }
         Some(account.to_owned())

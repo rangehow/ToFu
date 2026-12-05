@@ -60,6 +60,16 @@ pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> 
         )
 }
 
+/// Probe the resident capability off the HTTP event loop for catalog reads and Turn admission.
+pub(super) async fn antigravity_turn_ready(routes: &NativeRoutes) -> bool {
+    let Some(execution) = routes.task_execution().cloned() else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || execution.antigravity_turn_ready())
+        .await
+        .unwrap_or(false)
+}
+
 /// Project the existing personal CLI binding and its reconstructible catalog for the composer.
 pub(super) async fn antigravity_runtime_catalog(
     routes: &NativeRoutes,
@@ -69,21 +79,8 @@ pub(super) async fn antigravity_runtime_catalog(
         principal.filter(|ctx| ctx.has_scope("admin") && supports_antigravity(routes, ctx))?;
     let boundary = super::model_routing::model_routing_boundary(ctx.owner_user_id?, "");
     let routing = routes.query("model_routing.get", boundary).await.ok()?;
-    let accounts = routing
-        .get("document")?
-        .get(tofu_oauth::accounts::ACCOUNT_FIELD)?
-        .as_array()?;
-    let verified = accounts.iter().any(|row| {
-        row.get("provider").and_then(Value::as_str) == Some("antigravity")
-            && row.get("method").and_then(Value::as_str) == Some("local_cli")
-            && row
-                .get("expires_at")
-                .and_then(Value::as_f64)
-                .is_some_and(|time| time >= 1.0)
-    });
-    if !verified {
-        return None;
-    }
+    tofu_core_utils::antigravity::verified_account(&routing)?;
+    let available = antigravity_turn_ready(routes).await;
 
     let cached = tokio::fs::read(antigravity_cache_path(&routes.data_dir()))
         .await
@@ -101,8 +98,7 @@ pub(super) async fn antigravity_runtime_catalog(
         "label": "Antigravity (CLI)",
         "brand": "antigravity",
         "connected": true,
-        // Native Turn admission currently declines external runtime requests.
-        "availability": "no_route",
+        "availability": if available { "available" } else { "no_route" },
         "refreshing": models.is_empty(),
         "models": models,
     }))

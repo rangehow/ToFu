@@ -256,12 +256,22 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
             );
         }
         if let Some(flow) = owned_flow {
+            let result = flow.result_turn(final_text, completion.error);
             let request = json!({
                 "user_id":user_id,"conv_id":flow.conversation_id,"title":text_or_empty(payload, "name"),
                 "created_at":now,"updated_at":now,
             });
             crate::ops::conversations::conversation_create(
                 session, request.as_object().expect("flow conversation creation"),
+            )?;
+            let request = json!({
+                "user_id":user_id,"conversation_id":flow.conversation_id,"command_id":result.id,
+                "turn_id":result.id,"actor":"assistant","kind":"orchestration","run_id":flow.run_id,
+                "status":result.status,"projection":result.projection,"settlement":result.settlement,
+                "created_at":now,"now_ms":now,
+            });
+            crate::ops::turns::append_settled_with_change(
+                session, request.as_object().expect("flow result turn"),
             )?;
         }
         return Ok(json!({"created": true, "completed_control_flow": true}));

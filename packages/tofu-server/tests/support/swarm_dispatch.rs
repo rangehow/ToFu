@@ -28,16 +28,27 @@ fn tofudb_swarm_isolates_sibling_failure_and_preserves_both_archives() {
 
 #[test]
 fn sqlite_poll_reads_only_the_current_conversations_swarm() {
-    verify_swarm_poll(true);
+    verify_swarm_poll(true, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_poll_reads_only_the_current_conversations_swarm() {
-    verify_swarm_poll(false);
+    verify_swarm_poll(false, false);
 }
 
-fn verify_swarm_poll(sqlite: bool) {
+#[test]
+fn sqlite_swarm_poll_waits_for_the_actual_member_completion() {
+    verify_swarm_poll(true, true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_poll_waits_for_the_actual_member_completion() {
+    verify_swarm_poll(false, true);
+}
+
+fn verify_swarm_poll(sqlite: bool, wait: bool) {
     let root = scratch("swarm-poll-proof");
     let sql = sqlite.then(|| super::manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -55,7 +66,7 @@ fn verify_swarm_poll(sqlite: bool) {
         id:"native-agent", role:"researcher", objective:OBJECTIVE,
         outcome:MemberOutcome::Answer(CHILD_RESULT),
     };
-    run_roster_with_poll(&root, &connection, &client, 1, &[member], true);
+    run_roster_with_poll(&root, &connection, &client, 1, &[member], true, wait);
 }
 
 fn verify_independent_swarm_roster(sqlite: bool) {
@@ -354,12 +365,12 @@ fn run_roster(
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, members: &[MemberFixture],
 ) -> String {
-    run_roster_with_poll(root, connection, client, revision, members, false)
+    run_roster_with_poll(root, connection, client, revision, members, false, false)
 }
 
 fn run_roster_with_poll(
     root: &Path, connection: &Value, client: &StorageV2Client,
-    revision: u64, members: &[MemberFixture], probe_poll: bool,
+    revision: u64, members: &[MemberFixture], probe_poll: bool, probe_wait: bool,
 ) -> String {
     let call_id = format!("spawn-{revision}");
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -507,7 +518,11 @@ fn run_roster_with_poll(
                 publish.send(("receipt", receipt)).unwrap();
                 if probe_poll {
                     let permit = poll_allowed.take().unwrap();
-                    let arguments = json!({"ids":[offered[0].id,offered[0].id]}).to_string();
+                    let mut arguments = json!({"ids":[offered[0].id,offered[0].id]});
+                    if probe_wait {
+                        arguments["wait_s"] = json!(90);
+                    }
+                    let arguments = arguments.to_string();
                     handlers.push(thread::spawn(move || {
                         permit.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
                         send(&mut wire, json!({"tool_calls":[{"index":0,"id":"swarm-poll-live","type":"function",
@@ -574,6 +589,12 @@ fn run_roster_with_poll(
     }
     if probe_poll {
         allow_poll.send(()).unwrap();
+    }
+    if probe_wait {
+        let early = received.recv_timeout(Duration::from_secs(2));
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "Swarm poll returned while the actual member was still held: {early:?}");
+    } else if probe_poll {
         let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         assert_eq!(event, "poll-live");
         let output = output.as_str().unwrap();
@@ -618,6 +639,14 @@ fn run_roster_with_poll(
         }
     }
     if probe_poll {
+        if probe_wait {
+            let (event, value) = received.recv_timeout(Duration::from_secs(15))
+                .expect("committed member completion woke poll before its deadline");
+            assert_eq!(event, "poll-live");
+            let output = value.as_str().unwrap();
+            assert!(output.contains("\"agent_status\":\"completed\"") && output.contains(CHILD_RESULT), "{output}");
+            assert!(output.contains(&format!("\"swarm_run_id\":\"{run}\"")), "{output}");
+        }
         wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
         for (conversation, prompt, expected) in [
             (CONVERSATION, "Poll the finished fixture member.", "poll-completed"),

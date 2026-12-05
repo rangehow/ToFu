@@ -115,6 +115,8 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
+    #[cfg(target_os = "linux")]
+    pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
@@ -170,6 +172,8 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             native_swarm: None,
+            #[cfg(target_os = "linux")]
+            swarm_sessions: None,
             guidance_turn_id: None,
             device_wait: None,
             timer_creation: None,
@@ -1043,12 +1047,17 @@ impl ProductionToolPort {
                     };
                     self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, &args, cancel))
                 }
-                "spawn_agents" | "spawn_subagent" => match &self.native_swarm {
-                    Some(launch) => launch.spawn(call, &args, cancel),
-                    None => ToolRun::RefusedBeforeEntry {
-                        reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
-                    },
-                },
+                "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
+                    if let Err(refused) = ctx.verify_owner() {
+                        return refused;
+                    }
+                    match &self.native_swarm {
+                        Some(launch) => launch.spawn(call, &args, cancel),
+                        None => ToolRun::RefusedBeforeEntry {
+                            reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
+                        },
+                    }
+                }),
                 swarm_archive::NAME if args.get("swarm_run_id").is_some() => self
                     .run_storage_tool(call, |ctx| swarm_archive::run(ctx, &args, cancel)),
                 "get_agent_result" | "list_agents" | "subagent_status" => self

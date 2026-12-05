@@ -1,6 +1,7 @@
 //! Owned assignment history and exact lookups over the dispatch storage contract.
 
 use super::*;
+use std::collections::BTreeSet;
 use tofu_contracts::project_dispatch::{
     CUTOVER_FORMAT, HISTORY_PAGE_ROWS as PAGE_ROWS, LEGACY_NAMESPACE, STORAGE_FORMAT,
 };
@@ -70,8 +71,13 @@ impl Dispatch<'_> {
     }
 
     async fn history_view(&self, row: &Value, preview: bool) -> Result<Value, Error> {
+        let projection = if preview {
+            ExecutionProjection::Preview(CONTENT_PREVIEW_CHARS)
+        } else {
+            ExecutionProjection::Full
+        };
         let execution = match self
-            .read_execution(row, false, preview.then_some(CONTENT_PREVIEW_CHARS))
+            .read_execution(row, false, projection)
             .await?
         {
             Some((attempt, turn)) => {
@@ -208,7 +214,11 @@ impl Dispatch<'_> {
         )
     }
 
-    async fn history_page(&self, cursor: Option<&str>, project_key: &str) -> Result<Value, Error> {
+    async fn history_rows(
+        &self,
+        cursor: Option<&str>,
+        project_key: &str,
+    ) -> Result<(Vec<Value>, Value), Error> {
         let prefix = format!("{project_key}:indexes:{ORDER_INDEX}");
         let parsed =
             hist_parse_cursor(&json!(cursor), &prefix).map_err(|_| Error::InvalidHistory)?;
@@ -281,14 +291,88 @@ impl Dispatch<'_> {
         for (key, row) in selected {
             keys.push(key);
             if self.visible(&row) {
-                rows.push(self.history_view(&row, true).await?);
+                rows.push(row);
             }
         }
         let cursors = hist_page_cursors(&keys, reverse, after, has_more);
+        Ok((rows, cursors))
+    }
+
+    async fn history_page(&self, cursor: Option<&str>, project_key: &str) -> Result<Value, Error> {
+        let (records, cursors) = self.history_rows(cursor, project_key).await?;
+        let mut rows = Vec::with_capacity(records.len());
+        for row in records {
+            rows.push(self.history_view(&row, true).await?);
+        }
         Ok(
             json!({"assignments":rows,"olderCursor":cursors["olderCursor"],"newerCursor":cursors["newerCursor"]}),
         )
     }
+}
+
+pub(in crate::routes) async fn read_router_worker_summary(
+    routes: &NativeRoutes,
+    auth: &AuthContext,
+    binding: &crate::routes::router::CoordinationBinding,
+) -> Result<Map<String, Value>, RouteStorageError> {
+    use tofu_project::dispatch_continuation_delegation::cont_worker_phase;
+
+    let result = async {
+        let input = object(json!({"projectPath":binding.project_path}));
+        let dispatch = context(routes, auth, &input)?;
+        let (assignments, cursors) = dispatch.history_rows(None, &dispatch.history_key()).await?;
+        let mut active_workers = 0;
+        let mut active_requests = BTreeSet::new();
+        for assignment in &assignments {
+            let request = &assignment["request"];
+            if request["coordinatorId"].as_str() != Some(binding.conversation_id.as_str())
+                || assignment["grant"]["bindingRevision"].as_i64() != Some(binding.revision)
+                || request["profile"]["mode"] == "coordinator"
+                || assignment["grant"]["revoked"] != false
+            {
+                continue;
+            }
+            let execution = dispatch
+                .read_execution(assignment, false, ExecutionProjection::Metadata)
+                .await?;
+            let status = match execution {
+                Some((attempt, turn)) => cont_execution_status(&attempt, &turn, "lead_hold"),
+                None => "queued".to_owned(),
+            };
+            if matches!(
+                cont_worker_phase(&json!({"status":status})),
+                "running" | "on_hold"
+            ) {
+                let source = request["authorizationSource"]["turnId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| integrity("Active Worker request has no source Turn"))?;
+                active_workers += 1;
+                active_requests.insert(source);
+            }
+        }
+        let coverage = if cursors["olderCursor"].is_null() {
+            "complete"
+        } else {
+            "newest_page"
+        };
+        Ok(object(json!({
+            "activeWorkers":active_workers,
+            "activeRequests":active_requests.len(),
+            "workersCoverage":coverage,
+        })))
+    }
+    .await;
+    result.map_err(|error| match error {
+        Error::Storage(error) => error,
+        _ => RouteStorageError::new(
+            "database_integrity",
+            "Invalid Coordinator Worker history",
+            false,
+            None,
+            None,
+        ),
+    })
 }
 
 pub(in crate::routes) async fn read_assignment_history(

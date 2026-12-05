@@ -3205,6 +3205,9 @@ target execution authority. See
   The board summary and commitment counts come from the existing progress head
   for that binding revision. An open commitment appears overdue here after its
   due time has passed and a wake has been recorded.
+  Worker activity reads the newest owned assignment page for the current
+  Coordinator binding. It counts queued, pending, running and held Workers and distinct
+  request Turns, and reports whether the first page covers the whole history.
 - Browser (R8): `frontend/src/features/global-router.ts` renders the main
   coordinator card (总负责人 / Main coordinator) with the project coordinator
   card's classes into `#globalRouterEntry`, the leader slot just above

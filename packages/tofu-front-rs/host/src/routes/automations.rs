@@ -25,6 +25,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use tofu_business_domains::automations::contract_and_conditions::storage_schema;
 use tofu_business_domains::automations::definitions_and_events::{
     validate_action_contract_doc, validate_action_value,
 };
@@ -40,7 +41,6 @@ const NS_PRESENTATION: &str = "automation.presentations.v1";
 const NS_SKILL_SOURCE: &str = "automation.skillSources.v1";
 
 const SKILL_SOURCE_ID: &str = "mtskills";
-const SKILL_SOURCE_CONTRACT: &str = "tofu.automation-skill-source/v1";
 const PROJECT_CONTRACT: &str = "tofu.automation-project/v1";
 const SAFE_INTEGER_MAX: i64 = 9_007_199_254_740_991;
 const MAX_PAGE_ROWS: usize = 8;
@@ -719,8 +719,10 @@ fn handle_actions(
 }
 
 fn skill_source_cred_scope(owner_id: i64, tenant: &str) -> String {
-    let raw = format!("tofu.mtskills-credential-scope/v1\n{owner_id}\n{tenant}");
-    sha256_hex(raw.as_bytes())[..24].to_owned()
+    let domain = storage_schema()["x-skillSource"]["credentialScopeDomain"]
+        .as_str()
+        .expect("skill-source credential scope domain");
+    tofu_knowledge_studio::skills::automation_records::credential_scope(domain, owner_id, tenant)
 }
 
 fn skill_source_cred_seal(owner_id: i64, tenant: &str, token: &str) -> String {
@@ -747,73 +749,14 @@ fn is_valid_skill_source_cred_ref(owner_id: i64, tenant: &str, reference: &str) 
 
 fn validate_skill_source_entity(scope: &Scope, entity: &VersionedEntity) -> Result<Value, AutoErr> {
     let val = &entity.value;
-    let exact_keys = [
-        "contract",
-        "id",
-        "ownerId",
-        "tenantId",
-        "environment",
-        "active",
-        "credentialRef",
-        "credentialSeal",
-        "createdAt",
-        "updatedAt",
-        "command",
-    ];
-    let tenant_str = scope.tenant_opt.as_deref().unwrap_or("");
-    let keys_ok = val.len() == exact_keys.len() && exact_keys.iter().all(|k| val.contains_key(*k));
-    let env_ok = val
-        .get("environment")
-        .and_then(Value::as_str)
-        .is_some_and(|e| matches!(e, "prod" | "test" | "dev"));
-    let owner_ok = val.get("ownerId").and_then(is_strict_int) == Some(scope.owner_id);
-    let tenant_ok = match &scope.tenant_opt {
-        None => val.get("tenantId").is_some_and(Value::is_null),
-        Some(t) => val.get("tenantId").and_then(Value::as_str) == Some(t.as_str()),
-    };
-    let active = val.get("active").and_then(Value::as_bool);
-    let cred_ref = val.get("credentialRef");
-    let cred_seal = val.get("credentialSeal");
-    let cred_ok = match (cred_ref, cred_seal, active) {
-        (Some(Value::Null), Some(Value::Null), Some(false)) => true,
-        (Some(Value::String(r)), Some(Value::String(s)), Some(_)) => {
-            is_valid_skill_source_cred_ref(scope.owner_id, tenant_str, r) && is_lower_hex_64(s)
-        }
-        _ => false,
-    };
-    let cmd_ok = val
-        .get("command")
-        .and_then(Value::as_object)
-        .is_some_and(|c| {
-            c.len() == 3
-                && c.get("id")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_valid_request_id)
-                && c.get("digest")
-                    .and_then(Value::as_str)
-                    .is_some_and(is_lower_hex_64)
-                && c.get("actorSubjectId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|a| !a.is_empty() && a.chars().count() <= 256)
-        });
-    let valid = keys_ok
-        && val.get("contract").and_then(Value::as_str) == Some(SKILL_SOURCE_CONTRACT)
-        && val.get("id").and_then(Value::as_str) == Some(SKILL_SOURCE_ID)
-        && owner_ok
-        && tenant_ok
-        && env_ok
-        && cred_ok
-        && cmd_ok
-        && val
-            .get("createdAt")
-            .and_then(is_strict_int)
-            .is_some_and(|t| (1..=SAFE_INTEGER_MAX).contains(&t))
-        && val
-            .get("updatedAt")
-            .and_then(is_strict_int)
-            .is_some_and(|t| (1..=SAFE_INTEGER_MAX).contains(&t))
-        && entity.version <= SAFE_INTEGER_MAX;
-    if !valid {
+    tofu_knowledge_studio::skills::automation_records::validate_owned_source_record(
+        val,
+        scope.owner_id,
+        scope.tenant_opt.as_deref().unwrap_or_default(),
+        storage_schema(),
+    )
+    .map_err(|_| AutoErr::integrity("Invalid owned source record"))?;
+    if entity.version > SAFE_INTEGER_MAX {
         return Err(AutoErr::integrity("Invalid owned source record"));
     }
     let cred_configured = !val.get("credentialRef").is_none_or(Value::is_null);

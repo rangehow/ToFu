@@ -3134,6 +3134,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         );
     }
     tools.native_swarm = swarm;
+    #[cfg(target_os = "linux")]
+    {
+        tools.swarm_sessions = Some(Arc::clone(&ctx.swarms));
+    }
     if let Some(scratch) = ctx.scratch.clone() {
         tools = tools.with_scratch(scratch);
     }

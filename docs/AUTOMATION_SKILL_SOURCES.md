@@ -18,6 +18,8 @@ allowlisted environment, active state, expected revision and stable request ID.
 Omitting the credential retains its version; null explicitly removes it.
 An active binding requires a sealed credential. Public responses contain only
 configuration state, revision and timestamps, never token, reference or seal.
+The HTTP projection uses the Rust skills domain to validate the closed source
+record against the authenticated owner and tenant before exposing that state.
 
 `automation.skills.source.update` atomically preserves immutable identity and
 created time, applies revision CAS and returns the original semantic result on

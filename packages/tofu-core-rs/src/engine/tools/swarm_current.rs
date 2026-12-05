@@ -9,7 +9,8 @@ use tofu_storage_client::{StorageError, StorageResult};
 use super::storage_tools::{default_swarm_key, StorageToolContext};
 
 pub(super) struct CurrentSwarm {
-    run_id: String,
+    pub(super) key: String,
+    pub(super) run_id: String,
     agents: BTreeMap<String, Value>,
 }
 
@@ -121,7 +122,7 @@ pub(super) fn read_current_swarm(ctx: &StorageToolContext<'_>) -> StorageResult<
             return Err(invalid_snapshot());
         }
     }
-    Ok(Some(CurrentSwarm { run_id: run_id.to_owned(), agents }))
+    Ok(Some(CurrentSwarm { key, run_id: run_id.to_owned(), agents }))
 }
 
 fn invalid_snapshot() -> StorageError {

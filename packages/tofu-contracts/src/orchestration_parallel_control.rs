@@ -1,9 +1,9 @@
-//! Shared proof of disjoint sequential fork/join regions with passive control branches.
+//! Shared proof of passive sequential forks and one enclosed inner fork per region.
 //!
 //! The execution planner and durable completion authorities use the same
 //! authored topology, start context, merge semantics, and replay event.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use serde_json::{json, Map, Value};
@@ -17,15 +17,25 @@ pub struct ParallelControl<'a> {
 pub struct PassiveForkStage<'a> {
     pub fork: PassiveFork<'a>,
     pub boundary: &'a str,
+    pub nested: Option<PassiveNestedFork<'a>>,
+}
+
+pub struct PassiveNestedFork<'a> {
+    pub arm_id: &'a str,
+    pub fork: PassiveFork<'a>,
 }
 
 impl ParallelControl<'_> {
     pub fn events(&self) -> impl Iterator<Item = Value> + '_ {
-        self.stages.iter().map(|stage| stage.fork.event())
+        self.stages.iter().flat_map(|stage| {
+            std::iter::once(stage.fork.event())
+                .chain(stage.nested.iter().map(|inner| inner.fork.event()))
+        })
     }
 
     pub fn context_fits(&self, context: &str) -> bool {
-        self.stages.len() == 1 || repeated_context_fits(context, self.copies())
+        (self.stages.len() == 1 && self.stages[0].nested.is_none())
+            || repeated_context_fits(context, self.copies())
     }
 
     pub fn matches_final(&self, input: &str, stored: &str) -> bool {
@@ -35,7 +45,11 @@ impl ParallelControl<'_> {
 
     fn copies(&self) -> Option<usize> {
         self.stages.iter().try_fold(1_usize, |copies, stage| {
-            copies.checked_mul(stage.fork.repeated_copies(1)?)
+            let extra = stage
+                .nested
+                .as_ref()
+                .map_or(0, |inner| inner.fork.branches.len());
+            copies.checked_mul(stage.fork.repeated_copies(1)?.checked_add(extra)?)
         })
     }
 }
@@ -157,31 +171,154 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
     if forward.contains_key(stop) {
         return None;
     }
-    let is_boundary = |id: &str| id == stop || by_id[id]["kind"] == "parallel";
-    let mut prefix = linear_path(&forward, start, is_boundary)?;
+    let topology = PassiveTopology {
+        by_id,
+        forward,
+        stop,
+    };
+    let mut prefix = topology.path_to_boundary(start, stop)?;
     let mut current = prefix.pop()?;
     let mut visited: HashSet<_> = prefix.into_iter().collect();
     let mut stages = Vec::new();
     while current != stop {
-        let first_arm = *forward.get(current)?.first()?;
-        let boundary = *linear_path(&forward, first_arm, is_boundary)?.last()?;
-        let (fork, mut region) = fork_region(&by_id, &forward, current, boundary)?;
-        // The boundary starts the next region and is checked with that region.
-        region.remove(boundary);
+        let (stage, region) = topology.stage(current)?;
         if region.into_iter().any(|id| !visited.insert(id)) {
             return None;
         }
-        stages.push(PassiveForkStage { fork, boundary });
-        current = boundary;
+        current = stage.boundary;
+        stages.push(stage);
     }
-    if stages.is_empty() || !visited.insert(stop) || visited.len() != by_id.len() {
+    if stages.is_empty() || !visited.insert(stop) || visited.len() != topology.by_id.len() {
         return None;
     }
     Some(ParallelControl {
         start_id: start,
         stages,
-        start: by_id[start],
+        start: topology.by_id[start],
     })
+}
+
+struct PassiveTopology<'a> {
+    by_id: HashMap<&'a str, &'a Value>,
+    forward: HashMap<&'a str, Vec<&'a str>>,
+    stop: &'a str,
+}
+
+impl<'a> PassiveTopology<'a> {
+    fn path_to_boundary(&self, start: &'a str, end: &str) -> Option<Vec<&'a str>> {
+        linear_path(&self.forward, start, |id| {
+            id == end || self.by_id[id]["kind"] == "parallel"
+        })
+    }
+
+    fn stage(&self, id: &'a str) -> Option<(PassiveForkStage<'a>, HashSet<&'a str>)> {
+        let branches = self.forward.get(id)?;
+        let boundary = *self
+            .path_to_boundary(*branches.first()?, self.stop)?
+            .last()?;
+        if let Some((fork, mut region)) = fork_region(&self.by_id, &self.forward, id, boundary) {
+            region.remove(boundary);
+            if region
+                .iter()
+                .all(|node| *node == id || self.by_id[node]["kind"] == "barrier")
+            {
+                return Some((
+                    PassiveForkStage {
+                        fork,
+                        boundary,
+                        nested: None,
+                    },
+                    region,
+                ));
+            }
+        }
+        self.nested_stage(id, branches)
+    }
+
+    fn nested_stage(
+        &self,
+        id: &'a str,
+        branches: &[&'a str],
+    ) -> Option<(PassiveForkStage<'a>, HashSet<&'a str>)> {
+        if branches.len() < 2 {
+            return None;
+        }
+        let join = self.outer_join(branches)?;
+        let mut owned = HashSet::from([id]);
+        let mut nested = None;
+        for &arm_id in branches {
+            let mut prefix = self.path_to_boundary(arm_id, join)?;
+            let end = prefix.pop()?;
+            self.claim_barriers(prefix, &mut owned)?;
+            if end == join {
+                continue;
+            }
+            if nested.is_some() || !owned.insert(end) {
+                return None;
+            }
+            let (fork, mut region) = fork_region(&self.by_id, &self.forward, end, join)?;
+            if fork.join_id == join {
+                return None;
+            }
+            region.remove(end);
+            region.remove(join);
+            self.claim_barriers(region, &mut owned)?;
+            nested = Some(PassiveNestedFork { arm_id, fork });
+        }
+        let nested = nested?;
+        let mut continuation = self.path_to_boundary(join, self.stop)?;
+        let boundary = continuation.pop()?;
+        self.claim_barriers(continuation, &mut owned)?;
+        let fork = PassiveFork {
+            fork_id: id,
+            join_id: join,
+            branches: branches.to_vec(),
+        };
+        Some((
+            PassiveForkStage {
+                fork,
+                boundary,
+                nested: Some(nested),
+            },
+            owned,
+        ))
+    }
+
+    fn claim_barriers(
+        &self,
+        nodes: impl IntoIterator<Item = &'a str>,
+        owned: &mut HashSet<&'a str>,
+    ) -> Option<()> {
+        nodes
+            .into_iter()
+            .all(|id| self.by_id[id]["kind"] == "barrier" && owned.insert(id))
+            .then_some(())
+    }
+
+    fn outer_join(&self, branches: &[&'a str]) -> Option<&'a str> {
+        let reachable = |entry: &'a str| {
+            let mut queue = VecDeque::from([entry]);
+            let mut visited = HashSet::new();
+            let mut ordered = Vec::new();
+            while let Some(id) = queue.pop_front() {
+                if id != self.stop && visited.insert(id) {
+                    ordered.push(id);
+                    queue.extend(self.forward.get(id).into_iter().flatten().copied());
+                }
+            }
+            ordered
+        };
+        let (first, remaining) = branches.split_first()?;
+        let others = remaining
+            .iter()
+            .map(|entry| reachable(entry).into_iter().collect::<HashSet<_>>())
+            .collect::<Vec<_>>();
+        // In an admissible region every path must reach the same earliest
+        // barrier. The arm checks reject overlapping or bypassed candidates.
+        reachable(first).into_iter().find(|id| {
+            self.by_id[id]["kind"] == "barrier" && others.iter().all(|set| set.contains(id))
+        })
+    }
 }
 
 fn linear_path<'a>(

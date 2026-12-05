@@ -470,13 +470,17 @@ impl ApiStoragePort for MockApiStore {
             "scheduler.task.get" => {
                 let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
                 let tid = payload.get("task_id").and_then(Value::as_str).unwrap_or("");
-                Ok(self
+                let task = self
                     .scheduled_tasks
                     .lock()
                     .unwrap()
                     .get(&(owner, tid.to_owned()))
                     .cloned()
-                    .unwrap_or(Value::Null))
+                    .unwrap_or(Value::Null);
+                if payload.contains_key(tofu_contracts::scheduler_run_history::HISTORY_LIMIT) {
+                    return Ok(json!({"task":task,"history":[]}));
+                }
+                Ok(task)
             }
             "scheduler.poll.log" => {
                 let owner = payload.get("user_id").and_then(Value::as_i64).unwrap_or(0);
@@ -2808,25 +2812,19 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     assert_eq!(tstat_other.status, 404);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // 6. History (in-process log) and agent trigger still need a live owner;
-    // timer cancellation is native storage work.
-    for (method, path) in [
-        ("GET", "/api/v4/scheduler/tasks/task_agent/history"),
-        ("POST", "/api/v4/scheduler/tasks/task_agent/trigger"),
-    ] {
-        let resp = send(
-            server.addr,
-            method,
-            path,
-            &[("Authorization", "Bearer tofu_admin_owner1")],
-        )
-        .await;
-        assert_eq!(resp.status, 200, "{method} {path}");
-        assert_eq!(
-            resp.headers.get("x-proxied-by").map(String::as_str),
-            Some("upstream")
-        );
-    }
+    let history = send(
+        server.addr, "GET", "/api/v4/scheduler/tasks/task_agent/history",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    ).await;
+    assert_eq!(history.status, 200);
+    assert_eq!(history.headers.get("x-proxied-by"), None);
+    assert_eq!(history.json()["data"]["history"][0]["execution_task_id"], "exec-99");
+    let trigger = send(
+        server.addr, "POST", "/api/v4/scheduler/tasks/task_agent/trigger",
+        &[("Authorization", "Bearer tofu_admin_owner1")],
+    ).await;
+    assert_eq!(trigger.status, 409);
+    assert_eq!(trigger.json()["code"], "scheduler_trigger_unavailable");
     for (status, task) in [(409, Value::Null), (200, json!("timer-job"))] {
         if status == 200 {
             store.seed_conversation(1, "conv-1", json!({"metadata": {"rev": 43, "settings": {}}}));
@@ -2861,7 +2859,7 @@ async fn scheduler_and_timer_routes_cover_reads_controls_and_isolation() {
     .await;
     assert_eq!(cancelled.status, 200);
     assert_eq!(cancelled.headers.get("x-proxied-by"), None);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
     std::fs::remove_dir_all(data_dir).unwrap();
 }
 

@@ -108,6 +108,7 @@ impl SessionConnector for SqlConnector {
             desktop_replacement: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
+            blocking_chat_completion: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -173,6 +174,8 @@ impl SessionConnector for SqlConnector {
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
+        session.blocking_chat_completion = self.backend == "sqlite"
+            && health[tofu_db::headless_completion_sqlite::CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -220,6 +223,7 @@ struct SqlSession {
     desktop_replacement: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
+    blocking_chat_completion: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -538,7 +542,7 @@ fn router_read_scope(owner: u64, operation: &str, payload: &Map<String, Value>) 
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
 
-fn resource_observation_kind(
+fn resource_record_kind(
     owner: u64,
     operation: &str,
     payload: &Map<String, Value>,
@@ -559,6 +563,23 @@ fn resource_observation_kind(
     let key = payload.get("key").and_then(Value::as_str);
     if namespace == &storage["config"] {
         return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
+    }
+    if namespace == &storage["workspace_write"] {
+        let (workspace, alias) = key?.strip_prefix(&prefix)?.split_once(':')?;
+        if !node_id(workspace) || !node_id(alias) || matches!(alias, "." | "..") {
+            return None;
+        }
+        if operation == "record.get" {
+            return Some("query");
+        }
+        let value = payload.get("value")?.as_object()?;
+        let stream = value.get("stream")?.as_str()?;
+        return (operation == "record.put"
+            && tofu_db::desktop_pairing_contract::lower_hex(stream, 32)
+            && value.get("sequence").and_then(Value::as_u64).is_some_and(|n| n > 0)
+            && value.get("pending").is_some_and(|pending| pending.is_null() || pending.is_object())
+            && payload.get("expected_version").and_then(Value::as_u64).is_some())
+            .then_some("command");
     }
     if namespace == &storage["ssh_observation"] {
         return (operation == "record.list"
@@ -795,6 +816,15 @@ impl SessionTransport for SqlSession {
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
+        use tofu_db::headless_completion_sqlite as blocking_chat;
+        let blocking_chat_checkpoint = operation == "task_results.checkpoint"
+            && payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
+        if blocking_chat_checkpoint && !blocking_chat::checkpoint(payload, self.owner) {
+            return Ok(refusal("database_forbidden", "Invalid owner-scoped blocking completion checkpoint"));
+        }
+        let blocking_chat_replay = self.blocking_chat_completion
+            && operation == "task_results.replay_get"
+            && blocking_chat::replay(payload);
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
@@ -878,12 +908,12 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
         }
         let resource_storage = crate::contract::resource_fabric_records();
-        let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")
-            && ["config", "native_manifest", "ssh_observation"].iter()
+        let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put" | "record.delete")
+            && ["config", "native_manifest", "ssh_observation", "workspace_write"].iter()
                 .any(|field| payload.get("namespace") == Some(&resource_storage[*field]))
         {
-            let Some(kind) = resource_observation_kind(self.owner, operation, payload) else {
-                return Ok(refusal("database_forbidden", "Resource observation escaped the configured owner or record operation"));
+            let Some(kind) = resource_record_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Resource record escaped the configured owner or record operation"));
             };
             Some(kind)
         } else {
@@ -1137,6 +1167,10 @@ impl SessionTransport for SqlSession {
             )
         {
             Some("command")
+        } else if blocking_chat_checkpoint && self.blocking_chat_completion {
+            Some("command")
+        } else if blocking_chat_replay {
+            Some("query")
         } else if role_operation.is_some() {
             role_operation
         } else {
@@ -1268,6 +1302,9 @@ impl SessionTransport for SqlSession {
         }
         if timer_watch {
             body.remove("timer_schedule");
+        }
+        if blocking_chat_replay {
+            body.insert(blocking_chat::REPLAY_SCOPE.into(), Value::Bool(true));
         }
         if let Some(scope) = conversation_attempt_scope {
             body.insert(scope.into(), Value::Bool(true));

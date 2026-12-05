@@ -2440,6 +2440,51 @@ pub fn find_compile_root_in_dir(workdir: &str) -> PaperResult<Value> {
     }))
 }
 
+/// Recognize the final PDF cross-reference envelope in a locally retained file.
+pub fn has_pdf_cross_reference(bytes: &[u8]) -> bool {
+    if !bytes.starts_with(b"%PDF-") {
+        return false;
+    }
+    let Some(body) = bytes.trim_ascii_end().strip_suffix(b"%%EOF") else {
+        return false;
+    };
+    let marker = b"startxref";
+    let Some(startxref) = body.windows(marker.len()).rposition(|part| part == marker) else {
+        return false;
+    };
+    let decimal = |token: &[u8]| {
+        std::str::from_utf8(token)
+            .ok()
+            .filter(|text| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|text| text.parse::<usize>().ok())
+    };
+    let Some(offset) = decimal(body[startxref + marker.len()..].trim_ascii())
+        .filter(|offset| *offset < startxref)
+    else {
+        return false;
+    };
+    let xref = &body[offset..startxref];
+    let contains = |part: &[u8]| xref.windows(part.len()).any(|window| window == part);
+    if !(contains(b"/Root") || contains(b"/Prev")) {
+        return false;
+    }
+    let mut words = xref.split(|byte| byte.is_ascii_whitespace()).filter(|word| !word.is_empty());
+    match words.next() {
+        Some(b"xref") => {
+            words.next().and_then(decimal).is_some()
+                && words.next().and_then(decimal).is_some_and(|count| count > 0)
+                && contains(b"trailer")
+        }
+        Some(object_number) if decimal(object_number).is_some() => {
+            words.next().and_then(decimal).is_some()
+                && words.next() == Some(b"obj")
+                && contains(b"/Type") && contains(b"/XRef")
+                && contains(b"stream") && contains(b"endstream")
+        }
+        _ => false,
+    }
+}
+
 fn count_pdf_pages_in_latin1(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut count = 0usize;

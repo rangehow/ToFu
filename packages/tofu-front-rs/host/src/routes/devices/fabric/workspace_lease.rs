@@ -12,6 +12,27 @@ pub(super) fn acquire(
     alias: &str,
     operation: FlockOperation,
 ) -> io::Result<OwnedFd> {
+    lock(data, owner, workspace, alias, "", operation)
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn acquire_remote_write(
+    data: &Path,
+    owner: u64,
+    workspace: &WorkspaceId,
+    alias: &str,
+) -> io::Result<OwnedFd> {
+    lock(data, owner, workspace, alias, ".write", FlockOperation::NonBlockingLockExclusive)
+}
+
+fn lock(
+    data: &Path,
+    owner: u64,
+    workspace: &WorkspaceId,
+    alias: &str,
+    suffix: &str,
+    operation: FlockOperation,
+) -> io::Result<OwnedFd> {
     let directory = data.join("resource-workspace-leases");
     std::fs::create_dir_all(&directory)?;
     let directory = open(
@@ -20,7 +41,7 @@ pub(super) fn acquire(
         Mode::empty(),
     )?;
     let name = format!(
-        "{:x}",
+        "{:x}{suffix}",
         Sha256::digest(format!("{owner}:{workspace}:{alias}"))
     );
     let file = openat(

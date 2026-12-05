@@ -2,22 +2,23 @@
 //! and serve filesystem requests through the authorized transport.
 
 use super::{build_inventory, load_config, now_millis, workspace_lease, NativeRoutes};
+use super::workspace_remote_write::Binding;
 use crate::routes::{desktop_workspace, devices::registered_resource_node_link};
 use rustix::fs::FlockOperation;
 use std::{io, path::Path};
 use tofu_resource_fabric::{
     capability::{WORKSPACE_READ, WORKSPACE_WRITE},
-    migration::{mutate_file, SshWorkspaceReader},
+    migration::{mutate_file, SshWorkspaceConnection},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, LIST, READ},
     registered::config_list,
     workspace::{parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
-    workspace_mutation::{FileMutation, WorkspaceMutationRequest},
+    workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest},
     AccessKind,
 };
 
 impl NativeRoutes {
-    pub(crate) async fn mutate_home_workspace(
+    pub(crate) async fn mutate_workspace(
         &self,
         owner: i64,
         request: WorkspaceMutationRequest,
@@ -46,12 +47,14 @@ impl NativeRoutes {
             ));
         }
         let data = self.data_dir();
+        let leased_workspace = workspace.clone();
+        let leased_alias = alias.clone();
         let lease = tokio::task::spawn_blocking(move || {
             workspace_lease::acquire(
                 &data,
                 owner as u64,
-                &workspace,
-                &alias,
+                &leased_workspace,
+                &leased_alias,
                 FlockOperation::NonBlockingLockShared,
             )
         })
@@ -86,23 +89,29 @@ impl NativeRoutes {
         if path.read_only {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "The workspace binding is read-only."));
         }
-        if path.node_id != inventory.home.node_id
-            || !path.access.iter().any(|access| access.kind == AccessKind::Local)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "File modifications at a logical address currently require a Home-backed workspace.",
-            ));
-        }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let _lease = lease;
-            let receipt = mutate_file(Path::new(&root), &path.relative, request.operation)?;
-            Ok(format!("{receipt} to {}", request.uri))
-        })
-        .await
-        .map_err(io::Error::other)?
+        let uri = request.uri;
+        if path.node_id == inventory.home.node_id
+            && path.access.iter().any(|access| access.kind == AccessKind::Local)
+        {
+            let summary = tokio::task::spawn_blocking(move || {
+                let _lease = lease;
+                mutate_file(Path::new(&root), &path.relative, request.operation)
+            }).await.map_err(io::Error::other)??;
+            return Ok(format!("{summary} to {uri}"));
+        }
+
+        let binding = Binding { owner, workspace: &workspace, alias: &alias };
+        let receipt = binding.mutate(self, "", &inventory, path, root, request.operation).await;
+        drop(lease);
+        match receipt? {
+            MutationReceipt::Applied { summary } => Ok(format!("{summary} to {uri}")),
+            MutationReceipt::Refused { detail } => Err(io::Error::other(detail)),
+            MutationReceipt::NotStarted => Err(io::Error::other("The remote write ended before it changed the file.")),
+            MutationReceipt::Unknown => Err(io::Error::new(io::ErrorKind::ConnectionAborted,
+                format!("The write to {uri} is unconfirmed. Read the file before retrying."))),
+        }
     }
 
     pub(crate) async fn read_workspace(
@@ -127,6 +136,10 @@ impl NativeRoutes {
             now_millis() as f64 / 1000.0,
         )
         .map_err(io::Error::other)?;
+        if path.node_id != inventory.home.node_id && matches!(&request, WorkspaceReadRequest::File(_)) {
+            Binding { owner, workspace: &path.workspace_id, alias: &path.alias }
+                .reconcile(self).await?;
+        }
         let (node, resource) = inventory
             .resource(&path.resource_id)
             .ok_or_else(unavailable)?;
@@ -196,7 +209,7 @@ impl NativeRoutes {
                         continue;
                     };
                     let reader =
-                        tokio::task::spawn_blocking(move || SshWorkspaceReader::prepare(&ssh))
+                        tokio::task::spawn_blocking(move || SshWorkspaceConnection::prepare(&ssh))
                             .await
                             .map_err(io::Error::other)??;
                     let mut process =

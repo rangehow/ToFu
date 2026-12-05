@@ -37,6 +37,7 @@ impl DockerRuntime {
 }
 
 struct Docker {
+    #[cfg(all(test, unix))]
     executable: PathBuf,
     socket: PathBuf,
 }
@@ -60,6 +61,7 @@ impl Docker {
                 })
                 .ok_or(OciRuntimeFailure::Unavailable)?;
             Ok(Self {
+                #[cfg(test)]
                 executable: PathBuf::from("docker"),
                 socket,
             })
@@ -70,7 +72,11 @@ impl Docker {
 
     async fn run(&self, arguments: &[&str]) -> Result<std::process::Output, OciRuntimeFailure> {
         let socket = format!("unix://{}", self.socket.display());
-        tokio::process::Command::new(&self.executable)
+        #[cfg(all(test, unix))]
+        let executable = self.executable.as_os_str();
+        #[cfg(not(all(test, unix)))]
+        let executable = std::ffi::OsStr::new("docker");
+        tokio::process::Command::new(executable)
             .args(["--host", &socket])
             .args(arguments)
             .env_remove("DOCKER_CONTEXT")

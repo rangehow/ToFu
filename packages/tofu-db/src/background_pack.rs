@@ -338,6 +338,17 @@ struct PackerState {
     stopping: bool,
     metrics: BackgroundPackerMetrics,
     terminal_error: Option<ErrorSnapshot>,
+    // The fixtures distinguish a completed round from a completed pack: the
+    // worker still has to record metrics after publishing the handoff.
+    #[cfg(test)]
+    first_round: Option<Result<FirstPackRound, ErrorSnapshot>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstPackRound {
+    Packed,
+    Idle,
 }
 
 struct Shared {
@@ -352,6 +363,20 @@ struct Shared {
     /// The owning engine's per-step materialization budget at packer start;
     /// the batch-size ceiling never packs below it.
     materialize_batch_bytes: u64,
+}
+
+#[cfg(test)]
+impl PackerState {
+    fn record_first_round(
+        &mut self,
+        wake: &Condvar,
+        result: Result<FirstPackRound, ErrorSnapshot>,
+    ) {
+        if self.first_round.is_none() {
+            self.first_round = Some(result);
+            wake.notify_all();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -522,7 +547,18 @@ impl BackgroundPacker {
                             }
                         }
                     }
+                    #[cfg(test)]
+                    if state.first_round.is_none() {
+                        let error = state.terminal_error.clone().unwrap_or_else(|| {
+                            ErrorSnapshot::capture(&io::Error::other(
+                                "background pack worker exited before reporting a round",
+                            ))
+                        });
+                        state.record_first_round(&worker_shared.wake, Err(error));
+                    }
                 }
+                #[cfg(test)]
+                worker_shared.wake.notify_all(); // A poisoned state also releases the test waiter.
             })?;
         Ok(Self {
             shared,
@@ -669,9 +705,15 @@ fn run_worker(shared: &Arc<Shared>) {
                 }
                 if let Ok(mut state) = shared.state.lock() {
                     state.metrics.packed_segments += 1;
+                    #[cfg(test)]
+                    state.record_first_round(&shared.wake, Ok(FirstPackRound::Packed));
                 }
             }
             PackOutcome::Idle => {
+                #[cfg(test)]
+                if let Ok(mut state) = shared.state.lock() {
+                    state.record_first_round(&shared.wake, Ok(FirstPackRound::Idle));
+                }
                 let _ = shared
                     .blocks
                     .wait_for_background_pack_change(observed, IDLE_INTERVAL);
@@ -679,6 +721,8 @@ fn run_worker(shared: &Arc<Shared>) {
             PackOutcome::Failed(error) => {
                 if let Ok(mut state) = shared.state.lock() {
                     state.metrics.failed_rounds += 1;
+                    #[cfg(test)]
+                    state.record_first_round(&shared.wake, Err(ErrorSnapshot::capture(&error)));
                 }
                 crate::engine_log::error(
                     "background_pack",
@@ -894,6 +938,19 @@ fn pack_once(shared: &Arc<Shared>) -> PackOutcome {
 mod tests {
     use super::*;
 
+    fn first_round(packer: &BackgroundPacker) -> FirstPackRound {
+        let state = packer.shared.state.lock().unwrap();
+        let state = packer
+            .shared
+            .wake
+            .wait_while(state, |state| state.first_round.is_none())
+            .unwrap();
+        match state.first_round.as_ref().unwrap() {
+            Ok(round) => *round,
+            Err(error) => panic!("background packer's first round failed: {}", error.message),
+        }
+    }
+
     #[test]
     fn pacer_accounts_for_bursts_without_accumulating_idle_credit() {
         assert!(PackPacer::new(0).is_none());
@@ -1000,12 +1057,7 @@ mod tests {
             .fill(&mut payload);
         let id = store.put_deferred(&payload).unwrap().0;
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        for _ in 0..200 {
-            if packer.metrics().packed_segments == 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(first_round(&packer), FirstPackRound::Packed);
         assert_eq!(packer.metrics().packed_segments, 1);
         packer.stop_and_join().unwrap();
         assert_eq!(packer.metrics().discarded_segments, 1);
@@ -1116,12 +1168,7 @@ mod tests {
         let payload = vec![0x58; 2 * 1024 * 1024];
         let id = store.put_deferred(&payload).unwrap().0;
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        for _ in 0..200 {
-            if packer.metrics().packed_segments == 1 {
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
+        assert_eq!(first_round(&packer), FirstPackRound::Packed);
         assert_eq!(packer.metrics().packed_segments, 1);
         vfs.arm_fault(Some(FaultRule {
             operation_number: 1,
@@ -1190,21 +1237,11 @@ mod tests {
         }
 
         let packer = BackgroundPacker::start(Arc::clone(&store)).unwrap();
-        let mut published = None;
-        for _ in 0..200 {
-            if let Some(publication) = store.take_completed_background_pack().unwrap() {
-                published = Some(publication);
-                break;
-            }
-            thread::sleep(Duration::from_millis(10));
-        }
-        let metrics = packer.metrics();
-        let (reference, packed, _publication) = published.unwrap_or_else(|| {
-            panic!(
-                "worker publishes the staged batch: metrics={metrics:?} creating={:?}",
-                store.background_pack_creating()
-            )
-        });
+        assert_eq!(first_round(&packer), FirstPackRound::Packed);
+        let (reference, packed, _publication) = store
+            .take_completed_background_pack()
+            .unwrap()
+            .expect("worker publishes the staged batch");
         // The 32 MiB steady-state batch target admits all nine 1 MiB
         // blocks (larger segments keep catalog production ~4x slower than
         // the 8 MiB materialization batch would).

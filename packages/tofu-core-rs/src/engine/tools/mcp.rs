@@ -411,6 +411,47 @@ impl McpHostClient {
         )
     }
 
+    pub(crate) fn replace_tool_filter(
+        &self,
+        owner: u64,
+        name: &str,
+        tools: &[String],
+        budget: Duration,
+    ) -> Result<Value, McpCallError> {
+        let deadline = Instant::now() + budget;
+        let launch = self.native_network.as_ref().filter(|launch| launch.owner == owner)
+            .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
+        let slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        let process = slot.as_ref().filter(|process| {
+            !process.closed.load(Ordering::SeqCst) || !process.child.lock()
+                .unwrap_or_else(|e| e.into_inner()).as_mut()
+                .is_some_and(|child| child.try_wait().is_ok_and(|status| status.is_some()))
+        }).cloned();
+        if let Some(process) = process {
+            drop(slot);
+            return self.request_on_process(
+                &process, "replace_saved_tool_filter",
+                json!({"owner_user_id":owner,"name":name,"tools":tools}), None, Some(deadline),
+            );
+        }
+        // Keep startup excluded until the cold saved row has been replaced.
+        #[cfg(unix)]
+        {
+            let path = launch.config_dir.join("mcp_servers").join(format!("{owner}.json"));
+            let result = tofu_core_utils::mcp_settings::McpSettingsFile::open(&path)
+                .and_then(|file| file.replace_disabled_tools(name, tools));
+            Ok(match result {
+                Ok(_file) => json!({"applied":false,"mcp_tool_summary":{"servers":[],"total":0}}),
+                Err(error) => json!({"error":error.code()}),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = launch;
+            Err(McpCallError::new("unavailable", "Cold MCP Settings update is unavailable"))
+        }
+    }
+
     pub(crate) fn connect_configured(
         &self,
         owner: u64,
@@ -663,12 +704,8 @@ impl McpHostClient {
     /// Close stdin (telling `tofu-mcp-host` to disconnect all servers and exit),
     /// join the stdout reader thread, and reap the child process.
     pub fn close(&self) {
-        let proc = self
-            .process
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let Some(proc) = proc else {
+        let mut slot = self.process.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(proc) = slot.take() else {
             return;
         };
         proc.closed.store(true, Ordering::SeqCst);

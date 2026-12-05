@@ -96,6 +96,7 @@ pub fn request_workspace_mutation(
     match status[0] {
         0 => Ok(Ok(message)),
         1 => Ok(Err(message)),
+        2 => Err(io::Error::new(io::ErrorKind::ConnectionAborted, message)),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }

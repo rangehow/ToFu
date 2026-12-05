@@ -134,9 +134,10 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
         Request::Mutation(request) => {
             // Once admitted, keep the binding lease through the commit even
             // if the caller disconnects while waiting for the result.
-            let result = routes.mutate_home_workspace(owner, request).await;
+            let result = routes.mutate_workspace(owner, request).await;
             let (status, message) = match result {
                 Ok(receipt) => (0, receipt),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => (2, error.to_string()),
                 Err(error) => (1, error.to_string()),
             };
             if stream.write_u8(status).await.is_ok() {

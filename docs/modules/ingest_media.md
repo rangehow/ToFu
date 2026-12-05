@@ -85,9 +85,9 @@ image for the selected API-key protocol. Regenerate reopens the retained
 images for the submitted Turn. Edit and resend can replace the image list
 under the submitted Turn's revision fence. The same storage transaction
 resolves and retains any replacement image IDs under the signed-in owner.
-The composed-server image and document tests use the same durable Attempt
-wait. Its `startedAt` begins the settlement budget after the resident claims
-the work. Both test suites verify provider request contents on TofuDB and
+The composed-server image, document and video tests use the same durable
+Attempt wait. Its `startedAt` begins the settlement budget after the resident
+claims the work. These tests verify provider request contents on TofuDB and
 SQLite.
 
 An ordinary video Turn retains the selected Knowledge video by owner, ID and

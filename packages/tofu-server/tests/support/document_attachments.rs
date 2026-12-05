@@ -245,7 +245,8 @@ fn check_submission(root: &Path, connection: Value) {
         .unwrap()
         .to_owned();
     for round in 0..2 {
-        let state = checkpoint_continue::wait_for_resident_attempt(&client, &attempt, &mut resident, &log_path);
+        let state =
+            checkpoint_continue::wait_for_resident_attempt(&client, &attempt, &mut resident, &log_path);
         let prompt = received.recv_timeout(Duration::from_secs(1)).unwrap()["messages"].to_string();
         assert!(
             prompt.contains("The durable source's hidden word is capybara."),

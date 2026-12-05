@@ -428,9 +428,16 @@ fn owner_revokes_unstarted_file_grant(sqlite: bool) {
             },
         },
     });
+    let linked_effect_id = "file-grant-with-effect";
+    let mut linked_effect = assignment.clone();
+    linked_effect["id"] = json!(linked_effect_id);
+    linked_effect["toolAttempts"] = json!([{"phase": "intent"}]);
     let seed = json!({
         "user_id": OWNER_ID, "project_path": project, "head": {}, "expected_revision": 0,
-        "changes": [{"collection": "assignments", "id": id, "expected_version": 0, "value": assignment}],
+        "changes": [
+            {"collection": "assignments", "id": id, "expected_version": 0, "value": assignment},
+            {"collection": "assignments", "id": linked_effect_id, "expected_version": 0, "value": linked_effect},
+        ],
     });
     client
         .command("project.dispatch.commit", seed.as_object(), Some("seed-file-grant"), None)
@@ -446,12 +453,21 @@ fn owner_revokes_unstarted_file_grant(sqlite: bool) {
     app.request("POST", REVOKE, TENANT_TOKEN, Some(request.clone()), 403);
     assert_eq!(read()["value"]["grant"]["revoked"], false);
 
+    let existing_effect = json!({
+        "projectPath": project, "assignmentId": linked_effect_id, "expectedRevision": 1,
+    });
+    app.request("POST", REVOKE, OWNER_TOKEN, Some(existing_effect), 501);
+    let confirm_revoked = |response: Value| {
+        assert_eq!(response["data"]["grantRevision"], 2);
+        assert_eq!(response["data"]["revoked"], true);
+        assert!(response["data"]["execution"].is_null());
+    };
     thread::scope(|scope| {
         let concurrent = scope.spawn(|| {
             app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200)
         });
-        app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200);
-        concurrent.join().unwrap();
+        confirm_revoked(app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200));
+        confirm_revoked(concurrent.join().unwrap());
     });
     let revoked = read();
     assert_eq!(revoked["version"], 2);
@@ -465,7 +481,7 @@ fn owner_revokes_unstarted_file_grant(sqlite: bool) {
     app.request("POST", REVOKE, OWNER_TOKEN, Some(wrong_revision), 409);
     drop(app);
     let reopened = ComposedHttp::start(&root, &storage);
-    reopened.request("POST", REVOKE, OWNER_TOKEN, Some(request), 200);
+    confirm_revoked(reopened.request("POST", REVOKE, OWNER_TOKEN, Some(request), 200));
     assert_eq!(read(), revoked);
 
     drop(reopened);

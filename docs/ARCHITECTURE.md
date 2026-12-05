@@ -123,7 +123,7 @@ tofu-server
 launcher's `PORT` + `BIND_HOST` pair, or the explicit front-door
 `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid), and runs the front host in
 `standalone` mode. It writes the same `data/.server.lock` (`<pid>@<host>`) that
-`tofu-manager`, `serverctl`, `stop.sh` and the pre-cutover entrypoint read, and
+the Rust lifecycle manager and `tofu ctl` read, and
 refuses a second live holder unless `TOFU_SKIP_LOCK=1` is explicit. `tofu-server
 check` composes the same graph without binding and prints the boot report JSON.
 A named `TOFU_FRONT_UPSTREAM` is a typed configuration error: the binary never

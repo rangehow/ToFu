@@ -411,7 +411,20 @@ impl Bridge {
     /// Keep the existing handle available until its transport confirms closure.
     /// A timed-out owner request can retry under the same per-name lock.
     pub(crate) async fn disconnect_saved_server(&self, name: &str) -> bool {
-        let lock = self.reconnect_lock(name);
+        let known = {
+            let state = self.lock();
+            state.servers.contains_key(name) || state.configs.contains_key(name)
+        };
+        let lock = if known {
+            self.reconnect_lock(name)
+        } else {
+            // A first connect may already hold a lock before it has a session.
+            let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(lock) = locks.get(name).cloned() else {
+                return true;
+            };
+            lock
+        };
         let _guard = lock.lock().await;
         let session = self.lock().servers.get(name).and_then(|handle| handle.session.clone());
         if let Some(session) = session {

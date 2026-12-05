@@ -124,6 +124,8 @@ mod billing_reads;
 mod admin_user_read;
 #[path = "support/automation_project_put.rs"]
 mod automation_project_put;
+#[path = "support/automation_action_approval.rs"]
+mod automation_action_approval;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

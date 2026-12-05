@@ -11,9 +11,11 @@ use std::time::SystemTime;
 
 use crate::auth::AuthContext;
 use http::StatusCode;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
 pub use tofu_contracts::direct_model_pricing;
+pub use tofu_contracts::timer_management as timer_contract;
 pub use tofu_contracts::research_protocol_draft as research_draft_contract;
 
 /// A typed refusal from the composed execution owner.
@@ -69,6 +71,18 @@ pub const MAX_HUMAN_GATE_RESPONSE_LENGTH: usize = 8000;
 pub struct CompactionBilling {
     pub wallet: String,
     pub margin: f64,
+}
+
+pub struct PaidTimerCheckRequest {
+    pub owner: u64,
+    pub tenant: String,
+    pub timer: String,
+    pub model: String,
+    pub preferred_provider: Option<String>,
+    pub offering: Option<String>,
+    pub instruction: String,
+    pub poll_count: i64,
+    pub billing: CompactionBilling,
 }
 
 pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
@@ -134,9 +148,36 @@ impl DurableOrchestrationRole {
     }
 }
 
+#[derive(Default, Deserialize)]
+pub struct McpToolInventory {
+    pub servers_connected: usize,
+    pub tools: Vec<McpManagementTool>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct McpManagementTool {
+    pub server: String,
+    pub name: String,
+    pub namespaced_name: String,
+    pub description: String,
+    pub input_schema: serde_json::Map<String, Value>,
+    pub enabled: bool,
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn check_paid_timer(&self, _request: PaidTimerCheckRequest) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",
+            "Timer readiness unavailable", "The native model executor is unavailable.",
+        ))
+    }
+
     fn mcp_catalog_snapshot(&self, _principal: &AuthContext) -> Option<Vec<Value>> {
+        None
+    }
+
+    fn mcp_tool_inventory(&self, _principal: &AuthContext) -> Option<McpToolInventory> {
         None
     }
 

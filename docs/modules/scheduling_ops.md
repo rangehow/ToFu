@@ -59,8 +59,11 @@ untouched. On SQLite and TofuDB, a stored `code` timer with the exact predicate
 `true` or `false` and no regex can now complete a fresh check. The authority
 records the exact owned Worker, poll receipt and settlement in one transaction.
 `true` can then deliver the continuation and `false` leaves the timer active.
-Compound shell commands, regex predicates, hybrid and LLM checks still return
-`timer_readiness_unavailable`. The literal evaluation starts no subprocess.
+An attended, authenticated wallet can also check a model-only timer using the
+conversation's selected metered Chat model. The literal evaluation starts no
+subprocess. Compound shell commands, regex predicates and hybrid conditions
+still return `timer_readiness_unavailable`. The background scheduler only
+evaluates due literals and resumes recorded ready verdicts.
 
 The resident `timer_manage` tool is available in owner conversations with
 scheduling enabled through a full-access conversation submission. Plan mode
@@ -383,7 +386,7 @@ Timer Watchers register every accepted live watcher without process/owner count 
 
 Clock jobs use `schedule_create` (cron/`once:`); readiness waiters use `timer_create` (single-shot continuation, no cron). Schemas remain within 600/450/1000 combined tokens. Timer creation is resident/direct-call under routed exposure, Tool Search and programmatic compaction; other scheduler tools remain searchable. SQL/native admission accepts predicate-only watchers, and native `max_polls=0` preserves unlimited checks. Human-only restart/redeploy waits remain forbidden. A continuation or `current` agent job targets only a conversation whose turn the creating task owns (`completion_conversation_id`): child invocations, conversation-less tasks and headless requests are not offered `timer_create` and are refused both with a typed error (task engine, "Background command delivery owner").
 
-The Rust server recovers recorded `ready` verdicts and checks due literal timers for its selected storage owner on SQLite and native TofuDB. It pages the durable active index and derives each deadline from the last actual poll, or from creation before the first poll, plus the existing poll interval. The storage transaction rechecks both the deadline and poll frontier. Committed changes wake the same owner scan, and restart uses the persisted deadline without spending skipped polls. A busy conversation retains its ready verdict and retries delivery. Nonliteral evaluators remain unavailable.
+The Rust server recovers recorded `ready` verdicts and checks due literal timers for its selected storage owner on SQLite and native TofuDB. It pages the durable active index and derives each deadline from the last actual poll, or from creation before the first poll, plus the existing poll interval. The storage transaction rechecks both the deadline and poll frontier. Committed changes wake the same owner scan, and restart uses the persisted deadline without spending skipped polls. A busy conversation retains its ready verdict and retries delivery. The automatic scanner evaluates literals only.
 
 A manual check that has observed a committed ready verdict can return the same owned delivery receipt when the background scheduler submits the continuation first. A later check that starts after delivery still reports an inactive timer.
 
@@ -393,13 +396,28 @@ On creation within an authenticated managed conversation workspace, both Rust au
 
 The storage authority can admit one physical evaluation for an exact, active timer poll frontier through `timer.update` with an `evaluation` request. The caller supplies the committed poll count and the live Worker claim for the matching owner, timer and frontier. Both authorities record the admitting fence in the Worker replay cursor. `timer.poll.commit` with the same evaluation proof appends the poll, advances the timer and settles that Worker in one transaction. A successor Worker cannot repeat or settle an ambiguously started evaluation. Retrying an identical receipt recovers the original command result. The native literal checker uses these same Worker and poll transitions inside its authority transaction. Other evaluators still require a resident owner to claim the matching Worker before executing a process or calling a model.
 
-For a model-only timer, the evaluation authority can bind an active wallet for the same owner to the immutable Worker payload and the exact timer/poll request identity. The legacy unpaid handoff cannot admit one of these Workers. Paid result publication requires a verified settled provider receipt. The HTTP check remains unavailable until a native model evaluator implements that receipt lifecycle.
+For a model-only timer, an attended Check binds the authenticated active wallet
+to the immutable Worker payload and exact timer and poll identity. The
+authority verifies funding, creates and claims the Worker, and reserves funds
+in the same transaction. Insufficient funds returns `402` before the model
+call. The executor resolves the conversation's selected Chat deployment
+through the shared outbound authority and enters transport only once for each
+admitted poll.
 
 A priced model evaluation rechecks the chosen deployment and rates against the current owner catalog. Both authorities place the exact wallet hold, record direct request admission and mark the Worker fence in the same transaction. Insufficient balance leaves the wallet and poll fence untouched. A later duplicate finds the original entry. The existing direct request recovery reports pending usage until verified provider evidence is available, retaining that one hold. Timer wallet entries use the existing ledger and require the timer authority for mutations.
 Before starting provider transport, that exact Worker must acquire a durable entry for the same charge and poll frontier. A cancelled Worker may release the reserved amount through the existing invoice ledger only if the original admission required the entry and no entry was recorded. Once transport may have started, or for an older admission without this evidence, recovery keeps the hold pending usage. This storage transition does not itself execute a model or publish a readiness verdict.
 The original entered Worker can record one complete metered Chat response, including its text and reported input and output counters, under the exact owner, payer, poll frontier and lease. A missing counter produces no receipt. Each paid poll stores at most one observation with up to 5,000 bytes of response text, the timer poll output budget. The loopback fixture's response and counters occupy 101 JSON bytes before identity and storage metadata. The owner can read the recorded response after a server restart using the original evaluation identity. A cancellation that reaches storage before the provider response still allows that same live Worker to record the completed reply before ending.
 
-The same wallet admission freezes the catalog revision, deployment, usage budget and USD rates used to size the hold. The timer authority can settle a complete observation against the frozen terms even after the original Worker stops or the catalog changes. The existing wallet ledger atomically records the request invoice, hold release and exact debit. Replaying that observation returns the same charge. Missing usage or an admission without frozen rates keeps its hold. Settlement changes only the wallet. The cancelled timer retains its observation and cannot advance its poll cursor or send a continuation. The public model Check still needs resident evaluation and paid poll publication.
+The same wallet admission freezes the catalog revision, deployment, usage budget
+and USD rates used to size the hold. With a complete observation and the exact
+live Worker, the timer authority atomically records the invoice, hold release
+and debit, derives the verdict from the recorded response, and advances the
+poll and Worker. A ready verdict goes through the existing continuation
+transaction. A cancelled timer keeps its observation and may settle incurred
+usage without advancing the poll or starting a Turn. Missing usage keeps the
+hold and a repeated check for that poll returns `timer_usage_pending` without
+making another provider request. A complete metered response that lacks a
+valid verdict can be billed without publishing readiness.
 
 **Problem:** equal command output can hide model recovery or semantic changes; negative agreement does not validate a future positive edge. **Decision:** predicates use zero LLM calls; hybrid/semantic watchers retain verification and require JSON booleans. Cancellation fences model/tool boundaries; the shared no-progress guard stops repeated tool/result loops. **Alternatives rejected:** permanent output caching and promotion after three negative agreements can miss or falsely accept readiness; code-only errors never acquire an ungrounded model fallback.
 

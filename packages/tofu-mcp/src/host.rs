@@ -714,11 +714,17 @@ impl Host {
                 let bridge = self.bridge(self.owner(params)?);
                 crate::progressive::host_call(&bridge, m, params).await
             }
-            "catalog.live_snapshot" => {
+            "catalog.live_snapshot" | "catalog.live_management" => {
                 let owner = self.owner(params)?;
                 let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
-                Ok(bridge.and_then(|bridge| bridge.live_tool_catalog_snapshot())
-                    .map_or(Value::Null, Value::Array))
+                let snapshot = bridge.and_then(|bridge| {
+                    if method == "catalog.live_management" {
+                        bridge.live_tool_inventory()
+                    } else {
+                        bridge.live_tool_catalog_snapshot().map(Value::Array)
+                    }
+                });
+                Ok(snapshot.unwrap_or(Value::Null))
             }
             m if m.starts_with("catalog.") => {
                 let bridge = self.bridge(self.owner(params)?);

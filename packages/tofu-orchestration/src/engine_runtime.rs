@@ -1013,21 +1013,23 @@ pub fn start_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    if definition["nodes"].as_array().is_some_and(|nodes| {
-        nodes
-            .iter()
-            .any(|node| node["type"] == "control" && node["kind"] == "parallel")
-    }) {
-        return start_parallel_control_flow(definition, input);
+    let has_control = |kind: &str| {
+        definition["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|node| node["type"] == "control" && node["kind"] == kind)
+        })
+    };
+    let has_loop = has_control("loop");
+    if has_control("parallel") {
+        return if has_loop {
+            start_passive_loop(definition, input)
+        } else {
+            start_parallel_control_flow(definition, input)
+        };
     }
     match run_control_flow(definition, input, true) {
-        Err(ControlFlowRunError::RequiresResidentExecutor)
-            if definition["nodes"].as_array().is_some_and(|nodes| {
-                nodes
-                    .iter()
-                    .any(|node| node["type"] == "control" && node["kind"] == "loop")
-            }) =>
-        {
+        Err(ControlFlowRunError::RequiresResidentExecutor) if has_loop => {
             start_passive_loop(definition, input)
         }
         result => result,
@@ -1104,7 +1106,23 @@ fn start_passive_loop(
     if reason != MAX_ITERATIONS_REASON {
         return Err(RequiresResidentExecutor);
     }
-    walk_passive_segment(&graph, proof.exit_id, proof.stop_id, None)?;
+    let exit_end = proof
+        .exit_fork
+        .as_ref()
+        .map_or(proof.stop_id, |fork| fork.fork_id);
+    walk_passive_segment(&graph, proof.exit_id, exit_end, None)?;
+    let context = start["context"].as_str().unwrap_or_default();
+    let merged = if let Some(fork) = &proof.exit_fork {
+        verify_parallel_join(&graph, fork)?;
+        for entry in &fork.branches {
+            walk_passive_segment(&graph, entry, fork.join_id, None)?;
+        }
+        walk_passive_segment(&graph, fork.join_id, proof.stop_id, None)?;
+        events.push(fork.event());
+        Some(fork.merge_context(context))
+    } else {
+        None
+    };
     let receipt = json!({
         "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
     });
@@ -1112,7 +1130,7 @@ fn start_passive_loop(
         definition,
         inspection,
         start["flow_start_event"].clone(),
-        start["context"].as_str().unwrap_or_default(),
+        merged.as_deref().unwrap_or(context),
         started,
         events,
         &[receipt],
@@ -1183,23 +1201,44 @@ fn start_parallel_control_flow(
     };
     let proof = orchestration_parallel_control::plan(
         definition.as_object().ok_or(RequiresResidentExecutor)?,
-    ).ok_or(RequiresResidentExecutor)?;
-    let nodes = definition["nodes"].as_array().ok_or(RequiresResidentExecutor)?
-        .iter().filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+    )
+    .ok_or(RequiresResidentExecutor)?;
+    let nodes = definition["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
         .collect();
     let graph = GraphNavigator::from_edges(
-        nodes, definition["edges"].as_array().ok_or(RequiresResidentExecutor)?,
+        nodes,
+        definition["edges"]
+            .as_array()
+            .ok_or(RequiresResidentExecutor)?,
     );
-    let branches = proof.branches.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
-    if graph.find_common_barrier(&branches).as_deref() != Some(proof.join_id) {
-        return Err(RequiresResidentExecutor);
-    }
+    verify_parallel_join(&graph, &proof.fork)?;
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
     let context = proof.final_context(input);
     let event = proof.event();
     Ok(finish_control_flow(
-        definition, inspection, start["flow_start_event"].clone(), &context, started, vec![event], &[],
+        definition,
+        inspection,
+        start["flow_start_event"].clone(),
+        &context,
+        started,
+        vec![event],
+        &[],
     ))
+}
+
+fn verify_parallel_join(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+) -> Result<(), ControlFlowRunError> {
+    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
+    if graph.find_common_barrier(&branches).as_deref() != Some(fork.join_id) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
+    Ok(())
 }
 
 fn run_control_flow(

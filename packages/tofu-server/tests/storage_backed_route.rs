@@ -302,13 +302,22 @@ fn start_native_authority(root: &Path, enable_search_projection: bool) -> Runnin
 
 #[cfg(target_os = "linux")]
 fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_projection: bool) -> RunningServer {
+    drop(AuthorityDatabase::initialize(&root.join("authority")).unwrap());
+    serve_native_authority_for_owner(root, owner, enable_search_projection)
+}
+
+#[cfg(target_os = "linux")]
+fn serve_native_authority_for_owner(
+    root: &Path,
+    owner: u64,
+    enable_search_projection: bool,
+) -> RunningServer {
     let binary = PathBuf::from(
         std::env::var_os("TOFUDB_CERTIFICATION_BIN")
             .expect("absolute path to a standalone tofu-db built with its default features"),
     );
     assert!(binary.is_absolute() && binary.is_file());
     let data = root.join("authority");
-    drop(AuthorityDatabase::initialize(&data).unwrap());
     let mut command = Command::new(binary);
     command
         .args(["serve", "--data-dir"])

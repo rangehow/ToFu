@@ -1868,6 +1868,44 @@ fn task_type_summary(
     Ok(total)
 }
 
+/// Count distinct retained rounds using only indexed round-entry receipts.
+pub(crate) fn model_round_count(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task_id: &str,
+) -> io::Result<usize> {
+    use tofu_contracts::conversation_task_read::{round_entry_number, ROUND_ENTRY_TYPE};
+
+    let mut request = ListRequest {
+        task_id: task_id.to_owned(),
+        after_sequence: None,
+        limit: METADATA_SCAN_PAGE_ROWS,
+        types: vec![ROUND_ENTRY_TYPE.to_owned()],
+        type_prefixes: Vec::new(),
+        payload_types: None,
+        inspector_projection: false,
+    };
+    let mut rounds = BTreeSet::new();
+    loop {
+        let page: Vec<Value> = serde_json::from_slice(&list(database, transaction, &request)?)
+            .map_err(|_| invalid_data("invalid model round entry page"))?;
+        for row in &page {
+            if let Some(round) = round_entry_number(&row["event"]) {
+                rounds.insert(round);
+            }
+        }
+        if page.len() < request.limit {
+            return Ok(rounds.len());
+        }
+        let cursor = page
+            .last()
+            .and_then(|row| row["sequence"].as_u64())
+            .filter(|&sequence| request.after_sequence.is_none_or(|after| sequence > after))
+            .ok_or_else(|| invalid_data("model round entry cursor did not advance"))?;
+        request.after_sequence = Some(cursor);
+    }
+}
+
 pub(crate) fn inspector_summary(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

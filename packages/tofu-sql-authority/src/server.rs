@@ -447,6 +447,7 @@ impl Server {
                     health["ownerScopedConversationAttemptBounds"] = json!(1);
                     health["ownerScopedConversationAttemptEvents"] = json!(1);
                     health["ownerScopedConversationAttemptRoundReceipts"] = json!(1);
+                    health["ownerScopedConversationAttemptTimingList"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {

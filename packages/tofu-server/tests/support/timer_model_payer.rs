@@ -344,4 +344,80 @@ fn exercise(sqlite: bool) {
         )["poll_count"],
         0
     );
+
+    // A collision on the second ledger entry forces the transaction to roll
+    // back after the reserve path has already updated the wallet.
+    let failing_timer = "payment-write-failure";
+    let failing_task = format!("timer-poll:{owner}:0:{failing_timer}");
+    let failing_request = format!("timer-model-check:{owner}:0:{failing_timer}");
+    seed(
+        "timer.create",
+        json!({
+            "timer_id":failing_timer,"user_id":owner,"conv_id":"model-check-conversation",
+            "condition_kind":"llm","check_instruction":"Observe the fixture.",
+            "continuation_message":"Never deliver an uncommitted poll",
+        }),
+        "failure-timer",
+    );
+    let mut failing_payer = bound["evaluation"]["payer"].clone();
+    failing_payer["request_id"] = json!(failing_request);
+    seed(
+        "billing.wallet.apply",
+        json!({
+            "user_id":wallet,"kind":"topup","amount_micro":1,"ref_type":"test",
+            "ref_id":"timer-wallet-collision","note":"Second wallet entry collision",
+            "ledger_id":format!("{failing_request}:admit"),
+        }),
+        "timer-wallet-collision",
+    );
+    command(
+        "worker_job.enqueue",
+        json!({
+            "task_id":failing_task,"task_kind":"timer-poll","user_id":owner,
+            "idempotency_key":failing_task,"now_ms":now,
+            "payload":{"timerId":failing_timer,"pollCount":0,"payer":failing_payer},
+        }),
+        "enqueue-failure-timer",
+    )
+    .unwrap();
+    let failing_job = command(
+        "worker_job.claim_next",
+        json!({
+            "user_id":owner,"worker_id":"failure-worker","now_ms":now,"task_kinds":["timer-poll"],
+        }),
+        "claim-failure-timer",
+    )
+    .unwrap();
+    assert_eq!(failing_job["taskId"], failing_task);
+    let failing_evaluation = json!({
+        "poll_count":0,"payer":failing_payer,
+        "worker_claim":{"worker_id":"failure-worker","fencing_token":failing_job["fencingToken"]},
+    });
+    let before_failure = balance();
+    assert!(before_failure >= held);
+    let failed = command(
+        "timer.update",
+        json!({
+            "timer_id":failing_timer,"user_id":owner,"evaluation":failing_evaluation,
+        }),
+        "reserve-before-admission-failure",
+    );
+    assert!(failed.is_err());
+    assert_eq!(balance(), before_failure);
+    for kind in ["reserve", "request_admission"] {
+        assert!(query(
+            "billing.ledger.find",
+            json!({
+                "user_id":wallet,"kind":kind,"ref_type":"reserve","ref_id":failing_request,
+            })
+        )
+        .is_null());
+    }
+    assert_eq!(
+        query(
+            "worker_job.get",
+            json!({"task_id":failing_task,"user_id":owner})
+        )["replayCursor"],
+        0
+    );
 }

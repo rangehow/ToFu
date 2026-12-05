@@ -2197,7 +2197,7 @@ async fn read_task_event_page(
         if record_version.is_some_and(|version| {
             full_owned.0.get("version").and_then(Value::as_u64) != Some(version)
         }) {
-            return Some(v4_problem_with_code(
+            return Some(super::v4_problem_with_code(
                 method, StatusCode::CONFLICT, "task_replay_changed",
                 "The terminal task changed during replay.", path, request_id,
             ));

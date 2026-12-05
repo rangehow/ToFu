@@ -83,6 +83,8 @@ mod artifact_owner_reads;
 mod paper_library_reads;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
+#[path = "support/paper_podcast_reads.rs"]
+mod paper_podcast_reads;
 #[path = "support/paper_shelf_pdfs.rs"]
 mod paper_shelf_pdfs;
 #[path = "support/native_resource_manifest.rs"]

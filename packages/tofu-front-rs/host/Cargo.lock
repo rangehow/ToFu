@@ -1728,6 +1728,7 @@ dependencies = [
  "tofu-knowledge-studio",
  "tofu-licensing",
  "tofu-llm",
+ "tofu-memory",
  "tofu-model-routing",
  "tofu-oauth",
  "tofu-orchestration",
@@ -1810,6 +1811,21 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "tofu-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "unicode-normalization",
+ "uuid",
 ]
 
 [[package]]

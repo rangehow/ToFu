@@ -424,14 +424,12 @@ pub(crate) async fn handle(
         (&Method::GET | &Method::HEAD, "/api/v4/project/integration/status") => {
             Some(integration::status(routes, method, path, query, principal, request_id).await)
         }
-        (&Method::POST, "/api/v4/project/integration/register" | "/api/v4/project/integration/discard") => {
+        (&Method::POST, "/api/v4/project/integration/create" | "/api/v4/project/integration/register" | "/api/v4/project/integration/discard" | "/api/v4/project/integration/checkpoint") => {
             Some(integration::writer::mutate(routes, method, path, headers, body, principal, request_id).await)
         }
         (
             &Method::POST,
-            "/api/v4/project/integration/create"
-            | "/api/v4/project/integration/checkpoint"
-            | "/api/v4/project/integration/submit"
+            "/api/v4/project/integration/submit"
             | "/api/v4/project/integration/retry"
             | "/api/v4/project/integration/promote"
             | "/api/v4/project/integration/reconcile-head"

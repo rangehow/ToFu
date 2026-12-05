@@ -1554,13 +1554,7 @@ async fn handle_list_conversations(
         page_items.push(Value::Object(projected));
     }
 
-    // Strong ETag matching `routes/conversations.py:_etag(page_items)` byte-for-byte
-    // (`sort_keys=True, separators=(",", ":")`).
     let sorted_items = sort_json_value(&Value::Array(page_items));
-    let items_json = serde_json::to_string(&sorted_items).unwrap_or_else(|_| "[]".to_owned());
-    let mut hasher = Sha256::new();
-    hasher.update(items_json.as_bytes());
-    let etag = hex::encode(hasher.finalize());
 
     let mut page_obj = Map::new();
     page_obj.insert("hasMore".to_owned(), Value::Bool(has_more));
@@ -1599,14 +1593,17 @@ async fn handle_list_conversations(
         }
     }
 
+    // The cached representation includes pagination and optional prefetch data.
+    let sorted_data = sort_json_value(&Value::Object(data_obj));
+    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
+    let etag = hex::encode(Sha256::digest(data_json.as_bytes()));
+
     if if_none_match_matches(headers, &etag, false) {
         let mut response = Response::new(full_body(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return response;
     }
 
-    let sorted_data = sort_json_value(&Value::Object(data_obj));
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
     let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
     let mut extra = Vec::with_capacity(2);
     if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {
@@ -3563,6 +3560,25 @@ async fn cancel_conversation_device_waits(routes: &NativeRoutes, owner_id: i64, 
     }
 }
 
+fn conversation_lifecycle_payload(
+    routes: &NativeRoutes,
+    owner_id: i64,
+    conv_id: &str,
+    principal: Option<&AuthContext>,
+) -> Map<String, Value> {
+    let mut payload = Map::from_iter([
+        ("conv_id".to_owned(), Value::from(conv_id)),
+        ("user_id".to_owned(), Value::from(owner_id)),
+    ]);
+    if routes.store.bound_sqlite_owner().is_some() {
+        let tenant = super::tenant_id_str(principal);
+        if !tenant.is_empty() {
+            payload.insert("tenant_id".to_owned(), Value::String(tenant));
+        }
+    }
+    payload
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_delete_conversation(
     routes: &NativeRoutes,
@@ -3581,9 +3597,7 @@ async fn handle_delete_conversation(
         // live resident task before deleting the conversation.
         return None;
     }
-    let mut payload = Map::new();
-    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     let cmd_id = http_idempotency_command_id(
         "conversation.delete",
         owner_id,
@@ -3641,9 +3655,7 @@ async fn handle_restore_conversation(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut payload = Map::new();
-    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
+    let payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     let cmd_id = http_idempotency_command_id(
         "conversation.restore",
         owner_id,
@@ -3727,13 +3739,11 @@ async fn handle_clone_conversation(
         }
     };
 
-    let mut payload = Map::new();
-    payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
+    let mut payload = conversation_lifecycle_payload(routes, owner_id, conv_id, principal);
     payload.insert(
         "destination_conv_id".to_owned(),
         Value::String(dest_id.clone()),
     );
-    payload.insert("user_id".to_owned(), Value::from(owner_id));
     if let Some(title) = custom_title {
         payload.insert("title".to_owned(), Value::String(title));
     }

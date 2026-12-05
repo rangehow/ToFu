@@ -1,7 +1,7 @@
 //! Verified workspace access on this node's paired link. The local share and
 //! the node's own permission switch must both authorize the offered root.
 use serde_json::{json, Value};
-use tofu_resource_fabric::native_workspace::{NativeWorkspaceCommand, IMPORT};
+use tofu_resource_fabric::ResourceId;
 
 pub(crate) fn run(
     kind: &str,
@@ -20,7 +20,8 @@ pub(crate) fn run(
 
 fn approved_root(
     node: &str,
-    command: &NativeWorkspaceCommand,
+    root_id: &ResourceId,
+    root_path: &str,
     shares: &[Value],
     write: bool,
 ) -> Result<(), String> {
@@ -32,8 +33,8 @@ fn approved_root(
             .as_str()
             .filter(|name| !name.is_empty())
             .unwrap_or(path);
-        crate::inventory::resources::share_id(node, name) == command.root_id.as_str()
-            && path == command.root_path
+        crate::inventory::resources::share_id(node, name) == root_id.as_str()
+            && path == root_path
             && (!write || share["read_only"].as_bool() != Some(true))
     });
     if permitted {
@@ -58,16 +59,36 @@ fn execute(
         path::Path,
     };
     use tofu_resource_fabric::{
-        migration::{export_tree, import_tree, transport_tree_version},
-        native_workspace::{valid_transfer_id, EXPORT, STREAM_PREFIX, VERSION},
+        migration::{export_tree, import_tree, read_file_prefix, transport_tree_version},
+        native_workspace::{
+            valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceRead, EXPORT, IMPORT, READ,
+            STREAM_PREFIX, VERSION,
+        },
     };
 
+    let shares = crate::config::share_roots();
+    if kind == READ {
+        let command: NativeWorkspaceRead =
+            serde_json::from_value(params).map_err(|_| "Invalid workspace file read.")?;
+        approved_root(node, &command.root_id, &command.root_path, &shares, false)?;
+        if !valid_transfer_id(id) || credential.is_empty() {
+            return Err("The paired link could not authorize the workspace stream.".into());
+        }
+        let prefix = match read_file_prefix(Path::new(&command.root_path), &command.file) {
+            Ok(prefix) => prefix,
+            Err(error) => return Ok(json!({"file_error": error.to_string()})),
+        };
+        let url = format!("{base}{STREAM_PREFIX}{id}");
+        crate::http::put_workspace_stream(&url, credential, prefix.into_reader())?;
+        return Ok(json!({"read": true}));
+    }
     let command: NativeWorkspaceCommand =
         serde_json::from_value(params).map_err(|_| "Invalid native workspace command.")?;
     approved_root(
         node,
-        &command,
-        &crate::config::share_roots(),
+        &command.root_id,
+        &command.root_path,
+        &shares,
         kind == IMPORT,
     )?;
     let root = Path::new(&command.root_path);
@@ -121,7 +142,7 @@ fn execute(_: &str, _: &str, _: &str, _: &str, _: &str, _: Value) -> Result<Valu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tofu_resource_fabric::ResourceId;
+    use tofu_resource_fabric::native_workspace::NativeWorkspaceCommand;
 
     #[test]
     fn native_transfer_checks_exact_share_path_and_local_write_permission() {
@@ -131,13 +152,26 @@ mod tests {
             expected: None,
         };
         let shares = [json!({"name":"docs", "path":"/srv/docs", "read_only":true})];
-        assert!(approved_root("test", &command, &shares, false).is_ok());
-        assert!(approved_root("test", &command, &shares, true).is_err());
-        assert!(approved_root("other", &command, &shares, false).is_err());
+        assert!(
+            approved_root("test", &command.root_id, &command.root_path, &shares, false).is_ok()
+        );
+        assert!(
+            approved_root("test", &command.root_id, &command.root_path, &shares, true).is_err()
+        );
+        assert!(approved_root(
+            "other",
+            &command.root_id,
+            &command.root_path,
+            &shares,
+            false
+        )
+        .is_err());
         let outside = NativeWorkspaceCommand {
             root_path: "/srv/other".into(),
             ..command
         };
-        assert!(approved_root("test", &outside, &shares, false).is_err());
+        assert!(
+            approved_root("test", &outside.root_id, &outside.root_path, &shares, false).is_err()
+        );
     }
 }

@@ -985,21 +985,6 @@ function _installViewportHeightGuard() {
   }));
 }
 
-/* Build watch — the long-lived-tab handshake. A tab keeps running the
- * bundle it was loaded with indefinitely: the vite:preloadError reload only
- * fires when a lazy chunk 404s, so a rebuilt frontend never reaches an old
- * tab that stays on already-loaded code (the "bug fixed hours ago but the
- * user still sees it" class — e.g. the sidebar 今天→昨天→今天 date-group
- * interleave, whose fix only reached tabs that happened to reload).
- * The existing push ping/pong carries the served entry-bundle basename on a
- * 5-minute / visibility-resume probe; hard-reload when it differs from ours.
- * This adds no HTTP poll, timer, or visibility listener. Reloads are
- * IDLE-GATED (no active streams, empty composer) so an
- * in-flight generation or a half-typed draft is never yanked, and
- * LOOP-GUARDED (one attempt per build id per tab session) so a stale-cached
- * index.html upstream can never spin the tab into a reload loop. The typed
- * build-watch controller owns bounded busy-defer and session-guard state. */
-
 function _loadedBuildId() {
   /* The boot graph's own entry script tag carries the content hash:
    * <script type="module" src="static/vite/assets/main-<hash>.js">. */
@@ -1009,17 +994,6 @@ function _loadedBuildId() {
   const m = src.match(/assets\/(main-[^/?#]+\.js)/);
   return m ? m[1] : null;
 }
-
-function _buildWatchBusy() {
-  if (typeof conversations !== 'undefined' && Array.isArray(conversations) &&
-      conversations.some(c => typeof convIsBusy === 'function' && convIsBusy(c))) return true;
-  const ta = document.getElementById('userInput');
-  return !!(ta && ta.value && ta.value.trim());
-}
-
-/* Test seam: the page-reload primitive, indirect so jsdom harnesses can spy
- * on navigation (jsdom's location.reload is unimplemented). */
-function _reloadPage() { window.location.reload(); }
 
 function _startBuildWatch() {
   if (typeof buildWatchController !== 'undefined') buildWatchController.start();
@@ -1254,11 +1228,7 @@ function _startBuildWatch() {
      *   reconciles in real time. */
     if (typeof _wireConvSyncPush === 'function') _wireConvSyncPush();
 
-    /* Long-lived-tab handshake (see _startBuildWatch above): reload the
-     * tab when a push pong reports a NEWER frontend build than the bundle
-     * this page is running — the root fix for "already-fixed sidebar bugs
-     * (今天→昨天→今天) still visible in a days-old tab". Idle-gated and
-     * loop-guarded; inert when the server predates pong buildId. */
+    // Offer the updated bundle when push reports a different build identity.
     if (typeof _startBuildWatch === 'function') _startBuildWatch();
   });
 

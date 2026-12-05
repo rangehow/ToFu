@@ -45,7 +45,7 @@ import { _applyI18n, _i18nLang, _onLanguageChange, setLanguage, t } from '../i18
 import { iconHtml, statusDotIconHtml } from '../icons';
 import { escapeHtml, raw, safeHtml } from '../html-safety';
 import { createDialogServices } from '../lazy-dialog-controller';
-import { recoverFeatureLoad } from '../core/feature-load-recovery';
+import { offerFeatureLoadRecovery } from '../core/feature-load-recovery';
 import { createComposerOptionsSheet } from '../composer-options-sheet';
 
 // Temporary lexical bridge; remove when the sidebar presentation migrates to TypeScript.
@@ -127,6 +127,7 @@ import { createRecentModelsController } from '../core/recent-models';
 import { createRoleAvatarIcons } from '../core/role-avatar-icons';
 import { createCookieCaptureConsentController } from '../core/cookie-capture-consent';
 import { createBuildWatchController } from '../core/build-watch-controller';
+import { toast as showUiToast } from '../ui';
 import {
   NATIVE_BRIDGE_POLICY,
   createNativeVisibility,
@@ -164,13 +165,9 @@ import { createCoordinatorConversationGroups } from '../features/coordinator-con
 import { createProjectConversationNavigation } from '../features/project-conversation-navigation';
 
 
-/* A failed lazy import is cached for the document's lifetime, so only the boot
- * recovery authority can heal a tab whose build generation has been pruned.
- * Direct section imports must hand the failure over instead of showing it. */
+/* Direct section imports share the shell's offer to recover failed assets. */
 const loadLazyFeature = (feature, load) => load().catch(error => {
-  if (recoverFeatureLoad(feature, error)) {
-    return new Promise(() => {});
-  }
+  offerFeatureLoadRecovery(feature, error);
   throw error;
 });
 
@@ -707,6 +704,7 @@ const composerOptionsSheet = createComposerOptionsSheet({
 retainedCompositionLifecycle.add(() => composerOptionsSheet.destroy());
 retainedCompositionLifecycle.add(() => imageViewerActions.destroy());
 retainedCompositionLifecycle.add(() => humanGuidanceActions.destroy());
+let buildUpdateNotice = null;
 const buildWatchController = createBuildWatchController({
   subscribeBuildId: (listener) => (
     typeof pushOnBuildId === 'function' ? pushOnBuildId(listener) : () => {}
@@ -714,25 +712,21 @@ const buildWatchController = createBuildWatchController({
   loadedBuildId: () => (
     typeof _loadedBuildId === 'function' ? _loadedBuildId() : null
   ),
-  isBusy: () => (
-    typeof _buildWatchBusy === 'function' ? _buildWatchBusy() : true
-  ),
-  now: () => Date.now(),
-  readReloadGuard: (key) => sessionStorage.getItem(key),
-  writeReloadGuard: (key, buildId) => sessionStorage.setItem(key, buildId),
-  showPendingNotice: () => {
-    if (typeof showToast === 'function') {
-      showToast('', t('buildWatch.title'), t('buildWatch.body'), 8000);
-    }
-  },
-  reload: () => {
-    if (typeof _reloadPage === 'function') _reloadPage();
+  showUpdateNotice: (buildId) => {
+    buildUpdateNotice?.dismiss();
+    buildUpdateNotice = buildId ? showUiToast(t('buildWatch.title'), {
+      duration: 0,
+      action: { label: t('boot.reload'), onClick: () => window.location.reload() },
+    }) : null;
   },
   onError: (error) => console.debug(
     '[BuildWatch] lifecycle error:', error?.message || error,
   ),
 });
-retainedCompositionLifecycle.add(() => buildWatchController.destroy());
+retainedCompositionLifecycle.add(() => {
+  buildWatchController.destroy();
+  buildUpdateNotice?.dismiss();
+});
 /* Page teardown waits for a non-persisted pagehide. beforeunload also fires
  * for navigations that never unload (a cancelled leave prompt, a link that
  * answers with a download); destroying there left a live page whose dialogs
@@ -4161,27 +4155,6 @@ function _featureLoadError(name, error) {
   } catch (_) { /* the console error remains authoritative */ }
 }
 
-/* One bounded self-heal for a module graph that never became ready: a failed
- * chunk fetch is cached by the browser module map for the document's whole
- * lifetime, so only a reload can clear it. Guard interval and storage keys
- * mirror frontend/src/core/feature-load-recovery.ts (parity pinned by
- * tests/test_frontend_feature_load_recovery.py); this classic bridge cannot
- * import that typed owner because the failed ESM graph is exactly what it
- * must survive. */
-function _attemptModuleGraphRecovery(name) {
-  try {
-    var now = Date.now();
-    var last = Number(window.sessionStorage.getItem('tofu:feature-load-reload') || 0);
-    if (Number.isFinite(last) && last > 0 && now - last < 60000) return false;
-    window.sessionStorage.setItem('tofu:feature-load-reload', String(now));
-    window.sessionStorage.setItem('tofu:feature-load-pending', name);
-    window.location.reload();
-    return true;
-  } catch (_) {
-    return false;
-  }
-}
-
 function _invokeFeatureOwner(name, args, stub) {
   var bridge = window.TofuModules;
   if (!bridge || typeof bridge.invokeFeature !== 'function') return false;
@@ -4208,7 +4181,6 @@ function _installFeatureStub(name) {
       window.clearTimeout(timer);
       window.removeEventListener('tofu:modules-ready', finish);
       if (!_invokeFeatureOwner(name, args, stub)) {
-        if (_attemptModuleGraphRecovery(name)) return;
         _featureLoadError(name, new Error('Vite module graph did not become ready'));
       }
     };
@@ -9549,6 +9521,12 @@ async function processImageFile(file) {
   return runtimeScope.processImageFile?.(file);
 }
 
+async function _ensureOwnedImageAttachment(image, signal) {
+  if (image.attachmentId) return { kind: 'image', attachmentId: image.attachmentId };
+  await _ensureUploadRuntime();
+  return runtimeScope._ensureOwnedImageAttachment(image, signal);
+}
+
 async function openVideoUrl(url) {
   await _ensureUploadRuntime();
   return runtimeScope.openVideoUrl?.(url);
@@ -10588,14 +10566,18 @@ function _blobToBase64(blob) {
  * itself bumps. Writing it back verbatim would leave a turn image that can
  * never load again and that the model cannot see. Re-home those bytes as an
  * uploaded image so the edited projection references a durable URL. */
-async function _durableEditedImages(images) {
+async function _durableEditedImages(images, resend) {
   return Promise.all((images || []).map(async (image) => {
-    if (!_isLazyTurnImagePreview(image)) return image;
+    if (!_isLazyTurnImagePreview(image)) {
+      return resend ? _ensureOwnedImageAttachment(image) : image;
+    }
     const response = await Api.images.readTurnImage(image.preview);
     if (!response?.ok) throw new Error(`Image reload failed (${response.status})`);
     const blob = await response.blob();
     const mediaType = blob.type || image.mediaType || 'image/png';
-    const uploaded = await Api.images.upload({ base64: await _blobToBase64(blob), mediaType });
+    const base64 = await _blobToBase64(blob);
+    if (resend) return _ensureOwnedImageAttachment({ base64, mediaType });
+    const uploaded = await Api.images.upload({ base64, mediaType });
     if (!uploaded?.url) throw new Error('Image upload failed');
     return { ...image, mediaType, url: uploaded.url, preview: uploaded.url };
   }));
@@ -10652,7 +10634,7 @@ async function _editNativeTurn(conv, turnId) {
       async onSubmit({ text, resend, images: editedImages }) {
         let images;
         try {
-          images = editedImages && await _durableEditedImages(editedImages);
+          images = editedImages && await _durableEditedImages(editedImages, resend);
         } catch (error) {
           if (typeof showToast === 'function') {
             showToast(error?.message || 'Edit failed', 'error');
@@ -13831,7 +13813,7 @@ async function _submitComposerDraft() {
       try {
         if (!selectedInjectMode && !ownedImagePayload && draft.images.length) {
           const images = await Promise.all(draft.images.map((image) =>
-            _ensureComposerImageAttachment(image, sendStart.signal)));
+            _ensureOwnedImageAttachment(image, sendStart.signal)));
           ownedImagePayload = { ...msgPayload, images };
         }
         /* Every repeat sends the same frozen request and command identity,
@@ -17327,21 +17309,6 @@ function _installViewportHeightGuard() {
   }));
 }
 
-/* Build watch — the long-lived-tab handshake. A tab keeps running the
- * bundle it was loaded with indefinitely: the vite:preloadError reload only
- * fires when a lazy chunk 404s, so a rebuilt frontend never reaches an old
- * tab that stays on already-loaded code (the "bug fixed hours ago but the
- * user still sees it" class — e.g. the sidebar 今天→昨天→今天 date-group
- * interleave, whose fix only reached tabs that happened to reload).
- * The existing push ping/pong carries the served entry-bundle basename on a
- * 5-minute / visibility-resume probe; hard-reload when it differs from ours.
- * This adds no HTTP poll, timer, or visibility listener. Reloads are
- * IDLE-GATED (no active streams, empty composer) so an
- * in-flight generation or a half-typed draft is never yanked, and
- * LOOP-GUARDED (one attempt per build id per tab session) so a stale-cached
- * index.html upstream can never spin the tab into a reload loop. The typed
- * build-watch controller owns bounded busy-defer and session-guard state. */
-
 function _loadedBuildId() {
   /* The boot graph's own entry script tag carries the content hash:
    * <script type="module" src="static/vite/assets/main-<hash>.js">. */
@@ -17351,17 +17318,6 @@ function _loadedBuildId() {
   const m = src.match(/assets\/(main-[^/?#]+\.js)/);
   return m ? m[1] : null;
 }
-
-function _buildWatchBusy() {
-  if (typeof conversations !== 'undefined' && Array.isArray(conversations) &&
-      conversations.some(c => typeof convIsBusy === 'function' && convIsBusy(c))) return true;
-  const ta = document.getElementById('userInput');
-  return !!(ta && ta.value && ta.value.trim());
-}
-
-/* Test seam: the page-reload primitive, indirect so jsdom harnesses can spy
- * on navigation (jsdom's location.reload is unimplemented). */
-function _reloadPage() { window.location.reload(); }
 
 function _startBuildWatch() {
   if (typeof buildWatchController !== 'undefined') buildWatchController.start();
@@ -17596,11 +17552,7 @@ function _startBuildWatch() {
      *   reconciles in real time. */
     if (typeof _wireConvSyncPush === 'function') _wireConvSyncPush();
 
-    /* Long-lived-tab handshake (see _startBuildWatch above): reload the
-     * tab when a push pong reports a NEWER frontend build than the bundle
-     * this page is running — the root fix for "already-fixed sidebar bugs
-     * (今天→昨天→今天) still visible in a days-old tab". Idle-gated and
-     * loop-guarded; inert when the server predates pong buildId. */
+    // Offer the updated bundle when push reports a different build identity.
     if (typeof _startBuildWatch === 'function') _startBuildWatch();
   });
 

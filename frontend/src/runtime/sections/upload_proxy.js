@@ -166,6 +166,12 @@ async function processImageFile(file) {
   return runtimeScope.processImageFile?.(file);
 }
 
+async function _ensureOwnedImageAttachment(image, signal) {
+  if (image.attachmentId) return { kind: 'image', attachmentId: image.attachmentId };
+  await _ensureUploadRuntime();
+  return runtimeScope._ensureOwnedImageAttachment(image, signal);
+}
+
 async function openVideoUrl(url) {
   await _ensureUploadRuntime();
   return runtimeScope.openVideoUrl?.(url);

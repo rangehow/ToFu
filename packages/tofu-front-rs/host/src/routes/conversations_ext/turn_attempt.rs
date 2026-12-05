@@ -5,6 +5,7 @@ use tofu_conversation_sync::command_policy::{
 };
 
 use tofu_contracts::document_attachments::submitted_document_ids;
+use tofu_contracts::image_attachments::submitted_image_ids;
 
 use super::turn_references::owned_references;
 use super::turn_submit::{meaningful, ordinary_config, protected, attended_tenant, valid_reply_quotes, AdmissionError};
@@ -105,7 +106,6 @@ pub(super) async fn submit(
         }
         Some(Value::Object(input)) => {
             if [
-                "images",
                 "videos",
                 "pdfTexts",
             ]
@@ -122,22 +122,40 @@ pub(super) async fn submit(
             } else {
                 None
             };
+            let images = if let Some(images) = input.get("images") {
+                if !images.is_array() {
+                    return bad_request("images must be an array");
+                }
+                match submitted_image_ids(images) {
+                    Ok(ids) => Some(ids),
+                    Err(_) => return unsupported(),
+                }
+            } else {
+                None
+            };
             let references = match owned_references(routes, principal, owner, conversation_id, input.get("convRefs")).await {
                 Ok(references) => references,
                 Err(error) => return error.response(method, path, request_id),
             };
+            let empty_input = "Edited input must contain text, an attachment or a conversation reference";
             let Some(content) = input.get("content").and_then(Value::as_str) else {
-                return bad_request("Edited input must contain text, a document attachment or a conversation reference");
+                return bad_request(empty_input);
             };
             if content.trim().is_empty() && references.as_ref().is_none_or(Vec::is_empty)
                 && attachments.as_ref().is_none_or(Vec::is_empty)
+                && images.as_ref().is_none_or(Vec::is_empty)
             {
-                return bad_request("Edited input must contain text, a document attachment or a conversation reference");
+                return bad_request(empty_input);
             }
             let mut projection = Map::from_iter([("content".into(), json!(content))]);
             if let Some(attachments) = attachments {
                 projection.insert("attachments".into(), Value::Array(attachments.into_iter().map(|id| {
                     json!({"kind":"document", "attachmentId":id})
+                }).collect()));
+            }
+            if let Some(images) = images {
+                projection.insert("images".into(), Value::Array(images.into_iter().map(|id| {
+                    json!({"kind":"image", "attachmentId":id})
                 }).collect()));
             }
             if let Some(references) = references {

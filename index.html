@@ -47,13 +47,13 @@
     }
   }catch(e){}})();
 </script>
-<script>
+<script id="tofu-boot-recovery">
 (function () {
   'use strict';
   var ready = false;
   var firstFailure = null;
   var firstAsset = '';
-  var retryKey = 'tofu:vite-preload-reload';
+  var diagnosticRequest = null;
   var proxyRetries = Object.create(null);
   var freshRetries = Object.create(null);
 
@@ -140,27 +140,26 @@
   function details(error, asset) {
     return {
       time: new Date().toISOString(),
-      page: location.href,
+      page: location.origin + location.pathname,
       asset: asset || '',
       error: error && (error.stack || error.message || String(error)) || 'startup timeout',
       userAgent: navigator.userAgent
     };
   }
 
-  function showFailure(error, asset, response) {
+  function showFailure(error, asset, timedOut) {
     if (ready || document.getElementById('tofu-boot-failure')) return;
     var report = details(error, asset);
-    if (response) {
-      report.httpStatus = response.status;
-      report.contentType = response.headers.get('content-type') || '';
-    }
     var root = document.createElement('main');
     root.id = 'tofu-boot-failure';
+    root.setAttribute('role', 'alert');
     root.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:#17151b;color:#f8f5ed;padding:clamp(24px,6vw,72px);font:15px/1.55 system-ui,sans-serif;overflow:auto';
     var title = document.createElement('h1');
-    title.textContent = 'Tofu 无法启动 / Tofu could not start';
+    title.textContent = timedOut ? 'Tofu 启动超时 / Tofu startup timed out' : 'Tofu 无法启动 / Tofu could not start';
     var copy = document.createElement('p');
-    copy.textContent = '前端资源加载失败。请检查网络或代理后重试。 / A frontend asset failed to load. Check your network or proxy, then retry.';
+    copy.textContent = timedOut
+      ? '仍在等待前端加载，也可以重新加载。 / Frontend loading can still finish. You can also reload.'
+      : '前端加载失败。请检查网络或代理后重试。 / Frontend loading failed. Check your network or proxy, then retry.';
     var pre = document.createElement('pre');
     pre.style.cssText = 'white-space:pre-wrap;background:#0d0c10;padding:16px;border-radius:10px;max-width:960px';
     pre.textContent = JSON.stringify(report, null, 2);
@@ -177,37 +176,28 @@
     });
     root.append(title, copy, pre, reload, copyButton);
     (document.body || document.documentElement).appendChild(root);
-  }
-
-  function diagnose(error, asset) {
-    if (!asset) { showFailure(error, asset); return; }
-    fetch(asset, { method: 'HEAD', cache: 'no-store' }).then(function (response) {
-      showFailure(error, asset, response);
-    }).catch(function () { showFailure(error, asset); });
+    if (asset) {
+      diagnosticRequest = new AbortController();
+      fetch(asset, { method: 'HEAD', cache: 'no-store', signal: diagnosticRequest.signal }).then(function (response) {
+        if (ready) return;
+        report.httpStatus = response.status;
+        report.contentType = response.headers.get('content-type') || '';
+        pre.textContent = JSON.stringify(report, null, 2);
+      }).catch(function () {}).finally(function () { diagnosticRequest = null; });
+    }
   }
 
   window.addEventListener('vite:preloadError', function (event) {
     var error = event.payload || event.detail || new Error('dynamic import failed');
-    var asset = errorAsset(error);
-    /* An installed feature port owns its graph even while locale/navigation
-     * readiness is still settling. Leave these failures to that owner. Do
-     * not cancel the event: Vite must reject the failed JS/CSS graph rather
-     * than invoke a feature with missing assets. The scoped feature owner
-     * uses a separate reload guard; the boot key is cleared on app-ready and
-     * cannot safely own these failures (2026-08-20 refresh-loop incident). */
+    /* Keep Vite's rejection intact so a feature with missing assets cannot
+     * run. Once installed, the feature port owns its failures. */
     if (ready || (window.TofuModules && window.TofuModules.version === 3)) {
       if (window.console && console.error) {
         console.error('[boot] lazy asset failed after app-ready:', error);
       }
       return;
     }
-    event.preventDefault();
-    if (!sessionStorage.getItem(retryKey)) {
-      sessionStorage.setItem(retryKey, '1');
-      location.reload();
-      return;
-    }
-    diagnose(error, asset);
+    showFailure(error, errorAsset(error));
   });
   window.addEventListener('error', function (event) {
     if (ready) return;
@@ -227,20 +217,27 @@
     firstAsset = firstAsset || asset;
     firstFailure = firstFailure || event.error || new Error(
       event.message || ('module load failed' + (firstAsset ? ': ' + firstAsset : '')));
+    var target = event.target;
+    if (target && target.tagName === 'SCRIPT' && target.type === 'module' && asset) {
+      showFailure(firstFailure, asset);
+    }
   }, true);
   window.addEventListener('unhandledrejection', function (event) {
     if (!ready) firstFailure = firstFailure || event.reason;
   });
   window.addEventListener('tofu:app-ready', function () {
     ready = true;
-    sessionStorage.removeItem(retryKey);
+    window.clearTimeout(bootTimer);
+    if (diagnosticRequest) diagnosticRequest.abort();
+    var failure = document.getElementById('tofu-boot-failure');
+    if (failure) failure.remove();
   }, { once: true });
   window.addEventListener('tofu:app-failed', function (event) {
     var error = event.detail && event.detail.error || firstFailure;
-    diagnose(error, errorAsset(error) || firstAsset);
+    showFailure(error, errorAsset(error) || firstAsset);
   }, { once: true });
-  window.setTimeout(function () {
-    if (!ready) diagnose(firstFailure || new Error('startup timed out after 20 seconds'), firstAsset);
+  var bootTimer = window.setTimeout(function () {
+    showFailure(firstFailure, firstAsset, !firstFailure);
   }, 20000);
 })();
 </script>

@@ -51,6 +51,7 @@ pub mod service_cutover;
 pub mod summary;
 pub mod versioning;
 pub mod workspace;
+pub mod workspace_file;
 
 #[cfg(test)]
 mod test_support;

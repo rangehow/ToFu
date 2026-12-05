@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report;
+use tofu_db::router_report_notice;
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -96,6 +97,7 @@ impl SessionConnector for SqlConnector {
             project_integration: false,
             assignment_publication: false,
             coordinator_report_publication: false,
+            router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -165,6 +167,8 @@ impl SessionConnector for SqlConnector {
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.coordinator_report_publication = self.backend == "sqlite" && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
+        session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
+            && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -241,6 +245,7 @@ struct SqlSession {
     project_integration: bool,
     assignment_publication: bool,
     coordinator_report_publication: bool,
+    router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -592,6 +597,34 @@ fn owned_swarm_run_result(owner: u64, payload: &Map<String, Value>) -> bool {
             byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
         })
     })
+}
+
+fn paper_build_task_kind(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+    {
+        return None;
+    }
+    let prefix = format!("{owner}:");
+    let task_id = payload.get("key")?.as_str()?.strip_prefix(&prefix)?;
+    if task_id.is_empty() {
+        return None;
+    }
+    match operation {
+        "record.get" => Some("query"),
+        "record.put" => {
+            let value = payload.get("value")?;
+            (value["task_id"].as_str() == Some(task_id)
+                && value["owner_user_id"].as_u64() == Some(owner)
+                && payload.get("expected_version").and_then(Value::as_u64).is_some())
+                .then_some("command")
+        }
+        _ => None,
+    }
 }
 
 fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
@@ -1304,6 +1337,16 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
         }
+        let paper_build_task = if matches!(operation, "record.get" | "record.put" | "record.list" | "record.delete")
+            && payload.get("namespace").and_then(Value::as_str) == Some(crate::contract::PAPER_BUILD_TASK_NAMESPACE)
+        {
+            let Some(kind) = paper_build_task_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Paper build task escaped the configured owner or record operation"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
         let resource_storage = crate::contract::resource_fabric_records();
         let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put" | "record.delete")
             && ["config", "native_manifest", "ssh_observation", "workspace_write"].iter()
@@ -1400,10 +1443,23 @@ impl SessionTransport for SqlSession {
         if research_index && !research_index_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
         }
+        let publication_contract = crate::contract::research_publication();
+        let publication_pair = payload.get("publication_pair");
         let discovery_publication = operation == "record.put"
-            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
-            && payload.get("expected_version") == Some(&crate::contract::research_publication()["protocol"])
-            && payload.get("publication_pair").is_some_and(Value::is_array)
+            && payload.get("namespace") == Some(&publication_contract["runs"])
+            && match payload.get("expected_version") {
+                Some(protocol) if protocol == &publication_contract["acknowledged_protocol"] => {
+                    publication_pair.is_none()
+                }
+                Some(protocol)
+                    if protocol == &publication_contract["legacy_protocol"]
+                        || protocol == &publication_contract["protocol"] =>
+                {
+                    publication_pair.is_some_and(Value::is_array)
+                }
+                _ => false,
+            }
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
             && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
             && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
             && research_keyed_record(self.owner, payload);
@@ -1619,6 +1675,16 @@ impl SessionTransport for SqlSession {
                 return Ok(refusal("database_forbidden", "Coordinator report request escaped the configured owner"));
             }
         }
+        let router_report_delivery = operation == router_report_notice::DELIVER_OPERATION;
+        if router_report_delivery {
+            if !self.router_report_notice {
+                return Ok(refusal("database_unsupported", "Router report delivery requires the scoped Worker authority"));
+            }
+            let delivery = serde_json::from_value::<router_report_notice::Delivery>(Value::Object(payload.clone()));
+            if !delivery.is_ok_and(|delivery| delivery.user_id == self.owner && delivery.valid()) {
+                return Ok(refusal("database_forbidden", "Router report delivery escaped the configured owner"));
+            }
+        }
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
             && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
         {
@@ -1656,7 +1722,7 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || assignment_publication || coordinator_report_publication
+        } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
             || account_patch.is_some() || report_read_update || report_link_create {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
@@ -1664,6 +1730,8 @@ impl SessionTransport for SqlSession {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
+        } else if paper_build_task.is_some() {
+            paper_build_task
         } else if resource_kind.is_some() {
             resource_kind
         } else if desktop_policy || desktop_replacement || desktop_defaults {
@@ -1825,7 +1893,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update && !report_link_create)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1871,6 +1939,7 @@ impl SessionTransport for SqlSession {
                 && mailbox_transport.is_none()
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
+                && paper_build_task.is_none()
                 && !myday_record
                 && desktop_read != Some(true)
                 && !desktop_record

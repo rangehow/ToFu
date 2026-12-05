@@ -952,6 +952,7 @@ pub static EXECUTABLE_STORAGE_OPERATIONS: &[&str] = &[
     "plugin.manifest.get",
     "plugin.register",
     "project.coordinator.report.publish",
+    "project.coordinator.report.relay",
     "project.dispatch.commit",
     "project.dispatch.get",
     "project.dispatch.list",

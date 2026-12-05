@@ -758,6 +758,29 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         ("Accept", STREAM_MEDIA_TYPE),
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
+    if follows_delegation {
+        let query = json!({"network":public_file});
+        let missing = workspace_placement(&directory.0, query.clone()).await.unwrap();
+        let route = &missing["network"];
+        assert_eq!(route["state"], "approval_required");
+        assert_eq!(route["reason"], "share_missing");
+        let request = &route["review_request"];
+        assert_eq!(request, &json!({"operation":"share_public_page", "endpoint":public_file,
+            "follow_delegated_providers":true}));
+        assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.change.v1"));
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, br#"{"follow_delegated_providers":true}"#).await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+        let unavailable = workspace_placement(&directory.0, query).await.unwrap_err();
+        assert_eq!(unavailable.code, "network_unavailable");
+        assert!(unavailable.message.contains("approved"));
+        assert_eq!(heads.load(Ordering::SeqCst), 0);
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":public_file})).await;
+    }
     let mut request = if named {
         let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(status, 200, "{catalog}");
@@ -971,6 +994,20 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "workspace_write":true,"workspace_exec":true,
             "native":{"node_id":"file-provider","root_id":"file-provider.files","filesystem_id":"fixture-files"}
         })).await;
+        let home_only = "https://home-only.example/docs";
+        let request = json!({"operation":"share_public_page", "endpoint":home_only, "follow_delegated_providers":true});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        assert_eq!(send_raw(address, "POST", &confirm, &admin, br#"{"follow_delegated_providers":true}"#).await.0, 200);
+        let preview = workspace_placement(&directory.0, json!({
+            "network":home_only, "workspace":"Resource downloads", "execute":true,
+        })).await.unwrap();
+        assert_eq!(preview["network"]["reason"], "paired_audience_missing");
+        assert_eq!(preview["network"]["review_request"], json!({"operation":"share_public_page",
+            "endpoint":home_only, "paired_nodes":true, "follow_delegated_providers":true}));
+        assert!(preview["execution"].get("run_command").is_none());
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":home_only})).await;
         let mut plan_input = inputs.clone();
         plan_input["execute"] = true.into();
         let plan = workspace_placement(&directory.0, plan_input).await.unwrap();
@@ -1025,8 +1062,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
-        let refusal = workspace_placement(&directory.0, json!({"network":public_file})).await.unwrap_err();
-        assert_eq!(refusal.code, "network_unavailable");
+        let revoked = workspace_placement(&directory.0, json!({"network":public_file})).await.unwrap();
+        assert_eq!(revoked["network"]["reason"], "share_missing");
         let refused = workspace_command(&directory.0, &inputs, "touch unexpected-execution").await;
         assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
             if detail.contains("No authorized webpage route")));

@@ -123,13 +123,21 @@ impl NativeRoutes {
     pub(super) async fn command_web_provider(
         &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage,
     ) -> std::io::Result<NodeId> {
-        self.select_public_web_provider(owner, "", source, page, WebRead {
-            prefers_stream: true, shared_export: source.is_some(),
-        }, &BTreeSet::new()).await
+        let (config, _) = load_config(self, owner).await
+            .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
+        self.command_web_provider_in_config(owner, source, page, &config).await
             .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
-            .map(|provider| provider.node)
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
                 format!("No authorized webpage route is available to the command for {}.", page.target())))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn command_web_provider_in_config(
+        &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage, config: &Map<String, Value>,
+    ) -> Result<Option<NodeId>, RouteStorageError> {
+        self.select_public_web_provider(owner, "", source, page, WebRead {
+            prefers_stream: true, shared_export: source.is_some(),
+        }, &BTreeSet::new(), config).await.map(|provider| provider.map(|provider| provider.node))
     }
 
     async fn read_public_web_for(
@@ -140,10 +148,18 @@ impl NativeRoutes {
         page: &PublicPage,
         read: WebRead,
     ) -> Result<Option<WebReply>, RouteStorageError> {
+        if owner <= 0 {
+            return Ok(None);
+        }
         let mut failed = BTreeSet::new();
-        while let Some(provider) = self.select_public_web_provider(
-            owner, tenant, source, page, read, &failed,
-        ).await? {
+        loop {
+            if !failed.is_empty() && !paired_reader_is_current(self, owner, tenant, source).await? {
+                return Ok(None);
+            }
+            let (config, _) = load_config(self, owner).await?;
+            let Some(provider) = self.select_public_web_provider(
+                owner, tenant, source, page, read, &failed, &config,
+            ).await? else { return Ok(None); };
             #[cfg(unix)]
             if provider.stream {
                 let link = crate::routes::desktop_workspace::Link {
@@ -171,7 +187,6 @@ impl NativeRoutes {
                 None => return Ok(None),
             }
         }
-        Ok(None)
     }
 
     async fn select_public_web_provider(
@@ -182,16 +197,13 @@ impl NativeRoutes {
         page: &PublicPage,
         read: WebRead,
         failed: &BTreeSet<NodeId>,
+        config: &Map<String, Value>,
     ) -> Result<Option<SelectedWebProvider>, RouteStorageError> {
         if owner <= 0 {
             return Ok(None);
         }
-        if !failed.is_empty() && !paired_reader_is_current(self, owner, tenant, source).await? {
-            return Ok(None);
-        }
-        let (config, _) = load_config(self, owner).await?;
         let exports: Vec<NetworkServiceExport> =
-            registered::config_list(&config, "network_exports").map_err(super::integrity_err)?;
+            registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
         let scopes: Vec<_> = public_web_shares(page).collect();
         let mut exports: Vec<_> = exports
             .into_iter()
@@ -204,7 +216,7 @@ impl NativeRoutes {
                     })
             })
             .collect();
-        let grants = changes::delegated_public_web(&config).map_err(super::integrity_err)?;
+        let grants = changes::delegated_public_web(config).map_err(super::integrity_err)?;
         let scopes_following_delegation: Vec<_> = grants.iter().filter_map(|grant| {
             if !tenant.is_empty() || (source.is_some() && !grant.paired_nodes) {
                 return None;

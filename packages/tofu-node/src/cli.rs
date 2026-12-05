@@ -21,6 +21,7 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
        tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL>] [--json]
+       tofu node fetch <URL> [--home <attachment ID or name>] [--json]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
        tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]
@@ -127,6 +128,7 @@ fn node_main(argv: &[String]) -> ExitCode {
     match argv.first().map(String::as_str) {
         Some("autostart") => return autostart_main(&argv[1..]),
         Some("config") => return config_main(&argv[1..]),
+        Some("fetch") => return crate::peer_page::run(&argv[1..]),
         Some("host-identity") => return host_identity_main(&argv[1..]),
         Some("attach") => return attach_main(&argv[1..]),
         Some("links") => return links_main(&argv[1..]),

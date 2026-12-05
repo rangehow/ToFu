@@ -457,6 +457,17 @@ fn ordinary_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool
         ].iter().all(|key| config.get(*key).is_none())
 }
 
+fn coordinator_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> bool {
+    payload.get("config")
+        .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
+        .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
+        .is_some_and(|scope| {
+            scope.owner == owner
+                && scope.binding_revision > 0
+                && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
+        })
+}
+
 fn background_receipt_kind(
     owner: u64, operation: &str, payload: &Map<String, Value>, command_id: Option<&str>,
 ) -> Option<&'static str> {
@@ -1756,14 +1767,12 @@ impl SessionTransport for SqlSession {
             && match payload.get("operation").and_then(Value::as_str) {
                 Some("regenerate") => true,
                 Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
-                    || payload.get("config")
-                    .and_then(|config| config.get(coordinator_report::ATTEMPT_SCOPE))
-                    .and_then(|scope| serde_json::from_value::<coordinator_report::ReportScope>(scope.clone()).ok())
-                    .is_some_and(|scope| {
-                        scope.owner == self.owner
-                            && scope.binding_revision > 0
-                            && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
-                    }),
+                    || coordinator_checkpoint_attempt(self.owner, payload),
+                Some("answer_guidance") => coordinator_checkpoint_attempt(self.owner, payload)
+                    && payload.get("resume_anchor").is_none_or(|anchor| anchor.is_null() || anchor.is_object())
+                    && payload.get("config")
+                        .and_then(|config| config.get("_humanGuidanceAnswer"))
+                        .is_some_and(Value::is_object),
                 _ => false,
             }
         {

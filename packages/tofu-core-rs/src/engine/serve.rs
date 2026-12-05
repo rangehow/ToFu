@@ -105,6 +105,7 @@ mod research_survey_map;
 mod project_consultation;
 #[path = "serve/project_file_worker.rs"]
 mod project_file_worker;
+mod working_view;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
@@ -1196,6 +1197,7 @@ struct ResidentDurableStore {
     registry: Arc<ActiveTurnRegistry>,
     task_id: String,
     live_steers: Mutex<Vec<Value>>,
+    working_view: Option<working_view::WorkingView>,
 }
 
 impl ResidentDurableStore {
@@ -1209,6 +1211,7 @@ impl ResidentDurableStore {
             registry,
             task_id,
             live_steers: Mutex::new(Vec::new()),
+            working_view: None,
         }
     }
 }
@@ -1232,6 +1235,21 @@ impl DurableStore for ResidentDurableStore {
 
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError> {
         self.inner.record_events(events)
+    }
+
+    fn stage_completed_model_view(
+        &self,
+        turn_id: &str,
+        model: &str,
+        content: &str,
+        messages: &[Message],
+        compacted: bool,
+    ) {
+        if let Some(candidate) = self.working_view.as_ref()
+            .and_then(|view| view.candidate(messages, model, compacted, turn_id, content))
+        {
+            self.inner.stage_model_continuation(candidate);
+        }
     }
 
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError> {
@@ -3202,12 +3220,21 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     .get("projectionRevision")
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
-                let messages = if let Some(admission) = &consultation {
-                    Ok(vec![Message::text(Role::User, admission.brief)])
-                } else if let Some(worker) = &file_worker {
-                    Ok(vec![Message::text(Role::User, worker.brief())])
+                let working_view = if consultation.is_none() && file_worker.is_none() {
+                    working_view::WorkingView::read(
+                        &ctx.client, &identity, &attempt, &turn, &attempt_config, &model,
+                    )
                 } else {
-                    load_initial_messages(
+                    None
+                };
+                let (working_view, messages) = if let Some((scope, view)) = working_view {
+                    (Some(scope), Ok(view))
+                } else if let Some(admission) = &consultation {
+                    (None, Ok(vec![Message::text(Role::User, admission.brief)]))
+                } else if let Some(worker) = &file_worker {
+                    (None, Ok(vec![Message::text(Role::User, worker.brief())]))
+                } else {
+                    (None, load_initial_messages(
                         &ctx.client, ctx.owner_user_id, conversation_id, &turn, &attempt_config,
                     ).and_then(|mut messages| {
                         #[cfg(target_os = "linux")]
@@ -3215,7 +3242,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             &ctx.client, conversation_id, &attempt, &attempt_config, &mut messages,
                         ).map_err(|error| error.message)?;
                         Ok(messages)
-                    })
+                    }))
                 };
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
@@ -3241,11 +3268,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             Ok(base_store) => {
                                 let fenced =
                                     base_store.with_publication_fence(claim.to_json(), None);
-                                let store = ResidentDurableStore::new(
+                                let mut store = ResidentDurableStore::new(
                                     fenced,
                                     Arc::clone(&ctx.registry),
                                     task_id.to_owned(),
                                 );
+                                store.working_view = working_view;
                                 let session_cfg = SessionConfig {
                                     task_id: task_id.to_owned(),
                                     attempt_id: attempt_id.to_owned(),

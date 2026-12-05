@@ -732,6 +732,10 @@ impl TaskExecutionPort for NativeExecution {
         self.supports_orchestration_jobs(owner, "orchestration-text-role", None)
     }
 
+    fn draft_research_protocol(&self, owner: i64, request: tofu_front_host::routes::execution::ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
+        crate::research_protocol_draft::execute(self.compaction_storage.as_ref(), owner, request, self.compaction_transport())
+    }
+
     fn supports_durable_research_review(&self, owner: i64) -> bool {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)

@@ -60,6 +60,7 @@ mod desktop_pairing;
 mod desktop_wait_registration;
 pub use tofu_contracts::conversation_task_read;
 pub use tofu_contracts::desktop_device_waits;
+pub use tofu_contracts::research_protocol_draft;
 pub use tofu_contracts::desktop_pairing as desktop_pairing_contract;
 mod daily_cost;
 mod daily_cost_migration;

@@ -536,47 +536,36 @@ fn valid_response_file_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn extract_xml_attr_i64(tag: &str, attr: &str) -> Option<i64> {
-    let needle = format!("{attr}=\"");
-    let pos = tag.find(&needle)?;
-    let rest = &tag[pos + needle.len()..];
-    let end = rest.find('"')?;
-    rest[..end].trim().parse::<i64>().ok()
-}
-
 pub(crate) fn parse_pptx_geometry_bytes(data: &[u8]) -> Result<(usize, f64, f64), String> {
+    use tofu_knowledge_studio::knowledge::xml_lite::{parse_xml_bytes, XmlNode};
+
     let entries = parse_zip_directory(data, 4096, 64 * 1024 * 1024)?;
     let pres_entry = entries
         .iter()
         .find(|e| e.filename == "ppt/presentation.xml")
         .ok_or_else(|| "missing ppt/presentation.xml".to_owned())?;
     let xml_bytes = extract_zip_entry(data, pres_entry, 8 * 1024 * 1024)?;
-    let xml = std::str::from_utf8(&xml_bytes).map_err(|_| "invalid utf-8 presentation.xml")?;
-
-    let mut page_count = 0usize;
-    let mut scan = xml;
-    while let Some(pos) = scan.find("sldId ") {
-        let before = &scan[..pos];
-        if before.ends_with('<') || before.ends_with(':') {
-            page_count += 1;
-        }
-        scan = &scan[pos + 6..];
+    let presentation = parse_xml_bytes(&xml_bytes)?;
+    if presentation.local_name != "presentation" {
+        return Err("invalid presentation.xml root".into());
     }
-
-    let mut cx = 9_144_000i64;
-    let mut cy = 6_858_000i64;
-    if let Some(pos) = xml.find("sldSz ") {
-        let rest = &xml[pos..];
-        if let Some(end) = rest.find('>') {
-            let tag = &rest[..end];
-            if let Some(v) = extract_xml_attr_i64(tag, "cx") {
-                cx = v;
-            }
-            if let Some(v) = extract_xml_attr_i64(tag, "cy") {
-                cy = v;
-            }
-        }
-    }
+    let mut children = presentation.children.iter().filter_map(|node| match node {
+        XmlNode::Element(element) => Some(element),
+        XmlNode::Text(_) => None,
+    });
+    let page_count = children
+        .clone()
+        .find(|child| child.local_name == "sldIdLst")
+        .map_or(0, |list| {
+            list.children.iter().filter(|node| {
+                matches!(node, XmlNode::Element(element) if element.local_name == "sldId")
+            }).count()
+        });
+    let size = children.find(|child| child.local_name == "sldSz");
+    let coordinate = |name, default| size.and_then(|element| element.attr(name).trim().parse::<i64>().ok())
+        .unwrap_or(default);
+    let cx = coordinate("cx", 9_144_000);
+    let cy = coordinate("cy", 6_858_000);
     let width = ((cx as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
     let height = ((cy as f64 / EMU_PER_PT) * 100.0).round() / 100.0;
     Ok((page_count, width, height))

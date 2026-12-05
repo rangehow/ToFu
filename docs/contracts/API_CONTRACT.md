@@ -1564,6 +1564,9 @@ owned inline Markdown, HTML and SVG under a safe attachment filename with
 Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
 `GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
 inert text after checking the current conversation owner.
+For an owned PPTX attachment, `GET /api/v4/artifacts/{id}/pages` reads the
+slide list and dimensions from its stored presentation XML. The manifest
+reports the stored file digest and dimensions in points.
 `GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
 only PDF. The Rust browser owner renders an A4 PDF with 14 mm margins in a
 disposable Chromium print process. JavaScript and resource requests outside the

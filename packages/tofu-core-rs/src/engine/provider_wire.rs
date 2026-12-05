@@ -2026,9 +2026,9 @@ pub struct MeteredChatEvidence {
     pub usage: Option<Value>,
 }
 
-struct MeteredChatDispatch<'a> {
-    evidence: &'a mut MeteredChatEvidence,
-    authorize: Option<&'a mut dyn FnMut() -> Result<(), String>>,
+struct MeteredChatDispatch<'evidence, 'authorize> {
+    evidence: &'evidence mut MeteredChatEvidence,
+    authorize: Option<&'authorize mut dyn FnMut() -> Result<(), String>>,
 }
 
 /// Multi-endpoint streaming provider adapter with bounded transient HTTP
@@ -2209,7 +2209,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         cancel: &CancelToken,
         require_metered_chat: bool,
         output_cap: Option<u64>,
-        mut dispatch: Option<MeteredChatDispatch<'_>>,
+        mut dispatch: Option<MeteredChatDispatch<'_, '_>>,
     ) -> (ProviderOutcome, u32) {
         let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
             return (

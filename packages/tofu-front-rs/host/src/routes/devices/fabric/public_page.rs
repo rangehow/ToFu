@@ -8,16 +8,16 @@ use super::{
 use crate::auth::AuthContext;
 use crate::routes::{
     devices::{dispatch::CommandBinding, BRIDGE_SCOPE},
-    json_bytes_response, require_owner_id, tenant_id_str, v4_bad_request, v4_forbidden,
+    json_bytes_response, require_owner_id, tenant_id_str, v4_bad_request, v4_conflict, v4_forbidden,
     v4_not_found, v4_storage_problem, v4_unauthorized,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use tofu_resource_fabric::{changes, domain::Inventory, ServiceId};
+use tofu_resource_fabric::{changes, command_services::CommandServices, domain::Inventory, ServiceId};
 use tofu_resource_fabric::network::{
-    http_service::{self, HttpService},
+    http_service::{self, ForwardProtocol, HttpService, PROTOCOL_MEDIA_TYPE},
     public_page::{
         public_web_shares, PeerPageRequest, PublicPage, PublicPageReply, PublicWebPlacement,
         PublicWebScope, DELEGATION_FEATURE, PEER_PAGE_PATH, STREAM_MEDIA_TYPE,
@@ -696,9 +696,52 @@ pub(in crate::routes::devices) async fn peer_public_page(
     let unavailable = || v4_not_found(
         method, "No authorized paired node can read this public page.", path, request_id,
     );
-    let prefers_stream = headers.get(http::header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.split(',').any(|entry| entry.trim() == STREAM_MEDIA_TYPE));
+    let accept = headers.get(http::header::ACCEPT).and_then(|value| value.to_str().ok());
+    let accepts = |media_type| {
+        accept.is_some_and(|value| value.split(',').any(|entry| entry.trim() == media_type))
+    };
+    if accepts(PROTOCOL_MEDIA_TYPE) {
+        let Some(id) = http_service::parse_address(&request.url) else {
+            return bad_page();
+        };
+        let (config, _) = match load_config(routes, owner).await {
+            Ok(config) => config,
+            Err(error) => return storage(&error),
+        };
+        let exports = match registered::config_list(&config, "network_exports") {
+            Ok(exports) => exports,
+            Err(error) => return storage(&super::integrity_err(error)),
+        };
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let now = now_millis() as f64 / 1000.0;
+        let protocol = match CommandServices::approved_named_protocols(
+            &[id].into(),
+            &exports,
+            &home,
+            &request.node_id,
+            now,
+        ) {
+            Ok((http, _)) if !http.is_empty() => Some(ForwardProtocol::Http),
+            Ok((_, tcp)) if !tcp.is_empty() => Some(ForwardProtocol::Tcp),
+            Ok(_) => None,
+            Err(_) => {
+                return v4_conflict(
+                    method,
+                    "Use distinct IDs for HTTP and TCP services approved for this node.",
+                    path,
+                    request_id,
+                );
+            }
+        };
+        return json_bytes_response(
+            method,
+            StatusCode::OK,
+            serde_json::to_vec(&protocol).expect("forward protocol serializes"),
+            Some("no-store"),
+            &[(http::header::CONTENT_TYPE, http::HeaderValue::from_static(PROTOCOL_MEDIA_TYPE))],
+        );
+    }
+    let prefers_stream = accepts(STREAM_MEDIA_TYPE);
     #[cfg(unix)]
     if let Some(id) = http_service::parse_address(&request.url) {
         if !prefers_stream {

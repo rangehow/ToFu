@@ -22,7 +22,7 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
        tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL> | share-tcp <ID> <URL> | unshare-tcp <ID> <URL>] [--json]
        tofu node fetch <URL> [--home <attachment ID or name>] [--json]
-       tofu node forward <TCP service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]
+       tofu node forward <service address or ID | public HTTP(S) URL> [--port <port>] [--home <attachment ID or name>]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
        tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]

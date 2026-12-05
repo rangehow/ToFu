@@ -1554,13 +1554,7 @@ async fn handle_list_conversations(
         page_items.push(Value::Object(projected));
     }
 
-    // Strong ETag matching `routes/conversations.py:_etag(page_items)` byte-for-byte
-    // (`sort_keys=True, separators=(",", ":")`).
     let sorted_items = sort_json_value(&Value::Array(page_items));
-    let items_json = serde_json::to_string(&sorted_items).unwrap_or_else(|_| "[]".to_owned());
-    let mut hasher = Sha256::new();
-    hasher.update(items_json.as_bytes());
-    let etag = hex::encode(hasher.finalize());
 
     let mut page_obj = Map::new();
     page_obj.insert("hasMore".to_owned(), Value::Bool(has_more));
@@ -1599,14 +1593,17 @@ async fn handle_list_conversations(
         }
     }
 
+    // The cached representation includes pagination and optional prefetch data.
+    let sorted_data = sort_json_value(&Value::Object(data_obj));
+    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
+    let etag = hex::encode(Sha256::digest(data_json.as_bytes()));
+
     if if_none_match_matches(headers, &etag, false) {
         let mut response = Response::new(full_body(Bytes::new()));
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         return response;
     }
 
-    let sorted_data = sort_json_value(&Value::Object(data_obj));
-    let data_json = serde_json::to_string(&sorted_data).unwrap_or_else(|_| "{}".to_owned());
     let body = v4_envelope_json(&data_json, request_id, now_millis()).into_bytes();
     let mut extra = Vec::with_capacity(2);
     if let Ok(value) = HeaderValue::from_str(&format!("\"{etag}\"")) {

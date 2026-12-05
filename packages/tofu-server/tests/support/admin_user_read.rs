@@ -326,6 +326,29 @@ fn verify(root: PathBuf, connection: Value) {
     let final_account = json_response(&get(&neighbor, Some(ADMIN_TOKEN)), 200);
     assert_eq!(final_account["data"]["role"], "admin");
     assert_eq!(final_account["data"]["status"], "suspended");
+
+    let create = |token| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/users",
+            token,
+            r#"{"email":"created-by-admin@example.test","display_name":"Created by fixture"}"#,
+        )
+    };
+    json_response(&create(None), 401);
+    json_response(&create(Some(USER_TOKEN)), 403);
+    let created = json_response(&create(Some(ADMIN_TOKEN)), 201);
+    let account = &created["data"]["user"];
+    assert_eq!(account["email"], "created-by-admin@example.test");
+    assert_eq!(account["display_name"], "Created by fixture");
+    assert_eq!(account["role"], "user");
+    assert_eq!(account["status"], "active");
+    assert!(account.get("password_hash").is_none());
+    let created_path = format!("/api/v4/users/{}", account["id"].as_str().unwrap());
+    assert_eq!(json_response(&get(&created_path, Some(ADMIN_TOKEN)), 200)["data"], *account);
+    let duplicate = json_response(&create(Some(ADMIN_TOKEN)), 400);
+    assert_eq!(duplicate["detail"], "email already registered");
 }
 
 fn verify_authority_receipts(client: &StorageV2Client) {

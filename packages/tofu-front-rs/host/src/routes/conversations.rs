@@ -9130,7 +9130,7 @@ async fn schedule_compaction_or_get_pending(
     }
     let reason = reason?;
     let Ok(id) = random_hex(16) else {
-        return Some(v4_internal_error(
+        return Some(crate::routes::v4_internal_error(
             method, "Cannot assign a compaction request identity", path, request_id,
         ));
     };
@@ -9148,7 +9148,9 @@ async fn schedule_compaction_or_get_pending(
         Ok(acknowledged) if acknowledged["version"].as_u64() == Some(1) => {
             response(&id, requested_at, Some(reason), false)
         }
-        Ok(_) => v4_internal_error(method, "Storage did not acknowledge the compaction schedule", path, request_id),
+        Ok(_) => crate::routes::v4_internal_error(
+            method, "Storage did not acknowledge the compaction schedule", path, request_id,
+        ),
         Err(error) if error.code == "database_conflict" => {
             match routes.query("record.get", selector).await {
                 Ok(row) => existing_response(&row).unwrap_or_else(conflict),

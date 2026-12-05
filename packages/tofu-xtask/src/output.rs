@@ -25,6 +25,13 @@ impl Output {
             text,
         }
     }
+
+    pub fn owned(path: String, text: String) -> Self {
+        Self {
+            path: Cow::Owned(path),
+            text,
+        }
+    }
 }
 
 pub fn rustfmt(root: &Path, relative: &str, source: String) -> Result<String, String> {

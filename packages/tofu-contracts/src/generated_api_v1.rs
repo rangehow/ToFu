@@ -23,7 +23,7 @@ pub struct Operation {
     pub method: &'static str,
     /// OpenAPI path; `None` for registered routes outside the published surface.
     pub path: Option<&'static str>,
-    /// Registered route rule, including converters such as `<int:id>`.
+    /// Framework rule of the serving Python handler (`<int:id>` converters).
     pub rule: &'static str,
     pub operation_id: Option<&'static str>,
     pub transport: Transport,
@@ -7800,6 +7800,22 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "routes/api_v1/paper_builds.py",
         handler: "update_paper_build_viewer",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/paper/builds/tasks/{task_id}"),
+        rule: "/api/v4/paper/builds/tasks/<task_id>",
+        operation_id: Some("api_v1_paper_builds_v4_paper_task_status_16_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "routes/api_v1/paper_builds.py",
+        handler: "paper_task_status",
     },
     Operation {
         method: "POST",
@@ -58033,6 +58049,51 @@ pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/paper/builds`.
 pub type ApiV1PaperBuildsV4StartPaperBuild13PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/paper/builds/tasks/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperBuildsV4PaperTaskStatus16GetParams {
+    #[serde(rename = "task_id")]
+    pub task_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN200Data {
+    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// `400` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+pub type ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+pub type ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+pub type ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+pub type ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+pub type ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/paper/builds/tasks/{task_id}`.
+pub type ApiV1PaperBuildsV4PaperTaskStatus16GetResponseN500 = Problem;
 
 /// Path and query parameters of `POST /api/v4/paper/builds/tasks/{task_id}/detach`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

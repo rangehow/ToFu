@@ -40,9 +40,12 @@ pub const CONTRACT: &str = "contracts/api_v1.yaml";
 pub const CONTRACT_ID: &str = "tofu.api-contract/v1";
 pub const RUST_OUTPUT: &str = "packages/tofu-contracts/src/generated_api_v1.rs";
 pub const INDEX_OUTPUT: &str = "contracts/api_endpoint_index_v1.json";
+/// The index's `$comment`; `scripts/gen_api_endpoint_index.py` (the Python
+/// route check) compares its projection, comment included, with the file.
 pub const INDEX_COMMENT: &str =
     "AUTO-GENERATED from contracts/api_v1.yaml (x-tofu-route records) by \
-tofu-xtask contracts (packages/tofu-xtask). DO NOT EDIT.";
+tofu-xtask contracts (packages/tofu-xtask); checked against production route assembly and handler \
+metadata by scripts/gen_api_endpoint_index.py. DO NOT EDIT.";
 
 const METHODS: &[&str] = &[
     "get", "put", "post", "delete", "options", "head", "patch", "trace",
@@ -65,7 +68,7 @@ fn unescape(token: &str) -> String {
     token.replace("~1", "/").replace("~0", "~")
 }
 
-/// A schema whose type is absent, null or "string".
+/// `kind in (None, 'string')` of the Python mapping: absent, null or "string".
 fn none_or_string(kind: Option<&Value>) -> bool {
     matches!(kind, None | Some(Value::Null)) || kind.and_then(Value::as_str) == Some("string")
 }
@@ -751,7 +754,7 @@ pub fn render_rust(contract: &Value) -> Result<String, String> {
             "    pub method: &'static str,",
             "    /// OpenAPI path; `None` for registered routes outside the published surface.",
             "    pub path: Option<&'static str>,",
-            "    /// Registered route rule, including converters such as `<int:id>`.",
+            "    /// Framework rule of the serving Python handler (`<int:id>` converters).",
             "    pub rule: &'static str,",
             "    pub operation_id: Option<&'static str>,",
             "    pub transport: Transport,",

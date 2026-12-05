@@ -39421,6 +39421,115 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: get
+  /api/v4/resources/observations:
+    get:
+      operationId: resource_observations_get
+      tags:
+      - capabilities
+      summary: Read compute, storage, runtime and network observations for one resource binding
+      description: Supply exactly one of node and workspace. The read samples Linux Home when selected and uses the latest stored report for other nodes. It does not probe remote nodes or open a route.
+      parameters:
+      - name: node
+        in: query
+        description: Registered node ID or unambiguous name
+        schema:
+          type: string
+          minLength: 1
+      - name: workspace
+        in: query
+        description: Registered workspace ID, unambiguous name or exact binding URI
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Scoped resource observations with report timestamps and freshness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, nodes]
+                    properties:
+                      evidence:
+                        type: string
+                        enum: [resource_observations]
+                      workspace:
+                        type: string
+                      nodes:
+                        type: array
+                        items:
+                          type: object
+                          required: [node_id, name, online]
+                          properties:
+                            node_id:
+                              type: string
+                            name:
+                              type: string
+                            online:
+                              type: boolean
+                            report:
+                              type: object
+                              required: [source, observed_at, stale]
+                              properties:
+                                source:
+                                  type: string
+                                  enum: [local, native, ssh, service]
+                                observed_at:
+                                  type: number
+                                  description: Unix time in seconds
+                                stale:
+                                  type: boolean
+                                discovery_state:
+                                  type: string
+                                memory_source:
+                                  type: string
+                            compute:
+                              type: object
+                            storage:
+                              type: object
+                            runtimes:
+                              type: object
+                            network:
+                              type: object
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or ambiguous selector
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Scoped resource was not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Resource inventory unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/observations
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read compute, storage, runtime and network observations for one resource binding
+        tags: [capabilities]
+        scope: capabilities
+        public: false
+        requiredScopes: [capabilities]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get_observations
   /api/v4/resources/colab:
     get:
       operationId: resources_colab_list

@@ -18,6 +18,12 @@
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use tofu_compaction::anchor::{objective_anchor_index, MAX_PRESERVE_TURNS};
+use tofu_compaction::history::{
+    collect_history_entries, make_history_carrier, USER_VERBATIM_BUDGET_TOKENS,
+    USER_VERBATIM_MAX_MESSAGES,
+};
+use tofu_compaction::manual::{manual_preserve_budget, raw_turn_boundary_from_costs};
 
 use super::cancel::CancelToken;
 use super::compaction::{
@@ -83,6 +89,14 @@ impl ContextBudgetConfig {
             checklist: None,
         }
     }
+}
+
+/// A previously fenced working-view request and its zero-cost summary exchange.
+pub struct ScheduledSummary<'a> {
+    pub budget: ContextBudgetConfig,
+    pub provider: &'a dyn ProviderPort,
+    pub request_id: &'a str,
+    pub attempt_id: &'a str,
 }
 
 /// Calibrated fast token estimator (CJK ~1.5 tokens/char, ASCII ~0.25 tokens/char).
@@ -279,6 +293,62 @@ pub fn build_summary_prompt(source_units: &[Message]) -> Vec<Message> {
     ]
 }
 
+/// A scheduled text view folds whole request/reply pairs. The latest
+/// request and its role boundary survive even if the requested retention
+/// budget only fits a smaller tail.
+fn scheduled_text_candidate(messages: &[Message], budget: &AdmissionBudget) -> Option<CompactionCandidate> {
+    let opening = messages.iter().take_while(|message| message.role == Role::System).count();
+    let history = messages.get(opening..)?;
+    if history.is_empty() || history.last()?.role != Role::User {
+        return None;
+    }
+    for (index, message) in history.iter().enumerate() {
+        let role = if index % 2 == 0 { Role::User } else { Role::Assistant };
+        if message.role != role
+            || message.content.is_empty()
+            || !message.images.is_empty()
+            || !message.videos.is_empty()
+            || !message.tool_calls.is_empty()
+            || message.tool_call_id.is_some()
+        {
+            return None;
+        }
+    }
+    let requests: Vec<_> = (opening..messages.len()).step_by(2).collect();
+    let costs: Vec<_> = history.chunks(2)
+        .map(|turn| estimate_messages_tokens(turn) as i64)
+        .collect();
+    let boundary = raw_turn_boundary_from_costs(
+        &requests,
+        &costs,
+        messages.len(),
+        manual_preserve_budget(budget.context_window.saturating_sub(budget.output_tokens)),
+        MAX_PRESERVE_TURNS,
+    );
+    if boundary <= opening {
+        return None;
+    }
+    let folded = serialize_messages(&messages[..boundary]);
+    let folded = folded.as_array()?;
+    let entries = collect_history_entries(
+        folded,
+        objective_anchor_index(folded),
+        USER_VERBATIM_BUDGET_TOKENS as i64,
+        USER_VERBATIM_MAX_MESSAGES as i64,
+    );
+    let carrier = make_history_carrier(&entries, true)?;
+    let mut retained = messages[..opening].to_vec();
+    retained.push(Message::text(Role::User, carrier["content"].as_str()?));
+    let summary_start = retained.len();
+    retained.extend_from_slice(&messages[opening..]);
+    Some(CompactionCandidate {
+        source: messages.to_vec(),
+        l1_projection: retained,
+        summarized: (summary_start, summary_start + boundary - opening),
+        source_units: (opening, boundary),
+    })
+}
+
 /// Result of enforcing prompt admission and automatic L2 compaction before a round.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ContextEnforcement {
@@ -304,6 +374,7 @@ pub fn enforce_context_before_round(
     store: &dyn DurableStore,
     cancel: &CancelToken,
     summary_usage: &mut Option<Value>,
+    scheduled: Option<&ScheduledSummary<'_>>,
 ) -> ContextEnforcement {
     restore_checklist(messages, cfg.checklist.as_ref());
     let budget = AdmissionBudget::resolve(cfg.context_window, cfg.max_output_tokens);
@@ -313,21 +384,56 @@ pub fn enforce_context_before_round(
         tool_schema_tokens: cfg.tool_schema_tokens,
     };
 
-    match admit(measured, &budget) {
-        Admission::Admit => ContextEnforcement::Admitted {
-            compacted: false,
-            events: Vec::new(),
-        },
-        Admission::Refuse(refusal) => ContextEnforcement::Refused(refusal),
-        Admission::CompactionRequired {
-            preserve_budget_tokens,
-            ..
-        } => {
+    let admission = admit(measured, &budget);
+    if let Admission::Refuse(refusal) = admission {
+        return ContextEnforcement::Refused(refusal);
+    }
+    if cancel.is_cancelled()
+        && (scheduled.is_some() || matches!(admission, Admission::CompactionRequired { .. }))
+    {
+        return ContextEnforcement::Cancelled;
+    }
+    let candidate = if scheduled.is_some() {
+        scheduled_text_candidate(messages, &budget)
+    } else if let Admission::CompactionRequired { preserve_budget_tokens, .. } = admission {
+        let preserve = preserve_budget_tokens.min(budget.hard_ceiling / 2).max(64);
+        plan_compaction_candidate(messages, preserve)
+    } else {
+        None
+    };
+    let candidate = candidate.and_then(|candidate| {
+        let prompt = build_summary_prompt(candidate.summary_input());
+        let input_window = budget.context_window.saturating_sub(budget.output_tokens);
+        (scheduled.is_none() || estimate_messages_tokens(&prompt) <= input_window)
+            .then_some((candidate, prompt))
+    });
+    let Some((candidate, prompt)) = candidate else {
+        return if matches!(admission, Admission::Admit) {
+            ContextEnforcement::Admitted { compacted: false, events: Vec::new() }
+        } else {
+            ContextEnforcement::Refused(Refusal::StillOverCeiling {
+                total_tokens: tokens_before, hard_ceiling: budget.hard_ceiling,
+            })
+        };
+    };
+    let trigger = if scheduled.is_some() { "manual" } else { "window" };
+    let summary_req = ProviderRequest {
+        model: model.to_owned(),
+        messages: prompt,
+        round: round_num,
+    };
+    {
             if cancel.is_cancelled() {
                 return ContextEnforcement::Cancelled;
             }
             let msgs_before = messages.len() as i64;
-            let archive_id = compaction_archive_id(&cfg.conversation_id, round_num, tokens_before);
+            let archive_scope = scheduled
+                .map(|scope| format!("{}:{}:{}", cfg.conversation_id, scope.request_id, scope.attempt_id));
+            let archive_id = compaction_archive_id(
+                archive_scope.as_deref().unwrap_or(&cfg.conversation_id),
+                round_num,
+                tokens_before,
+            );
             let ts_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
@@ -338,7 +444,7 @@ pub fn enforce_context_before_round(
                 json!({
                     "archiveId": archive_id,
                     "convId": cfg.conversation_id,
-                    "trigger": "window",
+                    "trigger": trigger,
                     "roundNum": i64::from(round_num.saturating_sub(1)),
                     "tokensBefore": tokens_before as i64,
                     "tokensAfter": 0,
@@ -346,36 +452,17 @@ pub fn enforce_context_before_round(
                     "msgsBefore": msgs_before,
                     "msgsAfter": 0,
                     "model": model,
-                    "reason": format!(
-                        "estimated prompt tokens ({tokens_before}) exceeded context budget ({})",
-                        budget.hard_ceiling
-                    ),
+                    "reason": if scheduled.is_some() {
+                        "owner scheduled working-view compaction".to_owned()
+                    } else {
+                        format!("estimated prompt tokens ({tokens_before}) exceeded context budget ({})", budget.hard_ceiling)
+                    },
                     "snapshotKind": "pre_compaction_transcript",
                     "ts": ts_secs,
                 }),
             ));
 
-            let effective_preserve = preserve_budget_tokens.min(budget.hard_ceiling / 2).max(64);
-            let Some(candidate) = plan_compaction_candidate(messages, effective_preserve) else {
-                let refusal = match admit_after_compaction(
-                    measured,
-                    &budget,
-                    &CompactionResult::Kept { failure: None },
-                ) {
-                    Admission::Refuse(r) => r,
-                    _ => Refusal::StillOverCeiling {
-                        total_tokens: tokens_before,
-                        hard_ceiling: budget.hard_ceiling,
-                    },
-                };
-                return ContextEnforcement::Refused(refusal);
-            };
-
-            let summary_req = ProviderRequest {
-                model: model.to_owned(),
-                messages: build_summary_prompt(candidate.summary_input()),
-                round: round_num,
-            };
+            let provider = scheduled.map_or(provider, |scope| scope.provider);
             let outcome = provider.stream(&summary_req, &mut |_| {}, cancel);
             if let ProviderOutcome::Completed { usage, .. } = &outcome {
                 if usage.as_object().is_some_and(|fields| !fields.is_empty()) {
@@ -394,7 +481,7 @@ pub fn enforce_context_before_round(
             let mut receipt_obj = serde_json::Map::new();
             receipt_obj.insert("format".into(), json!("tofu.compaction-receipt/v1"));
             receipt_obj.insert("status".into(), json!("completed"));
-            receipt_obj.insert("trigger".into(), json!("window"));
+            receipt_obj.insert("trigger".into(), json!(trigger));
             receipt_obj.insert("model".into(), json!(model));
             receipt_obj.insert("tokensBefore".into(), json!(tokens_before as i64));
 
@@ -402,14 +489,18 @@ pub fn enforce_context_before_round(
                 Ok(pending) => {
                     let candidate_tokens =
                         estimate_messages_tokens(&pending.view) + cfg.tool_schema_tokens;
-                    let fits = candidate_tokens < tokens_before;
+                    let fits = if scheduled.is_some() {
+                        candidate_tokens <= budget.hard_ceiling
+                    } else {
+                        candidate_tokens < tokens_before
+                    };
                     receipt_obj.insert("tokensAfter".into(), json!(candidate_tokens as i64));
                     receipt_obj.insert("msgsBefore".into(), json!(msgs_before));
                     receipt_obj.insert("msgsAfter".into(), json!(pending.view.len() as i64));
                     let mut archive_doc = pending.archive.clone();
                     if let Some(obj) = archive_doc.as_object_mut() {
                         obj.insert("archiveId".into(), json!(archive_id));
-                        obj.insert("trigger".into(), json!("window"));
+                        obj.insert("trigger".into(), json!(trigger));
                         obj.insert("messages".into(), pre_serialized);
                         obj.insert("postMessages".into(), serialize_messages(&pending.view));
                         obj.insert("summary".into(), json!(summary_text));
@@ -447,7 +538,7 @@ pub fn enforce_context_before_round(
                             json!({
                                 "archiveId": archive_id,
                                 "convId": cfg.conversation_id,
-                                "trigger": "window",
+                                "trigger": trigger,
                                 "tokensBefore": tokens_before as i64,
                                 "tokensAfter": tokens_after as i64,
                                 "tokenCountKind": "estimated",
@@ -472,7 +563,6 @@ pub fn enforce_context_before_round(
                     })
                 }
             }
-        }
     }
 }
 

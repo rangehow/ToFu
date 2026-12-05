@@ -2383,6 +2383,7 @@ dependencies = [
  "sha2 0.10.9",
  "tofu-browser",
  "tofu-business-domains",
+ "tofu-compaction",
  "tofu-contracts",
  "tofu-conversation-sync",
  "tofu-core-lib",

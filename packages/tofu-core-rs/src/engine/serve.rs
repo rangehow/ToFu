@@ -107,6 +107,7 @@ mod project_consultation;
 #[path = "serve/project_file_worker.rs"]
 mod project_file_worker;
 mod working_view;
+mod scheduled_compaction;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
@@ -1906,7 +1907,7 @@ fn build_provider_from_config(
     fallback_model: Option<&str>,
     conversation_id: &str,
     attempt_id: &str,
-) -> Result<ResidentStreamingProvider, String> {
+) -> Result<(ResidentStreamingProvider, Option<ContextBudgetConfig>), String> {
     let explicit_base_url = attempt_config
         .get("providerBaseUrl")
         .or_else(|| attempt_config.get("baseUrl"))
@@ -1930,6 +1931,7 @@ fn build_provider_from_config(
     let reasoning = attempt_config.get("reasoning").cloned();
 
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+    let mut scheduled_budget = None;
 
     if let Some(base_url) = explicit_base_url {
         // Explicit test override (`--provider-base-url` or attempt config override).
@@ -1993,6 +1995,16 @@ fn build_provider_from_config(
             .or_else(|| attempt_config.get("max_tokens"))
             .and_then(Value::as_u64)
             .filter(|&n| n > 0);
+        if let [route] = resolved_list.as_slice() {
+            if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
+                let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
+                scheduled_budget = route.scheduled_summary_context(output).map(|window| {
+                    let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
+                    budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
+                    budget
+                });
+            }
+        }
         let primary_targets: Vec<WireEndpointTarget> = resolved_list
             .into_iter()
             .map(|resolved| {
@@ -2020,7 +2032,7 @@ fn build_provider_from_config(
         }
     }
 
-    Ok(ResilientStreamingProvider {
+    Ok((ResilientStreamingProvider {
         routes,
         transport: Arc::clone(&ctx.transport),
         retry: RetryBackoffConfig::default(),
@@ -2032,7 +2044,7 @@ fn build_provider_from_config(
         trace_id: format!("resident-{attempt_id}"),
         sleep_fn: None,
         circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
-    })
+    }, scheduled_budget))
 }
 
 fn finish_worker_job(
@@ -2937,7 +2949,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
     }
 
-    let mut provider = match build_provider_from_config(
+    let (mut provider, scheduled_budget) = match build_provider_from_config(
         ctx,
         &attempt_config,
         &model,
@@ -3182,6 +3194,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
 
     let runtime_opts = RuntimeOptions {
         context_budget,
+        scheduled_summary: None,
         artifact_offloader: Some(&offloader),
         enable_tool_input_repair: true,
         tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
@@ -3293,7 +3306,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 } else {
                     None
                 };
-                let (working_view, messages) = if let Some((scope, view)) = working_view {
+                let (mut working_view, messages) = if let Some((scope, view)) = working_view {
                     (Some(scope), Ok(view))
                 } else if let Some(admission) = &consultation {
                     (None, Ok(vec![Message::text(Role::User, admission.brief)]))
@@ -3339,6 +3352,46 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     Arc::clone(&ctx.registry),
                                     task_id.to_owned(),
                                 );
+                                let scheduled_provider = scheduled_budget.as_ref().and_then(|_| {
+                                    let [target] = provider.routes.get(&model)?.as_slice() else {
+                                        return None;
+                                    };
+                                    Some(ResilientStreamingProvider {
+                                        routes: HashMap::from([(model.clone(), vec![target.clone()])]),
+                                        transport: Arc::clone(&provider.transport),
+                                        retry: RetryBackoffConfig {
+                                            max_retries_per_endpoint: 0, max_total_attempts: 1,
+                                            ..RetryBackoffConfig::default()
+                                        },
+                                        temperature: None, tools: None, reasoning: None,
+                                        lineage: provider.lineage.clone(),
+                                        working_dir: provider.working_dir.clone(),
+                                        trace_id: format!("{}-scheduled-compaction", provider.trace_id),
+                                        sleep_fn: None,
+                                        circuit_breaker: provider.circuit_breaker.clone(),
+                                    })
+                                });
+                                let marker = working_view.as_mut().and_then(|view| {
+                                    if restricted_project || staged_automation_agent || cancel.is_cancelled() {
+                                        return None;
+                                    }
+                                    let marker = scheduled_compaction::Marker::read(&ctx.client, &identity)?;
+                                    if view.carries_scheduled_request(&marker.request_id) {
+                                        marker.retire(&ctx.client);
+                                        return None;
+                                    }
+                                    scheduled_provider.as_ref()?;
+                                    let marker = marker.claim(&ctx.client, &identity, &claim)?;
+                                    view.apply_scheduled_request(&marker.request_id);
+                                    Some(marker)
+                                });
+                                let run_options = RuntimeOptions {
+                                    scheduled_summary: marker.as_ref().zip(scheduled_provider.as_ref())
+                                        .zip(scheduled_budget).map(|((marker, provider), budget)| super::context::ScheduledSummary {
+                                            budget, provider, request_id: &marker.request_id, attempt_id,
+                                        }),
+                                    ..runtime_opts
+                                };
                                 store.working_view = working_view;
                                 let session_cfg = SessionConfig {
                                     task_id: task_id.to_owned(),
@@ -3350,7 +3403,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                     resumed_accepted_model: None,
                                     auto_turn_retry_max,
                                 };
-                                Ok(run_with_runtime(
+                                let outcome = run_with_runtime(
                                     &session_cfg,
                                     messages,
                                     String::new(),
@@ -3362,9 +3415,19 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         redactor: ctx.redactor.as_ref(),
                                         pause: &pause,
                                     },
-                                    &runtime_opts,
+                                    &run_options,
                                     &cancel,
-                                ))
+                                );
+                                if outcome.terminal_committed {
+                                    if let Some(marker) = marker {
+                                        if working_view::WorkingView::stored_scheduled_request(
+                                            &ctx.client, &identity, &marker.request_id,
+                                        ) {
+                                            marker.retire(&ctx.client);
+                                        }
+                                    }
+                                }
+                                Ok(outcome)
                             }
                         }
                     }

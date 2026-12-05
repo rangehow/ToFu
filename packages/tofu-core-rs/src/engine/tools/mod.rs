@@ -356,7 +356,7 @@ impl ProductionToolPort {
     pub(super) fn with_coordinator_report(mut self, binding: coordinator_report::Binding) -> Self {
         self.tool_schemas.insert(
             coordinator_report::NAME.into(),
-            coordinator_report::specification()["function"]["parameters"].clone(),
+            coordinator_report::specification(binding.accepts_files)["function"]["parameters"].clone(),
         );
         self.coordinator_report = Some(binding);
         self
@@ -1045,7 +1045,9 @@ impl ProductionToolPort {
                             reason: "report_to_user requires the current bound Coordinator Attempt".into(),
                         };
                     };
-                    self.run_storage_tool(call, |ctx| coordinator_report::execute(ctx, binding, &args, cancel))
+                    self.run_storage_tool(call, |ctx| {
+                        coordinator_report::execute(ctx, binding, self.response_publication.as_ref(), &args, cancel)
+                    })
                 }
                 device_wait::NAME => {
                     let Some(binding) = &self.device_wait else {

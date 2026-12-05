@@ -4808,8 +4808,10 @@ The browser submits a human main-lane Turn through the owned conversation
 endpoint. For a bound Coordinator it records the project path, owner,
 conversation and binding version in private execution config. The storage
 transaction rechecks the current binding before it admits the Turn. The
-resident uses the managed conversation workspace and exposes text reporting
-when the selected authority supports publication.
+resident uses the managed conversation workspace and exposes reporting when
+the selected authority supports publication. It offers the `files` argument
+when that workspace passes verification and the authority supports atomic
+report attachments.
 
 `project.coordinator.report.publish` verifies that private scope, the live
 main-lane Attempt, the Worker claim and the current project binding. SQLite
@@ -4818,7 +4820,10 @@ pointer in one transaction. The report identity survives duplicate delivery
 and Worker replacement. Changed content under the same identity conflicts.
 Older reports preserve newer attention and an acknowledged read watermark.
 Publication leaves the invoking Attempt in place so it can settle normally.
-Report file and task arguments remain pending migration.
+The tool resolves task titles against the active board and its scoped history.
+It snapshots attachments through the response-file publisher and stores them
+in the report transaction. A retry returns the original attachment receipt.
+Changing the attachment set under the same report identity conflicts.
 
 The attention head is a projection, not an independent transcript. If its Turn
 has been deleted, reads return empty attention after rechecking the binding;
@@ -4915,9 +4920,9 @@ deliverables. Decision:
   and a report.
 - A `delivery`, `decision` or `blocked` card is created open, a `progress`
   card folded; afterwards the open state stays the reader's.
-- `report_to_user` takes `files` (project paths). The tool publishes each one
-  through the `publish_response_file` publisher (verified roots, supported
-  types) before the report, all or none, and its receipt names them as
+- `report_to_user` takes `files` from its verified conversation workspace. It
+  uses the response-file publisher's checked snapshots and supported types.
+  Files and report commit together, and the receipt names the files as
   `reportFile`s (`project_coordination_v1.schema.json`). The report card reads
   them from its publishing call's receipt and shows them as chips below its
   head, outside the fold, each opening the file in the artifact panel

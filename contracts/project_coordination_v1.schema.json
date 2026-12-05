@@ -278,6 +278,12 @@
         }
       }
     },
+    "reportFilePaths": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+      "description": "Existing paths inside the verified conversation workspace. All files and the report are published together."
+    },
     "reportTaskTitles": {
       "type": "array",
       "uniqueItems": true,

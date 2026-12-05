@@ -5121,6 +5121,7 @@ impl TransactionIr {
                     worker_process,
                     committed_at_ms,
                     slot,
+                    ..
                 } => {
                     if let Some(context) = automation_context {
                         context.validate()?;

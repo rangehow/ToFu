@@ -156,6 +156,7 @@ impl Proposal {
     }
 
     async fn replay(&self, dispatch: &Dispatch<'_>) -> Result<bool, Error> {
+        let mut uses_segmented_grants = false;
         if let Some(expected) = self.manifest.as_ref() {
             let Some(manifest) = dispatch
                 .dispatch_document("batches", &self.command_id)
@@ -163,6 +164,7 @@ impl Proposal {
             else {
                 return Ok(false);
             };
+            uses_segmented_grants = manifest.is_segmented();
             let actual = manifest.record();
             if actual["request"] != expected["request"]
                 || actual["assignmentIds"] != expected["assignmentIds"]
@@ -179,10 +181,17 @@ impl Proposal {
                     Err(Error::Refused(RetryRefusal::InvalidRecord))
                 };
             };
+            uses_segmented_grants |= stored.is_segmented();
             let existing = stored.record();
             dispatch.require_owner(existing)?;
             if existing["request"] != row["request"] {
                 return Err(Error::Refused(RetryRefusal::InvalidRecord));
+            }
+        }
+        if uses_segmented_grants {
+            let head = dispatch.document("head", "root").await?;
+            if !segmented_ready(&head["value"]) {
+                return Err(Error::Unsupported);
             }
         }
         Ok(true)

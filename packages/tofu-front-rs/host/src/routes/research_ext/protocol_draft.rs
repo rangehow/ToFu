@@ -128,12 +128,7 @@ pub(super) async fn draft(
     };
     let retry_key = match headers.get("idempotency-key") {
         Some(key) => match key.to_str() {
-            Ok(key)
-                if !key.is_empty()
-                    && key.len() <= crate::routes::execution::MAX_HUMAN_GATE_REQUEST_ID_LENGTH =>
-            {
-                key
-            }
+            Ok(key) if !key.is_empty() => Some(key),
             _ => return v4_bad_request(method, "Invalid Idempotency-Key", path, request_id),
         },
         None => None,

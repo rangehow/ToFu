@@ -36,6 +36,7 @@ pub(super) async fn snapshot(
 pub(crate) struct StoredWorkspace {
     pub(crate) paper_hash: String,
     pub(crate) workspace: Value,
+    pub(crate) exact_source_records: bool,
 }
 
 pub(crate) async fn query_workspace(
@@ -78,14 +79,36 @@ pub(crate) async fn load_workspace(
             .ok_or(Error::InvalidWorkspace)?;
         let workspace = normalize_workspace(&candidate, lang, raw, revision)
             .map_err(|_| Error::InvalidWorkspace)?;
+        // Read projections can normalize older source paths. A writer must
+        // verify that normalization preserved the complete stored source tree.
+        let exact_source_records = match &raw["source_files"] {
+            Value::Null => workspace["source_files"]
+                .as_array()
+                .is_some_and(Vec::is_empty),
+            Value::Array(original) => {
+                workspace["source_files"]
+                    .as_array()
+                    .is_some_and(|normalized| {
+                        original.len() == normalized.len()
+                            && original.iter().zip(normalized).all(|(before, after)| {
+                                ["path", "content"]
+                                    .into_iter()
+                                    .all(|field| before[field] == after[field])
+                            })
+                    })
+            }
+            _ => false,
+        };
         return Ok(StoredWorkspace {
             paper_hash,
             workspace,
+            exact_source_records,
         });
     }
     Ok(StoredWorkspace {
         paper_hash: primary_hash,
         workspace: empty_workspace(direction, lang),
+        exact_source_records: true,
     })
 }
 

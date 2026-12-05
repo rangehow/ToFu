@@ -189,6 +189,15 @@ and recomputes normalization and readiness. Stale requests return
 changes, selection, existing observations or bindings, and artifacts remain
 owned by their evidence and publication workflows.
 
+The Rust manuscript scaffold uses the same owner and revision CAS for draft
+workspaces, including drafts with an existing source tree. It validates the
+portable LaTeX tree through the Paper source owner, adds missing template files,
+and preserves every existing source record. Clients can download those exact
+committed bytes from the manuscript source ZIP route. Workspaces with stored
+observations, selection, bindings, or publication artifacts still require their
+workflow. SQLite and TofuDB tests check competing revisions, protected fields,
+and the ZIP against the saved tree.
+
 Alternatives: raising the document ceiling was rejected because it couples
 history to model context and resident memory; scanning all history on each save
 was rejected because cost grows with lifetime. Selecting only the working window

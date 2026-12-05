@@ -105,11 +105,14 @@ pub(crate) async fn handle(
             let Some(expected_revision) = parsed.get("expected_revision").and_then(is_strict_int).filter(|value| *value >= 0) else {
                 return Some(v4_bad_request(method, "expected_revision must be a non-negative integer", path, request_id));
             };
-            if matches!(kind, ResearchExtRoute::ManuscriptScaffold) {
-                return None;
-            }
+            let kind = if matches!(kind, ResearchExtRoute::ManuscriptScaffold) {
+                workspace_save::SaveKind::ManuscriptScaffold
+            } else {
+                workspace_save::SaveKind::Draft
+            };
             let lang = parsed.get("lang").and_then(Value::as_str).unwrap_or("en").trim();
-            let saved = workspace_save::save(routes, owner, direction, lang, expected_revision, workspace).await;
+            let saved =
+                workspace_save::save(routes, owner, direction, lang, expected_revision, workspace, kind).await;
             use workspace_save::Error;
             Some(match saved {
                 Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),

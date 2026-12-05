@@ -10,11 +10,12 @@
 use super::{check_cancelled, Cancel, Fault, Outcome};
 use crate::commands::exec;
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// `process.run_command`'s wait slice and output-inspection cadence.
@@ -33,6 +34,30 @@ pub(crate) struct Bounds<'a> {
     pub inspect_output: Option<&'a dyn Fn() -> Outcome<()>>,
 }
 
+static DIRECT: AtomicBool = AtomicBool::new(false);
+
+/// Host builds run in a server process that is not the node supervisor. The
+/// caller enables this mode only for a build it owns; the node worker keeps
+/// the supervised path.
+pub(crate) fn set_direct(enabled: bool) {
+    DIRECT.store(enabled, Ordering::SeqCst);
+}
+
+pub(crate) struct DirectMode;
+
+impl DirectMode {
+    pub(crate) fn enter() -> Self {
+        set_direct(true);
+        Self
+    }
+}
+
+impl Drop for DirectMode {
+    fn drop(&mut self) {
+        set_direct(false);
+    }
+}
+
 /// Run `argv` in `cwd` with `envs` added, writing stdout and stderr to `log`.
 /// Returns the command's exit code (128+signal for a signalled command).
 pub(crate) fn run_command(
@@ -43,6 +68,9 @@ pub(crate) fn run_command(
     bounds: Bounds,
     cancel: Cancel,
 ) -> Outcome<i64> {
+    if DIRECT.load(Ordering::SeqCst) {
+        return run_direct(argv, cwd, envs, log, bounds, cancel);
+    }
     check_cancelled(cancel)?;
     let mut output = File::create(log)?;
     let cwd = super::sources::canonical(cwd)?;
@@ -120,6 +148,138 @@ pub(crate) fn run_command(
         Some(code) => code,
         None => supervisor_code(supervisor),
     };
+    let result = interpret(returncode, bounds.log_bytes, written.load(Ordering::SeqCst));
+    truncate_log(log, bounds.log_bytes);
+    result
+}
+
+fn pump<R: Read + Send + 'static>(
+    mut pipe: R,
+    output: Arc<Mutex<File>>,
+    written: Arc<AtomicU64>,
+    keep: Option<u64>,
+) {
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let Ok(count) = pipe.read(&mut buffer) else {
+            break;
+        };
+        if count == 0 {
+            break;
+        }
+        let so_far = written.load(Ordering::SeqCst);
+        let room = keep.map_or(count as u64, |limit| limit.saturating_sub(so_far));
+        let take = (count as u64).min(room) as usize;
+        if take > 0 {
+            if let Ok(mut file) = output.lock() {
+                if file.write_all(&buffer[..take]).is_ok() {
+                    written.fetch_add(take as u64, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+}
+
+fn run_direct(
+    argv: &[String],
+    cwd: &Path,
+    envs: &[(String, String)],
+    log: &Path,
+    bounds: Bounds,
+    cancel: Cancel,
+) -> Outcome<i64> {
+    let cwd = super::sources::canonical(cwd)?;
+    let output = Arc::new(Mutex::new(File::create(log)?));
+    let written = Arc::new(AtomicU64::new(0));
+    let keep = bounds.log_bytes.map(|limit| limit + 1);
+    let mut command = Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .current_dir(&cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|error| {
+        Fault::build(
+            "compile_unavailable",
+            &format!("Cannot start {}: {error}", argv[0]),
+        )
+    })?;
+    let stdout = child.stdout.take().map(|pipe| {
+        let output = Arc::clone(&output);
+        let written = Arc::clone(&written);
+        std::thread::spawn(move || pump(pipe, output, written, keep))
+    });
+    let stderr = child.stderr.take().map(|pipe| {
+        let output = Arc::clone(&output);
+        let written = Arc::clone(&written);
+        std::thread::spawn(move || pump(pipe, output, written, keep))
+    });
+    let deadline = bounds.timeout.map(|timeout| Instant::now() + timeout);
+    let mut next_inspection = Instant::now();
+    let failure = loop {
+        if cancel() {
+            break Some(Fault::build("cancelled", "Paper build cancelled"));
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            break Some(Fault::build(
+                "compile_timeout",
+                "Paper compilation timed out",
+            ));
+        }
+        if bounds
+            .log_bytes
+            .is_some_and(|limit| written.load(Ordering::SeqCst) > limit)
+        {
+            break Some(Fault::build(
+                "output_limit",
+                "Compiler log exceeds the byte limit",
+            ));
+        }
+        if let Some(inspect) = bounds.inspect_output {
+            if Instant::now() >= next_inspection {
+                if let Err(fault) = inspect() {
+                    break Some(fault);
+                }
+                next_inspection = Instant::now() + INSPECT_INTERVAL;
+            }
+        }
+        match child.try_wait() {
+            Ok(Some(_)) => break None,
+            Ok(None) => {}
+            Err(error) => {
+                break Some(Fault::Runtime(format!("Paper process wait failed: {error}")))
+            }
+        }
+        std::thread::sleep(WAIT_SLICE);
+    };
+    if failure.is_some() {
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(-(child.id() as i32), libc::SIGKILL);
+        }
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    if let Some(reader) = stdout {
+        let _ = reader.join();
+    }
+    if let Some(reader) = stderr {
+        let _ = reader.join();
+    }
+    if let Some(fault) = failure {
+        truncate_log(log, bounds.log_bytes);
+        return Err(fault);
+    }
+    check_cancelled(cancel)?;
+    let returncode = supervisor_code(status);
     let result = interpret(returncode, bounds.log_bytes, written.load(Ordering::SeqCst));
     truncate_log(log, bounds.log_bytes);
     result

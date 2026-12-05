@@ -122,17 +122,18 @@ fn verify_artifacts(receipt: &Value, files: &[(String, Vec<u8>)]) -> PaperResult
 
 fn retain_success(
     store: &dyn PaperBuildStore,
-    request: &OverleafPaperBuildRequest,
+    owner_user_id: u64,
     document_id: &str,
     generation: u64,
     receipt: &Value,
     files: &[(String, Vec<u8>)],
 ) -> PaperResult<Value> {
+    let build_id = receipt["build_id"].as_str().unwrap_or("");
     let proof = json!({
-        "user_id": request.owner_user_id,
+        "user_id": owner_user_id,
         "document_id": document_id,
-        "build_id": request.build_id,
-        "upload_id": upload_id(&request.build_id),
+        "build_id": build_id,
+        "upload_id": upload_id(build_id),
     });
     let mut prepare = proof.clone();
     prepare["receipt"] = receipt.clone();
@@ -146,10 +147,10 @@ fn retain_success(
                 store,
                 "paper.artifact.append",
                 json!({
-                    "user_id": request.owner_user_id,
+                    "user_id": owner_user_id,
                     "document_id": document_id,
-                    "build_id": request.build_id,
-                    "upload_id": upload_id(&request.build_id),
+                    "build_id": build_id,
+                    "upload_id": upload_id(build_id),
                     "sequence": sequence,
                     "data": base64::engine::general_purpose::STANDARD.encode(chunk),
                 }),
@@ -162,7 +163,7 @@ fn retain_success(
         store,
         "paper.document.finish",
         json!({
-            "user_id": request.owner_user_id,
+            "user_id": owner_user_id,
             "document_id": document_id,
             "generation": generation,
             "receipt": receipt,
@@ -173,7 +174,7 @@ fn retain_success(
 
 fn finish_failure(
     store: &dyn PaperBuildStore,
-    request: &OverleafPaperBuildRequest,
+    owner_user_id: u64,
     document_id: &str,
     generation: u64,
     receipt: &Value,
@@ -182,7 +183,7 @@ fn finish_failure(
         store,
         "paper.document.finish",
         json!({
-            "user_id": request.owner_user_id,
+            "user_id": owner_user_id,
             "document_id": document_id,
             "generation": generation,
             "receipt": receipt,
@@ -217,6 +218,27 @@ pub fn read_paper_build_diagnostics(
         "status": projection["status"],
         "receipt": projection["receipt"],
     }))
+}
+
+/// Verify and retain one assembled receipt plus its artifact bytes.
+///
+/// Successful receipts are uploaded and published through
+/// `paper.artifact.prepare/append/seal` + `paper.document.finish`; failed
+/// receipts finish the document without artifact retention.
+pub fn retain_paper_build(
+    store: &dyn PaperBuildStore,
+    owner_user_id: u64,
+    document_id: &str,
+    generation: u64,
+    receipt: &Value,
+    files: &[(String, Vec<u8>)],
+) -> PaperResult<Value> {
+    verify_artifacts(receipt, files)?;
+    if receipt["status"].as_str() == Some("success") {
+        retain_success(store, owner_user_id, document_id, generation, receipt, files)
+    } else {
+        finish_failure(store, owner_user_id, document_id, generation, receipt)
+    }
 }
 
 /// Register, execute, retain and finish one Overleaf build.
@@ -302,19 +324,14 @@ pub fn run_overleaf_paper_build(
         }
     };
     let receipt = outcome["receipt"].clone();
-    verify_artifacts(&receipt, &artifacts.files)?;
-    let finished = if receipt["status"].as_str() == Some("success") {
-        retain_success(
-            store,
-            request,
-            &document_id,
-            generation,
-            &receipt,
-            &artifacts.files,
-        )?
-    } else {
-        finish_failure(store, request, &document_id, generation, &receipt)?
-    };
+    let finished = retain_paper_build(
+        store,
+        request.owner_user_id,
+        &document_id,
+        generation,
+        &receipt,
+        &artifacts.files,
+    )?;
     Ok(json!({
         "receipt": receipt,
         "document_id": document_id,

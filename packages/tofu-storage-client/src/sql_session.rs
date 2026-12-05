@@ -322,7 +322,26 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+fn coordination_binding_list(owner: u64, payload: &Map<String, Value>) -> bool {
+    let prefix = format!("{owner}:");
+    payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+        && payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+        && ["after_key", "before_key"].into_iter().all(|cursor| {
+            payload.get(cursor).is_none_or(|value| {
+                value.as_str().is_some_and(|key| {
+                    key.is_empty() || key.strip_prefix(&prefix).is_some_and(|suffix| {
+                        suffix.len() == 64 && suffix.bytes().all(|byte| {
+                            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                        })
+                    })
+                })
+            })
+        })
+}
+
 const MYDAY_GOAL_NAMESPACE: &str = "myday.goal.v1";
+
 
 fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) -> bool {
     if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
@@ -589,6 +608,11 @@ impl SessionTransport for SqlSession {
         if myday_record && !myday_goal_record(self.owner, operation, payload) {
             return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
         }
+        let coordination_bindings = operation == "record.list"
+            && payload.get("namespace").and_then(Value::as_str) == Some("project.coordination.binding.v1");
+        if coordination_bindings && !coordination_binding_list(self.owner, payload) {
+            return Ok(refusal("database_forbidden", "Coordination binding list escaped the configured owner"));
+        }
         let desktop_read = desktop_read_scope(self.owner, operation, payload);
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
@@ -719,7 +743,7 @@ impl SessionTransport for SqlSession {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
         } else if myday_record {
             Some(if operation == "record.put" { "command" } else { "query" })
-        } else if research_index || desktop_read == Some(true) {
+        } else if research_index || coordination_bindings || desktop_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind

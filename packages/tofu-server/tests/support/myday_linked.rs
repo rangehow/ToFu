@@ -3,7 +3,7 @@
 use super::knowledge_batch_upload::{json_response, seed_other, OTHER_KEY};
 use super::*;
 use tofu_business_domains::myday::evidence_item_id;
-use tofu_project::dispatch_repo_ext::seg_build_changes;
+use tofu_project::dispatch_repo_ext::{seg_build_changes, seg_key};
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 #[test]
@@ -69,7 +69,16 @@ fn verify(
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let project = root.join("project").display().to_string();
+    let dispatch_contract: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/project_dispatch_storage_v2.json"
+    ))
+    .unwrap();
+    let binding_page_rows = dispatch_contract["limits"]["pageRows"].as_u64().unwrap();
+    let mut projects: Vec<_> = (0..=binding_page_rows)
+        .map(|index| root.join(format!("project-{index}")).display().to_string())
+        .collect();
+    projects.sort_by_key(|path| seg_key(path));
+    let project = projects.last().unwrap().clone();
     let source = "older-source-attempt";
     let coordinator = "owner-coordinator";
     let job = seed(
@@ -141,6 +150,26 @@ fn verify(
         "changes":changes}),
         "myday-project-cohort",
     );
+    seed(
+        "conversation.create",
+        json!({"conv_id":coordinator,"user_id":1,
+        "created_at":now,"updated_at":now,"settings":{"projectPath":project}}),
+        "myday-coordinator",
+    );
+    for (index, path) in projects.iter().enumerate() {
+        let conversation = if path == &project {
+            json!(coordinator)
+        } else {
+            Value::Null
+        };
+        seed(
+            "record.put",
+            json!({"namespace":"project.coordination.binding.v1",
+            "user_id":1, "key":format!("1:{}",seg_key(path)), "expected_version":0,
+            "value":{"user_id":1,"projectPath":path,"conversationId":conversation}}),
+            &format!("myday-project-binding-{index}"),
+        );
+    }
 
     let server = start_server_at_connection(root.clone(), connection, |_, _| {});
     let stranger =
@@ -148,6 +177,26 @@ fn verify(
             cmd.env("TOFUDB_OWNER_ID", "2")
                 .env("TOFU_AUTH_MODE", "multi-user");
         });
+    let requests_route = "/api/v4/myday/requests";
+    let response = json_response(&get(server.address, requests_route), 200);
+    let requests = response["data"]["requests"].as_array().unwrap();
+    assert_eq!(requests.len(), 1, "{response}");
+    let expected = &requests[0];
+    assert_eq!(expected["projectPath"], project);
+    assert_eq!(expected["coordinatorId"], coordinator);
+    assert_eq!(expected["sourceAttemptId"], "other-source-attempt");
+    assert_eq!(expected["requestTurnId"], "owner-source-turn");
+    assert_eq!(expected["label"], "Worker proof");
+    let history: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/project_dispatch_v1.schema.json"
+    ))
+    .unwrap();
+    assert_eq!(
+        expected["workers"],
+        history["$defs"]["historyPage"]["properties"]["assignments"]["maxItems"]
+    );
+    let foreign = request_with_token(stranger.address, "GET", requests_route, Some(OTHER_KEY));
+    assert_eq!(json_response(&foreign, 200)["data"]["requests"], json!([]));
     let create = |text| {
         json_response(
             &request_with_body(

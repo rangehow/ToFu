@@ -706,6 +706,10 @@ he checks items off himself.
   Counted items are owner items, adopted suggestions, and Worker evidence that
   is not cancelled; every counted item weighs the same. Floor means 100 only
   when everything counted is done. The server computes it on every view.
+- The My Day request picker walks the owner's Coordinator bindings and reads
+  each project's newest assignment history page. SQLite restricts the binding
+  list and its cursors to that owner. A storage failure produces an API error
+  so the picker cannot mistake an unavailable history page for an empty one.
 - A goal can map to one Coordinator request (`link`: project, Coordinator,
   `request.delegation.attemptId`, the owner's request Turn). The native link
   and goal-list routes read the selected owner's exact source cohort and

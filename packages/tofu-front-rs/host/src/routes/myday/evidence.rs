@@ -5,6 +5,9 @@ use std::collections::HashSet;
 use tofu_business_domains::myday::{dispatch, goal_view, MyDayState};
 use tofu_project::dispatch_repo_ext::{seg_key, seg_validate_head};
 
+// limits.pageRows in contracts/project_dispatch_storage_v2.json.
+const DISPATCH_STORAGE_PAGE_ROWS: usize = 64;
+
 pub(super) struct Cohort {
     pub rows: Vec<Value>,
     pub settled: bool,
@@ -51,7 +54,7 @@ async fn segmented(
     let mut ids = HashSet::new();
     loop {
         let payload = json!({ "user_id":owner, "project_path":project, "collection":"indexes",
-            "prefix":prefix, "after_key":after, "limit":DISPATCH_HISTORY_PAGE_ROWS });
+            "prefix":prefix, "after_key":after, "limit":DISPATCH_STORAGE_PAGE_ROWS });
         let page = store
             .query(
                 "project.dispatch.list",
@@ -83,7 +86,7 @@ async fn segmented(
             }
             after = key.to_owned();
         }
-        if entries.len() < DISPATCH_HISTORY_PAGE_ROWS as usize {
+        if entries.len() < DISPATCH_STORAGE_PAGE_ROWS {
             break;
         }
     }

@@ -1,6 +1,7 @@
 //! Owned assignment history and exact lookups over the dispatch storage contract.
 
 use super::*;
+use tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS as PAGE_ROWS;
 use tofu_project::deep_retire_core::pd_hist_legacy_page;
 use tofu_project::dispatch_core::{hist_page_cursors, hist_parse_cursor};
 use tofu_project::dispatch_repo_core::{
@@ -13,8 +14,6 @@ const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
 const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
 const ORDER_INDEX: &str = "assignments:order:";
-// historyPage.assignments.maxItems in contracts/project_dispatch_v1.schema.json.
-const PAGE_ROWS: usize = 32;
 const CONTENT_PREVIEW_CHARS: usize = 2_000;
 
 fn integrity(detail: &str) -> Error {

@@ -50,6 +50,41 @@ done
     assert_eq!(result, json!("signed-out"));
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn closing_the_runtime_kills_a_child_that_outlives_its_leader() {
+    let storage = tempfile::tempdir().unwrap();
+    let command = r#"
+(
+    trap '' TERM
+    : > child-started
+    /bin/sleep 4
+    : > child-finished
+) &
+wait
+"#;
+    let mut process = JsonLineProcess::spawn(
+        "/bin/sh",
+        &["-c".into(), command.into()],
+        storage.path().to_str().unwrap(),
+        None,
+        Some("2.0"),
+        None,
+        ApprovalMode::Deny,
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !storage.path().join("child-started").is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "child never installed its TERM handler"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    process.close();
+    assert!(!storage.path().join("child-finished").exists());
+}
+
 #[test]
 fn a_probe_reaps_a_cli_that_never_acknowledges_initialization() {
     let (storage, mut runtime) = stalled_cli("initialize");

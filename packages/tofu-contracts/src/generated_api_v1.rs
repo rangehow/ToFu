@@ -66074,6 +66074,9 @@ pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/database/backend`.
 pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/database/backend`.
+pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/database/backend`.
 pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN429 = Problem;
 

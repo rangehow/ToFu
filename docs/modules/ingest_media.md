@@ -152,7 +152,10 @@ client. Deepen refreshes its saved metadata through `reportCache`, which
 sends the exact paper hash and report language to the standalone Rust server.
 Cached hits on `POST /api/v4/paper/report/lookup` share the same Rust projection.
 Only plain English and Chinese reports can fall back to each other, with
-companions from the selected language.
+companions from the selected language. An exact authenticated owner, tenant,
+paper hash, and language match reconnects the current process’s running worker
+before cache selection. When the worker completes, its native poll returns
+the generated report. Active reconnect follows the worker process’s lifetime.
 Alternative rejected: retaining a second browser resolver solely for incomplete
 test facades creates an unexercised production policy. The real endpoint-registry
 spec checks single-lookup payloads and the separate Deepen cache request; review

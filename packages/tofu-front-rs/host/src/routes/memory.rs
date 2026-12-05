@@ -1162,6 +1162,67 @@ async fn handle_update_working_facts(
     Some(v4_json_response(method, StatusCode::OK, &data, request_id))
 }
 
+/// Recheck only the facts selected by an owned review and their dependencies.
+pub(crate) async fn project_review_facts(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: Option<&str>,
+    conversation: &str,
+    ids: BTreeSet<String>,
+) -> Result<Map<String, Value>, crate::routes::RouteStorageError> {
+    if ids.is_empty() {
+        return Ok(Map::new());
+    }
+    let request = json!({
+        "user_id":owner,"namespace":working_facts_records::FACTS,
+        "key":working_facts_key(owner,tenant,conversation),
+        (working_facts_records::CONVERSATION):conversation,
+    });
+    let mut row = routes.query("record.get", request.as_object().expect("working facts lookup").clone()).await?;
+    let Some(document) = row.get_mut("value").and_then(Value::as_object_mut) else {
+        if row.is_null() {
+            return Ok(Map::new());
+        }
+        return Err(crate::routes::RouteStorageError::new(
+            "database_internal", "Working facts record is invalid", false, None, None,
+        ));
+    };
+    if document.get("owner").and_then(Value::as_i64) != Some(owner)
+        || document.get("tenant").and_then(Value::as_str) != tenant
+        || document.get("tenant").is_some_and(|value| !value.is_null() && !value.is_string())
+        || document.get("conversationId").and_then(Value::as_str) != Some(conversation)
+    {
+        return Ok(Map::new());
+    }
+    let mut available = document.remove("facts")
+        .and_then(|value| match value { Value::Object(map) => Some(map), _ => None })
+        .unwrap_or_default();
+    let mut selected = Map::new();
+    let mut pending: Vec<_> = ids.into_iter().collect();
+    while let Some(id) = pending.pop() {
+        let Some(fact) = available.remove(&id) else { continue };
+        if let Some(sources) = fact["sources"].as_array() {
+            pending.extend(sources.iter().filter_map(|source| {
+                if source["kind"] == "fact" {
+                    source["id"].as_str().map(str::to_owned)
+                } else {
+                    None
+                }
+            }));
+        }
+        selected.insert(id, fact);
+    }
+    document.insert("facts".into(), Value::Object(selected));
+    let quoted = QuotedSources::load(routes, owner, tenant, conversation, document, &[]).await?;
+    let facts = document["facts"].as_object().expect("selected fact graph");
+    let view = project_fact_graph(facts, &quoted).ok_or_else(|| {
+        crate::routes::RouteStorageError::new(
+            "database_internal", "Working facts graph is invalid", false, None, None,
+        )
+    })?;
+    Ok(view.into_iter().filter_map(|fact| Some((fact["id"].as_str()?.to_owned(), fact))).collect())
+}
+
 fn assess_working_fact_dependency(
     fact: Option<&Value>,
     first_rev: i64,

@@ -6,12 +6,10 @@
 //! Also exports the shared `pub(crate)` review CAS/projection helpers used by
 //! `routes/artifacts.rs` (`GET`/`POST` `/api/v4/artifacts/{artifact_id}/review`).
 //!
-//! Dynamic fallthrough invariant:
-//! - If any stored decision or incoming command references non-empty
-//!   `factBindings`, returns `None` so Python resolves external working-fact
-//!   witnesses via `lib/acceptance/dependencies.py`.
+//! Supporting fact revisions are revalidated through the owned working-facts graph.
 
 use crate::auth::AuthContext;
+use crate::routes::review_fact_bindings::{capture_review_facts, review_dependencies_current, ReviewFactScope, ReviewFacts};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, random_hex,
     require_owner_id, sha256_hex, sort_json_value, tenant_id_str, v4_bad_request,
@@ -87,26 +85,6 @@ pub(crate) fn principal_subject_id(principal: &AuthContext, owner: i64) -> Strin
     } else {
         format!("user:{owner}")
     }
-}
-
-pub(crate) fn decisions_have_fact_bindings(decisions: &Map<String, Value>) -> bool {
-    decisions
-        .get("items")
-        .and_then(Value::as_object)
-        .is_some_and(|items| {
-            items.values().any(|ev| {
-                ev.as_object()
-                    .and_then(|o| o.get("factBindings"))
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| !arr.is_empty())
-            })
-        })
-}
-
-pub(crate) fn command_has_fact_bindings(body: &Map<String, Value>) -> bool {
-    body.get("factBindings")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| !arr.is_empty())
 }
 
 pub(crate) async fn read_review_record(
@@ -608,16 +586,15 @@ async fn build_turn_review_view(
     let (decisions, dec_rev) =
         read_review_record(routes, TURN_REVIEW_NAMESPACE, &dec_key, owner, tenant_id).await?;
 
-    if decisions_have_fact_bindings(&decisions) {
-        return Err(ReviewError::Fallthrough);
-    }
-
     let criteria_proj = project_criteria(&requirements, req_rev);
     let criteria_items = criteria_proj
         .get("criteria")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+
+    let scope = ReviewFactScope { owner, tenant: tenant_id, conversation: conv_id };
+    let review_facts = ReviewFacts::load_for_decisions(routes, scope, &criteria_items, &decisions).await?;
 
     // Build outputs list (answer + declared artifact slots).
     let cur_attempt = turn.get("currentAttemptId").cloned().unwrap_or(Value::Null);
@@ -695,6 +672,7 @@ async fn build_turn_review_view(
         let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
         let digest = item.get("digest").and_then(Value::as_str).unwrap_or("");
         let evidence = dec_items.and_then(|m| m.get(cid)).cloned();
+        let dependencies = review_facts.project_for_decision(evidence.as_ref())?;
 
         let state = if let Some(Value::Object(ref ev)) = evidence {
             let crit_match = ev.get("criterionDigest").and_then(Value::as_str) == Some(digest);
@@ -720,7 +698,7 @@ async fn build_turn_review_view(
             } else {
                 true
             };
-            if crit_match && bindings_ok && constraint_ok {
+            if crit_match && bindings_ok && constraint_ok && review_dependencies_current(&dependencies) {
                 let verdict = ev.get("verdict").and_then(Value::as_str).unwrap_or("stale");
                 if verdict == "pass" {
                     for b in &bindings {
@@ -740,7 +718,7 @@ async fn build_turn_review_view(
         let mut row = item.as_object().cloned().unwrap_or_default();
         row.insert("state".to_owned(), Value::String(state.to_owned()));
         row.insert("evidence".to_owned(), evidence.unwrap_or(Value::Null));
-        row.insert("factDependencies".to_owned(), Value::Array(Vec::new()));
+        row.insert("factDependencies".to_owned(), Value::Array(dependencies));
         projected_criteria.push(Value::Object(row));
     }
 
@@ -1115,9 +1093,6 @@ pub async fn handle(
                     ));
                 }
             }
-            if command_has_fact_bindings(&parsed) {
-                return None;
-            }
             let Some(req_rev) = parsed
                 .get("requirementsRevision")
                 .and_then(is_strict_int)
@@ -1411,9 +1386,12 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if decisions_have_fact_bindings(&decisions) {
-                return None;
-            }
+            let previous = decisions.get("items").and_then(|items| items.get(criterion_id));
+            let scope = ReviewFactScope { owner, tenant: tenant_opt, conversation: &conv_id };
+            let fact_bindings = match capture_review_facts(routes, scope, parsed.get("factBindings"), previous).await {
+                Ok(bindings) => bindings,
+                Err(error) => return review_error_response(method, error, path, request_id),
+            };
             let captured: Vec<Value> = parsed_bindings
                 .into_iter()
                 .map(|(bid, bver)| {
@@ -1448,7 +1426,7 @@ pub async fn handle(
                     "note": note,
                     "reviewer": principal_subject_id(ctx, owner),
                     "reviewedAt": now_millis(),
-                    "factBindings": [],
+                    "factBindings": fact_bindings,
                 }),
             );
             decisions.remove("_commitDigest");

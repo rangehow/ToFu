@@ -475,6 +475,47 @@ fn desktop_read_scope(
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
 
+fn router_read_scope(owner: u64, operation: &str, payload: &Map<String, Value>) -> Option<bool> {
+    if !matches!(operation, "record.get" | "record.list") {
+        return None;
+    }
+    let namespace = payload.get("namespace")?;
+    let namespaces = crate::contract::router_namespaces();
+    let instructions = namespace == &namespaces["instructions"];
+    let applications = namespace == &namespaces["applications"];
+    if !instructions && !applications && namespace != &namespaces["portfolio"] {
+        return None;
+    }
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let owner_prefix = format!("{owner}:");
+    let in_partition = if operation == "record.get" {
+        instructions
+            && text("key")
+                .and_then(|key| key.strip_prefix(&owner_prefix))
+                .is_some_and(|key| !key.trim().is_empty())
+    } else {
+        text("prefix").is_some_and(|prefix| {
+            let valid_prefix = if applications {
+                prefix
+                    .strip_prefix(&owner_prefix)
+                    .and_then(|suffix| suffix.strip_suffix(':'))
+                    .is_some_and(|id| !id.trim().is_empty())
+            } else {
+                prefix == owner_prefix
+            };
+            valid_prefix
+                && payload.get("after_key").is_none_or(|value| {
+                    value.as_str().is_some_and(|key| {
+                        key.is_empty()
+                            || key.strip_prefix(prefix).is_some_and(|suffix| !suffix.is_empty())
+                    })
+                })
+                && !payload.contains_key("before_key")
+        })
+    };
+    Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
+}
+
 fn resource_observation_kind(
     owner: u64,
     operation: &str,
@@ -724,6 +765,10 @@ impl SessionTransport for SqlSession {
         let desktop_read = desktop_read_scope(self.owner, operation, payload);
         if desktop_read == Some(false) {
             return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
+        }
+        let router_read = router_read_scope(self.owner, operation, payload);
+        if router_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Router read escaped the configured owner"));
         }
         let owned_credential_operation = match operation {
             "credential.get" | "credential.list" => Some("query"),
@@ -976,7 +1021,7 @@ impl SessionTransport for SqlSession {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if scheduler_kind.is_some() {
             scheduler_kind
-        } else if research_index || coordination_bindings || desktop_read == Some(true) {
+        } else if research_index || coordination_bindings || desktop_read == Some(true) || router_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind
@@ -1101,6 +1146,7 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && !(role_record && role_operation.is_some())
+                && router_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload))
         {

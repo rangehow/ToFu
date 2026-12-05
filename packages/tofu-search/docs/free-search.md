@@ -15,10 +15,28 @@ Its anonymous v2 search response feeds the common URL and relevance checks.
 A Mwmbl result carries a coverage warning when the query requests freshness.
 [Mwmbl API v2](https://api.mwmbl.org/api/v2/docs)
 
+Yahoo Japan's public web-results page adds coverage for Japanese sources and
+also accepts queries in other languages. The native parser reads only the
+organic web list and retains the normal destination and site-scope checks.
+Responses outside that shape are provider errors. The engine reports
+unsupported freshness when a query requests it. Its results provide additional
+coverage without implying an independently operated index.
+
 The resident model can request independent queries in one `web_search` call.
 The owner-bound search host uses the common native search pipeline and
-the shared outbound transport. `web_fetch` projects focused passages after
-reading the received source, so evidence beyond a short preview stays eligible.
+the shared outbound transport. When resident search is enabled, `web_fetch`
+is advertised alongside it unless disabled. Focused reads label omitted
+passages and omit the redundant navigation link inventory. Binary responses
+carry a typed extraction failure instead of byte-like text. Merged HTML table
+cells preserve their spans and row groups in the receipt.
+
+For an exact public Ashby posting URL, the page reader verifies the corresponding
+listed record in the documented public board feed. Reads for the same board share
+one feed response within a batch. Each tool result gives the input posting and
+the API evidence URL with that posting's fields and description. Feed failures,
+incomplete feeds and missing records leave the original page read available.
+[Ashby public posting API](https://developers.ashbyhq.com/docs/public-job-posting-api)
+
 Offline verification uses the `http_fetch` Rust tests, the MCP exact route
 and owner-isolation tests, and the resident streaming and tools suite.
 

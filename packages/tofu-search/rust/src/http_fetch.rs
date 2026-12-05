@@ -39,7 +39,7 @@ use crate::query_plan::{
 };
 use crate::readability::{
     decode_html_bytes, extract_readable_document, parse_bing_html, parse_brave_html,
-    parse_charset_from_ct, parse_ddg_html, ContentQuality,
+    parse_charset_from_ct, parse_ddg_html, parse_yahoo_japan_html, ContentQuality,
 };
 use crate::safety::{
     check_url_fetchable_async, is_text_asset_ct, looks_like_text_asset, normalize_code_hosting_url,
@@ -1074,6 +1074,30 @@ impl SearchRuntime {
         }
     }
 
+    async fn search_yahoo_japan(
+        &self,
+        query: &str,
+        max_results: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let response = self
+            .fetch_raw(
+                Method::GET,
+                "https://search.yahoo.co.jp/search",
+                &[],
+                &[("p".into(), query.into())],
+                None,
+                None,
+                false,
+            )
+            .await
+            .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
+        if response.status != 200 {
+            return Err(format!("Yahoo Japan HTTP {}", response.status));
+        }
+        let (html, _) = decode_html_bytes(&response.body, response.charset_hint.as_deref());
+        parse_yahoo_japan_html(&html, max_results)
+    }
+
     pub async fn search_bing(
         &self,
         query: &str,
@@ -2009,6 +2033,15 @@ impl SearchRuntime {
                 };
                 return Ok((rows, warnings));
             }
+            "Yahoo Japan" => {
+                let rows = self.search_yahoo_japan(q, limit).await?;
+                let warnings = if freshness.is_empty() {
+                    Vec::new()
+                } else {
+                    vec!["freshness_unsupported".into()]
+                };
+                return Ok((rows, warnings));
+            }
             "SearXNG" => {
                 let batch = self.searxng_batch(q, limit, freshness).await?;
                 return Ok((batch.rows, batch.warnings));
@@ -2097,6 +2130,7 @@ impl SearchRuntime {
             list.push("Brave".into());
             list.push("Marginalia".into());
             list.push("Mwmbl".into());
+            list.push("Yahoo Japan".into());
             list
         };
         let mut selected = HashSet::new();

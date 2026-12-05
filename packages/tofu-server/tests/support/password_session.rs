@@ -84,6 +84,12 @@ fn verify_sqlite(fixture: &str, password_hash: &str) {
             })
         )
         .is_null());
+    mint["role"] = json!("user");
+    mint["credential_id"] = json!("delayed-verification-fixture");
+    let created = write(&mint, "password-session:delayed").unwrap();
+    assert_eq!(created["id"], "delayed-verification-fixture");
+    let latest = sidecar.query_fixture("tenant.user.get", json!({"user_id":ACCOUNT}));
+    assert_eq!(latest["last_login_at"], before["last_login_at"]);
 }
 
 #[cfg(target_os = "linux")]

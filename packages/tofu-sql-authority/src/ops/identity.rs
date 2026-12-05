@@ -451,7 +451,7 @@ pub(crate) fn mint_password_session(session: &Session<'_>, payload: &Payload) ->
     });
     let created = credential_create(session, key.as_object().expect("password session credential object"))?;
     session.execute(
-        "UPDATE tenant_users SET last_login_at = ? WHERE id = ? AND owner_user_id = ?",
+        "UPDATE tenant_users SET last_login_at = MAX(last_login_at, ?) WHERE id = ? AND owner_user_id = ?",
         &params![mint.created_at as i64, account_id, owner],
     )?;
     Ok(created)

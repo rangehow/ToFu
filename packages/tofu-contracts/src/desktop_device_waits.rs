@@ -77,20 +77,25 @@ pub fn sqlite_kind(
     }
     match operation {
         "record.get" if owned_key(owner, namespace, payload.get("key")?.as_str()?) => Some("query"),
-        "record.list"
-            if payload.get("prefix")?.as_str() == Some(format!("{owner}:").as_str())
+        "record.list" => {
+            let prefix = payload.get("prefix")?.as_str()?;
+            let owner_prefix = format!("{owner}:");
+            let suffix = prefix.strip_prefix(&owner_prefix)?;
+            let valid_prefix = suffix.is_empty()
+                || (namespace == PENDING && suffix.strip_suffix(':').is_some_and(device_key));
+            (valid_prefix
                 && payload
                     .get("include_value")
                     .is_none_or(|value| value == true)
                 && ["after_key", "before_key"].iter().all(|field| {
                     payload.get(*field).is_none_or(|value| {
-                        value
-                            .as_str()
-                            .is_some_and(|key| key.is_empty() || owned_key(owner, namespace, key))
+                        value.as_str().is_some_and(|key| {
+                            key.is_empty()
+                                || (key.starts_with(prefix) && owned_key(owner, namespace, key))
+                        })
                     })
-                }) =>
-        {
-            Some("query")
+                }))
+            .then_some("query")
         }
         "record.put" if namespace == WAITS => {
             if let Some(registration) = payload.get(REGISTER) {

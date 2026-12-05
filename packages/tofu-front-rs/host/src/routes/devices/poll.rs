@@ -81,12 +81,8 @@ pub(in crate::routes) async fn poll_device(
     if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
         return Ok(DevicePollReply::ready(resync, json!([])));
     }
-    let binding = CommandBinding::new(
-        owner,
-        &tenant_id_str(Some(principal)),
-        node_id,
-        &principal.key_id,
-    );
+    let tenant = tenant_id_str(Some(principal));
+    let binding = CommandBinding::new(owner, &tenant, node_id, &principal.key_id);
     let engine = &routes.desktop_commands.engine;
     let engine_unavailable = |_| {
         RouteStorageError::new(
@@ -97,7 +93,7 @@ pub(in crate::routes) async fn poll_device(
             None,
         )
     };
-    engine
+    let connection = engine
         .register_agent(AgentRegistration {
             agent_id: &binding.agent_key,
             meta: frame,
@@ -130,6 +126,19 @@ pub(in crate::routes) async fn poll_device(
     if let Some(commands) = commands.as_array_mut() {
         for command in commands {
             command["target_agent_id"] = Value::from(node_id);
+        }
+    }
+    if routes.task_execution().is_some() && !connection.is_null() {
+        let observation = super::wake::Observation {
+            owner,
+            tenant: &tenant,
+            node_id,
+            credential_id: &principal.key_id,
+            connection: &connection,
+            observed_at: now,
+        };
+        if let Err(error) = super::wake::deliver_observation(routes, observation).await {
+            eprintln!("Desktop wake scan failed: {}", error.code);
         }
     }
     Ok(DevicePollReply::ready(resync, commands))

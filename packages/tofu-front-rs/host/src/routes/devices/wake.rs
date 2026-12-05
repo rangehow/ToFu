@@ -1,0 +1,112 @@
+//! Deliver durable waits on an accepted desktop connection observation.
+
+use serde_json::{json, Value};
+use tofu_contracts::desktop_device_waits::{self as waits, DELIVER, PENDING, WAITS};
+
+use super::{integrity_err, NativeRoutes, RouteStorageError, DEVICE_WAIT_PAGE_ROWS};
+use crate::routes::sha256_hex;
+
+pub(super) struct Observation<'a> {
+    pub owner: i64,
+    pub tenant: &'a str,
+    pub node_id: &'a str,
+    pub credential_id: &'a str,
+    pub connection: &'a Value,
+    pub observed_at: f64,
+}
+
+pub(super) async fn deliver_observation(
+    routes: &NativeRoutes,
+    observation: Observation<'_>,
+) -> Result<(), RouteStorageError> {
+    let Observation {
+        owner,
+        tenant,
+        node_id,
+        credential_id,
+        connection,
+        observed_at,
+    } = observation;
+    let owner =
+        u64::try_from(owner).map_err(|_| integrity_err("Invalid desktop connection owner"))?;
+    let epoch = connection["connection_epoch"]
+        .as_u64()
+        .filter(|value| *value > 0)
+        .ok_or_else(|| integrity_err("Invalid desktop connection epoch"))?;
+    let connected_at = connection["connected_at"]
+        .as_f64()
+        .filter(|at| at.is_finite() && *at > 0.0 && *at <= observed_at)
+        .ok_or_else(|| integrity_err("Invalid desktop connection timestamp"))?;
+    if !observed_at.is_finite() || observed_at <= 0.0 {
+        return Err(integrity_err("Invalid desktop observation timestamp"));
+    }
+    let observation_ms = (observed_at * 1000.0) as u64;
+    let connected_ms = (connected_at * 1000.0) as u64;
+    // Native registered waits bind to the wire node ID, while the command
+    // registry uses the composite owner/tenant/node/credential hash.
+    let digest = sha256_hex(format!("id:{node_id}").as_bytes());
+    let device_key = &digest[..32];
+    let prefix = format!("{owner}:{device_key}:");
+    let mut after = String::new();
+    loop {
+        let page = routes
+            .query(
+                "record.list",
+                json!({
+                    "namespace":PENDING,"prefix":prefix,"after_key":after,
+                    "limit":DEVICE_WAIT_PAGE_ROWS,"user_id":owner,"tenant_id":tenant,
+                })
+                .as_object()
+                .expect("pending wait scan is an object")
+                .clone(),
+            )
+            .await?;
+        let rows = page
+            .as_array()
+            .filter(|rows| rows.len() <= DEVICE_WAIT_PAGE_ROWS)
+            .ok_or_else(|| integrity_err("Invalid desktop wake index page"))?;
+        for row in rows {
+            let record = &row["value"];
+            let key = row["key"]
+                .as_str()
+                .filter(|key| key.starts_with(&prefix) && *key > after.as_str())
+                .ok_or_else(|| integrity_err("Desktop wake index escaped its device cursor"))?;
+            if !waits::record_matches(owner, PENDING, key, record)
+                || record["deviceKey"] != device_key
+            {
+                return Err(integrity_err(
+                    "Desktop wake pointer escaped its owner and device",
+                ));
+            }
+            after = key.to_owned();
+            let payload = json!({
+                "namespace":WAITS,"user_id":owner,
+                DELIVER:{
+                    "waitId":record["waitId"],"agentId":node_id,"credentialId":credential_id,
+                    "tenantLabel":tenant,"connectionEpoch":epoch,
+                    "connectedAt":connected_ms,"observedAt":observation_ms,
+                },
+            });
+            // The authority assigns the stable per-wait Turn command. This
+            // receipt names this observation so a busy one can be tried at
+            // a later reconnect and an ambiguous response can be replayed.
+            let receipt = format!("device-wake:{}", sha256_hex(payload.to_string().as_bytes()));
+            if let Err(error) = routes
+                .command(
+                    "record.put",
+                    payload
+                        .as_object()
+                        .expect("wake request is an object")
+                        .clone(),
+                    Some(receipt),
+                )
+                .await
+            {
+                eprintln!("Desktop wake delivery failed: {}", error.code);
+            }
+        }
+        if rows.len() < DEVICE_WAIT_PAGE_ROWS {
+            return Ok(());
+        }
+    }
+}

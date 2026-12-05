@@ -177,7 +177,10 @@ through the canonical routing catalog. It resolves the bound credential,
 deployment headers and provider wire model before dispatch. SQLite supports
 standalone blocking requests with no conversation label when its sidecar
 advertises the checkpoint capability. Admission and terminal settlement each
-commit the owned task row and its event together. A completed task's Proof
+commit the owned task row and its event together. Blocking completions and
+blocking Agent calls require the provider's terminal completion evidence. An
+upstream success status with a missing completion reason or an error payload
+returns 502 and records a terminal task error. A completed task's Proof
 and event replay remain available to its owner after an API restart. With the
 SQLite streaming capability, the same standalone task journal also tracks an
 OpenAI provider stream. Its ordered deltas and terminal event remain replayable

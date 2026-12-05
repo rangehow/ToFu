@@ -268,6 +268,25 @@ pub(crate) fn build_upstream_chat_request(
     (url, hdrs, bytes)
 }
 
+fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
+    let raw = serde_json::from_slice::<Value>(body)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or("Provider returned invalid JSON.")?;
+    let has_finish_reason = |value: &Value| {
+        value.as_str().is_some_and(|reason| !reason.trim().is_empty())
+    };
+    let terminal = if protocol == "anthropic" {
+        raw["content"].is_array() && has_finish_reason(&raw["stop_reason"])
+    } else {
+        let choice = &raw["choices"][0];
+        choice["message"].is_object() && has_finish_reason(&choice["finish_reason"])
+    };
+    (terminal && raw["error"].is_null())
+        .then_some(raw)
+        .ok_or("Provider did not return a terminal completion.")
+}
+
 pub(crate) fn extract_completion_parts(
     protocol: &str,
     raw: &Value,
@@ -777,10 +796,9 @@ async fn handle_chat_completions(
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
 
-    let raw_json: Value = match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            let detail = "Provider returned invalid JSON.";
+    let raw_json = match parse_blocking_completion(&target.protocol, &resp.body) {
+        Ok(completion) => completion,
+        Err(detail) => {
             if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }
@@ -1233,10 +1251,9 @@ async fn handle_agent_run(
         }
         return v4_status_problem(method, StatusCode::BAD_GATEWAY, &detail, path, request_id);
     }
-    let raw: Value = match serde_json::from_slice::<Value>(&resp.body) {
-        Ok(value) if value.is_object() => value,
-        _ => {
-            let detail = "Provider returned invalid JSON.";
+    let raw = match parse_blocking_completion(&target.protocol, &resp.body) {
+        Ok(completion) => completion,
+        Err(detail) => {
             if let Err(error) = journal.checkpoint("error", json!({"error": detail})).await {
                 return v4_storage_problem(method, &error, path, request_id, false);
             }

@@ -8466,36 +8466,15 @@ async fn handle_chat_flow_trace(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let mut get_payload = Map::new();
-    get_payload.insert(
-        "namespace".to_owned(),
-        Value::String("task_results".to_owned()),
-    );
-    get_payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
-    let record = match routes.query("record.get", get_payload).await {
-        Ok(v) => v,
+    let checkpoint = match super::tasks::owned_task_replay_record(
+        routes, task_id, owner_id, false, true,
+    ).await {
+        Ok(Some((checkpoint, _))) => checkpoint,
+        Ok(None) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let Some(val) = record.get("value").and_then(Value::as_object) else {
+    let Some(meta) = checkpoint.get("metadata").filter(|value| json_val_truthy(Some(value))) else {
         return Some(v4_not_found(method, "Task not found", path, request_id));
-    };
-    let row_uid = val
-        .get("user_id")
-        .and_then(|v| {
-            v.as_i64()
-                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-        })
-        .unwrap_or(0);
-    if row_uid != owner_id {
-        return Some(v4_not_found(method, "Task not found", path, request_id));
-    }
-    let Some(meta_raw) = val.get("metadata").filter(|v| json_val_truthy(Some(v))) else {
-        return Some(v4_not_found(method, "Task not found", path, request_id));
-    };
-    let meta = match meta_raw {
-        Value::String(s) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
-        Value::Object(m) => Value::Object(m.clone()),
-        _ => json!({}),
     };
     let flow_label = meta
         .get("flowLabel")

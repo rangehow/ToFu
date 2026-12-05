@@ -280,7 +280,10 @@ impl DesktopCommands {
         binding: CommandBinding,
         page: &tofu_resource_fabric::network::public_page::PublicPage,
         scope: tofu_resource_fabric::network::public_page::PublicWebScope,
-    ) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+    ) -> Option<Result<
+        tofu_resource_fabric::network::public_page::PublicPageReply,
+        tofu_resource_fabric::network::public_page::WebRouteFailure,
+    >> {
         if !self.public_web_scope_available(&binding, scope) {
             return None;
         }
@@ -302,7 +305,10 @@ impl DesktopCommands {
                 Duration::from_secs_f64(ttl),
             )
             .await?;
-        serde_json::from_value(result).ok()
+        if result.get("failure").is_some() {
+            return serde_json::from_value(result).ok().map(Err);
+        }
+        serde_json::from_value(result).ok().map(Ok)
     }
 
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {

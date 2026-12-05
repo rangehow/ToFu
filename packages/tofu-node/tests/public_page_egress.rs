@@ -110,6 +110,14 @@ fn the_node_reads_only_its_declared_page_and_site_on_its_configured_route() {
         assert_eq!(result["body_b64"], "ZnJvbSBub2Rl");
     }
     server.join().unwrap();
+    // The approved route was reachable for the probe. Its proxy has since
+    // closed, so the request can be placed on another approved node.
+    for (scope, url) in [(FEATURE, target), (SITE_FEATURE, site_page)] {
+        assert_eq!(
+            read(scope, url, "GET"),
+            json!({"failure":"connection_unavailable"}),
+        );
+    }
 }
 
 #[test]

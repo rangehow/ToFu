@@ -75,7 +75,7 @@ pub(crate) fn guard_run_result_write(
         return Ok(());
     }
     let native = |value: &Value| {
-        value["swarmRunId"].as_str().and_then(super::native_dispatch::run_digest).is_some()
+        value["swarmRunId"].as_str().and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some()
     };
     let incoming = incoming.map(serde_json::from_slice::<Value>).transpose()?;
     if incoming.as_ref().is_some_and(native)

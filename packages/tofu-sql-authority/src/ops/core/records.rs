@@ -841,7 +841,10 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         let key = required_text_512(payload, "key")?;
         session.lock_key("record", &format!("{namespace}:{key}"));
         let current = record_get_owned(session, payload)?;
-        if truthy(&current) && attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true) {
+        if truthy(&current) && (attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true)
+            || current["value"]["swarmRunId"].as_str()
+                .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some())
+        {
             return fail("database_conflict", "Swarm archive is sealed");
         }
     }

@@ -87,9 +87,24 @@ impl ManagedSearch {
                 ..SearchRequest::default()
             })
             .await;
+        let results: Vec<Value> = result
+            .results
+            .iter()
+            .map(|candidate| {
+                json!({
+                    "title": candidate.title,
+                    "url": candidate.url,
+                    "snippet": candidate.snippet,
+                    "published": candidate.published_date,
+                    "source": candidate.source,
+                    "relevance": candidate.relevance,
+                })
+            })
+            .collect();
         Ok(json!({
             "output": result.formatted,
             "is_error": matches!(result.diagnostics.reason.as_str(), "network_error" | "query_too_long"),
+            "results": results,
         }))
     }
 }

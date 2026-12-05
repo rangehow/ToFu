@@ -6343,8 +6343,19 @@ fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bo
         "task_id":denied_task,"after_sequence":0,"limit":64,
     }).as_object(), None, None).unwrap();
     assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
-    drop(app);
+    let runs = app.request("GET", path, token, None, 200);
+    let runs = runs["data"]["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3);
+    let calls_before_stop = calls.load(Ordering::SeqCst);
     replacement.terminate_and_expect_clean_exit();
+    let unavailable = app.request("POST", path, token, Some(json!({
+        "definition":definition(json!(["todo_write"])),"input":"no-resident",
+    })), 503);
+    assert_eq!(unavailable["code"], "execution_host_unavailable");
+    let after = app.request("GET", path, token, None, 200);
+    assert_eq!(after["data"]["runs"].as_array().unwrap(), runs);
+    assert_eq!(calls.load(Ordering::SeqCst), calls_before_stop);
+    drop(app);
     drop(provider);
     drop(client);
     drop(sidecar);

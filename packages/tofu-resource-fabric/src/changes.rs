@@ -3,9 +3,14 @@
 
 use crate::{
     access::{default_connect_timeout_s, SshAccess},
-    capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
+    capability::{WORKSPACE_READ, WORKSPACE_SEARCH, WORKSPACE_WRITE},
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
+    migration::{TreeVersion, WorkspaceMove},
+    model_cutover::ModelCutover,
+    oci_service::{OciService, OciServiceSpec},
     path::RootPath,
+    service_cutover::{service_endpoint, ServiceCutover, ServiceTarget},
+    NodeId, ResourceId, ServiceId, WorkspaceId,
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
@@ -29,15 +34,69 @@ pub enum ChangeIntent {
         known_hosts: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workspace_root: Option<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_write: bool,
     },
     PrepareColab {
         #[serde(default)]
         requirements: RuntimeRequirement,
     },
+    RegisterWorkspace {
+        name: String,
+        workspace_root: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        workspace_write: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native: Option<NativeShare>,
+    },
+    MoveWorkspace {
+        workspace_id: WorkspaceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        target_resource_id: ResourceId,
+    },
+    RollbackWorkspace {
+        change_id: String,
+    },
+    MoveModelEndpoint {
+        deployment_id: String,
+        target_connection_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        catalog_endpoint: Option<String>,
+    },
+    RollbackModelEndpoint {
+        change_id: String,
+    },
+    MoveService {
+        service_id: ServiceId,
+        endpoint: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        health_endpoint: Option<String>,
+    },
+    RollbackService {
+        change_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        health_endpoint: Option<String>,
+    },
+    DeployOciService {
+        spec: OciServiceSpec,
+    },
     RegisterService {
         name: String,
         endpoint: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeShare {
+    pub node_id: NodeId,
+    pub root_id: ResourceId,
+    pub filesystem_id: String,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 const fn ssh_port() -> u16 {
@@ -76,6 +135,131 @@ pub enum Settlement {
     },
     Colab {
         allocation: ColabAllocation,
+    },
+    WorkspaceMigration {
+        migration: WorkspaceMigration,
+    },
+    ServiceEndpoint {
+        change: ServiceEndpointChange,
+    },
+    ModelEndpoint {
+        change: ModelEndpointChange,
+    },
+    OciService {
+        deployment: OciDeployment,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum OciDeployment {
+    Launching {
+        approver: String,
+        service: Option<OciService>,
+    },
+    Registering {
+        approver: String,
+        service: OciService,
+        resource_id: String,
+        config: Map<String, Value>,
+    },
+    Ready {
+        approver: String,
+        service: OciService,
+        resource_id: String,
+        revision: i64,
+    },
+    Failed {
+        approver: String,
+        service: Option<OciService>,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum ModelEndpointChange {
+    Reviewed {
+        tenant: String,
+        cutover: ModelCutover,
+        routing_revision: i64,
+    },
+    Switching {
+        tenant: String,
+        approver: String,
+        cutover: ModelCutover,
+        routing_revision: i64,
+        document: Value,
+        updated_at: f64,
+    },
+    Applied {
+        tenant: String,
+        approver: String,
+        cutover: ModelCutover,
+        revision: i64,
+    },
+    Conflict {
+        tenant: String,
+        approver: String,
+        cutover: ModelCutover,
+    },
+}
+
+impl ModelEndpointChange {
+    pub fn tenant(&self) -> &str {
+        match self {
+            Self::Reviewed { tenant, .. }
+            | Self::Switching { tenant, .. }
+            | Self::Applied { tenant, .. }
+            | Self::Conflict { tenant, .. } => tenant,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum ServiceEndpointChange {
+    Switching {
+        approver: String,
+        cutover: ServiceCutover,
+        config: Map<String, Value>,
+    },
+    Applied {
+        approver: String,
+        cutover: ServiceCutover,
+        revision: i64,
+    },
+    Conflict {
+        approver: String,
+        cutover: ServiceCutover,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "phase", deny_unknown_fields)]
+pub enum WorkspaceMigration {
+    Copying {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+    },
+    Cutover {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+        config: Map<String, Value>,
+    },
+    Applied {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+        revision: i64,
+    },
+    Conflict {
+        approver: String,
+        placement: WorkspaceMove,
+        version: TreeVersion,
+        reason: String,
     },
 }
 
@@ -153,10 +337,31 @@ struct Registration {
 }
 
 impl ChangeIntent {
+    pub fn uses_model_routing(&self) -> bool {
+        matches!(
+            self,
+            Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. }
+        )
+    }
+
     fn registration(&self, default_known_hosts: &str) -> Result<Registration, String> {
         match self {
             Self::PrepareColab { .. } => {
                 Err("Colab allocations use the provider authority.".into())
+            }
+            Self::RegisterWorkspace { .. }
+            | Self::MoveWorkspace { .. }
+            | Self::RollbackWorkspace { .. } => {
+                Err("Workspace migration uses the workspace authority.".into())
+            }
+            Self::DeployOciService { .. } => {
+                Err("An OCI deployment uses the container runtime authority.".into())
+            }
+            Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. } => {
+                Err("A model endpoint cutover uses the model routing authority.".into())
+            }
+            Self::MoveService { .. } | Self::RollbackService { .. } => {
+                Err("A service cutover uses the readiness and config authority.".into())
             }
             Self::RegisterSsh {
                 host,
@@ -166,7 +371,13 @@ impl ChangeIntent {
                 name,
                 known_hosts,
                 workspace_root,
+                workspace_write,
             } => {
+                if *workspace_write && workspace_root.is_none() {
+                    return Err(
+                        "Specify the exact SSH workspace root to grant write access.".into(),
+                    );
+                }
                 let host = host.trim().to_ascii_lowercase();
                 let user = user.trim();
                 let name = validate_name(name.as_deref().unwrap_or(&host))?;
@@ -199,31 +410,20 @@ impl ChangeIntent {
                         }
                         vec![json!({
                             "resource_id": format!("{id}.workspace"), "name": "workspace",
-                            "path": root.path, "read_only": true
+                            "path": root.path, "read_only": !workspace_write
                         })]
                     }
                     None => Vec::new(),
                 };
                 Ok(Registration {
                     field: "ssh_hosts",
-                    value: json!({"node_id": id, "name": name, "online": false, "ssh": access, "roots": roots, "read_write": false}),
+                    value: json!({"node_id": id, "name": name, "online": false, "ssh": access, "roots": roots, "read_write": workspace_write}),
                     id,
                 })
             }
             Self::RegisterService { name, endpoint } => {
                 let name = validate_name(name)?;
-                let url = url::Url::parse(endpoint.trim())
-                    .map_err(|_| "Provide an absolute HTTP(S) service URL.")?;
-                if !matches!(url.scheme(), "http" | "https")
-                    || url.host().is_none()
-                    || !url.username().is_empty()
-                    || url.password().is_some()
-                    || url.query().is_some()
-                    || url.fragment().is_some()
-                    || url.as_str().len() > 2048
-                {
-                    return Err("Provide an HTTP(S) endpoint without credentials, query parameters or a fragment.".into());
-                }
+                let url = service_endpoint(endpoint)?;
                 let id = id_for("service", url.as_str());
                 Ok(Registration {
                     field: "service_nodes",
@@ -247,6 +447,99 @@ impl ChangeIntent {
             requirements.validate()?;
             return Ok(json!({"intent": self}));
         }
+        match self {
+            Self::DeployOciService { spec } => {
+                return Ok(
+                    json!({"intent":{"operation":"deploy_oci_service","spec":spec.normalize()?}}),
+                );
+            }
+            Self::MoveModelEndpoint {
+                deployment_id,
+                target_connection_id,
+                catalog_endpoint,
+            } => {
+                for id in [deployment_id, target_connection_id] {
+                    if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+                        return Err(
+                            "Use the registered model deployment and connection IDs.".into()
+                        );
+                    }
+                }
+                if let Some(url) = catalog_endpoint {
+                    service_endpoint(url)?;
+                }
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackModelEndpoint { change_id } if valid_change_id(change_id) => {
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackModelEndpoint { .. } => {
+                return Err("Use the ID of an applied model endpoint cutover.".into())
+            }
+            Self::MoveService {
+                service_id,
+                endpoint,
+                health_endpoint,
+            } => {
+                ServiceId::parse(service_id.as_str()).map_err(|error| error.message)?;
+                let target = ServiceTarget::new(endpoint, health_endpoint.as_deref())?;
+                return Ok(json!({"resource_id":service_id, "intent":{
+                    "operation":"move_service", "service_id":service_id, "endpoint":target.endpoint,
+                    "health_endpoint":target.readiness,
+                }}));
+            }
+            Self::RollbackService {
+                change_id,
+                health_endpoint,
+            } if valid_change_id(change_id) => {
+                if let Some(health) = health_endpoint {
+                    service_endpoint(health)?;
+                }
+                return Ok(json!({"intent": self}));
+            }
+            Self::RollbackService { .. } => {
+                return Err("Use the ID of an applied service cutover.".into())
+            }
+            Self::MoveWorkspace {
+                workspace_id,
+                alias,
+                target_resource_id,
+            } => {
+                WorkspaceId::parse(workspace_id.as_str()).map_err(|error| error.message)?;
+                ResourceId::parse(target_resource_id.as_str()).map_err(|error| error.message)?;
+                if let Some(alias) = alias {
+                    crate::ids::validate_alias(alias).map_err(|error| error.message)?;
+                }
+                return Ok(json!({"resource_id": workspace_id, "intent": self}));
+            }
+            Self::RollbackWorkspace { change_id } if valid_change_id(change_id) => {
+                return Ok(json!({"intent": self}));
+            }
+            Self::RegisterWorkspace {
+                name,
+                workspace_root,
+                workspace_write,
+                native,
+            } => {
+                let registration =
+                    WorkspaceRegistration::new(name, workspace_root, native.as_ref())?;
+                let intent = Self::RegisterWorkspace {
+                    name: registration.name,
+                    workspace_root: registration.root,
+                    workspace_write: *workspace_write,
+                    native: native.clone(),
+                };
+                return Ok(json!({
+                    "resource_id": registration.resource,
+                    "workspace_id": registration.workspace,
+                    "intent": intent,
+                }));
+            }
+            Self::RollbackWorkspace { .. } => {
+                return Err("Use the ID of an applied workspace move.".into())
+            }
+            _ => {}
+        }
         let registration = self.registration("/.ssh/known_hosts")?;
         let intent = match self {
             Self::RegisterSsh { known_hosts, .. } => {
@@ -262,10 +555,21 @@ impl ChangeIntent {
                 }
                 if let Some(root) = registration.value["roots"].get(0) {
                     review["workspace_root"] = root["path"].clone();
+                    if root["read_only"] == false {
+                        review["workspace_write"] = json!(true);
+                    }
                 }
                 review
             }
-            Self::PrepareColab { .. } => unreachable!("handled before registration"),
+            Self::PrepareColab { .. }
+            | Self::RegisterWorkspace { .. }
+            | Self::MoveWorkspace { .. }
+            | Self::RollbackWorkspace { .. }
+            | Self::MoveService { .. }
+            | Self::RollbackService { .. }
+            | Self::MoveModelEndpoint { .. }
+            | Self::RollbackModelEndpoint { .. }
+            | Self::DeployOciService { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],
@@ -279,6 +583,16 @@ impl ChangeIntent {
         mut config: Map<String, Value>,
         default_known_hosts: &str,
     ) -> Result<Map<String, Value>, String> {
+        if let Self::RegisterWorkspace {
+            name,
+            workspace_root,
+            workspace_write,
+            native,
+        } = self
+        {
+            return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?
+                .apply(config, *workspace_write);
+        }
         let registration = self.registration(default_known_hosts)?;
         let entries = config
             .entry(registration.field.to_owned())
@@ -298,22 +612,28 @@ impl ChangeIntent {
         }) {
             return Err("This resource already has a registration.".into());
         }
-        let read_only_root = registration.value["roots"]
+        let writable = registration.value["read_write"] == true;
+        let workspace_root = registration.value["roots"]
             .get(0)
             .and_then(|root| root["resource_id"].as_str())
             .map(str::to_owned);
         entries.push(registration.value);
-        if let Some(resource_id) = read_only_root {
+        if let Some(resource_id) = workspace_root {
             let grants = config
                 .entry("grants")
                 .or_insert_with(|| json!([]))
                 .as_array_mut()
                 .ok_or("The resource grant list is invalid.")?;
+            let mut capabilities = vec![WORKSPACE_READ, WORKSPACE_SEARCH];
+            if writable {
+                capabilities.push(WORKSPACE_WRITE);
+            }
+            let mode = if writable { "write" } else { "read" };
             grants.push(json!({
-                "id": format!("{}-read", registration.id),
+                "id": format!("{}-{mode}", registration.id),
                 "node_id": registration.id,
                 "resource_id": resource_id,
-                "capabilities": [WORKSPACE_READ, WORKSPACE_SEARCH],
+                "capabilities": capabilities,
             }));
         }
         Ok(config)
@@ -330,6 +650,116 @@ impl ChangeIntent {
     }
 }
 
+struct WorkspaceRegistration<'a> {
+    root: String,
+    name: String,
+    resource: String,
+    workspace: String,
+    native: Option<&'a NativeShare>,
+}
+
+impl<'a> WorkspaceRegistration<'a> {
+    fn new(name: &str, path: &str, native: Option<&'a NativeShare>) -> Result<Self, String> {
+        let name = validate_name(name)?.to_owned();
+        let root = RootPath::parse(path.trim()).map_err(|error| error.message)?;
+        if root.platform != crate::path::RootPlatform::Posix || root.path == "/" {
+            return Err("Choose an absolute POSIX project directory.".into());
+        }
+        let (resource, workspace) = if let Some(share) = native {
+            NodeId::parse(share.node_id.as_str()).map_err(|error| error.message)?;
+            ResourceId::parse(share.root_id.as_str()).map_err(|error| error.message)?;
+            if share.node_id.as_str() == "home" || share.filesystem_id.is_empty() {
+                return Err("Select the advertised share from a paired node.".into());
+            }
+            let identity = format!("{}\0{}", share.node_id, share.root_id);
+            (share.root_id.to_string(), id_for("workspace", &identity))
+        } else {
+            (
+                id_for("storage", &root.path),
+                id_for("workspace", &root.path),
+            )
+        };
+        Ok(Self {
+            root: root.path,
+            name,
+            resource,
+            workspace,
+            native,
+        })
+    }
+
+    fn apply(
+        self,
+        mut config: Map<String, Value>,
+        write: bool,
+    ) -> Result<Map<String, Value>, String> {
+        let mut root = json!({
+            "resource_id": self.resource,
+            "name": self.name,
+            "path": self.root,
+            "read_only": !write,
+        });
+        let (node, grant) = if let Some(share) = self.native {
+            let mut roots: Vec<crate::registered::NativeRootRegistration> =
+                crate::registered::config_list(&config, "native_roots")?;
+            if roots.iter().any(|existing| {
+                existing.root.resource_id.as_ref() == Some(&share.root_id)
+                    || (existing.node_id == share.node_id && existing.root.path == self.root)
+            }) {
+                return Err("This paired workspace already has a resource registration.".into());
+            }
+            root["filesystem_id"] = json!(share.filesystem_id);
+            let root = serde_json::from_value(root)
+                .map_err(|_| "Invalid paired workspace registration.")?;
+            roots.push(crate::registered::NativeRootRegistration {
+                node_id: share.node_id.clone(),
+                root,
+            });
+            config.insert("native_roots".into(), json!(roots));
+            (
+                share.node_id.as_str(),
+                id_for("workspace-grant", &self.resource),
+            )
+        } else {
+            let mut roots: Vec<Value> = crate::registered::config_list(&config, "home_roots")?;
+            if roots.iter().any(|existing| {
+                existing["path"] == self.root || existing["resource_id"] == self.resource
+            }) {
+                return Err("This Home directory already has a resource registration.".into());
+            }
+            roots.push(root);
+            config.insert("home_roots".into(), json!(roots));
+            ("home", format!("{}-owner", self.resource))
+        };
+        let mut grants: Vec<Value> = crate::registered::config_list(&config, "grants")?;
+        let mut capabilities = vec![WORKSPACE_READ, WORKSPACE_SEARCH];
+        if write {
+            capabilities.push(WORKSPACE_WRITE);
+        }
+        grants.push(json!({
+            "id": grant,
+            "node_id": node,
+            "resource_id": self.resource,
+            "capabilities": capabilities,
+        }));
+        let mut workspaces: Vec<Value> = crate::registered::config_list(&config, "workspaces")?;
+        workspaces.push(json!({
+            "id": self.workspace,
+            "name": self.name,
+            "bindings": [{
+                "alias": "files",
+                "node_id": node,
+                "resource_id": self.resource,
+                "mode": if write { "read_write" } else { "read_only" },
+                "primary": true,
+            }],
+        }));
+        config.insert("workspaces".into(), json!(workspaces));
+        config.insert("grants".into(), json!(grants));
+        Ok(config)
+    }
+}
+
 impl ChangeRecord {
     pub fn view(&self, can_confirm: bool) -> Result<Value, String> {
         let (state, revision) = match &self.settlement {
@@ -338,6 +768,31 @@ impl ChangeRecord {
             Settlement::Applied { revision, .. } => ("applied", Some(revision)),
             Settlement::RevisionChanged { revision } => ("revision_changed", Some(revision)),
             Settlement::NeedsReconciliation { .. } => ("needs_reconciliation", None),
+            Settlement::WorkspaceMigration { migration } => match migration {
+                WorkspaceMigration::Copying { .. } | WorkspaceMigration::Cutover { .. } => {
+                    ("applying", None)
+                }
+                WorkspaceMigration::Applied { revision, .. } => ("applied", Some(revision)),
+                WorkspaceMigration::Conflict { .. } => ("needs_reconciliation", None),
+            },
+            Settlement::OciService { deployment } => match deployment {
+                OciDeployment::Launching { .. } | OciDeployment::Registering { .. } => {
+                    ("applying", None)
+                }
+                OciDeployment::Ready { revision, .. } => ("applied", Some(revision)),
+                OciDeployment::Failed { .. } => ("needs_reconciliation", None),
+            },
+            Settlement::ModelEndpoint { change } => match change {
+                ModelEndpointChange::Reviewed { .. } => ("model_endpoint_reviewed", None),
+                ModelEndpointChange::Switching { .. } => ("applying", None),
+                ModelEndpointChange::Applied { revision, .. } => ("applied", Some(revision)),
+                ModelEndpointChange::Conflict { .. } => ("needs_reconciliation", None),
+            },
+            Settlement::ServiceEndpoint { change } => match change {
+                ServiceEndpointChange::Switching { .. } => ("applying", None),
+                ServiceEndpointChange::Applied { revision, .. } => ("applied", Some(revision)),
+                ServiceEndpointChange::Conflict { .. } => ("needs_reconciliation", None),
+            },
             Settlement::Colab { allocation } => (
                 match allocation {
                     ColabAllocation::Offered { .. } => "colab_offered",
@@ -369,6 +824,77 @@ impl ChangeRecord {
                     ..
                 } => json!({"spec": spec, "provider_code": provider_code}),
             };
+        }
+        if let Settlement::WorkspaceMigration { migration } = &self.settlement {
+            let (placement, version, reason) = match migration {
+                WorkspaceMigration::Copying {
+                    placement, version, ..
+                }
+                | WorkspaceMigration::Cutover {
+                    placement, version, ..
+                }
+                | WorkspaceMigration::Applied {
+                    placement, version, ..
+                } => (placement, version, None),
+                WorkspaceMigration::Conflict {
+                    placement,
+                    version,
+                    reason,
+                    ..
+                } => (placement, version, Some(reason)),
+            };
+            response["workspace_migration"] = json!({
+                "workspace_id":placement.workspace,
+                "alias":placement.before.alias,
+                "source_resource":placement.source.resource,
+                "target_resource":placement.target.resource,
+                "version":version,
+                "reason":reason,
+            });
+        }
+        if let Settlement::ServiceEndpoint { change } = &self.settlement {
+            let cutover = match change {
+                ServiceEndpointChange::Switching { cutover, .. }
+                | ServiceEndpointChange::Applied { cutover, .. }
+                | ServiceEndpointChange::Conflict { cutover, .. } => cutover,
+            };
+            response["service_endpoint"] = json!({
+                "service_id":cutover.service, "source":cutover.before.endpoint,
+                "target":cutover.after.endpoint, "readiness_endpoint":cutover.after.readiness,
+            });
+        }
+        if let Settlement::ModelEndpoint { change } = &self.settlement {
+            let cutover = match change {
+                ModelEndpointChange::Reviewed { cutover, .. }
+                | ModelEndpointChange::Switching { cutover, .. }
+                | ModelEndpointChange::Applied { cutover, .. }
+                | ModelEndpointChange::Conflict { cutover, .. } => cutover,
+            };
+            response["model_endpoint"] = json!(cutover);
+        }
+        if let Settlement::OciService { deployment } = &self.settlement {
+            let (service, resource_id, reason) = match deployment {
+                OciDeployment::Launching { service, .. } => (service.as_ref(), None, None),
+                OciDeployment::Registering {
+                    service,
+                    resource_id,
+                    ..
+                }
+                | OciDeployment::Ready {
+                    service,
+                    resource_id,
+                    ..
+                } => (Some(service), Some(resource_id), None),
+                OciDeployment::Failed {
+                    service, reason, ..
+                } => (service.as_ref(), None, Some(reason)),
+            };
+            response["oci_service"] = json!({
+                "container_id":service.map(|service| &service.container_id),
+                "endpoint":service.map(OciService::endpoint),
+                "resource_id":resource_id,
+                "reason":reason,
+            });
         }
         Ok(response)
     }

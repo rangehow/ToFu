@@ -18,10 +18,8 @@
 //! - `POST` `/api/v4/timer/{timer_id}/trigger`
 //!
 //! Dynamic fallthroughs to Python:
-//! - `GET /scheduler/tasks/{id}/history` when `execution_count > 0` (reads in-process ring buffer)
 //! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
 //! - `POST /timer/{id}/check` when timer is `active` (runs the readiness check)
-//! - Scheduled task reads whose row carries a project creator grant.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -36,17 +34,15 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use tofu_contracts::scheduler_owner_control::{
+    OwnerControl, OWNER_CONTROL, OWNER_DELETE,
+};
 
+mod creator_view;
 mod manual_trigger;
+mod timer_check;
 
-const PROJECT_WAKE_TYPE: &str = "project_wake";
-const CREATOR_GRANT_KEY: &str = "creatorGrant";
-const OWNER_PAUSE_KEY: &str = "ownerPaused";
-const GRANT_VERSION: i64 = 1;
-const SERVICE_TASK_TYPES: [&str; 2] = ["router_watchdog_review", "coordinator_commitment_due"];
-const SCHEDULABLE_TASK_TYPES: [&str; 4] = ["command", "python", "prompt", "agent"];
-const ROLE_CREATE_TASK_TYPES: [&str; 4] = [PROJECT_WAKE_TYPE, "prompt", "command", "python"];
-const CREATOR_ROLES: [&str; 3] = ["worker", "coordinator", "router"];
+const TIMER_LIST_PAGE_SIZE: usize = 50;
 const DOW_NAMES: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 enum SchedulerRoute {
@@ -183,12 +179,12 @@ pub(crate) async fn handle(
             )
             .await
         }
-        SchedulerRoute::TaskHistory(task_id) => {
+        SchedulerRoute::TaskHistory(task_id) => Some(
             handle_task_history(
-                routes, method, path, &task_id, headers, principal, request_id,
+                routes, method, path, &task_id, query, headers, principal, request_id,
             )
-            .await
-        }
+            .await,
+        ),
         SchedulerRoute::PollLog(task_id) => Some(
             handle_poll_log(
                 routes, method, path, &task_id, query, headers, principal, request_id,
@@ -223,14 +219,11 @@ pub(crate) async fn handle(
             handle_timer_cancel(routes, method, path, &timer_id, principal, request_id).await,
         ),
         SchedulerRoute::TimerTrigger(timer_id) => Some(
-            handle_timer_trigger(routes, method, path, &timer_id, principal, request_id).await
+            handle_timer_delivery(routes, method, path, &timer_id, false, principal, request_id).await,
         ),
-        SchedulerRoute::TimerCheck(timer_id) => {
-            handle_timer_inactive_or_fallthrough(
-                routes, method, path, &timer_id, principal, request_id,
-            )
-            .await
-        }
+        SchedulerRoute::TimerCheck(timer_id) => Some(
+            handle_timer_delivery(routes, method, path, &timer_id, true, principal, request_id).await,
+        ),
     }
 }
 
@@ -458,84 +451,6 @@ fn wire_task(mut row: Map<String, Value>) -> Map<String, Value> {
     row
 }
 
-fn parse_tools_config_map(row: &Map<String, Value>) -> Map<String, Value> {
-    match row.get("tools_config") {
-        Some(Value::Object(map)) => map.clone(),
-        Some(Value::String(text)) => {
-            serde_json::from_str::<Value>(if text.is_empty() { "{}" } else { text })
-                .ok()
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default()
-        }
-        _ => Map::new(),
-    }
-}
-
-fn has_project_grant(row: &Map<String, Value>) -> bool {
-    let task_type = row.get("task_type").and_then(Value::as_str).unwrap_or("");
-    let grant_val = if task_type == PROJECT_WAKE_TYPE {
-        row.get("command")
-            .and_then(Value::as_str)
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-    } else if ROLE_CREATE_TASK_TYPES.contains(&task_type) {
-        parse_tools_config_map(row).get(CREATOR_GRANT_KEY).cloned()
-    } else {
-        return false;
-    };
-    let Some(grant) = grant_val.as_ref().and_then(Value::as_object) else {
-        return false;
-    };
-    let Some(creator) = grant.get("creator").and_then(Value::as_object) else {
-        return false;
-    };
-    let role = creator.get("role").and_then(Value::as_str).unwrap_or("");
-    if grant.get("version").and_then(Value::as_i64) != Some(GRANT_VERSION)
-        || grant.get("scope").and_then(Value::as_str) != Some("project")
-        || !CREATOR_ROLES.contains(&role)
-    {
-        return false;
-    }
-    let non_empty_str = |key: &str| {
-        grant
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    };
-    if !non_empty_str("projectPath")
-        || !non_empty_str("coordinatorId")
-        || !grant.get("reason").is_some_and(Value::is_string)
-    {
-        return false;
-    }
-    if role == "worker"
-        && !creator
-            .get("assignmentId")
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.is_empty())
-    {
-        return false;
-    }
-    true
-}
-
-fn row_scope(row: &Map<String, Value>) -> &'static str {
-    let task_type = row.get("task_type").and_then(Value::as_str).unwrap_or("");
-    if task_type == PROJECT_WAKE_TYPE {
-        return "project";
-    }
-    if SERVICE_TASK_TYPES.contains(&task_type) {
-        return "service";
-    }
-    if SCHEDULABLE_TASK_TYPES.contains(&task_type) {
-        return if has_project_grant(row) {
-            "project"
-        } else {
-            "owner"
-        };
-    }
-    "system"
-}
-
 fn is_truthy_enabled(row: &Map<String, Value>) -> bool {
     match row.get("enabled") {
         Some(Value::Bool(b)) => *b,
@@ -588,11 +503,7 @@ async fn handle_list_tasks(
             continue;
         };
         let mut row = wire_task(obj.clone());
-        if has_project_grant(&row) {
-            // Project-attributed rows resolve live `creator_state` via
-            // ProjectDispatchRepository / ProjectCoordinationRepository.
-            return None;
-        }
+        creator_view::add_attribution(routes, owner_id, &mut row).await;
         let schedule = row
             .get("schedule")
             .and_then(Value::as_str)
@@ -637,15 +548,13 @@ async fn handle_get_task(
     let mut payload = Map::new();
     payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = match routes.query("scheduler.task.get", payload).await {
+    let mut row = match routes.query("scheduler.task.get", payload).await {
         Ok(Value::Null) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Ok(Value::Object(map)) => wire_task(map),
         Ok(_) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    if has_project_grant(&row) {
-        return None;
-    }
+    creator_view::add_attribution(routes, owner_id, &mut row).await;
     Some(v4_conditional_read_response(
         method,
         headers,
@@ -766,18 +675,6 @@ async fn handle_control_task(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = match routes.query("scheduler.task.get", get_payload).await {
-        Ok(Value::Null) => return v4_not_found(method, "Task not found", path, request_id),
-        Ok(Value::Object(map)) => wire_task(map),
-        Ok(_) => return v4_not_found(method, "Task not found", path, request_id),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
-
-    let scope = row_scope(&row);
-    let task_type = row.get("task_type").and_then(Value::as_str).unwrap_or("");
     let suffix = match random_hex(16) {
         Ok(hex) => hex,
         Err(msg) => {
@@ -786,20 +683,11 @@ async fn handle_control_task(
         }
     };
 
-    let mut updates = Map::new();
-    updates.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    updates.insert("user_id".to_owned(), Value::from(owner_id));
-    updates.insert("enabled".to_owned(), Value::Bool(enable));
-    updates.insert("updated_at".to_owned(), Value::String(local_iso_now()));
-    if scope == "project" && task_type != PROJECT_WAKE_TYPE {
-        let mut config = parse_tools_config_map(&row);
-        if enable {
-            config.remove(OWNER_PAUSE_KEY);
-        } else {
-            config.insert(OWNER_PAUSE_KEY.to_owned(), Value::Bool(true));
-        }
-        updates.insert("tools_config".to_owned(), Value::Object(config));
-    }
+    let updates = Map::from_iter([
+        ("task_id".into(), json!(task_id)),
+        ("user_id".into(), json!(owner_id)),
+        (OWNER_CONTROL.into(), json!(OwnerControl { enabled: enable, updated_at: local_iso_now() })),
+    ]);
 
     match routes
         .command(
@@ -828,15 +716,6 @@ async fn handle_delete_task(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("scheduler.task.get", get_payload).await {
-        Ok(Value::Null) => return v4_not_found(method, "Task not found", path, request_id),
-        Ok(Value::Object(_)) => {}
-        Ok(_) => return v4_not_found(method, "Task not found", path, request_id),
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    }
     let suffix = match random_hex(16) {
         Ok(hex) => hex,
         Err(msg) => {
@@ -847,6 +726,7 @@ async fn handle_delete_task(
     let mut del_payload = Map::new();
     del_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     del_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    del_payload.insert(OWNER_DELETE.to_owned(), Value::Bool(true));
     match routes
         .command(
             "scheduler.task.delete",
@@ -900,7 +780,7 @@ async fn handle_timer_list(
     }
     let mut list_payload = Map::new();
     list_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    list_payload.insert("limit".to_owned(), Value::from(50));
+    list_payload.insert("limit".to_owned(), Value::from(TIMER_LIST_PAGE_SIZE));
     let timers = match routes.query("timer.list", list_payload).await {
         Ok(Value::Array(items)) => items,
         Ok(_) => Vec::new(),
@@ -952,52 +832,58 @@ async fn handle_timer_status(
     v4_conditional_read_response(method, headers, &data, request_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_task_history(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     task_id: &str,
+    query: Option<&str>,
     headers: &HeaderMap,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+) -> Response<BoxBody> {
+    use tofu_contracts::scheduler_run_history::{
+        last_agent_attempt, last_recorded_run, DEFAULT_HISTORY_LIMIT, HISTORY_LIMIT,
+        MAX_HISTORY_LIMIT,
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("scheduler.task.get", get_payload).await {
-        Ok(Value::Null) => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({"history": []}),
-            request_id,
-        )),
-        Ok(Value::Object(obj)) => {
-            let exec_count = obj
-                .get("execution_count")
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            if exec_count == 0 {
-                Some(v4_conditional_read_response(
-                    method,
-                    headers,
-                    &json!({"history": []}),
-                    request_id,
-                ))
-            } else {
-                // Task has executions that may live in Python's in-process ring buffer.
-                None
+    let Some(owner_id) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let limit = query_int_or_default(query, "limit", DEFAULT_HISTORY_LIMIT)
+        .clamp(1, MAX_HISTORY_LIMIT);
+    let payload = Map::from_iter([
+        ("task_id".to_owned(), Value::from(task_id)),
+        ("user_id".to_owned(), Value::from(owner_id)),
+        (HISTORY_LIMIT.to_owned(), Value::from(limit)),
+    ]);
+    match routes.query("scheduler.task.get", payload).await {
+        Ok(projection) => {
+            let mut history = projection
+                .get("history")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(task) = projection.get("task").and_then(Value::as_object) {
+                let present_attempt = last_agent_attempt(task)
+                    .filter(|entry| history.is_empty() || entry["status"] == "running");
+                let current = present_attempt.or_else(|| {
+                    if history.is_empty() {
+                        last_recorded_run(task)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(current) = current {
+                    if history.len() == limit as usize {
+                        history.remove(0);
+                    }
+                    history.push(current);
+                }
             }
+            v4_conditional_read_response(method, headers, &json!({"history": history}), request_id)
         }
-        Ok(_) => Some(v4_conditional_read_response(
-            method,
-            headers,
-            &json!({"history": []}),
-            request_id,
-        )),
-        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
 
@@ -1110,28 +996,25 @@ async fn handle_timer_cancel(
     }
 }
 
-async fn handle_timer_trigger(
+async fn handle_timer_delivery(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     timer_id: &str,
+    only_if_ready: bool,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let Some(principal) = principal else {
         return v4_unauthorized(method, path, request_id);
     };
-    let Some(owner) = require_owner_id(Some(principal)) else {
+    let Some(owner) = require_owner_id(Some(principal)).and_then(|id| u64::try_from(id).ok()) else {
         return v4_unauthorized(method, path, request_id);
     };
     if !principal.has_scope("admin") {
         return v4_forbidden(method, "Admin scope required", path, request_id);
     }
-    let timer_payload = Map::from_iter([
-        ("timer_id".into(), json!(timer_id)),
-        ("user_id".into(), json!(owner)),
-    ]);
-    let timer = match routes.query("timer.get", timer_payload.clone()).await {
+    let timer = match routes.query("timer.get", timer_identity(owner, timer_id)).await {
         Ok(Value::Null) => return v4_not_found(method, "Timer not found", path, request_id),
         Ok(timer) => timer,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -1143,42 +1026,63 @@ async fn handle_timer_trigger(
             &format!("Timer is not active (status={status})"), path, request_id,
         );
     }
-    let conversation = timer["conv_id"].as_str().unwrap_or("");
-    let metadata = match routes.query(
-        "conversation.get", Map::from_iter([
-            ("conv_id".into(), json!(conversation)),
-            ("user_id".into(), json!(owner)),
-            ("derive_messages".into(), json!(false)),
-        ]),
-    ).await {
-        Ok(value) => value.get("metadata").cloned(),
-        Err(error) if error.code == "database_not_found" => None,
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
-    if let Some(refusal) = project_follow_up_refusal(
-        routes, owner, metadata.as_ref(), method, path, request_id,
-    ).await {
-        return refusal;
-    }
-    let config = scheduled_config(
-        routes, &timer["tools_config"], metadata.as_ref().and_then(|value| value.get("settings")),
-    );
-    let mut delivery = json!({"config":config,"now":local_iso_now()});
-    if let Some(revision) = metadata.as_ref().and_then(|value| value["rev"].as_u64()) {
-        delivery["expected_revision"] = json!(revision);
-    }
-    let mut payload = timer_payload;
-    payload.insert("delivery".into(), delivery);
-    let nonce = match random_hex(16) {
-        Ok(nonce) => nonce,
-        Err(_) => return v4_internal_error(method, "Cannot assign timer delivery request", path, request_id),
-    };
-    match routes.command("timer.update", payload, Some(format!("timer.deliver:{nonce}"))).await {
-        Ok(value) => match value["outcome"].as_str() {
-            Some("started") => v4_json_response(
+    let mut observed_count = timer["poll_count"].as_u64();
+    if only_if_ready && timer["last_poll_decision"] != "ready" {
+        let checked = match timer_check::check_literal(routes, owner, timer_id, &timer, false).await {
+            Ok(value) => value,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
+        match checked["outcome"].as_str() {
+            Some("ready") => observed_count = checked["poll_count"].as_u64(),
+            Some("wait") => return v4_json_response(
                 method, StatusCode::OK,
-                &json!({"execution_task_id":value["execution_task_id"]}), request_id,
+                &json!({"ready":false,"decision":"wait","reason":checked["reason"]}), request_id,
             ),
+            Some("missing") => return v4_not_found(method, "Timer not found", path, request_id),
+            Some("inactive") => return v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_inactive",
+                "Timer is not active", path, request_id,
+            ),
+            Some("exhausted") => return v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_exhausted",
+                "Timer has no remaining readiness checks", path, request_id,
+            ),
+            Some("stale_poll") => return v4_problem_with_code(
+                method, StatusCode::CONFLICT, "timer_check_retry",
+                "Another check advanced this timer", path, request_id,
+            ),
+            _ => return timer_readiness_unavailable(method, path, request_id),
+        }
+    }
+    let delivery = deliver_timer(routes, owner, timer_id, &timer, only_if_ready).await;
+    if only_if_ready && delivery.as_ref().is_ok_and(|value| {
+        value["outcome"] == "inactive" && value["status"] == "triggered"
+    }) {
+        if let (Some(count), Some(conversation)) = (observed_count, timer["conv_id"].as_str()) {
+            match timer_check::recover_observed_delivery(routes, owner, timer_id, conversation, count).await {
+                Ok(Some(receipt)) => return v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                Ok(None) => {}
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
+    }
+    match delivery {
+        Ok(value) => match value["outcome"].as_str() {
+            Some("started") => {
+                let mut response = json!({"execution_task_id":value["execution_task_id"]});
+                if only_if_ready {
+                    response["ready"] = json!(true);
+                    response["decision"] = json!("ready");
+                    response["reason"] = value["reason"].clone();
+                    response["delivery"] = json!("started");
+                }
+                v4_json_response(method, StatusCode::OK, &response, request_id)
+            }
+            Some("project_follow_up_suspended") => v4_problem_with_code(
+                method, StatusCode::CONFLICT, "project_follow_up_suspended",
+                "Restore project follow-up before starting scheduled work", path, request_id,
+            ),
+            Some("not_ready") => timer_readiness_unavailable(method, path, request_id),
             Some("missing") => v4_not_found(method, "Timer not found", path, request_id),
             Some("inactive") => v4_problem_with_code(
                 method, StatusCode::CONFLICT, "timer_inactive",
@@ -1196,11 +1100,210 @@ async fn handle_timer_trigger(
             ),
             _ => v4_internal_error(method, "Storage did not confirm timer delivery", path, request_id),
         },
-        Err(error) if matches!(error.code.as_str(), "turn_in_progress" | "turn_lane_advanced" | "database_conflict") => {
+        Err(TimerDeliveryError::Commit(error)) if matches!(
+            error.code.as_str(), "turn_in_progress" | "turn_lane_advanced" | "database_conflict"
+        ) => {
             timer_delivery_retry(method, path, request_id)
         }
-        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        Err(TimerDeliveryError::Identity) => {
+            v4_internal_error(method, "Cannot assign timer delivery request", path, request_id)
+        }
+        Err(TimerDeliveryError::Read(error) | TimerDeliveryError::Commit(error)) => {
+            v4_storage_problem(method, &error, path, request_id, false)
+        }
     }
+}
+
+enum TimerDeliveryError {
+    Read(RouteStorageError),
+    Commit(RouteStorageError),
+    Identity,
+}
+
+fn timer_identity(owner: u64, timer_id: &str) -> Map<String, Value> {
+    Map::from_iter([
+        ("timer_id".into(), json!(timer_id)),
+        ("user_id".into(), json!(owner)),
+    ])
+}
+
+async fn deliver_timer(
+    routes: &NativeRoutes,
+    owner: u64,
+    timer_id: &str,
+    timer: &Value,
+    only_if_ready: bool,
+) -> Result<Value, TimerDeliveryError> {
+    let conversation = timer["conv_id"].as_str().unwrap_or("");
+    let metadata = match routes
+        .query(
+            "conversation.get",
+            Map::from_iter([
+                ("conv_id".into(), json!(conversation)),
+                ("user_id".into(), json!(owner)),
+                ("derive_messages".into(), json!(false)),
+            ]),
+        )
+        .await
+    {
+        Ok(value) => value.get("metadata").cloned(),
+        Err(error) if error.code == "database_not_found" => None,
+        Err(error) => return Err(TimerDeliveryError::Read(error)),
+    };
+    if let Some(project) = metadata.as_ref()
+        .and_then(|metadata| metadata.pointer("/settings/projectPath"))
+        .and_then(Value::as_str)
+        .map(crate::routes::normalize_project_path)
+        .filter(|project| !project.is_empty())
+    {
+        let owner = i64::try_from(owner).map_err(|_| TimerDeliveryError::Identity)?;
+        match crate::project_dispatch_service::admits_new_project_work(routes, owner, &project).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(json!({"outcome":"project_follow_up_suspended"})),
+            Err(crate::project_dispatch_service::DispatchError::Storage(error)) => {
+                return Err(TimerDeliveryError::Read(error));
+            }
+            Err(error) => return Err(TimerDeliveryError::Read(RouteStorageError::new(
+                "project_follow_up_unavailable", error.message(), false, None, None,
+            ))),
+        }
+    }
+    let config = scheduled_config(
+        routes,
+        &timer["tools_config"],
+        metadata.as_ref().and_then(|value| value.get("settings")),
+    );
+    let mut delivery = json!({"config":config,"now":local_iso_now()});
+    if let Some(revision) = metadata.as_ref().and_then(|value| value["rev"].as_u64()) {
+        delivery["expected_revision"] = json!(revision);
+    }
+    if only_if_ready {
+        delivery["only_if_ready"] = json!(true);
+    }
+    let mut payload = timer_identity(owner, timer_id);
+    payload.insert("delivery".into(), delivery);
+    let nonce = random_hex(16).map_err(|_| TimerDeliveryError::Identity)?;
+    routes
+        .command("timer.update", payload, Some(format!("timer.deliver:{nonce}")))
+        .await
+        .map_err(TimerDeliveryError::Commit)
+}
+
+/// Recover ready timers and advance due literal checks for the selected owner.
+/// The returned horizon is derived from durable state for the next wait.
+pub async fn advance_due_timers(
+    routes: &NativeRoutes,
+    owner: u64,
+    is_stopping: impl Fn() -> bool,
+    mut report_error: impl FnMut(&str),
+) -> Result<Option<u64>, RouteStorageError> {
+    let mut next_due = None;
+    let mut note_due = |due: u64| {
+        next_due = Some(next_due.map_or(due, |current: u64| current.min(due)));
+    };
+    let mut payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("recovery_page".into(), json!(true)),
+        ("limit".into(), json!(TIMER_LIST_PAGE_SIZE)),
+    ]);
+    while !is_stopping() {
+        let page = routes.query("timer.list", payload.clone()).await?;
+        let Some(timers) = page.as_array() else {
+            return Err(RouteStorageError::new(
+                "invalid_timer_page", "Storage did not return a timer page", false, None, None,
+            ));
+        };
+        for timer in timers {
+            if is_stopping() {
+                return Ok(next_due);
+            }
+            let now = super::now_millis() as u64;
+            let due = timer["due_at_ms"].as_u64();
+            let saved_ready = timer["last_poll_decision"] == "ready";
+            if !saved_ready {
+                let Some(due) = due else {
+                    continue;
+                };
+                if due > now {
+                    note_due(due);
+                    continue;
+                }
+            }
+            let mut retry = || {
+                if let Some(interval) = timer["interval_ms"].as_u64() {
+                    note_due(now.saturating_add(interval));
+                }
+            };
+            {
+                let Some(id) = timer["id"].as_str() else {
+                    report_error("invalid_timer_page");
+                    continue;
+                };
+                let current = match routes.query("timer.get", timer_identity(owner, id)).await {
+                    Ok(current) => current,
+                    Err(error) => {
+                        report_error(&error.code);
+                        retry();
+                        continue;
+                    }
+                };
+                if current["status"] != "active" {
+                    continue;
+                }
+                if current["last_poll_decision"] != "ready" {
+                    match timer_check::check_literal(routes, owner, id, &current, true).await {
+                        Ok(check) if check["outcome"] == "ready" => {}
+                        Ok(check) => {
+                            if matches!(check["outcome"].as_str(), Some("wait" | "not_due" | "stale_poll")) {
+                                retry();
+                            }
+                            continue;
+                        }
+                        Err(error) => {
+                            report_error(&error.code);
+                            retry();
+                            continue;
+                        }
+                    }
+                }
+                if is_stopping() {
+                    return Ok(next_due);
+                }
+                match deliver_timer(routes, owner, id, &current, true).await {
+                    Ok(value) if matches!(value["outcome"].as_str(),
+                        Some("busy" | "project_follow_up_suspended")) => retry(),
+                    Ok(value) if matches!(
+                        value["outcome"].as_str(),
+                        Some("started" | "inactive" | "not_ready" | "missing")
+                    ) => {},
+                    Ok(_) => {
+                        report_error("timer_delivery_unavailable");
+                        retry();
+                    }
+                    Err(TimerDeliveryError::Read(error) | TimerDeliveryError::Commit(error)) => {
+                        report_error(&error.code);
+                        retry();
+                    }
+                    Err(TimerDeliveryError::Identity) => {
+                        report_error("timer_delivery_identity_unavailable");
+                        retry();
+                    }
+                }
+            }
+        }
+        if timers.len() < TIMER_LIST_PAGE_SIZE {
+            return Ok(next_due);
+        }
+        let last = &timers[TIMER_LIST_PAGE_SIZE - 1];
+        let before = json!({"timer_id":last["id"], "created_at":last["created_at"]});
+        if payload.get("before") == Some(&before) {
+            return Err(RouteStorageError::new(
+                "invalid_timer_page", "Storage timer cursor did not advance", false, None, None,
+            ));
+        }
+        payload.insert("before".into(), before);
+    }
+    Ok(next_due)
 }
 
 async fn project_follow_up_refusal(
@@ -1274,51 +1377,15 @@ fn timer_delivery_retry(method: &Method, path: &str, request_id: &str) -> Respon
     )
 }
 
-async fn handle_timer_inactive_or_fallthrough(
-    routes: &NativeRoutes,
-    method: &Method,
-    path: &str,
-    timer_id: &str,
-    principal: Option<&AuthContext>,
-    request_id: &str,
-) -> Option<Response<BoxBody>> {
-    let Some(ctx) = principal else {
-        return Some(v4_unauthorized(method, path, request_id));
-    };
-    let Some(owner_id) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
-    };
-    if !ctx.has_scope("admin") {
-        return Some(v4_forbidden(
-            method,
-            "Admin scope required",
-            path,
-            request_id,
-        ));
-    }
-    let mut get_payload = Map::new();
-    get_payload.insert("timer_id".to_owned(), Value::String(timer_id.to_owned()));
-    get_payload.insert("user_id".to_owned(), Value::from(owner_id));
-    match routes.query("timer.get", get_payload).await {
-        Ok(Value::Null) => Some(v4_not_found(method, "Timer not found", path, request_id)),
-        Ok(Value::Object(obj)) => {
-            let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
-            if status != "active" {
-                return Some(v4_problem_with_code(
-                    method,
-                    StatusCode::CONFLICT,
-                    "timer_inactive",
-                    &format!("Timer is not active (status={status})"),
-                    path,
-                    request_id,
-                ));
-            }
-            // Active timer — fall through to Python to run readiness check / continuation delivery.
-            None
-        }
-        Ok(_) => Some(v4_not_found(method, "Timer not found", path, request_id)),
-        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
-    }
+fn timer_readiness_unavailable(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "timer_readiness_unavailable",
+        "The timer requires a readiness poll before its continuation can start",
+        path,
+        request_id,
+    )
 }
 
 #[cfg(test)]

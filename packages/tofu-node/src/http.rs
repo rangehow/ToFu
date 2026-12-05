@@ -156,18 +156,22 @@ fn agent_for(url: &str) -> Result<ureq::Agent, HttpError> {
     Ok(agent)
 }
 
-fn finish(result: Result<ureq::Response, ureq::Error>) -> Result<Response, HttpError> {
-    let response = match result {
-        Ok(response) => response,
-        Err(ureq::Error::Status(_, response)) => response,
+fn response(result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response, HttpError> {
+    match result {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => Ok(response),
         Err(ureq::Error::Transport(transport)) => {
             let text = transport.to_string();
             if text.contains("timed out") || text.contains("Timeout") {
-                return Err(HttpError::Timeout);
+                Err(HttpError::Timeout)
+            } else {
+                Err(HttpError::Unreachable(text))
             }
-            return Err(HttpError::Unreachable(text));
         }
-    };
+    }
+}
+
+fn finish(result: Result<ureq::Response, ureq::Error>) -> Result<Response, HttpError> {
+    let response = response(result)?;
     let status = response.status();
     let mut body = Vec::new();
     response.into_reader().read_to_end(&mut body).map_err(|e| {
@@ -196,6 +200,10 @@ pub fn post_json(
         request = request.set(name, value);
     }
     finish(request.send_bytes(&bytes))
+}
+
+pub fn probe_status(url: &str, timeout: Duration) -> Result<u16, HttpError> {
+    response(agent_for(url)?.head(url).timeout(timeout).call()).map(|reply| reply.status())
 }
 
 pub fn get(url: &str, timeout: Duration) -> Result<Response, HttpError> {
@@ -237,5 +245,38 @@ mod tests {
             split_host("https://[::1]:9/x"),
             ("https".into(), "::1".into(), Some(9))
         );
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn get_workspace_stream(url: &str, credential: &str) -> Result<ureq::Response, String> {
+    let response = agent_for(url).map_err(|_| "The paired Home route is unavailable.")?
+        .get(url)
+        .set("X-Bridge-Secret", credential)
+        .call()
+        .map_err(|_| "The paired Home did not open the workspace stream.")?;
+    if response.status() == 200 {
+        Ok(response)
+    } else {
+        Err("The paired Home did not open the workspace stream.".into())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn put_workspace_stream(
+    url: &str,
+    credential: &str,
+    stream: impl std::io::Read,
+) -> Result<(), String> {
+    let response = agent_for(url).map_err(|_| "The paired Home route is unavailable.")?
+        .put(url)
+        .set("X-Bridge-Secret", credential)
+        .set("Content-Type", "application/octet-stream")
+        .send(stream)
+        .map_err(|_| "The paired Home did not accept the workspace stream.")?;
+    if response.status() == 204 {
+        Ok(())
+    } else {
+        Err("The paired Home did not accept the workspace stream.".into())
     }
 }

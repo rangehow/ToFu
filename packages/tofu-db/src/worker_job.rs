@@ -897,7 +897,7 @@ pub(crate) fn claim_next(
     }) else {
         return Ok(None);
     };
-    let mut job = read_job(database, transaction, &selected.task_id)?
+    let job = read_job(database, transaction, &selected.task_id)?
         .ok_or_else(|| invalid_data("worker job claim index target is missing"))?;
     if job.task_kind != selected.task_kind
         || job.priority != selected.priority
@@ -921,6 +921,18 @@ pub(crate) fn claim_next(
         }
         remove_queued_index(database, transaction, &job)?;
     }
+    let job = claim_job(database, transaction, job, worker_id, now_ms, lease_ms)?;
+    encoded_json_bytes(&job.response()).map(Some)
+}
+
+fn claim_job(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    mut job: Job,
+    worker_id: &str,
+    now_ms: u64,
+    lease_ms: u64,
+) -> io::Result<Job> {
     job.status = "running".to_owned();
     job.lease_authority_epoch = database.worker_lease_epoch();
     job.claim_owner = worker_id.to_owned();
@@ -939,7 +951,51 @@ pub(crate) fn claim_next(
     job.updated_at_ms = now_ms;
     put_job(database, transaction, &job)?;
     put_lease_index(database, transaction, &job)?;
-    encoded_json_bytes(&job.response()).map(Some)
+    Ok(job)
+}
+
+pub(crate) fn start_literal_timer_check(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    request: &tofu_contracts::timer_management::LiteralCheck,
+    now_ms: u64,
+) -> io::Result<tofu_contracts::timer_management::EvaluationAdmission> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND,
+        EVALUATION_WORKER_LEASE_MS,
+    };
+    let owner = transaction.owner_user_id();
+    let task_id = evaluation_job_id(owner, timer, request.poll_count);
+    let payload = json!({"timerId":timer,"pollCount":request.poll_count});
+    let digest = crate::semantic_executor::worker_job_request_digest("", EVALUATION_JOB_KIND, &payload)
+        .map_err(|_| invalid_input("Invalid timer evaluation Worker request"))?;
+    let receipt = enqueue(database, transaction, EnqueueRequest {
+        task_id: task_id.clone(), user_id: owner, tenant_id: String::new(),
+        task_kind: EVALUATION_JOB_KIND.to_owned(), payload, idempotency_key: task_id.clone(),
+        request_digest: digest, priority: 100, available_at_ms: now_ms, now_ms,
+    })?;
+    if serde_json::from_slice::<Value>(&receipt)?["created"] != true {
+        return Err(crate::semantic_executor::conflict_fence("Timer evaluation Worker already exists"));
+    }
+    let job = read_job(database, transaction, &task_id)?
+        .ok_or_else(|| invalid_data("Timer evaluation Worker disappeared"))?;
+    remove_queued_index(database, transaction, &job)?;
+    let now = database.worker_lease_now_ms()?;
+    let job = claim_job(
+        database, transaction, job, &request.worker_id, now, EVALUATION_WORKER_LEASE_MS,
+    )?;
+    let admission = EvaluationAdmission {
+        poll_count: request.poll_count,
+        worker_claim: EvaluationClaim {
+            worker_id: request.worker_id.clone(),
+            fencing_token: job.fencing_token,
+        },
+    };
+    if !admit_timer_evaluation(database, transaction, timer, &admission)? {
+        return Err(crate::semantic_executor::conflict_fence("Timer evaluation was already admitted"));
+    }
+    Ok(admission)
 }
 
 /// Read-only answer to: when can `claim_next` claim one of these kinds?
@@ -1197,6 +1253,158 @@ pub(crate) fn require_conversation_publication_claim(
     Ok(())
 }
 
+fn timer_evaluation_job(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> io::Result<Job> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+
+    let refused = || crate::semantic_executor::conflict_fence("Worker claim cannot evaluate this timer");
+    let owner = transaction.owner_user_id();
+    let id = evaluation_job_id(owner, timer, admission.poll_count);
+    let job = read_job(database, transaction, &id)?.ok_or_else(refused)?;
+    if job.user_id != owner
+        || job.task_kind != EVALUATION_JOB_KIND
+        || job.payload["timerId"] != timer
+        || job.payload["pollCount"] != admission.poll_count
+        || job.cancel_requested_at_ms > 0
+        || !live_claim_matches(
+            database,
+            &job,
+            &admission.worker_claim.worker_id,
+            admission.worker_claim.fencing_token,
+            database.worker_lease_now_ms()?,
+        )
+    {
+        return Err(refused());
+    }
+    Ok(job)
+}
+
+pub(crate) fn admit_timer_evaluation(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> io::Result<bool> {
+    let mut job = timer_evaluation_job(database, transaction, timer, admission)?;
+    if job.replay_cursor != 0 {
+        return Ok(false);
+    }
+    job.replay_cursor = admission.worker_claim.fencing_token;
+    put_job(database, transaction, &job)?;
+    Ok(true)
+}
+
+pub(crate) fn settle_timer_evaluation(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    result_ref: &str,
+    now_ms: u64,
+) -> io::Result<()> {
+    let job = timer_evaluation_job(database, transaction, timer, admission)?;
+    let claim = &admission.worker_claim;
+    if job.replay_cursor != claim.fencing_token {
+        return Err(crate::semantic_executor::conflict_fence("Worker did not admit this timer evaluation"));
+    }
+    let response = complete_job(database, transaction, CompleteRequest {
+        task_id: &job.task_id,
+        worker_id: &claim.worker_id,
+        fence: claim.fencing_token,
+        now_ms,
+        terminal_status: "succeeded",
+        result_ref,
+        replay_cursor: job.replay_cursor,
+        error: json!({}),
+    })?;
+    if serde_json::from_slice::<Value>(&response)?["ok"] != true {
+        return Err(crate::semantic_executor::conflict_fence("Timer evaluation Worker lost its fence"));
+    }
+    Ok(())
+}
+
+pub(crate) fn timer_evaluation_admitted(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    count: i64,
+) -> io::Result<bool> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+    let owner = transaction.owner_user_id();
+    let id = evaluation_job_id(owner, timer, count);
+    Ok(read_job(database, transaction, &id)?.is_some_and(|job| {
+        job.user_id == owner && job.task_kind == EVALUATION_JOB_KIND && job.replay_cursor != 0
+    }))
+}
+
+pub(crate) fn request_timer_evaluation_cancel(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    count: i64,
+    now_ms: u64,
+) -> io::Result<()> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, evaluation_job_identity, EVALUATION_CANCEL_REASON, EVALUATION_JOB_KIND,
+    };
+    let owner = transaction.owner_user_id();
+    let task = evaluation_job_id(owner, timer, count);
+    if read_job(database, transaction, &task)?.is_some_and(|job| {
+        job.user_id == owner && job.task_kind == EVALUATION_JOB_KIND
+            && evaluation_job_identity(owner, &task, &job.payload) == Some((timer, count))
+    }) {
+        request_cancel(database, transaction, &task, owner, now_ms, EVALUATION_CANCEL_REASON)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn require_research_harvest_claim(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task: &str,
+    proof: &PublicationClaim,
+) -> io::Result<()> {
+    use tofu_contracts::research_discovery_birth as birth;
+
+    let owner = transaction.owner_user_id();
+    require_research_claim(database, transaction, task, &birth::job_id(owner, task), birth::HARVEST_JOB, proof, false)
+}
+
+pub(crate) fn require_research_claim(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    task: &str,
+    job_id: &str,
+    kind: &str,
+    proof: &PublicationClaim,
+    settling: bool,
+) -> io::Result<()> {
+    let refused = || {
+        crate::semantic_executor::conflict_fence("Worker claim cannot publish this Research stage")
+    };
+    let owner = transaction.owner_user_id();
+    let job = read_job(database, transaction, job_id)?.ok_or_else(refused)?;
+    if job.user_id != owner
+        || job.task_kind != kind
+        || job.payload["researchTaskId"] != task
+        || (!settling && job.cancel_requested_at_ms > 0)
+        || !live_claim_matches(
+            database,
+            &job,
+            &proof.worker_id,
+            proof.fencing_token,
+            database.worker_lease_now_ms()?,
+        )
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RolePublication {
     Progress,
@@ -1223,9 +1431,7 @@ pub(crate) fn require_orchestration_role_claim(
     let job = read_job(database, tx, task_id)?.ok_or_else(refused)?;
     if job.user_id != tx.owner_user_id()
         || !job.tenant_id.is_empty()
-        || job.task_kind != text_role::TASK_KIND
-        || job.payload["contract"] != text_role::CONTRACT
-        || job.payload["runId"] != run_id
+        || !text_role::matches_job(task_id, &job.task_kind, &job.payload)
         || !live_claim_matches(
             database,
             &job,
@@ -1283,6 +1489,11 @@ pub(crate) fn heartbeat(
     ) {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     }
+    if job.task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && request.replay_cursor > job.replay_cursor
+    {
+        return Err(invalid_input("Timer evaluation cursor requires timer admission"));
+    }
     database.entity_delete(transaction, lease_key(transaction, &job)?)?;
     let deadline = authority_now
         .checked_add(request.lease_ms)
@@ -1315,6 +1526,11 @@ pub(crate) fn defer(
     let Some(mut job) = read_job(database, transaction, request.task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     };
+    if job.task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && request.replay_cursor > job.replay_cursor
+    {
+        return Err(invalid_input("Timer evaluation cursor requires timer admission"));
+    }
     if request.observed_cancel_sequence > job.cancel_sequence {
         return Err(invalid_input(
             "worker cannot acknowledge a future cancellation",
@@ -1451,10 +1667,12 @@ pub(crate) fn request_cancel(
     if job.user_id != user_id {
         return Ok(None);
     }
-    let orchestration_role = job.task_kind == crate::orchestration::text_role::TASK_KIND
-        && job.payload["contract"] == crate::orchestration::text_role::CONTRACT
-        && crate::orchestration::text_role::run_id(task_id) == job.payload["runId"].as_str();
-    let terminal_role_status = if orchestration_role {
+    let orchestration_role = crate::orchestration::text_role::matches_job(
+        task_id, &job.task_kind, &job.payload,
+    );
+    let terminal_role_status = if orchestration_role
+        && tofu_contracts::orchestration_role_chain::task_identity(task_id).is_none()
+    {
         crate::task_result::orchestration_role_metadata(database, transaction, task_id, user_id)?
             .map(|(status, _)| status)
             .filter(|status| matches!(status.as_str(), "done" | "error" | "aborted"))
@@ -1565,6 +1783,43 @@ pub(crate) struct CompleteRequest<'a> {
 }
 
 pub(crate) fn complete(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: CompleteRequest<'_>,
+) -> io::Result<Vec<u8>> {
+    if request.task_id.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX) {
+        return Err(invalid_input("orchestration role chain jobs finish with graph settlement"));
+    }
+    if request.task_id.starts_with(tofu_contracts::timer_management::EVALUATION_JOB_PREFIX) {
+        use tofu_contracts::timer_management::{evaluation_job_identity, EVALUATION_JOB_KIND};
+
+        if request.terminal_status != "cancelled" || !request.result_ref.is_empty()
+            || request.error != json!({})
+        {
+            return Err(invalid_input("Timer evaluation jobs finish with their poll ledger"));
+        }
+        let owner = transaction.owner_user_id();
+        let stale = || Ok(br#"{"ok":false,"error":"stale_fence_or_cancelled"}"#.to_vec());
+        let Some(job) = read_job(database, transaction, request.task_id)? else {
+            return stale();
+        };
+        let Some((timer, count)) = evaluation_job_identity(owner, request.task_id, &job.payload) else {
+            return stale();
+        };
+        if job.user_id != owner || job.task_kind != EVALUATION_JOB_KIND
+            || job.cancel_requested_at_ms == 0 || request.replay_cursor > job.replay_cursor
+            || !crate::timer::cancelled_evaluation_frontier(database, transaction, timer, count)?
+        {
+            return stale();
+        }
+        // Keep the worker's current fence until it acknowledges cancellation.
+        // complete_job rechecks that fence, removes the lease and keeps the poll cursor.
+        return complete_job(database, transaction, request);
+    }
+    complete_job(database, transaction, request)
+}
+
+pub(crate) fn complete_job(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     request: CompleteRequest<'_>,

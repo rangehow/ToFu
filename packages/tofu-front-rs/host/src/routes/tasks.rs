@@ -13,10 +13,9 @@
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/requests/{round_num}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/raw-archives/{archive_id}/{part}`
 //!
-//! When `?view=current` (default) hits an actively running worker job in
-//! `worker_job.active.list`, or when `/trace` has live events without a settled
-//! attempt summary, or when `/requests/{round_num}` hits a huge truncated event
-//! stream or complex toolsRef delta, the handler falls through cleanly to Python.
+//! Current task detail reads the committed projection of an owned native
+//! conversation Attempt. Live trace and complex request replay have separate
+//! admission paths.
 //!
 //! Intentionally kept proxied to Python:
 //! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
@@ -24,6 +23,8 @@
 //! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/proof`
 //! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
+
+mod current_attempt;
 
 use crate::auth::AuthContext;
 use crate::routes::http_client::sse_channel_response;
@@ -1618,6 +1619,28 @@ async fn handle_get_task(
         return Some(v4_unauthorized(method, path, request_id));
     };
 
+    if !durable_only {
+        if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+            match current_attempt::read(routes, owner, task_id, attempt).await {
+                Ok(current_attempt::Read::Current(snapshot)) => {
+                    return Some(v4_conditional_read_response(
+                        method,
+                        headers,
+                        &snapshot.public_task_json(),
+                        request_id,
+                    ));
+                }
+                Ok(current_attempt::Read::Missing) => {
+                    return Some(v4_not_found(method, "Task not found", path, request_id));
+                }
+                Ok(current_attempt::Read::Fallback) => {}
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            }
+        }
+    }
+
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
         return None;
     }
@@ -1865,11 +1888,31 @@ async fn handle_task_events(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+    let requested_cursor = safe_replay_cursor(query);
+    if !durable_only {
+        if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+            match current_attempt::read(routes, owner, task_id, attempt).await {
+                Ok(current_attempt::Read::Current(snapshot)) => {
+                    return read_task_event_page(
+                        routes, method, path, headers, request_id, requested_cursor, snapshot,
+                    )
+                    .await;
+                }
+                Ok(current_attempt::Read::Missing) => {
+                    return Some(v4_not_found(method, "Task not found", path, request_id));
+                }
+                Ok(current_attempt::Read::Fallback) => {}
+                Err(error) => {
+                    return Some(v4_storage_problem(method, &error, path, request_id, false));
+                }
+            }
+        }
+    }
+
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
         return None;
     }
 
-    let requested_cursor = safe_replay_cursor(query);
     let owned = match owned_task_replay_record(routes, task_id, owner, false, false).await {
         Ok(res) => res,
         Err(_) => {
@@ -1920,6 +1963,22 @@ async fn handle_task_events(
         }
     }
 
+    read_task_event_page(
+        routes, method, path, headers, request_id, requested_cursor, snapshot,
+    )
+    .await
+}
+
+async fn read_task_event_page(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+    requested_cursor: i64,
+    snapshot: DurableSnapshot,
+) -> Option<Response<BoxBody>> {
+    let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
     let boundary = snapshot.next_cursor;
     let effective = requested_cursor.min(boundary).max(base_cursor);
@@ -2029,6 +2088,8 @@ async fn handle_task_events(
     {
         let retired_conv =
             snapshot.status == RECOVERY_RETIRED_STATUS && !snapshot.conv_id.is_empty();
+        let owner = snapshot.user_id;
+        let bounds = (snapshot.retained_count, base_cursor, boundary);
         let full_owned =
             match owned_task_replay_record(routes, task_id, owner, true, retired_conv).await {
                 Ok(Some(res)) => res,
@@ -3998,21 +4059,39 @@ pub(super) async fn handle_task_stream(
         return Some(v4_unauthorized(method, path, request_id));
     };
     let requested_cursor = safe_replay_cursor(query);
-    let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
-        Ok(res) => res,
-        Err(_) => {
-            return Some(v4_problem(
-                method,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal_error",
-                "Internal server error",
-                "Internal server error",
-                path,
-                request_id,
-            ));
+    let mut current_owned_attempt = false;
+    if let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) {
+        match current_attempt::read(routes, owner, task_id, attempt).await {
+            Ok(current_attempt::Read::Current(_)) => current_owned_attempt = true,
+            Ok(current_attempt::Read::Missing) => {
+                return Some(v4_not_found(method, "Task not found", path, request_id));
+            }
+            Ok(current_attempt::Read::Fallback) => {}
+            Err(error) => {
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
+            }
         }
+    }
+    let (owned, is_active) = if current_owned_attempt {
+        (None, true)
+    } else {
+        let owned = match owned_task_replay_record(routes, task_id, owner, true, true).await {
+            Ok(res) => res,
+            Err(_) => {
+                return Some(v4_problem(
+                    method,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "internal_error",
+                    "Internal server error",
+                    "Internal server error",
+                    path,
+                    request_id,
+                ));
+            }
+        };
+        let is_active = has_active_worker_for_task(routes, owner, task_id).await;
+        (owned, is_active)
     };
-    let is_active = has_active_worker_for_task(routes, owner, task_id).await;
     if owned.is_none() && !is_active {
         return Some(v4_not_found(method, "Task not found", path, request_id));
     }

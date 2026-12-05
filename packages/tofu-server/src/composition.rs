@@ -57,7 +57,7 @@ pub struct Composition {
     pub storage_owner_id: Option<u64>,
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
-    pub(crate) dispatch_routes: Arc<NativeRoutes>,
+    pub(crate) native_routes: Arc<NativeRoutes>,
     _storage: OpenedStorage,
 }
 
@@ -186,9 +186,12 @@ pub fn compose_with_resident(
         config.data_dir.clone(), Arc::clone(&push_hub), Arc::clone(&model_factory), storage.client.clone(),
     ));
     let routes = routes.with_data_dir(config.data_dir.clone()).with_browser_bridge(browser).with_motion_subtitle_tasks(motion);
-    let routes = routes.with_colab_transport(Arc::new(crate::colab_network::ColabNetwork::new(
+    let resource_network = Arc::new(crate::resource_network::ResourceNetwork::new(
         config.data_dir.join("config"),
-    )));
+    ));
+    let routes = routes.with_colab_transport(resource_network.clone())
+        .with_resource_endpoint_probe(resource_network)
+        .with_resource_oci_runtime(Arc::new(crate::oci_runtime::DockerRuntime::default()));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
         let router_roots = config.data_dir.join("router");
         let router_routes = Arc::downgrade(&routes);
@@ -293,12 +296,23 @@ pub fn compose_with_resident(
         storage_owner_id: config.storage.as_ref().map(|storage| storage.owner_id),
         conversation_sse: storage.client.is_some(),
         log_file: None,
-        dispatch_routes: routes,
+        native_routes: routes,
         _storage: storage,
     })
 }
 
 impl Composition {
+    pub(crate) async fn run_timer_schedule(
+        &self,
+        logger: &crate::logging::Logger,
+        stop: Arc<crate::timer_schedule::Stop>,
+    ) {
+        let (Some(owner), Some(storage)) = (self.storage_owner_id, &self._storage.client) else {
+            return;
+        };
+        crate::timer_schedule::run(&self.native_routes, owner, storage, stop, logger).await;
+    }
+
     pub(crate) fn integration_storage(&self) -> Option<Arc<StorageV2Client>> {
         self._storage.client.clone()
     }

@@ -647,7 +647,16 @@ impl ApiStoragePort for Wave4MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
-                let removed = self.knowledge_docs.lock().unwrap().remove(&(owner, doc_id));
+                let key = (owner, doc_id);
+                let mut documents = self.knowledge_docs.lock().unwrap();
+                if let (Some(expected), Some(document)) =
+                    (payload.get("expected_scope"), documents.get(&key))
+                {
+                    if document["scope"] != *expected {
+                        return Ok(json!({"deleted":false,"scope_mismatch":true}));
+                    }
+                }
+                let removed = documents.remove(&key);
                 match removed {
                     Some(doc) => Ok(json!({"deleted": true, "document": doc})),
                     None => Ok(json!({"deleted": false, "document": Value::Null})),
@@ -1634,7 +1643,7 @@ async fn slides_motion_media_and_videos_serve_conditional_and_range_natively() {
             "document_id": "att_1",
             "id": "att_1",
             "owner_user_id": 1,
-            "scope": "chat",
+            "scope": "attachment",
             "filename": "clip.txt",
             "source": "att_1.bin",
             "stored_name": "att_1.bin",
@@ -1671,6 +1680,9 @@ async fn slides_motion_media_and_videos_serve_conditional_and_range_natively() {
     )
     .await;
     assert_eq!(m_del.status, 200);
+    assert_eq!(m_del.json()["data"]["deleted"], true);
+    assert_eq!(m_del.json()["data"]["attachmentId"], "att_1");
+    assert!(!media_file.exists());
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

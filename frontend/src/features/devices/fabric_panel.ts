@@ -109,8 +109,8 @@ function renderNodeDetail(
   head.append(actions);
   panel.append(head);
 
+  const hw = el('div', 'devices-fabric__hw');
   if (node.compute) {
-    const hw = el('div', 'devices-fabric__hw');
     if (node.compute.cpu_cores !== undefined) {
       hw.append(metricCard(t('devicesPage.fabric.cpu'), `${node.compute.cpu_cores}`));
     }
@@ -125,8 +125,14 @@ function renderNodeDetail(
       }).join(', ');
       hw.append(metricCard(t('devicesPage.fabric.gpu'), text));
     }
-    if (hw.childElementCount) panel.append(hw);
   }
+  if (node.storage) {
+    const format = new Intl.NumberFormat();
+    hw.append(metricCard(t('devicesPage.fabric.storageAvailable', {
+      total: format.format(node.storage.disk_total_gib),
+    }), `${format.format(node.storage.disk_free_gib)} GiB`));
+  }
+  if (hw.childElementCount) panel.append(hw);
 
   const runtimes = node.runtimes || [];
   if (runtimes.length) {
@@ -385,8 +391,13 @@ function renderSshForm(
   const advanced = el('details');
   advanced.append(createDisclosureSummary(document, t('devicesPage.resources.connections')));
   const options = el('div', 'devices-fabric__ssh-grid');
+  const writeAccess = document.createElement('input');
+  writeAccess.type = 'checkbox';
+  const writeLabel = el('label', 'ui-row');
+  writeLabel.append(writeAccess, document.createTextNode(t('devicesPage.change.readWrite')));
   options.append(portField.el, knownHostsField.el, rootField.el);
   advanced.append(options);
+  if (fabric.change_drafts && review) advanced.append(writeLabel);
   form.append(grid, advanced);
 
   const actions = el('div', 'ui-row ui-row--wrap');
@@ -432,6 +443,7 @@ function renderSshForm(
           operation: 'register_ssh', host, user, port, host_key_sha256: hostKey,
           known_hosts: knownHosts === '~/.ssh/known_hosts' ? undefined : knownHosts,
           workspace_root: rootPath || undefined,
+          workspace_write: writeAccess.checked || undefined,
         });
         state.sshFormOpen = false;
         rerender();

@@ -809,6 +809,25 @@ fn knowledge_document_patch(session: &Session<'_>, payload: &Payload) -> OpResul
         return Err(protocol_error("Knowledge document update is empty"));
     }
     session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
+    if payload.contains_key("expected_scope") || payload.contains_key("expected_sha256") {
+        let expected_scope = required_text(payload, "expected_scope", 32)?;
+        let digest = required_text(payload, "expected_sha256", 64)?.to_ascii_lowercase();
+        if !DOCUMENT_SCOPES.contains(&expected_scope.as_str()) || !is_sha256(&digest)
+            || normalized.len() != 1 || normalized[0].0 != "scope"
+        {
+            return Err(protocol_error("Invalid knowledge sharing precondition"));
+        }
+        let Some(current) = document_metadata_by_id(session, user_id, &document_id)? else {
+            return Ok(Value::Null);
+        };
+        let target = &normalized[0].1;
+        if current["sha256"] != digest || (current["scope"] != expected_scope && current["scope"] != target.as_str()) {
+            return Err(StorageError::new("database_conflict", "Knowledge document changed before sharing").into());
+        }
+        if current["scope"] == target.as_str() {
+            return Ok(Value::Object(current));
+        }
+    }
     let assignments = normalized.iter().map(|(field, _)| format!("{field}=?")).collect::<Vec<_>>().join(",");
     let mut values: Vec<SqlValue> = normalized.iter().map(|(_, value)| SqlValue::from(value)).collect();
     values.extend([SqlValue::Real(now_seconds()), SqlValue::Integer(user_id), SqlValue::from(&document_id)]);
@@ -903,21 +922,38 @@ pub(crate) fn knowledge_document_create(session: &Session<'_>, payload: &Payload
 
 fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
-    let document = validated_document(payload)?;
+    let mut document = validated_document(payload)?;
     let document_id = document.id.as_str();
     session.lock_key("knowledge.document", &format!("{user_id}:{document_id}"));
     let current = session.fetch_one(
-        "SELECT id FROM storage_knowledge_documents WHERE user_id=? AND id=?",
+        "SELECT * FROM storage_knowledge_documents WHERE user_id=? AND id=?",
         &params![user_id, document_id],
     )?;
-    if current.is_none() {
-        return Ok(Value::Null);
-    }
+    let Some(current) = current else { return Ok(Value::Null) };
     let old_assets = session.fetch_all(
         "SELECT stored_name FROM storage_knowledge_assets \
          WHERE user_id=? AND document_id=? ORDER BY ordinal",
         &params![user_id, document_id],
     )?;
+    if let Some(expected) = payload.get("expected_updated_at") {
+        let expected = expected.as_f64().filter(|value| value.is_finite() && *value >= 0.0)
+            .ok_or_else(|| protocol_error("Invalid knowledge document reindex condition"))?;
+        if col_float(&current, "updated_at")? != expected
+            || col_str(&current, "sha256")? != document.sha256
+            || col_str(&current, "stored_name")? != document.stored_name
+            || col_str_or(&current, "scope", "library") != document.scope
+            || col_float(&current, "created_at")? != document.created_at
+            || col_str(&current, "name")? != document.name
+            || i128::from(current.int("size_bytes")?) != document.size_bytes
+            || col_str_or(&current, "media_metadata_json", "{}") != document.media_metadata_json
+            || !old_assets.is_empty() || !document.assets.is_empty()
+        {
+            return Err(StorageError::new(
+                "database_conflict", "Knowledge document changed before reindex",
+            ).into());
+        }
+        document.updated_at = now_seconds().max(expected.next_up());
+    }
     session.execute(
         "DELETE FROM storage_knowledge_chunk_assets WHERE user_id=? AND document_id=?",
         &params![user_id, document_id],
@@ -961,6 +997,41 @@ fn knowledge_document_replace(session: &Session<'_>, payload: &Payload) -> OpRes
     Ok(Value::Object(result))
 }
 
+/// Resolve and retain attended document input in the owning Turn transaction.
+pub(super) fn retain_turn_documents(
+    session: &Session<'_>,
+    user_id: i64,
+    attachments: &Value,
+) -> OpResult<Vec<Value>> {
+    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
+
+    let ids = submitted_document_ids(attachments).map_err(protocol_error)?;
+    let mut lock_order = ids.clone();
+    lock_order.sort_unstable();
+    for id in lock_order {
+        session.lock_key("knowledge.document", &format!("{user_id}:{id}"));
+    }
+    let unavailable = || Failure::from(StorageError::new(
+        "database_conflict", "A submitted document attachment is unavailable",
+    ));
+    ids.into_iter().map(|id| {
+        let metadata = Value::Object(document_metadata_by_id(session, user_id, id)?
+            .ok_or_else(unavailable)?);
+        let projection = document_projection(id, &metadata).ok_or_else(unavailable)?;
+                let retained_scope = match metadata["scope"].as_str() {
+            Some("draft") => Some("attachment"),
+            Some("library") => Some("shared"),
+            _ => None,
+        };
+        if let Some(retained_scope) = retained_scope {
+            knowledge_document_patch(session, &into_map(json!({
+                "user_id":user_id, "document_id":id, "updates":{"scope":retained_scope},
+            })))?;
+        }
+        Ok(projection)
+    }).collect()
+}
+
 fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = owner_id(payload)?;
     let document_id = required_text(payload, "document_id", 128)?;
@@ -968,6 +1039,26 @@ fn knowledge_document_delete(session: &Session<'_>, payload: &Payload) -> OpResu
     let Some(mut document) = document_metadata_by_id(session, user_id, &document_id)? else {
         return Ok(json!({"deleted": false, "document": null}));
     };
+    if let Some(scope) = payload.get("expected_scope") {
+        let scope = scope.as_str().filter(|scope| DOCUMENT_SCOPES.contains(scope))
+            .ok_or_else(|| protocol_error("Invalid knowledge document delete condition"))?;
+        if document["scope"] != scope {
+            return Ok(json!({"deleted": false, "scope_mismatch": true}));
+        }
+    }
+    if payload.get("expected_scope").and_then(Value::as_str) == Some("library")
+        && super::turns::has_owned_document_attachment(
+            session, user_id, &document_id, document["sha256"].as_str().unwrap_or_default(),
+        )?
+    {
+        let updated = knowledge_document_patch(session, &into_map(json!({
+            "user_id":user_id,"document_id":document_id,"updates":{"scope":"attachment"},
+        })))?;
+        if updated["scope"] != "attachment" {
+            return internal("Referenced knowledge document disappeared");
+        }
+        return Ok(json!({"deleted":false,"library_membership_removed":true}));
+    }
     // The caller unlinks asset files by stored_name; chunk bodies and enriched
     // asset text are never consumed and would blow the bounded command receipt.
     let asset_names = session.fetch_all(

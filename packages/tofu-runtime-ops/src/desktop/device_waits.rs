@@ -3,6 +3,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::desktop_device_waits::{connection_lookup_keys, lookup_key};
 
 use crate::desktop::bridge::{match_devices_slice, py_casefold, py_single_quote_repr};
 use crate::desktop::schemas::validate_device_wait;
@@ -35,9 +36,7 @@ pub const OP_NAMES: &[&str] = &[
 ];
 
 fn compute_device_key(kind: &str, value: &str) -> String {
-    let input = format!("{kind}:{value}");
-    let hex_str = hex::encode(Sha256::digest(input.as_bytes()));
-    hex_str[..32].to_string()
+    lookup_key(kind, value, |bytes| hex::encode(Sha256::digest(bytes)))
 }
 
 fn format_iso_utc(seconds: f64) -> String {
@@ -143,20 +142,9 @@ pub fn dispatch(op: &str, payload: &Value) -> OpsResult<Value> {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("");
-            let mut keys = Vec::new();
-            let k1 = compute_device_key("id", agent_id);
-            keys.push(k1);
-            let k2 = compute_device_key("sel", &py_casefold(agent_id));
-            if !keys.contains(&k2) {
-                keys.push(k2);
-            }
-            if !name.is_empty() {
-                let k3 = compute_device_key("sel", &py_casefold(name));
-                if !keys.contains(&k3) {
-                    keys.push(k3);
-                }
-            }
-            Ok(json!(keys))
+            Ok(json!(connection_lookup_keys(agent_id, name, |bytes| {
+                hex::encode(Sha256::digest(bytes))
+            })))
         }
         "desktop_waits_wake_command_id" => {
             let owner = payload

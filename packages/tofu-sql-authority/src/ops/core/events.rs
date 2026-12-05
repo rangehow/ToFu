@@ -304,7 +304,13 @@ pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return protocol("Invalid event payload_projection");
     }
     let task_id = required_text_512(payload, "task_id")?;
-    if !may_read_task_stream(session, payload, &task_id)? {
+    if !may_read_attempt_events(
+        session,
+        payload,
+        &task_id,
+        tofu_contracts::conversation_task_read::NATIVE_EVENTS_SCOPE,
+        &["after_sequence", "limit"],
+    )? {
         return Ok(json!([]));
     }
     let after = integer(payload, "after_sequence", Some(-1), Some(-1), None)?;
@@ -387,9 +393,43 @@ pub fn event_latest(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     Ok(json!({"sequence": row.int("sequence")?, "event": event, "created_at_ms": row.int("created_at_ms")?}))
 }
 
+fn may_read_attempt_events(
+    session: &Session<'_>,
+    payload: &Payload,
+    task_id: &str,
+    scope: &str,
+    page_fields: &[&str],
+) -> OpResult<bool> {
+    let Some(marker) = payload.get(scope) else {
+        return may_read_task_stream(session, payload, task_id);
+    };
+    let Some(attempt) = tofu_contracts::conversation_task_read::attempt_id(task_id) else {
+        return protocol("Native event read requires a conversation Attempt task ID");
+    };
+    if marker != true || !payload.keys().all(|key| {
+        let key = key.as_str();
+        key == scope || matches!(key, "task_id" | "user_id") || page_fields.contains(&key)
+    }) {
+        return protocol("Invalid native conversation Attempt event read request");
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    Ok(session.fetch_one(
+        "SELECT 1 FROM storage_generation_attempts a \
+         JOIN storage_conversation_turns t ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
+         WHERE a.attempt_id=? AND a.task_id=? AND t.user_id=?",
+        &params![attempt, task_id, owner],
+    )?.is_some())
+}
+
 pub fn event_bounds(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let task_id = required_text_512(payload, "task_id")?;
-    if !may_read_task_stream(session, payload, &task_id)? {
+    if !may_read_attempt_events(
+        session,
+        payload,
+        &task_id,
+        tofu_contracts::conversation_task_read::NATIVE_BOUNDS_SCOPE,
+        &[],
+    )? {
         return Ok(json!({"retained_count":0,"base_cursor":0,"next_cursor":0}));
     }
     let include_guard = match payload.get("include_read_guard") {

@@ -4,8 +4,27 @@
 //! contract named in its header; edit the contract and regenerate, never the
 //! module. `wire` holds the hand-written serde helpers those modules share.
 
+pub mod continuation_policy;
+pub mod conversation_task_read;
+pub mod desktop_device_waits;
+pub mod desktop_pairing;
+pub mod document_attachments;
 pub mod generated_api_v1;
 pub mod generated_events_v1;
 pub mod live_guidance;
+pub mod orchestration_control_recovery;
+pub mod orchestration_human_gate;
+pub mod orchestration_role_chain;
+pub mod pending_guidance;
 pub mod project_dispatch;
+pub mod research_discovery;
+pub mod research_discovery_birth;
+pub mod research_protocol_draft;
+pub mod direct_model_pricing;
+pub mod research_review_dispatch;
+pub mod research_survey_map;
+pub mod scheduler_owner_control;
+pub mod scheduler_run_history;
+pub mod timer_management;
+pub mod utc;
 pub mod wire;

@@ -87,10 +87,27 @@ impl SessionConnector for SqlConnector {
             reusable: false,
             worker_owner_scope: false,
             turn_event_owner_scope: false,
+            conversation_attempt_bounds: false,
+            conversation_attempt_events: false,
             consultation_dispatch: false,
             manual_compaction: false,
+            desktop_pairing: false,
+            desktop_device_waits: false,
+            desktop_device_wait_registration: false,
+            desktop_device_wait_delivery: false,
+            desktop_connection_observation: false,
+            desktop_confirmation: false,
+            desktop_defaults: false,
+            desktop_replacement: false,
             orchestration_role_admission: false,
             orchestration_role_execution: false,
+            orchestration_role_chain: false,
+            orchestration_first_edge_branch: false,
+            orchestration_checklist_role: false,
+            orchestration_first_edge_checklist: false,
+            orchestration_control_recovery: false,
+            orchestration_human_gate: false,
+            orchestration_human_gate_open: false,
         };
         session.set_timeout(timeout)?;
         let _binding = cancellation
@@ -121,16 +138,43 @@ impl SessionConnector for SqlConnector {
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.conversation_attempt_bounds = self.backend == "sqlite"
+            && health["ownerScopedConversationAttemptBounds"] == 1;
+        session.conversation_attempt_events = self.backend == "sqlite"
+            && health["ownerScopedConversationAttemptEvents"] == 1;
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
+        session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
+        session.desktop_device_waits = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaits"] == 1;
+        session.desktop_device_wait_registration = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitRegistration"] == 1;
+        session.desktop_device_wait_delivery = self.backend == "sqlite" && health["ownerScopedDesktopDeviceWaitDelivery"] == 1;
+        session.desktop_connection_observation = self.backend == "sqlite" && health["ownerScopedDesktopConnectionObservation"] == 1;
+        session.desktop_confirmation = session.desktop_pairing && health["ownerScopedDesktopConfirmation"] == 1;
+        session.desktop_defaults = session.desktop_confirmation && health["ownerScopedDesktopDefaults"] == 1;
+        session.desktop_replacement = session.desktop_confirmation && health["ownerScopedDesktopReplacement"] == 1;
         session.orchestration_role_admission = self.backend == "sqlite"
             && session.worker_owner_scope
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
+        session.orchestration_role_chain = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationRoleChain"] == 1;
+        session.orchestration_first_edge_branch = session.orchestration_role_chain
+            && health["ownerScopedOrchestrationFirstEdgeBranch"] == 1;
+        session.orchestration_checklist_role = session.orchestration_role_chain
+            && health["ownerScopedOrchestrationChecklistRole"] == 1;
+        session.orchestration_first_edge_checklist = session.orchestration_first_edge_branch
+            && session.orchestration_checklist_role
+            && health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1;
+        session.orchestration_control_recovery = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationControlRecovery"] == 1;
+        session.orchestration_human_gate = session.orchestration_role_execution
+            && health["ownerScopedOrchestrationHumanGate"] == 1;
+        session.orchestration_human_gate_open = session.orchestration_human_gate
+            && health["ownerScopedOrchestrationHumanGateOpen"] == 1;
         Ok(Box::new(session))
     }
 }
@@ -142,10 +186,27 @@ struct SqlSession {
     reusable: bool,
     worker_owner_scope: bool,
     turn_event_owner_scope: bool,
+    conversation_attempt_bounds: bool,
+    conversation_attempt_events: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
+    desktop_pairing: bool,
+    desktop_device_waits: bool,
+    desktop_device_wait_registration: bool,
+    desktop_device_wait_delivery: bool,
+    desktop_connection_observation: bool,
+    desktop_confirmation: bool,
+    desktop_defaults: bool,
+    desktop_replacement: bool,
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
+    orchestration_role_chain: bool,
+    orchestration_first_edge_branch: bool,
+    orchestration_checklist_role: bool,
+    orchestration_first_edge_checklist: bool,
+    orchestration_control_recovery: bool,
+    orchestration_human_gate: bool,
+    orchestration_human_gate_open: bool,
 }
 
 fn refusal(code: &str, message: &'static str) -> WireResponse {
@@ -157,6 +218,17 @@ fn refusal(code: &str, message: &'static str) -> WireResponse {
         error_message: Some(message.into()),
         retryable: false,
     }
+}
+
+fn paper_library_read(operation: &str) -> bool {
+    matches!(
+        operation,
+        "paper.library.list"
+            | "paper.library.summaries"
+            | "paper.library.get"
+            | "paper.library.reader"
+            | "paper.library.inputs"
+    )
 }
 
 fn supported_kind(
@@ -195,33 +267,52 @@ fn supported_kind(
         }
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
+        operation if paper_library_read(operation) => Some("query"),
         "system.schema_version"
         | "credential.exists"
         | "credential.validate"
         | "knowledge.document.find_digest"
         | "knowledge.document.metadata"
+        | "knowledge.document.content"
+        | "knowledge.asset.get"
+        | "knowledge.enrichment.activity"
+        | "knowledge.search.candidates"
+        | "knowledge.catalog"
+        | "artifact.get"
+        | "artifact.library"
+        | "artifact.list"
+        | "conversation.activity_dates"
         | "conversation.count"
         | "conversation.get"
         | "conversation.list"
+        | "conversation.search"
         | "compaction_archive.get"
         | "compaction_archive.list"
         | "model_routing.get"
         | "model_routing.secret.get"
         | "turn.get"
+        | "turn.image.get"
         | "turn.attempt.get"
         | "worker_job.get"
+        | "research.artifacts.get"
+        | "research.directions.list"
+        | "research.workspace.get"
         | "project.dispatch.get"
         | "project.dispatch.list"
         | "project.dispatch.projects"
         | "record.get" => Some("query"),
         "conversation.create"
+        | "artifact.create"
         | "knowledge.document.create"
         | "knowledge.document.delete"
         | "credential.touch"
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
+        | "model_routing.commit"
+        | "model_routing.secret.delete"
         | "turn.append_settled"
         | "turn.create_pair"
+        | "research.workspace.put"
         | "project.dispatch.commit"
         | "turn.attempt.dispatch_worker" => Some("command"),
         _ => None,
@@ -237,6 +328,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         text("namespace"),
         Some(
             "project.coordination.binding.v1"
+                | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
         )
@@ -244,6 +336,205 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         && suffix
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn coordination_binding_list(owner: u64, payload: &Map<String, Value>) -> bool {
+    let prefix = format!("{owner}:");
+    payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+        && payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+        && ["after_key", "before_key"].into_iter().all(|cursor| {
+            payload.get(cursor).is_none_or(|value| {
+                value.as_str().is_some_and(|key| {
+                    key.is_empty() || key.strip_prefix(&prefix).is_some_and(|suffix| {
+                        suffix.len() == 64 && suffix.bytes().all(|byte| {
+                            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                        })
+                    })
+                })
+            })
+        })
+}
+
+const MYDAY_GOAL_NAMESPACE: &str = "myday.goal.v1";
+
+
+fn myday_goal_record(owner: u64, operation: &str, payload: &Map<String, Value>) -> bool {
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|id| id != "")
+    {
+        return false;
+    }
+    let prefix = format!("{owner}:");
+    let is_goal_key = |key: &str| {
+        key.strip_prefix(&prefix)
+            .and_then(|value| value.strip_prefix("g-"))
+            .is_some_and(|suffix| {
+                suffix.len() == 16
+                    && suffix.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+    };
+    if operation == "record.list" {
+        return payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+            && ["after_key", "before_key"].into_iter().all(|cursor| {
+                payload.get(cursor).is_none_or(|value| {
+                    value.as_str().is_some_and(|key| key.is_empty() || is_goal_key(key))
+                })
+            });
+    }
+    let Some(key) = payload.get("key").and_then(Value::as_str).filter(|key| is_goal_key(key)) else {
+        return false;
+    };
+    operation == "record.get"
+        || (operation == "record.put"
+            && payload.get("expected_version").and_then(Value::as_u64).is_some()
+            && payload.get("value").is_some_and(|value| {
+                value["owner"].as_u64() == Some(owner)
+                    && value["id"].as_str() == key.strip_prefix(&prefix)
+            }))
+}
+
+fn desktop_read_scope(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<bool> {
+    if !matches!(operation, "record.get" | "record.list") {
+        return None;
+    }
+    let namespace = payload.get("namespace");
+    let registry = namespace.and_then(Value::as_str) == Some(tofu_db::desktop_pairing_contract::NODES);
+    let policy = namespace == Some(crate::contract::desktop_device_policy_namespace());
+    let in_partition = match operation {
+        "record.get" if policy => {
+            payload.get("key").and_then(Value::as_str) == Some(owner.to_string().as_str())
+        }
+        "record.get" | "record.list" if registry => {
+            tofu_db::desktop_pairing_contract::sqlite_record(owner, operation, payload)
+        }
+        _ => return None,
+    };
+    Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
+}
+
+fn resource_observation_kind(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    use tofu_db::desktop_pairing_contract::node_id;
+
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+    {
+        return None;
+    }
+
+    let storage = crate::contract::resource_fabric_records();
+    let namespace = payload.get("namespace")?;
+    let owner_key = owner.to_string();
+    let prefix = format!("{owner_key}:");
+    let owned_node = |key: &str| key.strip_prefix(&prefix).is_some_and(node_id);
+    let key = payload.get("key").and_then(Value::as_str);
+    if namespace == &storage["config"] {
+        return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
+    }
+    if namespace == &storage["ssh_observation"] {
+        return (operation == "record.list"
+            && payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+            && ["after_key", "before_key"].iter().all(|field| {
+                payload.get(*field).is_none_or(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(|cursor| cursor.is_empty() || owned_node(cursor))
+                })
+            }))
+        .then_some("query");
+    }
+    if namespace != &storage["native_manifest"] {
+        return None;
+    }
+    let node = key?.strip_prefix(&prefix).filter(|id| node_id(id))?;
+    match operation {
+        "record.get" => Some("query"),
+        "record.put" => {
+            let observation = payload.get("value")?.as_object()?;
+            let credential = observation.get("credential_id")?.as_str()?;
+            (!credential.is_empty()
+                && credential.chars().count() <= 128
+                && observation
+                    .get("received_at_ms")
+                    .and_then(Value::as_u64)
+                    .is_some()
+                && observation.get("manifest")?["node"]["id"] == node
+                && payload
+                    .get("expected_version")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|version| version >= 0))
+            .then_some("command")
+        }
+        _ => None,
+    }
+}
+
+fn research_task_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 160
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+}
+
+fn research_index_suffix(suffix: &str) -> bool {
+    suffix.split_once(':').is_some_and(|(timestamp, id)| {
+        timestamp.len() == 13 && timestamp.bytes().all(|byte| byte.is_ascii_digit())
+            && research_task_id(id)
+    })
+}
+
+fn research_index_list(owner: u64, payload: &Map<String, Value>) -> bool {
+    let prefix = format!("{owner}:");
+    payload.get("prefix").and_then(Value::as_str) == Some(prefix.as_str())
+        && payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+        && ["after_key", "before_key"].into_iter().all(|cursor| {
+            payload.get(cursor).is_none_or(|value| {
+                value.as_str().is_some_and(|key| key.is_empty()
+                    || key.strip_prefix(&prefix).is_some_and(research_index_suffix))
+            })
+        })
+}
+
+fn exact_lower_hex(value: Option<&str>, length: usize) -> bool {
+    value.is_some_and(|value| {
+        value.len() == length
+            && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+fn research_archive_key(suffix: &str, run_scoped: bool) -> bool {
+    let mut parts = suffix.split(':');
+    exact_lower_hex(parts.next(), 32)
+        && matches!(parts.next(), Some("en" | "zh"))
+        && (!run_scoped || exact_lower_hex(parts.next(), 64))
+        && exact_lower_hex(parts.next(), 64)
+        && parts.next().is_none()
+}
+
+fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
+    let Some(key) = payload.get("key").and_then(Value::as_str) else { return false };
+    let Some(suffix) = key.strip_prefix(&format!("{owner}:")) else { return false };
+    let publication = crate::contract::research_publication();
+    match payload.get("namespace") {
+        Some(namespace) if namespace == &publication["runs"] => research_task_id(suffix),
+        Some(namespace) if namespace == &publication["index"] => research_index_suffix(suffix),
+        Some(namespace) if namespace == &publication["budgets"] => suffix.len() == 64
+            && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
+        Some(namespace) if matches!(namespace.as_str(), Some(
+            "research.observations.v1" | "research.receipt_pages.v1" | "research.receipt_progress.v1"
+            | "research.pending_source_nodes.v1" | "research.pending_job_nodes.v1"
+        )) => {
+            payload.get("tenant_id").is_none_or(|tenant| tenant == "")
+                && research_archive_key(suffix, namespace != "research.observations.v1")
+        }
+        _ => false,
+    }
 }
 
 fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
@@ -290,28 +581,340 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        let timer_watch = self.worker_owner_scope
+            && operation == crate::contract::contract().worker_watch_operation
+            && command_id.is_none()
+            && payload.len() == 2 && payload.contains_key("cursor")
+            && payload.get("timer_schedule") == Some(&Value::Bool(true));
+        let is_chain_id = |id: &Value| {
+            id.as_str().is_some_and(|id| id.starts_with("orchestration-role-step:"))
+        };
+        let prepared_version = payload.get("native_text_role").and_then(|role| role["version"].as_u64());
+        if prepared_version == Some(3) && !self.orchestration_first_edge_branch {
+            return Ok(refusal("database_unsupported", "SQL Sidecar first-edge orchestration branches are unavailable"));
+        }
+        if prepared_version == Some(4) && !self.orchestration_checklist_role {
+            return Ok(refusal("database_unsupported", "SQL Sidecar checklist orchestration roles are unavailable"));
+        }
+        if prepared_version == Some(5) && !self.orchestration_first_edge_checklist {
+            return Ok(refusal("database_unsupported", "SQL Sidecar first-edge checklist roles are unavailable"));
+        }
+        let chain_request = matches!(prepared_version, Some(2..=5))
+            || payload.contains_key("native_text_role_stop")
+            || ["task_id", "key"].iter().any(|field| payload.get(*field).is_some_and(is_chain_id))
+            || ["native_text_role_entry", "native_text_role_finish", "native_text_role_progress"]
+                .iter().any(|field| payload.get(*field).is_some_and(|body| is_chain_id(&body["task_id"])));
+        if chain_request && !self.orchestration_role_chain {
+            return Ok(refusal("database_unsupported", "SQL Sidecar orchestration role chains are unavailable"));
+        }
+        let control_recovery = operation == "orchestration.run.update_status"
+            && payload.contains_key("native_control_recovery");
+        if control_recovery && !self.orchestration_control_recovery {
+            return Ok(refusal("database_unsupported", "SQL Sidecar deterministic orchestration recovery is unavailable"));
+        }
+        let human_decision = operation == "orchestration.run.update_status"
+            && payload.contains_key("native_human_gate_decision");
+        if human_decision && !self.orchestration_human_gate {
+            return Ok(refusal("database_unsupported", "SQL Sidecar durable human decisions are unavailable"));
+        }
+        let human_opening = operation == "orchestration.run.create"
+            && payload.contains_key("native_human_gate_open");
+        if human_opening && !self.orchestration_human_gate_open {
+            return Ok(refusal("database_unsupported", "SQL Sidecar durable human gate admission is unavailable"));
+        }
         let role_admission = self.orchestration_role_admission
             && operation == "orchestration.run.create"
             && payload.contains_key("native_text_role");
         let role_key = |field: &str| {
-            payload.get(field).and_then(Value::as_str)
-                .is_some_and(|id| id.starts_with("orchestration-role:"))
+            payload.get(field).is_some_and(|value| {
+                is_chain_id(value) || value.as_str().is_some_and(|id| id.starts_with("orchestration-role:"))
+            })
         };
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
+            "orchestration.run.create" if human_opening => Some("command"),
             "record.get" if role_record => Some("query"),
             "task_results.replay_get" if role_key("key") => Some("query"),
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
             "orchestration.run.update_status" if payload.contains_key("native_text_role_entry")
-                || payload.contains_key("native_text_role_finish") => Some("command"),
+                || payload.contains_key("native_text_role_finish")
+                || payload.contains_key("native_text_role_stop")
+                || control_recovery || human_decision => Some("command"),
             "orchestration.event.project" if payload.contains_key("native_text_role_progress") => Some("command"),
             "task_results.checkpoint" if role_key("key") => Some("command"),
             _ => None,
         }).flatten();
-        let kind = if role_admission {
+        let myday_record = matches!(operation, "record.get" | "record.list" | "record.put")
+            && payload.get("namespace").and_then(Value::as_str) == Some(MYDAY_GOAL_NAMESPACE);
+        if myday_record && !myday_goal_record(self.owner, operation, payload) {
+            return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
+        }
+        let coordination_bindings = operation == "record.list"
+            && payload.get("namespace").and_then(Value::as_str) == Some("project.coordination.binding.v1");
+        if coordination_bindings && !coordination_binding_list(self.owner, payload) {
+            return Ok(refusal("database_forbidden", "Coordination binding list escaped the configured owner"));
+        }
+        let desktop_read = desktop_read_scope(self.owner, operation, payload);
+        if desktop_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Desktop query escaped the configured owner"));
+        }
+        let owned_credential_operation = match operation {
+            "credential.get" | "credential.list" => Some("query"),
+            "credential.create" | "credential.revoke" => Some("command"),
+            _ => None,
+        };
+        if owned_credential_operation.is_some()
+            && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Credential request escaped the configured owner"));
+        }
+        if operation == "credential.create"
+            && (payload.get("scopes") != Some(&json!(["agents:bridge"]))
+                || !payload.get("metadata").and_then(Value::as_object).is_some_and(Map::is_empty))
+        {
+            return Ok(refusal("database_forbidden", "SQLite credential creation requires a bridge token"));
+        }
+        let timer_kind = match operation {
+            "timer.active.count" | "timer.history" | "timer.list" | "timer.get" | "timer.poll.log" => {
+                Some("query")
+            }
+            "timer.cancel" => Some("command"),
+            "timer.create" if self.worker_owner_scope
+                && payload.get("literal_creation").is_some_and(Value::is_object) => Some("command"),
+            "timer.poll.commit" if self.worker_owner_scope
+                && payload.get("evaluation").is_some_and(Value::is_object) => Some("command"),
+            "timer.update" if self.worker_owner_scope
+                && ["evaluation", "literal_check"].iter()
+                    .any(|key| payload.get(*key).is_some_and(Value::is_object)) => Some("command"),
+            "timer.update" if payload.get("delivery").is_some_and(Value::is_object) => Some("command"),
+            "timer.update" => {
+                return Ok(refusal("database_forbidden", "SQLite timer updates require owned delivery"));
+            }
+            _ => None,
+        };
+        if timer_kind.is_some()
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
+        }
+        let resource_storage = crate::contract::resource_fabric_records();
+        let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")
+            && ["config", "native_manifest", "ssh_observation"].iter()
+                .any(|field| payload.get("namespace") == Some(&resource_storage[*field]))
+        {
+            let Some(kind) = resource_observation_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Resource observation escaped the configured owner or record operation"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
+        let scheduler_kind = match operation {
+            "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
+            "scheduler.task.delete" if payload.get("owner_delete").and_then(Value::as_bool) == Some(true) => Some("command"),
+            "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),
+            "scheduler.task.update"
+                if payload.get("owner_control").is_some_and(Value::is_object) =>
+            {
+                Some("command")
+            }
+            _ => None,
+        };
+        if scheduler_kind.is_some()
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Scheduled task request escaped the configured owner"));
+        }
+        if matches!(operation, "research.artifacts.get" | "research.directions.list") {
+            let scope_matches = payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                && payload.get("tenant_id").is_none_or(|tenant| tenant == "");
+            let request_matches = if operation == "research.artifacts.get" {
+                exact_lower_hex(payload.get("paper_hash").and_then(Value::as_str), 32)
+                    && payload.get("lang").and_then(Value::as_str).is_some_and(|lang| {
+                        !lang.trim().is_empty() && lang.chars().count() <= 32 && !lang.contains(':')
+                    })
+            } else {
+                payload.get("limit").is_none_or(|limit| limit.as_u64().is_some_and(|value| (1..=1000).contains(&value)))
+            };
+            if !scope_matches || !request_matches {
+                return Ok(refusal("database_forbidden", "Research direction read escaped the configured scope"));
+            }
+        }
+        if matches!(operation, "research.workspace.get" | "research.workspace.put")
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+                || !exact_lower_hex(payload.get("paper_hash").and_then(Value::as_str), 32)
+                || !matches!(payload.get("lang").and_then(Value::as_str), Some("en" | "zh")))
+        {
+            return Ok(refusal("database_forbidden", "Research workspace request escaped the configured scope"));
+        }
+        if operation == "research.workspace.put" {
+            let revision = payload.get("expected_revision").and_then(Value::as_u64);
+            let updated_at = payload.get("updated_at").and_then(Value::as_u64);
+            let ordinary_workspace = payload.get("workspace").is_some_and(|workspace| {
+                workspace.is_object()
+                    && workspace["revision"].as_u64() == revision.and_then(|value| value.checked_add(1))
+                    && workspace["updated_at"].as_u64() == updated_at
+                    && workspace.get("lang") == payload.get("lang")
+            });
+            if payload.len() != 6 || revision.is_none() || updated_at.is_none() || !ordinary_workspace {
+                return Ok(refusal(
+                    "database_forbidden",
+                    "Research workspace commit is outside the ordinary owner CAS transport",
+                ));
+            }
+        }
+        let research_index = operation == "record.list"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
+        if research_index && !research_index_list(self.owner, payload) {
+            return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
+        }
+        let discovery_publication = operation == "record.put"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version") == Some(&crate::contract::research_publication()["protocol"])
+            && payload.get("publication_pair").is_some_and(Value::is_array)
+            && payload.get("research_resume_record_version").is_some_and(Value::is_u64)
+            && payload.get("research_resume_index_version").is_some_and(Value::is_u64)
+            && research_keyed_record(self.owner, payload);
+        let discovery_review = operation == "record.put"
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version").and_then(Value::as_str)
+                == crate::contract::research_budget()["x-tofu-review-dispatch"].as_str()
+            && payload.get("research_review").is_some_and(Value::is_object)
+            && research_keyed_record(self.owner, payload);
+        let cached_discovery_protocol = &crate::contract::research_budget()["x-tofu-cached-discovery"];
+        let cached_discovery = operation == "record.put" && self.worker_owner_scope
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && (
+                (payload.get("expected_version") == Some(&cached_discovery_protocol["birth"])
+                    && payload.get("research_birth").is_some_and(Value::is_object))
+                || (payload.get("expected_version") == Some(&cached_discovery_protocol["harvest"])
+                    && payload.get("worker_claim").is_some_and(Value::is_object))
+            )
+            && payload.get("tenant_id").is_none_or(|value| value == "")
+            && research_keyed_record(self.owner, payload);
+        let survey_map = operation == "record.put" && self.worker_owner_scope
+            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
+            && payload.get("expected_version") == Some(&crate::contract::research_budget()["x-tofu-survey-map"])
+            && payload.get("research_survey_map").is_some_and(Value::is_object)
+            && payload.get("worker_claim").is_some_and(Value::is_object)
+            && payload.get("tenant_id").is_none_or(|value| value == "")
+            && research_keyed_record(self.owner, payload);
+        use tofu_db::desktop_pairing_contract as desktop;
+        let desktop_record = desktop_read.is_none()
+            && self.desktop_pairing
+            && desktop::sqlite_record(self.owner, operation, payload);
+        let desktop_policy = operation == "record.device_policy_commit"
+            && self.desktop_confirmation
+            && (desktop::sqlite_confirmation(self.owner, payload).is_some()
+                || desktop::sqlite_rename(self.owner, payload).is_some()
+                || desktop::sqlite_ceiling(self.owner, payload).is_some()
+                || (self.desktop_defaults && desktop::sqlite_defaults(self.owner, operation, payload)));
+        let desktop_defaults = operation == "record.put" && self.desktop_defaults
+            && desktop::sqlite_defaults(self.owner, operation, payload);
+        let desktop_replacement = self.desktop_replacement && operation == "record.put"
+            && desktop::sqlite_replacement(payload, self.owner);
+        let desktop_observation = operation == "credential.touch" && payload.contains_key(tofu_db::desktop_device_waits::OBSERVE);
+        if desktop_observation {
+            if !self.desktop_connection_observation {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop observation is unavailable"));
+            }
+            if tofu_db::desktop_device_waits::observed_sqlite(self.owner, payload).is_none() {
+                return Ok(refusal("database_forbidden", "Desktop observation escaped the configured owner"));
+            }
+        }
+        let device_wait_kind = if operation.starts_with("record.")
+            && tofu_db::desktop_device_waits::namespace(payload).is_some()
+        {
+            if !self.desktop_device_waits {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop waits are unavailable"));
+            }
+            if payload.contains_key(tofu_db::desktop_device_waits::REGISTER) && !self.desktop_device_wait_registration {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop wait registration is unavailable"));
+            }
+            if payload.contains_key(tofu_db::desktop_device_waits::DELIVER) && !self.desktop_device_wait_delivery {
+                return Ok(refusal("database_unsupported", "SQL Sidecar desktop wait delivery is unavailable"));
+            }
+            let scope = tofu_db::desktop_device_waits::sqlite_kind(self.owner, operation, payload);
+            if scope.is_none() {
+                return Ok(refusal("database_forbidden", "Desktop wait request escaped the configured owner"));
+            }
+            scope
+        } else {
+            None
+        };
+        use tofu_db::conversation_task_read::{attempt_id, NATIVE_BOUNDS_SCOPE, NATIVE_EVENTS_SCOPE};
+        let conversation_attempt_scope = match operation {
+            "event.bounds"
+                if self.conversation_attempt_bounds
+                    && payload.keys().all(|key| matches!(key.as_str(), "task_id" | "user_id")) =>
+            {
+                Some(NATIVE_BOUNDS_SCOPE)
+            }
+            "event.list"
+                if self.conversation_attempt_events
+                    && payload.keys().all(|key| matches!(
+                        key.as_str(),
+                        "task_id" | "user_id" | "after_sequence" | "limit"
+                    )) =>
+            {
+                Some(NATIVE_EVENTS_SCOPE)
+            }
+            _ => None,
+        }
+        .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
+        let kind = if timer_watch || conversation_attempt_scope.is_some() {
+            Some("query")
+        } else if device_wait_kind.is_some() {
+            device_wait_kind
+        } else if resource_kind.is_some() {
+            resource_kind
+        } else if desktop_policy || desktop_replacement || desktop_defaults {
+            Some("command")
+        } else if desktop_record {
+            Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
+        } else if myday_record {
+            Some(if operation == "record.put" { "command" } else { "query" })
+        } else if scheduler_kind.is_some() {
+            scheduler_kind
+        } else if research_index || coordination_bindings || desktop_read == Some(true) {
+            Some("query")
+        } else if timer_kind.is_some() {
+            timer_kind
+        } else if owned_credential_operation.is_some() {
+            owned_credential_operation
+        } else if role_admission || discovery_publication || discovery_review || cached_discovery || survey_map {
+            Some("command")
+        } else if self.turn_event_owner_scope && operation == "turn.attempt.create"
+            && payload.get("operation").and_then(Value::as_str) == Some("regenerate")
+            && payload.get("dispatch_principal").is_some_and(Value::is_object)
+        {
+            Some("command")
+        } else if operation == "knowledge.settings.patch"
+            && payload.get("enabled").is_some_and(Value::is_boolean)
+            && !payload.contains_key("visual_enrichment")
+        {
+            Some("command")
+        } else if operation == "knowledge.document.replace"
+            && payload.get("expected_updated_at").is_some_and(Value::is_number)
+        {
+            Some("command")
+        } else if operation == "knowledge.document.patch"
+            && payload.get("expected_sha256").is_some_and(Value::is_string)
+            && matches!(
+                (
+                    payload.get("expected_scope").and_then(Value::as_str),
+                    payload.get("updates").and_then(|updates| updates.get("scope")).and_then(Value::as_str),
+                ),
+                (Some(_), Some("library" | "shared")) | (Some("shared"), Some("attachment"))
+            )
+        {
             Some("command")
         } else if role_operation.is_some() {
             role_operation
@@ -344,6 +947,14 @@ impl SessionTransport for SqlSession {
                 | "billing.wallet.apply"
                 | "billing.wallet.settle"
         );
+        let draft_record = matches!(operation, "record.get" | "record.put")
+            && payload.get("namespace").and_then(Value::as_str) == Some(tofu_db::research_protocol_draft::NAMESPACE);
+        if draft_record && (!payload.get("key").and_then(Value::as_str)
+            .is_some_and(|key| tofu_db::research_protocol_draft::owned_key(self.owner, key))
+            || (operation == "record.put" && payload.get("value").and_then(|value| value["owner"].as_u64()) != Some(self.owner)))
+        {
+            return Ok(refusal("database_forbidden", "Research protocol draft escaped the configured owner"));
+        }
         let manual_record = matches!(operation, "record.get" | "record.put")
             && payload.get("namespace").and_then(Value::as_str)
                 == Some(COMPACTION_RESPONSE_NAMESPACE);
@@ -362,7 +973,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && !manual_record)
+            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -384,32 +995,63 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
+            || ((paper_library_read(operation) || operation == "turn.image.get")
+                && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && device_wait_kind.is_none()
+                && resource_kind.is_none()
+                && !myday_record
+                && desktop_read != Some(true)
+                && !desktop_record
                 && !manual_record
+                && !draft_record
                 && !(role_record && role_operation.is_some())
-                && !owner_keyed_record(self.owner, payload))
+                && !owner_keyed_record(self.owner, payload)
+                && !research_keyed_record(self.owner, payload))
         {
             return Ok(refusal(
                 "database_forbidden",
                 "SQL Sidecar request escaped the configured owner",
             ));
         }
-        let model_routing = matches!(operation, "model_routing.get" | "model_routing.secret.get");
-        if (model_routing || role_admission || role_operation.is_some())
+        let model_routing = matches!(
+            operation,
+            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get" | "model_routing.secret.delete"
+        );
+        if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
         {
             return Ok(refusal(
                 "database_forbidden",
                 if model_routing {
                     "SQL Sidecar model routing escaped the owner-only session"
+                } else if discovery_review {
+                    "SQL Sidecar Research review escaped the owner-only session"
                 } else {
                     "SQL Sidecar orchestration request escaped the owner-only session"
                 },
             ));
         }
         let mut body = payload.clone();
+        if timer_watch {
+            body.remove("timer_schedule");
+        }
+        if let Some(scope) = conversation_attempt_scope {
+            body.insert(scope.into(), Value::Bool(true));
+        }
+        if device_wait_kind.is_some() || desktop_observation {
+            body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
+        if desktop_policy || desktop_replacement || desktop_defaults || desktop_record || desktop_read == Some(true) {
+            body.insert("owner_user_id".into(), json!(self.owner));
+        }
         if role_operation.is_some() && operation == "task_results.checkpoint" {
             body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
+        }
+        if draft_record {
+            body.insert("_nativeManualCompaction".into(), Value::Bool(true));
+            body.insert("owner_user_id".into(), json!(self.owner));
         }
         if wallet || manual_record || operation == "turn.compact" {
             body.insert("_nativeManualCompaction".into(), Value::Bool(true));
@@ -428,7 +1070,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !wallet
+        if !timer_watch && !wallet
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"
@@ -480,6 +1122,9 @@ impl SessionTransport for SqlSession {
                 payload: Vec::new(),
                 payload_value: Some({
                     let mut value = response["result"].clone();
+                    if timer_watch {
+                        value = json!({"cursor":value["cursor"]});
+                    }
                     // The existing schema marker only describes durable
                     // staging. Advertise dispatch after the authenticated
                     // SQLite handshake also verifies the resident path.

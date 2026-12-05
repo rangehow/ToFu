@@ -83,23 +83,37 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
 
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let lifecycle = Arc::clone(&composition.lifecycle);
+    let stop_timer_recovery = Arc::new(crate::timer_schedule::Stop::default());
+    let stopping = Arc::clone(&stop_timer_recovery);
     tokio::spawn(async move {
         shutdown_signal().await;
+        stopping.cancel();
         lifecycle.transition(LifecycleState::Draining);
         let _ = shutdown_tx.send(());
     });
 
     let host = Arc::clone(&composition.host);
+    let composition = Arc::new(composition);
+    let timer_recovery = {
+        let composition = Arc::clone(&composition);
+        let logger = Arc::clone(&logger);
+        let stopping = Arc::clone(&stop_timer_recovery);
+        tokio::spawn(async move {
+            composition.run_timer_schedule(&logger, stopping).await
+        })
+    };
     let dispatch_sweeper = composition.storage_owner_id.and_then(|owner| i64::try_from(owner).ok())
         .map(|owner| tofu_front_host::project_dispatch_service::spawn_sweeper(
-            Arc::clone(&composition.dispatch_routes), owner,
+            Arc::clone(&composition.native_routes), owner,
         ));
-    let result = tofu_front_host::serve(listener, host, shutdown_rx).await;
+    let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
+    stop_timer_recovery.cancel();
+    let _ = timer_recovery.await;
     if let Some(sweeper) = dispatch_sweeper {
         sweeper.abort();
         let _ = sweeper.await;
     }
-    result.map_err(|error| ServerError::Serve(error.to_string()))?;
+    served.map_err(|error| ServerError::Serve(error.to_string()))?;
     composition.execution.shutdown();
     composition.lifecycle.transition(LifecycleState::Stopped);
     logger.info(

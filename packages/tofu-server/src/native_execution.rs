@@ -25,7 +25,7 @@ use tofu_execution_host::{
     StartRequest, TaskIdentity, TaskRemoval, ToolCall,
 };
 use tofu_front_host::routes::execution::{
-    CompactionBilling, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
+    CompactionBilling, DurableJobAvailability, LiveGuidanceCommand, TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
 
@@ -78,6 +78,11 @@ impl NativeExecution {
     }
 
     fn compaction_transport(&self) -> Option<Arc<dyn StreamingTransportPort>> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
+        Some(Arc::new(self.outbound_network()?.provider_transport(runtime, None)))
+    }
+
+    fn outbound_network(&self) -> Option<Arc<NativeNetworkBinding>> {
         let (storage, config_dir) = self.compaction_storage.as_ref()?;
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let mut binding = self.compaction_network.lock().ok()?;
@@ -89,7 +94,7 @@ impl NativeExecution {
                 None,
             ).ok();
         }
-        Some(Arc::new(binding.as_ref()?.provider_transport(runtime, None)))
+        binding.clone()
     }
 
     pub(crate) fn with_resident_control(mut self, path: PathBuf) -> Self {
@@ -586,39 +591,186 @@ impl NativeExecution {
     }
 }
 
-impl TaskExecutionPort for NativeExecution {
-    fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
+impl NativeExecution {
+    fn supports_orchestration_jobs(&self, owner: i64, expected: &str, capability: Option<&str>) -> bool {
+        self.orchestration_job_availability(owner, expected, capability) == DurableJobAvailability::Available
+    }
+
+    fn orchestration_job_availability(
+        &self,
+        owner: i64,
+        expected: &str,
+        capability: Option<&str>,
+    ) -> DurableJobAvailability {
+        use DurableJobAvailability::{Available, ProbeUnavailable, Unsupported};
+        use tofu_storage_client::StorageBackend;
         let (Some((client, _)), Some(path), Ok(owner)) = (
             &self.compaction_storage, &self.resident_control, u64::try_from(owner),
         ) else {
-            return false;
+            return Unsupported;
         };
         if client.owner_id() != owner {
-            return false;
-        }
-        use tofu_storage_client::StorageBackend;
-        let authority_supports_roles = match client.backend() {
-            StorageBackend::TofuDb => true,
-            StorageBackend::Sqlite => client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1,
-            StorageBackend::Postgres => false,
-        };
-        if !authority_supports_roles {
-            return false;
+            return Unsupported;
         }
         let Ok(endpoint) = ControlEndpoint::from_current_service_state(path) else {
-            return false;
+            return Unsupported;
         };
-        CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None)
-            .is_ok_and(|report| {
-                let (host, port) = client.endpoint();
-                let jobs = &report["durableJobs"];
-                report["state"] == "ready"
-                    && jobs["storageEndpoint"] == json!([host, port])
-                    && jobs["storageTenantId"] == json!(client.tenant_id())
-                    && jobs["kinds"].as_array().is_some_and(|kinds| {
-                        kinds.iter().any(|kind| kind == "orchestration-text-role")
-                    })
-            })
+        let capability = match (client.backend(), capability) {
+            (StorageBackend::TofuDb, capability) => capability,
+            (StorageBackend::Sqlite, capability) => capability.or(Some("ownerScopedOrchestrationRoleExecution")),
+            (StorageBackend::Postgres, _) => return Unsupported,
+        };
+        if let Some(capability) = capability {
+            let health = client.health(None);
+            if health[capability] != 1 {
+                return if health["ready"] == true { Unsupported } else { ProbeUnavailable };
+            }
+        }
+        let Ok(report) = CommandControlClient::call(&endpoint, "health", "", owner, json!({}), None) else {
+            return ProbeUnavailable;
+        };
+        if report["state"] != "ready" {
+            return ProbeUnavailable;
+        }
+        let (host, port) = client.endpoint();
+        let jobs = &report["durableJobs"];
+        if jobs["storageEndpoint"] == json!([host, port])
+            && jobs["storageTenantId"] == json!(client.tenant_id())
+            && jobs["kinds"].as_array().is_some_and(|kinds| kinds.iter().any(|kind| kind == expected))
+        {
+            Available
+        } else {
+            Unsupported
+        }
+    }
+}
+
+impl TaskExecutionPort for NativeExecution {
+    fn refresh_codex_token(
+        &self,
+        owner: i64,
+        form: Vec<u8>,
+    ) -> tofu_front_host::routes::execution::CodexRefreshFuture<'_> {
+        use tofu_front_host::routes::execution::{CODEX_TOKEN_URL, MAX_AUXILIARY_RESPONSE_BYTES};
+
+        Box::pin(async move {
+            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if u64::try_from(owner).ok() != Some(storage.owner_id()) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .exact_client(Some("subscription".into()));
+            // The legacy Codex token exchange used a 30-second request deadline.
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                let mut response = client.send(CODEX_TOKEN_URL, |client| {
+                    client.post(CODEX_TOKEN_URL)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .header("Accept", "application/json")
+                        .body(form.clone())
+                }).await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+                let status = response.status();
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                let payload = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                Ok((status, payload))
+            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        })
+    }
+
+    fn send_codex_text(
+        &self,
+        request: tofu_front_host::routes::execution::CodexTextRequest,
+    ) -> tofu_front_host::routes::execution::CodexTextFuture<'_> {
+        use tofu_front_host::routes::execution::{AUXILIARY_TIMEOUT_SECS, MAX_AUXILIARY_RESPONSE_BYTES};
+        use tofu_mcp::network::NetworkError;
+
+        Box::pin(async move {
+            let (storage, _) = self.compaction_storage.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+            if u64::try_from(request.owner).ok() != Some(storage.owner_id()) {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let client = self.outbound_network().ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+                .exact_client(Some("subscription".into()));
+            tokio::time::timeout(std::time::Duration::from_secs(AUXILIARY_TIMEOUT_SECS), async {
+                let mut response = client.send_authorized(
+                    &request.endpoint,
+                    || async {
+                        (request.authorize)().await.ok_or_else(|| {
+                            NetworkError::Authority("Codex account authorization changed".into())
+                        })
+                    },
+                    |client, headers| client.post(&request.endpoint).headers(headers).body(request.payload.clone()),
+                ).await.map_err(|error| match error {
+                    NetworkError::Authority(_) => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_GATEWAY,
+                })?;
+                match response.status().as_u16() {
+                    200..=299 => {}
+                    401 => return Err(StatusCode::UNAUTHORIZED),
+                    402 => return Err(StatusCode::PAYMENT_REQUIRED),
+                    429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+                    _ => return Err(StatusCode::BAD_GATEWAY),
+                }
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response.chunk().await.map_err(|_| StatusCode::BAD_GATEWAY)? {
+                    if bytes.len().saturating_add(chunk.len()) > MAX_AUXILIARY_RESPONSE_BYTES {
+                        return Err(StatusCode::BAD_GATEWAY);
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(bytes)
+            }).await.map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+        })
+    }
+
+    fn supports_durable_orchestration_role(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(owner, "orchestration-text-role", None)
+    }
+
+    fn draft_research_protocol(&self, owner: i64, request: tofu_front_host::routes::execution::ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
+        crate::research_protocol_draft::execute(self.compaction_storage.as_ref(), owner, request, self.compaction_transport())
+    }
+
+    fn supports_durable_research_review(&self, owner: i64) -> bool {
+        let capability = self.compaction_storage.as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedWorkerClaims");
+        self.supports_orchestration_jobs(owner, tofu_front_host::RESEARCH_REVIEW_JOB_KIND, capability)
+    }
+
+    fn survey_worker_availability(&self, owner: i64, job_kind: &str) -> DurableJobAvailability {
+        let capability = self.compaction_storage.as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedWorkerClaims");
+        self.orchestration_job_availability(owner, job_kind, capability)
+    }
+
+    fn supports_durable_orchestration_role_chain(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(owner, "orchestration-text-role-chain", Some("ownerScopedOrchestrationRoleChain"))
+    }
+
+    fn supports_durable_orchestration_first_edge_branch(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(
+            owner, "orchestration-first-edge-role-chain", Some("ownerScopedOrchestrationFirstEdgeBranch"),
+        )
+    }
+
+    fn supports_durable_orchestration_checklist_role(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(
+            owner, "orchestration-checklist-role-chain", Some("ownerScopedOrchestrationChecklistRole"),
+        )
+    }
+
+    fn supports_durable_orchestration_first_edge_checklist(&self, owner: i64) -> bool {
+        self.supports_orchestration_jobs(
+            owner, "orchestration-first-edge-checklist-role-chain",
+            Some("ownerScopedOrchestrationFirstEdgeChecklist"),
+        )
     }
 
     fn compact_idle_conversation(

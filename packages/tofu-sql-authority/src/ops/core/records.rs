@@ -126,6 +126,12 @@ fn reserved_namespace(namespace: &str) -> bool {
 /// `_guard_dispatch_namespace`.
 fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     if let Some(Value::String(namespace)) = payload.get("namespace") {
+        if namespace == tofu_contracts::timer_management::CREATOR_EVIDENCE_NAMESPACE {
+            return fail("database_forbidden", "Use the owned timer creator evidence read");
+        }
+        if namespace == tofu_contracts::desktop_device_waits::OBSERVATIONS {
+            return fail("database_forbidden", "Use the active desktop bridge observation authority");
+        }
         if DISPATCH_NAMESPACES.contains(&namespace.as_str()) {
             return protocol("Use owned project dispatch operations");
         }
@@ -532,10 +538,18 @@ fn record_approve_channel_item(session: &Session<'_>, payload: &Payload) -> OpRe
     Ok(receipt)
 }
 
+mod discovery_publication;
+mod discovery_birth;
+mod survey_map;
+
 fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)?;
     let publication = payload.get("publication_pair");
-    let expected_protocol = if publication.is_some() {
+    let budgeted = payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_discovery::publication_protocol());
+    let expected_protocol = if budgeted && publication.is_some() {
+        tofu_contracts::research_discovery::publication_protocol()
+    } else if publication.is_some() {
         "research-published-resume/v2"
     } else {
         "research-published-resume/v1"
@@ -574,7 +588,9 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
         return protocol("Invalid Research resume identity or version");
     }
     let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
-    if !record_get_value(session, "research.model_budget_bindings.v1", &budget_key)?.is_null() {
+    if budgeted {
+        discovery_publication::verify(session, owner as u64, &task, &payload["value"])?;
+    } else if !record_get_value(session, tofu_contracts::research_discovery::BUDGETS, &budget_key)?.is_null() {
         return fail("database_conflict", "Research recovery has a retained budget binding");
     }
     let mut summary = Map::new();
@@ -633,6 +649,47 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 }
 
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE)
+    {
+        return crate::ops::desktop_pairing::replace(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::DETACH)
+    {
+        return crate::ops::desktop_pairing::detach(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
+        && payload.contains_key(tofu_contracts::desktop_pairing::REDEEM)
+    {
+        return crate::ops::desktop_pairing::redeem(session, payload);
+    }
+    if matches!(payload.get("expected_version").and_then(Value::as_str),
+        Some(tofu_contracts::research_discovery_birth::BIRTH_PROTOCOL
+            | tofu_contracts::research_discovery_birth::HARVEST_PROTOCOL))
+    {
+        return discovery_birth::transition(session, payload);
+    }
+    if payload.get("expected_version").and_then(Value::as_str)
+        == Some(tofu_contracts::research_survey_map::PROTOCOL)
+    {
+        return survey_map::transition(session, payload);
+    }
+    use tofu_contracts::research_review_dispatch::{protocol as review_protocol, scoped_task, DispatchCommand};
+    if payload.get("expected_version").and_then(Value::as_str) == Some(review_protocol()) {
+        let owner = crate::payload::integer(payload, "user_id", None, Some(1), None)? as u64;
+        let key = required_text_512(payload, "key")?;
+        let Some(task) = scoped_task(owner, &key) else {
+            return fail("database_forbidden", "Research review record escaped the configured owner");
+        };
+        if payload.get("namespace").and_then(Value::as_str) != Some(tofu_contracts::research_discovery::RUNS) {
+            return protocol("Research review requires the discovery record namespace");
+        }
+        let Some(command) = payload.get("research_review").and_then(|value| serde_json::from_value::<DispatchCommand>(value.clone()).ok()) else {
+            return protocol("Invalid Research review transition");
+        };
+        return discovery_publication::transition_review(session, owner, task, command);
+    }
     if payload.contains_key("research_resume_index_version") {
         return put_research_resume(session, payload);
     }
@@ -1670,7 +1727,8 @@ pub fn task_results_recovery_pending(session: &Session<'_>, _payload: &Payload) 
     }
     let row = session.fetch_one(
         "SELECT 1 AS x FROM storage_records WHERE namespace=? \
-         AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' AND \
+         AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' \
+         AND record_key NOT LIKE 'orchestration-role-step:%' AND \
          json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') LIMIT 1",
         &params!["task_results"],
     )?;
@@ -1694,7 +1752,8 @@ pub fn task_results_recover_running(session: &Session<'_>, payload: &Payload) ->
         let rows = session.fetch_all(
             "SELECT record_key, value_json, version FROM storage_records \
              WHERE namespace=? AND record_key>? \
-             AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' AND \
+             AND record_key NOT LIKE 'conversation-attempt:%' AND record_key NOT LIKE 'orchestration-role:%' \
+             AND record_key NOT LIKE 'orchestration-role-step:%' AND \
              json_extract(CAST(value_json AS TEXT), '$.status') IN ('pending','running') ORDER BY record_key LIMIT ?",
             &params!["task_results", &after_key, 8i64.min(scan_limit - scanned)],
         )?;

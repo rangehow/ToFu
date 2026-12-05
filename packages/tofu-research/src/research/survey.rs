@@ -5,7 +5,9 @@
 //! grouping, model-reply normalization, prompt/cache identity and budget-ledger
 //! validation. No model call, file I/O, or process state lives here.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 use crate::error::{ResearchError, ResearchResult};
 use crate::json_util::{
@@ -62,6 +64,114 @@ pub fn stamp_evidence_cards(papers: &[Value]) -> Vec<Value> {
         }
     }
     cards
+}
+
+/// A verified excerpt proves the source bytes and character anchors. It does
+/// not assess whether those bytes support a generated claim.
+pub struct VerifiedEvidenceCards(Vec<Value>);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GapEvidenceReference {
+    gap_index: usize,
+    card_id: String,
+}
+
+#[derive(Serialize)]
+pub struct BoundEvidenceReference<'a> {
+    gap_index: usize,
+    claim_sha256: String,
+    source_span: &'a Value,
+}
+
+impl VerifiedEvidenceCards {
+    pub fn verify(cards: Vec<Value>, sources: &Value) -> Option<Self> {
+        let mut identities = HashSet::new();
+        if cards.is_empty() {
+            return None;
+        }
+        for card in &cards {
+            let mut fields = card.as_object()?.clone();
+            let id = fields.remove("card_id")?.as_str()?.to_owned();
+            if id != evidence_card_id(&Value::Object(fields))
+                || !identities.insert(id)
+                || !super::quality_eval::verify_quote(card, sources)
+            {
+                return None;
+            }
+        }
+        Some(Self(cards))
+    }
+
+    pub fn cards(&self) -> &[Value] {
+        &self.0
+    }
+
+    pub fn bind_gap_refs(&self, synthesis: &Value) -> Vec<BoundEvidenceReference<'_>> {
+        let mut seen = HashSet::new();
+        synthesis["evidence_refs"].as_array().into_iter().flatten().filter_map(|reference| {
+            let reference: GapEvidenceReference = serde_json::from_value(reference.clone()).ok()?;
+            let gap = synthesis["gap_map"]["open_gaps"].get(reference.gap_index)?;
+            gap["gap"].as_str().filter(|claim| !claim.trim().is_empty())?;
+            let source_span = self.0.iter().find(|card| card["card_id"] == reference.card_id)?;
+            if !seen.insert((reference.gap_index, reference.card_id)) {
+                return None;
+            }
+            Some(BoundEvidenceReference {
+                gap_index: reference.gap_index,
+                claim_sha256: sha256_hex(python_json_dumps_ascii_sorted(gap).as_bytes()),
+                source_span,
+            })
+        }).collect()
+    }
+}
+
+/// The public detail offers frozen excerpt references for a pending candidate.
+pub fn pending_evidence_detail(synthesis: &Value, first_map_papers: &[String]) -> Option<Value> {
+    if synthesis["gap_evidence_verified"] != false {
+        return None;
+    }
+    let gaps = synthesis["gap_map"]["open_gaps"].as_array()?;
+    let mut seen = HashSet::new();
+    let references = synthesis["bound_evidence_refs"].as_array().into_iter().flatten()
+        .filter_map(|reference| {
+            let index = usize::try_from(reference["gap_index"].as_u64()?).ok()?;
+            let gap = gaps.get(index)?;
+            let claim = gap["gap"].as_str().filter(|claim| !claim.trim().is_empty())?;
+            let claim_sha256 = sha256_hex(python_json_dumps_ascii_sorted(gap).as_bytes());
+            if reference["claim_sha256"] != claim_sha256 {
+                return None;
+            }
+            let span = &reference["source_span"];
+            let paper = span["arxiv_id"].as_str()?;
+            let quote = span["quote"].as_str()?;
+            let start = span["start"].as_u64()?;
+            let end = span["end"].as_u64()?;
+            let card_id = span["card_id"].as_str()?;
+            let mut card = span.as_object()?.clone();
+            card.remove("card_id")?;
+            if span["source"] != "parsed_text"
+                || span["verification"] != "snapshot_span_verified"
+                || span["entailment"] != "unverified"
+                || !first_map_papers.iter().any(|id| id == paper)
+                || quote.is_empty()
+                || end.checked_sub(start) != Some(quote.chars().count() as u64)
+                || evidence_card_id(&Value::Object(card)) != card_id
+                || !seen.insert((index, card_id))
+            {
+                return None;
+            }
+            Some(json!({
+                "gap_index":index,"gap":claim,"claim_sha256":claim_sha256,
+                "source_span":{
+                    "card_id":card_id,"arxiv_id":paper,"source":"parsed_text","source_version":span["source_version"].as_str()?,
+                    "paper_hash":span["paper_hash"].as_str()?,"snapshot_sha256":span["snapshot_sha256"].as_str()?,
+                    "start":start,"end":end,"quote":quote,"verification":"snapshot_span_verified",
+                    "entailment":"unverified"
+                }
+            }))
+        }).collect::<Vec<_>>();
+    Some(json!({"status":"semantic_assessment_pending","references":references}))
 }
 
 /// `json.dumps(batch, ensure_ascii=False)` length in characters.
@@ -138,6 +248,27 @@ pub fn reduce_groups(summaries: &[Value]) -> Value {
         .map(|group| Value::Array(group.to_vec()))
         .collect();
     json!({"groups": groups, "needed": true})
+}
+
+/// The candidate must fit synthesis and preserve the planner's entire checked
+/// first-level grouping when it comes from reduction.
+pub fn synthesis_fits(summaries: &[Value], reduced_from: Option<&[Value]>) -> bool {
+    if reduce_groups(summaries)["needed"] != false {
+        return false;
+    }
+    let Some(mapped) = reduced_from else {
+        return true;
+    };
+    let planned = reduce_groups(mapped);
+    planned["groups"].as_array().is_some_and(|groups| {
+        groups.len() == summaries.len()
+            && groups.iter().zip(summaries).all(|(group, summary)| {
+                let expected_ids = group.as_array().into_iter().flatten()
+                    .flat_map(|row| row["paper_ids"].as_array().into_iter().flatten())
+                    .collect::<Vec<_>>();
+                !expected_ids.is_empty() && summary["paper_ids"] == json!(expected_ids)
+            })
+    })
 }
 
 /// Normalize one `reduce` reply; paper ids travel in a deterministic sidecar.
@@ -355,6 +486,71 @@ mod tests {
         let step = reduce_groups(&summaries);
         assert_eq!(step["needed"], false);
         assert!(step["groups"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn references_bind_only_exact_unicode_source_anchors_and_explicit_gap_ids() {
+        let text = "前証拠後";
+        let sources = json!({"test":{"source":"parsed_text","source_version":"v1","paper_hash":"fixture","content":text}});
+        let card = json!({"arxiv_id":"test","source":"parsed_text","source_version":"v1","paper_hash":"fixture",
+            "start":1,"end":3,"quote":"証拠","snapshot_sha256":sha256_hex(text.as_bytes()),"verification":"snapshot_span_verified","entailment":"unverified"});
+        let stamp = |card: Value| stamp_evidence_cards(&[json!({"evidence_cards":[card]})]);
+        let cards = stamp(card.clone());
+        let id = &cards[0]["card_id"];
+        let verified = VerifiedEvidenceCards::verify(cards.clone(), &sources).unwrap();
+        let gap = json!({"gap":"A claim in a chosen gap."});
+        let candidate = json!({"gap_map":{"open_gaps":[gap]},"evidence_refs":[
+            {"gap_index":0,"card_id":id},{"gap_index":0,"card_id":id},
+            {"gap_index":0,"card_id":"different"},
+            {"gap_index":1,"card_id":id},{"gap_index":"0","card_id":id},
+            {"gap_index":0,"card_id":id,"quote":"fabricated"}
+        ]});
+        assert_eq!(json!(verified.bind_gap_refs(&candidate)),json!([{
+            "gap_index":0,"claim_sha256":sha256_hex(python_json_dumps_ascii_sorted(&gap).as_bytes()),
+            "source_span":cards[0]
+        }]));
+        assert!(verified.bind_gap_refs(&json!({"gap_map":{"open_gaps":[gap]}})).is_empty());
+        let owner_papers = ["test".to_owned()];
+        let mut stored = json!({
+            "gap_map":{"open_gaps":[gap]},
+            "gap_evidence_verified":false,
+            "bound_evidence_refs":verified.bind_gap_refs(&candidate),
+        });
+        let detail = pending_evidence_detail(&stored, &owner_papers).unwrap();
+        assert_eq!(detail["status"], "semantic_assessment_pending");
+        assert_eq!(detail["references"][0]["gap"], "A claim in a chosen gap.");
+        assert_eq!(detail["references"][0]["source_span"], cards[0]);
+        assert_eq!(pending_evidence_detail(&stored, &[]).unwrap()["references"], json!([]));
+        stored["gap_map"]["open_gaps"][0]["gap"] = json!("Different claim");
+        assert_eq!(pending_evidence_detail(&stored, &owner_papers).unwrap()["references"], json!([]));
+        let legacy = json!({"gap_map":{"open_gaps":[gap]},"gap_evidence_verified":false});
+        assert_eq!(pending_evidence_detail(&legacy, &owner_papers).unwrap(), json!({
+            "status":"semantic_assessment_pending","references":[]
+        }));
+        let mut stale = sources.clone();
+        stale["test"]["content"] = json!("別証拠後");
+        assert!(VerifiedEvidenceCards::verify(cards, &stale).is_none());
+        let mut forged = card;
+        forged["start"] = json!(0);
+        assert!(VerifiedEvidenceCards::verify(stamp(forged), &sources).is_none());
+    }
+
+    #[test]
+    fn synthesis_requires_the_entire_planned_reduction_and_a_fit_after_it() {
+        let mapped: Vec<Value> = (0..7)
+            .map(|i| json!({
+                "paper_ids":[format!("p{i}")],
+                "summary":"s".repeat(4_800),
+            }))
+            .collect();
+        let first = json!({"paper_ids":["p0","p1","p2","p3"],"summary":"First group"});
+        let second = json!({"paper_ids":["p4","p5","p6"],"summary":"Second group"});
+        assert!(!synthesis_fits(&mapped, None));
+        assert!(synthesis_fits(&[first.clone(), second.clone()], Some(&mapped)));
+        assert!(!synthesis_fits(std::slice::from_ref(&first), Some(&mapped)));
+        assert!(!synthesis_fits(&[second, first.clone()], Some(&mapped)));
+        let oversized = json!({"paper_ids":["p4","p5","p6"],"summary":"s".repeat(REDUCE_MAX_CHARS)});
+        assert!(!synthesis_fits(&[first, oversized], Some(&mapped)));
     }
 
     #[test]

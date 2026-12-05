@@ -35,6 +35,9 @@ pub mod capabilities;
 pub mod channels;
 pub mod client_support;
 pub mod colab;
+pub mod resource_endpoint_probe;
+pub mod resource_oci_runtime;
+mod response_surfaces;
 pub mod compat_llm;
 pub mod config_surface;
 pub mod conversations;
@@ -44,12 +47,17 @@ pub mod daily_report;
 pub mod database_panel;
 pub(crate) mod deflate;
 pub mod devices;
+#[cfg(unix)]
+pub(crate) mod desktop_workspace;
 pub mod dispatch;
 pub mod execution;
 pub(crate) mod fernet;
 pub mod folders;
 pub(crate) mod http_client;
 pub mod knowledge;
+mod knowledge_batch_upload;
+mod knowledge_reindex;
+mod knowledge_source;
 pub mod licensing;
 mod lifecycle_restart;
 pub mod llm_live;
@@ -205,6 +213,10 @@ impl RouteStorageError {
 /// [`StorageV2ApiPort`] over the host's shared `StorageV2Client`; tests inject
 /// deterministic in-memory stores.
 pub trait ApiStoragePort: Send + Sync {
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        None
+    }
+
     fn bound_tenant_id(&self) -> Option<u64> {
         None
     }
@@ -228,6 +240,11 @@ struct StorageV2ApiPort {
 }
 
 impl ApiStoragePort for StorageV2ApiPort {
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        (self.client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .then(|| self.client.owner_id())
+    }
+
     fn bound_tenant_id(&self) -> Option<u64> {
         self.client.tenant_id()
     }
@@ -263,7 +280,7 @@ const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
-    store: Arc<dyn ApiStoragePort>,
+    store: RouteStore,
     restart_supervisor_port: Option<u16>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
@@ -272,10 +289,17 @@ pub struct NativeRoutes {
     uploads_dir_override: Option<PathBuf>,
     project_root_override: Option<PathBuf>,
     last_desktop_poll_ms: AtomicU64,
+    desktop_pairing_attempts: devices::pairing_redeem::Attempts,
     resource_presence: devices::ResourcePresence,
+    #[cfg(unix)]
+    pub(crate) workspace_bridge: desktop_workspace::WorkspaceBridge,
+    desktop_commands: Arc<devices::DesktopCommands>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
+    resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     last_mcp_activity_ms: AtomicU64,
     last_daily_report_generate_ms: AtomicU64,
+    myday_decompositions: myday::decomposition::Flights,
     last_probe_cells_start_ms: AtomicU64,
     last_vlm_parse_start_ms: AtomicU64,
     last_oauth_accounts_cmd_ms: AtomicU64,
@@ -300,6 +324,60 @@ pub struct NativeRoutes {
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
 
+#[derive(Clone)]
+struct RouteStore(Arc<dyn ApiStoragePort>);
+
+impl RouteStore {
+    fn bound_tenant_id(&self) -> Option<u64> {
+        self.0.bound_tenant_id()
+    }
+
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        self.0.bound_sqlite_owner()
+    }
+
+    async fn query(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || store.query(operation, &payload))
+            .await
+            .map_err(|error| {
+                RouteStorageError::new(
+                    "database_unavailable",
+                    format!("storage worker task failed: {error}"),
+                    true,
+                    Some(100),
+                    None,
+                )
+            })?
+    }
+
+    async fn command(
+        &self,
+        operation: &'static str,
+        payload: Map<String, Value>,
+        command_id: Option<String>,
+    ) -> Result<Value, RouteStorageError> {
+        let store = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            store.command(operation, &payload, command_id.as_deref())
+        })
+        .await
+        .map_err(|error| {
+            RouteStorageError::new(
+                "database_unavailable",
+                format!("storage worker task failed: {error}"),
+                true,
+                Some(100),
+                None,
+            )
+        })?
+    }
+}
+
 impl NativeRoutes {
     pub fn with_storage_client(client: Arc<StorageV2Client>) -> Arc<Self> {
         Self::with_store(Arc::new(StorageV2ApiPort { client }))
@@ -313,7 +391,7 @@ impl NativeRoutes {
             server_build.to_owned()
         };
         Arc::new(Self {
-            store,
+            store: RouteStore(store),
             restart_supervisor_port: None,
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
@@ -323,9 +401,16 @@ impl NativeRoutes {
             project_root_override: None,
             last_desktop_poll_ms: AtomicU64::new(0),
             resource_presence: devices::ResourcePresence::default(),
+            desktop_pairing_attempts: devices::pairing_redeem::Attempts::default(),
+            #[cfg(unix)]
+            workspace_bridge: Default::default(),
+            desktop_commands: Arc::new(devices::DesktopCommands::default()),
             colab_transport: None,
+            resource_endpoint_probe: None,
+            resource_oci_runtime: None,
             last_mcp_activity_ms: AtomicU64::new(0),
             last_daily_report_generate_ms: AtomicU64::new(0),
+            myday_decompositions: myday::decomposition::Flights::default(),
             last_probe_cells_start_ms: AtomicU64::new(0),
             last_vlm_parse_start_ms: AtomicU64::new(0),
             last_oauth_accounts_cmd_ms: AtomicU64::new(0),
@@ -396,6 +481,26 @@ impl NativeRoutes {
     pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
+        self
+    }
+
+    pub fn with_resource_endpoint_probe(
+        mut self: Arc<Self>,
+        transport: Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("resource probe attaches before routes are shared")
+            .resource_endpoint_probe = Some(transport);
+        self
+    }
+
+    pub fn with_resource_oci_runtime(
+        mut self: Arc<Self>,
+        runtime: Arc<dyn resource_oci_runtime::OciRuntime>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("OCI runtime attaches before routes are shared")
+            .resource_oci_runtime = Some(runtime);
         self
     }
 
@@ -867,60 +972,39 @@ impl NativeRoutes {
     }
 
     pub(crate) fn store_arc(&self) -> Arc<dyn ApiStoragePort> {
-        Arc::clone(&self.store)
+        Arc::clone(&self.store.0)
     }
 
     pub(crate) fn push_hub(&self) -> Option<&Arc<PushHub>> {
         self.push_hub.as_ref()
     }
 
+    fn route_store(&self) -> &RouteStore {
+        &self.store
+    }
+
     pub(crate) async fn query(
-        &self,
-        operation: &'static str,
-        payload: Map<String, Value>,
+        &self, operation: &'static str, payload: Map<String, Value>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || store.query(operation, &payload))
-            .await
-            .map_err(|error| {
-                RouteStorageError::new(
-                    "database_unavailable",
-                    format!("storage worker task failed: {error}"),
-                    true,
-                    Some(100),
-                    None,
-                )
-            })?
+        self.store.query(operation, payload).await
     }
 
     pub(crate) async fn command(
-        &self,
-        operation: &'static str,
-        payload: Map<String, Value>,
-        command_id: Option<String>,
+        &self, operation: &'static str, payload: Map<String, Value>, command_id: Option<String>,
     ) -> Result<Value, RouteStorageError> {
-        let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
-            store.command(operation, &payload, command_id.as_deref())
-        })
-        .await
-        .map_err(|error| {
-            RouteStorageError::new(
-                "database_unavailable",
-                format!("storage worker task failed: {error}"),
-                true,
-                Some(100),
-                None,
-            )
-        })?
+        self.store.command(operation, payload, command_id).await
     }
 
     /// Maximum request body bytes collected for a claimed mutation route.
-    /// Multipart upload routes receive a 32 MiB ceiling (with per-handler exact
-    /// limits); JSON routes keep the 2 MiB ceiling.
+    /// Multipart uploads have a 32 MiB ceiling. Bridge polls include their
+    /// protocol payload budgets in addition to ordinary JSON framing.
     pub fn max_mutation_body_bytes(&self, method: &Method, path: &str) -> usize {
         if *method == Method::POST && path == "/api/browser/poll" {
             return tofu_browser::bridge::MAX_POLL_BODY_BYTES;
+        }
+        if *method == Method::POST && path == "/api/desktop/poll" {
+            return crate::MAX_NATIVE_JSON_BODY_BYTES
+                + tofu_desktop::config::poll_output_byte_budget();
         }
         if (*method == Method::POST
             && matches!(
@@ -1529,6 +1613,11 @@ impl NativeRoutes {
             compat_llm::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
+        }
+        if *method == Method::POST && path == "/api/desktop/pair" {
+            return Some(devices::pairing_redeem::handle(
+                self, method, headers, &body, peer_ip, request_id,
+            ).await);
         }
         if let Some(response) = non_v4::handle(
             self, method, path, query, headers, &body, principal, request_id,
@@ -2988,169 +3077,7 @@ pub(crate) fn unix_secs_from_civil(dt: &CivilDateTime) -> i64 {
     days * 86_400 + i64::from(dt.hour) * 3_600 + i64::from(dt.minute) * 60 + i64::from(dt.second)
 }
 
-/// Resolve the local timezone's UTC offset (seconds east of UTC) at `unix_secs`
-/// by reading `TZ` or `/etc/localtime` (RFC 8536 TZif). Falls back to UTC (`0`)
-/// if no timezone data is available.
-pub(crate) fn local_utc_offset_seconds(unix_secs: i64) -> i64 {
-    if let Ok(tz) = std::env::var("TZ") {
-        let tz = tz.trim();
-        if !tz.is_empty() {
-            if tz.eq_ignore_ascii_case("UTC")
-                || tz.eq_ignore_ascii_case("GMT")
-                || tz == "UTC0"
-                || tz == "GMT0"
-            {
-                return 0;
-            }
-            let spec = tz.strip_prefix(':').unwrap_or(tz);
-            let candidate = if Path::new(spec).is_absolute() {
-                PathBuf::from(spec)
-            } else {
-                PathBuf::from("/usr/share/zoneinfo").join(spec)
-            };
-            if let Ok(bytes) = std::fs::read(&candidate) {
-                if let Some(offset) = parse_tzif_offset(&bytes, unix_secs) {
-                    return offset;
-                }
-            }
-            if let Some(offset) = parse_simple_posix_tz_offset(spec) {
-                return offset;
-            }
-        }
-    }
-    if let Ok(bytes) = std::fs::read("/etc/localtime") {
-        if let Some(offset) = parse_tzif_offset(&bytes, unix_secs) {
-            return offset;
-        }
-    }
-    0
-}
-
-fn parse_simple_posix_tz_offset(spec: &str) -> Option<i64> {
-    // Handle fixed POSIX TZ strings without DST rules like `CST-8` or `EST+5:00`.
-    let mut chars = spec.chars().peekable();
-    if chars.peek() == Some(&'<') {
-        chars.next();
-        for ch in chars.by_ref() {
-            if ch == '>' {
-                break;
-            }
-        }
-    } else {
-        while chars.peek().is_some_and(|ch| ch.is_ascii_alphabetic()) {
-            chars.next();
-        }
-    }
-    let rest: String = chars.collect();
-    if rest.is_empty() || rest.contains(',') {
-        return None;
-    }
-    // POSIX TZ sign is inverted: negative means east of UTC (`CST-8` == +08:00).
-    let (sign, digits) = if let Some(r) = rest.strip_prefix('-') {
-        (1i64, r)
-    } else if let Some(r) = rest.strip_prefix('+') {
-        (-1i64, r)
-    } else {
-        (-1i64, rest.as_str())
-    };
-    let mut parts = digits.split(':');
-    let hours: i64 = parts.next()?.parse().ok()?;
-    let mins: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
-    let secs: i64 = parts.next().map(|s| s.parse().ok()).unwrap_or(Some(0))?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some(sign * (hours * 3_600 + mins * 60 + secs))
-}
-
-fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
-    let slice: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
-    Some(u32::from_be_bytes(slice))
-}
-
-fn read_be_i32(data: &[u8], offset: usize) -> Option<i32> {
-    let slice: [u8; 4] = data.get(offset..offset + 4)?.try_into().ok()?;
-    Some(i32::from_be_bytes(slice))
-}
-
-fn read_be_i64(data: &[u8], offset: usize) -> Option<i64> {
-    let slice: [u8; 8] = data.get(offset..offset + 8)?.try_into().ok()?;
-    Some(i64::from_be_bytes(slice))
-}
-
-fn parse_tzif_offset(data: &[u8], unix_secs: i64) -> Option<i64> {
-    if data.len() < 44 || &data[0..4] != b"TZif" {
-        return None;
-    }
-    let version = data[4];
-    let isutcnt = read_be_u32(data, 20)? as usize;
-    let isstdcnt = read_be_u32(data, 24)? as usize;
-    let leapcnt = read_be_u32(data, 28)? as usize;
-    let timecnt = read_be_u32(data, 32)? as usize;
-    let typecnt = read_be_u32(data, 36)? as usize;
-    let charcnt = read_be_u32(data, 40)? as usize;
-
-    let (base, is_64, timecnt, typecnt) = if version >= b'2' {
-        let v1_body = timecnt
-            .checked_mul(5)?
-            .checked_add(typecnt.checked_mul(6)?)?
-            .checked_add(charcnt)?
-            .checked_add(leapcnt.checked_mul(8)?)?
-            .checked_add(isstdcnt)?
-            .checked_add(isutcnt)?;
-        let h2 = 44usize.checked_add(v1_body)?;
-        if data.get(h2..h2 + 4) != Some(b"TZif") || data.len() < h2 + 44 {
-            return None;
-        }
-        let t2 = read_be_u32(data, h2 + 32)? as usize;
-        let ty2 = read_be_u32(data, h2 + 36)? as usize;
-        (h2 + 44, true, t2, ty2)
-    } else {
-        (44, false, timecnt, typecnt)
-    };
-
-    if typecnt == 0 {
-        return None;
-    }
-    let time_size = if is_64 { 8 } else { 4 };
-    let transitions_bytes = timecnt.checked_mul(time_size)?;
-    let types_offset = base.checked_add(transitions_bytes)?;
-    let ttinfo_offset = types_offset.checked_add(timecnt)?;
-    if data.len() < ttinfo_offset.checked_add(typecnt.checked_mul(6)?)? {
-        return None;
-    }
-
-    let type_index = if timecnt == 0 {
-        0usize
-    } else {
-        // Binary search for the last transition <= unix_secs.
-        let mut lo = 0usize;
-        let mut hi = timecnt;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            let ts = if is_64 {
-                read_be_i64(data, base + mid * 8)?
-            } else {
-                i64::from(read_be_i32(data, base + mid * 4)?)
-            };
-            if ts <= unix_secs {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 {
-            0usize
-        } else {
-            usize::from(*data.get(types_offset + lo - 1)?)
-        }
-    };
-    if type_index >= typecnt {
-        return None;
-    }
-    let gmtoff = read_be_i32(data, ttinfo_offset + type_index * 6)?;
-    Some(i64::from(gmtoff))
-}
+pub(crate) use tofu_contracts::utc::local_utc_offset_seconds;
 
 pub(crate) fn local_now() -> CivilDateTime {
     let duration = SystemTime::now()
@@ -3243,13 +3170,6 @@ mod tests {
         assert_eq!(epoch.month, 1);
         assert_eq!(epoch.day, 1);
         assert_eq!(epoch.weekday, 3);
-    }
-
-    #[test]
-    fn posix_tz_offset_parser_handles_east_and_west() {
-        assert_eq!(parse_simple_posix_tz_offset("CST-8"), Some(28_800));
-        assert_eq!(parse_simple_posix_tz_offset("EST+5"), Some(-18_000));
-        assert_eq!(parse_simple_posix_tz_offset("IST-5:30"), Some(19_800));
     }
 
     #[test]

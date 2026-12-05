@@ -1,7 +1,11 @@
 //! Owner review and replayable settlement for resource change drafts.
 
 mod colab_allocation;
-pub(in crate::routes::devices) use colab_allocation::prepare;
+mod model_endpoint;
+mod oci_service;
+mod service_endpoint;
+#[cfg(unix)]
+mod workspace_migration;
 
 use super::{
     build_inventory, integrity_err, load_config, owner, write_config_command, NativeRoutes,
@@ -9,8 +13,8 @@ use super::{
 };
 use crate::auth::AuthContext;
 use crate::routes::{
-    parse_json_body, random_hex, require_owner_id, v4_bad_request, v4_forbidden, v4_json_response,
-    v4_not_found, v4_storage_problem, v4_unauthorized,
+    parse_json_body, random_hex, require_owner_id, tenant_id_str, v4_bad_request, v4_forbidden,
+    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -18,6 +22,12 @@ use serde_json::{json, Value};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
+
+struct ReviewRequest<'a> {
+    pub method: &'a Method,
+    pub path: &'a str,
+    pub request_id: &'a str,
+}
 
 async fn read_change(
     routes: &NativeRoutes,
@@ -110,14 +120,15 @@ pub(in crate::routes::devices) async fn create(
     if let Err(message) = intent.preview() {
         return v4_bad_request(method, &message, path, request_id);
     }
-    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) {
-        0
-    } else {
-        match load_config(routes, user).await {
-            Ok((_, revision)) => revision,
-            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-        }
-    };
+    let base_revision =
+        if matches!(&intent, ChangeIntent::PrepareColab { .. }) || intent.uses_model_routing() {
+            0
+        } else {
+            match load_config(routes, user).await {
+                Ok((_, revision)) => revision,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        };
     let suffix = match random_hex(16) {
         Ok(suffix) => suffix,
         Err(message) => {
@@ -145,6 +156,48 @@ pub(in crate::routes::devices) async fn create(
     }
 }
 
+pub(in crate::routes::devices) async fn prepare(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    id: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(principal) = principal else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let Some(owner) = owner(Some(principal)) else {
+        return v4_forbidden(
+            method,
+            "Preparing this resource change requires administrator access.",
+            path,
+            request_id,
+        );
+    };
+    let (record, version) = match read_change(routes, owner as u64, id).await {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return v4_not_found(method, "Resource change not found.", path, request_id),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let request = ReviewRequest {
+        method,
+        path,
+        request_id,
+    };
+    if record.intent.uses_model_routing() {
+        return model_endpoint::prepare(
+            routes,
+            &request,
+            &tenant_id_str(Some(principal)),
+            record,
+            version,
+        )
+        .await;
+    }
+    colab_allocation::prepare(routes, &request, owner, record, version).await
+}
+
 pub(in crate::routes::devices) async fn view(
     routes: &NativeRoutes,
     method: &Method,
@@ -157,15 +210,17 @@ pub(in crate::routes::devices) async fn view(
         return v4_unauthorized(method, path, request_id);
     };
     match read_change(routes, user as u64, id).await {
-        Ok(Some((record, _))) => response(
-            method,
-            path,
-            request_id,
-            &record,
-            owner(principal).is_some(),
-            StatusCode::OK,
-        ),
-        Ok(None) => v4_not_found(method, "Resource change not found.", path, request_id),
+        Ok(Some((record, _))) if model_endpoint::in_tenant(&record, &tenant_id_str(principal)) => {
+            response(
+                method,
+                path,
+                request_id,
+                &record,
+                owner(principal).is_some(),
+                StatusCode::OK,
+            )
+        }
+        Ok(_) => v4_not_found(method, "Resource change not found.", path, request_id),
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }
@@ -197,10 +252,82 @@ pub(in crate::routes::devices) async fn confirm(
         Ok(None) => return missing(),
         Err(error) => return storage(error),
     };
+    if matches!(&record.intent, ChangeIntent::DeployOciService { .. }) {
+        return oci_service::confirm(
+            routes,
+            &ReviewRequest {
+                method,
+                path,
+                request_id,
+            },
+            &principal.key_id,
+            record,
+            version,
+        )
+        .await;
+    }
+    if record.intent.uses_model_routing() {
+        return model_endpoint::confirm(
+            routes,
+            &ReviewRequest {
+                method,
+                path,
+                request_id,
+            },
+            &tenant_id_str(Some(principal)),
+            &principal.key_id,
+            record,
+            version,
+        )
+        .await;
+    }
     if matches!(&record.intent, ChangeIntent::PrepareColab { .. }) {
         return colab_allocation::confirm(
             routes,
-            &colab_allocation::ReviewRequest {
+            &ReviewRequest {
+                method,
+                path,
+                request_id,
+            },
+            &principal.key_id,
+            record,
+            version,
+        )
+        .await;
+    }
+    if matches!(
+        &record.intent,
+        ChangeIntent::MoveWorkspace { .. } | ChangeIntent::RollbackWorkspace { .. }
+    ) {
+        #[cfg(unix)]
+        {
+            return workspace_migration::confirm(
+                routes,
+                &ReviewRequest {
+                    method,
+                    path,
+                    request_id,
+                },
+                principal,
+                record,
+            )
+            .await;
+        }
+        #[cfg(not(unix))]
+        return v4_bad_request(
+            method,
+            "Workspace migration requires a Unix Home.",
+            path,
+            request_id,
+        );
+    }
+    if matches!(
+        &record.intent,
+        ChangeIntent::MoveService { .. } | ChangeIntent::RollbackService { .. }
+    ) {
+        return service_endpoint::confirm(
+            routes,
+            &ReviewRequest {
                 method,
                 path,
                 request_id,
@@ -219,6 +346,39 @@ pub(in crate::routes::devices) async fn confirm(
         record.settlement = if revision != record.base_revision {
             Settlement::RevisionChanged { revision }
         } else {
+            if let ChangeIntent::RegisterWorkspace {
+                workspace_root,
+                workspace_write,
+                native: Some(share),
+                ..
+            } = &record.intent
+            {
+                match super::verify_native_workspace(routes, owner, share, workspace_root.trim(), *workspace_write).await {
+                    Ok(Ok(())) => {},
+                    Ok(Err(message)) => return v4_bad_request(method, &message, path, request_id),
+                    Err(error) => return storage(error),
+                }
+            } else if let ChangeIntent::RegisterWorkspace { workspace_root, .. } = &record.intent {
+                let root = workspace_root.trim().to_owned();
+                let data = routes.data_dir();
+                let verified = tokio::task::spawn_blocking(move || {
+                    let path = std::path::Path::new(&root);
+                    let resolved = path.canonicalize().map_err(|_| "Choose an existing Home directory.")?;
+                    let protected = data.canonicalize().map_err(|_| "Home server storage could not be verified.")?;
+                    if resolved != path || !resolved.is_dir() {
+                        return Err("Choose the canonical path of an existing Home directory.");
+                    }
+                    if resolved.starts_with(&protected) || protected.starts_with(&resolved) {
+                        return Err("The workspace directory overlaps Home server storage.");
+                    }
+                    Ok(())
+                }).await;
+                match verified {
+                    Ok(Ok(())) => {},
+                    Ok(Err(message)) => return v4_bad_request(method, message, path, request_id),
+                    Err(_) => return storage(integrity_err("The Home workspace verification worker stopped.")),
+                }
+            }
             let default_trust_file = if record.intent.needs_default_known_hosts() {
                 let default_path = std::env::var_os("HOME")
                     .map(std::path::PathBuf::from)

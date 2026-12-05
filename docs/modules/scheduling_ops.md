@@ -36,6 +36,49 @@ storage command resolves races with poll settlement without a separate
 status read. Live readiness checks and manual triggering still require
 their resident execution path.
 
+The SQLite owner session also reads scheduled-task lists, details and
+proactive poll history under the configured owner. The proactive summary
+uses the same owned task query. Pause and resume change the enabled state and
+owner pause marker from the current stored task inside one transaction. The
+owner can delete a task and its poll history in the same authority transaction.
+Manual scheduled-agent delivery commits its
+Turn, worker job and execution count together through that session. A busy
+target leaves the scheduled task unchanged.
+
+The SQLite owner session exposes list, summary, status with poll history,
+cancellation, explicit trigger, and supported readiness checks through the
+timer authority. The session requires the configured owner. Triggering skips
+readiness and atomically commits the timer
+transition with the continuation Turn and worker job. If either write fails,
+the timer remains active and a later trigger can retry.
+
+Check-now resumes an active timer whose readiness poll already committed
+`ready`. The delivery transaction rechecks the verdict and returns its
+committed reason with the worker task. It leaves poll history and budget
+untouched. On SQLite and TofuDB, a stored `code` timer with the exact predicate
+`true` or `false` and no regex can now complete a fresh check. The authority
+records the exact owned Worker, poll receipt and settlement in one transaction.
+`true` can then deliver the continuation and `false` leaves the timer active.
+Compound shell commands, regex predicates, hybrid and LLM checks still return
+`timer_readiness_unavailable`. The literal evaluation starts no subprocess.
+
+The resident `timer_manage` tool is available in owner conversations with
+scheduling enabled through a full-access conversation submission. Plan mode
+and delegated roles are refused before storage entry. The tool uses the
+calling Turn's authenticated storage owner for
+listing, status, history, and cancellation. Cancellation uses the tool call's
+stable command identity. The authority stamps newly cancelled timers, so
+replay returns the original receipt without changing
+the timestamp or touching another owner's timer.
+
+In an enabled owner conversation, the resident `timer_create` tool can save an
+exact `true` or `false` code predicate and a continuation for automatic checks.
+Storage authorizes creation against the current running main-lane Attempt and
+its Worker fence. The timer binds to that Attempt's conversation, and retrying
+the tool call uses the same timer and receipt. Check can still evaluate the
+timer before its next deadline. Other types of newly created readiness
+conditions remain unavailable.
+
 Already-cancelled subprocess jobs return typed cancellation without launch; success requires zero exit code without timeout, cancellation or error. Checking only after launch was rejected because termination cannot undo startup effects; cancellation during launch still joins process-tree cleanup. Scheduled subprocess output is drained in 8 KiB nonblocking reads, retaining at most 50,000 stdout and 10,000 stderr characters before accumulation. Continuous output still observes cancellation and the deadline, without extra reader threads. POSIX timeout/cancellation terminates the process group even after its leader exits, grants at most two seconds for graceful exit, then kills surviving descendants. `tests/scheduler/test_scheduler_process_runner.py` measures parent heap under a 16 MiB dual-stream flood (<2 MiB peak).
 
 Owned task polling uses one terminal snapshot renderer in `lib/scheduler/executor/_await.py`: all status/wait paths return complete terminal evidence, errors/aborts remain partial output, and unavailable or nonterminal states never imply success. Waits require a handle, respect parent cancellation, return early on completion or pending turn input, and are bounded by the caller (60 seconds for the retired `await_task`, `POLL_WAIT_CAP_S` for `poll`); no-ID polling is a dashboard. This replaces length-only/tail-only results that contradicted the tool promise. Executable contract: `tests/scheduler/test_poll_task_results.py`.
@@ -263,7 +306,10 @@ same manager, storage operations, tick and claims; no second scheduler.
 - *Outlives its creator.* A row keeps running when its creator's work ends;
   `creator_state` shows `ended` with the reason (`grant_revoked`,
   `reviewed_accept`/`reviewed_reject`, `binding_changed`) or `unknown` when the
-  lookup fails. Wakes keep their premise checks above, since a wake whose
+  lookup fails. The Rust list and detail read the exact owner and project
+  assignment or live Coordinator binding before evaluating this state. The
+  regular tasks in the same list remain visible. Wakes keep their premise
+  checks above, since a wake whose
   Coordinator moved has no one to wake.
 - *Audit.* `scheduled_task_created` (with `created_by_role`,
   `created_by_conversation`, `created_by_assignment`, `purpose`) and
@@ -336,6 +382,16 @@ Restart must neither lose a durable timer nor execute one occurrence twice; proc
 Timer Watchers register every accepted live watcher without process/owner count admission quotas. `TOFU_TIMER_LIVE_CAP` and `TOFU_TIMER_RESUME_CAP` are retired. Startup recovery uses the internal active feed with limit=0 (all rows through native index pages) and starts every eligible definition; declared positive query limits still select bounded projections. Cross-replica leases and local duplicate registration retain single ownership. Actual thread-start failure rolls back local registration/lease and reports startup failure; tool creation keeps its existing durable cancellation rollback. Native total/active counts remain exact integrity observations and migration no longer refuses definition 513. Waiting watchers share one lazy event loop; blocking storage/model calls use demand workers with no active ceiling or retained idle workers. Cancel wakes waits. Shutdown joins physical calls and releases leases before task quiescence, HTTP/runtime-store closure; failed joins keep dependencies live. Gates include `tests/scheduler/test_timer_wait_runtime.py` (32 blocked peers plus healthy work, stop/cancellation drain) and 512 waiting watchers sharing one thread.
 
 Clock jobs use `schedule_create` (cron/`once:`); readiness waiters use `timer_create` (single-shot continuation, no cron). Schemas remain within 600/450/1000 combined tokens. Timer creation is resident/direct-call under routed exposure, Tool Search and programmatic compaction; other scheduler tools remain searchable. SQL/native admission accepts predicate-only watchers, and native `max_polls=0` preserves unlimited checks. Human-only restart/redeploy waits remain forbidden. A continuation or `current` agent job targets only a conversation whose turn the creating task owns (`completion_conversation_id`): child invocations, conversation-less tasks and headless requests are not offered `timer_create` and are refused both with a typed error (task engine, "Background command delivery owner").
+
+The Rust server recovers recorded `ready` verdicts and checks due literal timers for its selected storage owner on SQLite and native TofuDB. It pages the durable active index and derives each deadline from the last actual poll, or from creation before the first poll, plus the existing poll interval. The storage transaction rechecks both the deadline and poll frontier. Committed changes wake the same owner scan, and restart uses the persisted deadline without spending skipped polls. A busy conversation retains its ready verdict and retries delivery. Nonliteral evaluators remain unavailable.
+
+A manual check that has observed a committed ready verdict can return the same owned delivery receipt when the background scheduler submits the continuation first. A later check that starts after delivery still reports an inactive timer.
+
+Cancelling a timer also cancels its queued evaluation Worker or notifies its live lease through Worker control, in the same storage transaction. An acknowledgement must present that exact live fence and cannot introduce a result or advance the poll cursor. Successful evaluation still publishes through the poll ledger.
+
+On creation within an authenticated managed conversation workspace, both Rust authorities can retain one private reference to the exact creating Turn and Attempt. It commits with the timer and carries IDs only. The dual-store fixture reference is 175 JSON bytes before storage overhead. An owner-scoped `timer.get` with `creator_evidence: true` returns the reference while that timer is active and the owning conversation still allows scheduling in its managed workspace. A future detached runner must independently revalidate the persisted Attempt identity and managed workspace against the current authority. Script and model execution require separate resident admission.
+
+The storage authority can admit one physical evaluation for an exact, active timer poll frontier through `timer.update` with an `evaluation` request. The caller supplies the committed poll count and the live Worker claim for the matching owner, timer and frontier. Both authorities record the admitting fence in the Worker replay cursor. `timer.poll.commit` with the same evaluation proof appends the poll, advances the timer and settles that Worker in one transaction. A successor Worker cannot repeat or settle an ambiguously started evaluation. Retrying an identical receipt recovers the original command result. The native literal checker uses these same Worker and poll transitions inside its authority transaction. Other evaluators still require a resident owner to claim the matching Worker before executing a process or calling a model.
 
 **Problem:** equal command output can hide model recovery or semantic changes; negative agreement does not validate a future positive edge. **Decision:** predicates use zero LLM calls; hybrid/semantic watchers retain verification and require JSON booleans. Cancellation fences model/tool boundaries; the shared no-progress guard stops repeated tool/result loops. **Alternatives rejected:** permanent output caching and promotion after three negative agreements can miss or falsely accept readiness; code-only errors never acquire an ungrounded model fallback.
 
@@ -551,7 +607,7 @@ consumer cannot accidentally initialize autonomous execution.
 
 Daily provider detection: see [model registration](../MODEL_REGISTRATION.md#daily-provider-detection).
 
-Daily-report readers gather owner-scoped state. Historical extraction bounds candidates before hydration, then derives statistics and its 800-character transcript once with a 128-turn retained prefix; lazy failure drops the day. Calendar/day counts send explicit local intervals; storage projects Turn timestamp scalars, bounds frozen decoding, and returns only distinct counts. The calendar month overview (`lib/daily_report/calendar_overview.py`) runs one shielded computation per owner month: concurrent requests await it, a departed request cancels nothing, and report or cost invalidation detaches it so its result is never cached. Its costs come from the per-Turn usage projection `conversation.turn_usage` ([STORAGE.md](../STORAGE.md#per-turn-usage-projection)), never from transcripts; settled past days persist in `daily_cost`. Reports commit idempotently; the durable owner reconstructs `reports:maintain`. Its reconstructible LLM analysis uses the same strict billing-stop admission; the same finite actual-429 allowance applies. Explicit scheduler prompts, timer/proactive polls, and attended Agent calls do not inherit either narrower policy.
+Daily-report readers gather owner-scoped state. Historical extraction bounds candidates before hydration, then derives statistics and its 800-character transcript once with a 128-turn retained prefix; lazy failure drops the day. The Rust calendar and day-count endpoints send explicit local intervals to the selected TofuDB or SQLite authority. Storage projects Turn timestamps, bounds frozen decoding, and counts each active conversation once per day for the requesting owner. The calendar month overview (`lib/daily_report/calendar_overview.py`) runs one shielded computation per owner month: concurrent requests await it, a departed request cancels nothing, and report or cost invalidation detaches it so its result is never cached. Its costs come from the per-Turn usage projection `conversation.turn_usage` ([STORAGE.md](../STORAGE.md#per-turn-usage-projection)), never from transcripts; settled past days persist in `daily_cost`. Reports commit idempotently; the durable owner reconstructs `reports:maintain`. Its reconstructible LLM analysis uses the same strict billing-stop admission; the same finite actual-429 allowance applies. Explicit scheduler prompts, timer/proactive polls, and attended Agent calls do not inherit either narrower policy.
 
 **Problem:** the LLM analysis copies whatever it saw in transcripts, and a stored report carried a full `sk-` provider key in a `tomorrow[].quick_action.prefill`; reports were also created 0644. **Decision:** every report write in `lib/daily_report/storage.py` (manual save, generated save, mutation) passes the payload through the owner's known-credential redactor (`lib/tool_results/credential_redaction.py`: vault, `server_config.json` and the owner's model-routing keys become `[redacted credential: <label>]`), then replaces each remaining bare `sk-` key shape with `[redacted credential: sk-key sha256:<12 hex>]`, and writes `mode=0o600`. **Alternatives rejected:** redacting only the LLM prompt (manual edits and model paraphrase still reach disk); a generic long-token rule (reports legitimately quote commit SHAs and ids, and unknown hex keys such as R2's are caught by the known set instead). Specs: `tests/daily_report/test_daily_report_secret_redaction.py`, `tests/json_store/test_private_config_files.py`.
 
@@ -626,13 +682,16 @@ into small items, and see roughly how far along each goal is: which items are
 done, in progress or not started. Unfinished items continue the next day, and
 he checks items off himself.
 
-**Decision:** the page is a goal tracker (`lib/myday/`,
-`contracts/myday_goals_v1.schema.json`, HTTP `routes/api_v1/myday.py`).
+**Decision:** the page is a goal tracker (`tofu-business-domains::myday`,
+`contracts/myday_goals_v1.schema.json`, HTTP `tofu-front-host::routes::myday`).
 
 - One portable record CAS per goal (`myday.goal.v1`, key `<owner>:<goalId>`)
   holds the goal's items. Goals are not dated: an unfinished item stays open
   across days, so carry-over needs no copy and nothing is reset per day. The
   day view is derived from item timestamps (`startedAt`, `completedAt`).
+  The SQLite transport admits My Day record reads, owner-prefixed pagination and
+  versioned writes under `myday.goal.v1`. The configured owner, goal key and
+  stored goal identity must agree before the write can reach the Sidecar.
 - Items keep stable IDs: `i-` random for owner items, `a-` derived from the
   goal and normalized text for suggestions, `w-` derived from the assignment
   for Worker evidence. Item status uses the checklist and task-board
@@ -647,26 +706,65 @@ he checks items off himself.
   by normalized text and derived ID. It never adds an item that exists in any
   state, keeps every adopted, owner, evidence and dismissed item as stored, and
   replaces only untouched pending proposals. One run per goal per process: a
-  reload joins it, a client disconnect never cancels it. The model call uses
-  this page's optional-analysis policy (strict billing-stop admission, the
-  optional 429 allowance, `dispatch_chat` defaults). A failed call changes
-  nothing.
+  reload joins it, and its caller can disconnect while the independent flight
+  continues. The native route compiles owner-authorized OpenAI Chat, OpenAI
+  Responses, Anthropic Messages or local text routes and checks the selected
+  credential against strict billing-stop admission. A scoped Codex subscription
+  uses the shared subscription network route and its selected first-party
+  destination. Before sending it verifies the owner routing revision, exact
+  account generation and bearer account grant. Expired or rotated account
+  credentials refuse delivery. An upstream 401 expires only the rejected
+  generation through the owner-scoped model-routing revision check, without
+  resending the provider request. A concurrent replacement remains eligible.
+  An unscoped Codex route can use the current service-owned legacy file login
+  when its owner, tenant, account claim and expiry are valid. The outgoing
+  request is bound to the bearer admitted for that flight. An enabled local
+  shared reference in a personal deployment can use the file-backed CLI
+  login from the service's Codex home. The reference, its owner and tenant,
+  and the CLI account must agree before sending. Expired service-owned file
+  logins with a refresh token use the existing token-store refresh lock.
+  Concurrent callers reuse the persisted refresh result. Before writeback the
+  route checks that the original record still exists and has not changed.
+  Terminal exchange rejection clears only that generation's refresh token.
+  A model HTTP 401 invalidates the exact rejected service-owned file bearer.
+  An existing refresh token can recover the login on a later request, and an
+  intervening replacement survives the older rejection. Desktop references
+  and CLI-managed refresh require separate lifecycle integration.
+  The route returns a rate-limit error if the
+  provider declines the optional call. Failed calls and incomplete Responses
+  preserve the goal record. A concurrent item edit is retained by
+  reapplying the suggestion merge to the latest goal version. A changed goal
+  title or request link prevents publishing suggestions from the earlier input.
 - Progress is an estimate with one explainable formula:
   `percent = floor(100 * completed / counted)`, null when nothing counts.
   Counted items are owner items, adopted suggestions, and Worker evidence that
   is not cancelled; every counted item weighs the same. Floor means 100 only
   when everything counted is done. The server computes it on every view.
+- Linked goal decomposition reads the exact source and Coordinator cohort
+  before requesting suggestions. The response projects current Worker evidence
+  with the saved suggestions.
+- The My Day request picker walks the owner's Coordinator bindings and reads
+  each project's newest assignment history page. SQLite restricts the binding
+  list and its cursors to that owner. A storage failure produces an API error
+  so the picker cannot mistake an unavailable history page for an empty one.
 - A goal can map to one Coordinator request (`link`: project, Coordinator,
-  `request.delegation.attemptId`, the owner's request Turn). Its Workers are
-  evidence items read fresh on every view, through one bounded source-cohort
-  read (`ProjectDispatchRepository.request_rows`) and the owner's live-task
-  set. No attempt, delivery or transcript is read: grant revoked → cancelled;
-  reworked by a later Worker → cancelled (superseded); Coordinator review
-  accept → completed; no execution → pending; live task → in progress
-  (running); review rework or reject → in progress; otherwise in progress
-  (awaiting review). A settled request is reported as such and is not turned
+  `request.delegation.attemptId`, the owner's request Turn). The native link
+  and goal-list routes read the selected owner's exact source cohort and
+  settlement from the project dispatch store. Worker state uses that evidence
+  and the owner's running jobs. A revoked or superseded grant is cancelled,
+  Coordinator acceptance completes the item, and rejection cancels it. A
+  Worker without execution is pending. Running, rework and awaiting review
+  are in progress. Worker evidence uses no attempt, delivery or transcript.
+  A settled request is reported as such and is not turned
   into done items. The owner's status on a Worker item is stored as an
-  override (`origin` evidence, `manual`); "follow Worker" removes it.
+  override (`origin` evidence, `manual`); "follow Worker" removes it. The
+  item PATCH verifies that the assignment belongs to the goal's exact linked
+  source and Coordinator, then uses the goal's versioned record write. If the
+  link changes before the write, the edit returns a conflict. Repeating the
+  same status or following already-unoverridden evidence keeps the record version.
+- Renaming, archiving, reopening, editing a checklist and deciding pending
+  suggestions all use the same versioned goal record. Responses for linked
+  goals include the current Worker evidence and recomputed progress.
 - Bounded load (DB measurement 2026-11-08: 249 concurrent calendar scans
   stalled the API host): one in-flight view load per owner and write
   generation on the server, and one in-flight goal load and one month load
@@ -676,6 +774,12 @@ he checks items off himself.
   its module, so no request imports a module on the serving loop: a first
   import there stalled the API host for 5.9 s on 2026-11-09 (a DolphinFS stat
   in the pinned import source).
+- For a personal deployment with a saved desktop Codex reference, native
+  decomposition reads the access snapshot from that exact paired device via
+  the Home command queue. The existing five-second pickup and result deadline
+  applies. The outbound provider authorization rechecks the saved reference,
+  active device credential, Home ceiling, access expiry, and bearer account.
+  The access snapshot lives in memory for that request.
 
 **Migration: archive.** The generated reports stay byte-identical under
 `data/config/daily_reports/<owner>/` and render read-only as a past day's
@@ -768,3 +872,18 @@ Problem: the 30-second tick ran command, python, prompt, optimizer and proactive
 ## Atomic execution settlement
 
 **Problem:** terminal bookkeeping hydrated every owner schedule, calculated cron presentation and then updated rows selected by an earlier execution witness. **Decision:** `scheduler.task.settle_execution` atomically matches owner, agent type and exact execution task ID. Rust maintains an owner-scoped execution index with exact document verification; legacy owners backfill once in the same transaction. SQL uses an owner/execution partial index and conditional UPDATE. Receipts replay the original result, and stale execution callbacks change zero rows. One index entry per eligible definition plus one native owner marker is retained until membership changes or deletion; no worker, cache or admission quota is added. A 256-definition fixture retained 257 index entries totaling 14,387 encoded key/value bytes; page, blob and receipt overhead are excluded. Settlement first uses the read-only `scheduler.task.execution_lookup` port. A proven absence skips command/receipt creation; matching or uninitialized legacy state enters atomic settlement with its ordinary receipt/outbox lifecycle. An empty native owner is checked against count and created-index witnesses; a nonempty legacy owner never treats a missing execution index as absence. End-to-end performance remains pending. **Alternatives rejected:** hydrating schedules does work unrelated to settlement; an application reverse map loses restart authority; read-then-update permits a later execution to be overwritten. Verify scheduler execution-settlement port, storage receipt/owner tests and native scheduler execution tests, including legacy backfill, OCC conflict and reopen.
+
+The owner-scoped task history HTTP route returns the latest requested window of
+completed scheduler results and agent attempts in commit order. The storage
+authority appends each result with the task counters and its command receipt.
+It appends an agent attempt when its owned Worker settles the exact active
+execution, in the transaction that commits its terminal status. An ongoing
+attempt is read from the task row and occupies the last entry of the window.
+The first result after upgrade also retains the previous result when the task
+row can substantiate it. Deleting a task retires its history with the task.
+One result adds one history row. The dual-store fixture projects 125–136
+encoded JSON bytes per result, excluding keys, storage indexes and WAL.
+
+Older records that existed only in the retired scheduler process cannot be
+recovered. Task rows that precede durable attempt history can substantiate their
+latest attempt. Unexecuted, missing and foreign tasks have empty history.

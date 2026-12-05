@@ -44,10 +44,13 @@ mod manual_compaction;
 mod direct_model_price;
 pub mod server;
 pub mod storage;
+mod timer_schedule;
 
 mod browser_bridge;
 mod motion_subtitles;
-mod colab_network;
+mod resource_network;
+mod research_protocol_draft;
+mod oci_runtime;
 
 pub use composition::{compose, BootReport, Composition};
 pub use config::{ConfigError, ServerConfig, StorageConfig};

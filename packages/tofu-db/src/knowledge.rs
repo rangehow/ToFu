@@ -1332,6 +1332,7 @@ fn scan_owner_assets(
     Ok(assets)
 }
 
+#[derive(Default)]
 struct AssetCounts {
     total: u64,
     pending: u64,
@@ -1885,6 +1886,7 @@ pub enum KnowledgeRequest {
     },
     DocumentPatch {
         document_id: String,
+        expected_scope_and_digest: Option<(String, String)>,
         scope: Option<String>,
         media_metadata_json: Option<String>,
         now_unix_ms: u64,
@@ -1898,10 +1900,13 @@ pub enum KnowledgeRequest {
     },
     DocumentReplace {
         document: ValidatedDocument,
+        expected_updated_at: Option<f64>,
         now_unix_ms: u64,
     },
     DocumentDelete {
         document_id: String,
+        expected_scope: Option<String>,
+        now_unix_ms: u64,
     },
     SettingsGet,
     SettingsPatch {
@@ -1982,12 +1987,19 @@ impl KnowledgeRequest {
             | Self::EnrichmentActivity
             | Self::OwnerClear => 0,
             Self::DocumentGet { document_id }
-            | Self::DocumentMetadata { document_id }
-            | Self::DocumentDelete { document_id, .. } => {
+            | Self::DocumentMetadata { document_id } => {
                 if !valid_document_id(document_id) {
                     return Err(invalid_input("invalid knowledge document identity"));
                 }
                 document_id.len()
+            }
+            Self::DocumentDelete { document_id, expected_scope, .. } => {
+                if !valid_document_id(document_id)
+                    || expected_scope.as_deref().is_some_and(|scope| !DOCUMENT_SCOPES.contains(&scope))
+                {
+                    return Err(invalid_input("invalid knowledge document delete condition"));
+                }
+                document_id.len() + expected_scope.as_ref().map_or(0, String::len)
             }
             Self::DocumentAssets {
                 document_id,
@@ -2006,6 +2018,7 @@ impl KnowledgeRequest {
             }
             Self::DocumentPatch {
                 document_id,
+                expected_scope_and_digest,
                 scope,
                 media_metadata_json,
                 now_unix_ms,
@@ -2019,6 +2032,9 @@ impl KnowledgeRequest {
                             .is_ok_and(|decoded| decoded.is_object())
                 });
                 if !valid_document_id(document_id)
+                    || expected_scope_and_digest.as_ref().is_some_and(|(expected, digest)| {
+                        !DOCUMENT_SCOPES.contains(&expected.as_str()) || sha256_digest(digest.clone()).is_err()
+                    })
                     || !scope_valid
                     || !metadata_valid
                     || (scope.is_none() && media_metadata_json.is_none())
@@ -2026,7 +2042,7 @@ impl KnowledgeRequest {
                 {
                     return Err(invalid_input("invalid knowledge document patch"));
                 }
-                document_id.len()
+                document_id.len() + expected_scope_and_digest.as_ref().map_or(0, |(scope, digest)| scope.len() + digest.len())
                     + scope.as_deref().map_or(0, str::len)
                     + media_metadata_json.as_deref().map_or(0, str::len)
             }
@@ -2355,12 +2371,21 @@ fn document_patch(
     transaction: &mut AuthorityTransaction,
     document_id: &str,
     scope: Option<&str>,
+    expected_scope_and_digest: Option<(&str, &str)>,
     media_metadata_json: Option<&str>,
     now_unix_ms: u64,
 ) -> io::Result<Option<Vec<u8>>> {
     let Some(mut record) = read_document_record(database, transaction, document_id)? else {
         return Ok(None);
     };
+    if let Some((expected_scope, digest)) = expected_scope_and_digest {
+        if record.sha256 != digest || (record.scope != expected_scope && scope != Some(record.scope.as_str())) {
+            return Err(crate::semantic_executor::conflict_fence("Knowledge document changed before sharing"));
+        }
+        if scope == Some(record.scope.as_str()) {
+            return document_metadata(database, transaction, document_id);
+        }
+    }
     let now = seconds(now_unix_ms);
     let mut assets = list_document_assets(database, transaction, document_id)?;
     let contribution_before = contribution(&record.scope, &assets);
@@ -2511,12 +2536,31 @@ fn document_replace(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     document: &ValidatedDocument,
+    expected_updated_at: Option<f64>,
     now_unix_ms: u64,
 ) -> io::Result<Option<Vec<u8>>> {
     let Some(current) = read_document_record(database, transaction, &document.id)? else {
         return Ok(None);
     };
     let old_assets = list_document_assets(database, transaction, &document.id)?;
+    if expected_updated_at.is_some_and(|expected| {
+        current.updated_at != expected || current.sha256 != document.sha256
+            || current.stored_name != document.stored_name || current.scope != document.scope
+            || current.created_at != document.created_at || current.name != document.name
+            || current.size_bytes != document.size_bytes
+            || current.media_metadata_json != document.media_metadata_json
+            || !old_assets.is_empty() || !document.assets.is_empty()
+    }) {
+        return Err(crate::semantic_executor::conflict_fence("Knowledge document changed before reindex"));
+    }
+    let mut reindexed;
+    let document = if let Some(expected) = expected_updated_at {
+        reindexed = document.clone();
+        reindexed.updated_at = seconds(now_unix_ms).max(expected.next_up());
+        &reindexed
+    } else {
+        document
+    };
     let old_names = old_assets
         .iter()
         .map(|asset| asset.stored_name.clone())
@@ -2544,10 +2588,43 @@ fn document_replace(
     encode_response(&response).map(Some)
 }
 
+/// Resolve and retain attended document input in the owning Turn transaction.
+pub(crate) fn retain_turn_documents(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    attachments: &Value,
+    now_unix_ms: u64,
+) -> io::Result<Vec<Value>> {
+    use tofu_contracts::document_attachments::{document_projection, submitted_document_ids};
+
+    let ids = submitted_document_ids(attachments).map_err(invalid_input)?;
+    let unavailable = || crate::semantic_executor::conflict_fence(
+        "A submitted document attachment is unavailable",
+    );
+    ids.into_iter().map(|id| {
+        let record = read_document_record(database, transaction, id)?.ok_or_else(unavailable)?;
+        let projection = document_projection(id, &metadata_json(&record, &AssetCounts::default()))
+            .ok_or_else(unavailable)?;
+                    let retained_scope = match record.scope.as_str() {
+                "draft" => Some("attachment"),
+                "library" => Some("shared"),
+                _ => None,
+            };
+            if let Some(retained_scope) = retained_scope {
+            document_patch(database, transaction, id, Some(retained_scope), None, None, now_unix_ms)?
+                .ok_or_else(unavailable)?;
+        }
+        Ok(projection)
+    }).collect()
+}
+
 fn document_delete(
+
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     document_id: &str,
+    expected_scope: Option<&str>,
+    now_unix_ms: u64,
 ) -> io::Result<Vec<u8>> {
     let Some(record) = read_document_record(database, transaction, document_id)? else {
         return encode_response(&json!({
@@ -2555,6 +2632,16 @@ fn document_delete(
             "document": Value::Null,
         }));
     };
+    if expected_scope.is_some_and(|scope| scope != record.scope) {
+        return encode_response(&json!({"deleted": false, "scope_mismatch": true}));
+    }
+    if expected_scope == Some("library")
+        && crate::turn::has_owned_document_attachment(database, transaction, document_id, &record.sha256)?
+    {
+        document_patch(database, transaction, document_id, Some("attachment"), None, None, now_unix_ms)?
+            .ok_or_else(|| invalid_data("Referenced knowledge document disappeared"))?;
+        return encode_response(&json!({"deleted":false,"library_membership_removed":true}));
+    }
     let counts = document_asset_counts(database, transaction, document_id)?;
     let assets = list_document_assets(database, transaction, document_id)?;
     let mut document = metadata_json(&record, &counts);
@@ -3338,6 +3425,7 @@ pub(crate) fn execute(
         } => document_content(database, transaction, document_id, *offset, *limit),
         KnowledgeRequest::DocumentPatch {
             document_id,
+            expected_scope_and_digest,
             scope,
             media_metadata_json,
             now_unix_ms,
@@ -3346,6 +3434,7 @@ pub(crate) fn execute(
             transaction,
             document_id,
             scope.as_deref(),
+            expected_scope_and_digest.as_ref().map(|(scope, digest)| (scope.as_str(), digest.as_str())),
             media_metadata_json.as_deref(),
             *now_unix_ms,
         ),
@@ -3358,10 +3447,11 @@ pub(crate) fn execute(
         } => document_create(database, transaction, document, *now_unix_ms).map(Some),
         KnowledgeRequest::DocumentReplace {
             document,
+            expected_updated_at,
             now_unix_ms,
-        } => document_replace(database, transaction, document, *now_unix_ms),
-        KnowledgeRequest::DocumentDelete { document_id } => {
-            document_delete(database, transaction, document_id).map(Some)
+        } => document_replace(database, transaction, document, *expected_updated_at, *now_unix_ms),
+        KnowledgeRequest::DocumentDelete { document_id, expected_scope, now_unix_ms } => {
+            document_delete(database, transaction, document_id, expected_scope.as_deref(), *now_unix_ms).map(Some)
         }
         KnowledgeRequest::SettingsGet => settings_get(database, transaction).map(Some),
         KnowledgeRequest::SettingsPatch {

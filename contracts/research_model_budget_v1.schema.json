@@ -2,6 +2,18 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "tofu.research-model-budget/v1",
   "title": "Immutable research model budget binding",
+  "x-tofu-publication": {
+    "protocol": "research-budgeted-publication/v1",
+    "runs": "research.runs.v1",
+    "index": "research.run_index.v1",
+    "budgets": "research.model_budget_bindings.v1"
+  },
+  "x-tofu-review-dispatch": "research-review-dispatch/v1",
+  "x-tofu-survey-map": "research-survey-map/v1",
+  "x-tofu-cached-discovery": {
+    "birth": "research-discovery-birth/v1",
+    "harvest": "research-discovery-harvest/v1"
+  },
   "type": "object",
   "additionalProperties": false,
   "required": [

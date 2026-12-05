@@ -71,6 +71,8 @@ struct RunRestore {
     next_event_sequence: u64,
     #[serde(default)]
     continuity_pending: bool,
+    #[serde(default)]
+    role_chain: Option<tofu_contracts::orchestration_role_chain::Cursor>,
     goal_status: String,
     goal_reason: String,
     goal_policy: Value,
@@ -138,6 +140,10 @@ fn valid_run_restore(request: &RunRestore) -> bool {
         && request.name.chars().count() <= 512
         && request.definition.is_object()
         && request.input.chars().count() <= MAX_ORCHESTRATION_RUN_CORE_BYTES
+        && request.role_chain.as_ref().is_none_or(|cursor| {
+            request.tenant_label.is_empty()
+                && request.definition.as_object().is_some_and(|definition| cursor.matches_definition(definition))
+        })
         && request.created_by.chars().count() <= 256
         && STATUSES.contains(&request.status.as_str())
         && request.created_at > 0
@@ -167,6 +173,7 @@ fn run_core(request: &RunRestore, owner: u64) -> RunCore {
 fn run_state(request: &RunRestore) -> RunState {
     RunState {
         continuity_pending: request.continuity_pending,
+        role_chain: request.role_chain.clone(),
         status: request.status.clone(),
         final_text: request.final_text.clone(),
         error: request.error.clone(),
@@ -182,7 +189,7 @@ fn run_state(request: &RunRestore) -> RunState {
 }
 
 fn run_snapshot(core: &RunCore, state: &RunState) -> Value {
-    json!({
+    let mut snapshot = json!({
         "id": core.id,
         "tenant_label": core.tenant_label,
         "orch_id": core.orch_id,
@@ -203,7 +210,11 @@ fn run_snapshot(core: &RunCore, state: &RunState) -> Value {
         "goal_policy": state.goal_policy,
         "goal_outcome": state.goal_outcome,
         "goal_stop_report": state.goal_stop_report,
-    })
+    });
+    if let Some(cursor) = &state.role_chain {
+        snapshot["role_chain"] = json!(cursor);
+    }
+    snapshot
 }
 
 fn restore_definition(

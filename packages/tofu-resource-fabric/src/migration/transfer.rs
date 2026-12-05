@@ -1,0 +1,302 @@
+//! Remote workspace transfers over the exact owner-registered SSH connection.
+//! Only the installed tofu-fabric helper and approved root are invoked remotely.
+use super::{
+    copy_verified, export_tree, import_tree, transport_tree_version, tree_version, TreeVersion,
+};
+use crate::{
+    access::SshAccess,
+    adapters::{
+        ssh::{fixed_command, pin_host, PinnedHost},
+        TransportError,
+    },
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use std::{
+    io::{self, BufReader, BufWriter, Read, Write},
+    path::Path,
+    process::{Command, ExitStatus, Stdio},
+};
+
+pub const WORKSPACE_TRANSPORT: &str = "workspace-transport-v1";
+const HELPER: &str = r#"exec tofu-fabric workspace-transport-v1 "$@""#;
+
+#[derive(Clone, Copy)]
+enum Operation {
+    Version,
+    Send,
+    Receive,
+}
+
+impl Operation {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Version => "version",
+            Self::Send => "send",
+            Self::Receive => "receive",
+        }
+    }
+}
+
+pub fn endpoint_version(root: &Path, access: Option<&SshAccess>) -> io::Result<TreeVersion> {
+    let Some(access) = access else {
+        return tree_version(root);
+    };
+    let pinned = pin(access)?;
+    let reply = remote(&pinned, Operation::Version, root, None)?
+        .stdin(Stdio::null())
+        .output()?;
+    check_status(reply.status)?;
+    parse_version(&reply.stdout)
+}
+
+pub fn transfer_verified(
+    source: &Path,
+    source_ssh: Option<&SshAccess>,
+    target: &Path,
+    target_ssh: Option<&SshAccess>,
+    expected: &TreeVersion,
+) -> io::Result<TreeVersion> {
+    if source_ssh.is_none() && target_ssh.is_none() {
+        return copy_verified(source, target, expected);
+    }
+
+    match endpoint_version(target, target_ssh) {
+        Ok(installed) if installed == *expected => {
+            return if endpoint_version(source, source_ssh)? == *expected {
+                Ok(installed)
+            } else {
+                Err(conflict("The source workspace changed before cutover."))
+            };
+        }
+        Ok(version) if version.files == 0 && version.directories == 0 && version.symlinks == 0 => {}
+        Ok(_) => return Err(conflict("The target workspace contains different files.")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let installed = match (source_ssh, target_ssh) {
+        (None, Some(access)) => {
+            let source = source.canonicalize()?;
+            let pinned = pin(access)?;
+            let mut receiver = remote(&pinned, Operation::Receive, target, Some(expected))?
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let sent = export_tree(
+                &source,
+                expected,
+                BufWriter::new(receiver.stdin.take().expect("piped workspace input")),
+            );
+            let reply = receiver.wait_with_output()?;
+            if reply.status.code() == Some(44) {
+                return Err(io::Error::from(io::ErrorKind::NotFound));
+            }
+            if let Err(error) = &sent {
+                if error.kind() == io::ErrorKind::InvalidData {
+                    return Err(conflict("The source workspace changed during transfer."));
+                }
+            }
+            check_status(reply.status)?;
+            sent?;
+            parse_version(&reply.stdout)?
+        }
+        (Some(access), None) => {
+            let target_parent = target.parent().ok_or_else(bad_request)?.canonicalize()?;
+            let target = target_parent.join(target.file_name().ok_or_else(bad_request)?);
+            let pinned = pin(access)?;
+            let mut sender = remote(&pinned, Operation::Send, source, Some(expected))?
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let installed = import_tree(
+                &target,
+                expected,
+                BufReader::new(sender.stdout.take().expect("piped workspace output")),
+            );
+            let status = sender.wait()?;
+            match installed {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                    check_status(status)?;
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "The SSH workspace stream ended early.",
+                    ));
+                }
+                result => result?,
+            }
+        }
+        (Some(source_access), Some(target_access)) => {
+            let source_host = pin(source_access)?;
+            let target_host = pin(target_access)?;
+            let mut receiver = remote(&target_host, Operation::Receive, target, Some(expected))?;
+            let mut sender = remote(&source_host, Operation::Send, source, Some(expected))?
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let stream = sender.stdout.take().expect("piped workspace output");
+            let reply = receiver.stdin(stream).output();
+            let status = sender.wait()?;
+            let reply = reply?;
+            if !status.success() && reply.status.code() == Some(75) {
+                check_status(status)?;
+            }
+            check_status(reply.status)?;
+            parse_version(&reply.stdout)?
+        }
+        (None, None) => unreachable!("mounted copy uses its own fast path"),
+    };
+    if &installed != expected {
+        return Err(conflict(
+            "The receiving node reported a different workspace version.",
+        ));
+    }
+    Ok(installed)
+}
+
+pub fn stream_workspace_from(
+    source: &Path,
+    ssh: Option<&SshAccess>,
+    expected: &TreeVersion,
+    mut stream: impl Write,
+) -> io::Result<()> {
+    let Some(ssh) = ssh else {
+        return export_tree(&source.canonicalize()?, expected, BufWriter::new(stream));
+    };
+    let pinned = pin(ssh)?;
+    let mut sender = remote(&pinned, Operation::Send, source, Some(expected))?
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let copied = io::copy(
+        &mut sender.stdout.take().expect("piped workspace output"),
+        &mut stream,
+    );
+    drop(stream);
+    let status = sender.wait()?;
+    copied?;
+    check_status(status)
+}
+
+pub fn stream_workspace_to(
+    target: &Path,
+    ssh: Option<&SshAccess>,
+    expected: &TreeVersion,
+    mut stream: impl Read,
+) -> io::Result<TreeVersion> {
+    let Some(ssh) = ssh else {
+        let parent = target.parent().ok_or_else(bad_request)?.canonicalize()?;
+        let target = parent.join(target.file_name().ok_or_else(bad_request)?);
+        return import_tree(&target, expected, BufReader::new(stream));
+    };
+    let pinned = pin(ssh)?;
+    let mut receiver = remote(&pinned, Operation::Receive, target, Some(expected))?
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let copied = io::copy(
+        &mut stream,
+        &mut receiver.stdin.take().expect("piped workspace input"),
+    );
+    let output = receiver.wait_with_output()?;
+    check_status(output.status)?;
+    copied?;
+    parse_version(&output.stdout)
+}
+
+fn pin(access: &SshAccess) -> io::Result<PinnedHost> {
+    pin_host(access.clone()).map_err(|error| {
+        let detail = match error {
+            TransportError::Refused { detail } => detail,
+            _ => "The registered SSH host key could not be pinned.".into(),
+        };
+        io::Error::new(io::ErrorKind::PermissionDenied, detail)
+    })
+}
+
+fn remote(
+    pinned: &PinnedHost,
+    op: Operation,
+    root: &Path,
+    expected: Option<&TreeVersion>,
+) -> io::Result<Command> {
+    let path = root.to_str().ok_or_else(bad_request)?;
+    let mut operands = vec![STANDARD.encode(op.as_str()), STANDARD.encode(path)];
+    if let Some(expected) = expected {
+        let data = serde_json::to_vec(expected).map_err(io::Error::other)?;
+        operands.push(STANDARD.encode(data));
+    }
+    let args = fixed_command(&pinned.access, HELPER, &operands)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.message))?;
+    let mut command = Command::new("ssh");
+    command.args(args.argv).stderr(Stdio::null());
+    Ok(command)
+}
+
+pub fn run_workspace_transport(arguments: Vec<String>) -> std::process::ExitCode {
+    let result = run_helper(arguments);
+    if let Err(error) = result {
+        return std::process::ExitCode::from(match error.kind() {
+            io::ErrorKind::NotFound => 44,
+            io::ErrorKind::AlreadyExists
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::InvalidInput => 42,
+            _ => 75,
+        });
+    }
+    std::process::ExitCode::SUCCESS
+}
+
+fn run_helper(arguments: Vec<String>) -> io::Result<()> {
+    let decode = |arg: &str| STANDARD.decode(arg).map_err(|_| bad_request());
+    let [op, path, remaining @ ..] = arguments.as_slice() else {
+        return Err(bad_request());
+    };
+    let op = decode(op)?;
+    let path = decode(path)?;
+    let root = Path::new(std::str::from_utf8(&path).map_err(|_| bad_request())?);
+    if !root.is_absolute() {
+        return Err(bad_request());
+    }
+    let input = io::stdin().lock();
+    let mut output = BufWriter::new(io::stdout().lock());
+    let version = match (op.as_slice(), remaining) {
+        (b"version", []) => transport_tree_version(root)?,
+        (b"send", [version]) => {
+            let expected = parse_version(&decode(version)?)?;
+            return export_tree(root, &expected, output);
+        }
+        (b"receive", [version]) => {
+            let expected = parse_version(&decode(version)?)?;
+            import_tree(root, &expected, input)?
+        }
+        _ => return Err(bad_request()),
+    };
+    serde_json::to_writer(&mut output, &version).map_err(io::Error::other)?;
+    output.flush()
+}
+
+fn parse_version(bytes: &[u8]) -> io::Result<TreeVersion> {
+    let version: TreeVersion = serde_json::from_slice(bytes).map_err(|_| bad_request())?;
+    if version.sha256.len() != 64 || !version.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(bad_request());
+    }
+    Ok(version)
+}
+
+fn check_status(status: ExitStatus) -> io::Result<()> {
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(42) => Err(conflict("The registered SSH workspace changed or contains unsupported entries.")),
+        Some(44) => Err(io::Error::from(io::ErrorKind::NotFound)),
+        Some(127) => Err(io::Error::new(io::ErrorKind::NotConnected, "Install the tofu-fabric workspace transfer helper on the registered SSH node.")),
+        _ => Err(io::Error::new(io::ErrorKind::NotConnected, "The SSH workspace operation was interrupted. Check the registered connection and retry.")),
+    }
+}
+
+fn conflict(reason: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+fn bad_request() -> io::Error {
+    conflict("The workspace transfer received an invalid request or version.")
+}

@@ -11,8 +11,7 @@
 //! - `GET` / `HEAD` `/api/v4/knowledge/documents/{document_id}/content`
 //! - `DELETE` `/api/v4/knowledge/documents/{document_id}` (unshares `shared`
 //!   docs to `attachment`, or removes `library` docs + files cleanly)
-//! - `GET` / `HEAD` `/api/v4/knowledge/assets/{asset_id}` (raw non-thumbnail
-//!   reads; `?thumbnail=1|true|yes` falls through to Python for Pillow resizing)
+//! - `GET` / `HEAD` `/api/v4/knowledge/assets/{asset_id}` serves the original for asset and preview URLs.
 //!
 //! Intentionally kept proxied to Python:
 //! - `POST /api/v4/knowledge/documents` (multipart ingest, PDF/OOXML/OCR/HTML parsing)
@@ -30,7 +29,7 @@ use http::header::{HeaderName, HeaderValue, CACHE_CONTROL, CONTENT_LENGTH, CONTE
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io::Read;
 
 const DOCUMENT_CATEGORIES: [&str; 10] = [
     "all",
@@ -278,10 +277,7 @@ pub(crate) async fn handle(
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            handle_asset(
-                routes, method, path, &asset_id, query, principal, request_id,
-            )
-            .await
+            Some(handle_asset(routes, method, path, &asset_id, principal, request_id).await)
         }
     }
 }
@@ -324,7 +320,7 @@ fn json_int_default_zero(val: Option<&Value>) -> i64 {
     }
 }
 
-fn row_to_document(row: &Map<String, Value>) -> Value {
+pub(super) fn row_to_document(row: &Map<String, Value>) -> Value {
     let warnings = row
         .get("warnings_json")
         .and_then(Value::as_str)
@@ -653,19 +649,11 @@ async fn handle_asset(
     method: &Method,
     path: &str,
     asset_id: &str,
-    query: Option<&str>,
     principal: Option<&AuthContext>,
     request_id: &str,
-) -> Option<Response<BoxBody>> {
-    // Thumbnail generation uses Pillow in Python; proxy cleanly when requested.
-    if let Some(thumb) = query_param(query, "thumbnail") {
-        if matches!(thumb.to_ascii_lowercase().as_str(), "1" | "true" | "yes") {
-            return None;
-        }
-    }
-
+) -> Response<BoxBody> {
     let Some(owner) = require_owner_id(principal) else {
-        return Some(v4_unauthorized(method, path, request_id));
+        return v4_unauthorized(method, path, request_id);
     };
 
     let mut payload = Map::new();
@@ -674,48 +662,38 @@ async fn handle_asset(
 
     let raw = match routes.query("knowledge.asset.get", payload).await {
         Ok(value) => value,
-        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
     let Some(row) = raw.as_object() else {
-        return Some(v4_not_found(
+        return v4_not_found(
             method,
             "Knowledge asset not found",
             path,
             request_id,
-        ));
+        );
     };
-    let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("");
-    if stored_name.is_empty()
-        || stored_name.contains('/')
-        || stored_name.contains('\\')
-        || stored_name.contains('\0')
-        || Path::new(stored_name).file_name().and_then(|n| n.to_str()) != Some(stored_name)
-    {
-        return Some(v4_not_found(
-            method,
-            "Knowledge asset not found",
-            path,
-            request_id,
-        ));
-    }
-
-    let asset_path = routes
-        .data_dir()
-        .join("knowledge-files")
-        .join(owner.to_string())
-        .join("assets")
-        .join(stored_name);
-
-    let bytes = match tokio::fs::read(&asset_path).await {
-        Ok(data) => data,
-        Err(_) => {
-            return Some(v4_not_found(
+    let stored_name = row.get("stored_name").and_then(Value::as_str).unwrap_or("").to_owned();
+    let data_dir = routes.data_dir().to_path_buf();
+    let headers_only = method == Method::HEAD;
+    let result = tokio::task::spawn_blocking(move || {
+        let mut file = super::knowledge_source::open_asset(&data_dir, owner, &stored_name)?;
+        if headers_only {
+            return Ok::<_, std::io::Error>((file.metadata()?.len(), Bytes::new()));
+        }
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok((bytes.len() as u64, Bytes::from(bytes)))
+    }).await;
+    let (len, bytes) = match result {
+        Ok(Ok(original)) => original,
+        _ => {
+            return v4_not_found(
                 method,
                 "Knowledge asset not found",
                 path,
                 request_id,
-            ));
+            );
         }
     };
 
@@ -725,13 +703,7 @@ async fn handle_asset(
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
 
-    let len = bytes.len();
-    let body = if method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(bytes))
-    };
-    let mut response = Response::new(body);
+    let mut response = Response::new(full_body(bytes));
     *response.status_mut() = StatusCode::OK;
     if let Ok(value) = HeaderValue::from_str(mime) {
         response.headers_mut().insert(CONTENT_TYPE, value);
@@ -746,12 +718,12 @@ async fn handle_asset(
         HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
-    Some(response)
+    response
 }
 
 // ── Knowledge writes & lexical search ──────────────────────────────────
 
-async fn fetch_default_status_payload(
+pub(super) async fn fetch_default_status_payload(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<Value, RouteStorageError> {
@@ -884,64 +856,43 @@ async fn handle_delete_document(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let mut get_payload = Map::new();
-    get_payload.insert("user_id".to_owned(), Value::from(owner));
-    get_payload.insert(
-        "document_id".to_owned(),
-        Value::String(document_id.to_owned()),
-    );
-    let raw = match routes.query("knowledge.document.get", get_payload).await {
-        Ok(val) => val,
-        Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
+    let missing = || v4_not_found(method, "Knowledge document not found", path, request_id);
+    let doc = match super::media::fetch_doc_metadata(routes, owner, document_id).await {
+        Ok(Some(doc)) => doc,
+        Ok(None) => return missing(),
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let Some(doc) = raw.as_object() else {
-        return v4_not_found(method, "Knowledge document not found", path, request_id);
-    };
-    let scope = doc
-        .get("scope")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("library");
-    if matches!(scope, "draft" | "attachment") {
-        return v4_not_found(method, "Knowledge document not found", path, request_id);
-    }
-    if scope == "shared" {
-        let mut patch = Map::new();
-        patch.insert("user_id".to_owned(), Value::from(owner));
-        patch.insert(
-            "document_id".to_owned(),
-            Value::String(document_id.to_owned()),
-        );
-        patch.insert("scope".to_owned(), Value::String("attachment".to_owned()));
-        let cmd_id = random_hex(12)
-            .ok()
-            .map(|s| format!("knowledge.document.scope:{owner}:{s}"));
-        match routes
-            .command("knowledge.document.patch", patch, cmd_id)
-            .await
-        {
-            Ok(Value::Null) => {
-                return v4_not_found(method, "Knowledge document not found", path, request_id)
+    match doc.get("scope").and_then(Value::as_str) {
+        Some("shared") => {
+            let Some(digest) = doc.get("sha256").and_then(Value::as_str) else {
+                return super::v4_internal_error(method, "Knowledge document has no source digest", path, request_id);
+            };
+            let patch = Map::from_iter([
+                ("user_id".into(), json!(owner)),
+                ("document_id".into(), json!(document_id)),
+                ("expected_scope".into(), json!("shared")),
+                ("expected_sha256".into(), json!(digest)),
+                ("updates".into(), json!({"scope":"attachment"})),
+            ]);
+            let command = super::http_idempotency_command_id(
+                "knowledge.document.remove_library_membership", owner, document_id, headers, request_id,
+            );
+            match routes.command("knowledge.document.patch", patch, Some(command)).await {
+                Ok(updated) if updated["scope"] == "attachment" => {}
+                Ok(_) => return missing(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             }
-            Ok(_) => {}
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         }
-    } else {
-        match crate::routes::media::delete_knowledge_document_and_files(
-            routes,
-            owner,
-            document_id,
-            headers,
-            request_id,
-        )
-        .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
-                return v4_not_found(method, "Knowledge document not found", path, request_id)
+        Some("library") => {
+            match super::media::delete_knowledge_document_and_files(
+                routes, owner, document_id, Some("library"), headers, request_id,
+            ).await {
+                Ok(true) => {}
+                Ok(false) => return missing(),
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             }
-            Err(err) => return v4_storage_problem(method, &err, path, request_id, false),
         }
+        _ => return missing(),
     }
     match fetch_default_status_payload(routes, owner).await {
         Ok(status) => v4_json_response(method, StatusCode::OK, &status, request_id),

@@ -3,8 +3,16 @@
 The Rust front host now serves the resource catalog from the Resource Fabric
 crate and the selected storage authority. The Resources workspace uses that
 snapshot for search, resource detail, connections, and topology. From ordinary
-chat, `resource_query` reads registered resource identities. Active remote
-execution, Colab lifecycle, and migration jobs require their own runtime wiring.
+chat, `resource_query` reads registered resource identities and
+`resource_change` prepares reviews. Approved Colab allocations support isolated
+execution and transfers through `resource_execute`. Workspace bindings whose
+source and target are registered directories mounted on Home can be moved
+through the same resource review. A registered external HTTP service can
+switch to a prepared endpoint and roll back under this review. The same
+review can move an existing model deployment between authorized
+OpenAI-compatible connections through its model-routing authority. Approved
+stateless OCI images can run on Home. Native-node workspace transfer still
+requires a remote staging adapter.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -121,6 +129,23 @@ Every node manifest separates five layers across seven resource dimensions
 5. **Authorization**: stays external (Home ceilings, grants, exports) and is
    never trusted from node self-reports.
 
+### Registered SSH storage and native reachability
+
+Refreshing an SSH node collects OS, compute and toolchain facts and checks
+its registered workspace directories in the same pinned SSH session.
+Storage evidence reports the roots that answered and filesystem capacity
+when they share one reported filesystem. Disk measurements are observational.
+The SSH probe stores one latest observation per owner and node. Its digest
+binds the observation to the registered connection and roots. Discovery
+refreshes leave the reviewed configuration revision available for approval.
+The loopback SSH fixture recorded 1,109 JSON bytes for one observation.
+
+Native network discovery requests HTTP status for each configured endpoint
+through the node’s existing route authority. Declarations referring to the
+same URL reuse its result for that refresh. Probe bodies and transport error
+text stay outside the manifest. Fetching page contents was rejected because
+directed reachability requires only status, latency, and the observed route.
+
 ### Secret redaction guard
 
 Manifests and deltas strictly forbid secret material (keys such as `api_key`,
@@ -139,12 +164,16 @@ response.
   no capability degradation.
 - Native nodes (`packages/tofu-node/src/inventory/`) send a full manifest on
   initial connect and on `manifest_resync_required`, and incremental
-  `InventoryDelta` frames (`base_seq` → `next_seq`, `boot_id`) on subsequent
+  `InventoryDelta` frames (`base_generation`, `generation`, `boot_id`) on subsequent
   changes.
-- On sequence gap or `boot_id` change, Rust `apply_delta` returns
-  `ResyncRequired`, `bridge.py` sets `manifest_resync_required: true`, and
+- On a generation gap or `boot_id` change, Rust `apply_delta` returns
+  `ResyncRequired`, the bridge reports `manifest_resync_required: true`, and
   `tofu-node`'s `InventoryTracker` resends a full manifest snapshot on the next
   poll without dropping the session.
+- On SQLite, the bridge publishes observations with the current node key and
+  expected record version. Resource inventory reads the same owner's config,
+  native manifests and SSH observation pages. The SQL transport checks the
+  owner, node identity, expected version and observation cursor.
 
 ## Network Fabric & directed reachability
 
@@ -322,9 +351,21 @@ The main workspace remains reachable at `#/devices`. Its default view is a
 searchable catalog. Connection settings and topology open on demand. Chat
 handoff preserves the existing draft and requires the user to send it.
 `resource_query` returns registration identities without credentials,
-configuration bodies, or claims about live placement. It is advertised in
-ordinary owner conversations with storage when the tool engine supports
-conversation interaction.
+or configuration bodies. It is advertised in ordinary owner conversations
+with storage when the tool engine supports conversation interaction.
+The optional `placement` request resolves a workspace, execution
+requirements, model service, dependency service, and an observed network
+target using the owner’s inventory and existing placement authorities. The
+response is compact and contains the selected resource and transport IDs.
+Runtime requirements need fresh toolchain evidence before ranking. Network
+placement uses fresh, credential-bound observations from paired nodes and
+starts from the selected execution or storage node, with Home as the default.
+The query never starts probes or launches work.
+
+Sending every observed node, capability, and relationship to the model was
+rejected in favor of returning the requested plan from a single tool call.
+Ranking nodes before checking required toolchains was rejected because a
+higher-ranked node without the runtime could hide an eligible node.
 
 ### Reviewing and applying registrations
 
@@ -350,7 +391,29 @@ One change adds one owner-scoped control record. A pending apply stores
 one versioned configuration copy. Terminal states discard that copy and
 retain the intent, approval identity and final status. Status reads make
 no durable writes. External-service registration starts with unknown
-health and no invocation grant. A configured SSH workspace is read-only.
+health and no invocation grant. An SSH workspace starts read-only unless
+the owner explicitly approves write access to its registered root.
+
+### Registering a workspace in chat
+
+Specify the workspace name and its existing Home directory in the
+conversation. `register_workspace` returns a review with the directory and
+the requested access. Approval checks the canonical directory and saves its
+resource, root grant, and primary logical binding together. The default is
+read-only. An explicit write request appears in the review. The Home server’s
+own storage is excluded.
+
+For a paired node, the same change can name one of that node’s advertised
+workspace shares. `resource_query` with `shared_roots_on` returns the
+share and filesystem identities from its current credential-bound manifest.
+The registration review displays the node and directory. Confirmation checks
+the share’s ID, exact path, filesystem and access against the current manifest
+and Home policy.
+
+An automatically registered current directory was rejected because a
+conversation may use an unintended working directory. The saved logical ID
+survives a later move and can be used in resource placement queries.
+The settled route fixture used a 265-byte approval record.
 
 ### Google Colab discovery and allocation
 
@@ -392,13 +455,219 @@ or checking status resumes the persisted request. The server verifies the
 runtime by name and uses the saved Google operation when it has one. If the
 create reply went missing, a replay uses the same UUID and runtime name. A
 different Google grant requires a new review. Public receipts omit provider
-tokens and connection URLs. The assigned-runtime receipt is available to
-subsequent execution wiring.
+tokens and connection URLs. The assigned-runtime receipt authorizes Colab execution under the scope below.
 
-Isolated task sessions and file transfer still need runtime integration.
-[Colab runtime API](https://developers.google.com/colab/api/reference/rest)
-and [Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server)
+### Colab execution receipts
+
+Ordinary owner conversations with a configured Colab client can invoke
+`resource_execute` with an approved Colab allocation and Python source.
+An allocation created in a conversation can run code only there. An
+owner-approved resource-page allocation can be named from an ordinary
+conversation belonging to that owner. The review links back to chat with the
+allocation ID prefilled. The resident rechecks the allocation's
+Google grant and refreshes its encrypted credentials through the shared
+outbound authority. Delegated roles do not receive the execution tool.
+
+Each run reserves one owner- and conversation-bound receipt before sending
+code. It uses a dedicated Google Jupyter kernel and a directory under
+`/content/tofu-runs/` named by the run ID. Existing receipts still resolve
+under `~/.tofu-colab/`. Google kernels on the same runtime
+share the runtime filesystem. The remote wrapper creates an exclusive
+receipt before entering the supplied Python and records terminal status with
+an atomic rename. Colab runs the supplied Python in its hosted kernel.
+
+A lost response settles the Tofu effect as unknown. Given the same run ID,
+the tool checks the stored result or reads the remote receipt. Recovery
+can confirm completed work with an unavailable output and never resends the
+original Python. The MCP transport disables SDK session-expiry replay.
+Confirmed executions attempt to close their dedicated kernel. A run whose
+state is still unknown can retain its kernel until its next receipt check.
+
+The storage record holds one identity, source digest, and settlement per
+run. The resident lost-reply fixture used 437 JSON bytes for its
+metadata-only settled run. Settled calls retain delivered text output,
+truncation information, and each uploaded input's path, byte count, and
+SHA-256. Reconciliation after a lost result retains terminal metadata.
+
+### Home and Colab file transfers
+
+In chat, ask to run with a file from the current Home project or ask to copy
+one output back. For execution, `inputs` pairs each Home-relative `path`
+with an optional Colab-relative `name`. To fetch a file, call the same tool
+with `run_id` and `download` containing the run-relative `path` and
+Home-relative `to`. The resident uses the conversation's selected Home
+project or managed workspace and respects its read-only paths for downloads.
+
+The owner-bound MCP host obtains the selected runtime's short-lived proxy
+credential through the Google runtime API. The shared outbound authority
+sends the file bytes directly to that runtime. The model sees file receipts.
+The Colab kernel checks the uploaded files' SHA-256 before user code starts.
+Home downloads stream to an adjacent private temporary file and publish
+atomically after length and SHA-256 verification. Retrying the same download
+can acknowledge an existing identical file. Different files at the destination
+stay in place. A hidden or legacy Colab output may use a per-transfer snapshot
+that the MCP host removes after the attempt. Abrupt host termination may leave
+temporary files until they are removed or the Colab runtime expires; run files
+and downloaded files have the usual workspace lifetimes.
+
+Putting base64 in tool arguments was rejected because it would put user file
+bytes in chat history and incur model token costs. Replaying an ambiguous
+chunk append was also rejected. A confirmed upload failure settles the run
+before user code, and a new Turn can start a fresh run after the input is fixed.
+
+[Colab runtime API](https://developers.google.com/colab/api/reference/rest),
+[Google web OAuth](https://developers.google.com/identity/protocols/oauth2/web-server),
+[Colab MCP execution](https://developers.google.com/colab/api/reference/mcp/tools_list/execute_code)
+and [Colab runtime file access](https://developers.google.com/colab/api/reference/mcp/tools_list/get_runtime)
 define the provider boundary.
+
+### Moving a registered workspace
+
+From chat, ask to move a registered workspace to a registered destination.
+`resource_change` drafts the move using `workspace_id`, the `alias` when the
+workspace has several bindings, and `target_resource_id`. An administrator
+confirms it in Resources. The source requires a root read grant and the
+destination requires root read and write grants. The destination is an empty
+directory or an available path in an existing parent. A copy that already
+matches the approved version can be reused after an interrupted request.
+
+The migration holds a Home-wide exclusive lease scoped to the owner,
+workspace, and alias. It measures the source, copies into a private sibling
+directory, and verifies both trees against the same content version before
+publishing the destination. The stamp includes file bytes, names, modes,
+directories, and relative symlinks without parent components. Source files remain available.
+The original logical workspace ID, alias, and access mode are carried to the
+destination's registered resource. A config CAS switches that binding after
+copy verification. A restart uses the same saved candidate and command
+identity to settle a lost cutover reply.
+
+Use `rollback_workspace` with the original move's `change_id` to request a
+second review. Rollback checks the original and current copies against the
+move receipt and restores the original binding when both match. If either
+side contains newer work, the copies remain available and the receipt
+reports the conflict. Existing conversation project paths that name an
+absolute filesystem folder continue to refer to that folder. Linux Home can
+move a mounted workspace or stream the same files between owner-registered
+SSH roots and paired POSIX nodes. Home relays cross-node streams. Place the
+target beneath a directory that permits atomic sibling publication.
+
+An SSH workspace uses its registered account and exact pinned host key.
+To receive a copy, grant write access to the exact destination root in the
+SSH registration review. Install the matching Rust `tofu-fabric` binary on
+that account’s PATH for
+`workspace-transport-v1`. SSH discovery remains available without the binary.
+The source and destination use descriptor-relative I/O and verify the same
+content version on both ends. Only the data stream traverses Home. The
+approved move retains the SSH access ID and a digest of its settings. A paired POSIX node can use its locally declared share once the owner adds
+the advertised resource ID and exact path through the workspace review and
+grants access.
+The node must advertise `workspace_transfer`. The Home device policy and
+the node’s own write switch must both allow a target write. The Home sends
+the request through the existing authenticated desktop command queue. The
+paired credential and one-time transfer ID bind a separate binary stream
+to the active move. Registration and verification results contain only
+content stamps. The native route can reuse the original copy procedure
+after an interrupted transfer.
+
+Putting files in desktop poll results was rejected because the poll has
+bounded JSON messages. The native path reuses the descriptor-based tree
+format and atomic installation used by mounted and SSH workspaces.
+
+Writing the destination tree in place was rejected because interruption could
+make a partially populated tree available under a switched binding. The
+persistent layout is one resource-change record per review, one zero-byte
+lease inode per migrated binding, and the files the operator chose to copy.
+The settled route fixtures measured 845 JSON bytes for Home and 982 for SSH. The version
+stores counts and one SHA-256 digest for the tree. Only an
+unsettled cutover keeps the exact candidate config. The process cleans up
+its staging directory on ordinary failures. A host terminated mid-copy may
+leave a private `.tofu-migration-*` directory beside the target.
+
+### Switching a prepared external service endpoint
+
+Ask in chat to move the existing service ID to the new HTTP(S) URL.
+`move_service` accepts the destination and an optional `health_endpoint` on
+the same origin. The review displays both addresses. The owner confirms
+before Home performs a GET readiness check. The shared outbound authority
+uses its owner-scoped route, sends no service credential, and returns any
+redirect as an unready result. A successful response allows the existing
+resource config CAS to publish the new endpoint. The service and node IDs,
+grants, and dependency links retain their identities. A failed check leaves
+the current endpoint active, and repeating confirmation checks the same URL.
+
+`rollback_service` takes the applied change ID, with an optional readiness URL
+on the original origin. It checks that the applied endpoint is still current,
+probes the original destination, and publishes the original URL. A later
+cutover requires its own rollback review. The operation manages references
+to already-running services. Deploying an image or stopping a running service
+requires its runtime owner.
+
+Replacing the registration was rejected because it would change resource
+identity and dependent references. Accepting operator-reported readiness
+alone was rejected in favor of a real request through the same outbound
+authority. The persisted record contains the approved source and destination
+and the cutover revision. The route fixture measured 677 JSON bytes for its
+settled cutover. The exact candidate config is retained while the cutover
+awaits settlement, and a replay recovers its receipt by command ID.
+
+### Switching a model deployment to a prepared connection
+
+Ask in chat to move a model to the registered target connection. When a model
+has several deployments, choose the deployment ID for the source connection. The `move_model_endpoint` draft opens in Resources. Preparation
+resolves the original and target addresses in the authenticated tenant's
+routing revision and shows the model's exact request name. The target must
+have an enabled direct OpenAI-compatible connection with the same protocol
+and provider access. The routing compiler checks an existing model grant on
+the destination. This path supports API-key and local-identity grants.
+
+Approval checks the target connection's OpenAI-compatible model catalog at
+its `/models` URL. An explicit `catalog_endpoint` may specify another
+catalog URL on the connection's origin. The exact outbound transport sends
+the destination connection's existing authorized headers. The probe reads
+the catalog without making an inference request. Home requires the exact
+wire model ID before updating the deployment. It keeps the model, offering,
+deployment, connection, and credential identities and the granted scopes.
+The routing authority publishes the update using its native
+`model_routing.commit` CAS. A saved command ID recovers a lost reply.
+
+Request `rollback_model_endpoint` with the applied change ID. Preparation
+rechecks the original connection's current eligibility in the same tenant.
+Approval reads that connection's catalog before restoring the original
+binding. A changed routing revision requires a new review.
+
+Creating a second model registry was rejected because the current model
+routing document already owns deployment and credential bindings. The
+finished resource record keeps the reviewed connection IDs and addresses and
+the committed revision. The route fixture measured 667 JSON bytes for its
+settled model cutover. Only the pending cutover keeps the candidate document.
+Provider credential bytes stay in the existing secret authority.
+
+### Deploying an approved stateless OCI service on Home
+
+Ask in chat to deploy an existing OCI image as a service. The
+`deploy_oci_service` draft contains its name, image pinned by SHA-256,
+container HTTP port, and optional readiness path. The resource review
+displays the image reference and port before granting permission to pull or
+start it. Home uses its local Docker daemon, with a read-only container root,
+an ephemeral `/tmp`, and a loopback listener. Image-declared persistent
+volumes and privileged host options are outside this stateless service
+contract. Docker Engine 28 or later is required for localhost publication
+isolation. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+The approved change ID identifies the container across lost replies. The
+runtime checks the exact image and owner labels before starting or reusing
+that container. Home verifies the registered readiness path through the
+shared outbound authority, then publishes the service in Resources with a
+config CAS. Use the pending review to check readiness until it is available.
+The running container's endpoint is retained in the receipt if a concurrent
+configuration edit prevents registration.
+
+Starting an image tag was rejected because tags can resolve to different
+content after approval. Publishing across all host interfaces was rejected
+because network sharing is its own resource operation. The settled record
+retains the container ID, loopback endpoint and registration revision.
+The settled mock-runtime route fixture measured 573 JSON bytes. Only the
+pending registration retains the candidate config.
 
 ## Verification and limits
 
@@ -406,14 +675,21 @@ define the provider boundary.
 cargo test --locked --offline -p tofu-resource-fabric
 cargo test --locked --offline --manifest-path packages/tofu-front-rs/host/Cargo.toml --test native_routes_wave7
 cargo check --locked --offline --manifest-path packages/tofu-execution-host/Cargo.toml
+cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml --test engine_resident_serve resident_colab_execution
+cargo test --locked --offline --manifest-path packages/tofu-mcp/Cargo.toml --lib managed_colab
 npm run test:unit -- frontend/src/features/devices
 npm run typecheck:modules
 ```
 
 The HTTP tests exercise scoped projections and version conflicts plus a bound
-node's manifest, stale delta, and a different credential's poll. Live SSH,
-native bridge command delivery, authentic Google Colab execution, and actual
-cross-node cutover are separate runtime exercises.
+node's manifest, stale delta, and a different credential's poll. The
+`workspace_ssh` integration test uses a loopback SSH server with an ephemeral
+key and verifies Home↔SSH and SSH↔SSH copy, replay, and target preservation.
+The native route fixture launches a real paired POSIX client and moves a
+3 MiB file in both directions, including a rollback. Authentic Google Colab
+execution is a separate runtime exercise. The
+workspace migration fixture copies binary files on disk and tests lost-reply
+recovery, conflicting rollback, and a successful rollback.
 
 ## Alternatives considered
 

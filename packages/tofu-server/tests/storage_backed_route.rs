@@ -22,10 +22,12 @@ use tofu_db::semantic::{admit_request, AuthenticatedScope};
 use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct PausedStorageCommand {
     operation: &'static str,
     kind: Option<&'static str>,
+    disconnect: bool,
     arrived: mpsc::Sender<Option<String>>,
     release: mpsc::Receiver<()>,
 }
@@ -38,6 +40,68 @@ struct FakeAuthority {
 
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
+#[path = "support/myday_sqlite.rs"]
+mod myday_sqlite;
+#[path = "support/myday_linked.rs"]
+mod myday_linked;
+
+#[path = "support/document_attachments.rs"]
+mod document_attachments;
+#[path = "support/image_attachments.rs"]
+mod image_attachments;
+#[path = "support/knowledge_reindex.rs"]
+mod knowledge_reindex;
+#[cfg(target_os = "linux")]
+#[path = "support/research_discovery_budget.rs"]
+mod research_discovery_budget;
+#[path = "support/research_discovery_birth.rs"]
+mod research_discovery_birth;
+#[path = "support/knowledge_batch_upload.rs"]
+mod knowledge_batch_upload;
+#[path = "support/knowledge_library_delete.rs"]
+mod knowledge_library_delete;
+#[path = "support/knowledge_asset.rs"]
+mod knowledge_asset;
+#[path = "support/daily_report_activity.rs"]
+mod daily_report_activity;
+#[path = "support/conversation_search.rs"]
+mod conversation_search;
+#[path = "support/response_document_publish.rs"]
+mod response_document_publish;
+#[path = "support/response_surfaces.rs"]
+mod response_surfaces;
+#[path = "support/artifact_owner_reads.rs"]
+mod artifact_owner_reads;
+#[path = "support/paper_library_reads.rs"]
+mod paper_library_reads;
+#[path = "support/native_resource_manifest.rs"]
+mod native_resource_manifest;
+#[path = "support/desktop_registry_reads.rs"]
+mod desktop_registry_reads;
+#[path = "support/timer_sqlite.rs"]
+mod timer_sqlite;
+#[path = "support/scheduler_owner_control.rs"]
+mod scheduler_owner_control;
+#[path = "support/scheduler_creator_view.rs"]
+mod scheduler_creator_view;
+#[path = "support/research_workspace_history.rs"]
+mod research_workspace_history;
+#[path = "support/research_workspace_save.rs"]
+mod research_workspace_save;
+#[path = "support/research_manuscript_scaffold.rs"]
+mod research_manuscript_scaffold;
+#[path = "support/research_protocol_draft.rs"]
+mod research_protocol_draft;
+#[path = "support/research_direction_reads.rs"]
+mod research_direction_reads;
+#[path = "support/timer_recovery.rs"]
+mod timer_recovery;
+#[path = "support/timer_evaluation.rs"]
+mod timer_evaluation;
+#[path = "support/timer_literal.rs"]
+mod timer_literal;
+#[path = "support/timer_due.rs"]
+mod timer_due;
 
 fn pause_before_command(
     pause: &Mutex<Option<PausedStorageCommand>>,
@@ -53,7 +117,7 @@ fn pause_before_command(
     if let Some(fault) = current {
         let _ = fault.arrived.send(command_id);
         let _ = fault.release.recv_timeout(Duration::from_secs(20));
-        return true;
+        return fault.disconnect;
     }
     false
 }
@@ -193,13 +257,62 @@ impl Drop for RunningServer {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn start_native_authority(root: &Path, enable_search_projection: bool) -> RunningServer {
+    let binary = PathBuf::from(
+        std::env::var_os("TOFUDB_CERTIFICATION_BIN")
+            .expect("absolute path to a standalone tofu-db built with its default features"),
+    );
+    assert!(binary.is_absolute() && binary.is_file());
+    let data = root.join("authority");
+    drop(AuthorityDatabase::initialize(&data).unwrap());
+    let mut command = Command::new(binary);
+    command
+        .args(["serve", "--data-dir"])
+        .arg(data)
+        .args(["--owner-id", "1", "--tenant-id", "1"])
+        .env("TOFU_STORAGE_TOKEN", TOKEN)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    if enable_search_projection {
+        command.arg("--search-projection-dir").arg(root.join("search-projection"));
+    }
+    let mut child = command.spawn().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (send, received) = mpsc::channel();
+    thread::spawn(move || {
+        let mut readiness = String::new();
+        let _ = BufReader::new(stdout).read_line(&mut readiness);
+        let _ = send.send(serde_json::from_str::<Value>(&readiness));
+    });
+    let mut authority = RunningServer {
+        child,
+        address: "127.0.0.1:0".parse().unwrap(),
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let readiness = received
+        .recv_timeout(Duration::from_secs(15))
+        .unwrap()
+        .unwrap();
+    assert_eq!(readiness["type"], "storage.ready", "{readiness}");
+    authority
+        .address
+        .set_port(readiness["port"].as_u64().unwrap().try_into().unwrap());
+    authority
+}
+
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_tofu-server")
 }
 
 fn scratch(name: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_SCRATCH: AtomicU64 = AtomicU64::new(0);
+    let sequence = NEXT_SCRATCH.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "tofu-server-storage-route-{}-{name}",
+        "tofu-server-storage-route-{}-{sequence}-{name}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&path);
@@ -336,11 +449,30 @@ fn request_with_body(
     token: Option<&str>,
     body: &str,
 ) -> String {
+    String::from_utf8_lossy(&request_with_body_bytes(address, method, path, token, body)).into_owned()
+}
+
+fn request_with_body_bytes(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+) -> Vec<u8> {
+    request_with_body_bytes_timeout(address, method, path, token, body, HTTP_RESPONSE_TIMEOUT)
+}
+
+fn request_with_body_bytes_timeout(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+    response_timeout: Duration,
+) -> Vec<u8> {
     let mut stream =
         TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(response_timeout)).unwrap();
     let authorization = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();
@@ -351,7 +483,7 @@ fn request_with_body(
         .unwrap();
     let mut response = Vec::new();
     stream.read_to_end(&mut response).unwrap();
-    String::from_utf8_lossy(&response).into_owned()
+    response
 }
 
 #[test]
@@ -364,12 +496,18 @@ fn uploads_and_reads_a_native_composer_document_from_tofu_db() {
     let server = start_server_in(root, authority.port, |_, _| {});
     assert_document_attachment_lifecycle(&server);
     let seen = authority.seen.lock().unwrap();
-    let writes: Vec<&Value> = seen.iter().filter(|(operation, _)| {
-        operation == "knowledge.document.create"
-    }).map(|(_, payload)| payload).collect();
-    assert!((1..=2).contains(&writes.len()));
-    assert_eq!(writes[0]["document"]["scope"], "draft");
-    assert_eq!(writes[0]["document"]["chunks"][0]["content"], "Durable attachment text.");
+    let (plain_text, word): (Vec<&Value>, Vec<&Value>) = seen
+        .iter()
+        .filter(|(operation, _)| operation == "knowledge.document.create")
+        .map(|(_, payload)| &payload["document"])
+        .partition(|document| document["kind"] == "txt");
+    assert!((1..=2).contains(&plain_text.len()));
+    assert_eq!(plain_text[0]["scope"], "draft");
+    assert_eq!(plain_text[0]["chunks"][0]["content"], "Durable attachment text.");
+    assert_eq!(word.len(), 1);
+    assert_eq!(word[0]["scope"], "draft");
+    assert_eq!(word[0]["kind"], "docx");
+    assert_eq!(word[0]["chunks"][0]["content"], "Quarterly revenue & operating costs");
 }
 
 #[test]
@@ -388,26 +526,29 @@ fn uploads_and_reads_a_native_composer_document_from_the_sqlite_sidecar() {
 }
 
 fn assert_document_attachment_lifecycle(server: &RunningServer) {
-    let upload = |name: &str, contents: &str| {
-        let body = format!(
-            "--tofu-upload-fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n{contents}\r\n--tofu-upload-fixture--\r\n"
-        );
+    let upload = |name: &str, contents: &[u8]| {
+        let mut body = format!(
+            "--tofu-upload-fixture\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{name}\"\r\n\r\n"
+        ).into_bytes();
+        body.extend_from_slice(contents);
+        body.extend_from_slice(b"\r\n--tofu-upload-fixture--\r\n");
         let mut socket = TcpStream::connect(server.address).unwrap();
         socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
         write!(
             socket,
-            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=tofu-upload-fixture\r\nIdempotency-Key: composer-source-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
         ).unwrap();
+        socket.write_all(&body).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         response
     };
-    let unsupported = upload("opaque.pdf", "%PDF-1.7");
+    let unsupported = upload("opaque.pdf", b"%PDF-1.7");
     assert!(unsupported.starts_with("HTTP/1.1 415 "), "{unsupported}");
     let original = "Durable attachment text.\n";
     let send = || {
-        let response = upload("source.txt", original);
+        let response = upload("source.txt", original.as_bytes());
         assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
@@ -437,6 +578,30 @@ fn assert_document_attachment_lifecycle(server: &RunningServer) {
     let removed = request(server.address, "DELETE", &format!("/api/v4/media/attachments/{id}?draft=1"));
     assert!(removed.starts_with("HTTP/1.1 200 "), "{removed}");
     assert!(get(server.address, source).starts_with("HTTP/1.1 404 "));
+
+    let word_document = include_bytes!("fixtures/composer-document.docx");
+    let uploaded = upload("quarterly-budget.docx", word_document);
+    assert!(uploaded.starts_with("HTTP/1.1 200 "), "{uploaded}");
+    let (_, uploaded_json) = uploaded.split_once("\r\n\r\n").unwrap();
+    let document: Value = serde_json::from_str(uploaded_json).unwrap();
+    assert_eq!(document["data"]["method"], "docx-local");
+    let source_url = document["data"]["attachment"]["sourceUrl"].as_str().unwrap();
+    let mut socket = TcpStream::connect(server.address).unwrap();
+    socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(socket, "GET {source_url} HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = Vec::new();
+    socket.read_to_end(&mut response).unwrap();
+    let end_of_headers = response.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+    let headers = std::str::from_utf8(&response[..end_of_headers]).unwrap();
+    assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+    assert!(headers.contains("application/vnd.openxmlformats-officedocument.wordprocessingml.document"), "{headers}");
+    assert_eq!(&response[end_of_headers + 4..], word_document);
+    let word_id = document["data"]["attachment"]["attachmentId"].as_str().unwrap();
+    let reindexed = request_with_body(
+        server.address, "POST", &format!("/api/v4/knowledge/documents/{word_id}/reindex"), None, "{}",
+    );
+    assert!(reindexed.starts_with("HTTP/1.1 200 "), "{reindexed}");
+    assert!(reindexed.contains("\"method\":\"docx-local\""), "{reindexed}");
 }
 
 #[test]
@@ -2301,7 +2466,7 @@ fn manual_compaction_over_http(
         let (arrived, reached) = mpsc::channel();
         let (release, released) = mpsc::channel();
         *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
-            operation, kind, arrived, release: released,
+            operation, kind, disconnect: true, arrived, release: released,
         });
         let mut interrupted = TcpStream::connect(server.address).unwrap();
         write!(interrupted,
@@ -2457,6 +2622,63 @@ fn manual_compaction_over_http(
         .unwrap()
         .iter()
         .any(|m| m["_isCompactionSummary"] == true));
+
+    let archive_id = success["archiveId"].as_str().unwrap();
+    let path = format!("/api/v4/conversations/{conversation}/compactions/{archive_id}");
+    for (query, after) in [
+        ("includeMessages=false&download=true", false),
+        ("view=post&download=true", true),
+    ] {
+        let url = format!("{path}?{query}");
+        let result = request_with_token(server.address, "GET", &url, paid.then_some(key));
+        assert!(result.starts_with("HTTP/1.1 200 "), "{result}");
+        let (headers, body) = result.split_once("\r\n\r\n").unwrap();
+        let headers = headers.to_ascii_lowercase();
+        let safe_id: String = archive_id.chars().take(64).collect();
+        let suffix = if after { "-post" } else { "" };
+        assert!(headers.contains("content-type: application/json; charset=utf-8"));
+        assert!(headers.contains(&format!(
+            "content-disposition: attachment; filename=\"compaction-{safe_id}{suffix}.json\""
+        )));
+        assert!(headers.lines().any(|line| line == format!("content-length: {}", body.len())));
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let mut selected_view = archive_request.clone();
+        selected_view["include_messages"] = json!(!after);
+        selected_view["include_post_messages"] = json!(after);
+        let stored_view = client.query(
+            "compaction_archive.get",
+            selected_view.as_object(),
+            None,
+            None,
+        ).unwrap();
+        assert_eq!(parsed["archive"], stored_view["archive"]);
+        assert!(parsed.get("data").is_none());
+        if after {
+            assert!(parsed.get("messages").is_none());
+            assert_eq!(parsed["view"], "post");
+            assert_eq!(parsed["postMessages"], archive["postMessages"]);
+            assert_eq!(parsed["postSnapshot"]["status"], "captured");
+        } else {
+            assert_eq!(parsed["messages"], original["messages"]);
+            assert!(parsed.get("postMessages").is_none());
+        }
+        let response = request_with_token(server.address, "HEAD", &url, paid.then_some(key));
+        let (headers, contents) = response.split_once("\r\n\r\n").unwrap();
+        assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}");
+        assert!(headers.lines().any(|line| line.eq_ignore_ascii_case(&format!(
+            "content-length: {}", body.len()
+        ))));
+        assert!(contents.is_empty());
+    }
+    let unknown = format!("/api/v4/conversations/{conversation}/compactions/missing?download=true");
+    let response = request_with_token(server.address, "GET", &unknown, paid.then_some(key));
+    assert!(response.starts_with("HTTP/1.1 404 "), "{response}");
+    assert!(!response.to_ascii_lowercase().contains("content-disposition:"));
+    if paid {
+        let response = get(server.address, &format!("{path}?download=true"));
+        assert!(response.starts_with("HTTP/1.1 401 "), "{response}");
+        assert!(!response.to_ascii_lowercase().contains("content-disposition:"));
+    }
 }
 
 #[path = "support/checkpoint_continue.rs"]

@@ -1101,6 +1101,34 @@ pub enum TransactionIrStep {
     EntityRequireAbsent {
         key: EntityKey,
     },
+    ResearchDiscoveryBirth {
+        request: tofu_contracts::research_discovery_birth::BirthRequest,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    ResearchDiscoveryHarvest {
+        task: String,
+        claim: crate::worker_job::PublicationClaim,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    ResearchSurveyMap {
+        task: String,
+        claim: crate::worker_job::PublicationClaim,
+        command: tofu_contracts::research_survey_map::Command,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    ResearchReviewTransition {
+        task: String,
+        command: tofu_contracts::research_review_dispatch::DispatchCommand,
+        updated_at_ms: u64,
+        slot: usize,
+    },
+    ResearchDiscoveryPublication {
+        task: String,
+        evidence: tofu_contracts::research_discovery::PublicationEvidence,
+    },
     EntityPut {
         key: EntityKey,
         value: Vec<u8>,
@@ -1109,6 +1137,36 @@ pub enum TransactionIrStep {
     EntityDelete {
         key: EntityKey,
         condition: EntityWriteCondition,
+    },
+    DesktopConnectionObservation {
+        observation: Box<tofu_contracts::desktop_device_waits::Observation>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
+    DesktopWaitDelivery {
+        request: Box<tofu_contracts::desktop_device_waits::Delivery>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
+    DesktopWaitRegistration {
+        request: Box<tofu_contracts::desktop_device_waits::Registration>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
+    DesktopTokenDetach {
+        request: Box<tofu_contracts::desktop_pairing::TokenDetach>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
+    DesktopPairingReplacement {
+        request: Box<tofu_contracts::desktop_pairing::Replacement>,
+        now_unix_ms: u64,
+        slot: usize,
+    },
+    DesktopPairingRedemption {
+        request: Box<tofu_contracts::desktop_pairing::Redemption>,
+        now_unix_ms: u64,
+        slot: usize,
     },
     DeviceNodeWitness {
         key: EntityKey,
@@ -1802,6 +1860,30 @@ impl TransactionIr {
                 {
                     return Err(invalid_input("invalid tenant user login step"));
                 }
+                TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, .. }
+                    if !request.valid() || *now_unix_ms == 0 =>
+                {
+                    return Err(invalid_input("invalid desktop pairing replacement step"));
+                }
+                TransactionIrStep::DesktopConnectionObservation { observation, now_unix_ms, .. } if !observation.valid(*now_unix_ms) => {
+                    return Err(invalid_input("invalid desktop connection observation"));
+                }
+                TransactionIrStep::DesktopWaitDelivery { request, now_unix_ms, .. } if !request.valid(*now_unix_ms) => {
+                    return Err(invalid_input("invalid desktop wait delivery observation"));
+                }
+                TransactionIrStep::DesktopWaitRegistration { now_unix_ms, .. } if *now_unix_ms == 0 => {
+                    return Err(invalid_input("invalid desktop wait registration time"));
+                }
+                TransactionIrStep::DesktopTokenDetach { request, now_unix_ms, .. }
+                    if !request.valid() || *now_unix_ms == 0 =>
+                {
+                    return Err(invalid_input("invalid desktop token detach step"));
+                }
+                TransactionIrStep::DesktopPairingRedemption { request, now_unix_ms, .. }
+                    if !request.valid() || *now_unix_ms == 0 =>
+                {
+                    return Err(invalid_input("invalid desktop pairing redemption step"));
+                }
                 TransactionIrStep::CredentialCreate { request, .. }
                 | TransactionIrStep::CredentialCreateIfOwnerEmpty { request, .. }
                     if !valid_credential_boundary(&request.boundary)
@@ -1973,6 +2055,12 @@ impl TransactionIr {
                 | TransactionIrStep::CompactionArchiveDeleteConversation { slot, .. }
                 | TransactionIrStep::CompactionArchivePrune { slot, .. }
                 | TransactionIrStep::EntityRead { slot, .. }
+                | TransactionIrStep::DesktopPairingReplacement { slot, .. }
+                | TransactionIrStep::DesktopConnectionObservation { slot, .. }
+                | TransactionIrStep::DesktopWaitDelivery { slot, .. }
+                | TransactionIrStep::DesktopWaitRegistration { slot, .. }
+                | TransactionIrStep::DesktopTokenDetach { slot, .. }
+                | TransactionIrStep::DesktopPairingRedemption { slot, .. }
                 | TransactionIrStep::DeviceNodeWitness { slot, .. }
                 | TransactionIrStep::VersionedDocumentGet { slot, .. }
                 | TransactionIrStep::VersionedDocumentList { slot, .. }
@@ -3294,6 +3382,43 @@ impl TransactionIr {
                     }
                 }
                 TransactionIrStep::EntityRequireAbsent { .. } => {}
+                TransactionIrStep::ResearchDiscoveryBirth { request, slot, .. } => {
+                    if self.operation != "record.put"
+                        || !tofu_contracts::research_discovery_birth::valid_request(request)
+                    {
+                        return Err(invalid_input("Invalid Research discovery admission"));
+                    }
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
+                TransactionIrStep::ResearchDiscoveryHarvest { task, claim, slot, .. } => {
+                    if self.operation != "record.put" || !task.starts_with("research-") || task.len() > 160 {
+                        return Err(invalid_input("Invalid Research discovery harvest"));
+                    }
+                    claim.validate()?;
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
+                TransactionIrStep::ResearchSurveyMap { task, claim, slot, .. } => {
+                    if self.operation != "record.put" || !task.starts_with("research-") || task.len() > 160 {
+                        return Err(invalid_input("Invalid Research Survey map"));
+                    }
+                    claim.validate()?;
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
+                TransactionIrStep::ResearchReviewTransition { task, slot, .. } => {
+                    if self.operation != "record.put" || task.is_empty() || task.len() > 160
+                        || !task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                    {
+                        return Err(invalid_input("Invalid Research review transition"));
+                    }
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                }
+                TransactionIrStep::ResearchDiscoveryPublication { task, .. } => {
+                    if self.operation != "record.put" || task.is_empty() || task.len() > 160
+                        || !task.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+                    {
+                        return Err(invalid_input("Invalid Discovery publication guard"));
+                    }
+                }
                 TransactionIrStep::EntityDelete { condition, .. } => {
                     if let Some(slot) = referenced_slot(*condition) {
                         if !initialized_slots.get(slot).copied().unwrap_or(false) {
@@ -4807,17 +4932,9 @@ impl TransactionIr {
                         .as_object()
                         .and_then(|config| config.get("_humanGuidanceAnswer"));
                     let valid_answer = if request.operation == "answer_guidance" {
-                        answer.and_then(Value::as_object).is_some_and(|answer| {
-                            answer
-                                .get("guidanceId")
-                                .and_then(Value::as_str)
-                                .is_some_and(|value| {
-                                    !value.is_empty() && value.chars().count() <= 128
-                                })
-                                && answer.get("response").and_then(Value::as_str).is_some_and(
-                                    |value| !value.is_empty() && value.chars().count() <= 32_768,
-                                )
-                        })
+                        answer.and_then(|answer| tofu_contracts::pending_guidance::requested_answer(
+                            answer, request.attended_dispatch.is_some(),
+                        )).is_some()
                     } else {
                         answer.is_none()
                     };
@@ -5508,6 +5625,21 @@ impl TransactionIr {
             }
             let identity_bytes = match step {
                 TransactionIrStep::EntityRequireAbsent { key } => key.encoded().len(),
+                TransactionIrStep::ResearchDiscoveryBirth { request, .. } => {
+                    serde_json::to_vec(request).map_err(io::Error::other)?.len()
+                }
+                TransactionIrStep::ResearchDiscoveryHarvest { task, claim, .. } => {
+                    task.len() + claim.worker_id.len()
+                }
+                TransactionIrStep::ResearchSurveyMap { task, claim, command, .. } => {
+                    task.len() + claim.worker_id.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
+                }
+                TransactionIrStep::ResearchReviewTransition { task, command, .. } => {
+                    task.len() + serde_json::to_vec(command).map_err(io::Error::other)?.len()
+                }
+                TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
+                    task.len() + evidence.request_digest.len() + evidence.stages_digest.len()
+                }
                 TransactionIrStep::ArtifactCreate { request, .. } => {
                     if request.artifact_id.is_empty()
                         || request.artifact_id.chars().count() > 256
@@ -5891,6 +6023,12 @@ impl TransactionIr {
                             | TransactionIrStep::TenantUserSetStatus { .. }
                             | TransactionIrStep::TenantUserSetRole { .. }
                             | TransactionIrStep::TenantUserRecordLogin { .. }
+                            | TransactionIrStep::DesktopPairingReplacement { .. }
+                            | TransactionIrStep::DesktopConnectionObservation { .. }
+                            | TransactionIrStep::DesktopWaitDelivery { .. }
+                            | TransactionIrStep::DesktopWaitRegistration { .. }
+                            | TransactionIrStep::DesktopTokenDetach { .. }
+                            | TransactionIrStep::DesktopPairingRedemption { .. }
                             | TransactionIrStep::CredentialCreate { .. }
                             | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
                             | TransactionIrStep::CredentialAuthenticate { .. }
@@ -6461,6 +6599,9 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::AutomationRunCancel { .. }
                 | TransactionIrStep::AutomationRunApprove { .. }
                 | TransactionIrStep::WorkerJobEnqueue { .. }
+                | TransactionIrStep::ResearchDiscoveryBirth { .. }
+                | TransactionIrStep::ResearchDiscoveryHarvest { .. }
+                | TransactionIrStep::ResearchSurveyMap { .. }
                 | TransactionIrStep::WorkerJobGet { .. }
                 | TransactionIrStep::WorkerJobClaimNext { .. }
                 | TransactionIrStep::WorkerJobClaimHorizon { .. }
@@ -6485,6 +6626,12 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TenantUserSetRole { .. }
                 | TransactionIrStep::TenantUserAuthentication { .. }
                 | TransactionIrStep::TenantUserRecordLogin { .. }
+                | TransactionIrStep::DesktopPairingReplacement { .. }
+                | TransactionIrStep::DesktopConnectionObservation { .. }
+                | TransactionIrStep::DesktopWaitDelivery { .. }
+                | TransactionIrStep::DesktopWaitRegistration { .. }
+                | TransactionIrStep::DesktopTokenDetach { .. }
+                | TransactionIrStep::DesktopPairingRedemption { .. }
                 | TransactionIrStep::CredentialCreate { .. }
                 | TransactionIrStep::CredentialCreateIfOwnerEmpty { .. }
                 | TransactionIrStep::CredentialGet { .. }
@@ -8535,6 +8682,29 @@ fn prepare_transaction_ir_mode(
             TransactionIrStep::EntityRead { key, slot } => {
                 slots[*slot] = Some(database.entity_get(&mut transaction, key)?);
             }
+            TransactionIrStep::ResearchDiscoveryBirth { request, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::discovery_birth::admit(
+                    database, &mut transaction, request, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::ResearchDiscoveryHarvest { task, claim, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::discovery_birth::harvest(
+                    database, &mut transaction, task, claim, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::ResearchSurveyMap { task, claim, command, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::survey_map::transition(
+                    database, &mut transaction, task, claim, command.clone(), *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::ResearchReviewTransition { task, command, updated_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::research::discovery_publication::transition_review(
+                    database, &mut transaction, task, command, *updated_at_ms,
+                )?));
+            }
+            TransactionIrStep::ResearchDiscoveryPublication { task, evidence } => {
+                crate::research::discovery_publication::verify(database, &mut transaction, task, evidence)?;
+            }
             TransactionIrStep::EntityRequireAbsent { key } => {
                 if database.entity_get(&mut transaction, key)?.is_some() {
                     return Err(io::Error::new(
@@ -8556,6 +8726,36 @@ fn prepare_transaction_ir_mode(
                 if condition_matches(*condition, &slots)? {
                     database.entity_delete(&mut transaction, key.clone())?;
                 }
+            }
+            TransactionIrStep::DesktopPairingReplacement { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_pairing::replace(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopConnectionObservation { observation, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_wait_registration::observe(
+                    database, &mut transaction, observation, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopWaitDelivery { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_wait_registration::deliver(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopWaitRegistration { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_wait_registration::register(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopTokenDetach { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_pairing::detach(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
+            }
+            TransactionIrStep::DesktopPairingRedemption { request, now_unix_ms, slot } => {
+                slots[*slot] = Some(Some(crate::desktop_pairing::redeem(
+                    database, &mut transaction, request, *now_unix_ms,
+                )?));
             }
             TransactionIrStep::DeviceNodeWitness {
                 key,

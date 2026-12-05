@@ -464,11 +464,16 @@ pub(crate) fn valid_resume_input_update(update: &Map<String, Value>) -> bool {
 }
 
 pub(crate) fn valid_attended_input_edit(update: &Map<String, Value>) -> bool {
-    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs"))
+    use tofu_contracts::document_attachments::submitted_document_ids;
+
+    let attachments = submitted_document_ids(update.get("attachments").unwrap_or(&Value::Null));
+    update.keys().all(|key| matches!(key.as_str(), "content" | "contextSnapshot" | "replyQuotes" | "convRefs" | "attachments"))
+        && attachments.is_ok()
         && update.get("replyQuotes").is_none_or(valid_reply_quotes)
         && update.get("convRefs").is_none_or(valid_conversation_references)
         && update.get("content").and_then(Value::as_str).is_some_and(|text| {
             !text.trim().is_empty() || update.get("convRefs").is_some_and(has_conversation_references)
+                || attachments.is_ok_and(|ids| !ids.is_empty())
         })
         && update.get("contextSnapshot").is_none_or(|context| {
             valid_resume_input_update(&Map::from_iter([("contextSnapshot".into(), context.clone())]))
@@ -1050,6 +1055,35 @@ fn turn_key(
     let mut encoded = conversation_prefix(conversation_id)?;
     push_text_key(&mut encoded, turn_id)?;
     entity_key(transaction, TURN_DOCUMENT_NAMESPACE, &encoded)
+}
+
+/// Check persisted human Turn projections under the deleting owner's transaction.
+pub(crate) fn has_owned_document_attachment(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    document_id: &str,
+    digest: &str,
+) -> io::Result<bool> {
+    let (mut start, end) = EntityKey::prefix_range(
+        transaction.tenant_id(), transaction.owner_user_id(), TURN_DOCUMENT_NAMESPACE, b"",
+    )?;
+    loop {
+        let page = database.entity_scan(transaction, &start, &end, INDEX_PAGE_ROWS)?;
+        for (key, raw) in &page {
+            let document = materialize_turn_at(database, transaction, Some(key), raw)?;
+            if document.get("actor").and_then(Value::as_str) == Some("human")
+                && document.get("projection").and_then(Value::as_object).is_some_and(|projection| {
+                    tofu_contracts::document_attachments::references_document(projection, document_id, digest)
+                })
+            {
+                return Ok(true);
+            }
+        }
+        if page.len() < INDEX_PAGE_ROWS {
+            return Ok(false);
+        }
+        start = after_key(&page.last().expect("full Turn page").0, transaction, TURN_DOCUMENT_NAMESPACE)?;
+    }
 }
 
 /// Cross-authority reads for the exact Swarm lifecycle admission/continue
@@ -5655,6 +5689,15 @@ pub(crate) fn create_pair(
             },
         )?;
     }
+    let mut input_projection = request.input_projection.clone();
+    if request.dispatch_principal.is_some() {
+        if let Some(attachments) = input_projection.get("attachments") {
+            let retained = crate::knowledge::retain_turn_documents(
+                database, transaction, attachments, request.committed_at_ms,
+            )?;
+            input_projection.insert("attachments".into(), Value::Array(retained));
+        }
+    }
     let output_ordinal = input_ordinal
         .checked_add(1)
         .ok_or_else(|| invalid_data("turn lane ordinal overflow"))?;
@@ -5710,7 +5753,7 @@ pub(crate) fn create_pair(
         ),
         (
             "projection".into(),
-            Value::Object(request.input_projection.clone()),
+            Value::Object(input_projection.clone()),
         ),
         ("projectionRevision".into(), json!(1)),
         ("settlement".into(), submitted_settlement.clone()),
@@ -5784,7 +5827,7 @@ pub(crate) fn create_pair(
             input_attempt,
             // Byte counting only: a serialization failure must not panic the
             // commit path; a failed count records zero for the metric.
-            serde_json::to_vec(&request.input_projection).map_or(0, |bytes| bytes.len()),
+            serde_json::to_vec(&input_projection).map_or(0, |bytes| bytes.len()),
             request.committed_at_ms,
         )?;
         append_attempt_event(
@@ -5796,7 +5839,7 @@ pub(crate) fn create_pair(
                 attempt_id: request.input_attempt_id.as_deref().unwrap(),
                 projection_revision: 1,
                 event_type: "terminal_settlement",
-                payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":request.input_projection}),
+                payload: json!({"status":"completed", "settlement":submitted_settlement, "projection":input_projection}),
                 occurred_at_ms: request.created_at_ms,
                 publish_conversation_sync: false,
             },
@@ -12547,6 +12590,55 @@ pub(crate) fn current_attempt_bound_to_task(
     .is_some())
 }
 
+/// Read the registering attempt and its current Turn in the same transaction
+/// as the wait write. A settled/pending/superseded attempt has no authority.
+pub(crate) fn desktop_wait_attempt_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &tofu_contracts::desktop_device_waits::Registration,
+    task_id: &str,
+) -> io::Result<Option<Value>> {
+    current_main_attempt_config(
+        database, transaction, &request.conversation_id, &request.turn_id,
+        &request.attempt_id, task_id, None,
+    )
+}
+
+pub(crate) fn current_main_attempt_config(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+    dispatch_mode: Option<&str>,
+) -> io::Result<Option<Value>> {
+    let Some(attempt) = load_attempt_for_update(database, transaction, attempt_id)? else {
+        return Ok(None);
+    };
+    let document = &attempt.document;
+    if attempt.conversation_id != conversation_id
+        || document["turnId"] != turn_id
+        || document["taskId"] != task_id
+        || document["status"] != "running"
+        || document["_queueState"] != ""
+        || dispatch_mode.is_some_and(|mode| document["_dispatchMode"] != mode)
+    {
+        return Ok(None);
+    }
+    let Some(turn) = load_current_turn_header_for_attempt(
+        database, transaction, attempt_id, document, &attempt.conversation_id,
+    )? else {
+        return Ok(None);
+    };
+    if turn.document["status"] != "running" || turn.document["laneId"] != "main" {
+        return Ok(None);
+    }
+    let config = document["_config"].as_object()
+        .ok_or_else(|| invalid_data("attempt execution config is malformed"))?;
+    Ok(Some(Value::Object(config.clone())))
+}
+
 pub(crate) fn attempt_get(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -13741,7 +13833,10 @@ fn attended_recovery_checkpoint(
 ) -> io::Result<String> {
     let unavailable = || conflict("The interrupted Turn has no eligible checkpoint for the requested resume");
     let rewind = request.operation == "checkpoint_resume";
-    let anchor_type = if rewind { "tool_checkpoint" } else { "replay_only" };
+    let late_guidance = request.operation == "answer_guidance";
+    let anchor_type = if rewind { "tool_checkpoint" }
+        else if late_guidance { "human_guidance" }
+        else { "replay_only" };
     let source = source.ok_or_else(unavailable)?;
     let source_id = source["attemptId"].as_str().ok_or_else(unavailable)?;
     let task_id = format!("conversation-attempt:{source_id}");
@@ -13786,6 +13881,31 @@ fn attended_recovery_checkpoint(
         || !archive["msgsAfter"].as_u64().is_some_and(|count| count > 0)
     {
         return Err(unavailable());
+    }
+    if late_guidance {
+        use tofu_contracts::pending_guidance::{PendingGuidanceWitness, SOURCE_EVENT_TYPES};
+        let witness = PendingGuidanceWitness::from_checkpoint(receipt).ok_or_else(unavailable)?;
+        let canonical = witness.anchor(&turn["projection"]).ok_or_else(unavailable)?;
+        if canonical.as_object() != Some(anchor)
+            || json_truthy(&turn["projection"]["thinking"])
+            || turn["settlement"]["cause"] != "server_restart"
+        {
+            return Err(unavailable());
+        }
+        let encoded = crate::indexed_stream::list(database, transaction, &crate::indexed_stream::ListRequest {
+            task_id: task_id.clone(),
+            after_sequence: None,
+            limit: 1000,
+            types: SOURCE_EVENT_TYPES.iter().map(|kind| (*kind).to_owned()).collect(),
+            type_prefixes: Vec::new(),
+            payload_types: None,
+            inspector_projection: false,
+        })?;
+        let events: Vec<Value> = serde_json::from_slice(&encoded)
+            .map_err(|_| invalid_data("Malformed source guidance events"))?;
+        if witness.paid_round(&events).is_none() {
+            return Err(unavailable());
+        }
     }
     if rewind {
         let rounds = turn["projection"]["toolRounds"].as_array().ok_or_else(unavailable)?;
@@ -13901,6 +14021,11 @@ pub(crate) fn attempt_create(
     transaction: &mut AuthorityTransaction,
     request: &AttemptCreateRequest,
 ) -> io::Result<Vec<u8>> {
+    let late_answer = request.attended_dispatch.as_ref().filter(|_| request.operation == "answer_guidance")
+        .map(|_| tofu_contracts::pending_guidance::requested_answer(
+            &request.config["_humanGuidanceAnswer"], true,
+        ).ok_or_else(|| invalid_input("Invalid attended guidance answer")))
+        .transpose()?;
     let command_key =
         attempt_command_key(transaction, &request.conversation_id, &request.command_id)?;
     if let Some(existing_attempt_id) = database.entity_get(transaction, &command_key)? {
@@ -13916,6 +14041,17 @@ pub(crate) fn attempt_create(
                 || attempt["taskId"] != format!("conversation-attempt:{existing_attempt_id}"))
         {
             return Err(typed_conflict(TurnConflictKind::LaneAdvanced));
+        }
+        if let Some(response) = late_answer {
+            let accepted = read_attempt_document(database, transaction, existing_attempt_id)?
+                .ok_or_else(|| invalid_data("Guidance replay Attempt is missing"))?;
+            if accepted["_config"]["_humanGuidanceAnswer"]["response"] != response
+                || request.resume_anchor.as_ref().is_some_and(|anchor| {
+                    attempt["resumeAnchor"].as_object() != Some(anchor)
+                })
+            {
+                return Err(conflict("Human guidance command already accepted differently"));
+            }
         }
         let turn_id = attempt
             .get("turnId")
@@ -14002,9 +14138,13 @@ pub(crate) fn attempt_create(
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
             || !parent["projection"]["content"].as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
+                    || (&parent["projection"]["attachments"]).as_array().is_some_and(|entries| !entries.is_empty())
             })
-            || ["images", "attachments", "videos", "pdfTexts"].iter()
+            || ["images", "videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || (json_truthy(&parent["projection"]["attachments"])
+                && (request.operation != "regenerate"
+                    || !tofu_contracts::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))
             || parent["projection"].get("convRefs").is_some_and(|refs| {
                 json_truthy(refs) && (request.operation != "regenerate" || !valid_conversation_references(refs))
             })
@@ -14013,6 +14153,11 @@ pub(crate) fn attempt_create(
             })
         {
             return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+        }
+        if let Some(echo) = request.input_update.as_ref().and_then(|update| update.get("attachments")) {
+            if !tofu_contracts::document_attachments::matches_document_echo(echo, &parent["projection"]["attachments"]) {
+                return Err(typed_conflict(TurnConflictKind::ParentInvalid));
+            }
         }
         if request.input_update.is_some() && (parent["status"] != "completed"
             || parent["laneId"] != public["laneId"]
@@ -14323,6 +14468,20 @@ pub(crate) fn attempt_create(
         projection.insert("thinking".to_owned(), Value::String(String::new()));
     }
 
+    if let Some(response) = late_answer {
+        let rounds = projection.get_mut("toolRounds").and_then(Value::as_array_mut)
+            .ok_or_else(|| conflict("The original human question changed"))?;
+        let [question] = rounds.as_mut_slice() else {
+            return Err(conflict("The original human question changed"));
+        };
+        let question = question.as_object_mut()
+            .filter(|question| question.get("guidanceId") == anchor.get("guidanceId")
+                && question.get("toolCallId") == anchor.get("toolCallId"))
+            .ok_or_else(|| conflict("The original human question changed"))?;
+        complete_guidance_round(question, response, &request.command_id);
+        question.insert("guidanceAnswerAttemptId".into(), json!(request.attempt_id));
+    }
+
     let next_actor = request
         .target_actor
         .as_deref()
@@ -14370,11 +14529,12 @@ pub(crate) fn attempt_create(
     }
     accepted_config.remove("_attendedCheckpointContinue");
     accepted_config.remove("_attendedCheckpointRewind");
+    accepted_config.remove("_attendedLateGuidance");
     if let Some(archive_id) = checkpoint {
-        let marker = if request.operation == "checkpoint_resume" {
-            "_attendedCheckpointRewind"
-        } else {
-            "_attendedCheckpointContinue"
+        let marker = match request.operation.as_str() {
+            "checkpoint_resume" => "_attendedCheckpointRewind",
+            "answer_guidance" => "_attendedLateGuidance",
+            _ => "_attendedCheckpointContinue",
         };
         accepted_config.insert(marker.to_owned(), Value::Bool(true));
         accepted_config.remove("checkpointArchiveId");

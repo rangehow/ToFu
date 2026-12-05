@@ -9,15 +9,13 @@
 //!   a live desktop bridge poll is active within the liveness window)
 //! - `GET` / `HEAD` `/api/v4/desktop/device-waits`
 //! - `POST` `/api/v4/desktop/device-waits/{wait_id}/cancel`
-//! - `GET` / `HEAD` `/api/v4/desktop/nodes` (falls through to Python while a
-//!   live desktop bridge poll is active within the liveness window)
-//! - `GET` / `HEAD` `/api/v4/desktop/devices` (falls through to Python while a
-//!   live desktop bridge poll is active within the liveness window)
+//! - `GET` / `HEAD` `/api/v4/desktop/nodes` (registered nodes and native v3 presence)
+//! - `GET` / `HEAD` `/api/v4/desktop/devices` (native v3 agents and bridge credential metadata)
 //! - `GET` / `HEAD` `/api/v4/desktop/client-diag`
 //! - `POST` `/api/v4/desktop/client-diag`
 //! - `POST` `/api/v4/desktop/token`
 //! - `GET` / `HEAD` `/api/v4/desktop/build`
-//! - `GET` / `HEAD` `/api/v4/desktop/status` (local installer manifest)
+//! - `GET` / `HEAD` `/api/v4/desktop/status` (native presence and local installer manifest)
 //! - `GET` / `HEAD` `/api/v4/desktop/download/{filename}` (RAW conditional/Range)
 //!
 //! Intentionally kept proxied to Python:
@@ -37,7 +35,8 @@ use crate::routes::{
     now_millis, now_seconds, optional_str, parse_json_body, percent_decode_path,
     percent_decode_segment, query_param, random_hex, require_owner_id, serve_conditional_file,
     sha256_hex, tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden,
-    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, v4_unauthorized,
+    v4_json_response, v4_json_response_with_headers, v4_not_found, v4_problem_with_code,
+    v4_storage_problem, v4_unauthorized,
     NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
@@ -47,14 +46,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use tofu_contracts::desktop_pairing::CEILING_TIERS;
 
 mod distribution;
+mod dispatch;
 mod fabric;
-pub(super) use fabric::{observe_manifest, ResourcePresence};
+mod poll;
+mod wake;
+pub(crate) mod pairing_redeem;
+pub(in crate::routes) use dispatch::DesktopCommands;
+pub(super) use fabric::ResourcePresence;
+pub(super) use poll::poll_device;
 
 const DEVICE_POLICY_NAMESPACE: &str = "desktop.device_policy.v1";
 const NODE_REGISTRY_NAMESPACE: &str = "desktop.node.v1";
-const NODE_CREDENTIAL_NAMESPACE: &str = "desktop.node.credential.v1";
 const PAIRING_NAMESPACE: &str = "desktop.pairing.v1";
 const PAIRING_INDEX_NAMESPACE: &str = "desktop.pairing.index.v1";
 const PAIRING_TTL_S: i64 = 300;
@@ -63,7 +68,7 @@ const DEVICE_WAIT_PENDING_NAMESPACE: &str = "desktop.device_wait.pending.v1";
 const BRIDGE_SCOPE: &str = "agents:bridge";
 const TOKEN_PREFIX_DISPLAY_LEN: usize = 16;
 const LIVENESS_WINDOW_S: i64 = 15;
-const RECORD_LIST_LIMIT: i64 = 1000;
+use tofu_contracts::desktop_pairing::DESKTOP_RECORD_LIST_LIMIT as RECORD_LIST_LIMIT;
 const DEVICE_WAIT_PAGE_ROWS: usize = 32;
 const DIAG_LIST_LIMIT: usize = 20;
 const DIAG_MAX_CHARS: usize = 200_000;
@@ -71,8 +76,7 @@ const DIAG_ROTATE_BYTES: u64 = 10 * 1024 * 1024;
 const DIAG_SEEK_THRESHOLD_BYTES: u64 = 2_000_000;
 const DIAG_TAIL_WINDOW_BYTES: u64 = 1_000_000;
 
-const CEILING_TIERS: [&str; 5] = ["write", "exec", "gui", "egress", "codex_login"];
-const DEFAULT_KINDS: [&str; 3] = ["computer", "server", "browser"];
+const DEFAULT_KINDS: [&str; 3] = tofu_contracts::desktop_pairing::DEVICE_KINDS;
 
 enum DevicesRoute {
     Defaults,
@@ -304,21 +308,43 @@ pub(crate) async fn handle(
             }
             handle_desktop_status(routes, method, path, query, headers, principal, request_id).await
         }
-        DevicesRoute::DesktopStream(_cmd_id) => {
+        DevicesRoute::DesktopStream(cmd_id) => {
             if !matches!(method, &Method::GET | &Method::HEAD) {
                 return None;
             }
-            if require_owner_id(principal).is_none() {
+            let Some(owner) = require_owner_id(principal) else {
                 return Some(v4_unauthorized(method, path, request_id));
-            }
-            Some(v4_problem_with_code(
-                method,
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "unknown or expired command stream",
-                path,
-                request_id,
-            ))
+            };
+            let stream =
+                routes
+                    .desktop_commands
+                    .command_stream(owner, &tenant_id_str(principal), &cmd_id);
+            Some(match stream {
+                Ok(stream) if !stream.is_null() => v4_json_response_with_headers(
+                    method,
+                    StatusCode::OK,
+                    &stream,
+                    request_id,
+                    Some("private, no-store"),
+                    &[],
+                ),
+                Ok(_) => v4_problem_with_code(
+                    method,
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "unknown or expired command stream",
+                    path,
+                    request_id,
+                ),
+                Err(_) => v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "desktop_stream_unavailable",
+                    "desktop command stream unavailable",
+                    path,
+                    request_id,
+                ),
+            })
         }
         DevicesRoute::DesktopNode(node_id) => match *method {
             Method::PATCH => {
@@ -542,6 +568,13 @@ async fn read_device_policy(
     routes: &NativeRoutes,
     owner: i64,
 ) -> Result<(Map<String, Value>, i64), RouteStorageError> {
+    read_device_policy_from_store(routes.route_store(), owner).await
+}
+
+async fn read_device_policy_from_store(
+    store: &super::RouteStore,
+    owner: i64,
+) -> Result<(Map<String, Value>, i64), RouteStorageError> {
     let mut payload = Map::new();
     payload.insert(
         "namespace".to_owned(),
@@ -549,7 +582,7 @@ async fn read_device_policy(
     );
     payload.insert("key".to_owned(), Value::String(owner.to_string()));
     payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", payload).await?;
+    let raw = store.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok((empty_policy_record(owner), 0));
     }
@@ -1270,98 +1303,14 @@ async fn handle_desktop_nodes(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let tenant_id = tenant_id_str(principal);
-
-    // Validate policy integrity identically to Python's `_node_listing`.
     if let Err(error) = read_device_policy(routes, owner).await {
         return v4_storage_problem(method, &error, path, request_id, false);
     }
-    let creds_raw = match list_bridge_credentials(routes, owner, &tenant_id).await {
-        Ok(items) => items,
+    let presence = match read_desktop_presence(routes, owner, &tenant_id_str(principal)).await {
+        Ok(presence) => presence,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    let records = match list_node_records(routes, owner).await {
-        Ok(items) => items,
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
-
-    let mut cred_order: Vec<String> = Vec::new();
-    let mut cred_map: HashMap<String, Value> = HashMap::new();
-    for cred in creds_raw {
-        let Some(id) = cred.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let summary = json!({
-            "id": id,
-            "name": cred.get("name").cloned().unwrap_or(Value::Null),
-            "created_at": cred.get("created_at").cloned().unwrap_or(Value::Null),
-        });
-        if !cred_map.contains_key(id) {
-            cred_order.push(id.to_owned());
-        }
-        cred_map.insert(id.to_owned(), summary);
-    }
-
-    let by_id: HashMap<&str, &Map<String, Value>> = records
-        .iter()
-        .filter_map(|rec| {
-            rec.get("nodeId")
-                .and_then(Value::as_str)
-                .map(|id| (id, rec))
-        })
-        .collect();
-
-    let mut bound: HashSet<String> = HashSet::new();
-    let mut nodes: Vec<Value> = Vec::with_capacity(records.len());
-    for record in &records {
-        let predecessor = record
-            .get("predecessor")
-            .and_then(Value::as_str)
-            .and_then(|pred_id| by_id.get(pred_id))
-            .map(|pred| {
-                json!({
-                    "node_id": pred.get("nodeId").cloned().unwrap_or(Value::Null),
-                    "name": pred.get("name").cloned().unwrap_or(Value::Null),
-                    "online": false,
-                })
-            });
-        let cred_id = record
-            .get("credentialId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !cred_id.is_empty() {
-            bound.insert(cred_id.to_owned());
-        }
-        if let Some(repl_cred_id) = record
-            .get("replacement")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("credentialId"))
-            .and_then(Value::as_str)
-        {
-            bound.insert(repl_cred_id.to_owned());
-        }
-        let credential = cred_map.get(cred_id);
-        let mut row = node_row_from_record(record, credential, predecessor);
-        if row["state"] == "active" {
-            if let Some(seen) = record["nodeId"].as_str().and_then(|node_id|
-                routes.resource_presence.last_seen(owner, node_id, cred_id)
-            ) {
-                row["last_seen"] = Value::from(seen as f64 / 1000.0);
-                row["online"] = Value::from(super::now_millis() - seen < LIVENESS_WINDOW_S * 1000);
-            }
-        }
-        nodes.push(row);
-    }
-
-    for cred_id in cred_order {
-        if !bound.contains(&cred_id) {
-            if let Some(cred) = cred_map.get(&cred_id) {
-                nodes.push(node_row_from_unbound_credential(cred));
-            }
-        }
-    }
-
-    v4_conditional_read_response(method, headers, &json!({"nodes": nodes}), request_id)
+    v4_conditional_read_response(method, headers, &json!({"nodes": presence.nodes}), request_id)
 }
 
 async fn handle_desktop_devices(
@@ -1375,14 +1324,12 @@ async fn handle_desktop_devices(
     let Some(owner) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let tenant_id = tenant_id_str(principal);
-
-    let creds = match list_bridge_credentials(routes, owner, &tenant_id).await {
-        Ok(items) => items,
+    let presence = match read_desktop_presence(routes, owner, &tenant_id_str(principal)).await {
+        Ok(presence) => presence,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
 
-    let tokens: Vec<Value> = creds
+    let tokens: Vec<Value> = presence.credentials
         .into_iter()
         .map(|k| {
             let mut scopes: BTreeSet<String> = BTreeSet::new();
@@ -1407,7 +1354,7 @@ async fn handle_desktop_devices(
         method,
         headers,
         &json!({
-            "agents": [],
+            "agents": presence.agents,
             "tokens": tokens,
         }),
         request_id,
@@ -1938,7 +1885,11 @@ async fn claim_pairing_index(
         Value::String(PAIRING_INDEX_NAMESPACE.to_owned()),
     );
     get_payload.insert("key".to_owned(), Value::String(key.clone()));
-    let current = routes.query("record.get", get_payload).await?;
+    let current = match routes.query("record.get", get_payload).await {
+        Ok(current) => current,
+        Err(err) if err.code == "database_conflict" => return Ok(false),
+        Err(err) => return Err(err),
+    };
     let mut version = 0i64;
     if let Some(cur_obj) = current.as_object() {
         let holder_key = cur_obj
@@ -2265,6 +2216,124 @@ async fn handle_desktop_pair_code_mint(
     )
 }
 
+struct DesktopDetachment {
+    credentials: Vec<String>,
+    disconnected: Vec<String>,
+}
+
+#[allow(clippy::result_large_err)]
+async fn detach_desktop_tokens(
+    routes: &NativeRoutes,
+    owner: i64,
+    detach: tofu_contracts::desktop_pairing::TokenDetach,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<Option<DesktopDetachment>, Response<BoxBody>> {
+    use tofu_contracts::desktop_pairing::{DETACH, RECORDS};
+
+    if !detach.valid() {
+        return Ok(None);
+    }
+    let suffix = random_hex(8).map_err(|message| {
+        v4_storage_problem(
+            method,
+            &RouteStorageError::new("database_unavailable", message, true, Some(100), None),
+            path,
+            request_id,
+            false,
+        )
+    })?;
+    let key_id = detach.credential_id.as_str();
+    let payload = json!({"namespace": RECORDS, "user_id":owner, (DETACH):detach});
+    let receipt = match routes
+        .command(
+            "record.put",
+            payload.as_object().unwrap().clone(),
+            Some(format!("desktop.token.detach:{owner}:{key_id}:{suffix}")),
+        )
+        .await
+    {
+        Ok(receipt) => receipt,
+        Err(error) if error.code == "database_conflict" && detach.removal.is_some() => {
+            use tofu_contracts::desktop_pairing::NodeCredentialSlot;
+            let detail = match detach.removal.as_ref().map(|witness| witness.slot) {
+                Some(NodeCredentialSlot::Replacement) => {
+                    "Device changed during rejection. Refresh before trying again."
+                }
+                _ => "Device changed during removal. Refresh before trying again.",
+            };
+            return Err(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "conflict",
+                detail,
+                path,
+                request_id,
+            ));
+        }
+        Err(error) => return Err(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    if receipt["revoked"] == false {
+        return Ok(None);
+    }
+    let detached = serde_json::from_value::<Vec<String>>(receipt["revoked_credentials"].clone());
+    let Some(credentials) = detached.ok().filter(|credentials| {
+        receipt["revoked"] == true && credentials.iter().any(|id| id == key_id)
+    }) else {
+        return Err(v4_storage_problem(
+            method,
+            &RouteStorageError::new(
+                "database_protocol_error",
+                "Invalid desktop token detachment receipt",
+                false,
+                None,
+                None,
+            ),
+            path,
+            request_id,
+            false,
+        ));
+    };
+    let scope = dispatch::CommandBinding::owner_scope(owner, &detach.tenant);
+    let mut disconnected = std::collections::BTreeSet::new();
+    for credential in &credentials {
+        routes
+            .resource_presence
+            .forget_credential(owner, credential);
+        match routes
+            .desktop_commands
+            .engine
+            .disconnect_credential(credential, &scope)
+        {
+            Ok(report) => disconnected.extend(
+                report["wire_agent_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            ),
+            Err(_) => {
+                return Err(v4_problem_with_code(
+                    method,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "desktop_engine_unavailable",
+                    "The desktop command queue is unavailable",
+                    path,
+                    request_id,
+                ));
+            }
+        }
+    }
+    routes.desktop_commands.completed.notify_waiters();
+    routes.notify_devices_changed(owner);
+    Ok(Some(DesktopDetachment {
+        credentials,
+        disconnected: disconnected.into_iter().collect(),
+    }))
+}
+
 async fn handle_desktop_token_revoke(
     routes: &NativeRoutes,
     method: &Method,
@@ -2276,88 +2345,25 @@ async fn handle_desktop_token_revoke(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let tenant_id = tenant_id_str(principal);
-    let mut get_payload = Map::new();
-    get_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    get_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.clone()));
-    get_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
-    let row = match routes.query("credential.get", get_payload).await {
-        Ok(Value::Object(obj)) if !obj.is_empty() => obj,
-        Ok(_) => {
-            return Some(v4_not_found(
-                method,
-                "bridge token not found",
-                path,
-                request_id,
-            ));
-        }
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
+    let detach = tofu_contracts::desktop_pairing::TokenDetach {
+        credential_id: key_id.to_owned(),
+        tenant: tenant_id_str(principal),
+        removal: None,
     };
-    let has_bridge = row
-        .get("scopes")
-        .and_then(Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|s| s.as_str() == Some(BRIDGE_SCOPE)));
-    if !has_bridge {
-        return Some(v4_not_found(
-            method,
-            "bridge token not found",
-            path,
-            request_id,
-        ));
-    }
-    // If bound to a desktop node or a live desktop bridge poll was recently seen,
-    // fall through cleanly to Python for NodeRegistry.forget_credential + live disconnect.
-    if routes.has_recent_desktop_poll() {
-        return None;
-    }
-    let mut idx_payload = Map::new();
-    idx_payload.insert(
-        "namespace".to_owned(),
-        Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
-    );
-    idx_payload.insert("key".to_owned(), Value::String(format!("{owner}:{key_id}")));
-    match routes.query("record.get", idx_payload).await {
-        Ok(Value::Null) => {}
-        Ok(_) => return None,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
-
-    let suffix = match random_hex(8) {
-        Ok(h) => h,
-        Err(msg) => {
-            return Some(v4_storage_problem(
+    Some(
+        match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {
+            Ok(Some(result)) => v4_json_response(
                 method,
-                &RouteStorageError::new("database_unavailable", msg, true, Some(100), None),
-                path,
+                StatusCode::OK,
+                &json!({
+                    "revoked": key_id, "disconnected": result.disconnected,
+                }),
                 request_id,
-                false,
-            ));
-        }
-    };
-    let mut rev_payload = Map::new();
-    rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-    rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id));
-    rev_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
-    rev_payload.insert("revoked_at".to_owned(), Value::from(now_seconds()));
-    if let Err(err) = routes
-        .command(
-            "credential.revoke",
-            rev_payload,
-            Some(format!("credential.revoke:{owner}:{key_id}:{suffix}")),
-        )
-        .await
-    {
-        return Some(v4_storage_problem(method, &err, path, request_id, false));
-    }
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({
-            "revoked": key_id,
-            "disconnected": [],
-        }),
-        request_id,
-    ))
+            ),
+            Ok(None) => v4_not_found(method, "bridge token not found", path, request_id),
+            Err(response) => response,
+        },
+    )
 }
 
 fn desktop_dist_dir(routes: &NativeRoutes) -> PathBuf {
@@ -2800,82 +2806,143 @@ fn read_server_version(routes: &NativeRoutes) -> String {
         .unwrap_or_else(|| "0.0.0-dev".to_owned())
 }
 
-async fn collect_offline_nodes(
+struct DesktopPresence {
+    nodes: Vec<Value>,
+    agents: Vec<Value>,
+    credentials: Vec<Map<String, Value>>,
+    pending_commands: usize,
+    observed_at: f64,
+}
+
+async fn read_desktop_presence(
     routes: &NativeRoutes,
     owner: i64,
-    tenant_id: &str,
-) -> Result<(Vec<Value>, usize), RouteStorageError> {
-    let _ = read_device_policy(routes, owner).await?;
-    let creds_raw = list_bridge_credentials(routes, owner, tenant_id).await?;
-    let bridge_count = creds_raw.len();
-    let records = list_node_records(routes, owner).await?;
-
-    let mut cred_order: Vec<String> = Vec::new();
-    let mut cred_map: HashMap<String, Value> = HashMap::new();
-    for cred in creds_raw {
-        let Some(id) = cred.get("id").and_then(Value::as_str) else {
-            continue;
-        };
-        let summary = json!({
-            "id": id,
-            "name": cred.get("name").cloned().unwrap_or(Value::Null),
-            "created_at": cred.get("created_at").cloned().unwrap_or(Value::Null),
-        });
-        if !cred_map.contains_key(id) {
-            cred_order.push(id.to_owned());
-        }
-        cred_map.insert(id.to_owned(), summary);
-    }
-
-    let by_id: HashMap<&str, &Map<String, Value>> = records
+    tenant: &str,
+) -> Result<DesktopPresence, RouteStorageError> {
+    let credentials = list_bridge_credentials(routes, owner, tenant).await?;
+    let credential_rows = credentials
         .iter()
-        .filter_map(|rec| {
-            rec.get("nodeId")
-                .and_then(Value::as_str)
-                .map(|id| (id, rec))
+        .filter_map(|credential| {
+            let id = credential.get("id")?.as_str()?;
+            Some((
+                id,
+                json!({
+                    "id": id,
+                    "name": credential.get("name"),
+                    "created_at": credential.get("created_at"),
+                }),
+            ))
         })
-        .collect();
+        .collect::<HashMap<_, _>>();
+    let records = list_node_records(routes, owner).await?;
+    // The retained node record is owner-keyed. Its current bridge credential
+    // is the tenant boundary, including for offline and pending nodes.
+    let records = records
+        .iter()
+        .filter(|record| {
+            record["credentialId"]
+                .as_str()
+                .is_some_and(|id| credential_rows.contains_key(id))
+        })
+        .collect::<Vec<_>>();
+    let observed_at = now_seconds();
+    let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
+    let engine = &routes.desktop_commands.engine;
+    let mut by_binding = engine
+        .list_agents(observed_at, Some(&owner_scope))
+        .into_iter()
+        .filter_map(|agent| Some((agent["agent_id"].as_str()?.to_owned(), agent)))
+        .collect::<HashMap<_, _>>();
 
-    let mut bound: HashSet<String> = HashSet::new();
-    let mut nodes: Vec<Value> = Vec::with_capacity(records.len());
+    let mut live_by_node = HashMap::new();
+    let mut bindings = HashSet::new();
     for record in &records {
+        if record["state"] != "active"
+            || record
+                .get("conflict")
+                .is_some_and(|conflict| !conflict.is_null())
+        {
+            continue;
+        }
+        let node = record["nodeId"].as_str().expect("validated node identity");
+        let credential = record["credentialId"]
+            .as_str()
+            .expect("validated node credential");
+        let binding = dispatch::CommandBinding::new(owner, tenant, node, credential);
+        if let Some(mut agent) = by_binding
+            .remove(&binding.agent_key)
+            .filter(|agent| agent["key_id"] == credential)
+        {
+            agent["agent_id"] = json!(node);
+            agent["user_id"] = json!(owner.to_string());
+            live_by_node.insert(node, agent);
+        }
+        bindings.insert(binding.agent_key);
+    }
+    let by_id = records
+        .iter()
+        .map(|record| {
+            (
+                record["nodeId"].as_str().expect("validated node identity"),
+                *record,
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    let mut bound_credentials = HashSet::new();
+    let mut nodes = Vec::with_capacity(records.len());
+    let mut agents = Vec::new();
+    for record in records {
+        let node = record["nodeId"].as_str().expect("validated node identity");
+        let credential = record["credentialId"]
+            .as_str()
+            .expect("validated node credential");
+        bound_credentials.insert(credential);
+        if let Some(replacement) = record
+            .get("replacement")
+            .and_then(|replacement| replacement["credentialId"].as_str())
+        {
+            bound_credentials.insert(replacement);
+        }
         let predecessor = record
             .get("predecessor")
             .and_then(Value::as_str)
-            .and_then(|pred_id| by_id.get(pred_id))
-            .map(|pred| {
-                json!({
-                    "node_id": pred.get("nodeId").cloned().unwrap_or(Value::Null),
-                    "name": pred.get("name").cloned().unwrap_or(Value::Null),
-                    "online": false,
+            .and_then(|id| {
+                by_id.get(id).map(|record| {
+                    json!({"node_id":id,"name":record.get("name"),
+                    "online":live_by_node.get(id).is_some_and(|agent| agent["online"] == true)})
                 })
             });
-        let cred_id = record
-            .get("credentialId")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        if !cred_id.is_empty() {
-            bound.insert(cred_id.to_owned());
-        }
-        if let Some(rep_cred) = record
-            .get("replacement")
-            .and_then(Value::as_object)
-            .and_then(|r| r.get("credentialId"))
-            .and_then(Value::as_str)
-        {
-            bound.insert(rep_cred.to_owned());
-        }
-        let cred = cred_map.get(cred_id);
-        nodes.push(node_row_from_record(record, cred, predecessor));
-    }
-    for id in cred_order {
-        if !bound.contains(&id) {
-            if let Some(cred) = cred_map.get(&id) {
-                nodes.push(node_row_from_unbound_credential(cred));
+        let mut row = node_row_from_record(record, credential_rows.get(credential), predecessor);
+        if let Some(agent) = live_by_node.get(node) {
+            for field in ["online", "last_seen", "version", "system", "share_roots"] {
+                row[field] = agent[field].clone();
             }
+            if agent["platform"]
+                .as_str()
+                .is_some_and(|platform| !platform.is_empty())
+            {
+                row["platform"] = agent["platform"].clone();
+            }
+            agents.push(agent.clone());
+        }
+        nodes.push(row);
+    }
+    for credential in &credentials {
+        let Some(id) = credential.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if bound_credentials.insert(id) {
+            nodes.push(node_row_from_unbound_credential(&credential_rows[id]));
         }
     }
-    Ok((nodes, bridge_count))
+
+    Ok(DesktopPresence {
+        nodes,
+        agents,
+        credentials,
+        pending_commands: engine.pending_commands_for_agents(&owner_scope, &bindings),
+        observed_at,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2908,10 +2975,17 @@ async fn handle_desktop_status(
     let visitor_arch = distribution::visitor_arch(ua, arch_hint);
 
     let tenant_id = tenant_id_str(principal);
-    let (nodes, bridge_count) = match collect_offline_nodes(routes, owner, &tenant_id).await {
-        Ok(pair) => pair,
+    if let Err(error) = read_device_policy(routes, owner).await {
+        return Some(v4_storage_problem(method, &error, path, request_id, false));
+    }
+    let presence = match read_desktop_presence(routes, owner, &tenant_id).await {
+        Ok(presence) => presence,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
+    let connected = presence.agents.iter().any(|agent| agent["online"] == true);
+    let last_poll = presence.agents.iter().filter_map(|agent| agent["last_seen"].as_f64())
+        .reduce(f64::max);
+    let seconds_ago = last_poll.map(|last| ((presence.observed_at - last).max(0.0) * 10.0).round() / 10.0);
 
     let host = headers
         .get(http::header::HOST)
@@ -2946,29 +3020,109 @@ async fn handle_desktop_status(
         method,
         headers,
         &json!({
-            "connected": false,
-            "last_poll": 0.0,
+            "connected": connected,
+            "last_poll": last_poll.unwrap_or(0.0),
             "visitor_os": visitor_os,
-            "secondsAgo": Value::Null,
-            "pending_commands": 0,
-            "agents": [],
-            "nodes": nodes,
-            "setup_state": "pair",
+            "secondsAgo": seconds_ago,
+            "pending_commands": presence.pending_commands,
+            "agents": presence.agents,
+            "nodes": presence.nodes,
+            "setup_state": if connected { "connected" } else { "pair" },
             "download_url": desktop_download_url(),
             "downloads": downloads,
             "server_version": server_version,
             "installers_refreshing": false,
             "server_url": server_url,
             "server_url_reachability": reachability,
-            "bridge_tokens_issued": bridge_count,
+            "bridge_tokens_issued": presence.credentials.len(),
             "server_bind": server_bind_class(),
         }),
         request_id,
     ))
 }
 
+pub(super) async fn online_adapter_agents(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+) -> Result<Vec<Value>, RouteStorageError> {
+    let owner_scope = dispatch::CommandBinding::owner_scope(owner, tenant);
+    if !routes
+        .desktop_commands
+        .engine
+        .list_agents(now_seconds(), Some(&owner_scope))
+        .iter()
+        .any(|agent| agent["online"] == true)
+    {
+        return Ok(Vec::new());
+    }
+    let (policy, _) = read_device_policy(routes, owner).await?;
+    let mut presence = read_desktop_presence(routes, owner, tenant).await?;
+    presence.agents.retain(|agent| {
+        let Some(id) = agent["agent_id"].as_str() else {
+            return false;
+        };
+        let egress = &agent["capabilities"]["egress"];
+        agent["online"] == true
+            && (egress == true || egress.as_u64().is_some_and(|value| value > 0))
+            && ceiling_tiers(&policy, id)["egress"] == true
+    });
+    Ok(presence.agents)
+}
+
+#[cfg(unix)]
+pub(crate) async fn resource_node_link(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    node: &str,
+) -> Result<Option<(super::desktop_workspace::Link, Value)>, RouteStorageError> {
+    let Some(owner) = require_owner_id(Some(principal)) else {
+        return Ok(None);
+    };
+    if !principal.scopes.contains(BRIDGE_SCOPE) {
+        return Ok(None);
+    }
+    let Some(link) = registered_resource_node_link(routes, owner, &tenant_id_str(Some(principal)), node).await? else {
+        return Ok(None);
+    };
+    if link.credential != principal.key_id {
+        return Ok(None);
+    }
+    let (policy, _) = read_device_policy(routes, owner).await?;
+    Ok(Some((link, ceiling_tiers(&policy, node))))
+}
+
+#[cfg(unix)]
+pub(crate) async fn registered_resource_node_link(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: &str,
+    node: &str,
+) -> Result<Option<super::desktop_workspace::Link>, RouteStorageError> {
+    let Some((record, _)) = read_node_row(routes, owner, node).await? else {
+        return Ok(None);
+    };
+    let Some(credential) = record["credentialId"].as_str().filter(|_| record["state"] == "active") else {
+        return Ok(None);
+    };
+    Ok(Some(super::desktop_workspace::Link {
+        owner,
+        tenant: tenant.into(),
+        node: node.into(),
+        credential: credential.into(),
+    }))
+}
+
 async fn read_node_row(
     routes: &NativeRoutes,
+    owner: i64,
+    node_id: &str,
+) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
+    read_node_row_from_store(routes.route_store(), owner, node_id).await
+}
+
+async fn read_node_row_from_store(
+    store: &super::RouteStore,
     owner: i64,
     node_id: &str,
 ) -> Result<Option<(Map<String, Value>, i64)>, RouteStorageError> {
@@ -2985,7 +3139,7 @@ async fn read_node_row(
         Value::String(format!("{owner}:{node_id}")),
     );
     payload.insert("user_id".to_owned(), Value::from(owner));
-    let raw = routes.query("record.get", payload).await?;
+    let raw = store.query("record.get", payload).await?;
     if raw.is_null() {
         return Ok(None);
     }
@@ -3068,183 +3222,27 @@ async fn commit_device_policy(
     Ok(rev)
 }
 
-async fn revoke_node_credentials(
-    routes: &NativeRoutes,
-    owner: i64,
-    tenant_id: &str,
-    credentials: &[String],
-) {
-    let now = now_seconds();
-    for cred_id in credentials {
-        if let Ok(suffix) = random_hex(8) {
-            let mut rev_payload = Map::new();
-            rev_payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            rev_payload.insert("tenant_id".to_owned(), Value::String(tenant_id.to_owned()));
-            rev_payload.insert("credential_id".to_owned(), Value::String(cred_id.clone()));
-            rev_payload.insert("revoked_at".to_owned(), Value::from(now));
-            let _ = routes
-                .command(
-                    "credential.revoke",
-                    rev_payload,
-                    Some(format!("credential.revoke:{owner}:{cred_id}:{suffix}")),
-                )
-                .await;
-        }
-    }
-}
-
-async fn unbind_node_credentials(routes: &NativeRoutes, owner: i64, credentials: &[String]) {
-    for cred_id in credentials {
-        let mut get_payload = Map::new();
-        get_payload.insert(
-            "namespace".to_owned(),
-            Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
-        );
-        get_payload.insert(
-            "key".to_owned(),
-            Value::String(format!("{owner}:{cred_id}")),
-        );
-        get_payload.insert("user_id".to_owned(), Value::from(owner));
-        if let Ok(Value::Object(row)) = routes.query("record.get", get_payload).await {
-            if let Some(ver) = row.get("version").and_then(Value::as_i64) {
-                if let Ok(suffix) = random_hex(16) {
-                    let mut del = Map::new();
-                    del.insert(
-                        "namespace".to_owned(),
-                        Value::String(NODE_CREDENTIAL_NAMESPACE.to_owned()),
-                    );
-                    del.insert(
-                        "key".to_owned(),
-                        Value::String(format!("{owner}:{cred_id}")),
-                    );
-                    del.insert("expected_version".to_owned(), Value::from(ver));
-                    let _ = routes
-                        .command(
-                            "record.delete",
-                            del,
-                            Some(format!("desktop-node-delete:{suffix}")),
-                        )
-                        .await;
-                }
-            }
-        }
-    }
-}
-
 fn policy_forget_node_in_place(record: &mut Map<String, Value>, node_id: &str) {
-    if let Some(ceilings) = record.get_mut("ceilings").and_then(Value::as_object_mut) {
-        ceilings.remove(node_id);
-    }
-    if let Some(defaults) = record.get_mut("defaults").and_then(Value::as_object_mut) {
-        for v in defaults.values_mut() {
-            if v.as_str() == Some(node_id) {
-                *v = Value::Null;
-            }
-        }
-    }
-    record.remove("last_ceiling_write");
+    tofu_contracts::desktop_pairing::reset_node_policy(record, node_id);
 }
 
-#[allow(clippy::result_large_err)]
-async fn execute_forget_node(
-    routes: &NativeRoutes,
-    owner: i64,
-    tenant_id: &str,
+fn desktop_node_detachment(
     node_id: &str,
-    method: &Method,
-    path: &str,
-    request_id: &str,
-) -> Result<(Vec<String>, Response<BoxBody>), Response<BoxBody>> {
-    let row = match read_node_row(routes, owner, node_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => {
-            return Err(v4_problem_with_code(
-                method,
-                StatusCode::NOT_FOUND,
-                "not_found",
-                "node not found",
-                path,
-                request_id,
-            ));
-        }
-        Err(err) => return Err(v4_storage_problem(method, &err, path, request_id, false)),
-    };
-    let mut credentials = Vec::new();
-    if let Some(c) = row.0.get("credentialId").and_then(Value::as_str) {
-        credentials.push(c.to_owned());
+    credential: &str,
+    version: i64,
+    tenant: String,
+    slot: tofu_contracts::desktop_pairing::NodeCredentialSlot,
+) -> tofu_contracts::desktop_pairing::TokenDetach {
+    use tofu_contracts::desktop_pairing::{NodeRemovalWitness, TokenDetach};
+    TokenDetach {
+        credential_id: credential.to_owned(),
+        tenant,
+        removal: Some(NodeRemovalWitness {
+            node_id: node_id.to_owned(),
+            version: version as u64,
+            slot,
+        }),
     }
-    if let Some(rc) = row
-        .0
-        .get("replacement")
-        .and_then(Value::as_object)
-        .and_then(|r| r.get("credentialId"))
-        .and_then(Value::as_str)
-    {
-        credentials.push(rc.to_owned());
-    }
-    revoke_node_credentials(routes, owner, tenant_id, &credentials).await;
-
-    let witness = node_policy_witness(node_id, Some((&row.0, row.1)), false, Some(Value::Null));
-    for _ in 0..4 {
-        let (mut policy, version) = match read_device_policy(routes, owner).await {
-            Ok(pair) => pair,
-            Err(err) => return Err(v4_storage_problem(method, &err, path, request_id, false)),
-        };
-        let orig = policy.clone();
-        policy_forget_node_in_place(&mut policy, node_id);
-        let check_only = false;
-        let commit_doc = if policy == orig { &orig } else { &policy };
-        match commit_device_policy(
-            routes,
-            owner,
-            commit_doc,
-            version,
-            vec![witness.clone()],
-            check_only,
-        )
-        .await
-        {
-            Ok(_) => {
-                unbind_node_credentials(routes, owner, &credentials).await;
-                let resp = v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({
-                        "node_id": node_id,
-                        "state": "removed",
-                        "revoked_credentials": credentials,
-                        "disconnected": [],
-                    }),
-                    request_id,
-                );
-                return Ok((credentials, resp));
-            }
-            Err(err) if err.code == "database_conflict" => {
-                if let Ok((_, next_ver)) = read_device_policy(routes, owner).await {
-                    if next_ver != version {
-                        continue;
-                    }
-                }
-                return Err(v4_problem_with_code(
-                    method,
-                    StatusCode::CONFLICT,
-                    "conflict",
-                    "Device changed during removal. Refresh before trying again.",
-                    path,
-                    request_id,
-                ));
-            }
-            Err(err) => return Err(v4_storage_problem(method, &err, path, request_id, false)),
-        }
-    }
-    Err(v4_problem_with_code(
-        method,
-        StatusCode::CONFLICT,
-        "conflict",
-        "Device changed during removal. Refresh before trying again.",
-        path,
-        request_id,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3348,20 +3346,31 @@ async fn handle_desktop_node_remove(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    let tenant_id = tenant_id_str(principal);
-    match execute_forget_node(routes, owner, &tenant_id, node_id, method, path, request_id).await {
-        Ok((creds, _)) => Some(v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({
-                "removed": node_id,
-                "credential": creds.first().cloned().unwrap_or_default(),
-                "disconnected": [],
-            }),
-            request_id,
-        )),
-        Err(resp) => Some(resp),
-    }
+    let (node, version) = match read_node_row(routes, owner, node_id).await {
+        Ok(Some(row)) => row,
+        Ok(None) => return Some(v4_not_found(method, "node not found", path, request_id)),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    use tofu_contracts::desktop_pairing::NodeCredentialSlot;
+    let slot = NodeCredentialSlot::Primary;
+    let credential = slot.credential(&node).expect("validated node credential");
+    let detach =
+        desktop_node_detachment(node_id, credential, version, tenant_id_str(principal), slot);
+    let credential = detach.credential_id.clone();
+    Some(
+        match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {
+            Ok(Some(result)) => v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({
+                    "removed": node_id, "credential": credential, "disconnected": result.disconnected,
+                }),
+                request_id,
+            ),
+            Ok(None) => v4_not_found(method, "node credential unavailable", path, request_id),
+            Err(response) => response,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3389,8 +3398,6 @@ async fn handle_desktop_node_confirm(
         }
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    let tenant_id = tenant_id_str(principal);
-
     let Some((orig_rec, row_ver)) = (match read_node_row(routes, owner, node_id).await {
         Ok(opt) => opt,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -3405,17 +3412,38 @@ async fn handle_desktop_node_confirm(
         ));
     };
 
-    // Predecessor transfer retires another node record; fall through to Python for that rare flow.
-    if orig_rec
-        .get("predecessor")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty())
-    {
-        return None;
+    let predecessor = orig_rec.get("predecessor").and_then(Value::as_str)
+        .filter(|id| !id.is_empty());
+    if let Some(predecessor) = predecessor {
+        let unavailable = || Some(v4_not_found(
+            method, "This confirmation requires a current online predecessor.", path, request_id,
+        ));
+        let Some(credential) = orig_rec.get("predecessorCredentialId").and_then(Value::as_str) else {
+            return unavailable();
+        };
+        if orig_rec.get("state").and_then(Value::as_str) != Some("pending") {
+            return unavailable();
+        }
+        let previous = match read_node_row(routes, owner, predecessor).await {
+            Ok(previous) => previous,
+            Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+        if !previous.is_some_and(|(record, _)| {
+            record.get("state").and_then(Value::as_str) == Some("active")
+                && record.get("credentialId").and_then(Value::as_str) == Some(credential)
+        }) {
+            return unavailable();
+        }
+        let binding = dispatch::CommandBinding::new(owner, &tenant_id_str(principal), predecessor, credential);
+        // A live predecessor stays registered alongside the confirmed node.
+        if routes.desktop_commands.engine.online_connection(
+            &binding.agent_key, &binding.owner_scope, now_seconds(),
+        ).is_null() {
+            return unavailable();
+        }
     }
 
     let mut updated = orig_rec.clone();
-    let mut revoked: Vec<String> = Vec::new();
     let orig_state = orig_rec
         .get("state")
         .and_then(Value::as_str)
@@ -3431,31 +3459,50 @@ async fn handle_desktop_node_confirm(
     if orig_state == "pending" {
         updated.insert("state".to_owned(), Value::String("active".to_owned()));
         updated.insert("confirmedAt".to_owned(), Value::from(now));
-    } else if let Some(rep) = orig_rec.get("replacement").and_then(Value::as_object) {
-        if !orig_cred.is_empty() {
-            revoked.push(orig_cred.clone());
+        if predecessor.is_some() {
+            updated.insert("predecessor".to_owned(), Value::Null);
+            updated.remove("predecessorCredentialId");
         }
-        for (dst, src) in [
-            ("credentialId", "credentialId"),
-            ("fingerprint", "fingerprint"),
-            ("platform", "platform"),
-            ("kind", "kind"),
-            ("pairedAt", "pairedAt"),
-        ] {
-            if let Some(v) = rep.get(src) {
-                updated.insert(dst.to_owned(), v.clone());
+    } else if let ("active", Some(replacement)) = (
+        orig_state.as_str(),
+        orig_rec.get("replacement").and_then(Value::as_object),
+    ) {
+        use tofu_contracts::desktop_pairing::{Replacement, RECORDS, REPLACE};
+        let Some(credential) = replacement.get("credentialId").and_then(Value::as_str) else {
+            let error = integrity_err("Pending desktop replacement has no credential");
+            return Some(v4_storage_problem(method, &error, path, request_id, false));
+        };
+        let suffix = match random_hex(16) {
+            Ok(suffix) => suffix,
+            Err(message) => {
+                let error = RouteStorageError::new("database_unavailable", message, true, Some(100), None);
+                return Some(v4_storage_problem(method, &error, path, request_id, false));
             }
-        }
-        updated.insert("confirmedAt".to_owned(), Value::from(now));
-        updated.insert("origin".to_owned(), Value::String("pairing".to_owned()));
-        updated.insert("replacement".to_owned(), Value::Null);
-        if let Some(rep_name) = rep
-            .get("name")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            updated.insert("name".to_owned(), Value::String(rep_name.to_owned()));
-        }
+        };
+        let request = Replacement {
+            node_id: node_id.to_owned(),
+            node_version: row_ver as u64,
+            old_credential: orig_cred,
+            pending_credential: credential.to_owned(),
+            tenant: tenant_id_str(principal),
+            name: name_opt,
+        };
+        let payload = json!({"namespace": RECORDS, (REPLACE): request});
+        let result = routes.command(
+            "record.put", payload.as_object().unwrap().clone(),
+            Some(format!("desktop-replacement:{suffix}")),
+        ).await;
+        return Some(match result {
+            Ok(receipt) => {
+                routes.notify_devices_changed(owner);
+                v4_json_response(method, StatusCode::OK, &receipt, request_id)
+            }
+            Err(error) if error.code == "database_conflict" => v4_problem_with_code(
+                method, StatusCode::CONFLICT, "conflict",
+                "Device changed during confirmation. Refresh before retrying.", path, request_id,
+            ),
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        });
     } else if orig_rec.get("conflict").is_none_or(Value::is_null) && name_opt.is_none() {
         return Some(v4_problem_with_code(
             method,
@@ -3502,17 +3549,13 @@ async fn handle_desktop_node_confirm(
     };
     match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], check_only).await {
         Ok(_) => {
-            if !revoked.is_empty() {
-                revoke_node_credentials(routes, owner, &tenant_id, &revoked).await;
-                unbind_node_credentials(routes, owner, &revoked).await;
-            }
             Some(v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
                     "node_id": node_id,
                     "state": new_state,
-                    "revoked_credentials": revoked,
+                    "revoked_credentials": [],
                     "disconnected": [],
                 }),
                 request_id,
@@ -3555,28 +3598,13 @@ async fn handle_desktop_node_reject(
             request_id,
         ));
     };
-    let state = orig_rec
-        .get("state")
-        .and_then(Value::as_str)
-        .unwrap_or("pending")
-        .to_owned();
-    if state == "pending" {
-        return match execute_forget_node(
-            routes, owner, &tenant_id, node_id, method, path, request_id,
-        )
-        .await
-        {
-            Ok((_, resp)) => Some(resp),
-            Err(resp) => Some(resp),
-        };
-    }
-    let Some(rep_cred) = orig_rec
-        .get("replacement")
-        .and_then(Value::as_object)
-        .and_then(|r| r.get("credentialId"))
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-    else {
+    use tofu_contracts::desktop_pairing::NodeCredentialSlot;
+    let (slot, state) = if orig_rec.get("state").and_then(Value::as_str) == Some("pending") {
+        (NodeCredentialSlot::Primary, "removed")
+    } else {
+        (NodeCredentialSlot::Replacement, "active")
+    };
+    let Some(credential) = slot.credential(&orig_rec) else {
         return Some(v4_problem_with_code(
             method,
             StatusCode::CONFLICT,
@@ -3586,45 +3614,22 @@ async fn handle_desktop_node_reject(
             request_id,
         ));
     };
-    let mut updated = orig_rec.clone();
-    updated.insert("replacement".to_owned(), Value::Null);
-    let witness = node_policy_witness(
-        node_id,
-        Some((&orig_rec, row_ver)),
-        state == "active",
-        Some(Value::Object(updated)),
-    );
-    let (policy, pol_ver) = match read_device_policy(routes, owner).await {
-        Ok(pair) => pair,
-        Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-    };
-    match commit_device_policy(routes, owner, &policy, pol_ver, vec![witness], true).await {
-        Ok(_) => {
-            let revoked = vec![rep_cred];
-            revoke_node_credentials(routes, owner, &tenant_id, &revoked).await;
-            unbind_node_credentials(routes, owner, &revoked).await;
-            Some(v4_json_response(
+    let detach = desktop_node_detachment(node_id, credential, row_ver, tenant_id, slot);
+    Some(
+        match detach_desktop_tokens(routes, owner, detach, method, path, request_id).await {
+            Ok(Some(result)) => v4_json_response(
                 method,
                 StatusCode::OK,
                 &json!({
-                    "node_id": node_id,
-                    "state": state,
-                    "revoked_credentials": revoked,
-                    "disconnected": [],
+                    "node_id": node_id, "state": state, "revoked_credentials": result.credentials,
+                    "disconnected": result.disconnected,
                 }),
                 request_id,
-            ))
-        }
-        Err(err) if err.code == "database_conflict" => Some(v4_problem_with_code(
-            method,
-            StatusCode::CONFLICT,
-            "conflict",
-            "Device changed during rejection. Refresh before retrying.",
-            path,
-            request_id,
-        )),
-        Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-    }
+            ),
+            Ok(None) => v4_not_found(method, "node credential unavailable", path, request_id),
+            Err(response) => response,
+        },
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

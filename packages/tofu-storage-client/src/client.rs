@@ -1061,6 +1061,15 @@ impl StorageV2Client {
             }
             (None, _) => None,
         };
+        if operation == "artifact.create"
+            && payload.is_some_and(|payload| payload.get("source").and_then(Value::as_str) == Some("response_file"))
+            && payload != redacted.as_ref()
+        {
+            return Err(StorageError::new(
+                "database_forbidden",
+                "Response file contains values requiring credential redaction",
+            ).not_dispatched());
+        }
         self.command_pre_redacted(operation, redacted.as_ref(), command_id, deadline)
     }
 
@@ -1250,7 +1259,19 @@ impl StorageV2Client {
             .health_session
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        if let Some(session) = slot.as_mut() {
+            if !session.probe_liveness() {
+                session.close();
+                *slot = None;
+            }
+        }
         if slot.is_none() {
+            // Check reuse before dispatch. Opening a fresh socket still
+            // spends the same probe deadline and sends one health RPC.
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Err(lane_elapsed());
+            }
             match self.open_session(remaining, None) {
                 Ok(session) => *slot = Some(session),
                 Err(error) => return Err(classify_health_transport(error, operation)),
@@ -1314,6 +1335,7 @@ impl StorageV2Client {
             cursor,
             deadline_unix_ms,
             cancellation,
+            false,
         )
     }
 
@@ -1329,7 +1351,26 @@ impl StorageV2Client {
             cursor,
             deadline_unix_ms,
             cancellation,
+            false,
         )
+    }
+
+    /// Wake the owned timer scan on a committed mutation. Only the cursor
+    /// crosses this port; worker cancellation identifiers stay internal.
+    pub fn timer_schedule_watch(
+        &self,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: &Cancellation,
+    ) -> StorageResult<Value> {
+        self.commit_watch(
+            &contract().worker_watch_operation, cursor, deadline_unix_ms,
+            Some(cancellation), self.backend != StorageBackend::TofuDb,
+        ).and_then(|reply| {
+            reply["cursor"].as_object().cloned().map(Value::Object).ok_or_else(|| {
+                StorageError::new("database_protocol_error", "Timer watch returned no cursor")
+            })
+        })
     }
 
     fn commit_watch(
@@ -1338,6 +1379,7 @@ impl StorageV2Client {
         cursor: Value,
         deadline_unix_ms: u64,
         cancellation: Option<&Cancellation>,
+        sidecar_timer_schedule: bool,
     ) -> StorageResult<Value> {
         let remaining = deadline_unix_ms as f64 / 1000.0 - now_seconds();
         if remaining <= 0.0 {
@@ -1348,6 +1390,9 @@ impl StorageV2Client {
         }
         let mut body = Map::new();
         body.insert("cursor".to_owned(), cursor);
+        if sidecar_timer_schedule {
+            body.insert("timer_schedule".to_owned(), Value::Bool(true));
+        }
         self.request_once(
             operation,
             &body,

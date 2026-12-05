@@ -311,14 +311,16 @@ impl NativeEnginePortsFactory {
             }
         })?);
         let mut tools = provider.get("tools").and_then(Value::as_array).cloned();
+        let timer_management_allowed = advertise_resource_tools && self.permits_timer_management(task);
+        if timer_management_allowed || tools.is_some() {
+            ProductionToolPort::project_timer_management(
+                tools.get_or_insert_with(Vec::new),
+                timer_management_allowed,
+            );
+        }
         if advertise_resource_tools && self.permits_resource_tools(task) {
             let specs = tools.get_or_insert_with(Vec::new);
-            for spec in ProductionToolPort::resource_specs() {
-                let name = &spec["function"]["name"];
-                if !specs.iter().any(|existing| existing["function"]["name"] == *name || existing["name"] == *name) {
-                    specs.push(spec);
-                }
-            }
+            ProductionToolPort::advertise_resources(specs, self.colab_host(task).is_some());
         }
         if task.context.get("headlessCheckpoint").is_none() {
             if advertise_resource_tools
@@ -375,6 +377,20 @@ impl NativeEnginePortsFactory {
             sleep_fn: None,
             circuit_breaker: None,
         }))
+    }
+
+    fn colab_host(&self, task: &StartRequest) -> Option<Arc<McpHostClient>> {
+        let resources_enabled = self.permits_resource_tools(task)
+            && task.context.as_object().is_none_or(ProductionToolPort::permits_resource_execution)
+            && self.config.data_root.join("config").join("colab-oauth.json").is_file();
+        resources_enabled.then(|| self.web_search_host(task.identity.owner_user_id)).flatten()
+    }
+
+    fn permits_timer_management(&self, task: &StartRequest) -> bool {
+        self.config.storage_client.is_some()
+            && task.context.get("headlessCheckpoint").is_none()
+            && !task.identity.conversation_id.is_empty()
+            && ProductionToolPort::permits_timer_management(task.context.as_object())
     }
 
     fn permits_resource_tools(&self, task: &StartRequest) -> bool {
@@ -504,8 +520,18 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
                 );
             }
         }
+        if self.permits_timer_management(task) {
+            tools = tools.with_timer_management(task.context.as_object());
+        }
         if self.permits_resource_tools(task) {
             tools = tools.with_resource_tools();
+            if let Some(host) = self.colab_host(task) {
+                tools = tools.with_resource_execution(
+                    self.config.data_root.join("config"),
+                    host,
+                    task.context.as_object(),
+                );
+            }
         }
         if let Some(client) = &self.config.storage_client {
             tools = tools.with_storage(

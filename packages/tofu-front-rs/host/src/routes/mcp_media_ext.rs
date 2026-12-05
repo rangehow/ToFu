@@ -10,10 +10,9 @@
 //! - `POST` `/api/v4/desktop/build`
 
 use crate::auth::AuthContext;
-use crate::routes::multipart::parse_multipart;
 use crate::routes::{
     is_split_execution, parse_json_body, percent_decode_segment, require_owner_id, v4_bad_request,
-    v4_json_response, v4_not_found, v4_storage_problem, v4_unauthorized, NativeRoutes,
+    v4_json_response, v4_not_found, v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
@@ -252,47 +251,12 @@ pub(crate) async fn handle(
             }
             None
         }
-        McpMediaExtRoute::KnowledgeUpload => {
-            let parts = match parse_multipart(headers, body) {
-                Ok(p) => p,
-                Err(_) => {
-                    return Some(v4_bad_request(
-                        method,
-                        "No files provided",
-                        path,
-                        request_id,
-                    ))
-                }
-            };
-            let has_file = parts.iter().any(|p| {
-                matches!(p.name.as_str(), "files" | "file")
-                    && p.filename.as_deref().is_some_and(|f| !f.trim().is_empty())
-            });
-            if !has_file {
-                return Some(v4_bad_request(
-                    method,
-                    "No files provided",
-                    path,
-                    request_id,
-                ));
-            }
-            None
-        }
-        McpMediaExtRoute::KnowledgeReindex(doc_id) => {
-            let mut q = Map::new();
-            q.insert("user_id".to_owned(), Value::from(owner));
-            q.insert("document_id".to_owned(), Value::String(doc_id));
-            match routes.query("knowledge.document.get", q).await {
-                Ok(Value::Null) => Some(v4_not_found(
-                    method,
-                    "Knowledge document not found",
-                    path,
-                    request_id,
-                )),
-                Ok(_) => None,
-                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
-        }
+        McpMediaExtRoute::KnowledgeUpload => Some(
+            super::knowledge_batch_upload::upload(routes, owner, method, path, headers, body, request_id).await,
+        ),
+        McpMediaExtRoute::KnowledgeReindex(doc_id) => Some(
+            super::knowledge_reindex::reindex(routes, owner, &doc_id, method, path, headers, request_id).await,
+        ),
         McpMediaExtRoute::MediaUpload => Some(
             super::media_document_upload::upload(routes, owner, method, path, headers, body, request_id).await,
         ),

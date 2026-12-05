@@ -2372,6 +2372,69 @@ paths:
         documented: false
         owner: routes/desktop.py
         handler: desktop_poll
+  /api/desktop/workspace-stream/{transfer_id}:
+    get:
+      operationId: desktop_receive_workspace_stream
+      summary: Stream an approved workspace to the paired node
+      parameters:
+      - name: transfer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Verified workspace transfer stream
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '401':
+          description: Paired bridge credential required
+        '404':
+          description: No stream for this credential and transfer ID
+      x-tofu-route:
+        rule: /api/desktop/workspace-stream/<transfer_id>
+        transport: http
+        public: false
+        bridge: true
+        requiredScopes: [agents:bridge]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/desktop_workspace.rs
+        handler: stream
+    put:
+      operationId: desktop_send_workspace_stream
+      summary: Receive an approved workspace from the paired node
+      parameters:
+      - name: transfer_id
+        in: path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '204':
+          description: Stream delivered to the active migration
+        '401':
+          description: Paired bridge credential required
+        '404':
+          description: No stream for this credential and transfer ID
+      x-tofu-route:
+        rule: /api/desktop/workspace-stream/<transfer_id>
+        transport: http
+        public: false
+        bridge: true
+        requiredScopes: [agents:bridge]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/desktop_workspace.rs
+        handler: stream
   /api/oauth/login:
     get:
       operationId: oauth_oauth_login_get
@@ -13770,7 +13833,10 @@ paths:
       tags:
       - research
       summary: Reopen a durable Research run snapshot
-      description: ''
+      description: An owned native run with a settled Survey synthesis includes survey_evidence in its detail.
+        Its semantic_assessment_pending status accompanies matching gap digests and original source span references.
+        Earlier pending candidates can have an empty references list.
+        Native Survey detail reports resumable when a scoped resident can queue an unwritten phase with no existing job.
       parameters:
       - name: task_id
         in: path
@@ -36023,6 +36089,8 @@ paths:
         in the poll log. ``ready=false`` leaves the watcher active with ``decision``/``reason``; ``ready=true``
         delivers the continuation as a background poll would and names the lane in ``delivery`` (``started``,
         ``steered`` or ``queued``). ``/trigger`` delivers without checking.
+        A committed ready verdict is delivered without consuming another poll.
+        If the timer needs a new poll and the readiness executor is unavailable, the request returns 503.
       parameters:
       - name: timer_id
         in: path
@@ -36077,6 +36145,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: Timer inactive or the continuation lane cannot accept delivery yet
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           headers:
@@ -36092,6 +36166,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Timer readiness or continuation execution is unavailable
           content:
             application/problem+json:
               schema:
@@ -52940,9 +53020,10 @@ paths:
       tags:
       - capabilities
       summary: Subscription-adapter state per online agent
-      description: Lists the online egress-capable desktop agents with their live CLIProxyAPI sidecar
-        state (via the bridge, 10s-cached), the server-side ensure tasks, and the redacted per-agent policy.
-        The settings card polls this to render install/running/version.
+      description: Reports live CLIProxyAPI state, redacted policy and available account inventory
+        from online desktop Nodes allowed egress by Home. Catalog readiness and model count reflect
+        the caller-owned routing catalog for the exact Node. The read does not provision providers.
+        The reserved ensure_tasks map is empty until a native provisioning task owner is available.
       parameters: []
       responses:
         '200':

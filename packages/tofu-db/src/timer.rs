@@ -8,6 +8,9 @@
 use std::io;
 
 use serde_json::{json, Map, Value};
+use tofu_contracts::timer_management::{
+    matches_timer_creator_evidence, permits_timer_creator_evidence, CREATOR_EVIDENCE_NAMESPACE,
+};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -95,8 +98,17 @@ fn status_index_key(
     let status = text_field(document, "status")?;
     let created_at = text_field(document, "created_at")?;
     let timer_id = text_field(document, "id")?;
+    status_index_position(tx, u8::from(status != "active"), created_at, timer_id)
+}
+
+fn status_index_position(
+    tx: &AuthorityTransaction,
+    lane: u8,
+    created_at: &str,
+    timer_id: &str,
+) -> io::Result<EntityKey> {
     let mut raw = Vec::with_capacity((created_at.len() + timer_id.len()) * 2 + 3);
-    raw.push(u8::from(status != "active"));
+    raw.push(lane);
     descending_text(&mut raw, created_at);
     descending_text(&mut raw, timer_id);
     owner_key(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE, &raw)
@@ -276,6 +288,17 @@ fn read_document(
     timer_id: &str,
 ) -> io::Result<Option<Map<String, Value>>> {
     read_document_for_owner(database, tx, timer_id, tx.owner_user_id())
+}
+
+pub(crate) fn cancelled_evaluation_frontier(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer_id: &str,
+    count: i64,
+) -> io::Result<bool> {
+    Ok(read_document(database, tx, timer_id)?.is_some_and(|timer| {
+        timer["status"] == "cancelled" && timer["poll_count"] == count
+    }))
 }
 
 fn put_document(
@@ -543,6 +566,7 @@ fn update_progress(
         update.updated_at_ms,
         None,
     )?;
+    tx.note_worker_queue_change();
     Ok(true)
 }
 
@@ -553,11 +577,30 @@ pub enum Request {
         document: Map<String, Value>,
         updated_at_ms: u64,
     },
+    CreateLiteral {
+        creation: tofu_contracts::timer_management::LiteralTimerCreation,
+        document: Map<String, Value>,
+        updated_at_ms: u64,
+    },
     Get {
         timer_id: String,
+        creator_evidence: bool,
     },
     List {
         limit: usize,
+    },
+    ListActivePage {
+        limit: usize,
+        before: Option<(String, String)>,
+    },
+    AdmitEvaluation {
+        timer_id: String,
+        admission: tofu_contracts::timer_management::EvaluationAdmission,
+    },
+    LiteralCheck {
+        timer_id: String,
+        request: tofu_contracts::timer_management::LiteralCheck,
+        updated_at_ms: u64,
     },
     History,
     ActiveListAll {
@@ -578,6 +621,7 @@ pub enum Request {
     Deliver {
         timer_id: String,
         config: Map<String, Value>,
+        only_if_ready: bool,
         expected_revision: Option<u64>,
         now: String,
         updated_at_ms: u64,
@@ -589,6 +633,7 @@ pub enum Request {
     PollCommit {
         timer_id: String,
         poll: Map<String, Value>,
+        evaluation: Option<tofu_contracts::timer_management::EvaluationAdmission>,
         updated_at_ms: u64,
     },
     Progress {
@@ -609,9 +654,12 @@ impl Request {
         matches!(
             self,
             Self::Create { .. }
+                | Self::CreateLiteral { .. }
                 | Self::Cancel { .. }
                 | Self::Update { .. }
                 | Self::Deliver { .. }
+                | Self::AdmitEvaluation { .. }
+                | Self::LiteralCheck { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
                 | Self::Progress { .. }
@@ -631,13 +679,37 @@ impl Request {
                 validate_document(document, owner, timer_id)?;
                 timer_id.len() + serde_json::to_vec(document).map_or(0, |raw| raw.len())
             }
-            Self::Get { timer_id } => timer_id.len(),
+            Self::CreateLiteral { creation, document, updated_at_ms }
+                if *updated_at_ms > 0 && creation.valid() =>
+            {
+                validate_document(document, owner, &creation.timer_id)?;
+                serde_json::to_vec(creation).map_or(0, |raw| raw.len())
+                    + serde_json::to_vec(document).map_or(0, |raw| raw.len())
+            }
+            Self::Get { timer_id, .. } => timer_id.len(),
+            Self::AdmitEvaluation { timer_id, admission } if admission.valid() => {
+                timer_id.len() + admission.worker_claim.worker_id.len()
+            }
+            Self::LiteralCheck { timer_id, request, updated_at_ms }
+                if request.valid() && *updated_at_ms != 0 =>
+            {
+                timer_id.len() + request.now.len() + request.worker_id.len()
+            }
             Self::Cancel {
                 timer_id,
                 now,
                 updated_at_ms,
             } if now.chars().count() <= 64 && *updated_at_ms > 0 => timer_id.len() + now.len(),
             Self::List { limit } if (1..=MAX_TIMER_LIST_ROWS).contains(limit) => 0,
+            Self::ListActivePage { limit, before } if (1..=MAX_TIMER_LIST_ROWS).contains(limit) => {
+                match before {
+                    None => 0,
+                    Some((created_at, id)) if valid_timer_id(id) => {
+                        created_at.len() + id.len()
+                    }
+                    Some(_) => return Err(invalid_input("timer recovery cursor is malformed")),
+                }
+            }
             Self::ActiveListAll { limit } if (0..=MAX_TIMER_GLOBAL_ACTIVE_ROWS).contains(limit) => {
                 0
             }
@@ -665,9 +737,18 @@ impl Request {
             Self::PollCommit {
                 timer_id,
                 poll,
+                evaluation,
                 updated_at_ms,
-            } if valid_poll_document(poll, true) && *updated_at_ms > 0 => {
+            } if valid_poll_document(poll, true)
+                && *updated_at_ms > 0
+                && evaluation.as_ref().is_none_or(|admission| {
+                    admission.valid() && tofu_contracts::timer_management::evaluation_poll_id(
+                        timer_id, admission.poll_count,
+                    ).as_deref() == poll["poll_id"].as_str()
+                }) =>
+            {
                 timer_id.len() + serde_json::to_vec(poll).map_or(0, |raw| raw.len())
+                    + evaluation.as_ref().map_or(0, |value| value.worker_claim.worker_id.len())
             }
             Self::Progress {
                 timer_id,
@@ -697,11 +778,14 @@ impl Request {
 
     fn timer_id(&self) -> Option<&str> {
         match self {
+            Self::CreateLiteral { creation, .. } => Some(&creation.timer_id),
             Self::Create { timer_id, .. }
-            | Self::Get { timer_id }
+            | Self::Get { timer_id, .. }
             | Self::Cancel { timer_id, .. }
             | Self::Update { timer_id, .. }
             | Self::Deliver { timer_id, .. }
+            | Self::AdmitEvaluation { timer_id, .. }
+            | Self::LiteralCheck { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
             | Self::Progress { timer_id, .. }
@@ -722,12 +806,14 @@ fn valid_poll_document(poll: &Map<String, Value>, require_time: bool) -> bool {
         && serde_json::to_vec(poll).is_ok_and(|raw| raw.len() <= MAX_TIMER_POLL_DOCUMENT_BYTES)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn deliver(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,
     timer_id: &str,
     config: &Map<String, Value>,
     expected_revision: Option<u64>,
+    only_if_ready: bool,
     now: &str,
     at_ms: u64,
 ) -> io::Result<Value> {
@@ -737,6 +823,9 @@ fn deliver(
     let status = text_field(&timer, "status")?;
     if status != "active" {
         return Ok(json!({"outcome":"inactive","status":status}));
+    }
+    if only_if_ready && timer.get("last_poll_decision").and_then(Value::as_str) != Some("ready") {
+        return Ok(json!({"outcome":"not_ready"}));
     }
     let conversation = text_field(&timer, "conv_id")?;
     let mode = config.get("planMode").and_then(Value::as_bool).unwrap_or(false);
@@ -798,6 +887,9 @@ fn deliver(
         ("started", json!(task))
     };
 
+    let reason = only_if_ready.then(|| {
+        timer.get("last_poll_reason").and_then(Value::as_str).unwrap_or("").to_owned()
+    });
     delete_indexes(database, tx, &timer)?;
     timer.insert("updated_at".into(), json!(now));
     if outcome == "target_missing" {
@@ -815,7 +907,11 @@ fn deliver(
     put_document(database, tx, timer_id, &timer, at_ms, None)?;
     write_indexes(database, tx, &timer)?;
     adjust_active_count(database, tx, true, false)?;
-    Ok(json!({"outcome":outcome,"execution_task_id":task}))
+    let mut result = json!({"outcome":outcome,"execution_task_id":task});
+    if let Some(reason) = reason {
+        result["reason"] = json!(reason);
+    }
+    Ok(result)
 }
 
 pub(crate) fn execute(
@@ -824,6 +920,42 @@ pub(crate) fn execute(
     request: &Request,
 ) -> io::Result<Option<Vec<u8>>> {
     match request {
+        Request::CreateLiteral { creation, document, updated_at_ms } => {
+            use tofu_contracts::timer_management::{permits_literal_conversation, permits_literal_creation};
+            let task_id = creation.task_id();
+            let proof = crate::worker_job::PublicationClaim::parse(Some(&creation.worker_claim))?;
+            crate::worker_job::require_conversation_publication_claim(
+                database, tx, &creation.attempt_id, &task_id, proof.as_ref(), false, false,
+            )?;
+            let refused = || crate::semantic_executor::conflict_fence(
+                "Timer creation requires the current owner conversation attempt",
+            );
+            let config = crate::turn::current_main_attempt_config(
+                database, tx, &creation.conversation_id, &creation.turn_id,
+                &creation.attempt_id, &task_id, Some("conversation_executor"),
+            )?.ok_or_else(refused)?;
+            let (_, settings) = crate::conversation_header::sync_header(
+                database, tx, &creation.conversation_id,
+            )?.ok_or_else(refused)?;
+            let settings = Value::Object(settings);
+            if !permits_literal_creation(&config)
+                || !permits_literal_conversation(&creation.conversation_id, &settings)
+            {
+                return Err(refused());
+            }
+            let receipt = execute(database, tx, &Request::Create {
+                timer_id: creation.timer_id.clone(), document: document.clone(),
+                updated_at_ms: *updated_at_ms,
+            })?;
+            let tenant = tx.tenant_id().to_string();
+            if permits_timer_creator_evidence(&creation.conversation_id, &settings) {
+                if let Some(evidence) = creation.creator_evidence(tx.owner_user_id(), Some(&tenant), &config) {
+                    let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, creation.timer_id.as_bytes())?;
+                    database.entity_put(tx, key, serde_json::to_vec(&evidence)?)?;
+                }
+            }
+            Ok(receipt)
+        }
         Request::Create {
             timer_id,
             document,
@@ -848,21 +980,112 @@ pub(crate) fn execute(
             database.entity_put(tx, id_claim_key(tx, timer_id)?, identity_value(document)?)?;
             write_count(database, tx, TIMER_TOTAL_COUNT_NAMESPACE, next_total)?;
             write_count(database, tx, TIMER_ACTIVE_COUNT_NAMESPACE, next_active)?;
+            tx.note_worker_queue_change();
             Ok(Some(
                 serde_json::to_vec(&json!({"applied":true,"timer":document}))
                     .map_err(|_| invalid_data("timer create response cannot be encoded"))?,
             ))
         }
-        Request::Get { timer_id } => read_document(database, tx, timer_id)?
-            .map(|document| {
+        Request::Get { timer_id, creator_evidence } => read_document(database, tx, timer_id)?
+            .map(|mut document| {
+                if *creator_evidence && document["status"] == "active" {
+                    let conversation = text_field(&document, "conv_id")?;
+                    let settings = crate::conversation_header::sync_header(database, tx, conversation)?;
+                    if settings.is_some_and(|(_, settings)| {
+                        permits_timer_creator_evidence(conversation, &Value::Object(settings))
+                    }) {
+                        let key = owner_key(tx, CREATOR_EVIDENCE_NAMESPACE, timer_id.as_bytes())?;
+                        if let Some(bytes) = database.entity_get(tx, &key)? {
+                            let evidence = serde_json::from_slice(&bytes)?;
+                            if !matches_timer_creator_evidence(&document, &evidence) {
+                                return Err(invalid_data("Timer creator evidence identity mismatch"));
+                            }
+                            document.insert("creator_evidence".to_owned(), evidence);
+                        }
+                    }
+                }
                 serde_json::to_vec(&document)
                     .map_err(|_| invalid_data("timer get response cannot be encoded"))
             })
             .transpose(),
+        Request::AdmitEvaluation { timer_id, admission } => {
+            let outcome = match read_document(database, tx, timer_id)? {
+                None => "missing",
+                Some(timer) => {
+                    let refusal = tofu_contracts::timer_management::evaluation_refusal(
+                        &Value::Object(timer), admission.poll_count,
+                    );
+                    match refusal {
+                        Some(outcome) => outcome,
+                        None if crate::worker_job::admit_timer_evaluation(database, tx, timer_id, admission)? => "admitted",
+                        None => "already_admitted",
+                    }
+                }
+            };
+            Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
+        }
+        Request::LiteralCheck { timer_id, request, updated_at_ms } => {
+            use tofu_contracts::timer_management::{
+                evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result,
+            };
+            let response = |outcome: &str| {
+                Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
+            };
+            let Some(timer) = read_document(database, tx, timer_id)? else {
+                return response("missing");
+            };
+            let timer = Value::Object(timer);
+            if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
+                return Ok(Some(serde_json::to_vec(&json!({
+                    "outcome":outcome,"poll_count":timer["poll_count"],
+                })).unwrap()));
+            }
+            let Some(ready) = literal_condition(&timer) else {
+                return response("unsupported");
+            };
+            if request.due && literal_due_at(&timer).is_none_or(|due| due > *updated_at_ms) {
+                return response("not_due");
+            }
+            let evaluation = crate::worker_job::start_literal_timer_check(
+                database, tx, timer_id, request, *updated_at_ms,
+            )?;
+            let (decision, reason) = literal_result(ready);
+            let poll_time = if request.due {
+                tofu_contracts::utc::format_timestamp_millis(*updated_at_ms)
+            } else {
+                request.now.clone()
+            };
+            let payload = json!({
+                "poll_time":poll_time, "poll_id":evaluation_poll_id(timer_id, request.poll_count),
+                "decision":decision, "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
+            });
+            let poll = crate::semantic_executor::timer_poll_document(payload.as_object().unwrap())
+                .map_err(|_| invalid_input("Invalid literal timer poll"))?;
+            execute(database, tx, &Request::PollCommit {
+                timer_id: timer_id.clone(), poll, evaluation: Some(evaluation),
+                updated_at_ms: *updated_at_ms,
+            })?;
+            Ok(Some(serde_json::to_vec(&json!({
+                "outcome":decision,"reason":reason,"poll_count":request.poll_count + 1,
+            })).unwrap()))
+        }
         Request::List { limit } => {
             let (start, end) = namespace_range(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE)?;
             let rows = database.entity_scan(tx, &start, &end, *limit)?;
-            encode_documents(database, tx, rows.into_iter(), None, false)
+            encode_documents(database, tx, rows.into_iter(), None, false, false)
+        }
+        Request::ListActivePage { limit, before } => {
+            let (start, end) = EntityKey::prefix_range(
+                tx.tenant_id(), tx.owner_user_id(), TIMER_STATUS_CREATED_INDEX_NAMESPACE, &[0],
+            )?;
+            let start = match before {
+                Some((created_at, id)) => status_index_position(tx, 0, created_at, id)?.exact_range()?.1,
+                None => start,
+            };
+            let rows = database.entity_scan(tx, &start, &end, *limit)?;
+            encode_documents(
+                database, tx, rows.into_iter(), Some("active"), false, true,
+            )
         }
         Request::History => Ok(Some(
             serde_json::to_vec(&(read_count(database, tx, TIMER_TOTAL_COUNT_NAMESPACE)? > 0))
@@ -875,7 +1098,7 @@ pub(crate) fn execute(
             let (start, end) =
                 global_namespace_range(tx, TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE)?;
             let rows = scan_rows_paged(database, tx, start, &end, *limit)?;
-            encode_documents(database, tx, rows.into_iter(), Some("active"), true)
+            encode_documents(database, tx, rows.into_iter(), Some("active"), true, false)
         }
         Request::Cancel {
             timer_id,
@@ -888,6 +1111,11 @@ pub(crate) fn execute(
             if text_field(&document, "status")? != "active" {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             }
+            if let Some(count) = document["poll_count"].as_i64() {
+                crate::worker_job::request_timer_evaluation_cancel(
+                    database, tx, timer_id, count, *updated_at_ms,
+                )?;
+            }
             delete_indexes(database, tx, &document)?;
             document.insert("status".to_owned(), json!("cancelled"));
             document.insert("cancelled_at".to_owned(), json!(now));
@@ -895,6 +1123,7 @@ pub(crate) fn execute(
             put_document(database, tx, timer_id, &document, *updated_at_ms, None)?;
             write_indexes(database, tx, &document)?;
             adjust_active_count(database, tx, true, false)?;
+            tx.note_worker_queue_change();
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
         Request::Update {
@@ -923,8 +1152,8 @@ pub(crate) fn execute(
             adjust_active_count(database, tx, was_active, is_active)?;
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
-        Request::Deliver { timer_id, config, expected_revision, now, updated_at_ms } => {
-            let value = deliver(database, tx, timer_id, config, *expected_revision, now, *updated_at_ms)?;
+        Request::Deliver { timer_id, config, expected_revision, only_if_ready, now, updated_at_ms } => {
+            let value = deliver(database, tx, timer_id, config, *expected_revision, *only_if_ready, now, *updated_at_ms)?;
             Ok(Some(serde_json::to_vec(&value)
                 .map_err(|_| invalid_data("timer delivery response cannot be encoded"))?))
         }
@@ -943,8 +1172,24 @@ pub(crate) fn execute(
         Request::PollCommit {
             timer_id,
             poll,
+            evaluation,
             updated_at_ms,
         } => {
+            let timer = read_document(database, tx, timer_id)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "timer not found"))?;
+            if let Some(admission) = evaluation {
+                if tofu_contracts::timer_management::evaluation_refusal(
+                    &Value::Object(timer), admission.poll_count,
+                ).is_some() {
+                    return Err(conflict("Timer evaluation frontier changed"));
+                }
+            } else if timer["status"] == "active" {
+                if let Some(count) = timer["poll_count"].as_i64() {
+                    if crate::worker_job::timer_evaluation_admitted(database, tx, timer_id, count)? {
+                        return Err(conflict("The admitted timer evaluation requires its Worker claim"));
+                    }
+                }
+            }
             let response = match append_poll(database, tx, timer_id, poll, true)? {
                 PollAppend::Inserted(id) => {
                     let advanced = update_progress(
@@ -967,6 +1212,15 @@ pub(crate) fn execute(
                     json!({"inserted":false,"id":null,"advanced":false,"status":status})
                 }
             };
+            if let Some(admission) = evaluation {
+                if response["advanced"] != true {
+                    return Err(conflict("Timer evaluation did not publish a new poll"));
+                }
+                crate::worker_job::settle_timer_evaluation(
+                    database, tx, timer_id, admission, text_field(poll, "poll_id")?,
+                    *updated_at_ms,
+                )?;
+            }
             Ok(Some(serde_json::to_vec(&response).unwrap()))
         }
         Request::Progress {
@@ -1049,6 +1303,7 @@ fn encode_documents<I>(
     rows: I,
     required_status: Option<&str>,
     allow_cross_owner: bool,
+    recovery: bool,
 ) -> io::Result<Option<Vec<u8>>>
 where
     I: Iterator<Item = (EntityKey, Vec<u8>)>,
@@ -1073,7 +1328,12 @@ where
         if required_status.is_some_and(|status| document["status"] != status) {
             return Err(invalid_data("timer status index target differs"));
         }
-        documents.push(Value::Object(document));
+        let document = Value::Object(document);
+        if recovery {
+            documents.push(tofu_contracts::timer_management::recovery_projection(&document));
+        } else {
+            documents.push(document);
+        }
     }
     encode_response(&documents, "timer list exceeds 8 MiB")
 }

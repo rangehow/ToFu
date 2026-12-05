@@ -1,5 +1,7 @@
 //! Resource lookup and unapproved registration drafts for ordinary chat.
 
+pub(super) mod colab;
+
 use super::storage_tools::{storage_err_run, StorageToolContext};
 use super::ProductionToolPort;
 use crate::engine::types::ToolRun;
@@ -8,20 +10,88 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_resource_fabric::changes::{
     change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
 };
-use tofu_resource_fabric::{inventory::NativeNodeProjection, registered, NodeId};
+use tofu_resource_fabric::{inventory::NativeNodeProjection, placement_advice, registered, NodeId};
 
 const DESCRIPTION: &str =
-    "Find a registered Tofu resource by name or stable ID. Returns registration facts.";
+    "Find a registered Tofu resource by name or stable ID, or plan where granted resources can be used.";
+
+fn execution_schema() -> Value {
+    json!({
+        "type":"object",
+        "properties":{
+            "allocation_id":{"type":"string","description":"The approved Colab change ID."},
+            "code":{"type":"string","description":"Python source for one cell. Print results you want to see."},
+            "run_id":{"type":"string","description":"An existing run to check or fetch an output from."},
+            "inputs":{
+                "type":"array","description":"Home files to copy into the run before code starts.",
+                "items":{"type":"object","properties":{
+                    "path":{"type":"string","description":"Path relative to the current Home project."},
+                    "name":{"type":"string","description":"Optional path relative to the Colab run. Defaults to path."}
+                },"required":["path"],"additionalProperties":false}
+            },
+            "download":{"type":"object","description":"Copy one Colab output back to Home. Supply run_id.",
+                "properties":{
+                    "path":{"type":"string","description":"File relative to the Colab run directory."},
+                    "to":{"type":"string","description":"Destination relative to the current Home project."}
+                },
+                "required":["path","to"],"additionalProperties":false
+            }
+        },
+        "additionalProperties":false
+    })
+}
 
 fn query_schema() -> Value {
     json!({
         "type": "object",
-        "properties": {"query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."}},
+        "properties": {
+            "query": {"type": "string", "description": "Part of a resource ID, name, type, or node name."},
+            "placement": placement_advice::schema(),
+            "shared_roots_on": {"type":"string","description":"List the current workspace shares advertised by one paired node ID."},
+        },
         "additionalProperties": false
     })
 }
 
 impl ProductionToolPort {
+    pub fn with_resource_execution(
+        mut self,
+        config_dir: std::path::PathBuf,
+        host: std::sync::Arc<super::McpHostClient>,
+        turn_config: Option<&Map<String, Value>>,
+    ) -> Self {
+        self.tool_schemas
+            .insert("resource_execute".into(), execution_schema());
+        let workspace = colab::HomeWorkspace::from_turn(turn_config, &self.workspace);
+        self.colab_execution = Some((config_dir, host, workspace));
+        self
+    }
+
+    pub fn permits_resource_execution(context: &Map<String, Value>) -> bool {
+        Self::permits_owner_conversation_tools(context)
+    }
+
+    pub fn resource_execute_spec() -> Value {
+        json!({"type":"function", "function":{
+            "name":"resource_execute",
+            "description":"Run one Python cell on an approved Colab allocation. Use resource_change to request one. Print desired outputs. Use inputs for Home project files and run_id plus download to bring results back to the project. File bytes travel outside chat. Check an unconfirmed run with run_id alone.",
+            "parameters": execution_schema()
+        }})
+    }
+
+    pub fn advertise_resources(specs: &mut Vec<Value>, execution: bool) {
+        let execute = execution.then(Self::resource_execute_spec);
+        for spec in Self::resource_specs().into_iter().chain(execute) {
+            let name = &spec["function"]["name"];
+            if !specs
+                .iter()
+                .any(|item| item["function"]["name"] == *name || item["name"] == *name)
+            {
+                specs.push(spec);
+            }
+        }
+    }
+
     pub fn with_resource_tools(mut self) -> Self {
         self.tool_schemas
             .insert("resource_query".into(), query_schema());
@@ -37,7 +107,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a registration or a Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
+                "description": "Prepare a resource registration, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -72,7 +142,9 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     } else {
         return invalid_registration();
     };
+    let shares_on = args.get("shared_roots_on").and_then(Value::as_str);
     let mut native_nodes = Vec::new();
+    let mut native_credentials = std::collections::BTreeMap::new();
     let prefix = format!("{}:", ctx.owner_user_id);
     let mut after = String::new();
     loop {
@@ -109,6 +181,12 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             let Ok(node_id) = NodeId::parse(id) else {
                 return invalid_registration();
             };
+            if shares_on == Some(id) {
+                return shared_roots(ctx, id, node["credentialId"].as_str().unwrap_or_default());
+            }
+            if let Some(credential) = node["credentialId"].as_str() {
+                native_credentials.insert(id.to_owned(), credential.to_owned());
+            }
             native_nodes.push(NativeNodeProjection {
                 node_id,
                 name: node["name"].as_str().unwrap_or(id).into(),
@@ -125,13 +203,58 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
             break;
         }
     }
+    if shares_on.is_some() {
+        return draft_error("Choose a registered paired node ID.");
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |time| time.as_secs_f64());
-    let inventory = match registered::project(config, native_nodes, vec![], now) {
+    let mut ssh_observations = Vec::new();
+    if config.get("ssh_hosts").and_then(Value::as_array).is_some_and(|hosts| !hosts.is_empty()) {
+        let Ok(owner) = i64::try_from(ctx.owner_user_id) else {
+            return invalid_registration();
+        };
+        let mut after = String::new();
+        loop {
+            let payload = registered::SshObservation::page_query(owner, &after);
+            let page = match ctx.client.query("record.list", Some(&payload), None, None) {
+                Ok(page) => page,
+                Err(error) => return storage_err_run("resource_query", error),
+            };
+            let Some(rows) = page.as_array() else {
+                return invalid_registration();
+            };
+            for row in rows {
+                let Ok(observation) = registered::SshObservation::decode_row(owner, row) else {
+                    return invalid_registration();
+                };
+                after = registered::SshObservation::key(owner, &observation.manifest.node.id);
+                ssh_observations.push(observation);
+            }
+            if rows.len() < registered::OBSERVATION_PAGE_SIZE {
+                break;
+            }
+        }
+    }
+    let native_manifests = if args.get("placement").is_some() {
+        match native_manifest_evidence(ctx, &native_credentials, now) {
+            Ok(manifests) => manifests,
+            Err(error) => return error,
+        }
+    } else {
+        Vec::new()
+    };
+    let inventory = match registered::project_with_ssh_observations(config, native_nodes, native_manifests, ssh_observations, now) {
         Ok(inventory) => inventory,
         Err(_) => return invalid_registration(),
     };
+    if let Some(request) = args.get("placement") {
+        let (output, is_error) = match placement_advice::report(&inventory, request, now) {
+            Ok(decision) => (decision, false),
+            Err(error) => (json!(error), true),
+        };
+        return ToolRun::Finished { output: output.to_string(), is_error };
+    }
     let needle = args
         .get("query")
         .and_then(Value::as_str)
@@ -175,11 +298,94 @@ pub(super) fn query(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     }
 }
 
+fn native_manifest_evidence(
+    ctx: &StorageToolContext<'_>,
+    credentials: &std::collections::BTreeMap<String, String>,
+    now: f64,
+) -> Result<Vec<tofu_resource_fabric::NodeManifest>, ToolRun> {
+    if credentials.is_empty() {
+        return Ok(Vec::new());
+    }
+    let owner = i64::try_from(ctx.owner_user_id).map_err(|_| invalid_registration())?;
+    let mut after = String::new();
+    let mut manifests = Vec::new();
+    loop {
+        let payload = registered::observation_page_query(registered::NATIVE_MANIFEST_NAMESPACE, owner, &after);
+        let page = ctx.client.query("record.list", Some(&payload), None, None)
+            .map_err(|error| storage_err_run("resource_query", error))?;
+        let rows = page.as_array().ok_or_else(invalid_registration)?;
+        for row in rows {
+            let observation: registered::NativeObservation = serde_json::from_value(row["value"].clone())
+                .map_err(|_| invalid_registration())?;
+            let node = &observation.manifest.node.id;
+            let key = format!("{owner}:{node}");
+            if row["key"] != key || key <= after {
+                return Err(invalid_registration());
+            }
+            after = key;
+            if credentials.get(node.as_str()) == Some(&observation.credential_id)
+                && !observation.manifest.is_expired(now)
+            {
+                manifests.push(observation.manifest);
+            }
+        }
+        if rows.len() < registered::OBSERVATION_PAGE_SIZE {
+            return Ok(manifests);
+        }
+    }
+}
+
+fn shared_roots(ctx: &StorageToolContext<'_>, node: &str, credential: &str) -> ToolRun {
+    let query = json!({
+        "namespace": registered::NATIVE_MANIFEST_NAMESPACE,
+        "key": format!("{}:{node}", ctx.owner_user_id),
+        "user_id": ctx.owner_user_id,
+    });
+    let row = match ctx.client.query("record.get", query.as_object(), None, None) {
+        Ok(row) => row,
+        Err(error) => return storage_err_run("resource_query", error),
+    };
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
+    let roots = serde_json::from_value::<registered::NativeObservation>(row["value"].clone())
+        .ok()
+        .filter(|observation| !credential.is_empty()
+            && observation.credential_id == credential && observation.manifest.node.id.as_str() == node)
+        .map(|observation| registered::declared_workspace_roots(&observation.manifest, now).to_vec())
+        .unwrap_or_default();
+    ToolRun::Finished {
+        output: json!({
+            "evidence": "paired_node_shared_roots",
+            "node": node,
+            "roots": roots,
+        }).to_string(),
+        is_error: false,
+    }
+}
+
 fn change_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "operation": {"type": "string", "enum": ["register_ssh", "register_service", "prepare_colab"]},
+            "operation": {"type": "string", "enum": ["register_ssh", "register_workspace", "register_service", "prepare_colab", "move_workspace", "rollback_workspace", "move_service", "rollback_service", "move_model_endpoint", "rollback_model_endpoint", "deploy_oci_service"]},
+            "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
+            "alias":{"type":"string","description":"The binding to move when the workspace has several."},
+            "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
+            "change_id":{"type":"string","description":"The applied move or cutover ID to roll back."},
+            "service_id":{"type":"string","description":"The stable external service ID to move."},
+            "deployment_id":{"type":"string","description":"The model or its deployment ID. Use a deployment ID when a model has several."},
+            "target_connection_id":{"type":"string","description":"The registered destination model connection in the same provider access."},
+            "catalog_endpoint":{"type":"string","description":"Optional OpenAI-compatible model list URL on the target connection origin."},
+            "health_endpoint":{"type":"string","description":"Optional readiness URL on the same origin as the destination."},
+            "spec":{
+                "type":"object","description":"The stateless OCI HTTP service to deploy on Home.",
+                "properties":{
+                    "name":{"type":"string"},
+                    "image":{"type":"string","description":"OCI repository pinned by its sha256 digest."},
+                    "container_port":{"type":"integer","description":"The HTTP port inside the container."},
+                    "readiness_path":{"type":"string","description":"An HTTP path inside the service. Defaults to /."}
+                },
+                "required":["name","image","container_port"],"additionalProperties":false
+            },
             "requirements": {
                 "type": "object",
                 "description": "Optional Colab hardware constraints. Omit unused constraints.",
@@ -191,13 +397,18 @@ fn change_schema() -> Value {
                 "additionalProperties": false
             },
             "name": {"type": "string", "description": "Required for a service, optional for SSH."},
-            "endpoint": {"type": "string", "description": "For register_service, an HTTP(S) endpoint without credentials or query parameters."},
+            "endpoint": {"type": "string", "description": "The new HTTP(S) service endpoint, without credentials or query parameters."},
             "host": {"type": "string", "description": "For register_ssh, the authorized host."},
             "user": {"type": "string", "description": "For register_ssh, the account name."},
             "port": {"type": "integer", "description": "SSH port, defaults to 22."},
             "host_key_sha256": {"type": "string", "description": "For register_ssh, the verified OpenSSH SHA-256 fingerprint."},
             "known_hosts": {"type": "string", "description": "Optional absolute trust file on Home; omit to use its default."},
-            "workspace_root": {"type": "string", "description": "Optional absolute POSIX path to register as read-only."}
+            "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
+            "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
+            "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
+                "properties":{"node_id":{"type":"string"},"root_id":{"type":"string"},"filesystem_id":{"type":"string"}},
+                "required":["node_id","root_id","filesystem_id"],"additionalProperties":false
+            }
         },
         "required": ["operation"],
         "additionalProperties": false
@@ -214,6 +425,9 @@ fn draft_error(message: &str) -> ToolRun {
 fn draft_result(record: &ChangeRecord) -> ToolRun {
     match record.view(false) {
         Ok(mut view) => {
+            if record.intent.uses_model_routing() {
+                view.as_object_mut().expect("resource view object").remove("model_endpoint");
+            }
             view["review_url"] = json!(format!("#/devices/changes/{}", record.id));
             ToolRun::Finished {
                 output: view.to_string(),
@@ -254,7 +468,7 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         }
         return draft_result(&record);
     }
-    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) {
+    let base_revision = if matches!(&intent, ChangeIntent::PrepareColab { .. }) || intent.uses_model_routing() {
         0
     } else {
         let config_key = json!({

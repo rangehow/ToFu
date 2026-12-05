@@ -144,12 +144,25 @@ pub fn place(
     request: &PlacementRequest,
     now: f64,
 ) -> Result<PlacementDecision> {
+    place_where(inventory, request, now, |_| Ok(()))
+}
+
+pub(crate) fn place_where(
+    inventory: &Inventory,
+    request: &PlacementRequest,
+    now: f64,
+    requires: impl Fn(&Node) -> std::result::Result<(), String>,
+) -> Result<PlacementDecision> {
     request.validate()?;
     let mode = effective_mode(request);
     let required = request.required();
     let mut refusals: Vec<String> = Vec::new();
     let mut decisions: Vec<Candidate<'_>> = Vec::new();
     let bound = workspace_binding_ids(inventory, request)?;
+    let evaluate = |node, resource| {
+        requires(node)?;
+        evaluate(inventory, request, node, resource, &required, now)
+    };
 
     match mode {
         PlacementMode::Pinned => {
@@ -164,7 +177,7 @@ pub fn place(
             })?;
             let resources = narrow_resources(node, request, &bound, &mut refusals)?;
             for resource in resources {
-                match evaluate(inventory, request, node, resource, &required, now) {
+                match evaluate(node, resource) {
                     Ok(candidate) => decisions.push(candidate),
                     Err(reason) => refusals.push(format!("{}: {reason}", resource.id)),
                 }
@@ -184,7 +197,7 @@ pub fn place(
                 ));
             }
             for (node, resource, affinity_reason) in candidates {
-                match evaluate(inventory, request, node, resource, &required, now) {
+                match evaluate(node, resource) {
                     Ok(mut candidate) => {
                         candidate.reasons.push(affinity_reason);
                         decisions.push(candidate);
@@ -219,7 +232,7 @@ pub fn place(
                             continue;
                         }
                     }
-                    match evaluate(inventory, request, node, resource, &required, now) {
+                    match evaluate(node, resource) {
                         Ok(candidate) => decisions.push(candidate),
                         Err(reason) => {
                             if request.policy.mode == PlacementMode::Preferred {
@@ -866,6 +879,15 @@ mod tests {
         let second = place(&inventory, &request, now()).unwrap();
         assert_eq!(first, second);
         assert_eq!(first.node_id.as_str(), "frontend-server");
+        let other = place_where(&inventory, &request, now(), |node| {
+            if node.id == first.node_id {
+                Err("missing required runtime".into())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+        assert_ne!(other.node_id, first.node_id);
     }
 
     #[test]

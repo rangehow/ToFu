@@ -15,19 +15,12 @@ use crate::proactive::{
 
 pub const CONTINUATION_COMMAND_PREFIX: &str = "timer:";
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    text.chars().take(max_chars).collect()
-}
+use tofu_contracts::timer_management::{str_or, truncate_chars};
 
-fn str_or(val: Option<&Value>, default: &str) -> String {
-    match val {
-        None | Some(Value::Null) => default.to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Bool(true)) => "True".to_owned(),
-        Some(Value::Bool(false)) => "False".to_owned(),
-        Some(other) => other.to_string(),
-    }
-}
+pub use tofu_contracts::timer_management::{
+    format_manage_outcome, format_timer_list, format_timer_log, format_timer_status,
+    validate_manage_tool,
+};
 
 fn format_commas(n: usize) -> String {
     let s = n.to_string();
@@ -538,127 +531,6 @@ pub fn build_timer_creation_handoff(
     })
 }
 
-pub fn format_timer_list(timers: &[Value]) -> String {
-    if timers.is_empty() {
-        return "No timers found. Use timer_create to create one.".to_owned();
-    }
-    let mut lines = vec![
-        format!("Timer Watchers ({}):", timers.len()),
-        "-".repeat(50),
-    ];
-    for timer in timers {
-        let last_decision = match timer.get("last_poll_decision") {
-            Some(v) => str_or(Some(v), "-"),
-            None => "-".to_owned(),
-        };
-        let last_reason = truncate_chars(
-            &match timer.get("last_poll_reason") {
-                Some(v) => str_or(Some(v), ""),
-                None => String::new(),
-            },
-            60,
-        );
-        lines.push(format!(
-            "[{}] [{}]",
-            str_or(timer.get("status"), ""),
-            str_or(timer.get("id"), ""),
-        ));
-        lines.push(format!(
-            "    Conv: {}...",
-            truncate_chars(&str_or(timer.get("conv_id"), ""), 12)
-        ));
-        lines.push(format!(
-            "    Polls: {} / {}",
-            str_or(timer.get("poll_count"), "0"),
-            str_or(timer.get("max_polls"), "0"),
-        ));
-        lines.push(format!(
-            "    Interval: {}s",
-            str_or(timer.get("poll_interval"), "60")
-        ));
-        lines.push(format!("    Last poll: {last_decision} ({last_reason})"));
-        lines.push(format!(
-            "    Check: {}",
-            truncate_chars(&str_or(timer.get("check_instruction"), ""), 100)
-        ));
-        lines.push(format!(
-            "    Created: {}",
-            str_or(timer.get("created_at"), "")
-        ));
-        lines.push(String::new());
-    }
-    lines.join("\n")
-}
-
-pub fn format_timer_status(timer_id: &str, timer: &Value) -> String {
-    let last_poll_at = match timer.get("last_poll_at") {
-        Some(v) => str_or(Some(v), "never"),
-        None => "never".to_owned(),
-    };
-    let last_decision = match timer.get("last_poll_decision") {
-        Some(v) => str_or(Some(v), "-"),
-        None => "-".to_owned(),
-    };
-    let last_reason = truncate_chars(
-        &match timer.get("last_poll_reason") {
-            Some(v) => str_or(Some(v), ""),
-            None => String::new(),
-        },
-        100,
-    );
-    let check_cmd = {
-        let raw = match timer.get("check_command") {
-            Some(v) => str_or(Some(v), "(none)"),
-            None => "(none)".to_owned(),
-        };
-        let capped = truncate_chars(&raw, 100);
-        if capped.is_empty() {
-            "(none)".to_owned()
-        } else {
-            capped
-        }
-    };
-    let mut result = format!(
-        "Timer {timer_id}\n  Status: {}\n  Conv: {}\n  Polls: {} / {}\n  Interval: {}s\n  Last poll: {last_poll_at} ({last_decision})\n  Reason: {last_reason}\n  Check: {}\n  Command: {check_cmd}\n  Continuation: {}\n  Created: {}",
-        str_or(timer.get("status"), ""),
-        truncate_chars(&str_or(timer.get("conv_id"), ""), 12),
-        str_or(timer.get("poll_count"), "0"),
-        str_or(timer.get("max_polls"), "0"),
-        str_or(timer.get("poll_interval"), "60"),
-        truncate_chars(&str_or(timer.get("check_instruction"), ""), 200),
-        truncate_chars(&str_or(timer.get("continuation_message"), ""), 200),
-        str_or(timer.get("created_at"), ""),
-    );
-    if let Some(triggered) = timer.get("triggered_at") {
-        if json_truthy(triggered) {
-            result.push_str(&format!("\n  Triggered: {}", str_or(Some(triggered), "")));
-        }
-    }
-    if let Some(exec_task) = timer.get("execution_task_id") {
-        if json_truthy(exec_task) {
-            result.push_str(&format!("\n  Exec task: {}", str_or(Some(exec_task), "")));
-        }
-    }
-    result
-}
-
-pub fn format_timer_log(timer_id: &str, entries: &[Value]) -> String {
-    if entries.is_empty() {
-        return format!("No poll log entries for timer {timer_id}.");
-    }
-    let mut lines = vec![format!("Poll Log for {timer_id} (newest first):")];
-    for entry in entries {
-        let decision = str_or(entry.get("decision"), "").to_uppercase();
-        let poll_time = str_or(entry.get("poll_time"), "");
-        let reason = truncate_chars(&str_or(entry.get("reason"), ""), 80);
-        let tokens = str_or(entry.get("tokens_used"), "0");
-        lines.push(format!(
-            "  [{decision}] {poll_time} -- {reason} (tokens: {tokens})"
-        ));
-    }
-    lines.join("\n")
-}
-
 /// Unified command payload builder for `exhausted`, `expired`, `cancelled`, `progress`.
 pub fn prepare_status_transition(
     timer_id: &str,
@@ -919,60 +791,6 @@ pub fn format_poll_exception(err_str: &str) -> Value {
         "reason": truncate_chars(err_str, 200),
         "raw_output": truncate_chars(err_str, 2000),
     })
-}
-
-/// Validate `timer_manage` arguments (`_user_id`, `action`, `timer_id`, `limit`).
-pub fn validate_manage_tool(fn_args: &Value) -> Value {
-    let owner_id = match fn_args.get("_user_id") {
-        Some(Value::Number(n)) => n.as_i64().filter(|&v| v >= 1),
-        Some(Value::String(s)) => s.trim().parse::<i64>().ok().filter(|&v| v >= 1),
-        _ => None,
-    };
-    let Some(uid) = owner_id else {
-        return json!({"ok": false, "error_text": "Error: Timer tools require an authenticated owner"});
-    };
-    let action = str_or(fn_args.get("action"), "");
-    let timer_id = str_or(fn_args.get("timer_id"), "");
-    if action != "list" && timer_id.is_empty() {
-        return json!({"ok": false, "error_text": "Error: timer_id is required for this action."});
-    }
-    if !matches!(action.as_str(), "list" | "cancel" | "status" | "log") {
-        return json!({
-            "ok": false,
-            "error_text": format!("Error: Unknown timer_manage action: {action}. Use cancel/status/list/log."),
-        });
-    }
-    let limit = fn_args.get("limit").and_then(Value::as_i64).unwrap_or(20);
-    json!({
-        "ok": true,
-        "owner_id": uid,
-        "action": action,
-        "timer_id": timer_id,
-        "limit": limit,
-    })
-}
-
-/// Format `timer_manage` outcome for `list`, `cancel`, `status`, `log`.
-pub fn format_manage_outcome(action: &str, timer_id: &str, data: &Value) -> String {
-    match action {
-        "list" => format_timer_list(data.as_array().map(Vec::as_slice).unwrap_or(&[])),
-        "cancel" => {
-            if json_truthy(data) {
-                format!("Timer {timer_id} cancelled.")
-            } else {
-                format!("Error: Active timer {timer_id} not found.")
-            }
-        }
-        "status" => {
-            if data.is_null() || !data.is_object() {
-                format!("Error: Timer {timer_id} not found.")
-            } else {
-                format_timer_status(timer_id, data)
-            }
-        }
-        "log" => format_timer_log(timer_id, data.as_array().map(Vec::as_slice).unwrap_or(&[])),
-        _ => format!("Error: Unknown timer_manage action: {action}. Use cancel/status/list/log."),
-    }
 }
 
 #[cfg(test)]

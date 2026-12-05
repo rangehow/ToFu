@@ -1,0 +1,344 @@
+//! Public task detail and event paging for an ordinary running Attempt.
+
+use super::*;
+
+const TOKEN: &str = "tofu_live_owned_current_conversation_task";
+const FOREIGN_TOKEN: &str = "tofu_live_foreign_current_conversation_task";
+const CONVERSATION: &str = "current-task-read";
+const PARTIAL: &str = "This task is still running";
+const FOLLOWUP: [&str; 2] = [" and the next delta", " after the first read"];
+
+fn open_task_stream(app: &ComposedHttp, path: &str) -> BufReader<TcpStream> {
+    let mut socket = TcpStream::connect(app.address).unwrap();
+    socket.set_read_timeout(Some(WATCHDOG)).unwrap();
+    write!(
+        socket,
+        "GET {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n",
+        app.address,
+    )
+    .unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut status = String::new();
+    reader.read_line(&mut status).unwrap();
+    if !status.starts_with("HTTP/1.1 200 ") {
+        let mut response = String::new();
+        reader.read_to_string(&mut response).unwrap();
+        panic!("GET {path}: {status}{response}");
+    }
+    let mut headers = String::new();
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        headers.push_str(&line.to_ascii_lowercase());
+    }
+    assert!(headers.contains("content-type: text/event-stream"));
+    assert!(headers.contains("transfer-encoding: chunked"));
+    reader
+}
+
+fn read_task_stream_event(
+    reader: &mut BufReader<TcpStream>,
+    pending: &mut Vec<u8>,
+) -> Option<Value> {
+    let deadline = Instant::now() + WATCHDOG;
+    loop {
+        if let Some(end) = pending.windows(2).position(|pair| pair == b"\n\n") {
+            let frame: Vec<_> = pending.drain(..end + 2).collect();
+            let text = std::str::from_utf8(&frame).unwrap();
+            if let Some(line) = text.lines().find_map(|line| line.strip_prefix("data: ")) {
+                return Some(serde_json::from_str(line).unwrap());
+            }
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "Timed out waiting for a task SSE event"
+        );
+        reader.get_ref().set_read_timeout(Some(remaining)).unwrap();
+        let mut size = String::new();
+        assert!(reader.read_line(&mut size).unwrap() > 0);
+        let size = usize::from_str_radix(size.trim_end(), 16).unwrap();
+        if size == 0 {
+            return None;
+        }
+        let start = pending.len();
+        pending.resize(start + size, 0);
+        reader.read_exact(&mut pending[start..]).unwrap();
+        let mut end = [0; 2];
+        reader.read_exact(&mut end).unwrap();
+        assert_eq!(&end, b"\r\n");
+    }
+}
+
+fn exercise(
+    root: &Path,
+    storage: &Path,
+    client: &StorageV2Client,
+    seed_credential: impl Fn(&str, Value),
+    seed_model: impl FnOnce(&Path, &str),
+) {
+    seed_credential(
+        "current-task-reader",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"current-task-reader",
+            "name":"Current task reader","prefix":"tofu_live_","scopes":["chat","conversations","tasks"],
+            "secret_hash":format!("{:x}", sha2::Sha256::digest(TOKEN)),"rate_limit_rpm":0,
+            "rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+    let (release, resume) = mpsc::channel();
+    let resume = Mutex::new(resume);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(
+            request["messages"].as_array().unwrap().last().unwrap()["content"],
+            "Show the live owned task."
+        );
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text(PARTIAL)).unwrap();
+        if resume.lock().unwrap().recv_timeout(WATCHDOG).is_ok() {
+            for delta in FOLLOWUP {
+                sse_chunk(&mut socket, &sse_text(delta)).unwrap();
+            }
+        } else {
+            return;
+        }
+        if resume.lock().unwrap().recv_timeout(WATCHDOG).is_ok() {
+            sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+            socket.write_all(b"0\r\n\r\n").unwrap();
+        }
+    });
+    let release = release;
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    seed_model(&data, &provider.base_url());
+    let state = root.join("state.json");
+    let child = ResidentChild::spawn_with_state(
+        storage,
+        &data,
+        &root.join("control.json"),
+        "",
+        "current-task-reader",
+        root.join("engine.stderr"),
+        Some(&state),
+    );
+    let app = ComposedHttp::start_with_resident(root, storage, Some(&state));
+    let accepted = app.request(
+        "POST",
+        &format!("/api/v4/conversations/{CONVERSATION}/turns"),
+        TOKEN,
+        Some(json!({
+            "commandId":"current-task-read",
+            "message":{"text":"Show the live owned task."},
+            "config":{"model":"gpt-4.1"},
+            "conversation":{"allowCreate":true},
+        })),
+        200,
+    );
+    let turn_id = accepted["data"]["turn"]["turnId"].as_str().unwrap();
+    let task_id = accepted["data"]["attempt"]["taskId"].as_str().unwrap();
+    wait_until("published running Turn content", || {
+        let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
+        (turn["status"] == "running" && turn["projection"]["content"] == PARTIAL).then_some(())
+    });
+    let path = format!("/api/v4/tasks/{task_id}");
+    let task = app.request("GET", &path, TOKEN, None, 200)["data"].clone();
+    assert_eq!(task["id"], task_id);
+    assert_eq!(task["convId"], CONVERSATION);
+    assert_eq!(task["status"], "running");
+    assert_eq!(task["content"], PARTIAL);
+    assert_eq!(task["readSource"], "durable");
+    assert!(task["event_replay"]["retained_count"].as_u64().unwrap() > 0);
+    app.request_with_auth("GET", &path, "", None, &[401]);
+    app.request(
+        "GET",
+        "/api/v4/tasks/conversation-attempt:absent",
+        TOKEN,
+        None,
+        404,
+    );
+
+    let events_path = format!("{path}/events");
+    let first = app.request("GET", &events_path, TOKEN, None, 200)["data"].clone();
+    let first_events = first["events"].as_array().unwrap();
+    assert!(first_events
+        .iter()
+        .any(|event| event["type"] == "delta" && event["content"] == PARTIAL));
+    assert_eq!(first["status"], "running");
+    assert_eq!(first["done"], false);
+    let cursor = first["next_cursor"].as_u64().unwrap();
+    assert_eq!(cursor, task["event_replay"]["next_cursor"]);
+
+    let stream_path = format!("{path}/stream");
+    let mut live = open_task_stream(&app, &stream_path);
+    let mut stream_buffer = Vec::new();
+    loop {
+        let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
+        if event["type"] == "delta" {
+            assert_eq!(event["content"], PARTIAL);
+            assert!(event["seq"].as_u64().unwrap() < cursor);
+            break;
+        }
+    }
+    drop(live);
+
+    release.send(()).unwrap();
+    let content = format!("{PARTIAL}{}", FOLLOWUP.concat());
+    wait_until("published running Turn after the first read", || {
+        let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
+        (turn["status"] == "running" && turn["projection"]["content"] == content).then_some(())
+    });
+    let resumed = app.request(
+        "GET",
+        &format!("{events_path}?view=current&cursor={cursor}"),
+        TOKEN,
+        None,
+        200,
+    )["data"]
+        .clone();
+    let events = resumed["events"].as_array().unwrap();
+    let mut next = cursor;
+    let mut deltas = Vec::new();
+    for event in events {
+        let sequence = event["seq"].as_u64().unwrap();
+        assert!(sequence >= next);
+        next = sequence + 1;
+        if event["type"] == "delta" {
+            deltas.push(event["content"].as_str().unwrap());
+        }
+    }
+    assert_eq!(deltas, FOLLOWUP);
+    assert_eq!(resumed["cursor"]["reset"], false);
+    assert_eq!(resumed["caught_up"], true);
+    assert_eq!(resumed["status"], "running");
+    assert_eq!(resumed["done"], false);
+    let caught_up = resumed["next_cursor"].as_u64().unwrap();
+    assert_eq!(caught_up, next);
+    let empty = app.request(
+        "GET",
+        &format!("{events_path}?cursor={caught_up}"),
+        TOKEN,
+        None,
+        200,
+    )["data"]
+        .clone();
+    assert_eq!(empty["events"], json!([]));
+    assert_eq!(empty["next_cursor"], caught_up);
+
+    let mut live = open_task_stream(&app, &format!("{stream_path}?cursor={cursor}"));
+    let mut stream_buffer = Vec::new();
+    for expected in FOLLOWUP {
+        loop {
+            let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
+            assert!(event["seq"].as_u64().unwrap() >= cursor);
+            if event["type"] == "delta" {
+                assert_eq!(event["content"], expected);
+                break;
+            }
+        }
+    }
+
+    if client.backend() == tofu_storage_client::StorageBackend::Sqlite {
+        let mut foreign_config = tofu_storage_client::read_connection_file(storage).unwrap();
+        foreign_config.owner_id = OWNER_ID + 1;
+        let foreign = StorageV2Client::new(foreign_config).unwrap();
+        let bounds = foreign
+            .query(
+                "event.bounds",
+                json!({"task_id":task_id}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            bounds,
+            json!({"retained_count":0,"base_cursor":0,"next_cursor":0})
+        );
+        let events = foreign
+            .query(
+                "event.list",
+                json!({"task_id":task_id,"after_sequence":0,"limit":128}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(events, json!([]));
+
+        seed_credential(
+            "foreign-task-reader",
+            json!({
+                "owner_user_id":OWNER_ID+1,"tenant_id":"","credential_id":"foreign-task-reader",
+                "name":"Foreign task reader","prefix":"tofu_live_","scopes":["tasks"],
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(FOREIGN_TOKEN)),
+                "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+            }),
+        );
+        let mut storage_config: Value =
+            serde_json::from_slice(&fs::read(storage).unwrap()).unwrap();
+        storage_config["ownerId"] = json!(OWNER_ID + 1);
+        let foreign_storage = root.join("foreign-storage.json");
+        fs::write(&foreign_storage, storage_config.to_string()).unwrap();
+        let foreign_http =
+            ComposedHttp::start_for_owner(root, &foreign_storage, None, OWNER_ID + 1);
+        foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
+        foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
+    }
+
+    release.send(()).unwrap();
+    loop {
+        let event = read_task_stream_event(&mut live, &mut stream_buffer).unwrap();
+        if event["type"] == "done" {
+            assert!(event["seq"].as_u64().unwrap() >= caught_up);
+            break;
+        }
+    }
+    assert!(read_task_stream_event(&mut live, &mut stream_buffer).is_none());
+    wait_until("completed running-task fixture", || {
+        let turn = read_turn_record(client, OWNER_ID, CONVERSATION, turn_id).ok()?;
+        (turn["status"] == "completed").then_some(())
+    });
+    child.terminate_and_expect_clean_exit();
+}
+
+#[test]
+fn public_current_owned_sqlite_conversation_task() {
+    let root = unique_test_dir("current-task-read-sqlite");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    exercise(
+        &root,
+        &storage,
+        &sidecar.client(&storage),
+        |id, body| sqlite_fixture_command(&sidecar.backend, "credential.create", id, body),
+        |data, url| seed_sql_fixture_model_route(&sidecar.backend, data, url),
+    );
+    drop(sidecar);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_current_owned_tofudb_conversation_task() {
+    let root = unique_test_dir("current-task-read-tofudb");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    exercise(
+        &root,
+        &storage,
+        &client,
+        |id, body| {
+            client
+                .command("credential.create", body.as_object(), Some(id), None)
+                .unwrap();
+        },
+        |data, url| seed_orchestration_role_model_route(&client, data, url),
+    );
+    drop(client);
+    drop(backend);
+    fs::remove_dir_all(root).unwrap();
+}

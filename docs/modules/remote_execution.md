@@ -13,12 +13,12 @@ the same thing; the tool field keeps the name `device`.
 | Wire admission/lifetime policy | `lib/desktop_wire/`, `contracts/desktop_bridge_v3.schema.json` |
 | Node protocol: pairing links, permission tiers, node listing, attachment migration | `lib/desktop_wire/node_protocol.py`, `contracts/desktop_node_v1.schema.json` |
 | Bridge credential resolution | `lib/bridge_auth.py`, `routes/_bridge_caller.py` |
-| Poll HTTP adapter | `routes/desktop.py` |
-| Device registry, command queue, claims, streams and TTLs | `packages/tofu-desktop/` (Rust `DesktopEngine` + `tofu-desktop-cli jsonl`); `lib/desktop/bridge.py` is the thin RPC facade |
+| Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `routes/non_v4.rs` |
+| Live command queue, claims, streams and TTLs | `packages/tofu-desktop/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
 | Bridge owner across the API/execution split | `lib/desktop/bridge_relay.py` over `lib/runtime/loopback_relay.py` |
 | Node ID and attachments per host (shared home directories) | `lib/desktop_agent/host_identity.py`, `lib/desktop_agent/config.py::node_identity` |
 | Node status/listing/removal, pairing, distribution API | `routes/api_v1/desktop.py` |
-| Pairing authority (6-digit code + link secret, one durable record) | `lib/desktop/pairing.py`, `contracts/desktop_node_registry_v1.schema.json` |
+| Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices.rs`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
 | Home node registry: pending/active, confirmation, credential binding, conflicts, revocation | `lib/desktop/node_registry.py`, poll gate `routes/desktop.py::_node_admission` |
 | Node runtime (bridge loop, command execution) | `lib/desktop_agent/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
 | Node links: one loop per joined server + local server | `lib/desktop_agent/links.py` |
@@ -36,6 +36,28 @@ the same thing; the tool field keeps the name `device`.
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
 
 ## Trust and identity
+
+The Home poll registers a negotiated v3 node in the command engine after
+checking its active registry binding and bridge credential. The engine
+identifies the connection by owner, tenant, node and credential. A re-paired
+node cannot replay or settle work claimed under the previous credential.
+While the presented bridge credential is waiting for Home confirmation, the
+v3 poll returns the pending state and that binding's fingerprint with an
+empty command list. Presence and command delivery start after confirmation.
+Each poll applies stream frames before final results and takes pending commands
+using the Home's current permission ceiling. Commands carry the original node
+ID on the wire. Resource manifest support is optional for v3 delivery. The
+legacy flat frame supports presence and manifest updates.
+The HTTP poll body allowance combines the contract's result and stream byte
+budgets with the front door's request allowance for registration and framing.
+The command stream inspector reassembles received frames from the Home
+buffer. A stream keeps its owner and tenant binding through replay expiry,
+including after the command caller has collected the result.
+
+The owner-only SQLite connection admits device node, permission policy, and
+credential reads for the configured owner. Node list prefixes and pagination
+cursors stay in that owner's registry partition. The HTTP device list projects
+bridge credential metadata from the selected storage authority.
 
 Remote nodes authenticate with an owner-scoped credential carrying `agents:bridge`, obtained by pairing. The packaged desktop app may
 use the non-persisted process capability from `lib/bridge_auth.py`; it is accepted only by the desktop poll boundary. IP
@@ -140,11 +162,16 @@ keeps a durable node registry in its selected storage authority
 
 - **Pairing is durable and one-shot.** `mint_pairing` stores one record per
   pairing with absolute expiry and digests of the 6-digit code and link secret;
-  redemption claims it by one CAS (`open`→`redeemed`), so concurrent or replayed
-  redemptions yield one credential, and a link survives a Home restart without
-  outliving its five minutes. `pending` in the pair-code answer lists open
-  pairings without secrets; `command` is the one-line headless join
-  (`python -m lib.desktop_agent --join '<link>'`); `<url> <code>` joins too.
+  TofuDB and the owner-scoped SQLite Sidecar redeem either alias in one
+  transaction. The authority matches the digest and deadline, marks the record
+  redeemed, creates the scoped credential, and stores the pending node and its
+  credential binding together. Concurrent code and link requests share the
+  same record, so only one receives a credential. A failed write leaves the
+  pairing open. `pending` in the mint response counts open pairings without
+  exposing their secrets. A new pairing for an already pending slot retires
+  its previous credential and reverse binding in the redemption transaction.
+  `command` is the headless join command
+  (`tofu node --join '<link>'`).
 - **Confirm on join.** Redemption (which requires the node's ID and `kind`:
   `server` from `--join`, `computer` from the app) mints a credential tagged
   `origin: desktop_pairing` and records a *pending* node with a fingerprint
@@ -154,7 +181,17 @@ keeps a durable node registry in its selected storage authority
   until the owner confirms or rejects (`POST /api/v1/desktop/nodes/<id>/confirm`
   `{name?}`, `/reject`). Re-pairing an active node ID is a pending
   *replacement*: the old credential keeps working until confirm (revokes it)
-  or reject (revokes the new one).
+  or reject (revokes the new one). Rejecting a replacement checks its exact
+  pending slot, revokes its credential, and removes its binding in one
+  transaction. The active node keeps its credential and policy. TofuDB and
+  SQLite confirm a same-ID replacement in one transaction. Both authorities verify the pending
+  credential and its binding, activate it, reset the device policy, revoke the
+  old credential, and remove its binding. SQLite fresh confirmation checks the
+  pending record version and credential before committing the active node and
+  its reset device policy in the same transaction. When the Home observes the
+  exact predecessor credential online, it can also confirm a new node ID and
+  retain both nodes. This confirmation clears the relation from the new node
+  and preserves the live predecessor's credential and device policy.
 - **Credentials are bound to one node.** The poll gate (`routes/desktop.py`
   `_node_admission`) admits only an active record bound to the presented
   credential. Another node ID presenting it (a copied config) is refused with
@@ -176,6 +213,13 @@ keeps a durable node registry in its selected storage authority
   `replacement_fingerprint`, `predecessor`, `conflict`, plus the latest admitted
   poll's transport facts (`route`, `rtt_ms`, `running`; never stored). Every
   registry change publishes the `devices.changed` wake hint.
+
+The native v4 status, node directory and devices list share a read projection
+from the v3 bridge engine. It pairs each current node record with its active
+bridge credential in the caller's tenant, then looks up that exact connection.
+The status reports the most recent matching poll and counts unsettled commands
+addressed to those current bindings. Replacing or removing a credential drops
+the previous connection from these reads immediately.
 
 The node side stops a link Tofu refused for good: 401 (revoked) and 409
 conflict/unregistered end that link's loop (`stop_on_refusal`) and mark the
@@ -376,6 +420,14 @@ state remains owned until settlement; only terminal status uses the TTL cache. C
 event-driven; fresh quota headers trigger a TTL-throttled (1 h) re-sync only when
 the upstream model set changed.
 
+The native subscription-adapter status route reads through the current v3
+connection after checking the caller's tenant, active node credential and Home
+egress ceiling. The running node reads its local CLIProxyAPI account inventory
+and returns the public account projection. Home reports registration readiness
+from its scoped model-routing catalog and the connection for that exact node.
+The read leaves the catalog unchanged. Native automatic provider registration
+and provisioning task status still require a provisioning owner.
+
 ## Nodes and pairing
 
 Problem: the desktop product shipped two artifacts. The full app bundled a
@@ -413,11 +465,20 @@ Decision: one node model.
   the caller's nodes (`NodeListing`): live registry entries with declared
   tiers, plus paired credentials no live node uses (offline). Tools address a
   node by `device` (node ID or name); with one online node it is the default.
-- Removing a node (`DELETE /api/v1/desktop/nodes/<node_id>`) or revoking its
-  credential (`DELETE /api/v1/desktop/token/<id>`) revokes the key and calls
-  `disconnect_credential`: the registry entry disappears at once and the
-  node's pending commands fail with a typed error; the node's next poll gets
-  Tofu's `401` and stops that link.
+- The standalone `POST /api/v4/desktop/token` endpoint mints a bridge token
+  for the authenticated owner. SQLite checks the owner and bridge-only scope
+  before creating the credential. The response contains the secret once,
+  and later device listings expose the credential's public metadata.
+- `DELETE /api/v4/desktop/token/<id>` revokes the bridge credential within
+  the caller's owner and tenant. SQLite and TofuDB use one storage transaction
+  to remove its binding and settle the node registration. Revoking the current
+  credential removes the node and its Home policy entries and rescinds a
+  pending replacement. Revoking the pending credential clears only the
+  replacement. The same operation can clear a retained binding for a credential
+  already revoked by older code. After commit, Home clears resource presence
+  and disconnects command-engine sessions for the withdrawn credentials.
+  Pending commands receive a credential-revoked error and later polls receive
+  `401`.
 
 Migration: a node config with the retired single `remote_server` is folded into
 `attachments` on first read (`migrate_attachments`), keeping its credential and
@@ -643,6 +704,12 @@ Problem: both the bridge and desktop tool handler imposed an implicit 30-second 
 
 ## Desktop command execution time
 
+The native desktop poll reads the device identity, protocol version and
+inventory from the client's `agent` envelope. The server clock in a v3 reply
+uses Unix seconds, as required by the desktop bridge contract. Inventory
+continues to require the active registry node's bound owner and credential.
+Legacy flat polls retain their original reply shape.
+
 Problem: healthy desktop commands were killed by implicit 30/300-second worker timeouts, project overrides were clamped to one hour, and server project calls abandoned results under a separate 60/330-second wait policy. Decision: absent execution timeout means actual completion; finite nonnegative explicit seconds are passed unchanged to the executing device. Invalid values fail before spawn. The server waits for the worker's observed outcome with task cancellation, forwarding explicit execution bounds without a private bridge clamp. Its progress reader retires in a joined `finally` path, including bridge failures. Generic desktop shell commands share the existing streamed subprocess path, including exec permission checks, owner-stop/connection-loss cancellation and joined pipe-reader cleanup. Their runtime admission lasts until the asynchronous terminal callback; replay cannot start another copy. Direct synchronous fallback keeps its separate completion owner. Alternatives considered: larger defaults still kill healthy work; just removing the server wait leaves the worker timer; removing cancellation abandons live processes. Verification: real blocked commands survive a simulated 4,000-second elapsed interval before completion, explicit 5,000-second values remain exact, invalid policies never spawn, and default-unlimited cancellation joins readers before terminal settlement. Cooperative stop/connection-loss and abrupt owner death share the supervised command lifetime described below.
 
 
@@ -736,6 +803,13 @@ name and ID never resolve; ambiguity; offline refusal; old frame without
 Windows/POSIX hosts; schema; environment lines). Real Windows hosts are not
 exercised.
 
+The admin adapter stop route sends `adapter_stop` through the authorized
+node's existing egress connection. After the node confirms an inactive
+policy and a stopped process, Home removes that node's managed catalog
+accesses with a revision check. Catalog entries for other nodes survive even
+when their provider ID shares the same prefix. The response uses the same
+public status projection as the adapter status route.
+
 ## Device routing and permissions
 
 Owner decisions 6 and 7 of [the multi-device design](../MULTI_DEVICE_NETWORK_DESIGN.md);
@@ -771,20 +845,29 @@ Decision:
   and activation of a different same-ID incarnation commit the registry transition
   and policy cleanup together. Even empty cleanup
   advances the revision and ends the previous ceiling acknowledgement window.
-  An explicitly paired new ID can still take policy from its exact offline
-  predecessor: old-row retirement and transfer to the witnessed active target
-  are atomic, in a separate commit after new-ID confirmation. A reused
-  predecessor ID fails the durable witness; a predecessor observed online is
-  skipped. Presence is not part of the durable transaction. Older pending
-  records without a predecessor credential binding cannot transfer.
-  Conflicts return HTTP 409; reread before retrying. Credential revocation and
-  bridge disconnection are separate effects, not transaction rollback claims.
+  Same-ID replacement commits credential revocation and binding cleanup with
+  the node transition. Explicit node removal checks the exact owner, node,
+  credential, and registry version before retiring its credentials and
+  bindings and clearing that node's policy in one transaction. Bridge disconnection is a runtime effect. A new ID with
+  an observed live predecessor can be confirmed while both keep their own
+  credentials and policy. Offline predecessor transfer additionally requires
+  the exact source credential and a safe offline witness before retiring the
+  source and moving policy. Conflicts return HTTP 409.
   Successful transitions invalidate Home policy and reconcile with execution.
   `GET /api/v4/desktop/nodes` reports `tiers` as the effective intersection.
   SQL serializes on record locks; TofuDB checks witnesses in the entity
   transaction. Older authorities reject the new command rather than fall back
   to unchecked writes. A second owner read outside the write or a process-local
   mutex cannot order independent clients against the durable commit.
+- Renaming a pending or active node uses its current registry version and
+  preserves the policy revision. SQLite verifies that the proposed registry
+  record changes only the name before applying the witnessed commit.
+- A SQLite Home ceiling write checks the active incarnation and the current
+  policy revision in one transaction. The write can update its node's ceiling
+  and replay marker. Replaying the same write does not advance the revision.
+- SQLite commits default selections at the current policy revision. A new
+  computer or server target must have a matching active node witness.
+  Clearing a default preserves the remaining defaults and ceilings.
 - Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling
@@ -880,10 +963,9 @@ Problem: work that must run on one of the owner's devices (desktop tools or a
 remote worktree) failed while that device was offline, and nothing continued it
 when the device returned; the owner had to notice the reconnect and ask again.
 
-Decision: `await_device(device, reason)` registers one durable wait for the
-current conversation and the model ends its turn. `lib/desktop/device_waits.py`
-owns the owner-scoped records in portable record CAS
-(`contracts/device_waits_v1.schema.json`): one record per wait for its whole
+Decision: the `await_device(device, reason)` contract registers one durable wait for the
+current conversation and the model ends its turn. The owner-scoped records
+follow `contracts/device_waits_v1.schema.json`: one record per wait for its whole
 lifetime, plus a pending pointer `<owner>:<deviceKey>:<conversationId>` that
 exists only while the wait is pending, so a connection reads only the waits
 naming that device and a conversation holds one pending wait per device.
@@ -894,8 +976,8 @@ registered.
 
 `register_agent` reports a device's online transition once per connection
 epoch: its first poll in this process, a poll after the connection window
-lapsed, or a poll under another owner. The poll route then wakes every pending
-wait of that owner naming the device through `dispatch_scheduled_turn`: one
+lapsed, or a poll under another binding. The former Python route woke waits
+through `dispatch_scheduled_turn`: one
 `proactive` nonhuman notice, `steer` into a busy conversation, and a command ID
 hashed from (owner, wait ID), so a replay after a crash, reconnect or restart
 reuses the command the conversation already received. `started`, `steered` and
@@ -939,14 +1021,50 @@ tool errors name `await_device` only when the task can wait.
 The owner lists pending waits (`GET /api/v4/desktop/device-waits`, which pages
 the pending index; `includeClosed=true` pages every record in registration
 order) and cancels one (`POST /api/v4/desktop/device-waits/<waitId>/cancel`,
-idempotent; another owner's wait is not found) through the API; the Settings
+idempotent; another owner's wait is not found) through the API. The configured
+SQLite owner session scopes wait rows, pending pointers and cursors. An owner
+cancellation closes the wait and removes its matching pending pointer in one
+transaction, preserving a pointer that already names another wait. The Settings
 → Devices list left the UI with computer control on 2026-11-17. Deleting
 a conversation cancels its pending waits; restoring it does not revive them.
 Nothing is polled and nothing expires; closed records stay as owner history.
-Pointers are written before records, so a delivery keeps a pointer whose record
-does not exist yet: the registration still in progress delivers itself if the
-device is online by then, and an interrupted one is completed by registering
-again.
+On SQLite and TofuDB, the native owner operation `record.put` with
+`device_wait_registration`, verifies the current conversation attempt and
+its live resident worker claim in the same transaction that writes the wait
+and its pending pointer. It handles active registered device IDs in ordinary
+conversations with desktop access saved in conversation settings. It derives
+continuation choices from the stored attempt and reuses an existing pending
+record. It can repair a legacy pointer left before its wait record was
+written. Both storage authorities handle `record.put` with `device_wait_delivery`. The operation
+rechecks the active bridge credential, its node and reverse binding, and
+settles a known-device wait together with the nonhuman notice and its durable
+conversation Attempt. The wait stays pending while Plan mode, an active Turn,
+an already queued human or Goal continuation, or a newer Stop blocks the
+observed connection. The v3 desktop poll forwards only new accepted connection
+observations for the active registry binding. It reads the known device’s
+pending-index prefix and keeps the normal command response even if wait
+delivery fails. Each accepted v3 poll replaces at most one positive observation
+per owned node, without a heartbeat receipt. Registration checks that
+observation and the current bridge credential in the same transaction that
+would add the wait. The liveness window comes from
+`contracts/device_routing_v1.schema.json`. A fresh observation returns
+`online` without adding a wait. An accepted observation that commits after
+registration scans the pending index. If a poll was accepted before the wait
+was created, the next heartbeat checks for waits newer than its preceding
+observation. Expired or revoked observations confer
+no positive liveness evidence. The resident advertises `await_device` for the
+current main-lane owner Turn with desktop access saved for the conversation
+and negotiated observation support. It resolves active registered device IDs
+and names, supplies the exact Attempt and worker claim to registration, and
+reports the stored wait (or the already-online outcome) to the model.
+When the selected storage authority advertises selector support, an unknown
+selector records a wait under its case-folded lookup key. An accepted v3 poll
+queries the exact node and selector keys derived from the active registry
+entry. The authority rechecks the current bridge credential, connection
+observation and registry name. It then binds the first eligible match and
+commits the Turn, worker job and wait receipt together. A busy conversation
+keeps the wait pending. If two devices already have the name, the model
+receives their IDs and can choose an exact device.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

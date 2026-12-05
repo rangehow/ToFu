@@ -23,6 +23,8 @@ pub mod browser;
 pub mod conversations;
 pub mod core;
 pub mod desktop;
+pub(crate) mod desktop_device_waits;
+pub(crate) mod desktop_pairing;
 pub mod identity;
 pub mod integration;
 pub mod knowledge;

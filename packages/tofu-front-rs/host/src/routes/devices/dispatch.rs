@@ -1,0 +1,241 @@
+//! Owner-bound use of the Home command queue by native HTTP callers.
+
+use super::{
+    ceiling_tiers, now_seconds, random_hex, read_device_policy_from_store,
+    read_node_row_from_store, sha256_hex,
+};
+use crate::routes::RouteStore;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tofu_desktop::{state::NewCommand, DesktopEngine};
+use tokio::sync::Notify;
+use tokio::time::{timeout_at, Instant};
+
+// Shared desktop login uses a five-second pickup and result deadline.
+const CODEX_LOGIN_DEADLINE: Duration = Duration::from_secs(5);
+// Preserve the subscription-adapter status command's reply deadline.
+const ADAPTER_STATUS_DEADLINE: Duration = Duration::from_secs(12);
+// The existing adapter stop protocol allows receipt of the process exit for 15 seconds.
+const ADAPTER_STOP_DEADLINE: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Eq, PartialEq)]
+pub(super) struct CommandBinding {
+    pub(super) owner_scope: String,
+    pub(super) agent_key: String,
+}
+
+impl CommandBinding {
+    pub(super) fn owner_scope(owner: i64, tenant: &str) -> String {
+        json!([owner, tenant]).to_string()
+    }
+
+    pub(super) fn new(owner: i64, tenant: &str, node_id: &str, credential_id: &str) -> Self {
+        let key = json!([owner, tenant, node_id, credential_id]).to_string();
+        Self {
+            owner_scope: Self::owner_scope(owner, tenant),
+            agent_key: sha256_hex(key.as_bytes()),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(in crate::routes) struct DesktopCommands {
+    pub(super) engine: DesktopEngine,
+    pub(super) completed: Notify,
+}
+
+struct PendingCommand<'a> {
+    engine: &'a DesktopEngine,
+    id: String,
+}
+
+impl Drop for PendingCommand<'_> {
+    fn drop(&mut self) {
+        self.engine.retire_command(&self.id);
+    }
+}
+
+impl DesktopCommands {
+    pub(in crate::routes) async fn read_adapter_status(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node: &str,
+        credential: &str,
+    ) -> Option<Value> {
+        self.request_adapter(owner, tenant, node, credential, "adapter_status", ADAPTER_STATUS_DEADLINE)
+            .await
+    }
+
+    pub(in crate::routes) async fn stop_adapter(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node: &str,
+        credential: &str,
+    ) -> Option<Value> {
+        self.request_adapter(owner, tenant, node, credential, "adapter_stop", ADAPTER_STOP_DEADLINE)
+            .await
+    }
+
+    async fn request_adapter(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node: &str,
+        credential: &str,
+        command_type: &str,
+        deadline: Duration,
+    ) -> Option<Value> {
+        let binding = CommandBinding::new(owner, tenant, node, credential);
+        if self.engine.online_connection(&binding.agent_key, &binding.owner_scope, now_seconds()).is_null() {
+            return None;
+        }
+        let nonce = random_hex(16).ok()?;
+        self.run_command(
+            NewCommand {
+                cmd_type: command_type.to_owned(),
+                params: json!({}),
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: format!("{command_type}:{nonce}"),
+                ttl: Some(tofu_desktop::config::command_ttl_s()),
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            },
+            deadline,
+        )
+        .await
+    }
+
+    pub(super) fn command_stream(
+        &self,
+        owner: i64,
+        tenant: &str,
+        command_id: &str,
+    ) -> Result<Value, tofu_desktop::DesktopError> {
+        self.engine.owned_command_stream(
+            command_id,
+            &CommandBinding::owner_scope(owner, tenant),
+            now_seconds(),
+        )
+    }
+
+    pub(in crate::routes) async fn codex_binding(
+        &self,
+        store: &RouteStore,
+        owner: i64,
+        tenant: &str,
+        node_id: &str,
+    ) -> Option<String> {
+        let (policy, _) = read_device_policy_from_store(store, owner).await.ok()?;
+        if ceiling_tiers(&policy, node_id)["codex_login"] != true {
+            return None;
+        }
+        let (node, _) = read_node_row_from_store(store, owner, node_id)
+            .await
+            .ok()??;
+        if node["state"] != "active" || node["nodeId"] != node_id {
+            return None;
+        }
+        let credential = node["credentialId"].as_str()?;
+        let binding = CommandBinding::new(owner, tenant, node_id, credential);
+        let agent = self.engine.agent_snapshot(&binding.agent_key);
+        let codex_login = &agent["capabilities"]["codex_login"];
+        if self
+            .engine
+            .online_connection(&binding.agent_key, &binding.owner_scope, now_seconds())
+            .is_null()
+            || !(codex_login.as_u64() == Some(1) || codex_login.as_bool() == Some(true))
+        {
+            return None;
+        }
+        Some(credential.to_owned())
+    }
+
+    pub(in crate::routes) async fn read_codex_login(
+        &self,
+        owner: i64,
+        tenant: &str,
+        node_id: &str,
+        credential: &str,
+        account: &str,
+    ) -> Option<Value> {
+        let binding = CommandBinding::new(owner, tenant, node_id, credential);
+        let nonce = random_hex(16).ok()?;
+        let id = format!("codex-login:{nonce}");
+        self.run_command(
+            NewCommand {
+                cmd_type: "codex_login_read".to_owned(),
+                params: json!({"account_id":account}),
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: id,
+                ttl: Some(CODEX_LOGIN_DEADLINE.as_secs_f64()),
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            },
+            CODEX_LOGIN_DEADLINE,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    pub(in crate::routes) async fn workspace_command(
+        &self,
+        link: &super::super::desktop_workspace::Link,
+        command: &'static str,
+        id: String,
+        params: Value,
+    ) -> Option<Value> {
+        let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
+        let feature = tofu_resource_fabric::native_workspace::FEATURE;
+        if !self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
+        {
+            return None;
+        }
+        let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
+        self.run_command(
+            NewCommand {
+                cmd_type: command.into(),
+                params,
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: id,
+                ttl: None,
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            },
+            ttl,
+        )
+        .await
+    }
+
+    async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
+        let deadline = Instant::now() + ttl;
+        let id = command.cmd_id.clone();
+        self.engine.enqueue_command(command).ok()?;
+        let pending = PendingCommand {
+            engine: &self.engine,
+            id,
+        };
+        loop {
+            let notified = self.completed.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let mut command = self.engine.command_snapshot(&pending.id, false);
+            if command.is_null() || Instant::now() >= deadline {
+                return None;
+            }
+            if command["settled"] == true {
+                return command["error"].is_null().then(|| command["result"].take());
+            }
+            timeout_at(deadline, notified).await.ok()?;
+        }
+    }
+}

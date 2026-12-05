@@ -10,6 +10,37 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::Url;
 
+pub const AUTHORIZATION_NAMESPACE: &str = "resource_fabric.colab.authorization.v1";
+pub const SECRET_PURPOSE: &str = "colab.oauth";
+
+#[derive(Default, Deserialize, Serialize)]
+pub struct Authorization {
+    pub pending: Option<Pending>,
+    pub grant: Option<Grant>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Pending {
+    pub state_digest: String,
+    pub verifier: Option<String>,
+    pub client_id: String,
+    pub expires_at: i64,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Grant {
+    pub id: String,
+    pub client_id: String,
+    pub sealed_tokens: String,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct GrantTokens {
+    pub access: String,
+    pub refresh: String,
+    pub expires_at: i64,
+}
+
 const AUTHORIZATION_ENDPOINT: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_ENDPOINT: &str = "https://oauth2.googleapis.com/token";
 const API_ORIGIN: &str = "https://colaboratory.googleapis.com";

@@ -152,9 +152,10 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts) ──
         "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"
         | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
-        | "schedule_manage" | "spawn_agents" | "spawn_subagent" | "get_agent_result"
+        | "schedule_manage" | "timer_manage" | tofu_contracts::timer_management::CREATE_NAME
+        | super::device_wait::NAME | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
-        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" => Some(ToolRoute::Storage),
+        | "store_artifact" | "read_artifact" | "list_artifacts" | "resource_query" | "resource_change" | "resource_execute" => Some(ToolRoute::Storage),
 
         // ── Interactive checklist & human gates ───────────────────────────────
         "todo_write" | "todo_list" | "ask_human" | "ask_user_question" | "request_approval" => {
@@ -264,6 +265,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Research (`tofu-research-cli`) ────────────────────────────────────
+        "produce_research" | super::response_documents::NAME => Some(ToolRoute::Storage),
         "research_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Research,
             op: "research_search",

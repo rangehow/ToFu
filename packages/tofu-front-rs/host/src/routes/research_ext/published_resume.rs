@@ -2,6 +2,7 @@
 //! Reads and writes the same owner-scoped Research records and compact index.
 
 use super::RUNS_NAMESPACE;
+use crate::routes::execution::DurableJobAvailability;
 use crate::routes::{
     now_millis, random_hex, v4_internal_error, v4_json_response, v4_not_found,
     v4_problem_with_code, v4_storage_problem, NativeRoutes,
@@ -10,8 +11,11 @@ use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use tofu_contracts::research_review_dispatch::{review_job_id, JOB_KIND};
+use tofu_contracts::research_survey_map::{self as survey_map, Phase as SurveyPhase};
+use tofu_research::research::evaluation_resume::{retained_review_progress, ReviewProgress};
 use tofu_research::research::published_resume::{
-    prepare_atomic_publication, published_discovery_result, PublishedResumeError,
+    prepare_atomic_publication, publication_write, published_discovery_result, PublishedResumeError,
 };
 
 const INDEX_NAMESPACE: &str = "research.run_index.v1";
@@ -90,8 +94,11 @@ pub(super) async fn resume(
     if record["schema_version"] != 1 || record["task_id"] != task {
         return conflict(method, path, request_id, "Research record identity changed");
     }
+    if survey_map::admission(task, &record).is_some() {
+        return resume_survey(routes, method, path, request_id, owner, task, &record).await;
+    }
     match record["status"].as_str() {
-        Some("error" | "aborted" | "interrupted") => {}
+        Some("error" | "aborted" | "interrupted" | "pending" | "running") => {}
         Some("done" | "degraded") => {
             return conflict(
                 method,
@@ -103,16 +110,129 @@ pub(super) async fn resume(
         _ => return unsupported(method, path, request_id),
     }
 
-    // Budgeted jobs remain under their original discovery execution owner,
-    // even when the checkpoint seems to contain all stage results.
     let budget_key = format!("{owner}:{:x}", Sha256::digest(task.as_bytes()));
-    match routes
+    let budgeted = match routes
         .query("record.get", lookup(BUDGET_NAMESPACE, &budget_key))
         .await
     {
-        Ok(row) if row.is_null() => {}
-        Ok(_) => return unsupported(method, path, request_id),
+        Ok(row) => !row.is_null(),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let active = matches!(record["status"].as_str(), Some("pending" | "running"));
+    if active != budgeted || (budgeted && !record["checkpoint"]["stages"]["publish"].is_null()) {
+        return unsupported(method, path, request_id);
+    }
+    if budgeted && record["checkpoint"]["stages"]["evaluate"].is_null() {
+        match retained_review_progress(&record) {
+            Ok(ReviewProgress::Checkpoint(checkpoint)) => {
+                record["checkpoint"]["stages"]["evaluate"] = checkpoint;
+            }
+            Ok(progress @ (ReviewProgress::Invoke(_) | ReviewProgress::AwaitingSettlement))
+                if routes
+                    .task_execution()
+                    .is_some_and(|port| port.supports_durable_research_review(owner)) =>
+            {
+                let queued = |deduped| {
+                    v4_json_response(
+                        method,
+                        StatusCode::ACCEPTED,
+                        &json!({"task_id":task,"queued":true,"deduped":deduped}),
+                        request_id,
+                    )
+                };
+                let lookup = Map::from_iter([
+                    ("user_id".into(), json!(owner)),
+                    ("task_kinds".into(), json!([JOB_KIND])),
+                ]);
+                let active = match routes.query("worker_job.active.list", lookup).await {
+                    Ok(active) => active,
+                    Err(error) => {
+                        return v4_storage_problem(method, &error, path, request_id, false)
+                    }
+                };
+                if active.as_array().is_some_and(|jobs| {
+                    jobs.iter().any(|job| {
+                        job["userId"] == owner
+                            && job["taskKind"] == JOB_KIND
+                            && job["taskId"].as_str().is_some_and(|id| {
+                                id.rsplit_once(':')
+                                    .and_then(|(_, version)| version.parse::<u64>().ok())
+                                    .is_some_and(|version| {
+                                        version > 0
+                                            && id == review_job_id(owner as u64, task, version)
+                                    })
+                            })
+                    })
+                }) {
+                    return queued(true);
+                }
+                if progress == ReviewProgress::AwaitingSettlement {
+                    if routes
+                        .query("record.get", record_lookup())
+                        .await
+                        .is_ok_and(|row| acknowledged(&row, task))
+                    {
+                        return success(true);
+                    }
+                    return conflict(
+                        method,
+                        path,
+                        request_id,
+                        "The Research review has an intent with unconfirmed usage",
+                    );
+                }
+                let job_id = review_job_id(owner as u64, task, version);
+                let payload = json!({
+                    "task_id":job_id,"user_id":owner,"task_kind":JOB_KIND,"idempotency_key":job_id,
+                    "now_ms":now_millis(),"payload":{"researchTaskId":task,"recordVersion":version}
+                });
+                let command = match random_hex(16) {
+                    Ok(nonce) => format!("research-review-enqueue:{nonce}"),
+                    Err(_) => {
+                        return v4_internal_error(
+                            method,
+                            "Cannot identify Research review dispatch",
+                            path,
+                            request_id,
+                        )
+                    }
+                };
+                return match routes
+                    .command(
+                        "worker_job.enqueue",
+                        payload.as_object().cloned().expect("job payload"),
+                        Some(command),
+                    )
+                    .await
+                {
+                    Ok(receipt)
+                        if receipt["job"]["taskId"] == job_id
+                            && matches!(
+                                receipt["job"]["status"].as_str(),
+                                Some("queued" | "running")
+                            ) =>
+                    {
+                        queued(receipt["created"] == false)
+                    }
+                    Ok(_)
+                        if routes
+                            .query("record.get", record_lookup())
+                            .await
+                            .is_ok_and(|row| acknowledged(&row, task)) =>
+                    {
+                        success(true)
+                    }
+                    Ok(_) => conflict(
+                        method,
+                        path,
+                        request_id,
+                        "The resident Research review has no active job or published receipt",
+                    ),
+                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+                };
+            }
+            _ => {}
+        }
     }
     let mutation_time = now_millis();
     let mut publication = None;
@@ -187,40 +307,25 @@ pub(super) async fn resume(
             )
         }
     };
-    let status = if result["degraded"] == true {
-        "degraded"
-    } else {
-        "done"
-    };
-    record["status"] = json!(status);
-    record["result"] = result;
-    record["updated_at"] = json!(mutation_time.max(record["updated_at"].as_i64().unwrap_or(0)));
-    record["published_resume_v1"] = json!(true);
-    if let Some(fields) = record.as_object_mut() {
-        fields.remove("error");
-        fields.remove("failed_stage");
-        fields.remove("execution_limit_reason");
-    }
     let publishes_artifacts = publication.is_some();
-    let mut payload = Map::from_iter([
-        ("namespace".into(), json!(RUNS_NAMESPACE)),
-        ("key".into(), json!(key)),
-        ("user_id".into(), json!(owner)),
-        (
-            "expected_version".into(),
-            json!(if publishes_artifacts {
-                "research-published-resume/v2"
-            } else {
-                "research-published-resume/v1"
-            }),
-        ),
-        ("research_resume_record_version".into(), json!(version)),
-        ("research_resume_index_version".into(), json!(index_version)),
-        ("value".into(), record),
-    ]);
-    if let Some(pair) = publication {
-        payload.insert("publication_pair".into(), pair);
-    }
+    let protocol = if budgeted {
+        tofu_contracts::research_discovery::publication_protocol()
+    } else if publishes_artifacts {
+        "research-published-resume/v2"
+    } else {
+        "research-published-resume/v1"
+    };
+    let payload = publication_write(
+        record,
+        result,
+        publication,
+        &key,
+        owner as u64,
+        version,
+        index_version,
+        protocol,
+        mutation_time,
+    );
     match routes
         .command("record.put", payload, Some(command_id))
         .await
@@ -260,6 +365,205 @@ pub(super) async fn resume(
             }
         }
     }
+}
+
+async fn resume_survey(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    owner: i64,
+    task: &str,
+    record: &Value,
+) -> Response<BoxBody> {
+    let phase = match select_survey_phase(routes, owner, task, record).await {
+        Ok(Some(phase)) => phase,
+        Ok(None) => return unsupported(method, path, request_id),
+        Err(SurveySelectionError::GroupChanged) => {
+            return conflict(method, path, request_id, "The retained Survey reduction group changed");
+        }
+        Err(SurveySelectionError::ProbeUnavailable) => return v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "research_survey_runtime_unavailable",
+            "Cannot confirm the live Research Survey execution owner. Resume can be retried.",
+            path,
+            request_id,
+        ),
+    };
+    let field = match phase {
+        SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
+        SurveyPhase::Reduce(_) | SurveyPhase::ReduceGroup { .. } => "survey_reduce",
+        SurveyPhase::Synthesis | SurveyPhase::MultiSynthesis(_) => "survey_synthesis",
+    };
+    let state = phase.retained(record);
+    let is_recorded = |state: &Value| state["settlement"]["response"][phase.response_key()].is_object();
+    let recorded = || {
+        v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"task_id":task,"stage":"survey",(field):"recorded","deduped":true}),
+            request_id,
+        )
+    };
+    if is_recorded(state) {
+        return recorded();
+    }
+    let record_key = format!("{owner}:{task}");
+    let reread_recorded = || async {
+        routes.query("record.get", lookup(RUNS_NAMESPACE, &record_key)).await
+            .is_ok_and(|row| is_recorded(phase.retained(&row["value"])))
+    };
+    let job_id = phase.job_id(owner as u64, task);
+    let queued = |deduped| v4_json_response(
+        method, StatusCode::ACCEPTED,
+        &json!({"task_id":task,"stage":"survey",(field):"queued","queued":true,"deduped":deduped}),
+        request_id,
+    );
+    if !state.is_null() {
+        let payload = json!({"user_id":owner,"task_id":job_id});
+        let active = routes.query("worker_job.get", payload.as_object().cloned().expect("job lookup")).await;
+        return match active {
+            Ok(job) if matches!(job["status"].as_str(), Some("queued" | "running")) => queued(true),
+            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+            Ok(_) if reread_recorded().await => recorded(),
+            _ => conflict(method, path, request_id, "The Survey phase cannot be retried from its retained model evidence"),
+        };
+    }
+    let mut worker_payload = json!({"researchTaskId":task});
+    if let SurveyPhase::MapBatch(ordinal) = phase {
+        worker_payload["surveyBatchOrdinal"] = json!(ordinal);
+    }
+    if let SurveyPhase::Reduce(ordinal) = phase {
+        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
+    }
+    if let SurveyPhase::ReduceGroup { ordinal, group } = phase {
+        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
+        worker_payload["surveyReduceGroup"] = json!(group);
+    }
+    if let SurveyPhase::MultiSynthesis(ordinal) = phase {
+        worker_payload["surveySynthesisOrdinal"] = json!(ordinal);
+    }
+    let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
+        "idempotency_key":job_id,"now_ms":now_millis(),"payload":worker_payload});
+    let command = match random_hex(16) {
+        Ok(nonce) => format!("{}-enqueue:{nonce}", phase.kind()),
+        Err(_) => return v4_internal_error(method, "Cannot identify Research Survey dispatch", path, request_id),
+    };
+    match routes.command("worker_job.enqueue", payload.as_object().cloned().expect("job payload"), Some(command)).await {
+        Ok(receipt) if receipt["job"]["taskId"] == job_id
+            && matches!(receipt["job"]["status"].as_str(), Some("queued" | "running")) =>
+        {
+            queued(receipt["created"] == false)
+        }
+        Ok(_) if reread_recorded().await => recorded(),
+        Ok(_) => conflict(method, path, request_id, "The resident Survey phase has no active job"),
+        Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+enum SurveySelectionError {
+    GroupChanged,
+    ProbeUnavailable,
+}
+
+async fn select_survey_phase(
+    routes: &NativeRoutes,
+    owner: i64,
+    task: &str,
+    record: &Value,
+) -> Result<Option<SurveyPhase>, SurveySelectionError> {
+    let valid_synthesis_input = survey_map::synthesis_input(task, record).is_some_and(|input| {
+        let summaries = [input["summary"].clone()];
+        tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
+    });
+    let multi_synthesis = survey_map::multi_synthesis_input(task, record, |bytes| format!("{:x}", Sha256::digest(bytes)))
+        .filter(|input| tofu_research::research::survey::synthesis_fits(&input.summaries, input.reduced_from.as_deref()))
+        .map(|input| SurveyPhase::MultiSynthesis(input.ordinal));
+    let [next_reduce, recorded_reduce] = survey_reduction_frontier(task, record).map_err(|_| SurveySelectionError::GroupChanged)?;
+    let candidates = [
+        valid_synthesis_input.then_some(SurveyPhase::Synthesis),
+        multi_synthesis,
+        next_reduce,
+        recorded_reduce,
+        survey_map::map_frontier(task, record),
+        Some(SurveyPhase::Map),
+    ];
+    for phase in candidates.into_iter().flatten() {
+        if !phase.retained(record).is_null() {
+            return Ok(Some(phase));
+        }
+        let availability = if let Some(port) = routes.task_execution().cloned() {
+            tokio::task::spawn_blocking(move || port.survey_worker_availability(owner, phase.kind()))
+                .await
+                .map_err(|_| SurveySelectionError::ProbeUnavailable)?
+        } else {
+            DurableJobAvailability::Unsupported
+        };
+        match availability {
+            DurableJobAvailability::Available => {
+                return Ok(Some(phase));
+            }
+            DurableJobAvailability::Unsupported => {}
+            DurableJobAvailability::ProbeUnavailable => return Err(SurveySelectionError::ProbeUnavailable),
+        }
+    }
+    Ok(None)
+}
+
+pub(in crate::routes) async fn survey_resume_ready(
+    routes: &NativeRoutes,
+    owner: i64,
+    task: &str,
+    record: &Value,
+) -> bool {
+    if record["schema_version"] != 1 || survey_map::admission(task, record).is_none() {
+        return false;
+    }
+    let Ok(Some(phase)) = select_survey_phase(routes, owner, task, record).await else {
+        return false;
+    };
+    if !phase.retained(record).is_null() {
+        return false;
+    }
+    let job_id = phase.job_id(owner as u64, task);
+    let query = json!({"user_id":owner,"task_id":job_id});
+    matches!(
+        routes.query("worker_job.get", query.as_object().cloned().expect("Survey job lookup")).await,
+        Ok(Value::Null)
+    )
+}
+
+/// Select the next group and its previous ready receipt without probing any
+/// runtime. An unresolved group blocks the rest of the level.
+fn survey_reduction_frontier(task: &str, record: &Value) -> Result<[Option<SurveyPhase>; 2], ()> {
+    let Some(summaries) = survey_map::reduction_summaries(task, record) else {
+        return Ok([None, None]);
+    };
+    let reduction = tofu_research::research::survey::reduce_groups(&summaries);
+    let Some(groups) = reduction["groups"].as_array() else {
+        return Ok([None, None]);
+    };
+    let mut last = None;
+    for (index, group) in groups.iter().enumerate() {
+        let phase = survey_map::reduction_phase(summaries.len() as u64, index as u64 + 1);
+        let state = phase.retained(record);
+        if state.is_null() {
+            return Ok([Some(phase), last]);
+        }
+        let expected_ids = group.as_array().into_iter().flatten()
+            .flat_map(|summary| summary["paper_ids"].as_array().into_iter().flatten())
+            .collect::<Vec<_>>();
+        let result = &state["settlement"]["response"]["reduce_summary"];
+        if result.is_null() {
+            return Ok([Some(phase), last]);
+        }
+        if result["paper_ids"] != json!(expected_ids) {
+            return Err(());
+        }
+        last = Some(phase);
+    }
+    Ok([None, last])
 }
 
 #[cfg(test)]

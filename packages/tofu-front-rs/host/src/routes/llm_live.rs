@@ -31,9 +31,9 @@ pub(crate) mod task_journal;
 use task_journal::TaskJournal;
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
-const MAX_UPSTREAM_JSON_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
 const MAX_IMAGE_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_LLM_TIMEOUT_SECS: u64 = 180;
+const DEFAULT_LLM_TIMEOUT_SECS: u64 = super::execution::AUXILIARY_TIMEOUT_SECS;
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     *method == Method::POST
@@ -506,6 +506,64 @@ fn translate_sse_line_to_openai_chunk(
         .and_then(Value::as_str)
         .map(str::to_owned);
     Some((delta_text, format!("data: {data_str}\n\n")))
+}
+
+/// Run one JSON completion through the shared provider request and response codecs.
+pub(super) async fn auxiliary_chat_text(
+    target: &ResolvedProviderTarget,
+    endpoint: &str,
+    messages: &[Value],
+    max_tokens: u64,
+) -> Result<String, StatusCode> {
+    let (headers, body) = if target.protocol == "openai_responses" {
+        let mut headers = target.extra_headers.clone();
+        headers.retain(|(key, _)| {
+            !key.eq_ignore_ascii_case("Content-Type") && !key.eq_ignore_ascii_case("Accept")
+        });
+        headers.extend([
+            ("Content-Type".into(), "application/json".into()),
+            ("Accept".into(), "application/json".into()),
+        ]);
+        let input = tofu_llm::responses_outbound::responses_out_messages_to_input(
+            messages, &mut Map::new(), &Map::new(), false, false, &Default::default(), false, "auto",
+        ).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let mut envelope = tofu_llm::responses_outbound::build_responses_envelope(&json!({
+            "body": {"model":target.wire_model,"max_tokens":max_tokens},
+            "prof": {},
+            "stream": false,
+        })).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        envelope["out"]["input"] = input["items"].clone();
+        let body = serde_json::to_vec(&envelope["out"]).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        (headers, body)
+    } else {
+        let (_, headers, body) = build_upstream_chat_request(
+            target, messages, None, false, Some(0.0), Some(max_tokens), None,
+        );
+        (headers, body)
+    };
+    let response = request_bytes("POST", endpoint, &headers, Some(body), DEFAULT_LLM_TIMEOUT_SECS,
+        false, MAX_UPSTREAM_JSON_BYTES).await.map_err(|error| {
+            if error.timed_out { StatusCode::GATEWAY_TIMEOUT } else { StatusCode::BAD_GATEWAY }
+        })?;
+    match response.status {
+        200..=299 => {}
+        402 => return Err(StatusCode::PAYMENT_REQUIRED),
+        429 => return Err(StatusCode::TOO_MANY_REQUESTS),
+        _ => return Err(StatusCode::BAD_GATEWAY),
+    }
+    let body: Value = serde_json::from_slice(&response.body).map_err(|_| StatusCode::BAD_GATEWAY)?;
+    if target.protocol == "openai_responses" {
+        if body["status"] != "completed" {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
+        let converted = tofu_llm::responses_inbound::responses_response_to_openai(
+            &body, &Default::default(), false, &Default::default(),
+        );
+        return converted["choices"][0]["message"]["content"]
+            .as_str().filter(|text| !text.trim().is_empty())
+            .map(str::to_owned).ok_or(StatusCode::BAD_GATEWAY);
+    }
+    Ok(extract_completion_parts(&target.protocol, &body, &target.model_id).0)
 }
 
 async fn handle_chat_completions(

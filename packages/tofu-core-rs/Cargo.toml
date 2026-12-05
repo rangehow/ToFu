@@ -29,10 +29,15 @@ tofu-contracts = { path = "../tofu-contracts" }
 tofu-resource-fabric = { path = "../tofu-resource-fabric" }
 tofu-storage-client = { path = "../tofu-storage-client" }
 tofu-project = { path = "../tofu-project" }
+tofu-conversation-sync = { path = "../tofu-conversation-sync" }
+tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-orchestration = { path = "../tofu-orchestration" }
+tofu-research = { path = "../tofu-research" }
+tofu-paper = { path = "../tofu-paper" }
 tofu-business-domains = { path = "../tofu-business-domains" }
 tofu-tasks-handlers = { path = "../tofu-tasks-handlers" }
 tofu-tools = { path = "../tofu-tools" }
+tofu-runtime-ops = { path = "../tofu-runtime-ops" }
 tofu-browser = { path = "../tofu-browser" }
 tofu-search-native = { path = "../tofu-search/rust", default-features = false }
 url = "2"

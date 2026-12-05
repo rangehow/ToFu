@@ -32,7 +32,8 @@
         "network_observation": {"type": "integer", "minimum": 0},
         "workspace_binding": {"type": "integer", "minimum": 0},
         "service_export": {"type": "integer", "minimum": 0},
-        "execution_receipt": {"type": "integer", "minimum": 0}
+        "execution_receipt": {"type": "integer", "minimum": 0},
+        "workspace_transfer": {"type": "integer", "minimum": 0}
       },
       "description": "Omitted features are unknown/unsupported; older nodes are never assumed to support newer features."
     },

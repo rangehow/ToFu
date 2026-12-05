@@ -494,12 +494,22 @@ pub(crate) fn get(
     boundary: &Boundary,
     id: &str,
 ) -> io::Result<Option<Vec<u8>>> {
+        get_for_boundary(database, transaction, boundary, id, false)
+}
+
+pub(crate) fn get_for_boundary(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    boundary: &Boundary,
+    id: &str,
+    include_revoked: bool,
+) -> io::Result<Option<Vec<u8>>> {
     let Some((core, settings, state)) = read_all(database, transaction, id)? else {
         return Ok(None);
     };
     if core.owner_user_id != boundary.owner_user_id
         || core.tenant_id != boundary.tenant_label
-        || state.revoked_at.is_some()
+        || (!include_revoked && state.revoked_at.is_some())
     {
         return Ok(None);
     }

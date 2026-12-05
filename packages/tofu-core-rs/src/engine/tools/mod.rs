@@ -30,6 +30,10 @@ pub mod search;
 pub mod storage_tools;
 pub mod tool_role_policy;
 mod resource_tools;
+pub(super) mod research_discovery;
+pub(super) mod response_documents;
+pub(super) mod device_wait;
+pub(super) mod timer_create;
 pub mod web;
 
 use std::collections::HashMap;
@@ -37,7 +41,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
@@ -83,11 +87,16 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     guidance_turn_id: Option<String>,
+    device_wait: Option<device_wait::Binding>,
+    timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
+    response_publication: Option<response_documents::PublicationRoot>,
+    research_discovery_model: Option<String>,
+    colab_execution: Option<(PathBuf, Arc<McpHostClient>, resource_tools::colab::HomeWorkspace)>,
     pub web_config: WebToolConfig,
     managed_search_host: Option<Arc<McpHostClient>>,
     pub search_cli: Option<Arc<SearchCliClient>>,
@@ -123,11 +132,16 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             guidance_turn_id: None,
+            device_wait: None,
+            timer_creation: None,
             client_tools: HashMap::new(),
             command_stdin: false,
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,
+            response_publication: None,
+            research_discovery_model: None,
+            colab_execution: None,
             web_config: WebToolConfig::default(),
             managed_search_host: None,
             search_cli: None,
@@ -211,6 +225,65 @@ impl ProductionToolPort {
 
     pub fn with_human_gates(mut self, gates: Arc<PendingHumanGateRegistry>) -> Self {
         self.human_gates = Some(gates);
+        self
+    }
+
+    pub(super) fn with_response_publication(mut self, root: response_documents::PublicationRoot) -> Self {
+        self.tool_schemas.insert(
+            response_documents::NAME.into(),
+            response_documents::specification()["function"]["parameters"].clone(),
+        );
+        self.response_publication = Some(root);
+        self
+    }
+
+    pub(super) fn with_research_discovery(mut self, model: &str) -> Self {
+        self.research_discovery_model = Some(model.to_owned());
+        self.tool_schemas.insert("produce_research".into(), research_discovery::specification()["function"]["parameters"].clone());
+        self
+    }
+
+    pub fn permits_timer_management(context: Option<&Map<String, Value>>) -> bool {
+        context.is_some_and(|config| {
+            config.get("schedulerEnabled").and_then(Value::as_bool) == Some(true)
+                && config.get("plan_mode").or_else(|| config.get("planMode"))
+                    .and_then(Value::as_bool) != Some(true)
+                && Self::permits_owner_conversation_tools(config)
+        })
+    }
+
+    pub fn project_timer_management(specs: &mut Vec<Value>, allowed: bool) {
+        specs.retain(|spec| spec["function"]["name"] != "timer_manage");
+        if allowed {
+            specs.push(tofu_contracts::timer_management::specification());
+        }
+    }
+
+    pub fn with_timer_management(mut self, context: Option<&Map<String, Value>>) -> Self {
+        if Self::permits_timer_management(context) {
+            self.tool_schemas.insert(
+                "timer_manage".into(),
+                tofu_contracts::timer_management::specification()["function"]["parameters"].clone(),
+            );
+        }
+        self
+    }
+
+    pub(super) fn with_device_wait(mut self, binding: device_wait::Binding) -> Self {
+        self.tool_schemas.insert(
+            device_wait::NAME.into(),
+            device_wait::specification()["function"]["parameters"].clone(),
+        );
+        self.device_wait = Some(binding);
+        self
+    }
+
+    pub(super) fn with_timer_creation(mut self, binding: timer_create::Binding) -> Self {
+        use tofu_contracts::timer_management::{create_specification, CREATE_NAME};
+        self.tool_schemas.insert(
+            CREATE_NAME.into(), create_specification()["function"]["parameters"].clone(),
+        );
+        self.timer_creation = Some(binding);
         self
     }
 
@@ -639,6 +712,16 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                "produce_research" => match self.research_discovery_model.as_deref() {
+                    Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, &args)),
+                    None => ToolRun::RefusedBeforeEntry { reason: "Research discovery requires a resident owner-scoped Turn".into() },
+                },
+                "resource_execute" => match &self.colab_execution {
+                    Some((config, host, workspace)) => self.run_storage_tool(call, |ctx| {
+                        resource_tools::colab::execute(ctx, host, config, workspace, &args, cancel)
+                    }),
+                    None => ToolRun::RefusedBeforeEntry { reason: "Colab execution is unavailable for this Turn.".into() },
+                },
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
                     self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
                 }
@@ -669,6 +752,30 @@ impl ProductionToolPort {
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_manage(ctx, &args, cancel)
                 }),
+                device_wait::NAME => {
+                    let Some(binding) = &self.device_wait else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason:"await_device requires the current owned conversation and its saved desktop capability".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| device_wait::execute(ctx, binding, &args, cancel))
+                }
+                "timer_manage" => {
+                    if !self.tool_schemas.contains_key("timer_manage") {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Timer management is unavailable for this Turn.".into(),
+                        };
+                    }
+                    self.run_storage_tool(call, |ctx| storage_tools::tool_timer_manage(ctx, &args, cancel))
+                }
+                tofu_contracts::timer_management::CREATE_NAME => {
+                    let Some(binding) = &self.timer_creation else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Timer creation is unavailable for this Turn.".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, &args, cancel))
+                }
                 "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_spawn_agents(ctx, &args, cancel)
                 }),
@@ -688,6 +795,14 @@ impl ProductionToolPort {
                     self.run_storage_tool(call, |ctx| {
                         storage_tools::tool_manage_agents(ctx, &normalized, cancel)
                     })
+                }
+                response_documents::NAME => {
+                    let Some(root) = &self.response_publication else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "No verified workspace for response file publication".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| response_documents::publish(root, ctx, &args, cancel))
                 }
                 "store_artifact" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_store_artifact(ctx, &args, cancel)

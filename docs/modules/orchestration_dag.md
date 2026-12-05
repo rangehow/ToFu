@@ -123,12 +123,47 @@ live progress and provider usage, drains a requested stop, and settles a
 request interrupted after entry without sending it again. PostgreSQL model
 role starts still return 501.
 
-The shared graph planner prepares an ordered chain of fresh, tool-free text
-roles with explicit models. It resolves typed text input references against
-the start seed and the already-settled prefix of the same graph. An out-of-order
-receipt or a reference to a future role cannot supply model input. Public role
-admission remains single-node until storage can publish a settled predecessor
-and its successor's queued checkpoint atomically.
+The storage operations catalog requires a receipt when the authenticated SQL
+transport marks the terminal role checkpoint with `_nativeRoleCheckpoint`.
+The sidecar still verifies the owner, lease and accepted checkpoint version
+before it publishes the checkpoint and replay event.
+
+The public durable task route also runs a linear chain of fresh, tool-free
+roles with explicit models on TofuDB and the writable SQLite Sidecar. Both the
+selected authority and the resident advertise the chain capability. The shared
+graph planner resolves text inputs from the start seed or committed predecessor
+outputs. All roles publish to the same Run and replay cursor. Each role retains
+its own worker lease, model entry, checkpoint, and usage.
+
+A worker handoff could lose the successor or repeat a paid request if graph
+completion and queue admission were separate writes. Both authorities advance
+the active role, retire the previous job, append its completion, and stage the
+next checkpoint and job in one transaction. The active role pointer also selects
+the job to stop in that transaction boundary. A replacement worker may pick up
+a successor that has yet to enter the model, or settle a role that had already
+entered as interrupted. PostgreSQL, shared-context roles, and other graph
+effects still require their own verified execution paths.
+
+On the same two authorities, durable text-role graphs can follow the first
+outgoing edge of a branch without a classifier. A branch with one outgoing
+edge needs no classifier call. The HTTP replay preserves the original graph
+and shows a `branch_pick` when execution reaches the branch. Picks between
+roles commit with the preceding role's completion and the successor's
+checkpoint. Recovery can therefore reuse the choice without starting the
+unselected path. A multi-exit classifier branch still needs the model-router
+execution path.
+
+The same durable task route accepts an explicitly allowed `todo_write` in a
+linear or first-edge role graph on TofuDB and SQLite. A role keeps its checklist
+in the existing production tool host for that Session. The Session publishes the tool
+intent before entry and records the returned tool result in the fenced task
+journal. Public graph replay includes the corresponding tool events. A
+successor model round reads that result through the ordinary tool transcript.
+For first-edge graphs, the branch choice and the selected successor's checkpoint
+commit under the same role handoff. The checklist grant comes from the selected
+path. If the worker exits after entry, its replacement settles the interrupted
+role from durable evidence without running the tool again. Other tools and
+classifier branches still require their own admission and recovery support.
 
 `OrchestrationApplicationServices` supplies late-bound ports for definitions, authoring, durable runs, starts, mutations, and human gates. HTTP/chat adapters only parse and project typed results; repositories, SQL, graphs, and outcome classification remain behind those ports. Registration creates the bounded `TaskRuntime`, container, and contract metadata; implementations load on the first authorized operation.
 
@@ -234,6 +269,14 @@ without a worker. Post-ready, the [continuity pass](../RUN_CONTINUITY.md)
 auto-resumes the boot's retired `auto`-policy runs.
 
 At worker/all-process startup, every non-terminal durable run is settled as `worker_lost` before clients reconnect. GoalRuns also receive an atomic typed `failed / worker_lost` transition event, so their semantic projection never falls back to a bare physical `error`. This is an explicit cross-owner Sidecar **maintenance** operation because all executor threads died with the previous process; ordinary run repositories and mutations remain bound to an explicit owner and tenant. [Flow recovery](../TASK_EXECUTION_MODES.md#durable-flow-restart-recovery) creates an owner-scoped successor from committed effect receipts. Startup recovery must never impersonate the personal owner or weaken request-time owner predicates.
+
+The native `POST /api/v4/orchestrations/tasks/{runId}/resume` can recover an interrupted deterministic control graph on TofuDB and a writable SQLite Sidecar that advertises control recovery. The owner request uses the original definition and input and verifies a complete opening journal with no inherited or entered effects. The selected store verifies the source status and event cursor, then commits the recovery claim and the terminal successor in one transaction. Concurrent calls and later retries return the same successor. The original run keeps its interruption status. Recovery returns a conflict for incomplete evidence, model or tool effects, and other paths that require a different recovery authority.
+
+Native durable task starts admit one human gate surrounded by linear deterministic controls. TofuDB and writable SQLite atomically create the paused Run and its opening journal, including the entered human effect and the `dg.*` request. The task detail and event routes can read that pause after restart. The approval and input routes verify the original owner, gate identity, unique entered human effect, and source cursor before atomically committing the decision receipt, `human_resolved`, and the terminal outcome for the same Run. The first accepted answer wins, and retries of that answer remain accepted after restart. Task detail, list, and event reads also settle overdue approval waits as cancelled with no recorded answer. The store checks the deadline and arbitrates races with replies using the same transaction. Input waits have no approval deadline. Graphs requiring a model, tool, or nested or branching continuation require a different executor.
+
+Older runtimes wrote the expiry event separately from the aborted state. When an overdue approval still has exactly that matching event at the end of its pause journal, reads preserve the event and the Run's existing final text while atomically recording the missing receipt and terminal state.
+
+Stop can also close a supported Run paused on an approval or an input. The owner stop records cancellation with no answer and preserves any final text already on the Run. A stop and a concurrent answer share the same event cursor fence. An approval that has already expired uses the deadline settlement, and a later stop reports that the Run is terminal.
 
 ## Invariants
 

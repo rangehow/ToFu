@@ -130,9 +130,21 @@ route helpers for request validation and v4 envelopes.
 
 ### Conversation sidebar search
 
-[`contracts/conversation_search_v2.json`](../../contracts/conversation_search_v2.json) owns `GET /api/v4/conversations/search?q=...&cursor=...`: bounded `items`, `nextCursor`, `coverage` (`ready`, `indexing`, `partial`) and non-sensitive `coverageReasons`. Hits contain match field/role/snippet, the matching live main-lane Turn (`matchTurnId`/`matchTurnOrdinal`, null for title/id hits and retained archive text) and standalone metadata, never transcripts. Owner filtering precedes matching and metadata loading; foreign/deleted hits are withheld.
+[`contracts/conversation_search_v2.json`](../../contracts/conversation_search_v2.json) owns `GET /api/v4/conversations/search?q=...&cursor=...`: bounded `items`, `nextCursor`, `coverage` (`ready`, `indexing`, `partial`) and non-sensitive `coverageReasons`. Hits contain match field/role/snippet, the matching live main-lane Turn (`matchTurnId`/`matchTurnOrdinal`, null for title/id hits and retained archive text) and standalone metadata, never transcripts. The Rust route uses the configured TofuDB or SQLite search projection. Owner filtering precedes matching and metadata loading, and foreign or deleted hits are withheld.
 Queries are bounded to 512 characters/32 terms and ordinary pages to 50 hits. Opaque cursors bind query/owner; empty pages with cursors are not exhausted searches. Storage failures remain errors, not empty successes. Timing logs contain length/count/elapsed time, never search text.
 `GET /api/v4/conversations/<conv_id>/diagnostic` is owner-scoped; [conversation diagnostics](CONVERSATION_DIAGNOSTICS.md) owns bounded reads, source fences, typed absence, upgrade errors and guards.
+
+### Artifact library and details
+
+`GET /api/v4/artifacts` lists the authenticated owner's artifacts. It accepts
+`conv` to select a conversation and applies the library `limit` after checking
+ownership. `GET /api/v4/artifacts/<id>` returns metadata for an artifact in an
+active conversation that belongs to the authenticated owner.
+
+SQLite stores the authenticated owner on new artifacts created by the
+conversation scanner. Older rows can be read when their source is an exact
+stored Turn of the same conversation and owner. Rows without that ownership
+evidence stay unavailable.
 
 ### Database path settings
 
@@ -584,6 +596,12 @@ Compaction archive inspection is owner-scoped; metadata stays cheap and the draw
 | Schedule a working-view compaction (protected conversation, or any conversation whose task is running) | `POST /api/v4/conversations/{id}/compact` | `{ok, scheduled:true, alreadyScheduled, requestId, requestedAt, protection, appliesAt}`; `protection` is `coordinator`, `project` or null (busy ordinary conversation); `appliesAt` is `next_model_call` (a running reply was woken) or `next_reply` |
 | Cancel a scheduled working-view compaction | `DELETE /api/v4/conversations/{id}/compact/scheduled/{requestId}` | `{ok, cancelled, applying}`; `cancelled` is false when that request is no longer pending |
 
+The native download uses the same owner-scoped archive read as inspection. The
+pre-compaction download includes saved messages even with
+`includeMessages=false`. The post-compaction download reads the saved
+post-compaction view and adds a `-post` filename suffix. Both views return an
+unwrapped UTF-8 JSON attachment. `HEAD` returns its filename and byte length.
+
 Manual compaction never rewrites a protected conversation: Coordinator contexts
 and other conversations in a project with a coordinator binding history keep
 their canonical source/report Turns, Attempts, binding and budget references.
@@ -911,8 +929,13 @@ It is bounded metadata, never the original binary or extracted evidence.
 | `POST /api/v4/videos/upload` | Multipart field `file`; reserves launch-profile analysis capacity (503 when full), validates the bounded upload, commits the original, and returns the canonical `attachment` plus legacy top-level status aliases. |
 | `GET /api/v4/media/attachments/<id>` | Returns canonical owner-resolved metadata as `{ok, attachment}` or 404. |
 | `GET /api/v4/media/attachments/<id>/source` | Streams the original with private/no-store, nosniff, conditional/Range behavior; `download=1` selects attachment disposition. |
-| `DELETE /api/v4/media/attachments/<id>` | Removes the attachment lifecycle or only its shared scope; `draft=1` is composer cleanup and returns 409 rather than deleting content already retained by a turn/library. |
+| `DELETE /api/v4/media/attachments/<id>` | Explicitly removes a draft or attachment-only document. Removing the attachment from a shared document preserves the library copy. `draft=1` cancels only an unretained composer draft. Returns 409 if a concurrent scope change makes the requested removal invalid or a composer draft has already been retained. |
 | `GET /api/v4/videos/<id>` | Compatibility status projection backed by durable attachment metadata after the transient worker registry expires or the process restarts. |
+
+The native composer document parser indexes plain text, CSV/TSV, RTF and Word
+DOCX main-story text, including text inside tables. DOCX reads its main XML
+member within the 8 MiB Office XML limit and streams the original package on
+source download.
 
 The authenticated owner is explicit at every repository call. IDs and all
 client-supplied attachment metadata are untrusted: turn creation resolves each
@@ -1142,6 +1165,15 @@ An identical command replays the durable acceptance. A stale revision, a
 changed answer or a mismatched question cannot wake the tool. The scoped
 form requires a running question.
 
+After a resident restart, an owner may answer an offered first-round
+free-text question by omitting `guidanceId` and supplying `humanResponse`.
+The retired Attempt must have a scoped checkpoint, exact pending question
+and confirmed usage for its only model round. The answer updates that
+original tool call and queues the successor in one storage transaction.
+The resident rechecks the evidence before replaying the original call and
+owner answer into the model context. It carries the source usage forward
+and preserves later Turns. Requests without that recovery evidence conflict.
+
 ### 2.16 Content-addressed Paper report start
 
 `POST /api/v4/paper/report/start` accepts either an ingest-minted
@@ -1227,6 +1259,17 @@ scope. It drops a settled row from the resident task registry and returns
 and the route returns `409 task_active`. An attempt still publishing its
 terminal state returns `409 task_settling`. Unknown and foreign tasks return
 `404`. The durable task result and event replay are retained.
+
+For an owned native conversation Attempt, the default `GET /api/v4/tasks/{id}`
+and `view=current` expose the committed partial Turn content while the Attempt
+is pending or running. The response reports `readSource: "durable"` and the
+same Attempt's retained event window. SQLite and TofuDB both verify the exact
+task-to-Attempt identity before returning the current Turn projection. The
+default `GET /api/v4/tasks/{id}/events` and `view=current` page through the
+same committed event window while the Attempt is pending or running. Use
+the response's `next_cursor` to continue reading as new events commit.
+`GET /api/v4/tasks/{id}/stream` tails the same task while it runs. Reconnect
+with `cursor` set to the next sequence after the last received SSE event ID.
 
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident
@@ -1478,20 +1521,39 @@ locations follow [the paper-build contract](../PAPER_BUILDS.md).
 
 ### 2.21 Published response files
 
-Existing-file publication uses the task-owned `publish_response_file` capability,
-not an arbitrary HTTP filesystem mount. Types, receipt fields and bounds are
+Ordinary attended chat can use `publish_response_file` for a complete UTF-8
+`.txt`, `.md` or `.markdown` file in its verified managed workspace. Rust binds
+publication to the accepted tenant, owner, conversation and task. It reads a
+regular file with one hard link through pinned descriptors, refuses changed files
+and symlinks, and returns a receipt containing the frozen filename, MIME, byte
+count and SHA-256. Types, receipt fields and bounds are
 owned by [`response_file_v1.schema.json`](../../contracts/response_file_v1.schema.json).
 Artifact metadata/lifecycle, raw/view/export and downloads recheck the live
 conversation owner for every source, including legacy artifacts. Missing, foreign
 or deleted conversations are unavailable. Private bytes are never browser-cached.
-`GET /api/artifacts/{id}/view` previews Markdown as well as HTML/SVG, sharing the PDF body's lazy renderer.
-Raw Markdown HTML stays escaped, missing rendering falls back to escaped source, and the existing view CSP remains authoritative.
-`GET /api/artifacts/{id}/download` is a raw attachment carve-out: verified original
-bytes, safe filename, `nosniff`, and `private, no-store`. HTML/SVG download defaults
-to inert text; `interactive=1` explicitly selects the original executable format
-and carries a warning. Binary-envelope artifacts have no raw/view/source exposure.
-Owned rich actions resolve through `/api/response-assets/artifacts/{id}` with the
-origin conversation; download reads decode the same snapshot, never its source path.
+`GET /api/artifacts/{id}/view` uses the shared Rust artifact document builder
+for owned inline Markdown, HTML and SVG. Markdown uses the escaped-source
+fallback when no rendered body is available. Default previews are private,
+sandboxed HTML with scripts blocked.
+The Rust `GET /api/artifacts/{id}/download` handler serves the original bytes of
+owned inline Markdown, HTML and SVG under a safe attachment filename with
+`nosniff` and `private, no-store`. HTML/SVG downloads use inert text by default.
+`interactive=1` selects the original executable media type and carries a warning.
+Binary-envelope artifacts have no raw/view/source exposure. The Rust inline
+`GET /api/artifacts/{id}/raw` route serves stored Markdown, HTML and SVG as
+inert text after checking the current conversation owner.
+`GET /api/artifacts/{id}/export?format=pdf` checks the same owner and accepts
+only PDF. The Rust browser owner renders an A4 PDF with 14 mm margins in a
+disposable Chromium print process. JavaScript and resource requests outside the
+document are blocked. The attachment uses `private, no-store` and `nosniff`.
+If the isolated renderer is unavailable, the route returns `503 pdf_render_failed`.
+The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
+`conversationId` to match the stored origin for an owned inline artifact. A
+metadata request returns `{artifactId}`. Adding `download=1` rechecks the origin
+and serves the stored bytes with the inline attachment policy.
+The same download endpoints accept persisted Markdown and plain-text response
+files in the selected owner storage. They verify the publication's owner,
+filename, media type, byte count and SHA-256 before serving the snapshot.
 No dependency fetching, directory hosting, storage migration or second lifecycle
 is introduced. Preview/code-consent presentation follows [the render contract](../RENDER_CONTRACT.md#native-rich-responses-and-published-assets).
 
@@ -1823,21 +1885,21 @@ other source-decoder policies are separate from this transport boundary.
 
 ## Owned response resource projections
 
-`GET /api/response-surfaces/providers` and `/resources` require the shared auth
-boundary and exactly one context: `runId`, or `conversationId` plus `turnId`.
-Context comes from the mounted task, not rich JSON. No owner/path override or
-duplicate query parameter is accepted. Resources additionally require `provider`
-and optionally a registered `connection` and exact `queue`. Responses are private,
-no-store raw JSON; resource snapshots reuse the rich-response schema definitions.
-The source owner is `routes/response_assets.py`, calling `lib/response_surfaces/__init__.py`.
+`GET /api/response-surfaces/providers` and `/resources` authenticate through
+the shared front door. Both accept `conversationId` and `turnId`, then resolve
+the exact current Attempt and live conversation in the selected owner storage.
+Owner, path and duplicate query parameters are rejected. Resources also
+require `provider` and accept `connection` and `queue`. A queue requires a
+connection. Responses are private, no-store raw JSON.
 
-Providers return `{providers:[{id,connection?,requiresQueue?}]}`. Resources return
-`{version:1,provider,snapshot}` with server read time and provider quantities.
-Unknown capacity stays null; missing pending is not zero. Missing ownership returns
-404, malformed input 400 and provider failure 503 without private transport detail.
-Authenticated ownership is rechecked after external reads. No endpoint submits,
-reserves, cancels or reallocates compute. Existing Turn commands remain the sole
-form-answer write path; read-only resource data grants no write authority.
+The Rust front host returns `{providers:[]}` when the owner has no enabled MCP
+connections or recorded live bridge activity. Configured connections need a
+live resource-catalog binding before the host can confirm their capabilities.
+Discovery without that binding and resource reads return
+`503 resource_unavailable`. Malformed input returns 400 and missing or foreign
+context returns 404. Live resource snapshots use the rich-response schema and
+require another ownership check after the provider read. These routes are
+read-only. Existing Turn commands own form submission.
 
 ### Execution dependency and boot availability
 

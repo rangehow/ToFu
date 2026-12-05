@@ -604,6 +604,19 @@ impl ApiStoragePort for Wave5MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_owned();
+                if payload.contains_key(tofu_contracts::desktop_pairing::DETACH) {
+                    let id = payload[tofu_contracts::desktop_pairing::DETACH]["credential_id"]
+                        .as_str()
+                        .unwrap();
+                    let mut credentials = self.credentials.lock().unwrap();
+                    let revoked = credentials.get(id).is_some_and(|row| {
+                        row["owner_user_id"] == owner && row["scopes"] == json!(["agents:bridge"])
+                    });
+                    if revoked {
+                        credentials.remove(id);
+                    }
+                    return Ok(json!({"revoked":revoked,"revoked_credentials":if revoked { vec![id] } else { vec![] }}));
+                }
                 let val = payload.get("value").cloned().unwrap_or(Value::Null);
                 let expected = payload
                     .get("expected_version")
@@ -3072,4 +3085,51 @@ async fn wave5_projects_browse_mkdir_and_coordination_full_surface() {
 
     // Zero additional upstream hits across ALL coordination reads & writes!
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
+}
+
+#[tokio::test]
+async fn project_assignment_history_keeps_legacy_cursors_and_exact_views() {
+    use tofu_project::dispatch_repo_core::repo_command_identity;
+
+    let store = Wave5MockStore::new();
+    let project = "/legacy-dispatch";
+    let namespace = "project.dispatch.v1";
+    let key = format!("1:{}", sha256_hex(project.as_bytes()));
+    let id = repo_command_identity(namespace, &key, "saved-grant").unwrap();
+    let rows: Vec<_> = (1..=33).map(|seq| {
+        let assignment = if seq == 1 { id.clone() } else { format!("assignment-{seq}") };
+        json!({
+            "id":assignment,"execution":null,"review":null,
+            "grant":{"owner":1,"tenant":null,"revision":1,"revoked":false},
+            "request":{"projectPath":project,"recipientId":"recipient","coordinatorId":"lead",
+                "brief":"Review the proposal","budget":{"maxTokens":32}}
+        })
+    }).collect();
+    store.seed_record(namespace, &key, json!({
+        "format":"tofu.project-dispatch-cutover/v2","original":{"assignments":rows},
+    }), 5);
+    let (server, _, _) = start_wave5_server(store).await;
+    let root = "/api/v4/project/coordination/assignments?path=%2Flegacy-dispatch";
+    let latest = send(server.addr, "GET", root, &[AUTH1]).await;
+    assert_eq!(latest.status, 200, "{}", latest.text());
+    let latest = latest.json();
+    let visible = latest["data"]["assignments"].as_array().unwrap();
+    assert_eq!(visible.len(), 32);
+    assert_eq!(visible[0]["assignmentId"], "assignment-33");
+    assert!(visible[0]["request"]["budget"].is_null());
+    let older = latest["data"]["olderCursor"].as_str().unwrap();
+    let page = send(server.addr, "GET", &format!("{root}&cursor={older}"), &[AUTH1]).await;
+    assert_eq!(page.status, 200, "{}", page.text());
+    let page = page.json();
+    assert_eq!(page["data"]["assignments"].as_array().unwrap().len(), 1);
+    assert_eq!(page["data"]["assignments"][0]["assignmentId"], id);
+    let newer = page["data"]["newerCursor"].as_str().unwrap();
+    let page = send(server.addr, "GET", &format!("{root}&cursor={newer}"), &[AUTH1]).await;
+    assert_eq!(page.json()["data"]["assignments"], latest["data"]["assignments"]);
+    let lookup = send(server.addr, "GET", &format!("{root}&commandId=saved-grant"), &[AUTH1]).await;
+    assert_eq!(lookup.status, 200, "{}", lookup.text());
+    assert_eq!(lookup.json()["data"]["assignments"][0]["request"]["budget"]["maxTokens"], 32);
+    let foreign = send(server.addr, "GET", &format!("{root}&cursor={older}"), &[AUTH2]).await;
+    assert_eq!(foreign.status, 400, "{}", foreign.text());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

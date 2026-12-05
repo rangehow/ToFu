@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use tofu_sql_authority::{
     backend::{Backend, Config},
+    error::StorageError,
     server::Server,
 };
 
@@ -23,8 +24,11 @@ pub(super) struct Sidecar {
 
 impl Sidecar {
     pub(super) fn start(directory: &Path) -> Self {
-        let backend =
-            Arc::new(Backend::start(Config::for_data_dir(directory.join("sql"))).unwrap());
+        Self::start_with_config(Config::for_data_dir(directory.join("sql")))
+    }
+
+    pub(super) fn start_with_config(config: Config) -> Self {
+        let backend = Arc::new(Backend::start(config).unwrap());
         let server = Server::new(backend.clone(), TOKEN.to_owned(), false);
         let listener = Server::bind().unwrap();
         let server_port = listener.local_addr().unwrap().port();
@@ -89,7 +93,43 @@ impl Sidecar {
         }
     }
 
+    pub(super) fn query_fixture(&self, operation: &str, payload: Value) -> Value {
+        let handler = tofu_sql_authority::ops::registry()[operation].handler;
+        self.backend
+            .query(
+                |session| handler(session, payload.as_object().unwrap()),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .unwrap()
+    }
+
+    pub(super) fn execute_fixture_sql(&self, statement: &str) {
+        self.backend
+            .command(
+                "test.setup",
+                "",
+                None,
+                &|session| {
+                    session.execute(statement, &[])?;
+                    Ok(Value::Null)
+                },
+                Instant::now() + Duration::from_secs(10),
+                false,
+                None,
+            )
+            .unwrap();
+    }
+
     pub(super) fn seed(&self, operation: &str, payload: Value, command: &str) -> Value {
+        self.try_seed(operation, payload, command).unwrap()
+    }
+
+    pub(super) fn try_seed(
+        &self,
+        operation: &str,
+        payload: Value,
+        command: &str,
+    ) -> Result<Value, StorageError> {
         let spec = &tofu_sql_authority::ops::registry()[operation];
         self.backend
             .command(
@@ -101,7 +141,6 @@ impl Sidecar {
                 spec.receipt_required,
                 spec.transaction_timeout_s,
             )
-            .unwrap()
     }
 }
 

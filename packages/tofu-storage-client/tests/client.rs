@@ -4,7 +4,7 @@
 mod fake_daemon;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fake_daemon::{Action, FakeDaemon};
@@ -275,6 +275,25 @@ impl StorageObserver for Recorder {
 }
 
 #[test]
+fn refuses_to_commit_a_response_file_that_requires_credential_redaction() {
+    let daemon = FakeDaemon::start(|_, _| Action::Ok(json!({})));
+    let storage = client(&daemon);
+    storage.set_write_redactor(Arc::new(KnownCredentialRedactor::build([(
+        "GITHUB_TOKEN",
+        Some("ghp_0123456789abcdef"),
+    )])));
+    let refused = storage.command(
+        "artifact.create",
+        Some(&object(json!({"source":"response_file","content":"Token ghp_0123456789abcdef"}))),
+        Some("must-not-issue"),
+        None,
+    ).unwrap_err();
+    assert_eq!(refused.code, "database_forbidden");
+    assert!(refused.request_not_dispatched);
+    assert!(daemon.seen().is_empty());
+}
+
+#[test]
 fn commands_redact_known_credentials_and_publish_committed_notices() {
     let contract = tofu_storage_client::contract::contract();
     let envelope = json!({
@@ -336,6 +355,46 @@ fn health_falls_back_to_a_semantic_round_trip_on_old_daemons() {
         (health["ready"].clone(), health["walDurability"].clone()),
         (json!(true), json!("strict"))
     );
+}
+
+#[test]
+fn health_replaces_a_socket_closed_after_the_previous_reply() {
+    let (closed, observed_close) = mpsc::channel();
+    let daemon = FakeDaemon::start(move |_, call| {
+        let value = json!({"ready":true,"ownerScopedOrchestrationFirstEdgeChecklist":1});
+        if call == 1 {
+            Action::AnswerAndClose(value, closed.clone())
+        } else {
+            Action::Ok(value)
+        }
+    });
+    let storage = client(&daemon);
+    assert_eq!(storage.health(None)["ready"], true);
+    observed_close.recv_timeout(Duration::from_secs(2)).unwrap();
+    let next = storage.health(None);
+    assert_eq!(next["ready"], true, "{next}");
+    assert_eq!(next["ownerScopedOrchestrationFirstEdgeChecklist"], 1);
+    let exchanges = daemon.seen();
+    assert_eq!(exchanges.len(), 2);
+    assert_ne!(exchanges[0].connection, exchanges[1].connection);
+}
+
+#[test]
+fn health_does_not_replay_a_dispatched_rpc_after_the_peer_closes() {
+    let daemon = FakeDaemon::start(|_, call| {
+        if call == 1 {
+            Action::Close
+        } else {
+            Action::Ok(json!({"ready":true}))
+        }
+    });
+    let storage = client(&daemon);
+    let interrupted = storage.health(None);
+    assert_eq!(interrupted["ready"], false);
+    assert_eq!(interrupted["probe_error"], "database_unavailable");
+    assert_eq!(daemon.seen().len(), 1);
+    assert_eq!(storage.health(None)["ready"], true);
+    assert_eq!(daemon.seen().len(), 2);
 }
 
 #[test]

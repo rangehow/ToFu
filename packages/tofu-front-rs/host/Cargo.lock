@@ -177,8 +177,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link",
 ]
 
@@ -414,10 +416,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
+name = "fdeflate"
+version = "0.3.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1e6853b52649d4ac5c0bd02320cddc5ba956bdb407c4b75a2c6b75bf51500f8c"
+dependencies = [
+ "simd-adler32",
+]
+
+[[package]]
 name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -432,7 +453,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "626d4928326b646e70f65ed36fc7cf9f206bdb68a0019ee7c6b4709da4e084c4"
 dependencies = [
  "crc32fast",
- "miniz_oxide",
+ "miniz_oxide 0.9.1",
  "zlib-rs",
 ]
 
@@ -953,6 +974,16 @@ dependencies = [
 
 [[package]]
 name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+ "simd-adler32",
+]
+
+[[package]]
+name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b63fbc4a50860e98e7b2aa7804ded1db5cbc3aff9193adaff57a6931bf7c4b4c"
@@ -1034,6 +1065,19 @@ name = "pkg-config"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
+
+[[package]]
+name = "png"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
+dependencies = [
+ "bitflags",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "polyval"
@@ -1447,6 +1491,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
+ "xattr",
+]
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1634,6 +1689,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-desktop"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tofu-runtime-ops",
+]
+
+[[package]]
 name = "tofu-front-host"
 version = "0.1.0"
 dependencies = [
@@ -1646,6 +1709,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "ring",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
@@ -1658,13 +1722,19 @@ dependencies = [
  "tofu-conversation-sync",
  "tofu-core-lib",
  "tofu-core-utils",
+ "tofu-desktop",
  "tofu-front-push",
  "tofu-knowledge-studio",
  "tofu-licensing",
+ "tofu-llm",
+ "tofu-model-routing",
+ "tofu-oauth",
  "tofu-orchestration",
+ "tofu-paper",
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",
+ "tofu-scheduler",
  "tofu-server-platform",
  "tofu-storage-client",
  "tofu-tasks-handlers",
@@ -1728,6 +1798,48 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-llm"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "tofu-model-routing"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "ipnet",
+ "percent-encoding",
+ "regex",
+ "serde_json",
+ "sha2",
+ "url",
+]
+
+[[package]]
+name = "tofu-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "tofu-orchestration"
 version = "0.1.0"
 dependencies = [
@@ -1737,6 +1849,22 @@ dependencies = [
  "sha2",
  "tofu-swarm",
  "tofu-tasks-core",
+]
+
+[[package]]
+name = "tofu-paper"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "unicode-general-category",
+ "unicode-normalization",
+ "url",
 ]
 
 [[package]]
@@ -1777,11 +1905,46 @@ name = "tofu-resource-fabric"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "tofu-runtime-ops"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "crc32fast",
+ "flate2",
+ "hex",
+ "indexmap",
+ "percent-encoding",
+ "png",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tofu-contracts",
+ "url",
+ "walkdir",
+]
+
+[[package]]
+name = "tofu-scheduler"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "chrono-tz",
+ "regex",
+ "serde_json",
+ "sha2",
+ "tofu-contracts",
 ]
 
 [[package]]
@@ -2023,6 +2186,12 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
+
+[[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
 
 [[package]]
 name = "unicode-ident"
@@ -2385,6 +2554,16 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
+
+[[package]]
+name = "xattr"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
+dependencies = [
+ "libc",
+ "rustix",
+]
 
 [[package]]
 name = "yoke"

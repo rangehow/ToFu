@@ -191,22 +191,55 @@ model request is bounded and honest about partial coverage:
   limits, and supported formats; accepts `page`, `page_size`, `query`,
   `category`, and `sort`
 - `GET /api/v4/knowledge/activity` — index-backed lightweight enrichment counts
-  for polling; it does not rescan or return the document catalogue
+  for polling on TofuDB and SQLite. Counts cover the current owner's library
+  and shared assets without returning the document catalogue.
 - `POST /api/v4/knowledge/settings` — independently control model retrieval and
-  consent-gated visual enrichment
+  consent-gated visual enrichment. The `enabled` retrieval setting is persisted
+  by the current user's TofuDB or SQLite authority.
 - `POST /api/v4/knowledge/documents` — upload and index one batch
-- `POST /api/v4/knowledge/search` — authenticated retrieval preview
-- `GET /api/v4/knowledge/assets/:id` — authenticated original or thumbnail image
+- `POST /api/v4/knowledge/search` — authenticated lexical retrieval preview
+  from the selected TofuDB or SQLite index. Results include the owner's library
+  and shared documents.
+- `GET /api/v4/knowledge/assets/:id` — authenticated original image. Browser
+  preview URLs with `?thumbnail=1` serve the original at its stored dimensions.
+  Both URL forms resolve the authenticated owner's asset record in TofuDB or
+  SQLite and open the stored file without following symbolic links.
 - `GET /api/v4/knowledge/documents/:id/content` — bounded parsed chunks; accepts
   `offset` and `limit`
 - `POST /api/v4/knowledge/documents/:id/reindex` — rerun the current parser
-- `DELETE /api/v4/knowledge/documents/:id` — remove index and stored source
+- `DELETE /api/v4/knowledge/documents/:id` — remove a library-only document or
+  remove the library membership of a shared document
 
 All endpoints require the normal API authentication policy.
 
 Upload, reindex, and delete return bounded metadata projections only; parsed
 body text is always read back through the bounded content endpoint. Composer
 attachment previews fetch it on demand instead of holding client-side copies.
+
+Native batch upload accepts the multipart fields `file` and `files` within
+the existing 32 MiB request limit. The response includes a metadata-only
+success or error for each file and the current library view. Repeated
+source bytes reuse the owner's existing index and original. Uploading an
+existing draft publishes it in the library. A previously submitted
+attachment becomes shared so its conversation keeps access. The original
+can be downloaded through the returned owner-scoped `sourceUrl`.
+
+A document used in an ordinary Turn becomes shared in the submission
+transaction if it already belongs to the library. Removing a shared document
+from the library preserves its source, index and Turn references. Deleting a
+library-only document checks its scope and the owner's persisted human Turn
+projections inside the deletion transaction. If an older Turn still references
+a document recorded as library-only, removal changes its scope to attachment
+and preserves the index and original. A library document with no such
+reference is deleted with its stored files. Drafts and attachment-only
+documents have no library membership to delete.
+
+Native reindex reopens the original within the selected user's source
+directory and checks the saved byte length and SHA-256 before parsing. The
+text, CSV, TSV, RTF and DOCX parsers rebuild the chunks and search terms locally.
+The storage transaction replaces the index only if the document has the
+same revision, source, and scope. A missing or changed original, an
+unsupported format, or a conflicting update preserves the existing index.
 
 ## Verification
 

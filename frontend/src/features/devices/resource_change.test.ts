@@ -67,3 +67,128 @@ it('checks whether Colab can reuse a runtime and requires a click to submit paid
     close();
   }
 });
+
+it('hands a settled Colab allocation to the ordinary chat composer', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'applied',
+    base_revision: 0, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'prepare_colab' } },
+    colab: {
+      spec: { variant: 'VARIANT_CPU', accelerator: 'NONE', shape: 'SHAPE_STANDARD' },
+      runtime: 'runtimes/assigned', outcome: 'reused',
+    },
+  };
+  const openChat = vi.fn();
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft) };
+  const close = openResourceChange({ client } as unknown as DevicesStore, draft.id, vi.fn(), openChat);
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('runtimes/assigned'));
+    const action = Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.resources.openInChat'))!;
+    action.click();
+    expect(openChat).toHaveBeenCalledWith(draft.id);
+  } finally {
+    close();
+  }
+});
+
+it('reviews the workspace destination and displays the verified move receipt', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'move_workspace', workspace_id: 'project', target_resource_id: 'backup-root' } },
+  };
+  const confirm = vi.fn().mockResolvedValue({
+    ...draft, state: 'applied', revision: 5,
+    workspace_migration: {
+      workspace_id: 'project', alias: 'files', source_resource: 'home-root', target_resource: 'backup-root',
+      version: { sha256: 'a'.repeat(64), bytes: 5, files: 1 },
+    },
+  });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('backup-root'));
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('home-root'));
+    expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
+    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});
+
+it('shows the exact service readiness URL before approving the endpoint switch', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'move_service', service_id: 'metrics',
+      endpoint: 'https://new.example.test/v1', health_endpoint: 'https://new.example.test/ready',
+    } },
+  };
+  const confirm = vi.fn().mockResolvedValue({
+    ...draft, state: 'applied', revision: 5,
+    service_endpoint: {
+      service_id: 'metrics', source: 'https://old.example.test/v1', target: 'https://new.example.test/v1',
+      readiness_endpoint: 'https://new.example.test/ready',
+    },
+  });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://new.example.test/ready'));
+    expect(document.body.textContent).toContain('https://new.example.test/v1');
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://old.example.test/v1'));
+    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});
+
+it('prepares the exact model connection review before confirming the switch', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 0, revision: null, can_confirm: true,
+    preview: { intent: {
+      operation: 'move_model_endpoint', deployment_id: 'deployment', target_connection_id: 'new',
+    } },
+  };
+  const prepared: ResourceChange = {
+    ...draft, state: 'model_endpoint_reviewed', base_revision: 4,
+    model_endpoint: {
+      deployment: 'deployment', offering: 'offering', wire_model: 'model-wire',
+      before: { id: 'old', target: { endpoint: 'https://old.example.test/v1', readiness: 'https://old.example.test/v1/models' } },
+      after: { id: 'new', target: { endpoint: 'https://new.example.test/v1', readiness: 'https://new.example.test/v1/models' } },
+    },
+  };
+  const prepare = vi.fn().mockResolvedValue(prepared);
+  const confirm = vi.fn().mockResolvedValue({ ...prepared, state: 'applied', revision: 5 });
+  const refresh = vi.fn().mockResolvedValue(undefined);
+  const client = {
+    resourceChange: vi.fn().mockResolvedValue(draft), prepareResourceChange: prepare, confirmResourceChange: confirm,
+  };
+  const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('https://new.example.test/v1/models'));
+    expect(document.body.textContent).toContain('model-wire');
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(draft.id);
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.applied')));
+    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(refresh).toHaveBeenCalledOnce();
+  } finally {
+    close();
+  }
+});

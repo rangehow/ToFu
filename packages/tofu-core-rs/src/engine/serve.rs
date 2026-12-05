@@ -94,6 +94,9 @@ const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_una
 
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
+mod research_review;
+mod research_harvest;
+mod research_survey_map;
 #[path = "serve/project_consultation.rs"]
 mod project_consultation;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
@@ -1387,6 +1390,9 @@ struct ServeContext {
     owner_user_id: u64,
     data_root: PathBuf,
     provider_base_url: Option<String>,
+    research_harvest_available: bool,
+    device_wait_available: bool,
+    device_wait_selector_available: bool,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
@@ -1506,6 +1512,7 @@ fn is_attended_checkpoint_recovery(attempt: &Value, config: &Map<String, Value>)
     let marker = match attempt["operation"].as_str() {
         Some("continue") => "_attendedCheckpointContinue",
         Some("checkpoint_resume") => "_attendedCheckpointRewind",
+        Some("answer_guidance") => "_attendedLateGuidance",
         _ => return false,
     };
     config.get(marker) == Some(&Value::Bool(true))
@@ -1552,6 +1559,17 @@ fn attended_checkpoint_usage(events: &[Value]) -> Option<TurnUsageTotals> {
     (pending.is_none() && usage.rounds > 0).then_some(usage)
 }
 
+fn attended_recovery_usage(checkpoint: &AdoptedRecoveryView) -> Option<TurnUsageTotals> {
+    let Some(guidance) = &checkpoint.guidance else {
+        return attended_checkpoint_usage(&checkpoint.source_events);
+    };
+    let event = &guidance.paid_usage;
+    let mut usage = TurnUsageTotals::default();
+    usage.record_round(1, event["model"].as_str()?, "R1", &event["usage"]);
+    usage.estimated_cost_usd = event["usage"]["estimated_cost_usd"].as_f64()?;
+    Some(usage)
+}
+
 fn load_owned_reference(
     client: &StorageV2Client,
     owner: u64,
@@ -1573,6 +1591,53 @@ fn load_owned_reference(
     }
 }
 
+fn load_owned_document(
+    client: &StorageV2Client,
+    owner_user_id: u64,
+    id: &str,
+    digest: &str,
+) -> Result<Option<String>, String> {
+    use tofu_contracts::document_attachments::document_projection;
+
+    let invalid = || "Could not read a consistent owned document attachment".to_owned();
+    let mut offset = 0;
+    let mut revision = None;
+    let mut text = String::new();
+    loop {
+        // A single page row stays within the existing knowledge response
+        // limit even for the largest validated chunk.
+        let payload = json!({"user_id":owner_user_id,"document_id":id,"offset":offset,"limit":1});
+        let page = client.query("knowledge.document.content", payload.as_object(), None, None)
+            .map_err(|_| invalid())?;
+        let document = &page["document"];
+        if document["scope"] == "draft" || document["sha256"] != digest
+            || document_projection(id, document).is_none()
+        {
+            return Ok(None);
+        }
+        let total = document["chunk_count"].as_u64().ok_or_else(invalid)?;
+        let updated = document["updated_at"].as_f64().ok_or_else(invalid)?;
+        let proof = (updated, total);
+        if *revision.get_or_insert(proof) != proof {
+            return Err(invalid());
+        }
+        let chunk = &page["chunks"][0];
+        if chunk["ordinal"].as_u64() != Some(offset) || offset >= total {
+            return Err(invalid());
+        }
+        if offset == 0 {
+            let name = document["name"].as_str().ok_or_else(invalid)?;
+            text = format!("Attached document: {name:?}\n");
+        }
+        text.push_str("\n");
+        text.push_str(chunk["content"].as_str().ok_or_else(invalid)?);
+        offset += 1;
+        if offset == total {
+            return Ok(Some(text));
+        }
+    }
+}
+
 fn load_initial_messages(
     client: &StorageV2Client,
     owner_user_id: u64,
@@ -1588,6 +1653,7 @@ fn load_initial_messages(
     let mut chain = Vec::new();
     let mut visited = HashSet::new();
     let mut references = HashMap::new();
+    let mut documents = HashMap::new();
     let load_references = config.get("_loadOwnedConversationReferences") == Some(&Value::Bool(true));
     let mut cursor = turn
         .get("parentTurnId")
@@ -1640,6 +1706,31 @@ fn load_initial_messages(
                     }
                 }
                 formatted = format_conversation_references(&selected, &formatted);
+            }
+            if let Some(attachments) = projection.get("attachments").and_then(Value::as_array) {
+                use std::collections::hash_map::Entry;
+                use tofu_contracts::document_attachments::retained_document_digest;
+                for entry in attachments.iter().filter(|entry| entry["kind"] == "document") {
+                    let Some(digest) = retained_document_digest(entry) else {
+                        continue;
+                    };
+                    let id = entry["attachmentId"].as_str().ok_or("Invalid document attachment")?;
+                    let document = match documents.entry((id.to_owned(), digest.to_owned())) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => entry.insert(
+                            load_owned_document(client, owner_user_id, id, digest)?),
+                    };
+                    if !formatted.is_empty() {
+                        formatted.push_str("\n\n");
+                    }
+                    match document {
+                        Some(text) => formatted.push_str(text),
+                        None if submitted_parent.as_deref() == Some(parent_id.as_str()) => {
+                            return Err("A submitted document attachment is no longer available".into());
+                        }
+                        None => formatted.push_str("A previously attached document is no longer available."),
+                    }
+                }
             }
         }
         if !formatted.is_empty() {
@@ -2071,6 +2162,15 @@ fn recover_crashed_running_attempt(
         return;
     }
 
+    // The settled owner may have selected a required human answer. A resident
+    // takeover cannot synthesize the owner action or reissue its model call.
+    if !read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+        .is_ok_and(|turn| turn["settlement"]["resumeOptions"].as_array().is_some_and(|options| {
+            options.iter().any(|option| option["operation"] == "continue")
+        }))
+    {
+        return;
+    }
     let successor_cmd = format!("restart-resume:{attempt_id}");
     let successor_cfg = sanitize_successor_config(&config_map);
     let created = match create_successor_attempt(
@@ -2130,8 +2230,24 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if job["taskKind"] == orchestration_text_role::KIND {
+    if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
+    {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
+        return;
+    }
+    if job["taskKind"] == tofu_contracts::research_discovery_birth::HARVEST_JOB {
+        research_harvest::execute(ctx, &job, task_id, &claim);
+        return;
+    }
+    if matches!(
+        job["taskKind"].as_str(),
+        Some(tofu_contracts::research_survey_map::JOB_KIND | tofu_contracts::research_survey_map::MAP_BATCH_JOB | tofu_contracts::research_survey_map::REDUCE_JOB | tofu_contracts::research_survey_map::REDUCE_GROUP_JOB | tofu_contracts::research_survey_map::SYNTHESIS_JOB | tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB)
+    ) {
+        research_survey_map::execute(ctx, &job, task_id, &claim);
+        return;
+    }
+    if job["taskKind"] == tofu_contracts::research_review_dispatch::JOB_KIND {
+        research_review::execute(ctx, &job, task_id, &claim);
         return;
     }
     let payload = match job.get("payload").and_then(Value::as_object) {
@@ -2457,7 +2573,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                     "The source Attempt has a tool call without a confirmed result.");
                 return;
             }
-            Some(Ok(checkpoint)) => match attended_checkpoint_usage(&checkpoint.source_events) {
+            Some(Ok(checkpoint)) => match attended_recovery_usage(checkpoint) {
                 Some(usage) => usage,
                 None => {
                     settle_checkpoint_refusal(ctx, &identity, &claim, "checkpoint_usage_unconfirmed",
@@ -2482,7 +2598,14 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     let mut client_tools = HashMap::new();
     let conversation_input_allowed = ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        let builtins = super::tools::builtin_tool_schemas().into_keys().collect();
+        let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
+        builtins.insert("produce_research".to_owned());
+        builtins.insert(super::tools::device_wait::NAME.to_owned());
+        builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
+        builtins.insert(super::tools::response_documents::NAME.to_owned());
+        builtins.extend(ProductionToolPort::resource_specs().into_iter()
+            .chain([ProductionToolPort::resource_execute_spec()])
+            .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
         match super::client_tool_handoff::ClientTool::prepare(specs, &builtins) {
             Ok(tools) if tools.is_empty() || conversation_input_allowed => client_tools = tools,
             Ok(_) => {
@@ -2498,6 +2621,77 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    let timer_management_allowed = consultation.is_none()
+        && !attended_checkpoint
+        && !conversation_id.is_empty()
+        && ProductionToolPort::permits_timer_management(Some(&attempt_config));
+    let timer_creation_allowed = timer_management_allowed
+        && tofu_contracts::timer_management::permits_literal_creation(&Value::Object(attempt_config.clone()))
+        && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+            .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        ProductionToolPort::project_timer_management(specs, timer_management_allowed);
+    } else if timer_management_allowed {
+        attempt_config.insert(
+            "tools".into(),
+            json!([tofu_contracts::timer_management::specification()]),
+        );
+    }
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        use tofu_contracts::timer_management::{create_specification, CREATE_NAME};
+        specs.retain(|spec| spec["function"]["name"] != CREATE_NAME);
+        if timer_creation_allowed {
+            specs.push(create_specification());
+        }
+    }
+
+    let device_wait_allowed = ctx.device_wait_available
+        && !attended_checkpoint
+        && consultation.is_none()
+        && super::tools::device_wait::enabled(&ctx.client, ctx.owner_user_id, conversation_id, &attempt_config)
+        && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+            .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != super::tools::device_wait::NAME);
+        if device_wait_allowed {
+            specs.push(super::tools::device_wait::specification().clone());
+        }
+    } else if device_wait_allowed {
+        attempt_config.insert("tools".into(), json!([super::tools::device_wait::specification()]));
+    }
+
+    let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
+    let response_publication = resource_tools_allowed
+        .then(|| super::tools::response_documents::PublicationRoot::verify(
+            &ctx.data_root,
+            ctx.owner_user_id,
+            conversation_id,
+            &ctx.client,
+            &attempt_config,
+            attempt["createdAt"].as_u64(),
+        ))
+        .flatten();
+    if response_publication.is_some() {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.push(super::tools::response_documents::specification());
+        }
+    }
+    let colab_config = ctx.data_root.join("config");
+    let colab_host = (resource_tools_allowed
+        && ProductionToolPort::permits_resource_execution(&attempt_config)
+        && colab_config.join("colab-oauth.json").is_file())
+        .then(|| ctx.mcp_client.clone()).flatten();
+    if resource_tools_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.retain(|tool| tool["function"]["name"] != "produce_research");
+            if ctx.research_harvest_available {
+                specs.push(super::tools::research_discovery::specification());
+            }
+            ProductionToolPort::advertise_resources(specs, colab_host.is_some());
+        }
+    }
     let web_search_enabled =
         consultation.is_none() && super::tools::web::search_enabled(&attempt_config);
     if !web_search_enabled {
@@ -2603,14 +2797,15 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         turn_web_cfg.allow_private_ips = allow_private;
     }
 
-    let workspace_dir = attempt_config
+let workspace_dir = response_publication.as_ref().map(|publication| publication.path.clone())
+    .unwrap_or_else(|| attempt_config
         .get("workspace")
         .or_else(|| attempt_config.get("workingDir"))
         .or_else(|| attempt_config.get("working_dir"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.data_root.clone());
+        .unwrap_or_else(|| ctx.data_root.clone()));
 
     let mut tools = ProductionToolPort::new(
         workspace_dir,
@@ -2623,6 +2818,32 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if device_wait_allowed {
+        tools = tools.with_device_wait(super::tools::device_wait::Binding {
+            allow_selector: ctx.device_wait_selector_available,
+            attempt:attempt_id.to_owned(),turn:turn_id.to_owned(),worker_claim:claim.to_json(),
+        });
+    }
+    if timer_management_allowed {
+        tools = tools.with_timer_management(Some(&attempt_config));
+    }
+    if timer_creation_allowed {
+        tools = tools.with_timer_creation(super::tools::timer_create::Binding {
+            attempt: attempt_id.to_owned(), turn: turn_id.to_owned(), worker_claim: claim.to_json(),
+        });
+    }
+    if resource_tools_allowed {
+        tools = tools.with_resource_tools();
+        if ctx.research_harvest_available {
+            tools = tools.with_research_discovery(&model);
+        }
+        if let Some(host) = colab_host {
+            tools = tools.with_resource_execution(colab_config, host, Some(&attempt_config));
+        }
+    }
+    if let Some(publication) = response_publication {
+        tools = tools.with_response_publication(publication);
+    }
     tools.client_tools = client_tools;
     tools.browser = browser;
     if conversation_input_allowed && !conversation_id.is_empty() {
@@ -2732,7 +2953,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         match adopted {
             Err(err) => Err(err),
                 Ok(adopted) => {
-                    let initial_rounds: Vec<Value> = adopted
+                    let mut initial_rounds: Vec<Value> = adopted
                         .settled_tools
                         .iter()
                         .map(|t| {
@@ -2744,6 +2965,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
                             })
                         })
                         .collect();
+                    initial_rounds.extend(adopted.guidance.into_iter().map(|guidance| guidance.round));
                     let projection = Arc::new(LiveProjection::new(
                         adopted.projection_revision,
                         1,
@@ -3184,14 +3406,40 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None => ResidentControlHandler::new(Arc::clone(&registry)),
     };
     handler.bind_storage_client(Arc::clone(&authority.client));
-    let can_execute_roles = authority.backend == StorageBackend::TofuDb
-        || (authority.backend == StorageBackend::Sqlite
-            && authority.client.health(None)["ownerScopedOrchestrationRoleExecution"] == 1);
-    let kinds: &[_] = if can_execute_roles {
-        &[CONVERSATION_ATTEMPT_KIND, orchestration_text_role::KIND]
+    let storage_health = if matches!(authority.backend, StorageBackend::TofuDb | StorageBackend::Sqlite) {
+        authority.client.health(None)
     } else {
-        &[CONVERSATION_ATTEMPT_KIND]
+        Value::Null
     };
+    let can_execute_roles = authority.backend == StorageBackend::TofuDb
+        || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
+    let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
+    let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    let research_harvest_available = authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1;
+    if research_harvest_available {
+        kinds.push(tofu_contracts::research_review_dispatch::JOB_KIND);
+        kinds.push(tofu_contracts::research_discovery_birth::HARVEST_JOB);
+        kinds.push(tofu_contracts::research_survey_map::JOB_KIND);
+        kinds.push(tofu_contracts::research_survey_map::MAP_BATCH_JOB);
+        kinds.push(tofu_contracts::research_survey_map::REDUCE_JOB);
+        kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
+        kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
+        kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
+    }
+    if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
+    if can_execute_chains {
+        kinds.push(orchestration_text_role::CHAIN_KIND);
+        if storage_health["ownerScopedOrchestrationFirstEdgeBranch"] == 1 {
+            kinds.push(orchestration_text_role::FIRST_EDGE_KIND);
+        }
+        if storage_health["ownerScopedOrchestrationChecklistRole"] == 1 {
+            kinds.push(orchestration_text_role::CHECKLIST_KIND);
+        }
+        if storage_health["ownerScopedOrchestrationFirstEdgeChecklist"] == 1 {
+            kinds.push(orchestration_text_role::FIRST_EDGE_CHECKLIST_KIND);
+        }
+    }
+    let kinds = kinds.as_slice();
     handler.bind_durable_job_kinds(kinds);
     let browser = tofu_browser::bridge::BrowserBridge::new(config.data_root.join("config"));
     handler.bind_browser(Arc::clone(&browser));
@@ -3414,6 +3662,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         owner_user_id: authority.owner_user_id,
         data_root: config.data_root.clone(),
         provider_base_url: config.provider_base_url.clone(),
+        research_harvest_available,
+        device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
+        device_wait_selector_available: storage_health["ownerScopedDesktopDeviceWaitSelector"] == 1,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
         human_gates: Arc::clone(&handler.human_gates),

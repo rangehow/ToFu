@@ -4,6 +4,36 @@ use serde_json::{json, Value};
 
 use crate::rpc::RpcEngine;
 
+#[test]
+fn pending_count_is_scoped_to_the_current_agent_bindings() {
+    use crate::state::{DesktopEngine, NewCommand};
+
+    let engine = DesktopEngine::default();
+    for (id, owner, agent) in [
+        ("current", "owner-tenant", Some("binding")),
+        ("retired", "owner-tenant", Some("old-binding")),
+        ("foreign", "other-owner-tenant", Some("binding")),
+        ("unclaimed", "owner-tenant", None),
+    ] {
+        engine.enqueue_command(NewCommand {
+            cmd_type: "desktop_read_file".into(),
+            params: json!({}),
+            target_agent_id: agent.map(str::to_owned),
+            user_id: owner.into(),
+            cmd_id: id.into(),
+            ttl: None,
+            stream_limits: None,
+            fire_and_forget: false,
+            now: 1.0,
+        }).unwrap();
+    }
+    let bindings = ["binding".to_owned()].into_iter().collect();
+    assert_eq!(engine.pending_commands_count(), 4);
+    assert_eq!(engine.pending_commands_for_agents("owner-tenant", &bindings), 1);
+    engine.retire_command("current");
+    assert_eq!(engine.pending_commands_for_agents("owner-tenant", &bindings), 0);
+}
+
 fn engine() -> RpcEngine {
     RpcEngine::new()
 }
@@ -889,7 +919,7 @@ fn credential_revocation_removes_devices_and_settles_claimed_commands() {
     call(
         &mut engine,
         "desktop.agent.register",
-        json!({"agent_id": "agent-A", "meta": {"name": "mac"}, "user_id": "1", "key_id": "key-1", "now": 100.0}),
+        json!({"agent_id": "agent-A", "meta": {"agent_id":"node-A","name": "mac"}, "user_id": "1", "key_id": "key-1", "now": 100.0}),
     );
     call(
         &mut engine,
@@ -910,6 +940,7 @@ fn credential_revocation_removes_devices_and_settles_claimed_commands() {
         json!({"key_id": "key-1", "user_id": "1"}),
     );
     assert_eq!(plan["removed_agents"], json!(["agent-A"]));
+    assert_eq!(plan["wire_agent_ids"], json!(["node-A"]));
     assert_eq!(plan["settled"][0]["id"], json!("cmd-1"));
     assert_eq!(
         call(

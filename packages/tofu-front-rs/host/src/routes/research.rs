@@ -3,9 +3,9 @@
 //! workspace,action_terminal,action_observations,model_accounting,action_discovery}.py`):
 //! - `GET` / `HEAD` `/api/v4/research/lookup`
 //! - `GET` / `HEAD` `/api/v4/research/list`
-//! - `GET` / `HEAD` `/api/v4/research/workspace` (absent/empty fast-path; populated/paged falls through)
-//! - `GET` / `HEAD` `/api/v4/research/records` (terminal `done`/`degraded` fast-path; active/recoverable falls through)
-//! - `GET` / `HEAD` `/api/v4/research/records/{task_id}` (missing or terminal fast-path)
+//! - `GET` / `HEAD` `/api/v4/research/workspace` (owned workspace and committed observation pages)
+//! - `GET` / `HEAD` `/api/v4/research/records` (compact owner index and terminal records)
+//! - `GET` / `HEAD` `/api/v4/research/records/{task_id}` (owned detail and pending Survey evidence)
 //! - `GET` / `HEAD` `/api/v4/research/actions/unfinished` (empty/all-settled fast-path)
 //! - `GET` / `HEAD` `/api/v4/research/actions/{task_id}/terminal`
 //! - `GET` / `HEAD` `/api/v4/research/actions/{task_id}/observations`
@@ -28,6 +28,8 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+
+pub(super) mod workspace_read;
 
 const DIRECTION_NS: &str = "tofu-research-direction:v1:";
 const PART_CHARS: usize = 30_000;
@@ -500,128 +502,6 @@ async fn load_frozen_basis(
     Ok(Some(basis.clone()))
 }
 
-fn empty_workspace_response(direction: &str, lang: &str) -> Value {
-    let dir_trimmed: String = direction.trim().chars().take(2000).collect();
-    let norm_lang = if lang == "zh" { "zh" } else { "en" };
-    let decision = json!({
-        "next_actions": [{
-            "cost": "Unknown; estimate compute, data, time and tool costs before confirmation.",
-            "decision_rule": "Owner must freeze a falsifier before execution.",
-            "design": "Replicate the frozen comparison on independent held-out data; separate scope effects from the competing explanation.",
-            "expected_information": "Distinguish reproducible effects from uncertainty or protocol-specific failure.",
-            "expected_value": "Bound the claims that can be reported, including a negative result.",
-            "hypothesis_ids": [],
-            "id": "resolve-current-evidence",
-            "priority": 1,
-            "requires_confirmation": true,
-        }],
-        "reason": "No decisive current evidence; repair missing evidence or resolve uncertainty before claiming support.",
-        "run_ids": [],
-        "scope": "Unspecified tested population",
-        "status": "inconclusive",
-    });
-    let manuscript_audit = json!({
-        "checks": [
-            {"id": "baseline_fairness", "ok": false},
-            {"id": "uncertainty", "ok": false},
-            {"id": "seeds", "ok": false},
-            {"id": "validation_split", "ok": false},
-            {"id": "claim_traceability", "ok": false},
-        ],
-        "passed": false,
-        "verification_basis": "reported_observation_consistency/v1",
-    });
-    let readiness = json!({
-        "decision": decision,
-        "gates": [
-            {"id": "protocol", "ok": false},
-            {"id": "run_evidence", "ok": false},
-            {"id": "claims", "ok": false},
-            {"id": "manuscript", "ok": false},
-            {"id": "compile", "ok": false},
-            {"id": "baseline_fairness", "ok": false},
-            {"id": "uncertainty", "ok": false},
-            {"id": "seeds", "ok": false},
-            {"id": "validation_split", "ok": false},
-            {"id": "claim_traceability", "ok": false},
-        ],
-        "manuscript_audit": manuscript_audit,
-        "published_current": false,
-        "ready": false,
-        "source_digest": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-    });
-    let workspace = json!({
-        "capability_bindings": [],
-        "claims": [],
-        "compilation": {
-            "build": null,
-            "compiled_at": 0,
-            "detail": "",
-            "engine": "",
-            "mode": "unconfigured",
-            "source_digest": "",
-            "status": "not_run",
-        },
-        "contract_version": "tofu.research-program/v1",
-        "decision": decision,
-        "direction": dir_trimmed,
-        "figures": [],
-        "hypothesis": "",
-        "lang": norm_lang,
-        "manuscript": {
-            "abstract": "",
-            "conclusion": "",
-            "ethics": "",
-            "experiments": "",
-            "introduction": "",
-            "keywords": "",
-            "limitations": "",
-            "method": "",
-            "related_work": "",
-            "results": "",
-            "scientific_dependency_digest": "",
-            "title": "",
-            "venue": "",
-        },
-        "manuscript_audit": manuscript_audit,
-        "protocol": {
-            "baseline": "",
-            "dataset": "",
-            "environment": "",
-            "evaluation_protocol": "",
-            "exploratory_plan": "",
-            "falsifier": "",
-            "matched_budget": "",
-            "primary_metric": "",
-            "random_seeds": [],
-            "resources": "",
-            "stop_conditions": [],
-            "validation_plan": "",
-        },
-        "publication": {
-            "detail": "",
-            "project_ref": "",
-            "project_url": "",
-            "provider": "",
-            "published_at": 0,
-            "source_digest": "",
-            "status": "not_started",
-        },
-        "revision": 0,
-        "runs": [],
-        "selected_idea_id": "",
-        "selected_idea_source_task_id": "",
-        "source_files": [],
-        "stage": "selection",
-        "tables": [],
-        "updated_at": 0,
-    });
-    json!({
-        "workspace": workspace,
-        "readiness": readiness,
-    })
-}
-
 fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
     let obj = raw.as_object()?;
     let status = obj.get("status").and_then(Value::as_str)?;
@@ -636,6 +516,11 @@ fn project_terminal_record_if_clean(raw: &Value) -> Option<Value> {
         out.remove("request");
         out.insert("resumable".to_owned(), Value::Bool(false));
         return Some(Value::Object(out.clone()));
+    }
+    if obj.get("native_discovery") == Some(&Value::Bool(true))
+        && matches!(status, "pending" | "running" | "interrupted" | "error")
+    {
+        return Some(tofu_contracts::research_discovery_birth::index(raw));
     }
     if !matches!(status, "done" | "degraded") {
         return None;
@@ -791,6 +676,9 @@ pub(crate) async fn handle(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".to_owned());
+            if lang.chars().count() > 32 || lang.contains(':') {
+                return Some(v4_bad_request(method, "Invalid Research language", path, request_id));
+            }
 
             let mut out = Map::new();
             out.insert("found".to_owned(), Value::Bool(false));
@@ -819,8 +707,9 @@ pub(crate) async fn handle(
                         rows = list;
                         break;
                     }
-                    Ok(_) => {}
-                    Err(_) => break,
+                    Ok(Value::Array(_)) => {}
+                    Ok(_) => return Some(v4_internal_error(method, "internal_error", path, request_id)),
+                    Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
                 }
             }
 
@@ -982,7 +871,8 @@ pub(crate) async fn handle(
             payload.insert("limit".to_owned(), Value::from(limit));
             let items = match routes.query("research.directions.list", payload).await {
                 Ok(Value::Array(list)) => list,
-                _ => Vec::new(),
+                Ok(_) => return Some(v4_internal_error(method, "internal_error", path, request_id)),
+                Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
             };
             let total = items.len();
             Some(v4_conditional_read_response(
@@ -1008,49 +898,31 @@ pub(crate) async fn handle(
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "en".to_owned());
-            if let Some(raw_cursor) = query_param(query, "history_cursor") {
-                if !raw_cursor.is_ascii()
-                    || raw_cursor.is_empty()
-                    || !raw_cursor.bytes().all(|b| b.is_ascii_digit())
-                    || raw_cursor.len() > 20
-                {
-                    return Some(v4_bad_request(
-                        method,
-                        "Invalid research history cursor",
-                        path,
-                        request_id,
-                    ));
+            let cursor = match query_param(query, "history_cursor") {
+                None => None,
+                Some(raw) => {
+                    let parsed = (!raw.is_empty() && raw.len() <= 20 && raw.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| raw.parse::<u64>().ok())
+                        .flatten();
+                    let Some(cursor) = parsed else {
+                        return Some(v4_bad_request(method, "Invalid research history cursor", path, request_id));
+                    };
+                    Some(cursor)
                 }
-                // Paged history falls through to Python's `ResearchHistoryRepository`.
-                return None;
-            }
-            let norm_lang = if lang == "zh" { "zh" } else { "en" };
-            let candidates = direction_read_candidates(&direction);
-            for (phash, _) in candidates {
-                let mut payload = Map::new();
-                payload.insert("user_id".to_owned(), Value::from(owner_id));
-                payload.insert("paper_hash".to_owned(), Value::String(phash));
-                payload.insert("lang".to_owned(), Value::String(norm_lang.to_owned()));
-                match routes.query("research.workspace.get", payload).await {
-                    Ok(row) if row.is_object() => {
-                        // Populated workspaces fall through to Python for full normalization & readiness.
-                        return None;
-                    }
-                    Ok(_) => {}
-                    Err(_) => {
-                        return Some(v4_internal_error(
-                            method,
-                            "internal_error",
-                            path,
-                            request_id,
-                        ));
-                    }
+            };
+            let response = workspace_read::snapshot(routes, owner_id, &direction, &lang, cursor).await;
+            Some(match response {
+                Ok(view) => v4_conditional_read_response(method, headers, &view, request_id),
+                Err(workspace_read::Error::BadCursor) => {
+                    v4_bad_request(method, "Research history cursor is not a committed page boundary", path, request_id)
                 }
-            }
-            let empty = empty_workspace_response(&direction, &lang);
-            Some(v4_conditional_read_response(
-                method, headers, &empty, request_id,
-            ))
+                Err(workspace_read::Error::InvalidWorkspace) => {
+                    v4_internal_error(method, "internal_error", path, request_id)
+                }
+                Err(workspace_read::Error::Storage(error)) => {
+                    v4_storage_problem(method, &error, path, request_id, false)
+                }
+            })
         }
         ResearchRoute::ManuscriptSourceZip => {
             let direction = query_param(query, "direction")
@@ -1224,7 +1096,19 @@ pub(crate) async fn handle(
                 ));
             }
             let val = row.get("value")?;
-            let projected = project_terminal_record_if_clean(val)?;
+            let mut projected = project_terminal_record_if_clean(val)?;
+            if row["version"].as_u64().is_some_and(|version| version > 0)
+                && super::research_ext::survey_resume_ready(routes, owner_id, &task_id, val).await
+            {
+                projected["resumable"] = Value::Bool(true);
+            }
+            if let Some((candidate, mapped_papers)) =
+                tofu_contracts::research_survey_map::retained_synthesis_candidate(&task_id, val)
+            {
+                if let Some(detail) = tofu_research::research::survey::pending_evidence_detail(&candidate, &mapped_papers) {
+                    projected["survey_evidence"] = detail;
+                }
+            }
             Some(v4_conditional_read_response(
                 method,
                 headers,

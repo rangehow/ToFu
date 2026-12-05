@@ -176,6 +176,36 @@ Read `GET /api/v4/research/workspace?direction=...&history_cursor=0`, then use
 workspace revision and page hash; run IDs are scoped to that page. Cursors must
 match reachable page boundaries, so orphan or foreign-owner pages are excluded.
 
+The Research direction lookup and list read the existing owner-scoped survey
+and idea artifacts on SQLite and TofuDB. Empty lookup means the selected
+authority found no artifacts for that owner, direction and language. Storage
+errors surface through the route instead of appearing as an empty workspace.
+
+The Rust workspace read returns the acknowledged revision and normalized
+readiness on SQLite and TofuDB. It verifies the observation head and scoped
+receipt-page heads before returning them. A live receipt-progress pointer
+resolves through the same run scope. The read verifies its checkpoint digest,
+its published receipt boundary, and both source and job index roots.
+
+The Rust owner draft save accepts stage, hypothesis, protocol, manuscript
+text and a portable LaTeX source tree through the same workspace revision
+CAS. When supplied, the source array replaces the entire prior tree. An empty
+array clears it and omission retains it. The Paper source owner validates
+paths before commit, and the server calculates digests and timestamps for
+changed files. Stale requests return `research_workspace_stale` and leave the
+committed revision untouched. Selection, stored observations, capability
+bindings and compilation/publication artifacts keep their existing
+workflows.
+
+The Rust manuscript scaffold uses the same owner and revision CAS for draft
+workspaces, including drafts with an existing source tree. It validates the
+portable LaTeX tree through the Paper source owner, adds missing template files,
+and preserves every existing source record. Clients can download those exact
+committed bytes from the manuscript source ZIP route. Workspaces with stored
+observations, selection, bindings, or publication artifacts still require their
+workflow. SQLite and TofuDB tests check competing revisions, protected fields,
+and the ZIP against the saved tree.
+
 Alternatives: raising the document ceiling was rejected because it couples
 history to model context and resident memory; scanning all history on each save
 was rejected because cost grows with lifetime. Selecting only the working window
@@ -1060,6 +1090,153 @@ transaction that finalizes an unbudgeted discovery record, its list summary,
 and any new publication artifacts. A binding committed after the HTTP
 eligibility read causes the finalization transaction to refuse all changes.
 
+The native record resume endpoint can also finish a budgeted run whose first
+producer exited after harvest, survey, ideation and evaluation were
+checkpointed. The selected authority verifies the original owner and budget,
+proves the producer exited, and matches every settled physical attempt to the
+checkpointed cumulative token count before committing both artifacts, the run
+and its list entry. It preserves the original budget and model journal.
+Earlier model stages and transferred legacy producers still require the full
+discovery runner.
+
+The Rust initial-review phase can reconstruct a missing evaluation from a
+verified harvest, survey and ideation prefix. Its plan binds accepted model,
+judge count, budget digest, and the prior attempt ordinal to the original
+rubric input. It selects an unentered review slot, waits on a pending receipt,
+and carries settled responses and usage into the original evaluate checkpoint
+when no unresolved issues remain. A split result adds the historical
+tiebreaker. Legacy journals lack the judge slot, returned rubric and frozen
+judge count, so recovery preserves confirmed prior work without guessing
+which model call to repeat.
+
+The selected storage authority can now reserve and settle an initial-review
+attempt in one transaction per transition. Admission requires the retained
+evaluation plan, the original ideation completion receipt, writer death, and
+a complete journal matching the checkpointed tokens. Both TofuDB and SQLite
+write the versioned run and immutable physical intent together. A later
+command cannot reserve an already-entered slot, even when the owner lost its
+acknowledgement. A sender must create a fresh command identity and nonce for
+each new admission attempt. The matching attempt can settle once with exact provider
+usage and the original response, including a malformed rubric or an actual
+charge above the reservation. Later reservations use the actual cumulative
+charge. Admission checks the original absolute deadline after confirming the
+journal in the writer transaction. Charges for previously admitted calls can
+still settle after that deadline. Pending intents and unidentified old calls
+remain held.
+
+The public record resume endpoint also publishes an issue-free evaluation
+whose required review responses have all been settled. It reconstructs the
+exact rubric requests, checks each retained response and derives the evaluation
+checkpoint. The publication transaction rechecks the old producer, original
+checkpoints, review state and both producer segments of the physical journal,
+then writes the results, artifacts and list entry together. Paid responses
+remain retained when their rubric is malformed or the evaluation needs revision.
+Both storage selections serve the published index through the default Research
+records list. SQLite scopes the prefix and any cursor to the configured owner.
+
+The same owner-scoped paper library reads on SQLite serve the browser shelf,
+reader and bounded Survey input batches. The batch projection returns
+up to the requested number of text characters and records the original parsed
+length.
+The reader omits the retired Babel translation cache.
+
+The resident `produce_research` tool can start a discovery run from three or
+more explicit arXiv seeds already parsed in the caller's paper library. Birth
+atomically writes the run, index, original model budget and harvest job. It
+pins the selected conversation model, the original two-judge policy, and the
+parsed-text digest of each saved source. Retrying the same tool operation
+returns its original job. The worker checks the pinned sources again before
+committing the harvest checkpoint. The same transaction verifies the job's
+current lease and rejects a stale or cancelled worker. A changed or missing
+source leaves a failed harvest without a model charge. The cached harvest records zero Research
+model tokens and stops at Survey. The fixture pins three source witnesses in
+841 JSON bytes and adds their single digest to the harvest artifact.
+
+Resuming a native cached-harvest record can queue the first Survey map batch.
+The resident worker matches the full parsed-text hashes before extracting
+grounded spans with the existing Paper planner. The selected authority checks
+the frozen source list, budget binding, current worker claim and empty physical
+journal when it records the model intent. The worker sends one metered Chat
+Completions request for that intent. The raw response, admitted summary and
+provider token receipt commit together. A repeated resume holds an unconfirmed
+intent without replay. When the retained metered map covers
+every frozen source and already fits the hierarchy, another resume may enqueue
+a single synthesis call. The same authority matches the two map journal rows,
+reserves against the original budget after the settled map charge, and commits
+the synthesis response with its own physical usage receipt. This adds one
+retained response and two physical journal rows per run. In the local fixture
+the map reports 178 tokens and synthesis reports 94. A synthesis with
+unconfirmed usage retains its intent and cannot be replayed. The candidate
+survey and gap map retain original paper IDs, method rows and counterevidence.
+After a partial map, resume can queue the next batch in the frozen planner
+order. The worker rechecks original source hashes, and the authority requires
+contiguous unused source IDs and all prior intent and settlement rows before
+reserving the next physical ordinal against the same budget. Each batch adds
+one retained response and two physical journal rows. A fixture with 26 papers
+charges 178 tokens for the first 25 and 94 tokens for the remaining paper.
+A lost usage receipt leaves its intent pending and prevents advancing to the
+next batch. When all map batches are acknowledged and the ordered summaries
+exceed the existing hierarchy bound, resume can dispatch the first reduce
+group. The resident uses the Rust hierarchy planner, retains the original
+paper IDs deterministically, and settles the response with the original
+producer and budget. A fixture covering 151 papers settles seven maps for
+1,246 tokens before the first reduce group of four summaries adds 94 tokens.
+Each group adds one retained response and two physical journal rows. A resume
+advances to the next planned group only after the previous group has a usable
+settled response with the exact paper coverage. In the fixture, the remaining
+three summaries cover the final 51 papers and add another 94 tokens, bringing
+the shared ledger to 1,434. A missing receipt holds its group without replay.
+Completing this level covers all mapped paper IDs. Fully covered multi-map
+runs can then queue synthesis when the checked summaries fit the existing
+planner. Runs whose original map summaries fit go directly to synthesis.
+Synthesis checks each reduced group against its original planner boundary and
+retains the method rows admitted by every map. The worker reserves a new
+physical ordinal after the confirmed prefix and commits the pending-evidence
+synthesis candidate and its actual usage together. The two-group fixture
+starts synthesis after 1,434 tokens and reports another 94. The direct
+two-map fixture goes from 272 to 366 without a reduction charge. New synthesis
+may cite the first mapped set of evidence cards when the existing prompt bound
+permits the complete set. The resident matches the original map evidence digest
+and verifies Unicode character ranges, quotes, source version, paper identity
+and the snapshot hash before supplying those cards. It retains each matching
+explicit gap and card reference with a gap digest and the original source span.
+The fixture retains one bound span from five supplied references.
+Historical synthesis without references remains pending. Claim entailment and
+novelty require independent assessment, and Survey stays open. Evidence binding
+runs within the existing synthesis call and journal entry. Additional reduction
+levels and semantic assessment remain open. The owned Research record detail
+returns survey_evidence with semantic_assessment_pending status once synthesis
+settles. It shows selected gap text, the matching gap digest and whitelisted
+source spans. Native Survey detail also offers a read-only resumable hint.
+It uses the same phase selection and live capability as the resume command
+and reads the exact scoped job before offering a new admission. An existing
+job, an entered call awaiting usage, or a completed synthesis awaiting
+semantic assessment leaves the hint false. The listing stays compact. A failed probe of the verified
+live Survey worker returns HTTP 503 with research_survey_runtime_unavailable
+before admission. A resident with confirmed absent support may still return
+the last durable receipt.
+
+A Research record resume for a verified frozen plan can enqueue the missing
+initial reviews on the selected authority's resident worker. Admission
+returns HTTP 202 and repeated requests observe the same active job. The worker
+routes through the owner's configured OpenAI Chat Completions connection,
+requests explicit stream usage and sends each new judge request once. Only
+provider-reported input, output and matching total counts settle the request.
+The worker publishes issue-free results after the last required review.
+Unconfirmed usage stays attached to its intent, and a later resume returns a
+conflict once the worker has stopped. This path requires three acknowledged
+stages and an evaluation plan bound to their actual model ledger. Survey and
+ideation are still needed to reach that stage from a new cached harvest.
+
+The transition adds at most three retained review response and usage pairs to
+the run, plus the existing two physical journal records per entered slot. In
+the authority fixture the encoded review state is 775 bytes after the first
+settlement, excluding storage overhead. A reservation of 20 tokens preserves a 25-token actual
+charge, bringing the previous 20-token balance to 45. A later reservation
+against the original 100-token budget refuses 56 tokens. A transaction fault
+between the SQLite journal and run writes rolls back the intent as well.
+
+
 `model_attempt_journal` retains immutable producer-tagged intent and terminal
 records with per-attempt and cumulative tokens. Failed observations fence later
 sends while allowing cleanup of the original unsent lease. Unknown usage, gaps
@@ -1096,13 +1273,25 @@ execution limits remain disabled pending complete pipeline accounting and the
 automatic discovery-to-experiment budget handoff; these tests prove lifecycle
 behavior, not scientific quality or superior system performance.
 
-Protocol drafting validates the explicit owner before material access and sends
-the same owner to model dispatch. Problem: owned research material previously
-entered a call that omitted provider-route ownership. Decision: bind both
-accesses to the request principal. Alternative rejected: default-user routing
-for background or auxiliary research work. Verify
-`test_research_draft_protocol.py`; protocol drafts remain proposals, not measured
-results or authority to launch experiments.
+The native protocol draft route reads one completed or degraded exact
+Research record for the authenticated owner. It checks direction and language
+and requires a unique accepted idea before loading the configured model. The
+caller supplies the original `source_task_id` and may select a model. When
+omitted, the configured conversation default is resolved through the same
+owner and wallet admission. The proposal response retains the original source identity, and the versioned workspace
+route remains the authority for saving it.
+
+Paid proposals reuse the direct request wallet hold and invoice. A stable
+attempt identity binds the owner, tenant, wallet, source revision, exact
+messages and model. An explicit `Idempotency-Key` identifies one attempt
+and cannot be reused with different inputs. The owner-scoped receipt retains the response
+before settlement so replay can return it without rerunning the provider.
+Missing usage leaves the original hold unresolved. This avoids unmetered
+fallback and rebilling an ambiguous call. Tests use a local metered Chat
+fixture on SQLite and TofuDB. In that fixture one observed proposal receipt
+is 1,244 JSON bytes and the incomplete receipt is 673 bytes, excluding existing
+wallet ledger entries. Replaying the attempt reuses the same receipt. The
+legacy directional-source lookup is still pending.
 
 Research creation accepts optional model-only `execution_limits`: validate before claiming a task, then confirm its immutable policy after source persistence and before spawn. Deduplication requires an identical existing policy; it cannot retrofit or replace a running account. Problem: external policy binding raced dispatch. Decision: bind inside creation; rejected: post-spawn attachment. Policy failure finishes the unstarted carrier. This adds no resident worker/cache. Terminal snapshots and their compact index retain server-derived `execution_limit_reason` (1–80 characters) so archive reads preserve why authorization stopped after registry loss. Problem: the typed reason was memory-only; rejected: inferring it by parsing error text. Verify record-ACK, worker-budget and binding tests.
 

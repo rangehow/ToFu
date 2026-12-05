@@ -42,6 +42,23 @@ use tofu_storage_client::{
     StorageV2Client,
 };
 
+#[path = "support/colab_execution.rs"]
+mod colab_execution_tests;
+
+#[path = "support/desktop_replacement_revoke.rs"]
+mod desktop_replacement_revoke_tests;
+
+#[path = "support/desktop_device_waits.rs"]
+mod desktop_device_wait_tests;
+
+#[path = "support/timer_creation.rs"]
+mod timer_creation_tests;
+#[path = "support/scheduled_agent_history.rs"]
+mod scheduled_agent_history;
+
+#[path = "support/current_task_read.rs"]
+mod current_task_read_tests;
+
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
 const TENANT_ID: u64 = 1;
@@ -511,21 +528,27 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         root.join("engine.stderr"),
     );
 
-    for (conversation, input_marker, expected_status, expected_tokens) in [
-        ("summary-accepted", "COMPLETE-SOURCE", "completed", 330),
-        ("summary-declined", "INCOMPLETE-SOURCE", "failed", 241),
-    ] {
-        let (turn_id, _, _) = enqueue_turn(
+    // The ordinary resident adds its own tool schemas. Leave enough space
+    // for those schemas while the long message still requires compaction.
+    let cases = [
+        ("summary-schema-floor", "SCHEMA-FLOOR", 1800, "failed", 0, 0),
+        ("summary-accepted", "COMPLETE-SOURCE", 8000, "completed", 330, 2),
+        ("summary-declined", "INCOMPLETE-SOURCE", 8000, "failed", 241, 1),
+    ];
+    for (conversation, input_marker, window, expected_status, expected_tokens, expected_requests) in
+        cases
+    {
+        let (turn_id, _, task_id) = enqueue_turn(
             &client,
             conversation,
             "Latest question.",
             json!({
                 "model": "gpt-4.1",
-                "contextWindow": 1800,
+                "contextWindow": window,
                 "maxTokens": 200,
                 "messages": [
                     {"role": "system", "content": "Task system prompt."},
-                    {"role": "user", "content": format!("{input_marker}: {}", "history ".repeat(1400))},
+                    {"role": "user", "content": format!("{input_marker}: {}", "history ".repeat(3000))},
                     {"role": "assistant", "content": "Previous answer."},
                     {"role": "user", "content": "Latest question."}
                 ]
@@ -538,8 +561,21 @@ fn resident_records_provider_summary_usage_before_reply_or_compaction_failure() 
         });
         assert_eq!(turn["status"], expected_status, "{turn}");
         assert_eq!(turn["settlement"]["usage"]["totalTokens"], expected_tokens);
-        let expected_requests = if expected_status == "completed" { 2 } else { 1 };
         assert_eq!(turn["projection"]["usage"]["rounds"], expected_requests);
+        if expected_requests == 0 {
+            assert_eq!(turn["settlement"]["finishReason"], "context_limit");
+            let events = read_all_task_events(&client, &task_id).unwrap();
+            assert!(
+                events.iter().any(|record| {
+                    let event = &record["event"];
+                    event["type"] == "done"
+                        && event["error"]["detail"]
+                            .as_str()
+                            .is_some_and(|detail| detail.starts_with("ToolSchemaFloor"))
+                }),
+                "{events:?}"
+            );
+        }
 
         let archives = list_compaction_archives(&client, OWNER_ID, conversation).unwrap();
         let rows = archives
@@ -2695,6 +2731,77 @@ fn split_resident_stdin_reaches_the_command_and_model() {
 
 
 #[test]
+fn resident_advertises_timer_management_only_for_enabled_owner_turns() {
+    let root = unique_test_dir("timer-manage-tool");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    let client = db.client();
+    let storage_cfg = root.join("storage.json");
+    db.write_storage_config(&storage_cfg);
+    let data_root = root.join("data");
+    fs::create_dir_all(&data_root).unwrap();
+
+    let timer = json!({"timer_id":"managed-timer","user_id":OWNER_ID});
+    let mut creation = timer.clone();
+    creation["conv_id"] = json!("timer-manage");
+    creation["check_instruction"] = json!("Inspect the fixture");
+    creation["continuation_message"] = json!("Report timer readiness");
+    creation["created_at"] = json!("2026-12-04T09:00:00Z");
+    creation["updated_at"] = creation["created_at"].clone();
+    client.command("timer.create", creation.as_object(), Some("managed-timer"), None).unwrap();
+
+    let advertised = Arc::new(Mutex::new(Vec::new()));
+    let reported = Arc::clone(&advertised);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let body = read_http_post_json(&mut socket);
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n"
+        ).unwrap();
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let payload = if last["role"] == "tool" {
+            sse_text("Timer test completed.") + &sse_finish("stop")
+        } else {
+            let advertised_count = body["tools"].as_array().into_iter().flatten()
+                .filter(|tool| tool["function"]["name"] == "timer_manage")
+                .count();
+            reported.lock().unwrap().push(advertised_count);
+            sse_tool_call("timer-cancel", "timer_manage", r#"{"action":"cancel","timer_id":"managed-timer"}"#)
+                + &sse_finish("tool_calls")
+        };
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+        socket.flush().unwrap();
+    });
+    let child = ResidentChild::spawn(
+        &storage_cfg, &data_root, &root.join("control.json"), &provider.base_url(),
+        "worker-timer-management", root.join("engine.stderr"),
+    );
+
+    for (suffix, enabled, expected) in [("disabled", false, "active"), ("enabled", true, "cancelled")] {
+        let mut config = json!({"model":"gpt-4.1", "schedulerEnabled":enabled});
+        if !enabled {
+            config["tools"] = json!([tofu_contracts::timer_management::specification()]);
+        }
+        let (turn, _, _) = enqueue_turn(
+            &client, "timer-manage", "Check the timer management tool.", config, suffix,
+        );
+        wait_until("timer management Turn settlement", || {
+            let row = read_turn_record(&client, OWNER_ID, "timer-manage", &turn).ok()?;
+            (row["status"] == "completed").then_some(row)
+        });
+        let row = client.query("timer.get", timer.as_object(), None, None).unwrap();
+        assert_eq!(row["status"], expected);
+        let counts = std::mem::take(&mut *advertised.lock().unwrap());
+        assert!(!counts.is_empty(), "No provider calls for {suffix}");
+        assert!(counts.iter().all(|count| *count == usize::from(enabled)), "{suffix}: {counts:?}");
+    }
+    child.terminate_and_expect_clean_exit();
+    drop(provider);
+    let _ = db.shutdown();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     let root = unique_test_dir("timer-delivery");
     let db = IsolatedTofuDb::open_or_init(root.join("db"));
@@ -2720,6 +2827,13 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
             "delivery": {"now": now, "config": {"model": "gpt-4.1", "planMode": plan}}
         }))
     };
+    let checked = |request: &str| {
+        command("timer.update", request, json!({
+            "timer_id":"waiting","user_id":OWNER_ID,
+            "delivery":{"now":now,"config":{"model":"gpt-4.1"},"only_if_ready":true}
+        }))
+    };
+    assert_eq!(checked("without-readiness")["outcome"], "not_ready");
     assert_eq!(fire("start", "plan-busy", true)["outcome"], "busy");
     let first = fire("start", "fire-first", false);
     assert_eq!(first["outcome"], "started");
@@ -2760,7 +2874,15 @@ fn timer_delivery_commits_one_worker_and_keeps_busy_timers_active() {
     assert!(request["messages"].as_array().unwrap().iter().any(|message| {
         message["content"].as_str().is_some_and(|text| text.contains("Run start timer"))
     }));
-    assert_eq!(fire("waiting", "now-idle", false)["outcome"], "started");
+    command("timer.poll.commit", "waiting-ready", json!({
+        "timer_id":"waiting","user_id":OWNER_ID,"poll_id":"waiting.p1",
+        "poll_time":now,"decision":"ready","reason":"Saved readiness verdict"
+    }));
+    let ready = checked("now-ready");
+    assert_eq!(ready["outcome"], "started");
+    assert_eq!(ready["reason"], "Saved readiness verdict");
+    assert_eq!(checked("now-ready"), ready);
+    assert_eq!(checked("already-delivered")["outcome"], "inactive");
     drop(child);
     drop(db);
     fs::remove_dir_all(root).unwrap();
@@ -4235,7 +4357,7 @@ fn seed_sql_fixture_model_route(
 const SQL_PROJECT_TOKEN: &str = "tofu_live_sql_project_owned_test_credential";
 const SQL_FOREIGN_TOKEN: &str = "tofu_live_sql_project_foreign_test_credential";
 const SQL_TENANT_TOKEN: &str = "tofu_live_sql_project_tenant_test_credential";
-const SQL_PROJECT_BATCH: &str = "64d8102b-0f79-44e5-a911-69af6ad32f12";
+const SQL_PROJECT_BATCH_COMMAND: &str = "compare-approved-options";
 
 struct ComposedHttp {
     address: std::net::SocketAddr,
@@ -4249,6 +4371,10 @@ impl ComposedHttp {
     }
 
     fn start_with_resident(root: &Path, storage: &Path, state: Option<&Path>) -> Self {
+        Self::start_for_owner(root, storage, state, OWNER_ID)
+    }
+
+    fn start_for_owner(root: &Path, storage: &Path, state: Option<&Path>, owner_id: u64) -> Self {
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
         let app = tofu_server::composition::compose_with_resident(tofu_server::ServerConfig {
@@ -4258,7 +4384,7 @@ impl ComposedHttp {
             data_dir: root.join("data"),
             storage: Some(tofu_server::StorageConfig {
                 connection_file: storage.into(),
-                owner_id: OWNER_ID,
+                owner_id,
             }),
             proxy_secret: None,
             log_level: tofu_server::LogLevel::Error,
@@ -4270,7 +4396,7 @@ impl ComposedHttp {
             tofu_front_host::storage_auth::AuthGate::with_policy(
                 Arc::new(
                     tofu_front_host::storage_auth::StorageAuth::from_connection_file(
-                        storage, OWNER_ID,
+                        storage, owner_id,
                     )
                     .unwrap(),
                 ),
@@ -4312,18 +4438,49 @@ impl ComposedHttp {
     }
 
     fn request(&self, method: &str, path: &str, token: &str, body: Option<Value>, status: u16) -> Value {
+        self.request_one_of(method, path, token, body, &[status])
+    }
+
+    fn request_one_of(
+        &self,
+        method: &str,
+        path: &str,
+        token: &str,
+        body: Option<Value>,
+        statuses: &[u16],
+    ) -> Value {
+        self.request_with_auth(
+            method,
+            path,
+            &format!("Authorization: Bearer {token}"),
+            body,
+            statuses,
+        )
+    }
+
+    fn request_with_auth(
+        &self,
+        method: &str,
+        path: &str,
+        auth_header: &str,
+        body: Option<Value>,
+        statuses: &[u16],
+    ) -> Value {
         let body = body.map(|json| json.to_string()).unwrap_or_default();
+        let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
         let mut socket = TcpStream::connect(self.address).unwrap();
         socket.set_read_timeout(Some(WATCHDOG)).unwrap();
         write!(socket,
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             self.address, body.len()
         ).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
         assert!(
-            response.starts_with(&format!("HTTP/1.1 {status} ")),
-            "{method} {path}: expected {status}, received {response}"
+            statuses
+                .iter()
+                .any(|status| response.starts_with(&format!("HTTP/1.1 {status} "))),
+            "{method} {path}: expected {statuses:?}, received {response}"
         );
         serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     }
@@ -4334,6 +4491,434 @@ impl Drop for ComposedHttp {
         let _ = self.shutdown.take().unwrap().send(());
         self.server.take().unwrap().join().unwrap();
     }
+}
+
+#[test]
+fn public_tofudb_redeems_a_desktop_pairing_once() {
+    public_redeems_a_desktop_pairing_once(false);
+}
+
+#[test]
+fn public_sqlite_redeems_a_desktop_pairing_once() {
+    public_redeems_a_desktop_pairing_once(true);
+}
+
+fn public_redeems_a_desktop_pairing_once(sqlite: bool) {
+    let root = unique_test_dir("native-desktop-pair-redemption");
+    let storage = root.join("storage.json");
+    let mut db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let issue = |operation: &str, id: &str, body: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, body);
+        } else {
+            client.command(operation, body.as_object(), Some(id), None).unwrap();
+        }
+    };
+    let owner = "tofu_live_desktop_pair_owner_fixture";
+    issue("credential.create", "pair-owner", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"pair-owner","name":"pair-owner",
+        "prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(owner)),
+    }));
+    let foreign_owner = "tofu_live_desktop_pair_foreign_fixture";
+    if sqlite {
+        issue("credential.create", "pair-foreign-owner", json!({
+            "owner_user_id":OWNER_ID + 1,"tenant_id":"","credential_id":"pair-foreign-owner",
+            "name":"pair-foreign-owner","prefix":"tofu_live_","scopes":["admin"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(foreign_owner)),
+        }));
+    }
+    let app = ComposedHttp::start(&root, &storage);
+    let mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let code = mint["data"]["code"].as_str().unwrap();
+    let link = mint["data"]["link"].as_str().unwrap().split_once("#tofu-pair=").unwrap().1;
+    let link = link.split('&').next().unwrap();
+    let pair_body = |secret: &str| json!({
+        "code":secret,"node_id":"pairing-fixture-node","name":"Pairing fixture","platform":"linux","kind":"server",
+    });
+    let redeem = |app: &ComposedHttp, secret: &str, statuses: &[u16]| app.request_with_auth(
+        "POST", "/api/desktop/pair", "", Some(pair_body(secret)), statuses,
+    );
+    let write_schema = |sidecar: &SqlSidecar, sql: &str| {
+        sidecar.backend.command(
+            "test.desktop_pairing_schema", "", None,
+            &|session| {
+                session.execute(sql, &[])?;
+                Ok(Value::Null)
+            },
+            Instant::now() + WATCHDOG, false, None,
+        ).unwrap();
+    };
+    if let Some(sidecar) = &sidecar {
+        write_schema(sidecar, concat!(
+            "CREATE TRIGGER force_desktop_pairing_failure BEFORE INSERT ON storage_records ",
+            "WHEN NEW.namespace = 'desktop.node.v1' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure recording a pending desktop'); END",
+        ));
+        redeem(&app, code, &[500]);
+        sidecar.backend.query(
+            |session| {
+                let leaked = session.fetch_one(
+                    "SELECT id FROM auth_credentials WHERE name = 'Pairing fixture'", &[],
+                )?;
+                assert!(leaked.is_none());
+                Ok(Value::Null)
+            },
+            Instant::now() + WATCHDOG,
+        ).unwrap();
+        write_schema(sidecar, "DROP TRIGGER force_desktop_pairing_failure");
+    }
+    // Separate ingress instances have separate failure budgets. Both hit the same
+    // authority for aliases of one record and only one may receive a credential.
+    let other_app = ComposedHttp::start(&root, &storage);
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| redeem(&app, code, &[201, 409]));
+        let second = redeem(&other_app, link, &[201, 409]);
+        (first.join().unwrap(), second)
+    });
+    assert_ne!(first.get("data").is_some(), second.get("data").is_some());
+    let paired = first.get("data").or_else(|| second.get("data")).unwrap();
+    assert_eq!(paired["node_id"], "pairing-fixture-node");
+    assert_eq!(paired["node_state"], "pending_confirmation");
+    assert_eq!(paired["owner_id"], OWNER_ID);
+    assert_eq!(paired["scopes"], json!(["agents:bridge"]));
+    let token = paired["token"].as_str().unwrap();
+    drop(other_app);
+    drop(app);
+    drop(client);
+    if let Some(authority) = db.take() {
+        authority.shutdown();
+        let reopened = IsolatedTofuDb::open_or_init(root.join("db"));
+        reopened.write_storage_config(&storage);
+        db = Some(reopened);
+    }
+    if let Some(authority) = sidecar.take() {
+        drop(authority);
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
+    let app = ComposedHttp::start(&root, &storage);
+    let poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+        "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+    })), &[200]);
+    assert_eq!(poll["node"], json!({"state":"pending_confirmation","fingerprint":paired["fingerprint"]}));
+    assert_eq!(poll["commands"], json!([]));
+    let confirm = "/api/v4/desktop/nodes/pairing-fixture-node/confirm";
+    if let Some(sidecar) = &sidecar {
+        app.request("POST", confirm, foreign_owner, Some(json!({})), 401);
+        write_schema(sidecar, concat!(
+            "CREATE TRIGGER force_desktop_confirmation_failure BEFORE INSERT ON storage_records ",
+            "WHEN NEW.namespace = 'desktop.device_policy.v1' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure storing the confirmed desktop policy'); END",
+        ));
+        let confirmation = json!({"name": "Confirmed fixture"});
+        app.request("POST", confirm, owner, Some(confirmation.clone()), 500);
+        let pending_poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+            "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[200]);
+        assert_eq!(pending_poll["node"], poll["node"]);
+        write_schema(sidecar, "DROP TRIGGER force_desktop_confirmation_failure");
+        let activated = app.request("POST", confirm, owner, Some(confirmation), 200);
+        assert_eq!(activated["data"]["state"], "active");
+        assert!(activated["data"]["revoked_credentials"].as_array().unwrap().is_empty());
+        let active_poll = app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+            "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[200]);
+        assert!(active_poll.get("node").is_none());
+        app.request("POST", confirm, owner, Some(json!({})), 409);
+        assert_eq!(active_poll["commands"], json!([]));
+    } else {
+        app.request("POST", confirm, owner, Some(json!({})), 200);
+    }
+    redeem(&app, code, &[409]);
+    redeem(&app, link, &[409]);
+    let replacement_mint = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let replacement = redeem(&app, replacement_mint["data"]["code"].as_str().unwrap(), &[201]);
+    let replacement = &replacement["data"];
+    let replacement_token = replacement["token"].as_str().unwrap();
+    let new_id = replacement["id"].as_str().unwrap();
+    let old_id = paired["id"].as_str().unwrap();
+    let poll_node = |app: &ComposedHttp, token: &str, expected: u16| {
+        app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {token}"), Some(json!({
+            "agent":{"agent_id":"pairing-fixture-node","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[expected])
+    };
+    assert!(poll_node(&app, token, 200).get("node").is_none());
+    assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+    let binding = |id| json!({"namespace":"desktop.node.credential.v1","key":format!("{OWNER_ID}:{id}")});
+    let new_binding = binding(new_id);
+    let fixture = |operation, id: &str, payload: &Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, payload.clone());
+        } else {
+            db.as_ref().unwrap().client().command(operation, payload.as_object(), Some(id), None).unwrap();
+        }
+    };
+    let policy_key = OWNER_ID.to_string();
+    let policy_identity = json!({"namespace":"desktop.device_policy.v1","key":policy_key});
+    let mut seeded_policy = policy_identity.clone();
+    seeded_policy["expected_version"] = json!(1);
+    let ceiling = json!({"write":true,"exec":false,"gui":false,"egress":false,"codex_login":false});
+    seeded_policy["value"] = json!({
+        "version":1,"owner":OWNER_ID,
+        "ceilings":{"pairing-fixture-node":ceiling,"other-node":ceiling},
+        "defaults":{"computer":"other-node","server":"pairing-fixture-node","browser":null},
+    });
+    fixture("record.put", "pair-replacement-policy", &seeded_policy);
+    fixture("record.delete", "pair-remove-replacement-binding", &new_binding);
+    app.request("POST", confirm, owner, Some(json!({})), 409);
+    assert!(poll_node(&app, token, 200).get("node").is_none());
+    assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+    let mut value = new_binding.clone();
+    value["expected_version"] = json!(0);
+    value["value"] = json!({"version":1,"owner":OWNER_ID,"credentialId":new_id,"nodeId":"pairing-fixture-node"});
+    fixture("record.put", "pair-restore-replacement-binding", &value);
+    if let Some(sidecar) = &sidecar {
+        write_schema(sidecar, concat!(
+            "CREATE TRIGGER force_replacement_binding_failure BEFORE DELETE ON storage_records ",
+            "WHEN OLD.namespace = 'desktop.node.credential.v1' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure retiring the old desktop binding'); END",
+        ));
+        app.request("POST", confirm, owner, Some(json!({})), 500);
+        assert!(poll_node(&app, token, 200).get("node").is_none());
+        assert_eq!(poll_node(&app, replacement_token, 200)["node"]["fingerprint"], replacement["fingerprint"]);
+        write_schema(sidecar, "DROP TRIGGER force_replacement_binding_failure");
+    }
+    let activated = app.request("POST", confirm, owner, Some(json!({"name":"Replaced fixture"})), 200);
+    assert_eq!(activated["data"]["revoked_credentials"], json!([old_id]));
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    poll_node(&app, token, 401);
+    drop(app);
+    if let Some(authority) = db.take() {
+        authority.shutdown();
+        let reopened = IsolatedTofuDb::open_or_init(root.join("db"));
+        reopened.write_storage_config(&storage);
+        db = Some(reopened);
+    }
+    if let Some(authority) = sidecar.take() {
+        drop(authority);
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
+    let app = ComposedHttp::start(&root, &storage);
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    poll_node(&app, token, 401);
+    let read = |payload: Value| {
+        if let Some(sidecar) = &sidecar {
+            let spec = &tofu_sql_authority::ops::registry()["record.get"];
+            sidecar.backend.query(
+                |session| (spec.handler)(session, payload.as_object().unwrap()),
+                Instant::now() + WATCHDOG,
+            ).unwrap()
+        } else {
+            db.as_ref().unwrap().client().query("record.get", payload.as_object(), None, None).unwrap()
+        }
+    };
+    assert!(read(binding(old_id)).is_null());
+    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+    let policy = read(policy_identity.clone());
+    assert!(policy["value"]["ceilings"].get("pairing-fixture-node").is_none());
+    assert_eq!(policy["value"]["ceilings"]["other-node"], ceiling);
+    assert_eq!(policy["value"]["defaults"]["computer"], "other-node");
+    assert!(policy["value"]["defaults"]["server"].is_null());
+    let twin_code = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    let twin = app.request_with_auth("POST", "/api/desktop/pair", "", Some(json!({
+        "code":twin_code["data"]["code"], "node_id":"pairing-twin",
+        "previous_node_id":"pairing-fixture-node", "kind":"server",
+    })), &[201]);
+    let twin_token = twin["data"]["token"].as_str().unwrap();
+    let poll_twin = |app: &ComposedHttp, expected: u16| {
+        app.request_with_auth("POST", "/api/desktop/poll", &format!("X-Bridge-Secret: {twin_token}"), Some(json!({
+            "agent":{"agent_id":"pairing-twin","protocol_version":3,"execution_slots":1,"active_command_ids":[]},
+        })), &[expected])
+    };
+    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    let unobserving_ingress = ComposedHttp::start(&root, &storage);
+    unobserving_ingress.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
+    drop(unobserving_ingress);
+    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+
+    // Losing every process-local observation also leaves the old incarnation and policy intact.
+    drop(app);
+    let app = ComposedHttp::start(&root, &storage);
+    app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 404);
+    let old_registry = read(json!({
+        "namespace":"desktop.node.v1", "key":format!("{OWNER_ID}:pairing-fixture-node"),
+    }));
+    assert_eq!(old_registry["value"]["state"], "active");
+    assert_eq!(old_registry["value"]["credentialId"], new_id);
+    assert_eq!(read(policy_identity), policy);
+    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+    assert_eq!(poll_twin(&app, 200)["node"]["fingerprint"], twin["data"]["fingerprint"]);
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    let confirmed = app.request("POST", "/api/v4/desktop/nodes/pairing-twin/confirm", owner, Some(json!({})), 200);
+    assert_eq!(confirmed["data"]["state"], "active");
+    assert_eq!(confirmed["data"]["revoked_credentials"], json!([]));
+    assert!(poll_twin(&app, 200).get("node").is_none());
+    assert!(poll_node(&app, replacement_token, 200).get("node").is_none());
+    assert_eq!(read(binding(new_id))["value"]["nodeId"], "pairing-fixture-node");
+
+    let fresh = app.request("POST", "/api/v4/desktop/pair-code", owner, Some(json!({})), 201);
+    for _ in 0..10 {
+        redeem(&app, "invalid-link", &[409]);
+    }
+    redeem(&app, fresh["data"]["code"].as_str().unwrap(), &[429]);
+    drop(app);
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_desktop_poll_confirms_only_the_bound_pending_node() {
+    let root = unique_test_dir("native-pending-desktop-poll");
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let node_id = "pending-gpu-01";
+    let credential = "matching-desktop-credential";
+    let token = "tofu_live_pending_desktop_fixture";
+    let stale = "tofu_live_stale_desktop_fixture";
+    let foreign = "tofu_live_foreign_desktop_fixture";
+    let admin = "tofu_live_desktop_owner_fixture";
+    for (owner, key, bearer, scopes) in [
+        (OWNER_ID, credential, token, json!(["agents:bridge"])),
+        (
+            OWNER_ID,
+            "old-desktop-credential",
+            stale,
+            json!(["agents:bridge"]),
+        ),
+        (
+            OWNER_ID + 1,
+            "foreign-desktop-credential",
+            foreign,
+            json!(["agents:bridge"]),
+        ),
+        (OWNER_ID, "desktop-owner", admin, json!(["admin"])),
+    ] {
+        client.command("credential.create", json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":key,"name":key,
+            "prefix":"tofu_live_","scopes":scopes,"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(bearer)),
+        }).as_object(), Some(key), None).unwrap();
+    }
+    let foreign_credential = client
+        .query(
+            "credential.validate",
+            json!({
+                "secret_hash":format!("{:x}", sha2::Sha256::digest(foreign)),
+                "now":now_unix_ms() as f64 / 1000.0
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(foreign_credential["owner_user_id"], OWNER_ID + 1);
+    let fingerprint_for = |key| {
+        let digest = format!(
+            "{:X}",
+            sha2::Sha256::digest(format!("tofu-node-fingerprint/v1\0{node_id}\0{key}"))
+        );
+        format!("{}-{}", &digest[..4], &digest[4..8])
+    };
+    let fingerprint = fingerprint_for(credential);
+    client.command("record.put", json!({
+        "namespace":"desktop.node.v1","key":format!("{OWNER_ID}:{node_id}"),"user_id":OWNER_ID,"expected_version":0,
+        "value":{
+            "version":1,"owner":OWNER_ID,"nodeId":node_id,"state":"pending","credentialId":credential,
+            "fingerprint":fingerprint,"name":"Pending GPU","platform":"linux","kind":"server","origin":"pairing",
+            "pairedAt":now_unix_ms() as f64 / 1000.0,"confirmedAt":null,"replacement":null,
+            "conflict":null,"predecessor":null
+        }
+    }).as_object(), Some("pending-node-fixture"), None).unwrap();
+    let app = ComposedHttp::start(&root, &storage);
+    let poll = json!({"agent":{
+        "agent_id":node_id,"protocol_version":3,"execution_slots":1,"active_command_ids":[],
+        "protocol_features":{"resource_manifest":1}
+    }});
+    let poll_with = |node_token, frame, statuses: &[u16]| {
+        app.request_with_auth(
+            "POST",
+            "/api/desktop/poll",
+            &format!("X-Bridge-Secret: {node_token}"),
+            Some(frame),
+            statuses,
+        )
+    };
+    let pending = poll_with(token, poll.clone(), &[200]);
+    assert_eq!(pending["protocol_version"], 3);
+    assert!(pending["server_time"].as_f64().unwrap() > 0.0);
+    assert_eq!(pending["commands"], json!([]));
+    assert_eq!(
+        pending["node"],
+        json!({"state":"pending_confirmation","fingerprint":fingerprint})
+    );
+    let mut bare = poll.clone();
+    bare["agent"]
+        .as_object_mut()
+        .unwrap()
+        .remove("protocol_features");
+    assert_eq!(poll_with(token, bare, &[200])["node"], pending["node"]);
+    for wrong in [stale, foreign, admin] {
+        let response = poll_with(wrong, poll.clone(), &[200, 401, 403, 503]);
+        assert!(response.get("node").is_none(), "{response}");
+        assert!(!response.to_string().contains(&fingerprint));
+    }
+    app.request(
+        "POST",
+        &format!("/api/v4/desktop/nodes/{node_id}/confirm"),
+        admin,
+        Some(json!({"name":"Confirmed GPU"})),
+        200,
+    );
+    let active = poll_with(token, poll.clone(), &[200]);
+    assert!(active.get("node").is_none());
+    assert_eq!(active["protocol_version"], 3);
+    assert_eq!(active["commands"], json!([]));
+    assert_eq!(active["manifest_resync_required"], true);
+    let node_key = format!("{OWNER_ID}:{node_id}");
+    let row = client
+        .query(
+            "record.get",
+            json!({
+                "namespace":"desktop.node.v1","key":node_key,"user_id":OWNER_ID,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let replacement_fingerprint = fingerprint_for("old-desktop-credential");
+    let mut node = row["value"].clone();
+    node["replacement"] = json!({
+        "credentialId":"old-desktop-credential","fingerprint":replacement_fingerprint,
+        "pairedAt":now_unix_ms() as f64 / 1000.0,"name":"Replacement GPU","platform":"linux","kind":"server"
+    });
+    client.command("record.put", json!({
+        "namespace":"desktop.node.v1","key":node_key,"user_id":OWNER_ID,"expected_version":row["version"],
+        "value":node
+    }).as_object(), Some("pending-replacement-fixture"), None).unwrap();
+    let replacement = poll_with(stale, poll.clone(), &[200]);
+    assert_eq!(
+        replacement["node"],
+        json!({"state":"pending_confirmation","fingerprint":replacement_fingerprint})
+    );
+    assert_eq!(replacement["commands"], json!([]));
+    let current = poll_with(token, poll, &[200]);
+    assert!(current.get("node").is_none());
+    assert!(!current.to_string().contains(&replacement_fingerprint));
+    drop(app);
+    drop(client);
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -4541,6 +5126,1451 @@ fn public_durable_orchestration_negotiates_resident_and_replays_after_api_reopen
 }
 
 #[test]
+fn public_tofudb_resume_recovers_one_interrupted_control_run() {
+    public_resume_recovers_one_interrupted_control_run(false);
+}
+
+#[test]
+fn public_tofudb_resolves_one_durable_human_gate() {
+    public_resolves_one_durable_human_gate(false);
+}
+
+#[test]
+fn public_sqlite_resolves_one_durable_human_gate() {
+    public_resolves_one_durable_human_gate(true);
+}
+
+#[test]
+fn public_tofudb_starts_and_closes_a_durable_human_gate() {
+    public_starts_and_closes_a_durable_human_gate(false);
+}
+
+#[test]
+fn public_sqlite_starts_and_closes_a_durable_human_gate() {
+    public_starts_and_closes_a_durable_human_gate(true);
+}
+
+fn public_starts_and_closes_a_durable_human_gate(sqlite: bool) {
+    let root = unique_test_dir("public-native-human-gate-start");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let token = "tofu_live_native_human_start_fixture_owner";
+    let credential = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"native-human-start",
+        "name":"human start","prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    });
+    if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("native-human-start"),
+                None,
+            )
+            .unwrap();
+    } else if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(
+            &sidecar.backend,
+            "credential.create",
+            "native-human-start",
+            credential,
+        );
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let tasks = "/api/v4/orchestrations/tasks";
+    let launch = json!({"definition":{
+        "name":"Owner handoff","nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"Original seed"}},
+            {"id":"gate","type":"control","kind":"human","name":"Review","params":{"mode":"input","prompt":"Your recommendation?"}},
+            {"id":"end","type":"control","kind":"stop"}
+        ],"edges":[{"from":"start","to":"gate"},{"from":"gate","to":"end"}]
+    }});
+    {
+        use tofu_orchestration::engine_runtime::prepare_human_gate_continuation;
+
+        let id = "redacted-human-start";
+        let secret = "fixture_only_nonproduction_provider_token_47";
+        let input = format!("Draft contains {secret}");
+        let opening = prepare_human_gate_continuation(&launch["definition"], &input)
+            .unwrap()
+            .open(id, &input, now_unix_ms() as f64 / 1000.0)
+            .unwrap();
+        let client = if let Some(db) = &db {
+            db.client()
+        } else {
+            sidecar.as_ref().unwrap().client(&storage)
+        };
+        client.set_write_redactor(Arc::new(KnownCredentialRedactor::build([(
+            "fixture provider",
+            Some(secret),
+        )])));
+        let staged = json!({"run_id":id,"user_id":OWNER_ID,"input":input,
+            "native_human_gate_open":{"definition":opening.definition,"events":opening.events}});
+        let error = client
+            .command(
+                "orchestration.run.create",
+                staged.as_object(),
+                Some(id),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_protocol_error");
+        app.request("GET", &format!("{tasks}/{id}"), token, None, 404);
+    }
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.human_gate_start_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_human_gate_start_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'human_request' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure opening a human gate'); END",
+        ));
+        app.request("POST", tasks, token, Some(launch.clone()), 500);
+        assert_eq!(
+            app.request("GET", tasks, token, None, 200)["data"]["runs"],
+            json!([])
+        );
+        write_schema("DROP TRIGGER force_human_gate_start_failure");
+    }
+    let created = app.request("POST", tasks, token, Some(launch.clone()), 201);
+    let id = created["data"]["start"]["id"].as_str().unwrap();
+    let route = format!("{tasks}/{id}");
+    assert_eq!(
+        app.request("GET", &route, token, None, 200)["data"]["run"]["status"],
+        "paused"
+    );
+    let listed = app.request("GET", tasks, token, None, 200);
+    assert_eq!(listed["data"]["runs"][0]["id"], id);
+    let event_route = format!("{route}/events");
+    let initial = app.request("GET", &event_route, token, None, 200);
+    let events = initial["data"]["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "execution_journal_start",
+            "execution_journal_ready",
+            "flow_start",
+            "execution_effect_started",
+            "human_request"
+        ]
+    );
+    let gate = events.last().unwrap();
+    assert_eq!(gate["mode"], "input");
+    assert_eq!(gate["prompt"], "Your recommendation?");
+    let gate_id = gate["request_id"].as_str().unwrap();
+    assert!(gate_id.starts_with(&format!("dg.{id}.")));
+
+    let stoppable = app.request("POST", tasks, token, Some(launch.clone()), 201);
+    let stop_id = stoppable["data"]["start"]["id"].as_str().unwrap();
+    let stop_route = format!("{tasks}/{stop_id}");
+    let stop = format!("{stop_route}/abort");
+    let stop_events = format!("{stop_route}/events");
+    let pending = app.request("GET", &stop_events, token, None, 200);
+    let pending = pending["data"]["events"].as_array().unwrap();
+    let stopped_gate = pending.last().unwrap()["request_id"].as_str().unwrap();
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.human_gate_stop_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_human_gate_stop_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'flow_complete' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure completing human Stop'); END",
+        ));
+        app.request("POST", &stop, token, None, 500);
+        let still_waiting = app.request("GET", &stop_events, token, None, 200);
+        assert_eq!(still_waiting["data"]["status"], "paused");
+        assert_eq!(still_waiting["data"]["events"].as_array().unwrap(), pending);
+        write_schema("DROP TRIGGER force_human_gate_stop_failure");
+    }
+    let stopped = app.request("POST", &stop, token, None, 200);
+    assert_eq!(stopped["data"]["mutation"]["reason"], "accepted");
+    assert_eq!(stopped["data"]["mutation"]["resource_status"], "aborted");
+    assert_eq!(stopped["data"]["mutation"]["resource_terminal"], true);
+    app.request("POST", &stop, token, None, 409);
+    app.request(
+        "POST",
+        "/api/v4/orchestrations/run/human-input",
+        token,
+        Some(json!({"requestId":stopped_gate,"response":"Cannot reopen"})),
+        409,
+    );
+    let stopped = app.request("GET", &stop_events, token, None, 200);
+    let stopped_log = stopped["data"]["events"].as_array().unwrap();
+    assert_eq!(stopped["data"]["status"], "aborted");
+    assert_eq!(stopped_log.len(), 8);
+    assert_eq!(stopped_log[5]["decision_answer"], Value::Null);
+    assert_eq!(stopped_log[6]["type"], "human_resolved");
+    assert_eq!(stopped_log[6]["resolution"], "cancelled");
+    assert_eq!(stopped_log[6]["cancelled_by_owner"], true);
+    assert!(stopped_log[6].get("continuation_expired").is_none());
+    assert_eq!(stopped_log[7]["lifecycle_status"], "aborted");
+
+    let mut approval = launch.clone();
+    approval["definition"]["nodes"][1]["params"]["mode"] = json!("approve");
+    let approve_stop = app.request("POST", tasks, token, Some(approval.clone()), 201);
+    let approve_stop = approve_stop["data"]["start"]["id"].as_str().unwrap();
+    app.request(
+        "POST",
+        &format!("{tasks}/{approve_stop}/abort"),
+        token,
+        None,
+        200,
+    );
+    let cancelled_approval = app.request(
+        "GET",
+        &format!("{tasks}/{approve_stop}/events"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(
+        cancelled_approval["data"]["events"][6]["cancelled_by_owner"],
+        true
+    );
+    assert_eq!(cancelled_approval["data"]["events"][6]["mode"], "approve");
+    let approval = app.request("POST", tasks, token, Some(approval), 201);
+    let racing_id = approval["data"]["start"]["id"].as_str().unwrap();
+    let racing_stop = format!("{tasks}/{racing_id}/abort");
+    let racing_events = format!("{tasks}/{racing_id}/events");
+    let wait = app.request("GET", &racing_events, token, None, 200);
+    let race_gate = wait["data"]["events"].as_array().unwrap().last().unwrap()["request_id"]
+        .as_str()
+        .unwrap();
+    let stop_won = thread::scope(|scope| {
+        let answer = scope.spawn(|| {
+            app.request_one_of(
+                "POST",
+                "/api/v4/orchestrations/run/human-approve",
+                token,
+                Some(json!({"requestId":race_gate,"approved":true})),
+                &[200, 409],
+            )
+        });
+        let stop = app.request_one_of("POST", &racing_stop, token, None, &[200, 409]);
+        let accepted_stop = stop["data"]["mutation"]["ok"] == true;
+        let accepted_answer = answer.join().unwrap()["data"]["mutation"]["ok"] == true;
+        assert_ne!(accepted_stop, accepted_answer);
+        accepted_stop
+    });
+    let settled = app.request("GET", &racing_events, token, None, 200);
+    assert_eq!(
+        settled["data"]["status"],
+        if stop_won { "aborted" } else { "done" }
+    );
+    let log = settled["data"]["events"].as_array().unwrap();
+    assert_eq!(log.len(), 8);
+    assert_eq!(
+        log[6]["resolution"],
+        if stop_won { "cancelled" } else { "approved" }
+    );
+
+    let mut unsupported = launch;
+    unsupported["definition"]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"role","type":"role","role":"general"}));
+    unsupported["definition"]["edges"][1] = json!({"from":"gate","to":"role"});
+    unsupported["definition"]["edges"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"from":"role","to":"end"}));
+    app.request("POST", tasks, token, Some(unsupported), 501);
+    drop(app);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    let reopened_db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let reopened_sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    if let Some(db) = &reopened_db {
+        db.write_storage_config(&storage);
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let stopped_after_restart = app.request("GET", &stop_events, token, None, 200);
+    assert_eq!(
+        stopped_after_restart["data"]["events"],
+        stopped["data"]["events"]
+    );
+    app.request("POST", &stop, token, None, 409);
+    let after_restart = app.request("GET", &event_route, token, None, 200);
+    assert_eq!(
+        after_restart["data"]["events"]
+            .as_array()
+            .unwrap()
+            .last()
+            .unwrap()["request_id"],
+        gate_id
+    );
+    let decision = json!({"requestId":gate_id,"response":"Proceed with the review"});
+    for _ in 0..2 {
+        let receipt = app.request(
+            "POST",
+            "/api/v4/orchestrations/run/human-input",
+            token,
+            Some(decision.clone()),
+            200,
+        );
+        assert_eq!(receipt["data"]["mutation"]["resource_status"], "done");
+    }
+    let run = app.request("GET", &route, token, None, 200);
+    assert_eq!(run["data"]["run"]["status"], "done");
+    assert_eq!(
+        run["data"]["run"]["final"],
+        "Original seed\n\n[Human input — Review]\nProceed with the review"
+    );
+    drop(app);
+    drop(reopened_sidecar);
+    if let Some(db) = reopened_db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn public_resolves_one_durable_human_gate(sqlite: bool) {
+    use tofu_orchestration::journal::{fingerprint, format_identity};
+    use tofu_orchestration::recovery_runtime::{build_begin_events, build_human_request};
+
+    let root = unique_test_dir("public-durable-human-gate");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let issue = |operation: &str, id: &str, payload: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, payload);
+        } else {
+            client
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap();
+        }
+    };
+    let token = "tofu_live_durable_human_fixture_owner";
+    issue(
+        "credential.create",
+        "durable-human-fixture",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"durable-human-fixture",
+            "name":"durable human","prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }),
+    );
+    let seed_gate = |id: &str, mode: &str, extra_effect: bool, resident: bool, expired: bool| {
+        let gate = json!({"id":"review","type":"control","kind":"human","name":"Reviewer",
+            "params":{"mode":mode,"prompt":"Review this note","timeout_sec":300},"pos":{"x":1,"y":0}});
+        let mut definition = json!({
+            "name":"Review graph","nodes":[
+                {"id":"start","type":"control","kind":"start","pos":{"x":0,"y":0}},
+                gate,
+                {"id":"stop","type":"control","kind":"stop","pos":{"x":2,"y":0}}
+            ],"edges":[{"from":"start","to":"review"},{"from":"review","to":"stop"}]
+        });
+        if resident {
+            definition["nodes"].as_array_mut().unwrap().push(json!({
+                "id":"role","type":"role","role":"general","pos":{"x":3,"y":0}
+            }));
+            definition["edges"][1] = json!({"from":"review","to":"role"});
+            definition["edges"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"from":"role","to":"stop"}));
+        }
+        let original = "Draft note";
+        let key = format_identity("root", "human", "review", 0, 1);
+        let digest = fingerprint(&json!([gate, original]));
+        let deadline_base = if expired {
+            1.0
+        } else {
+            now_unix_ms() as f64 / 1000.0
+        };
+        let request = build_human_request(id, &key, &gate, original, &digest, deadline_base);
+        issue(
+            "orchestration.run.create",
+            &format!("create:{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"name":"Review graph","definition":definition,"input":original,"created_by":"tasks"
+            }),
+        );
+        let opening = build_begin_events(
+            &definition,
+            original,
+            &serde_json::Map::new(),
+            "",
+            false,
+            None,
+        );
+        let mut events = opening.as_array().unwrap().clone();
+        events.push(json!({"type":"flow_start","name":"Review graph","nodes":definition["nodes"].as_array().unwrap().len()}));
+        if extra_effect {
+            events.push(json!({"type":"execution_effect_started","kind":"agent","key":"unknown","input_hash":"unsettled"}));
+        }
+        events.push(
+            json!({"type":"execution_effect_started","kind":"human","key":key,"input_hash":digest}),
+        );
+        let next = events.len() + 1;
+        for (index, event) in events.into_iter().enumerate() {
+            issue(
+                "orchestration.event.append",
+                &format!("event:{id}:{index}"),
+                json!({
+                    "run_id":id,"user_id":OWNER_ID,"sequence":index+1,"event":event
+                }),
+            );
+        }
+        issue(
+            "orchestration.event.project",
+            &format!("pause:{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"sequence":next,"status":"paused","event":request
+            }),
+        );
+        request["request_id"].as_str().unwrap().to_owned()
+    };
+    let approve = seed_gate("approve-run", "approve", false, false, false);
+    let input = seed_gate("input-run", "input", false, false, false);
+    let reject = seed_gate("reject-run", "approve", false, false, false);
+    let expired = seed_gate("expired-run", "approve", false, false, true);
+    seed_gate("expire-with-stop", "approve", false, false, true);
+    let detail_expiry = seed_gate("expire-on-detail", "approve", false, false, true);
+    seed_gate("expire-on-events", "approve", false, false, true);
+    seed_gate("expire-on-list", "approve", false, false, true);
+    let racing = seed_gate("expire-race", "approve", false, false, true);
+    seed_gate("expired-foreign-effect", "approve", true, false, true);
+    seed_gate("unexpired-wait", "approve", false, false, false);
+    let legacy_expiry = seed_gate("legacy-expiry", "approve", false, false, true);
+    let premature = seed_gate("legacy-expiry-premature", "approve", false, false, false);
+    seed_gate("legacy-expiry-mismatch", "approve", false, false, true);
+    for (id, gate) in [
+        ("legacy-expiry", legacy_expiry.as_str()),
+        ("legacy-expiry-premature", premature.as_str()),
+        ("legacy-expiry-mismatch", legacy_expiry.as_str()),
+    ] {
+        issue(
+            "orchestration.event.project",
+            &format!("legacy-marker:{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"sequence":6,"status":"paused","event":{
+                    "type":"human_resolved","request_id":gate,"node_id":"review","mode":"approve",
+                    "resolution":"cancelled","continuation_expired":true
+                }
+            }),
+        );
+    }
+    let unresolved = seed_gate("foreign-effect-run", "approve", true, false, false);
+    let model = seed_gate("model-after-gate", "approve", false, true, false);
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let approval_path = "/api/v4/orchestrations/run/human-approve";
+    let input_path = "/api/v4/orchestrations/run/human-input";
+    let resolve = |path, id, field: &str, value, status| {
+        let mut body = json!({"requestId":id});
+        body[field] = value;
+        app.request("POST", path, token, Some(body), status)
+    };
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.human_gate_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_human_gate_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'human_resolved' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure closing a human gate'); END",
+        ));
+        resolve(approval_path, &approve, "approved", json!(true), 500);
+        app.request(
+            "GET",
+            "/api/v4/orchestrations/tasks/expire-on-detail",
+            token,
+            None,
+            500,
+        );
+        let expiry_scope = json!({"run_id":"expire-on-detail","user_id":OWNER_ID,"tenant_id":""});
+        let expiry_page = client
+            .query(
+                "orchestration.event.page",
+                expiry_scope.as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            expiry_page["events"].as_array().unwrap().last().unwrap()["type"],
+            "human_request"
+        );
+        let scope = json!({"run_id":"approve-run","user_id":OWNER_ID,"tenant_id":""});
+        let run = client
+            .query("orchestration.run.get", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(run["status"], "paused");
+        let page = client
+            .query("orchestration.event.page", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(
+            page["events"].as_array().unwrap().last().unwrap()["type"],
+            "human_request"
+        );
+        write_schema("DROP TRIGGER force_human_gate_failure");
+        write_schema(concat!(
+            "CREATE TRIGGER force_legacy_expiry_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.run_id = 'legacy-expiry' AND NEW.type = 'flow_complete' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure finishing a legacy expiry'); END",
+        ));
+        app.request(
+            "GET",
+            "/api/v4/orchestrations/tasks/legacy-expiry",
+            token,
+            None,
+            500,
+        );
+        let scope = json!({"run_id":"legacy-expiry","user_id":OWNER_ID,"tenant_id":""});
+        let page = client
+            .query("orchestration.event.page", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(page["events"].as_array().unwrap().len(), 6);
+        assert_eq!(page["events"][5]["continuation_expired"], true);
+        write_schema("DROP TRIGGER force_legacy_expiry_failure");
+    }
+    thread::scope(|scope| {
+        let second = scope.spawn(|| resolve(approval_path, &approve, "approved", json!(true), 200));
+        assert_eq!(
+            resolve(approval_path, &approve, "approved", json!(true), 200)["data"]["mutation"]
+                ["ok"],
+            true
+        );
+        assert_eq!(second.join().unwrap()["data"]["mutation"]["ok"], true);
+    });
+    resolve(approval_path, &approve, "approved", json!(false), 409);
+    resolve(input_path, &input, "response", json!("Accepted note"), 200);
+    resolve(approval_path, &reject, "approved", json!(false), 200);
+    resolve(approval_path, &expired, "approved", json!(true), 200);
+    let tasks = "/api/v4/orchestrations/tasks";
+    app.request(
+        "POST",
+        &format!("{tasks}/expire-with-stop/abort"),
+        token,
+        None,
+        409,
+    );
+    let expired_stop = app.request(
+        "GET",
+        &format!("{tasks}/expire-with-stop/events"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(expired_stop["data"]["status"], "aborted");
+    assert_eq!(
+        expired_stop["data"]["events"][6]["continuation_expired"],
+        true
+    );
+    assert!(expired_stop["data"]["events"][6]
+        .get("cancelled_by_owner")
+        .is_none());
+    resolve(approval_path, &legacy_expiry, "approved", json!(true), 409);
+    let legacy_path = format!("{tasks}/legacy-expiry");
+    let legacy = thread::scope(|scope| {
+        let read = scope.spawn(|| app.request("GET", &legacy_path, token, None, 200));
+        let page = app.request("GET", &format!("{legacy_path}/events"), token, None, 200);
+        let run = read.join().unwrap();
+        assert_eq!(run["data"]["run"]["status"], "aborted");
+        assert_eq!(run["data"]["run"]["final"], "");
+        page
+    });
+    assert_eq!(legacy["data"]["status"], "aborted");
+    let legacy_log = legacy["data"]["events"].as_array().unwrap();
+    assert_eq!(legacy_log.len(), 8);
+    assert_eq!(legacy_log[5]["continuation_expired"], true);
+    assert_eq!(legacy_log[5]["request_id"], legacy_expiry);
+    assert_eq!(legacy_log[6]["type"], "execution_effect_completed");
+    assert_eq!(legacy_log[6]["decision_answer"], Value::Null);
+    assert_eq!(legacy_log[7]["type"], "flow_complete");
+    for id in ["legacy-expiry-mismatch", "legacy-expiry-premature"] {
+        let page = app.request("GET", &format!("{tasks}/{id}/events"), token, None, 200);
+        assert_eq!(page["data"]["status"], "paused");
+        assert_eq!(page["data"]["events"].as_array().unwrap().len(), 6);
+    }
+    let detail = app.request(
+        "GET",
+        &format!("{tasks}/expire-on-detail"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(detail["data"]["run"]["status"], "aborted");
+    resolve(approval_path, &detail_expiry, "approved", json!(true), 409);
+    let page = app.request(
+        "GET",
+        &format!("{tasks}/expire-on-events/events?cursor=6"),
+        token,
+        None,
+        200,
+    );
+    assert_eq!(page["data"]["status"], "aborted");
+    assert_eq!(page["data"]["events"][1]["continuation_expired"], true);
+    thread::scope(|scope| {
+        let answer = scope.spawn(|| {
+            app.request_one_of(
+                "POST",
+                approval_path,
+                token,
+                Some(json!({"requestId":racing,"approved":true})),
+                &[200, 409],
+            )
+        });
+        let page = app.request(
+            "GET",
+            &format!("{tasks}/expire-race/events"),
+            token,
+            None,
+            200,
+        );
+        assert_eq!(page["data"]["status"], "aborted");
+        let settled: Vec<_> = page["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "human_resolved")
+            .collect();
+        assert_eq!(settled.len(), 1);
+        assert_eq!(settled[0]["resolution"], "cancelled");
+        answer.join().unwrap();
+    });
+    let listing = app.request("GET", tasks, token, None, 200);
+    let runs = listing["data"]["runs"].as_array().unwrap();
+    for (id, status) in [
+        ("expire-on-list", "aborted"),
+        ("expired-foreign-effect", "paused"),
+        ("unexpired-wait", "paused"),
+    ] {
+        let row = runs.iter().find(|run| run["id"] == id).unwrap();
+        assert_eq!(row["status"], status);
+        assert!(row.get("input").is_none());
+        assert!(row.get("definition").is_none());
+    }
+    resolve(approval_path, &unresolved, "approved", json!(true), 409);
+    resolve(approval_path, &model, "approved", json!(true), 409);
+    for id in ["foreign-effect-run", "model-after-gate"] {
+        let scope = json!({"run_id":id,"user_id":OWNER_ID,"tenant_id":""});
+        let run = client
+            .query("orchestration.run.get", scope.as_object(), None, None)
+            .unwrap();
+        assert_eq!(run["status"], "paused");
+    }
+    for (id, status, final_text, resolution) in [
+        ("approve-run", "done", "Draft note", "approved"),
+        (
+            "input-run",
+            "done",
+            "Draft note\n\n[Human input — Reviewer]\nAccepted note",
+            "answered",
+        ),
+        ("reject-run", "aborted", "Draft note", "rejected"),
+        ("expired-run", "aborted", "Draft note", "cancelled"),
+    ] {
+        let path = format!("/api/v4/orchestrations/tasks/{id}");
+        let result = app.request("GET", &path, token, None, 200);
+        assert_eq!(result["data"]["run"]["status"], status);
+        assert_eq!(result["data"]["run"]["final"], final_text);
+        let log = app.request("GET", &format!("{path}/events"), token, None, 200);
+        let events = log["data"]["events"].as_array().unwrap();
+        let resolutions: Vec<_> = events
+            .iter()
+            .filter(|e| e["type"] == "human_resolved")
+            .collect();
+        assert_eq!(resolutions.len(), 1);
+        assert_eq!(resolutions[0]["resolution"], resolution);
+        assert_eq!(events.last().unwrap()["type"], "flow_complete");
+    }
+    drop(app);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    let reopened_db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let reopened_sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    if let Some(db) = &reopened_db {
+        db.write_storage_config(&storage);
+    }
+    let reopened = ComposedHttp::start_with_resident(&root, &storage, None);
+    let settled = reopened.request("GET", &format!("{legacy_path}/events"), token, None, 200);
+    assert_eq!(settled["data"]["events"], legacy["data"]["events"]);
+    let page = reopened.request(
+        "GET",
+        &format!("{tasks}/expire-on-detail/events"),
+        token,
+        None,
+        200,
+    );
+    let events = page["data"]["events"].as_array().unwrap();
+    assert_eq!(page["data"]["status"], "aborted");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event["continuation_expired"] == true)
+            .count(),
+        1
+    );
+    assert_eq!(events[5]["decision_answer"], Value::Null);
+    let replay = reopened.request(
+        "POST",
+        approval_path,
+        token,
+        Some(json!({
+            "requestId":approve,"approved":true
+        })),
+        200,
+    );
+    assert_eq!(replay["data"]["mutation"]["resource_status"], "done");
+    drop(reopened);
+    drop(reopened_sidecar);
+    if let Some(db) = reopened_db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_sqlite_resume_recovers_one_interrupted_control_run() {
+    public_resume_recovers_one_interrupted_control_run(true);
+}
+
+fn public_resume_recovers_one_interrupted_control_run(sqlite: bool) {
+    use tofu_orchestration::recovery_runtime::{build_begin_events, recovery_run_id};
+
+    let root = unique_test_dir("public-control-orchestration-recovery");
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let issue = |operation: &str, id: &str, body: Value| {
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, operation, id, body)
+        } else {
+            client
+                .command(operation, body.as_object(), Some(id), None)
+                .unwrap();
+        }
+    };
+    let token = "tofu_live_public_control_recovery_owner";
+    issue(
+        "credential.create",
+        "control-recovery-owner",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"control-recovery-owner","name":"control recovery",
+            "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+        }),
+    );
+    let source = "interrupted-control-run";
+    let invalid = "interrupted-mismatched-journal";
+    let unknown = "interrupted-with-unresolved-effect";
+    let claimed = "interrupted-claimed-without-successor";
+    let model = "interrupted-model-run";
+    let human = "interrupted-human-request";
+    let definition = json!({
+        "name":"Interrupted deterministic graph",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start","params":{"seed":"Recovered seed"}},
+            {"id":"checkpoint","type":"control","kind":"barrier"},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"checkpoint"},{"from":"checkpoint","to":"stop"}]
+    });
+    for id in [source, invalid, unknown, claimed, model, human] {
+        let mut shape = definition.clone();
+        if id == model {
+            shape["nodes"][1] = json!({"id":"checkpoint","type":"role","role":"general",
+                "params":{"model_override":"gpt-4.1","tools":[]}});
+        }
+        for (index, node) in shape["nodes"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .enumerate()
+        {
+            node["pos"] = json!({"x":index,"y":0});
+        }
+        issue(
+            "orchestration.run.create",
+            &format!("create-{id}"),
+            json!({
+                "run_id":id,"user_id":OWNER_ID,"orch_id":"durable-control-flow",
+                "name":"Interrupted deterministic graph","definition":shape,"input":"","created_by":"tasks",
+            }),
+        );
+        let mut opening = build_begin_events(&shape, "", &serde_json::Map::new(), "", false, None);
+        if id == invalid {
+            opening[0]["input_hash"] = json!("mismatched history");
+        }
+        let mut events = opening.as_array().unwrap().clone();
+        events
+            .push(json!({"type":"flow_start","name":"Interrupted deterministic graph","nodes":3}));
+        if id == unknown {
+            events.push(json!({"type":"execution_effect_started","key":"unproved","kind":"agent","input_hash":"unproved"}));
+        } else if id == claimed {
+            events.push(
+                json!({"type":"execution_recovery_claim","successor_run_id":recovery_run_id(id)}),
+            );
+        } else if id == human {
+            events.push(json!({
+                "type":"human_request","node_id":"checkpoint","mode":"approve","request_id":"dg.fixture"
+            }));
+        }
+        for (offset, event) in events.into_iter().enumerate() {
+            issue(
+                "orchestration.event.append",
+                &format!("event-{id}-{offset}"),
+                json!({
+                    "run_id":id,"user_id":OWNER_ID,"sequence":offset+1,"event":event,
+                }),
+            );
+        }
+    }
+    issue(
+        "orchestration.run.retire_interrupted",
+        "retire-control-recovery",
+        json!({
+            "user_id":OWNER_ID,"error":{"kind":"worker_lost","source":"orchestration.startup_recovery",
+                "message":"The worker exited before finishing."},
+        }),
+    );
+
+    let path = "/api/v4/orchestrations/tasks";
+    let launch = format!("{path}/{source}/resume");
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let interrupted = app.request("GET", &format!("{path}/{source}"), token, None, 200);
+    assert_eq!(interrupted["data"]["run"]["error"]["kind"], "worker_lost");
+    let successor = recovery_run_id(source);
+    if let Some(sidecar) = &sidecar {
+        let write_schema = |sql| {
+            sidecar
+                .backend
+                .command(
+                    "test.recovery_claim_fault",
+                    "fixture-only",
+                    None,
+                    &|session| {
+                        session.execute(sql, &[])?;
+                        Ok(Value::Null)
+                    },
+                    Instant::now() + WATCHDOG,
+                    false,
+                    None,
+                )
+                .unwrap();
+        };
+        write_schema(concat!(
+            "CREATE TRIGGER force_recovery_claim_failure BEFORE INSERT ON orchestration_run_events ",
+            "WHEN NEW.type = 'execution_recovery_claim' BEGIN ",
+            "SELECT RAISE(ABORT, 'test-only failure writing recovery claim'); END",
+        ));
+        app.request("POST", &launch, token, None, 500);
+        app.request("GET", &format!("{path}/{successor}"), token, None, 404);
+        write_schema("DROP TRIGGER force_recovery_claim_failure");
+    }
+    let (first, repeat) = thread::scope(|scope| {
+        let concurrent = scope.spawn(|| app.request("POST", &launch, token, None, 200));
+        let first = app.request("POST", &launch, token, None, 200);
+        (first, concurrent.join().unwrap())
+    });
+    for recovered in [first, repeat] {
+        assert_eq!(recovered["data"]["run"]["id"], successor);
+        assert_eq!(recovered["data"]["run"]["final"], "Recovered seed");
+        assert_eq!(recovered["data"]["run"]["status"], "done");
+        assert_eq!(
+            recovered["data"]["run"]["definition"],
+            interrupted["data"]["run"]["definition"]
+        );
+    }
+    for (denied, code) in [
+        (invalid, "conflict"),
+        (unknown, "conflict"),
+        (claimed, "conflict"),
+        (human, "conflict"),
+        (model, "orchestration_runtime_unavailable"),
+    ] {
+        let problem = app.request("POST", &format!("{path}/{denied}/resume"), token, None, 409);
+        assert_eq!(problem["code"], code);
+        app.request(
+            "GET",
+            &format!("{path}/{}", recovery_run_id(denied)),
+            token,
+            None,
+            404,
+        );
+    }
+    drop(app);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    let reopened_db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let reopened_sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    if let Some(db) = &reopened_db {
+        db.write_storage_config(&storage);
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    let reloaded = app.request("POST", &launch, token, None, 200);
+    assert_eq!(reloaded["data"]["run"]["id"], successor);
+    let source_log = app.request("GET", &format!("{path}/{source}/events"), token, None, 200);
+    let source_events = source_log["data"]["events"].as_array().unwrap();
+    let claims = source_events
+        .iter()
+        .filter(|event| event["type"] == "execution_recovery_claim")
+        .collect::<Vec<_>>();
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0]["successor_run_id"], successor);
+    let replay = app.request(
+        "GET",
+        &format!("{path}/{successor}/events"),
+        token,
+        None,
+        200,
+    );
+    let events = replay["data"]["events"].as_array().unwrap();
+    assert_eq!(events[0]["parent_run_id"], source);
+    assert_eq!(events.last().unwrap()["type"], "flow_complete");
+    drop(app);
+    drop(reopened_sidecar);
+    if let Some(db) = reopened_db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_tofudb_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false, false);
+}
+
+#[test]
+fn public_sqlite_checklist_tool_role_preserves_effects_after_stop_and_reopen() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true, false);
+}
+
+#[test]
+fn public_tofudb_first_edge_checklist_tool_role_resumes_without_reexecution() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(false, true);
+}
+
+#[test]
+fn public_sqlite_first_edge_checklist_tool_role_resumes_without_reexecution() {
+    public_checklist_tool_role_preserves_effects_after_stop_and_reopen(true, true);
+}
+
+fn public_checklist_tool_role_preserves_effects_after_stop_and_reopen(sqlite: bool, branched: bool) {
+    let root = unique_test_dir("public-orchestration-checklist");
+    let storage = root.join("storage.json");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let state = root.join("resident.json");
+    let control = root.join("control.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let mut client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let token = "tofu_live_orchestration_checklist_test_owner";
+    let key = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"checklist-owner","name":"checklist-owner",
+        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "checklist-owner", key);
+    } else {
+        client.command("credential.create", key.as_object(), Some("checklist-owner"), None).unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (entered_second, wait_second) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let checklist = json!({"items":[{"content":"Verify the task-scoped effect","status":"pending"}]});
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let body = read_http_post_json(&mut socket);
+        assert_eq!(body["model"], "gpt-4.1-wire-routed");
+        let messages = body["messages"].as_array().unwrap();
+        let user = messages.iter().find(|message| message["role"] == "user").unwrap();
+        let scenario = user["content"].as_str().unwrap();
+        let ungranted = scenario.ends_with("ungranted");
+        let names = body["tools"].as_array().into_iter().flatten()
+            .map(|tool| tool["function"]["name"].as_str().unwrap()).collect::<Vec<_>>();
+        assert!(!scenario.contains("Do not take the alternate branch"), "{scenario}");
+        let finish_round = |reason| {
+            sse_finish(reason)
+                + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
+                + "data: [DONE]\n\n"
+        };
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        if names.is_empty() {
+            assert!(branched && scenario.contains("Prepare branch context"), "{scenario}");
+            sse_chunk(&mut socket, &sse_text("Durable predecessor output")).unwrap();
+            sse_chunk(&mut socket, &finish_round("stop")).unwrap();
+        } else if let Some(tool) = messages.iter().find(|message| message["role"] == "tool") {
+            assert_eq!(names, ["todo_write"]);
+            assert_eq!(tool["tool_call_id"], "checklist-call");
+            let content = tool["content"].as_str().unwrap();
+            if ungranted {
+                assert!(content.contains("outside the accepted role checklist scope"), "{content}");
+            } else {
+                let actual: Value = serde_json::from_str(content).unwrap();
+                assert_eq!(actual, json!({"ok":true,"count":1,"items":checklist["items"]}));
+            }
+            entered_second.send(scenario.to_owned()).unwrap();
+            if !scenario.ends_with("normal") && !ungranted {
+                let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+                return;
+            }
+            sse_chunk(&mut socket, &sse_text("Checklist applied by the worker")).unwrap();
+            sse_chunk(&mut socket, &finish_round("stop")).unwrap();
+        } else {
+            assert_eq!(names, ["todo_write"]);
+            if branched {
+                assert!(scenario.contains("Durable predecessor output"), "{scenario}");
+            }
+            let sse = if ungranted {
+                sse_tool_call("checklist-call", "todo_list", "{}")
+            } else {
+                sse_tool_call("checklist-call", "todo_write", &checklist.to_string())
+            };
+            sse_chunk(&mut socket, &(sse + &finish_round("tool_calls"))).unwrap();
+        }
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    } else {
+        seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    }
+    let spawn = |name: &str| ResidentChild::spawn_with_state(
+        &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
+    );
+    let child = spawn("role-checklist-original");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let path = "/api/v4/orchestrations/tasks";
+    let definition = |tools: Value| {
+        let mut graph = json!({
+        "name":"Apply role-local checklist",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"checklist","type":"role","role":"general","params":{
+                "objective":"Update the task checklist.","model_override":"gpt-4.1","tools":tools
+            }},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"checklist"},{"from":"checklist","to":"stop"}],
+        });
+        if branched {
+            graph["nodes"][1]["params"]["io"] = json!({
+                "inputs":[{"name":"predecessor","type":"text","from":"draft.text"},
+                    {"name":"scenario","type":"text","from":"start"}],
+            });
+            graph["nodes"].as_array_mut().unwrap().extend([
+                json!({"id":"branch","type":"control","kind":"branch","params":{"classifier":null}}),
+                json!({"id":"draft","type":"role","role":"general","params":{
+                    "objective":"Prepare branch context","model_override":"gpt-4.1","tools":[]
+                }}),
+                json!({"id":"alternate","type":"role","role":"general","params":{
+                    "objective":"Do not take the alternate branch","model_override":"gpt-4.1","tools":["todo_write"]
+                }}),
+            ]);
+            graph["edges"] = json!([
+                {"from":"start","to":"draft"},{"from":"draft","to":"branch"},
+                {"from":"branch","to":"checklist"},{"from":"branch","to":"alternate"},
+                {"from":"checklist","to":"stop"},{"from":"alternate","to":"stop"},
+            ]);
+        }
+        graph
+    };
+    app.request("POST", path, token, Some(json!({"definition":definition(json!(["run_command"]))})), 501);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    let start = |app: &ComposedHttp, scenario: &str| {
+        let launch = app.request("POST", path, token, Some(json!({
+            "definition":definition(json!(["todo_write"])),"input":scenario,
+        })), 201);
+        let id = launch["data"]["start"]["id"].as_str().unwrap().to_owned();
+        assert!(wait_second.recv_timeout(WATCHDOG).unwrap().ends_with(scenario));
+        id
+    };
+    let settle = |app: &ComposedHttp, id: &str, status: &str| {
+        wait_until(&format!("checklist role {id} reaches {status}"), || {
+            let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
+            (response["data"]["status"] == status).then(|| response["data"].clone())
+        })
+    };
+    let assert_effect = |client: &StorageV2Client, id: &str, graph: &Value| {
+        let task = tofu_contracts::orchestration_role_chain::task_id(id, usize::from(branched));
+        let raw = client.query("event.list", json!({"task_id":task,"after_sequence":0,"limit":64}).as_object(),
+            None, None).unwrap();
+        let rows = raw.as_array().unwrap();
+        let effects = rows.iter().filter_map(|row| {
+            let event = &row["event"];
+            (event["type"] == "tool_effect").then_some(event)
+        }).collect::<Vec<_>>();
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert_eq!(effects[0]["executionEffect"]["state"], "entered");
+        assert_eq!(effects[1]["executionEffect"]["state"], "returned");
+        assert_eq!(effects[0]["executionEffect"]["operationId"], effects[1]["executionEffect"]["operationId"]);
+        assert_eq!(effects[1]["toolCallId"], "checklist-call");
+        let events = graph["events"].as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| {
+            event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+        }).count(), 1);
+        if branched {
+            assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
+            assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
+            let picks = events.iter().enumerate().filter(|(_, event)| event["type"] == "branch_pick")
+                .collect::<Vec<_>>();
+            assert_eq!(picks.len(), 1);
+            let (index, pick) = picks[0];
+            assert_eq!(pick["node_id"], "branch");
+            assert_eq!(pick["chosen"], "checklist");
+            assert_eq!(events[index - 1]["type"], "step_complete");
+            assert_eq!(events[index - 1]["node_id"], "draft");
+            assert_eq!(events[index - 1]["output"], "Durable predecessor output");
+            assert_eq!(events[index + 1]["type"], "step_start");
+            assert_eq!(events[index + 1]["node_id"], "checklist");
+            assert!(events.iter().all(|event| event["node_id"] != "alternate"));
+        }
+    };
+    let done = start(&app, "normal");
+    let graph = settle(&app, &done, "done");
+    let completion = graph["events"].as_array().unwrap().iter()
+        .find(|event| event["type"] == "step_complete" && event["node_id"] == "checklist").unwrap();
+    assert_eq!(completion["output"], "Checklist applied by the worker");
+    assert_eq!(completion["outputProjection"]["usage"]["total_tokens"], 32);
+    assert_effect(&client, &done, &graph);
+    let stopped = start(&app, "stop");
+    app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
+    release.send(()).unwrap();
+    assert_effect(&client, &stopped, &settle(&app, &stopped, "aborted"));
+    if sqlite && branched {
+        // Let the Sidecar retire the app's idle capability-probe socket.
+        thread::sleep(tofu_sql_authority::server::FRAME_TIMEOUT);
+    }
+    let interrupted = start(&app, "restart");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    drop(app);
+    if sqlite {
+        client.close();
+        drop(sidecar.take());
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+        client = sidecar.as_ref().unwrap().client(&storage);
+    }
+    let replacement = spawn("role-checklist-replacement");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    let recovered = settle(&app, &interrupted, "error");
+    assert_eq!(recovered["run"]["error"], "The worker stopped after entering the model invocation.");
+    assert_effect(&client, &interrupted, &recovered);
+    assert_eq!(calls.load(Ordering::SeqCst), if branched { 9 } else { 6 });
+
+    // The ordinary Session can send an additional closing round after a
+    // refused tool. Keep its provider observations out of the restart proof.
+    let ungranted = start(&app, "ungranted");
+    let graph = settle(&app, &ungranted, "done");
+    assert!(graph["events"].as_array().unwrap().iter().any(|event| {
+        event["type"] == "step_tool_event" && event["event"]["type"] == "tool_complete"
+            && event["event"]["isError"] == true
+    }));
+    let denied_task = tofu_contracts::orchestration_role_chain::task_id(&ungranted, usize::from(branched));
+    let denied_replay = client.query("event.list", json!({
+        "task_id":denied_task,"after_sequence":0,"limit":64,
+    }).as_object(), None, None).unwrap();
+    assert!(denied_replay.as_array().unwrap().iter().all(|row| row["event"]["type"] != "tool_effect"));
+    drop(app);
+    replacement.terminate_and_expect_clean_exit();
+    drop(provider);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_tofudb_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false, false);
+}
+
+#[test]
+fn public_sqlite_role_chain_preserves_one_run_across_stop_and_worker_recovery() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(true, false);
+}
+
+#[test]
+fn public_tofudb_first_edge_branch_uses_the_selected_path_once() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(false, true);
+}
+
+#[test]
+fn public_sqlite_first_edge_branch_uses_the_selected_path_once() {
+    public_role_chain_preserves_one_run_across_stop_and_worker_recovery(true, true);
+}
+
+fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: bool, branch: bool) {
+    let root = unique_test_dir("public-durable-role-chain");
+    let storage = root.join("storage.json");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let state = root.join("resident.json");
+    let control = root.join("control.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let mut sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let token = "tofu_live_durable_role_chain_test_owner";
+    let key = json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"chain-owner","name":"chain-owner",
+        "prefix":"tofu_live_","scopes":["chat","tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,
+        "created_at":now_unix_ms() as f64 / 1000.0,"secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    });
+    if let Some(sidecar) = &sidecar {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", "chain-owner", key);
+    } else {
+        client.command("credential.create", key.as_object(), Some("chain-owner"), None).unwrap();
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let (started, wait) = mpsc::channel();
+    let (release, finish) = mpsc::channel();
+    let finish = Mutex::new(finish);
+    let provider = MockHttpServer::start(move |mut socket| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert!(request["tools"].is_null() || request["tools"] == json!([]));
+        let prompt = request["messages"][1]["content"].as_str().unwrap();
+        let polish = prompt.contains("Polish the draft");
+        started.send((polish, prompt.to_owned())).unwrap();
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        if polish && !prompt.contains("normal") {
+            let _ = finish.lock().unwrap().recv_timeout(WATCHDOG);
+        } else {
+            let text = if polish { "published response" } else if prompt.contains("normal") {
+                "settled draft normal"
+            } else if prompt.contains("stop") {
+                "settled draft stop"
+            } else {
+                "settled draft restart"
+            };
+            sse_chunk(&mut socket, &sse_text(text)).unwrap();
+            sse_chunk(&mut socket, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n").unwrap();
+        }
+        let _ = sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n"));
+        let _ = socket.write_all(b"0\r\n\r\n");
+    });
+    if let Some(sidecar) = &sidecar {
+        seed_sql_fixture_model_route(&sidecar.backend, &data, &provider.base_url());
+    } else {
+        seed_orchestration_role_model_route(&client, &data, &provider.base_url());
+    }
+    assert_eq!(client.health(None)["ownerScopedOrchestrationRoleChain"], 1);
+    let spawn = |name: &str| ResidentChild::spawn_with_state(
+        &storage, &data, &control, "", name, root.join(format!("{name}.stderr")), Some(&state),
+    );
+    let path = "/api/v4/orchestrations/tasks";
+    let mut definition = json!({
+        "name":"Draft and polish",
+        "nodes":[
+            {"id":"start","type":"control","kind":"start"},
+            {"id":"polish","type":"role","role":"general","params":{
+                "objective":"Polish the draft","model_override":"gpt-4.1","tools":[],
+                "io":{"inputs":[{"name":"draft","type":"text","from":"draft.text"}]}
+            }},
+            {"id":"draft","type":"role","role":"general","params":{
+                "objective":"Write a draft","model_override":"gpt-4.1","tools":[]
+            }},
+            {"id":"stop","type":"control","kind":"stop"}
+        ],
+        "edges":[{"from":"start","to":"draft"},{"from":"draft","to":"polish"},{"from":"polish","to":"stop"}],
+    });
+    if branch {
+        let nodes = definition["nodes"].as_array_mut().unwrap();
+        nodes.push(json!({"id":"preflight","type":"control","kind":"branch"}));
+        nodes.push(json!({"id":"finalize","type":"control","kind":"branch","params":{"classifier":"router"}}));
+        nodes.insert(1, json!({"id":"gate","type":"control","kind":"branch","params":{"classifier":null}}));
+        nodes.insert(1, json!({"id":"discard","type":"role","role":"general",
+            "params":{"objective":"Do not run this branch","model_override":"gpt-4.1","tools":[]}
+        }));
+        definition["edges"] = json!([
+            {"from":"start","to":"preflight"},{"from":"preflight","to":"draft"},{"from":"draft","to":"gate"},
+            {"from":"gate","to":"polish"},{"from":"gate","to":"discard"},
+            {"from":"polish","to":"finalize"},{"from":"finalize","to":"stop"},{"from":"discard","to":"stop"}
+        ]);
+    }
+    let app = ComposedHttp::start_with_resident(&root, &storage, None);
+    app.request("POST", path, token, Some(json!({"definition":definition,"input":"no resident"})), 501);
+    drop(app);
+    let child = spawn("multi-role-original");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    if branch {
+        let mut classifier = definition.clone();
+        classifier["nodes"].as_array_mut().unwrap().iter_mut().find(|node| node["id"] == "gate")
+            .unwrap()["params"]["classifier"] = json!("router");
+        app.request("POST", path, token, Some(json!({"definition":classifier,"input":"classifier"})), 501);
+    }
+    let start = |app: &ComposedHttp, scenario: &str| {
+        let result = app.request(
+            "POST", path, token, Some(json!({"definition":definition,"input":scenario})), 201,
+        );
+        let id = result["data"]["start"]["id"].as_str().unwrap().to_owned();
+        let (second, prompt) = wait.recv_timeout(WATCHDOG).unwrap();
+        assert!(!second && prompt.contains(scenario), "{prompt}");
+        let (second, prompt) = wait.recv_timeout(WATCHDOG).unwrap();
+        assert!(second && prompt.contains(&format!("settled draft {scenario}")), "{prompt}");
+        id
+    };
+    let replay = |app: &ComposedHttp, id: &str, expected: &str| {
+        wait_until(&format!("one settled multi-role graph ({id}, {expected})"), || {
+            let response = app.request("GET", &format!("{path}/{id}/events"), token, None, 200);
+            let graph = response["data"].clone();
+            (graph["status"] == expected).then_some(graph)
+        })
+    };
+    let assert_graph = |graph: &Value, second_status: &str| {
+        let events = graph["events"].as_array().unwrap();
+        assert_eq!(events.iter().filter(|event| event["type"] == "flow_start").count(), 1);
+        assert_eq!(events.iter().filter(|event| event["type"] == "flow_complete").count(), 1);
+        let steps = events.iter().filter(|event| event["type"] == "step_complete").collect::<Vec<_>>();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["node_id"], "draft");
+        assert_eq!(steps[0]["status"], "completed");
+        assert_eq!(steps[0]["outputProjection"]["usage"]["total_tokens"], 16);
+        assert_eq!(steps[0]["outputProjection"]["apiRounds"][0]["cost"]["pricingSource"], "estimated");
+        assert_eq!(steps[1]["node_id"], "polish");
+        assert_eq!(steps[1]["status"], second_status);
+        if branch {
+            let picks = events.iter().enumerate().filter(|(_, event)| event["type"] == "branch_pick")
+                .collect::<Vec<_>>();
+            assert_eq!(picks.len(), if second_status == "completed" { 3 } else { 2 });
+            let (opening, first_pick) = picks[0];
+            assert_eq!(first_pick["node_id"], "preflight");
+            assert_eq!(first_pick["chosen"], "draft");
+            assert_eq!(events[opening - 1]["type"], "flow_start");
+            assert_eq!(events[opening + 1]["type"], "step_start");
+            let (index, pick) = picks[1];
+            assert_eq!(pick["node_id"], "gate");
+            assert_eq!(pick["chosen"], "polish");
+            assert_eq!(pick["options"], 2);
+            assert_eq!(pick["how"], "first-edge");
+            assert_eq!(events[index - 1]["type"], "step_complete");
+            assert_eq!(events[index - 1]["node_id"], "draft");
+            assert_eq!(events[index + 1]["type"], "step_start");
+            assert_eq!(events[index + 1]["node_id"], "polish");
+            if second_status == "completed" {
+                let (closing, last_pick) = picks[2];
+                assert_eq!(last_pick["node_id"], "finalize");
+                assert_eq!(last_pick["chosen"], "stop");
+                assert_eq!(events[closing - 1]["type"], "step_complete");
+                assert_eq!(events[closing + 1]["type"], "flow_complete");
+            }
+            assert!(events.iter().all(|event| event["node_id"] != "discard"));
+        }
+        if second_status == "completed" {
+            assert_eq!(steps[1]["output"], "published response");
+            assert_eq!(steps[1]["outputProjection"]["usage"]["total_tokens"], 16);
+        }
+    };
+    let done = start(&app, "normal");
+    assert_graph(&replay(&app, &done, "done"), "completed");
+    app.request("GET", &format!("/api/v4/tasks/orchestration-role-step%3A{done}%3A0/events"), token, None, 404);
+    let stopped = start(&app, "stop");
+    app.request("POST", &format!("{path}/{stopped}/abort"), token, None, 200);
+    release.send(()).unwrap();
+    assert_graph(&replay(&app, &stopped, "aborted"), "cancelled");
+    let restarted = start(&app, "restart");
+    child.sigkill_and_reap();
+    release.send(()).unwrap();
+    drop(app);
+    if sqlite {
+        client.close();
+        drop(sidecar.take());
+        sidecar = Some(SqlSidecar::start(&root, &storage));
+    }
+    let replacement = spawn("multi-role-replacement");
+    let app = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+    assert_graph(&replay(&app, &restarted, "error"), "failed");
+    assert_eq!(calls.load(Ordering::SeqCst), 6);
+    drop(app);
+    replacement.terminate_and_expect_clean_exit();
+    drop(provider);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db { db.shutdown(); }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usage() {
     let root = unique_test_dir("http-orchestration-role");
     let storage = root.join("storage.json");
@@ -4737,6 +6767,8 @@ fn exercise_fenced_project_consultation(
     sql_backend: Option<&tofu_sql_authority::backend::Backend>,
     put_binding: impl FnOnce(Value),
 ) -> Value {
+    use tofu_project::dispatch_repo_core::repo_batch_identity;
+
     let project = "/project";
     let mut conversations = vec![
         "lead", "consult", "rejected", "revoked", "dependent", "after-review-changed",
@@ -4756,6 +6788,7 @@ fn exercise_fenced_project_consultation(
         "turn_id":"source"
     }).as_object(), Some("human-source"), None).unwrap();
     let key = format!("{OWNER_ID}:{:x}", sha2::Sha256::digest(project.as_bytes()));
+    let batch_id = repo_batch_identity("project.dispatch.v1", &key, SQL_PROJECT_BATCH_COMMAND).unwrap();
     put_binding(json!({
         "namespace":"project.coordination.binding.v1","key":key,"expected_version":0,
         "value":{"projectPath":project,"conversationId":"lead","revision":1,"availability":"available"}
@@ -4815,22 +6848,39 @@ fn exercise_fenced_project_consultation(
                 {"recipientId":"busy","brief":"Compare the second option","model":"gpt-4.1","budget":batch_worker_budget},
             ],
         });
-        let ids: Vec<_> = (0..2).map(|index| repo_batch_assignment_id(SQL_PROJECT_BATCH, index).unwrap()).collect();
+        let ids: Vec<_> = (0..2).map(|index| repo_batch_assignment_id(&batch_id, index).unwrap()).collect();
         let children = repo_batch_requests_derive(&batch).unwrap();
         let brief = children[0]["brief"].as_str().unwrap().to_owned();
         changes.extend(ids.iter().zip(children).map(|(id, request)| assignment(id, request)));
         changes.push(json!({
-            "collection":"batches","id":SQL_PROJECT_BATCH,"expected_version":0,
-            "value":{"id":SQL_PROJECT_BATCH,"request":batch,"assignmentIds":ids},
+            "collection":"batches","id":batch_id,"expected_version":0,
+            "value":{"id":batch_id,"request":batch,"assignmentIds":ids},
         }));
         (ids[0].clone(), ids[1].clone(), brief)
     } else {
         changes.push(assignment("rejected", request("rejected")));
         ("rejected".to_owned(), String::new(), "rejected".to_owned())
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"head":{},"expected_revision":0,"changes":changes
-    }).as_object(), Some("project-grants"), None).unwrap();
+    let mut assignment_count = 0;
+    let mut append_grants = |revision, mut changes: Vec<Value>, command_id| {
+        let mut indexes = Vec::new();
+        for grant in changes.iter_mut().filter(|change| change["collection"] == "assignments") {
+            assignment_count += 1;
+            grant["value"]["sequence"] = json!(assignment_count);
+            indexes.push(json!({
+                "collection":"indexes","id":format!("assignments:order:{assignment_count:020}"),
+                "expected_version":0,"value":{"sequence":assignment_count,"id":grant["id"]},
+            }));
+        }
+        changes.extend(indexes);
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":project,"expected_revision":revision,"changes":changes,
+            "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":assignment_count,
+                "counts":{"assignments":assignment_count,"batches":usize::from(sql_backend.is_some()),
+                    "coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}}
+        }).as_object(), Some(command_id), None).unwrap();
+    };
+    append_grants(0, changes, "project-grants");
     let read_assignment = move |storage: &StorageV2Client, id: &str| {
         storage.query("project.dispatch.get", json!({
             "user_id":OWNER_ID,"project_path":project,"collection":"assignments","id":id
@@ -4901,7 +6951,23 @@ fn exercise_fenced_project_consultation(
         "worker-bounded-project", root.join("engine.stderr"),
     );
     let http = sql_backend.map(|_| ComposedHttp::start(root, storage_cfg));
+    let receipt_url = format!("/api/v4/project/coordination/batches?path=%2Fproject&commandId={SQL_PROJECT_BATCH_COMMAND}");
     if let Some(http) = &http {
+        let receipt = http.request("GET", &receipt_url, SQL_PROJECT_TOKEN, None, 200);
+        let receipt = &receipt["data"]["batch"];
+        assert_eq!(receipt["batchId"], batch_id);
+        assert_eq!(receipt["assignments"][0]["assignmentId"], rejected_assignment);
+        assert!(receipt["assignments"][0]["execution"].is_null());
+        assert!(receipt["assignments"][1]["execution"].is_null());
+        let hidden = http.request("GET", &receipt_url, SQL_TENANT_TOKEN, None, 200);
+        assert!(hidden["data"]["batch"].is_null());
+        let empty = "/api/v4/project/coordination/assignments?path=%2Fempty-documented-project";
+        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
+        client.command("project.dispatch.commit", json!({
+            "user_id":OWNER_ID,"project_path":"/empty-documented-project","expected_revision":0,
+            "head":{"dagPump":{}},"changes":[],
+        }).as_object(), Some("another-project-owner-starts-the-head"), None).unwrap();
+        assert_eq!(http.request("GET", empty, SQL_PROJECT_TOKEN, None, 200)["data"]["assignments"], json!([]));
         let dispatch = |kind, id, status| http.dispatch(SQL_PROJECT_TOKEN, project, kind, id, status);
         let response = dispatch("assignments", "unsupported", 501);
         assert_eq!(response["code"], "project_dispatch_scope_unavailable");
@@ -4924,11 +6990,11 @@ fn exercise_fenced_project_consultation(
         let task = undersized["data"]["execution"]["taskId"].as_str().unwrap();
         staged.insert("undersized", task.to_owned());
 
-        let batch = dispatch("batches", SQL_PROJECT_BATCH, 200);
+        let batch = dispatch("batches", &batch_id, 200);
         assert_eq!(batch["data"]["dispatches"][0]["status"], "accepted");
         assert_eq!(batch["data"]["dispatches"][1]["status"], "deferred");
         let task = batch["data"]["assignments"][0]["execution"]["taskId"].as_str().unwrap();
-        assert_eq!(dispatch("batches", SQL_PROJECT_BATCH, 200)["data"]["assignments"][0]["execution"]["taskId"], task);
+        assert_eq!(dispatch("batches", &batch_id, 200)["data"]["assignments"][0]["execution"]["taskId"], task);
         assert!(read_assignment(&client, &busy_assignment)["value"]["execution"].is_null());
         staged.insert("rejected", task.to_owned());
     }
@@ -4965,9 +7031,15 @@ fn exercise_fenced_project_consultation(
         assert_eq!(undersized["value"]["modelAttempts"][0]["reported_tokens"], 0);
         let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "assignments", "consult", 200);
         assert_eq!(terminal["data"]["execution"]["taskId"], staged["consult"]);
-        let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "batches", SQL_PROJECT_BATCH, 200);
+        let terminal = http.dispatch(SQL_PROJECT_TOKEN, project, "batches", &batch_id, 200);
         assert_eq!(terminal["data"]["assignments"][0]["execution"]["taskId"], staged["rejected"]);
         assert_eq!(terminal["data"]["dispatches"][1]["status"], "deferred");
+        let receipt = http.request("GET", &receipt_url, SQL_PROJECT_TOKEN, None, 200);
+        assert_eq!(
+            receipt["data"]["batch"]["assignments"][0]["execution"]["taskId"],
+            staged["rejected"]
+        );
+        assert_eq!(read_assignment(&client, &rejected_assignment)["value"]["modelAttempts"].as_array().unwrap().len(), 1);
     }
     assert_eq!(read_assignment(&client, "revoked")["value"]["modelAttempts"], json!([]));
     let stored_turn = client.query("turn.get", json!({
@@ -4981,10 +7053,7 @@ fn exercise_fenced_project_consultation(
         request["dependencies"] = json!([dependency]);
         assignment(id, request)
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":1,"head":{},
-        "changes":[dependency_grant("dependent"),dependency_grant("after-review-changed")]
-    }).as_object(), Some("dependent-grants"), None).unwrap();
+    append_grants(1, vec![dependency_grant("dependent"), dependency_grant("after-review-changed")], "dependent-grants");
     let birth = |id: &str, nonce: &str| {
         client.command("turn.create_pair", json!({
             "user_id":OWNER_ID,"conversation_id":id,"dispatch_mode":"project_dispatch_birth_v1",
@@ -5031,6 +7100,19 @@ fn exercise_fenced_project_consultation(
         let version = read_assignment(&client, "consult")["version"].clone();
         http.request("POST", endpoint, SQL_PROJECT_TOKEN, Some(review_request), 200);
         assert_eq!(read_assignment(&client, "consult")["version"], version);
+        let list = "/api/v4/project/coordination/assignments?path=%2Fproject";
+        let page = http.request("GET", list, SQL_PROJECT_TOKEN, None, 200);
+        let visible = page["data"]["assignments"].as_array().unwrap();
+        let consult = visible.iter().find(|row| row["assignmentId"] == "consult").unwrap();
+        assert_eq!(consult["review"]["decision"], "accept");
+        assert_eq!(consult["execution"]["result"]["content"], "Bounded answer");
+        assert!(consult["request"]["authorizationSource"].is_null());
+        let exact = format!("{list}&assignmentId=consult");
+        let lookup = http.request("GET", &exact, SQL_PROJECT_TOKEN, None, 200);
+        let row = &lookup["data"]["assignments"][0];
+        assert_eq!(row["review"]["decision"], "accept");
+        assert_eq!(row["request"]["authorizationSource"], source_witness);
+        http.request("GET", &exact, SQL_TENANT_TOKEN, None, 404);
     } else {
         review("consult", "accept", revision, "review-prerequisite");
     }
@@ -5078,10 +7160,7 @@ fn exercise_fenced_project_consultation(
         }]);
         assignment(id, request)
     };
-    client.command("project.dispatch.commit", json!({
-        "user_id":OWNER_ID,"project_path":project,"expected_revision":2,"head":{},
-        "changes":[child_grant("after-withdrawal"),child_grant("queued-before-withdrawal")]
-    }).as_object(), Some("transitive-dependency-grants"), None).unwrap();
+    append_grants(2, vec![child_grant("after-withdrawal"), child_grant("queued-before-withdrawal")], "transitive-dependency-grants");
     assert!(birth("after-withdrawal", "transitive-review-still-pending").is_err());
     review("consult", "accept", revision, "restore-prerequisite-review");
     let to_queue = birth("after-withdrawal", "birth-before-withdrawal").unwrap();
@@ -5106,6 +7185,12 @@ fn exercise_fenced_project_consultation(
                 "collection":"assignments","id":"consult","expected_version":current["version"],"value":withdrawn
             }]
         }).as_object(), Some("withdraw-review-prerequisite"), None).unwrap();
+    }
+    if let Some(http) = &http {
+        let exact = "/api/v4/project/coordination/assignments?path=%2Fproject&assignmentId=consult";
+        let lookup = http.request("GET", exact, SQL_PROJECT_TOKEN, None, 200);
+        assert_eq!(lookup["data"]["assignments"][0]["revoked"], true);
+        assert_eq!(lookup["data"]["assignments"][0]["grantRevision"], 3);
     }
     assert!(enqueue("after-withdrawal", &to_queue["projectExecution"]["attemptId"], "enqueue-after-withdrawal").is_err());
     let child = ResidentChild::spawn(

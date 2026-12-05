@@ -18,7 +18,6 @@ use crate::routes::{
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Mutex;
@@ -40,6 +39,16 @@ struct ResourcePoll {
 }
 
 impl ResourcePresence {
+    pub(super) fn forget_credential(&self, owner: i64, credential_id: &str) {
+        let mut owners = self.owners.lock().unwrap_or_else(|error| error.into_inner());
+        if let Some(nodes) = owners.get_mut(&owner) {
+            nodes.retain(|_, entry| entry.credential_id != credential_id);
+            if nodes.is_empty() {
+                owners.remove(&owner);
+            }
+        }
+    }
+
     fn note(&self, owner: i64, node: &str, credential_id: &str, now_ms: i64) -> bool {
         let mut owners = self
             .owners
@@ -82,10 +91,14 @@ impl ResourcePresence {
     }
 }
 
-use tofu_resource_fabric::registered::{self, config_list, CONFIG_NAMESPACE};
-const MANIFEST_NAMESPACE: &str = "desktop.resource_manifest.v1";
+use tofu_resource_fabric::registered::{
+    self, config_list, NativeObservation as ManifestObservation, SshObservation, CONFIG_NAMESPACE,
+    NATIVE_MANIFEST_NAMESPACE as MANIFEST_NAMESPACE, OBSERVATION_PAGE_SIZE,
+    SSH_OBSERVATION_NAMESPACE,
+};
 const CONFIG_FIELDS: &[&str] = &[
     "home_roots",
+    "native_roots",
     "ssh_hosts",
     "service_nodes",
     "grants",
@@ -168,13 +181,6 @@ async fn write_config_command(
     Ok(rev)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct ManifestObservation {
-    credential_id: String,
-    received_at_ms: i64,
-    manifest: NodeManifest,
-}
-
 fn manifest_key(owner: i64, node: &str) -> String {
     format!("{owner}:{node}")
 }
@@ -206,24 +212,29 @@ pub(in crate::routes) async fn observe_manifest(
     routes: &NativeRoutes,
     principal: &AuthContext,
     frame: &Map<String, Value>,
-) -> Result<bool, RouteStorageError> {
+    command_poll: bool,
+) -> Result<Option<bool>, RouteStorageError> {
     if !principal.scopes.contains(BRIDGE_SCOPE) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(owner) = require_owner_id(Some(principal)) else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(id) = frame.get("agent_id").and_then(Value::as_str) else {
-        return Ok(false);
+        return Ok(None);
     };
-    if NodeId::parse(id).is_err() || !frame.contains_key("protocol_features") {
-        return Ok(false);
+    let supports_inventory = frame.contains_key("protocol_features");
+    if NodeId::parse(id).is_err() || !(supports_inventory || command_poll) {
+        return Ok(None);
     }
     let Some((node, _)) = read_node_row(routes, owner, id).await? else {
-        return Ok(false);
+        return Ok(None);
     };
     if node["state"] != "active" || node["credentialId"].as_str() != Some(&principal.key_id) {
-        return Ok(false);
+        return Ok(None);
+    }
+    if !supports_inventory {
+        return Ok(Some(false));
     }
     let now = now_millis();
     if routes
@@ -239,7 +250,7 @@ pub(in crate::routes) async fn observe_manifest(
         .filter(|observation| observation.credential_id == principal.key_id);
     let updated = if let Some(full) = frame.get("manifest") {
         let Ok(full) = serde_json::from_value::<NodeManifest>(full.clone()) else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         if full.node.id.as_str() != id
             || full.validate().is_err()
@@ -250,38 +261,38 @@ pub(in crate::routes) async fn observe_manifest(
                     .any(|obs| obs.source_node_id != full.node.id)
             })
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
         if previous.as_ref().is_some_and(|current| {
             full.inventory.collected_at < current.manifest.inventory.collected_at
                 || (full.node.boot_id == current.manifest.node.boot_id
                     && full.inventory.generation < current.manifest.inventory.generation)
         }) {
-            return Ok(true);
+            return Ok(Some(true));
         }
         full
     } else if let Some(delta) = frame.get("manifest_delta") {
         let Some(previous) = &previous else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         let Ok(delta) = serde_json::from_value::<InventoryDelta>(delta.clone()) else {
-            return Ok(true);
+            return Ok(Some(true));
         };
         if delta
             .network_observations
             .iter()
             .any(|obs| obs.source_node_id != delta.node_id)
         {
-            return Ok(true);
+            return Ok(Some(true));
         }
         match apply_delta(&previous.manifest, &delta, now as f64 / 1000.0) {
             Ok(ManifestMergeOutcome::Applied { manifest }) => *manifest,
-            _ => return Ok(true),
+            _ => return Ok(Some(true)),
         }
     } else {
-        return Ok(
-            previous.is_none_or(|observation| observation.manifest.is_expired(now as f64 / 1000.0))
-        );
+        return Ok(Some(previous.is_none_or(|observation| {
+            observation.manifest.is_expired(now as f64 / 1000.0)
+        })));
     };
     let observation = ManifestObservation {
         credential_id: principal.key_id.clone(),
@@ -303,7 +314,66 @@ pub(in crate::routes) async fn observe_manifest(
         )
         .await?;
     routes.notify_devices_changed(owner);
-    Ok(false)
+    Ok(Some(false))
+}
+
+async fn verify_native_workspace(
+    routes: &NativeRoutes,
+    owner: i64,
+    share: &tofu_resource_fabric::changes::NativeShare,
+    path: &str,
+    write: bool,
+) -> Result<Result<(), String>, RouteStorageError> {
+    const MISSING: &str = "The paired node no longer advertises this exact workspace share.";
+    let id = share.node_id.as_str();
+    let Some((node, _)) = read_node_row(routes, owner, id).await? else {
+        return Ok(Err(MISSING.into()));
+    };
+    let Some((observed, _)) = read_observation(routes, owner, id).await? else {
+        return Ok(Err(MISSING.into()));
+    };
+    if node["state"] != "active" || node["credentialId"].as_str() != Some(&observed.credential_id) {
+        return Ok(Err(MISSING.into()));
+    }
+    let now = now_millis() as f64 / 1000.0;
+    let Some(root) = registered::declared_workspace_roots(&observed.manifest, now)
+        .iter().find(|root| root.id == share.root_id && root.path == path && root.filesystem_id == share.filesystem_id)
+    else {
+        return Ok(Err(MISSING.into()));
+    };
+    if write {
+        let (policy, _) = read_device_policy(routes, owner).await?;
+        if root.access != tofu_resource_fabric::discovery::RootAccess::ReadWrite
+            || ceiling_tiers(&policy, id)["write"] != true
+        {
+            return Ok(Err("The paired node and the Home must both allow writes to this workspace.".into()));
+        }
+    }
+    Ok(Ok(()))
+}
+
+async fn read_ssh_observations(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+) -> Result<Vec<SshObservation>, RouteStorageError> {
+    if config.get("ssh_hosts").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+        return Ok(Vec::new());
+    }
+    let mut after = String::new();
+    let mut observations = Vec::new();
+    loop {
+        let page = routes.query("record.list", SshObservation::page_query(owner, &after)).await?;
+        let rows = page.as_array().ok_or_else(|| integrity_err("Invalid SSH observation page"))?;
+        for row in rows {
+            let observation = SshObservation::decode_row(owner, row).map_err(integrity_err)?;
+            after = SshObservation::key(owner, &observation.manifest.node.id);
+            observations.push(observation);
+        }
+        if rows.len() < OBSERVATION_PAGE_SIZE {
+            return Ok(observations);
+        }
+    }
 }
 
 async fn build_inventory(
@@ -311,9 +381,10 @@ async fn build_inventory(
     owner: i64,
     config: &Map<String, Value>,
 ) -> Result<Result<Inventory, String>, RouteStorageError> {
-    let (records, policy) = tokio::try_join!(
+    let (records, policy, ssh_observations) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
+        read_ssh_observations(routes, owner, config),
     )?;
     let policy = policy.0;
     let now_ms = now_millis();
@@ -369,10 +440,11 @@ async fn build_inventory(
             read_write: false,
         });
     }
-    Ok(registered::project(
+    Ok(registered::project_with_ssh_observations(
         config,
         native_nodes,
         native_manifests,
+        ssh_observations,
         now,
     ))
 }
@@ -538,7 +610,7 @@ pub(super) async fn discover_ssh(
     let Some(owner) = owner(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
-    let (mut config, rev) = match load_config(routes, owner).await {
+    let (config, rev) = match load_config(routes, owner).await {
         Ok(result) => result,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
@@ -555,10 +627,11 @@ pub(super) async fn discover_ssh(
         return v4_not_found(method, "SSH node is not registered", path, request_id);
     };
     let probe = tokio::task::spawn_blocking(move || {
-        tofu_resource_fabric::adapters::ssh::discover_host(host.ssh, host.node_id, &host.name)
+        tofu_resource_fabric::adapters::ssh::discover_configured_host(host.clone())
+            .map(|manifest| SshObservation::new(&host, manifest))
     })
     .await;
-    let manifest = match probe {
+    let observation = match probe {
         Ok(Ok(manifest)) => manifest,
         Ok(Err(_)) | Err(_) => return v4_problem_with_code(
             method,
@@ -569,22 +642,26 @@ pub(super) async fn discover_ssh(
             request_id,
         ),
     };
-    let mut observations: Vec<NodeManifest> = match config_list(&config, "ssh_manifests") {
-        Ok(observations) => observations,
-        Err(message) => {
-            return v4_storage_problem(method, &integrity_err(message), path, request_id, false)
-        }
+    let key = SshObservation::key(owner, &observation.manifest.node.id);
+    let query = json!({"namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner});
+    let record = match routes.query("record.get", query.as_object().unwrap().clone()).await {
+        Ok(record) => record,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    observations.retain(|old| old.node.id != manifest.node.id);
-    observations.push(manifest.clone());
-    config.insert("ssh_manifests".into(), json!(observations));
-    match write_config(routes, owner, &config, rev).await {
-        Ok(rev) => v4_json_response(
-            method,
-            StatusCode::OK,
-            &json!({ "rev": rev, "manifest": manifest }),
-            request_id,
-        ),
+    let Some(expected_version) = record["version"].as_i64().or_else(|| record.is_null().then_some(0)) else {
+        return v4_storage_problem(method, &integrity_err("Invalid SSH observation revision"), path, request_id, false);
+    };
+    let payload = json!({
+        "namespace": SSH_OBSERVATION_NAMESPACE, "key": key, "user_id": owner,
+        "value": observation, "expected_version": expected_version,
+    });
+    match routes.command("record.put", payload.as_object().unwrap().clone(), None).await {
+        Ok(_) => {
+            routes.notify_devices_changed(owner);
+            v4_json_response(
+                method, StatusCode::OK, &json!({"rev": rev, "manifest": observation.manifest}), request_id,
+            )
+        }
         Err(error) => v4_storage_problem(method, &error, path, request_id, false),
     }
 }

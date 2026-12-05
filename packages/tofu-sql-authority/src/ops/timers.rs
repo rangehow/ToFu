@@ -78,17 +78,88 @@ fn columns() -> String {
 }
 
 fn timer_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{
+        matches_timer_creator_evidence, permits_timer_creator_evidence, CREATOR_EVIDENCE_NAMESPACE,
+    };
+    let timer = timer_id(payload)?;
+    let owner = timer_owner(payload)?;
     let sql = format!("SELECT {} FROM storage_timers WHERE id = ? AND user_id = ?", columns());
-    let row = session.fetch_one(&sql, &params![timer_id(payload)?, timer_owner(payload)?])?;
-    match row {
-        None => Ok(Value::Null),
-        Some(row) => timer_document(&row),
+    let Some(row) = session.fetch_one(&sql, &params![&timer, owner])? else {
+        return Ok(Value::Null);
+    };
+    let mut document = timer_document(&row)?;
+    if payload.get("creator_evidence") == Some(&Value::Bool(true)) && document["status"] == "active" {
+        let conversation = document["conv_id"].as_str().unwrap_or("");
+        let settings = session.fetch_one(
+            "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![conversation, owner],
+        )?;
+        if let Some(settings) = settings {
+            let settings = crate::codec::load(settings.get("settings_json"))?;
+            if permits_timer_creator_evidence(conversation, &settings) {
+                let read = json!({
+                    "namespace":CREATOR_EVIDENCE_NAMESPACE,"key":format!("{owner}:{timer}"),
+                });
+                let record = super::core::records::record_get_owned(session, read.as_object().unwrap())?;
+                if !record.is_null() {
+                    let evidence = &record["value"];
+                    if !matches_timer_creator_evidence(document.as_object().unwrap(), evidence) {
+                        return fail("database_integrity", "Timer creator evidence identity mismatch");
+                    }
+                    document["creator_evidence"] = evidence.clone();
+                }
+            }
+        }
     }
+    Ok(document)
+}
+
+pub(crate) fn cancelled_evaluation_frontier(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    count: i64,
+) -> OpResult<bool> {
+    session.lock_key("timer", timer);
+    let row = session.fetch_one_for_update(
+        "SELECT id FROM storage_timers WHERE id=? AND user_id=? AND status='cancelled' AND poll_count=?",
+        &params![timer, owner, count],
+    )?;
+    Ok(row.is_some())
 }
 
 fn timer_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let limit = integer(payload, "limit", Some(50), Some(1), Some(200))?;
     let user_id = timer_owner(payload)?;
+    if payload.get("recovery_page").and_then(Value::as_bool) == Some(true) {
+        let fields = &["id", "status", "created_at", "last_poll_at", "last_poll_decision",
+            "poll_count", "poll_interval", "max_polls", "condition_kind", "condition_command", "condition_regex"];
+        let base = format!(
+            "SELECT {} FROM storage_timers WHERE user_id=? AND status='active'",
+            fields.join(", "),
+        );
+        let order = "ORDER BY created_at DESC, id DESC LIMIT ?";
+        let rows = if let Some(before) = payload.get("before") {
+            let Some(cursor) = before.as_object() else {
+                return fail("database_invalid_payload", "Invalid timer recovery cursor");
+            };
+            let Some(created_at) = cursor.get("created_at").and_then(Value::as_str) else {
+                return fail("database_invalid_payload", "Invalid timer recovery timestamp");
+            };
+            let id = timer_id(cursor)?;
+            session.fetch_all(
+                &format!("{base} AND (created_at, id) < (?, ?) {order}"),
+                &params![user_id, created_at, &id, limit],
+            )?
+        } else {
+            session.fetch_all(&format!("{base} {order}"), &params![user_id, limit])?
+        };
+        let rows = rows.iter().map(|row| {
+            let timer = document(row, fields, &["poll_count", "poll_interval", "max_polls"])?;
+            Ok(tofu_contracts::timer_management::recovery_projection(&timer))
+        }).collect::<OpResult<_>>()?;
+        return Ok(Value::Array(rows));
+    }
     let sql = format!(
         "SELECT {} FROM storage_timers WHERE user_id=? \
          ORDER BY CASE status WHEN 'active' THEN 0 ELSE 1 END, created_at DESC LIMIT ?",
@@ -130,6 +201,9 @@ fn timer_active_count(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
 }
 
 fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(creation) = payload.get("literal_creation") {
+        return timer_create_literal(session, payload, creation);
+    }
     let timer_id = timer_id(payload)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     for key in ["conv_id", "continuation_message"] {
@@ -179,7 +253,52 @@ fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     session.execute(&format!("INSERT INTO storage_timers ({columns}) VALUES ({placeholders})"), &fields)?;
     let row = session.fetch_one(&format!("SELECT {columns} FROM storage_timers WHERE id = ?"), &params![&timer_id])?;
     let Some(row) = row else { return crate::error::internal("created timer is missing") };
+    session.hint_queue_changed();
     Ok(json!({"applied": true, "timer": timer_document(&row)?}))
+}
+
+fn timer_create_literal(session: &Session<'_>, payload: &Payload, creation: &Value) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{
+        permits_literal_conversation, permits_literal_creation, permits_timer_creator_evidence,
+        LiteralTimerCreation, CREATOR_EVIDENCE_NAMESPACE,
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "user_id" | "literal_creation")) {
+        return fail("database_protocol_error", "Conflicting literal timer creation fields");
+    }
+    let Ok(request) = serde_json::from_value::<LiteralTimerCreation>(creation.clone()) else {
+        return fail("database_protocol_error", "Invalid literal timer creation");
+    };
+    if !request.valid() {
+        return fail("database_protocol_error", "Invalid literal timer creation");
+    }
+    let owner = timer_owner(payload)?;
+    let task_id = request.task_id();
+    super::turns::require_owner_publication_claim(
+        session, &request.attempt_id, &task_id, owner, &request.worker_claim,
+    )?;
+    let Some((config, settings, mode)) = super::turns::current_main_attempt(
+        session, owner, &request.conversation_id, &request.turn_id, &request.attempt_id, &task_id,
+    )? else {
+        return fail("database_conflict", "Timer creation requires the current owner conversation attempt");
+    };
+    if mode != "conversation_executor" || !permits_literal_creation(&config)
+        || !permits_literal_conversation(&request.conversation_id, &settings)
+    {
+        return fail("database_forbidden", "Timer creation requires an enabled owner conversation");
+    }
+    let now = tofu_contracts::utc::format_utc_iso8601(super::core::records::now_ms() / 1000);
+    let fields = request.storage_fields(owner as u64, &now);
+    let receipt = timer_create(session, fields.as_object().unwrap())?;
+    if permits_timer_creator_evidence(&request.conversation_id, &settings) {
+        if let Some(evidence) = request.creator_evidence(owner as u64, None, &config) {
+            let record = json!({
+                "namespace":CREATOR_EVIDENCE_NAMESPACE,"key":format!("{owner}:{}", request.timer_id),
+                "expected_version":0,"value":evidence,
+            });
+            super::core::records::record_put_owned(session, record.as_object().unwrap())?;
+        }
+    }
+    Ok(receipt)
 }
 
 fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -187,6 +306,9 @@ fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = timer_owner(payload)?;
     session.lock_key("timer", &timer_id);
     let now = match payload.get("now") {
+        None => SqlValue::Text(tofu_contracts::utc::format_utc_iso8601(
+            crate::ops::core::records::now_ms() / 1000,
+        )),
         Some(value) if crate::json::truthy(value) => bind(value)?,
         _ => SqlValue::Text(String::new()),
     };
@@ -195,6 +317,17 @@ fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
          WHERE id=? AND user_id=? AND status='active'",
         &params![&now, &now, &timer_id, user_id],
     )?;
+    if changed != 0 {
+        if let Some(row) = session.fetch_one(
+            "SELECT poll_count FROM storage_timers WHERE id=? AND user_id=?",
+            &params![&timer_id, user_id],
+        )? {
+            super::worker_jobs::request_timer_evaluation_cancel(
+                session, user_id, &timer_id, row.int("poll_count")?,
+            )?;
+        }
+        session.hint_queue_changed();
+    }
     Ok(json!({"changed": changed != 0}))
 }
 
@@ -219,7 +352,7 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return fail("database_protocol_error", "Unexpected timer delivery field");
     }
     let Some(delivery) = payload["delivery"].as_object().filter(|value| {
-        value.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision"))
+        value.keys().all(|key| matches!(key.as_str(), "config" | "now" | "expected_revision" | "only_if_ready"))
     }) else {
         return fail("database_protocol_error", "Invalid timer delivery");
     };
@@ -231,6 +364,11 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if expected_revision.is_some_and(|revision| revision.as_u64().is_none()) {
         return fail("database_protocol_error", "Invalid timer conversation revision");
     }
+    let only_if_ready = match delivery.get("only_if_ready") {
+        None | Some(Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return fail("database_protocol_error", "Invalid timer readiness requirement"),
+    };
     let id = timer_id(payload)?;
     let owner = timer_owner(payload)?;
     session.lock_key("timer", &id);
@@ -241,6 +379,9 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let status = timer["status"].as_str().unwrap_or("");
     if status != "active" {
         return Ok(json!({"outcome":"inactive","status":status}));
+    }
+    if only_if_ready && timer["last_poll_decision"] != "ready" {
+        return Ok(json!({"outcome":"not_ready"}));
     }
     if config["planMode"] == true {
         return Ok(json!({"outcome":"busy"}));
@@ -305,7 +446,10 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if timer_update(session, &changes)?["changed"] != true {
         return fail("database_conflict", "Timer changed during delivery");
     }
-    let result = json!({"outcome":outcome,"execution_task_id":task});
+    let mut result = json!({"outcome":outcome,"execution_task_id":task});
+    if only_if_ready {
+        result["reason"] = json!(timer["last_poll_reason"].as_str().unwrap_or(""));
+    }
     if publication["_storageCommitContract"].is_string() {
         publication["value"] = result;
         Ok(publication)
@@ -315,6 +459,38 @@ fn deliver_timer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 }
 
 fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if let Some(check) = payload.get("literal_check") {
+        return timer_literal_check(session, payload, check);
+    }
+    if let Some(evaluation) = payload.get("evaluation") {
+        if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
+            return fail("database_protocol_error", "Conflicting timer evaluation fields");
+        }
+        let Ok(admission) = serde_json::from_value::<tofu_contracts::timer_management::EvaluationAdmission>(
+            evaluation.clone(),
+        ) else {
+            return fail("database_protocol_error", "Invalid timer evaluation admission");
+        };
+        if !admission.valid() {
+            return fail("database_protocol_error", "Invalid timer evaluation admission");
+        }
+        let timer_id = timer_id(payload)?;
+        let owner = timer_owner(payload)?;
+        session.lock_key("timer", &timer_id);
+        let row = session.fetch_one_for_update(
+            &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+            &params![&timer_id, owner],
+        )?;
+        let Some(row) = row else { return Ok(json!({"outcome":"missing"})); };
+        let timer = timer_document(&row)?;
+        if let Some(outcome) =
+            tofu_contracts::timer_management::evaluation_refusal(&timer, admission.poll_count)
+        {
+            return Ok(json!({"outcome":outcome}));
+        }
+        let admitted = super::worker_jobs::admit_timer_evaluation(session, owner, &timer_id, &admission)?;
+        return Ok(json!({"outcome":if admitted {"admitted"} else {"already_admitted"}}));
+    }
     if payload.contains_key("delivery") {
         return deliver_timer(session, payload);
     }
@@ -342,6 +518,57 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let changed =
         session.execute(&format!("UPDATE storage_timers SET {}{where_clause}", assignments.join(", ")), &params)?;
     Ok(json!({"changed": changed != 0}))
+}
+
+fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{
+        evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result, LiteralCheck,
+    };
+    if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "literal_check")) {
+        return fail("database_protocol_error", "Conflicting literal timer check fields");
+    }
+    let Ok(request) = serde_json::from_value::<LiteralCheck>(check.clone()) else {
+        return fail("database_protocol_error", "Invalid literal timer check");
+    };
+    if !request.valid() {
+        return fail("database_protocol_error", "Invalid literal timer check");
+    }
+    let id = timer_id(payload)?;
+    let owner = timer_owner(payload)?;
+    session.lock_key("timer", &id);
+    let row = session.fetch_one_for_update(
+        &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+        &params![&id, owner],
+    )?;
+    let Some(row) = row else { return Ok(json!({"outcome":"missing"})); };
+    let timer = timer_document(&row)?;
+    if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
+        return Ok(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
+    }
+    let Some(ready) = literal_condition(&timer) else {
+        return Ok(json!({"outcome":"unsupported"}));
+    };
+    let now_ms = super::core::records::now_ms() as u64;
+    if request.due && literal_due_at(&timer).is_none_or(|due| due > now_ms) {
+        return Ok(json!({"outcome":"not_due"}));
+    }
+    let evaluation = super::worker_jobs::start_literal_timer_check(session, owner, &id, &request)?;
+    let (decision, reason) = literal_result(ready);
+    let poll_time = if request.due {
+        tofu_contracts::utc::format_timestamp_millis(now_ms)
+    } else {
+        request.now
+    };
+    let body = json!({
+        "timer_id":id, "user_id":owner, "poll_time":poll_time,
+        "poll_id":evaluation_poll_id(&id, request.poll_count), "decision":decision,
+        "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
+        "evaluation":{"poll_count":request.poll_count,
+            "worker_claim":{"worker_id":evaluation.worker_claim.worker_id,
+                "fencing_token":evaluation.worker_claim.fencing_token}},
+    });
+    timer_poll_commit(session, body.as_object().unwrap())?;
+    Ok(json!({"outcome":decision,"reason":reason,"poll_count":request.poll_count + 1}))
 }
 
 fn poll_append(session: &Session<'_>, payload: &Payload, require_active: bool) -> OpResult<Value> {
@@ -397,13 +624,48 @@ fn timer_poll_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value
 }
 
 fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let timer_id = timer_id(payload)?;
+    let user_id = timer_owner(payload)?;
+    session.lock_key("timer", &timer_id);
+    let row = session.fetch_one_for_update(
+        &format!("SELECT {} FROM storage_timers WHERE id=? AND user_id=?", columns()),
+        &params![&timer_id, user_id],
+    )?;
+    let Some(row) = row else { return fail("database_not_found", "Timer not found"); };
+    let timer = timer_document(&row)?;
+    let evaluation = if let Some(value) = payload.get("evaluation") {
+        use tofu_contracts::timer_management::{evaluation_poll_id, evaluation_refusal, EvaluationAdmission};
+        let Ok(admission) = serde_json::from_value::<EvaluationAdmission>(value.clone()) else {
+            return fail("database_protocol_error", "Invalid timer evaluation commitment");
+        };
+        let poll_id = required_text(payload, "poll_id", 80)?;
+        if !admission.valid()
+            || evaluation_poll_id(&timer_id, admission.poll_count).as_deref() != Some(poll_id.as_str())
+        {
+            return fail("database_protocol_error", "Invalid timer evaluation commitment");
+        }
+        if evaluation_refusal(&timer, admission.poll_count).is_some() {
+            return fail("database_conflict", "Timer evaluation frontier changed");
+        }
+        Some((admission, poll_id))
+    } else {
+        if timer["status"] == "active" {
+            if let Some(count) = timer["poll_count"].as_i64() {
+                if super::worker_jobs::timer_evaluation_admitted(session, user_id, &timer_id, count)? {
+                    return fail("database_conflict", "The admitted timer evaluation requires its Worker claim");
+                }
+            }
+        }
+        None
+    };
     let mut result = poll_append(session, payload, true)?;
     if result["inserted"] != Value::Bool(true) {
+        if evaluation.is_some() {
+            return fail("database_conflict", "Timer evaluation did not publish a new poll");
+        }
         result["advanced"] = Value::Bool(false);
         return Ok(result);
     }
-    let timer_id = timer_id(payload)?;
-    let user_id = timer_owner(payload)?;
     let poll_time = required_text(payload, "poll_time", 64)?;
     let changed = session.execute(
         "UPDATE storage_timers SET poll_count=poll_count+1, \
@@ -421,7 +683,11 @@ fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     if changed == 0 {
         return fail("database_not_found", "Timer not found");
     }
+    if let Some((admission, poll_id)) = evaluation {
+        super::worker_jobs::settle_timer_evaluation(session, user_id, &timer_id, &admission, &poll_id)?;
+    }
     result["advanced"] = Value::Bool(true);
+    session.hint_queue_changed();
     Ok(result)
 }
 

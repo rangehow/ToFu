@@ -7,7 +7,7 @@
 //! applies their plans to owned state and passes caller-provided wall-clock
 //! timestamps so tests can advance time deterministically.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{Mutex, MutexGuard};
 
 use serde_json::{json, Map, Value};
@@ -100,6 +100,7 @@ impl Command {
 
 #[derive(Debug, Clone)]
 struct StreamRecord {
+    owner_scope: String,
     chunks: BTreeMap<i64, (String, String)>,
     done: bool,
     done_seq: Option<i64>,
@@ -109,8 +110,9 @@ struct StreamRecord {
 }
 
 impl StreamRecord {
-    fn new(updated_at: f64) -> Self {
+    fn new(updated_at: f64, owner_scope: &str) -> Self {
         Self {
+            owner_scope: owner_scope.to_owned(),
             chunks: BTreeMap::new(),
             done: false,
             done_seq: None,
@@ -244,6 +246,9 @@ impl DesktopEngine {
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_default();
+        if let Some(node) = meta.get("agent_id").and_then(Value::as_str) {
+            record.insert("wire_agent_id".into(), json!(node));
+        }
         let active_ids = merged
             .get("active_command_ids")
             .and_then(Value::as_array)
@@ -309,6 +314,7 @@ impl DesktopEngine {
             "connection_epoch",
             "connected_at",
             "lost_epoch",
+            "wire_agent_id",
         ];
         Value::Object(
             obj.iter()
@@ -498,7 +504,15 @@ impl DesktopEngine {
             device_lost: false,
             settled: false,
         };
-        self.lock().commands.insert(cmd_id.clone(), command);
+        let mut inner = self.lock();
+        if inner
+            .streams
+            .get(&cmd_id)
+            .is_some_and(|entry| entry.owner_scope != command.user_id)
+        {
+            inner.streams.remove(&cmd_id);
+        }
+        inner.commands.insert(cmd_id.clone(), command);
         Ok(Value::String(cmd_id))
     }
 
@@ -564,6 +578,22 @@ impl DesktopEngine {
             .commands
             .values()
             .filter(|command| !command.settled)
+            .count()
+    }
+
+    pub fn pending_commands_for_agents(&self, user_id: &str, agents: &HashSet<String>) -> usize {
+        self.lock()
+            .commands
+            .values()
+            .filter(|command| {
+                !command.settled
+                    && command.user_id == user_id
+                    && command
+                        .target_agent_id
+                        .as_ref()
+                        .or(command.claimed_agent_id.as_ref())
+                        .is_some_and(|agent| agents.contains(agent))
+            })
             .count()
     }
 
@@ -864,7 +894,7 @@ impl DesktopEngine {
                 let entry = inner
                     .streams
                     .entry(cid.clone())
-                    .or_insert_with(|| StreamRecord::new(now));
+                    .or_insert_with(|| StreamRecord::new(now, user_id));
                 entry.updated_at = mutation
                     .get("updated_at")
                     .and_then(Value::as_f64)
@@ -953,9 +983,40 @@ impl DesktopEngine {
     }
 
     pub fn stream_frames(&self, cmd_id: &str, since_seq: i64, now: f64) -> DesktopResult<Value> {
+        self.read_stream_frames(cmd_id, since_seq, now, None)
+    }
+
+    pub fn owned_command_stream(
+        &self,
+        cmd_id: &str,
+        owner_scope: &str,
+        now: f64,
+    ) -> DesktopResult<Value> {
+        let frames = self.read_stream_frames(cmd_id, 0, now, Some(owner_scope))?;
+        if frames.is_null() {
+            return Ok(Value::Null);
+        }
+        bridge_op(
+            "desktop_bridge_reassemble_stream",
+            &json!({"frames":frames[0],"done":frames[1]}),
+        )
+        .map_err(DesktopError::from)
+    }
+
+    fn read_stream_frames(
+        &self,
+        cmd_id: &str,
+        since_seq: i64,
+        now: f64,
+        owner_scope: Option<&str>,
+    ) -> DesktopResult<Value> {
         self.sweep_streams(now)?;
         let inner = self.lock();
-        let Some(entry) = inner.streams.get(cmd_id) else {
+        let Some(entry) = inner
+            .streams
+            .get(cmd_id)
+            .filter(|entry| owner_scope.is_none_or(|owner| owner == entry.owner_scope))
+        else {
             return Ok(Value::Null);
         };
         let frames: Vec<Value> = entry
@@ -1066,7 +1127,7 @@ impl DesktopEngine {
 
     pub fn disconnect_credential(&self, key_id: &str, user_id: &str) -> DesktopResult<Value> {
         if key_id.is_empty() {
-            return Ok(json!({ "removed_agents": [], "settled": [] }));
+            return Ok(json!({ "removed_agents": [], "wire_agent_ids": [], "settled": [] }));
         }
         let mut inner = self.lock();
         let commands: Vec<Value> = inner
@@ -1093,9 +1154,18 @@ impl DesktopEngine {
                     .collect()
             })
             .unwrap_or_default();
-        for agent_id in &removed {
-            inner.agents.remove(agent_id);
-        }
+        let mut wire_agent_ids: Vec<String> = removed
+            .iter()
+            .map(|agent_id| {
+                inner
+                    .agents
+                    .remove(agent_id)
+                    .and_then(|agent| agent["wire_agent_id"].as_str().map(str::to_owned))
+                    .unwrap_or_else(|| agent_id.clone())
+            })
+            .collect();
+        wire_agent_ids.sort_unstable();
+        wire_agent_ids.dedup();
         let mut settled = Vec::new();
         for cid in plan
             .get("settled_commands")
@@ -1115,7 +1185,9 @@ impl DesktopEngine {
             }
             settled.push(json!({ "id": cid, "error": message }));
         }
-        Ok(json!({ "removed_agents": removed, "settled": settled }))
+        Ok(
+            json!({ "removed_agents": removed, "wire_agent_ids": wire_agent_ids, "settled": settled }),
+        )
     }
 
     pub fn settle_lost_claims(

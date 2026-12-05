@@ -15,6 +15,9 @@ use std::io;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
+use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -206,6 +209,8 @@ struct RunCore {
 struct RunState {
     #[serde(default)]
     continuity_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    role_chain: Option<tofu_contracts::orchestration_role_chain::Cursor>,
     status: String,
     final_text: String,
     error: Value,
@@ -1145,6 +1150,7 @@ fn definition_change(
 fn initial_state(now: u64) -> RunState {
     RunState {
         continuity_pending: false,
+        role_chain: None,
         status: "pending".into(),
         final_text: String::new(),
         error: Value::Null,
@@ -1226,19 +1232,42 @@ fn run_create(
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     let completed = p.get("completed_control_flow");
-    let role = p.get(text_role::FIELD).map(|value| text_role::plan(value, label)).transpose()?;
-    if role.is_some() && (completed.is_some() || p.contains_key("definition")) {
-        return Err(invalid_input("orchestration run admits exactly one prepared definition"));
+    let role = p
+        .get(text_role::FIELD)
+        .map(|value| text_role::plan(value, label))
+        .transpose()?;
+    let human = p
+        .get(human_gate::OPEN_FIELD)
+        .map(|value| {
+            serde_json::from_value::<HumanGateOpening>(value.clone())
+                .map_err(|_| invalid_input("invalid durable human gate opening"))
+        })
+        .transpose()?;
+    if human.is_some()
+        && (!label.is_empty()
+            || role.is_some()
+            || completed.is_some()
+            || p.contains_key("definition"))
+    {
+        return Err(invalid_input(
+            "orchestration admits one owner-scoped durable human gate",
+        ));
     }
-    let definition = match (&role, completed) {
-        (Some(role), _) => Value::Object(role.definition.clone()),
-        (None, Some(value)) => Value::Object(object(
+    if role.is_some() && (completed.is_some() || p.contains_key("definition")) {
+        return Err(invalid_input(
+            "orchestration run admits exactly one prepared definition",
+        ));
+    }
+    let definition = match (&human, &role, completed) {
+        (Some(gate), _, _) => Value::Object(gate.definition.clone()),
+        (None, Some(role), _) => Value::Object(role.definition.clone()),
+        (None, None, Some(value)) => Value::Object(object(
             value
                 .as_object()
                 .ok_or_else(|| invalid_input("invalid completed control flow"))?,
             "definition",
         )?),
-        (None, None) => Value::Object(object(p, "definition")?),
+        (None, None, None) => Value::Object(object(p, "definition")?),
     };
     let now = request.now_ms;
     let core = RunCore {
@@ -1253,12 +1282,49 @@ fn run_create(
         created_at: now,
     };
     let mut state = initial_state(now);
+    if let Some(human) = human {
+        let gate_id = human
+            .request_id(id, &core.input, |bytes| {
+                format!("{:x}", Sha256::digest(bytes))
+            })
+            .filter(|_| !matches!(core.created_by.as_str(), "chat_goal_mode" | "goal_run"))
+            .ok_or_else(|| invalid_input("durable human request does not match its run"))?;
+        state.status = "paused".into();
+        for (index, event) in human.events.iter().enumerate() {
+            if !append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )? {
+                return Err(conflict("durable human gate journal already exists"));
+            }
+        }
+        create_run(database, tx, &core, &state, now)?;
+        return bounded_response(
+            &json!({"created":true,"paused_human_gate":true,"request_id":gate_id}),
+        );
+    }
     if let Some(role) = &role {
         if core.created_by == GOAL_CREATED_BY {
-            return Err(invalid_input("an orchestration text role is not a chat Goal run"));
+            return Err(invalid_input(
+                "an orchestration text role is not a chat Goal run",
+            ));
         }
+        state.role_chain = role.cursor.clone();
         for (index, event) in role.events.iter().enumerate() {
-            append_event(database, tx, &core, &mut state, index as u64 + 1, event.clone(), now)?;
+            append_event(
+                database,
+                tx,
+                &core,
+                &mut state,
+                index as u64 + 1,
+                event.clone(),
+                now,
+            )?;
         }
         create_run(database, tx, &core, &state, now)?;
         return bounded_response(&text_role::stage(database, tx, id, now, role)?);
@@ -1384,6 +1450,18 @@ fn run_update(
 ) -> io::Result<Option<Vec<u8>>> {
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
+    if let Some(proof) = p.get(recovery::FIELD) {
+        if p.contains_key("status") || !label.is_empty() {
+            return Err(invalid_input("invalid deterministic orchestration recovery scope"));
+        }
+        return recover_control_run(database, tx, id, proof, request.now_ms);
+    }
+    if let Some(proof) = p.get(human_gate::FIELD) {
+        if p.contains_key("status") || !label.is_empty() {
+            return Err(invalid_input("invalid durable human decision scope"));
+        }
+        return settle_human_gate(database, tx, id, proof, request.now_ms);
+    }
     let status = text(p, "status", 64)?;
     if !STATUSES.contains(&status) {
         return Err(invalid_input("invalid orchestration run status"));
@@ -1391,6 +1469,15 @@ fn run_update(
     let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"changed":false}));
     };
+    if p.get("native_text_role_stop") == Some(&Value::Bool(true)) {
+        if status != "running" || p.contains_key("native_text_role_entry")
+            || p.contains_key("native_text_role_finish") || p.contains_key("final")
+            || p.contains_key("error")
+        {
+            return Err(invalid_input("invalid orchestration role chain stop"));
+        }
+        return text_role::stop_chain(database, tx, &core, &state, request.now_ms);
+    }
     if let Some(entry) = p.get("native_text_role_entry") {
         if status != "running"
             || p.contains_key("final")
@@ -1404,7 +1491,7 @@ fn run_update(
     if let Some(finish) = p.get("native_text_role_finish") {
         return text_role::finish(database, tx, &core, state, request, status, finish);
     }
-    if text_role::has_resident_role(database, tx, &core, false)? {
+    if text_role::has_resident_role(database, tx, &core, &state, false)? {
         return Err(invalid_input(
             "orchestration role lifecycle requires the role authority",
         ));
@@ -1436,6 +1523,136 @@ fn run_update(
     write_run_state(database, tx, &core, &old, &state, request.now_ms)?;
     bounded_response(&json!({"changed":true}))
 }
+fn settle_human_gate(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    id: &str,
+    proof: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let proof: HumanGateDecision = serde_json::from_value(proof.clone())
+        .map_err(|_| invalid_input("invalid durable human decision"))?;
+    let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), "")? else {
+        return Err(conflict("durable human decision source no longer exists"));
+    };
+    if state.status != "paused"
+        || core.created_at != proof.source_created_at
+        || matches!(core.created_by.as_str(), "chat_goal_mode" | "goal_run")
+        || state.next_event_sequence != proof.source_cursor
+        || text_role::has_resident_role(database, tx, &core, &state, false)?
+    {
+        return Err(conflict("durable human decision source changed"));
+    }
+    let raw = event_page(
+        database,
+        tx,
+        &Request {
+            operation: "orchestration.event.page".into(),
+            payload: Map::from_iter([("run_id".into(), json!(id))]),
+            now_ms,
+        },
+        "",
+    )?
+    .ok_or_else(|| invalid_data("durable human decision returned no source events"))?;
+    let page: Value = decode(&raw, "durable human decision source events")?;
+    let status = proof
+        .terminal_status(&page, now_ms as f64 / 1000.0)
+        .ok_or_else(|| conflict("durable human decision no longer matches the pause"))?;
+    if !proof.legacy_expiry && !proof.owner_cancel {
+        state.final_text = proof.final_text().unwrap_or_default().to_owned();
+    }
+    let cursor = proof.source_cursor;
+    for (offset, event) in proof.into_new_events().enumerate() {
+        if !append_event(
+            database,
+            tx,
+            &core,
+            &mut state,
+            cursor + offset as u64,
+            event,
+            now_ms,
+        )? {
+            return Err(conflict("durable human decision event already exists"));
+        }
+    }
+    state.status = status.into();
+    state.updated_at = now_ms;
+    state.finished_at = now_ms;
+    write_run_state(database, tx, &core, "paused", &state, now_ms)?;
+    bounded_response(&json!({"status":status}))
+}
+
+fn recover_control_run(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    id: &str,
+    proof: &Value,
+    now_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let proof: ControlRecovery = serde_json::from_value(proof.clone())
+        .map_err(|_| invalid_input("invalid deterministic orchestration recovery"))?;
+    let Some((core, mut state)) = read_run(database, tx, id, tx.owner_user_id(), "")? else {
+        return Err(conflict("orchestration recovery source no longer exists"));
+    };
+    let hash = format!("{:x}", Sha256::digest(id.as_bytes()));
+    if core.created_at != proof.source_created_at
+        || state.next_event_sequence != proof.source_cursor
+        || !proof.matches_successor(id, &format!("recover_{}", &hash[..40]))
+        || !recovery::is_interrupted(&state.status, &state.error, &core.created_by)
+        || text_role::has_resident_role(database, tx, &core, &state, false)?
+    {
+        return Err(conflict("orchestration recovery source changed"));
+    }
+    let page = event_page(
+        database,
+        tx,
+        &Request {
+            operation: "orchestration.event.page".into(),
+            payload: Map::from_iter([("run_id".into(), json!(id))]),
+            now_ms,
+        },
+        "",
+    )?
+    .ok_or_else(|| invalid_data("orchestration recovery returned no source events"))?;
+    let page: Value = decode(&page, "orchestration recovery source events")?;
+    if !matches!(
+        recovery::source_history(&page, proof.source_cursor),
+        Some(ControlSourceHistory::Ready)
+    ) || !proof.matches_source_journal(&page)
+    {
+        return Err(conflict(
+            "orchestration recovery source has ambiguous events",
+        ));
+    }
+    let successor = Request {
+        operation: "orchestration.run.create".into(),
+        payload: Map::from_iter([
+            ("run_id".into(), json!(proof.successor_run_id)),
+            ("orch_id".into(), json!(core.orch_id)),
+            ("name".into(), json!(core.name)),
+            ("input".into(), json!(core.input)),
+            ("created_by".into(), json!(core.created_by)),
+            (
+                "completed_control_flow".into(),
+                proof.completion(&core.definition),
+            ),
+        ]),
+        now_ms,
+    };
+    run_create(database, tx, &successor, "")?;
+    append_event(
+        database,
+        tx,
+        &core,
+        &mut state,
+        proof.source_cursor,
+        recovery::claim_event(&proof.successor_run_id),
+        now_ms,
+    )?;
+    write_run_state(database, tx, &core, "error", &state, now_ms)?;
+    bounded_response(&json!({"successor_run_id":proof.successor_run_id}))
+}
+
 fn error_value(p: &Map<String, Value>) -> Value {
     p.get("error").cloned().unwrap_or(Value::Null)
 }
@@ -1549,7 +1766,7 @@ fn retire_owner(
         };
         if !is_terminal(&s.status)
             && !durable_human_wait(database, tx, &c, &s)?
-            && !text_role::has_resident_role(database, tx, &c, true)?
+            && !text_role::has_resident_role(database, tx, &c, &s, true)?
         {
             targets.push((c, s));
             if targets.len() > MAX_ORCHESTRATION_MAINTENANCE_ROWS {
@@ -1607,7 +1824,7 @@ fn retire_all(
             return Err(invalid_data("active run index points to terminal state"));
         }
         if durable_human_wait(database, tx, &c, &s)?
-            || text_role::has_resident_role(database, tx, &c, true)?
+            || text_role::has_resident_role(database, tx, &c, &s, true)?
         {
             continue;
         }
@@ -1673,6 +1890,9 @@ fn run_delete(
     let Some((core, state)) = read_run(database, tx, id, tx.owner_user_id(), label)? else {
         return bounded_response(&json!({"deleted":false}));
     };
+    if state.role_chain.is_some() && !is_terminal(&state.status) {
+        return Err(conflict("active orchestration role chain requires settlement before deletion"));
+    }
     database.entity_delete(tx, run_core_key(tx, id)?)?;
     database.entity_delete(tx, run_state_key(tx, id)?)?;
     database.entity_delete(tx, run_claim_key(tx, id)?)?;
@@ -1740,7 +1960,7 @@ fn event_write(
     }
     let sequence = integer(p, "sequence", None)?;
     let event = Value::Object(object(p, "event")?);
-    if text_role::has_resident_role(database, tx, &core, false)? {
+    if text_role::has_resident_role(database, tx, &core, &state, false)? {
         return Err(invalid_input(
             "orchestration role replay requires the role authority",
         ));

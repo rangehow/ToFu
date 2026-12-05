@@ -83,7 +83,7 @@ fn usage(map: &Map<String, Value>, field: &str) -> Result<Value, PublishedResume
     Ok(object_field(map, field)?.map_or(Value::Null, |value| Value::Object(value.clone())))
 }
 
-fn verified_artifacts(
+pub(super) fn verified_artifacts(
     record: &Value,
     count: usize,
 ) -> Result<Vec<&Map<String, Value>>, PublishedResumeError> {
@@ -251,6 +251,11 @@ where
     Ok(publication_checkpoint())
 }
 
+pub(super) fn evaluation_checkpoint(artifact: Value) -> Value {
+    json!({"ok":true, "checkpoint_version":STAGES[3].1,
+        "checkpoint_contract":checkpoint_contracts()[3], "artifact":artifact})
+}
+
 fn publication_checkpoint() -> Value {
     json!({
         "ok": true,
@@ -266,6 +271,50 @@ pub struct AtomicDiscoveryPublication {
     pub artifacts: Value,
     pub checkpoint: Value,
     pub result: Value,
+}
+
+/// Build the canonical compare-and-set write for the run, index and artifacts.
+/// Callers supply the selected authority's protocol and both read versions.
+pub fn publication_write(
+    mut record: Value,
+    result: Value,
+    artifacts: Option<Value>,
+    key: &str,
+    owner: u64,
+    record_version: u64,
+    index_version: u64,
+    protocol: &str,
+    mutation_time: i64,
+) -> Map<String, Value> {
+    record["status"] = json!(if result["degraded"] == true {
+        "degraded"
+    } else {
+        "done"
+    });
+    record["result"] = result;
+    record["updated_at"] = json!(mutation_time.max(record["updated_at"].as_i64().unwrap_or(0)));
+    record["published_resume_v1"] = json!(true);
+    if let Some(fields) = record.as_object_mut() {
+        for field in ["error", "failed_stage", "execution_limit_reason"] {
+            fields.remove(field);
+        }
+    }
+    let mut payload = Map::from_iter([
+        ("namespace".into(), json!("research.runs.v1")),
+        ("key".into(), json!(key)),
+        ("user_id".into(), json!(owner)),
+        ("expected_version".into(), json!(protocol)),
+        (
+            "research_resume_record_version".into(),
+            json!(record_version),
+        ),
+        ("research_resume_index_version".into(), json!(index_version)),
+        ("value".into(), record),
+    ]);
+    if let Some(artifacts) = artifacts {
+        payload.insert("publication_pair".into(), artifacts);
+    }
+    payload
 }
 
 pub fn prepare_atomic_publication(

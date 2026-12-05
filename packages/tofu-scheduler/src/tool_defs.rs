@@ -285,43 +285,7 @@ pub fn timer_tool_create() -> Value {
     })
 }
 
-pub fn timer_tool_manage() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": "timer_manage",
-            "description": concat!(
-                "Manage Timer Watchers — cancel, check status, list active timers, ",
-                "or view the poll log."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["cancel", "status", "list", "log"],
-                        "description": concat!(
-                            "'cancel' — cancel an active timer\n",
-                            "'status' — get details of a specific timer\n",
-                            "'list' — list all timers\n",
-                            "'log' — view poll log for a timer"
-                        )
-                    },
-                    "timer_id": {
-                        "type": "string",
-                        "description": "Timer ID (required for cancel/status/log)"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max log entries to return (default 20)",
-                        "default": 20
-                    }
-                },
-                "required": ["action"]
-            }
-        }
-    })
-}
+pub use tofu_contracts::timer_management::specification as timer_tool_manage;
 
 pub fn all_tool_definitions() -> Value {
     json!({

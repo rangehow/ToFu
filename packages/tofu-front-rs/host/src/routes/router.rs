@@ -379,12 +379,12 @@ fn json_truthy(value: Option<&Value>) -> bool {
     }
 }
 
-enum BindingError {
+pub(super) enum BindingError {
     BadRequest(String),
     Storage(RouteStorageError),
 }
 
-async fn read_coordination_binding(
+pub(super) async fn read_coordination_binding(
     routes: &NativeRoutes,
     owner_id: i64,
     raw_path: &str,

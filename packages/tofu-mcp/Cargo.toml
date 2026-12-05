@@ -15,7 +15,7 @@ path = "src/main.rs"
 
 [features]
 default = ["native-network"]
-native-network = ["dep:tofu-channels-router", "dep:getrandom", "dep:tofu-core-lib", "dep:tofu-search-native", "dep:tofu-storage-client", "dep:tofu-turn-lifecycle", "reqwest/socks"]
+native-network = ["dep:tofu-channels-router", "dep:getrandom", "dep:tofu-core-lib", "dep:tofu-search-native", "dep:tofu-storage-client", "dep:tofu-turn-lifecycle", "dep:tofu-resource-fabric", "dep:rustix", "dep:base64", "reqwest/socks"]
 provider-streaming = ["native-network", "dep:tofu-core-rs"]
 
 [[test]]
@@ -28,6 +28,7 @@ required-features = ["native-network"]
 
 [dependencies]
 tofu-channels-router = { path = "../tofu-channels-router", optional = true, features = ["native-outbox"] }
+tofu-resource-fabric = { path = "../tofu-resource-fabric", optional = true }
 getrandom = { version = "0.4", optional = true }
 tofu-core-lib = { path = "../tofu-core-lib", optional = true }
 tofu-core-rs = { path = "../tofu-core-rs", optional = true }
@@ -36,7 +37,7 @@ tofu-storage-client = { path = "../tofu-storage-client", optional = true }
 tofu-turn-lifecycle = { path = "../tofu-turn-lifecycle", optional = true }
 rmcp = { version = "=3.11.0", default-features = false, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest"] }
 process-wrap = { version = "10", features = ["tokio1"] }
-tokio = { version = "1", features = ["rt", "macros", "time", "sync", "process", "io-util", "io-std", "net"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync", "process", "io-util", "io-std", "net", "fs"] }
 tokio-util = "0.7"
 async-trait = "0.1"
 http = "1"
@@ -44,6 +45,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"
 sha2 = "0.10"
+base64 = { version = "0.22", optional = true }
+rustix = { version = "1", features = ["fs"], optional = true }
 libc = "0.2"
 toml = "0.9"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }

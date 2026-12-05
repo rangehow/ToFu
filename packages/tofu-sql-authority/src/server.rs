@@ -444,11 +444,29 @@ impl Server {
                 health["ownerScopedWorkerClaims"] = json!(1);
                 if self.backend.backend_name() == "sqlite" {
                     health["ownerScopedTurnEvents"] = json!(1);
+                    health["ownerScopedConversationAttemptBounds"] = json!(1);
+                    health["ownerScopedConversationAttemptEvents"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
+                        health["ownerScopedDesktopPairing"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaits"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaitDelivery"] = json!(1);
+                        health["ownerScopedDesktopConnectionObservation"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaitSelector"] = json!(1);
+                        health["ownerScopedDesktopConfirmation"] = json!(1);
+                        health["ownerScopedDesktopDefaults"] = json!(1);
+                        health["ownerScopedDesktopReplacement"] = json!(1);
                         health["ownerScopedOrchestrationRoleAdmission"] = json!(1);
                         health["ownerScopedOrchestrationRoleExecution"] = json!(1);
+                        health["ownerScopedOrchestrationRoleChain"] = json!(1);
+                        health["ownerScopedOrchestrationFirstEdgeBranch"] = json!(1);
+                        health["ownerScopedOrchestrationChecklistRole"] = json!(1);
+                        health["ownerScopedOrchestrationFirstEdgeChecklist"] = json!(1);
+                        health["ownerScopedOrchestrationControlRecovery"] = json!(1);
+                        health["ownerScopedOrchestrationHumanGate"] = json!(1);
+                        health["ownerScopedOrchestrationHumanGateOpen"] = json!(1);
                     }
                 }
                 if let Some(pipeline) = self.backend.logical_outbox() {
@@ -512,6 +530,22 @@ impl Server {
         {
             return Err(StorageError::new("database_forbidden", "Invalid native manual compaction scope"));
         }
+        let device_wait = payload.get(tofu_contracts::desktop_device_waits::NATIVE_SCOPE) == Some(&Value::Bool(true));
+        if (payload.contains_key(tofu_contracts::desktop_device_waits::REGISTER)
+            || payload.contains_key(tofu_contracts::desktop_device_waits::DELIVER)
+            || payload.contains_key(tofu_contracts::desktop_device_waits::OBSERVE)) && !device_wait {
+            return Err(StorageError::new("database_forbidden", "Native desktop wait mutation requires its owner scope"));
+        }
+        if device_wait && self.backend.backend_name() != "sqlite" {
+            return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
+        }
+        let draft_scope = payload.get("namespace").and_then(Value::as_str)
+            == Some(tofu_contracts::research_protocol_draft::NAMESPACE)
+            || (operation.starts_with("billing.") && payload.get("ref_id").and_then(Value::as_str)
+                .and_then(tofu_contracts::research_protocol_draft::request_digest).is_some());
+        if draft_scope && !compaction {
+            return Err(StorageError::new("database_forbidden", "Research protocol draft requires its scoped authority"));
+        }
         let spec = self.resolve(&operation, &kind)?;
         let receipt_required = spec.requires_receipt(payload) ||
             (matches!(operation.as_str(), "turn.event.record" | "turn.event.record_batch")
@@ -520,7 +554,19 @@ impl Server {
             if compaction {
                 crate::native_manual_compaction::authorize(session, &operation, payload)?;
             }
-            let result = (spec.handler)(session, payload)?;
+            if matches!(operation.as_str(), "record.get" | "record.list" | "record.put" | "record.delete") {
+                crate::ops::desktop_pairing::authorize(session, &operation, payload)?;
+            }
+            if operation == "record.device_policy_commit" && payload.contains_key("owner_user_id") {
+                crate::ops::desktop_pairing::authorize_device_policy(session, payload)?;
+            }
+            let result = if device_wait && operation == "credential.touch" {
+                crate::ops::desktop_device_waits::observe(session, payload)?
+            } else if device_wait {
+                crate::ops::desktop_device_waits::execute(session, &operation, payload)?
+            } else {
+                (spec.handler)(session, payload)?
+            };
             match spec.after {
                 Some(after) => after(session, &operation, payload, result),
                 None => Ok(result),

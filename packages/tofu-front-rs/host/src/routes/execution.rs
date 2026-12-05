@@ -12,6 +12,8 @@ use std::time::SystemTime;
 use http::StatusCode;
 use serde_json::Value;
 pub use tofu_contracts::live_guidance::{LiveGuidanceCommand, LiveGuidanceTarget};
+pub use tofu_contracts::direct_model_pricing;
+pub use tofu_contracts::research_protocol_draft as research_draft_contract;
 
 /// A typed refusal from the composed execution owner.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -68,9 +70,86 @@ pub struct CompactionBilling {
     pub margin: f64,
 }
 
+pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
+    tofu_research::json_util::canonical_digest(&Value::Array(messages.to_vec()))
+}
+
+pub struct ResearchDraftRequest {
+    pub messages: Vec<Value>,
+    pub scope: research_draft_contract::DraftScope,
+    pub billing: Option<CompactionBilling>,
+}
+
+type CodexHeaderFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Option<http::HeaderMap>> + Send>>;
+pub type AuthorizeCodexHeaders = Arc<dyn Fn() -> CodexHeaderFuture + Send + Sync>;
+pub const MAX_AUXILIARY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub const AUXILIARY_TIMEOUT_SECS: u64 = 180;
+pub use tofu_oauth::providers::{CODEX_CLIENT_ID, CODEX_TOKEN_URL};
+pub type CodexRefreshFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(StatusCode, Value), StatusCode>> + Send + 'a>,
+>;
+
+pub struct CodexTextRequest {
+    pub owner: i64,
+    pub endpoint: String,
+    pub payload: Vec<u8>,
+    pub authorize: AuthorizeCodexHeaders,
+}
+
+pub type CodexTextFuture<'a> = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<u8>, StatusCode>> + Send + 'a>,
+>;
+
+/// The result of checking a resident owner's durable job capability.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DurableJobAvailability {
+    Available,
+    Unsupported,
+    ProbeUnavailable,
+}
+
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
+        Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
+    fn send_codex_text(&self, _request: CodexTextRequest) -> CodexTextFuture<'_> {
+        Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
     fn supports_durable_orchestration_role(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn draft_research_protocol(&self, _owner: i64, _request: ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
+            "research_draft_worker_unavailable", "Research protocol draft",
+            "The native Research protocol model owner is unavailable"))
+    }
+
+    fn supports_durable_research_review(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn survey_worker_availability(&self, _owner: i64, _job_kind: &str) -> DurableJobAvailability {
+        DurableJobAvailability::Unsupported
+    }
+
+    fn supports_durable_orchestration_role_chain(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn supports_durable_orchestration_first_edge_branch(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn supports_durable_orchestration_checklist_role(&self, _owner: i64) -> bool {
+        false
+    }
+
+    fn supports_durable_orchestration_first_edge_checklist(&self, _owner: i64) -> bool {
         false
     }
 

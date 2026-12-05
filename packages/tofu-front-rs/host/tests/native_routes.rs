@@ -778,6 +778,10 @@ impl ApiStoragePort for MockApiStore {
                     return Ok(json!({"changed": false}));
                 };
                 if let Some(obj) = row.as_object_mut() {
+                    if let Some(control) = tofu_contracts::scheduler_owner_control::OwnerControl::parse(payload) {
+                        obj.extend(control.updates(obj));
+                        return Ok(json!({"changed": true}));
+                    }
                     for (k, v) in payload {
                         if k != "task_id" && k != "user_id" {
                             obj.insert(k.clone(), v.clone());

@@ -11,6 +11,9 @@ const MAX_REACHABLE_ASSIGNMENTS: usize = 128;
 const CONSULTATION: &str = "_projectConsultationV1";
 const ADMISSION: &str = "_projectDispatchAdmission";
 
+// historyPage.assignments.maxItems in contracts/project_dispatch_v1.schema.json.
+pub const HISTORY_PAGE_ROWS: usize = 32;
+
 /// Text prerequisites use a review and a result revision. A checkpoint
 /// reference also requires delivery and workspace evidence.
 pub fn text_references<'a>(request: &'a Value, assignment_id: &str) -> Option<&'a [Value]> {

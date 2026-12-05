@@ -15,7 +15,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Row, Session};
 
-const HEADER_PAGE_ROWS: i64 = 1000;
+use super::HEADER_PAGE_ROWS;
 const HEADER_COLUMNS: &str =
     "turn_id,parent_turn_id,status,current_attempt_id,projection_revision,model_context_display_offset,ordinal";
 const CURSOR_OUTSIDE: &str = "context page cursor is outside the selected suffix";
@@ -438,8 +438,19 @@ mod tests {
     #[test]
     fn continue_plan_result_checks_history_source_and_settlement_without_writes() {
         let connection = rusqlite::Connection::open_in_memory().unwrap();
-        connection.execute_batch("CREATE TABLE storage_conversation_turns(conversation_id TEXT,user_id INTEGER,turn_id TEXT,lane_id TEXT,ordinal INTEGER,status TEXT); CREATE TABLE storage_generation_attempts(attempt_id TEXT,conversation_id TEXT,turn_id TEXT,status TEXT,task_id TEXT); INSERT INTO storage_conversation_turns VALUES('c',1,'t','main',1,'interrupted'); INSERT INTO storage_generation_attempts VALUES('a','c','t','interrupted','task');").unwrap();
         let session = Session::new(&connection, "test", None, false);
+        crate::schema::initialize_schema(&session).unwrap();
+        connection
+            .execute_batch(
+                "INSERT INTO storage_conversation_turns
+                    (conversation_id,user_id,turn_id,ordinal,actor,status,created_at,updated_at)
+                    VALUES ('c',1,'t',1,'assistant','interrupted',1,1);
+                 INSERT INTO storage_generation_attempts
+                    (attempt_id,conversation_id,turn_id,command_id,status,task_id,operation,base_projection_revision,created_at)
+                    VALUES ('a','c','t','submit','interrupted','task','submit',0,1);",
+            )
+            .unwrap();
+        let changes_before_planning = connection.total_changes();
         let target = session.fetch_one("SELECT * FROM storage_conversation_turns", &[]).unwrap().unwrap();
         let public = json!({"currentAttemptId":"a","projectionRevision":3,"projection":{"content":"kept"},"settlement":{"resumeOptions":["continue"]}});
         let mut request = ContinuePlanRequest {
@@ -474,7 +485,7 @@ mod tests {
                 matches!(error, crate::error::Failure::Storage(error) if error.code == "database_conflict" && error.message == message)
             );
         }
-        assert_eq!(connection.total_changes(), 5);
+        assert_eq!(connection.total_changes(), changes_before_planning + 3);
     }
 
     #[test]

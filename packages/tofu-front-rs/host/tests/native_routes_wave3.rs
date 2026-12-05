@@ -2278,10 +2278,10 @@ async fn automations_all_nine_read_endpoints_and_scope_enforcement() {
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
-// ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Fallthrough)
+// ── Test 6: Orchestrations (Strong ETag, If-Match, Raw Error Envelopes, Paused Runs)
 
 #[tokio::test]
-async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
+async fn orchestrations_defs_tasks_strong_etag_if_match_and_paused_reads() {
     let store = Wave3MockStore::new();
     store.orch_defs.lock().unwrap().insert(
         (1, String::new(), "orch1".to_owned()),
@@ -2457,7 +2457,7 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
     assert_eq!(del_done.json()["data"]["mutation"]["reason"], "accepted");
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Paused run dynamically falls through to Python (`expire_wait`).
+    // A paused run with no expiry evidence remains paused in native detail.
     let paused = send_req(
         server.addr,
         "GET",
@@ -2467,10 +2467,11 @@ async fn orchestrations_defs_tasks_strong_etag_if_match_and_fallthrough() {
     )
     .await;
     assert_eq!(paused.status, 200);
-    assert_eq!(
-        paused.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    let paused_run = paused.json()["data"]["run"].clone();
+    assert_eq!(paused_run["id"], "run_paused");
+    assert_eq!(paused_run["status"], "paused");
+    assert_eq!(paused_run["terminal"], false);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 7: Router State, Instructions CRUD, Watchdog, Portfolio, Delegation
@@ -2723,12 +2724,11 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     // Artifacts read, versions, pin, delete + owner 2 isolation.
     let alist = send_req(server.addr, "GET", "/api/v4/artifacts?conv=c1", auth1, b"").await;
     assert_eq!(alist.status, 200);
-    // art_rf is in c1 so ?conv=c1 falls through because response_file is present;
-    // test direct get/pin/delete on art1 first!
-    assert_eq!(
-        alist.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    // A response_file row is intentionally not projected into the public list;
+    // the inline artifact is served natively without the retired Python host.
+    assert_eq!(alist.headers.get("x-proxied-by"), None);
+    assert_eq!(alist.json()["data"]["count"], 1);
+    assert_eq!(alist.json()["data"]["artifacts"][0]["id"], "art1");
     let hits_before = server.upstream_hits.load(Ordering::SeqCst);
 
     let aget = send_req(server.addr, "GET", "/api/v4/artifacts/art1", auth1, b"").await;
@@ -2932,7 +2932,7 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
 // ── Test 9: MyDay Full CRUD + Linked Goal Fallthrough
 
 #[tokio::test]
-async fn myday_goals_full_crud_and_linked_fallthrough() {
+async fn myday_goals_full_crud_and_unavailable_linked_evidence() {
     let store = Wave3MockStore::new();
     let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
     let auth1 = &[
@@ -3047,7 +3047,7 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     assert_eq!(list.json()["data"]["goals"].as_array().unwrap().len(), 1);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Linked goal falls through on GET, then DELETE /link unlinks natively!
+    // A legacy incomplete link keeps the goal visible without claiming evidence.
     let (mut linked_goal, ver2) = store
         .get_record("myday.goal.v1", &format!("1:{gid}"))
         .unwrap();
@@ -3055,10 +3055,12 @@ async fn myday_goals_full_crud_and_linked_fallthrough() {
     store.seed_record("myday.goal.v1", &format!("1:{gid}"), linked_goal, ver2);
 
     let list_linked = send_req(server.addr, "GET", "/api/v4/myday/goals", auth1, b"").await;
-    assert_eq!(
-        list_linked.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(list_linked.status, 200);
+    let linked = &list_linked.json()["data"]["goals"][0];
+    assert_eq!(linked["id"], gid);
+    assert_eq!(linked["request"]["available"], false);
+    assert!(linked["progress"]["percent"].is_null());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     let unlinked = send_req(
         server.addr,

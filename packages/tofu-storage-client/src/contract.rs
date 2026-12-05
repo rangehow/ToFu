@@ -23,6 +23,38 @@ const EXECUTION_IDENTITY: &str =
 const WORKER_JOB_LIFECYCLE: &str = include_str!("../../../contracts/worker_job_lifecycle_v1.json");
 const TOOL_RESULT_QUERY: &str = include_str!("../../../contracts/tool_result_query_v1.json");
 
+pub(crate) fn research_budget() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../contracts/research_model_budget_v1.schema.json"))
+            .expect("Research budget contract")
+    })
+}
+
+pub(crate) fn research_publication() -> &'static Value {
+    &research_budget()["x-tofu-publication"]
+}
+
+pub(crate) fn desktop_device_policy_namespace() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../contracts/device_routing_v1.schema.json"
+        ))
+        .expect("Device routing contract")
+    })["x-namespace"]
+}
+
+pub(crate) fn resource_fabric_records() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str::<Value>(include_str!(
+            "../../../contracts/resource_fabric_v1.schema.json"
+        ))
+        .expect("Resource Fabric contract")
+    })["x-tofu-storage-records"]
+}
+
 /// One bounded-progress rule (`applicationSemantics.boundedProgressOperations`).
 #[derive(Clone, Debug)]
 pub struct BoundedProgress {

@@ -12,7 +12,7 @@ use crate::research::decisions::{
     authoritative, effective_outcome, has_unresolved_evidence, manuscript_audit,
     normalize_portfolio, receipt_outcome_consistent, research_decision, value_to_str_or_empty,
 };
-use crate::research::execution_observation::normalize_execution_observation;
+use crate::research::execution_observation::{is_canonical_state, normalize_execution_observation};
 use crate::research::observation_audit::{
     normalize_decision_rule, normalize_measurement_scope, normalize_observation_format,
     AUDIT_VERSION as OBSERVATION_AUDIT_VERSION, CHECKS as AUDIT_CHECKS,
@@ -286,6 +286,134 @@ pub fn normalize_receipt_page_reference(value: &Value) -> ResearchResult<Value> 
         ));
     }
     Ok(value.clone())
+}
+
+/// Prove the immutable head of a scoped receipt chain before serving its run.
+pub fn validate_receipt_page(row: &Value, reference: &Value) -> ResearchResult<()> {
+    // Historical receipt-page format.
+    const PAGE_BYTES: usize = 128 * 1024;
+    const PAGE_RECEIPTS: usize = 32;
+    let invalid = || ResearchError::value_error("Research receipt page is missing or invalid");
+    let reference = normalize_receipt_page_reference(reference)?;
+    let page = &row["value"];
+    let receipts = page["receipts"].as_array().ok_or_else(invalid)?;
+    let count = page["count"].as_u64().ok_or_else(invalid)?;
+    let previous = normalize_receipt_page_reference(&page["previous"])?;
+    if row["version"].as_i64() != Some(1)
+        || page.as_object().is_none_or(|value| value.len() != 3)
+        || reference["count"].as_u64() != Some(count)
+        || !(1..=PAGE_RECEIPTS).contains(&receipts.len())
+        || previous["count"].as_u64().and_then(|value| value.checked_add(receipts.len() as u64)) != Some(count)
+    {
+        return Err(invalid());
+    }
+    let encoded = crate::json_util::canonical_json_sorted(page);
+    if encoded.len() > PAGE_BYTES
+        || reference["head"] != crate::json_util::sha256_hex(encoded.as_bytes())
+        || normalize_tool_receipts(&page["receipts"])? != *receipts
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+/// Read proof for the stored receipt-progress checkpoint and its index roots.
+/// The receipt boundary must agree with the run selected by the workspace.
+pub fn validate_receipt_progress<'a>(
+    row: &'a Value,
+    pointer: &str,
+    expected_receipt_history: &Value,
+) -> ResearchResult<(&'a str, &'a str)> {
+    let invalid =
+        || ResearchError::value_error("Research receipt progress checkpoint is missing or invalid");
+    let checkpoint = &row["value"];
+    let index = checkpoint["index"].as_object().ok_or_else(invalid)?;
+    let history = normalize_receipt_page_reference(&checkpoint["receipt_history"])?;
+    let receipts = index
+        .get("receipts")
+        .and_then(Value::as_u64)
+        .ok_or_else(invalid)?;
+    if row["version"].as_i64() != Some(1)
+        || checkpoint.as_object().is_none_or(|value| value.len() != 3)
+        || checkpoint["version"].as_i64() != Some(1)
+        || index.len() != 5
+        || history != *expected_receipt_history
+        || history["count"].as_u64() != Some(receipts)
+        || canonical_digest(checkpoint) != pointer
+        || !index
+            .get("last_state")
+            .and_then(Value::as_str)
+            .is_some_and(is_canonical_state)
+    {
+        return Err(invalid());
+    }
+
+    let sources = index.get("sources").ok_or_else(invalid)?;
+    let jobs = index.get("jobs").ok_or_else(invalid)?;
+    normalize_source_index_reference(sources)?;
+    normalize_source_index_reference(jobs)?;
+    let counts = index
+        .get("job_counts")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid)?;
+    let total = counts
+        .iter()
+        .try_fold(0u64, |sum, (state, count)| {
+            if !is_canonical_state(state) {
+                return None;
+            }
+            sum.checked_add(count.as_u64()?)
+        })
+        .ok_or_else(invalid)?;
+    if sources["version"].as_i64() != Some(1)
+        || jobs["version"].as_i64() != Some(1)
+        || sources["count"]
+            .as_u64()
+            .is_none_or(|count| count > receipts)
+        || jobs["count"].as_u64() != Some(total)
+        || counts.len() != 5
+        || total > receipts
+    {
+        return Err(invalid());
+    }
+    Ok((
+        sources["root"].as_str().ok_or_else(invalid)?,
+        jobs["root"].as_str().ok_or_else(invalid)?,
+    ))
+}
+
+/// Verify a root using the same leaf/branch format as receipt source indexes.
+pub fn validate_receipt_index_root(row: &Value, root: &str) -> ResearchResult<()> {
+    let invalid =
+        || ResearchError::value_error("Research receipt source node is missing or invalid");
+    let node = &row["value"];
+    let fields = node.as_object().ok_or_else(invalid)?;
+    let valid_shape = match node["kind"].as_str() {
+        Some("leaf") => {
+            fields.len() == 3
+                && ["key", "facts"]
+                    .into_iter()
+                    .all(|field| node[field].as_str().is_some_and(is_hex64))
+        }
+        Some("branch") => {
+            fields.len() == 2
+                && node["children"].as_object().is_some_and(|children| {
+                    !children.is_empty()
+                        && children.iter().all(|(digit, digest)| {
+                            digit.len() == 1
+                                && digit.bytes().all(|byte| {
+                                    byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+                                })
+                                && digest.as_str().is_some_and(is_hex64)
+                        })
+                })
+        }
+        _ => false,
+    };
+    if row["version"].as_i64() != Some(1) || !valid_shape || canonical_digest(node) != root {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // ── Protocol, bindings, receipts, runs, claims, manuscript, visuals ─────────
@@ -994,6 +1122,45 @@ pub fn empty_history(program: &Value) -> ResearchResult<Value> {
         "audit_failures": Value::Object(audit_failures),
         "artifact_count": 0,
     }))
+}
+
+/// Validate a retained archive page before following or exposing its lineage.
+/// The caller supplies the exact hash/count from the committed workspace head.
+pub fn validate_observation_page<'a>(
+    row: &'a Value,
+    head: &str,
+    count: u64,
+) -> ResearchResult<&'a Value> {
+    // Historical archive format: at most sixteen canonical completed runs.
+    const PAGE_RUNS: usize = 16;
+    let invalid = || ResearchError::value_error("Research history page is missing or invalid");
+    let value = &row["value"];
+    let page = value.as_object().ok_or_else(invalid)?;
+    let previous = page.get("previous").and_then(Value::as_str).ok_or_else(invalid)?;
+    let previous_count = page.get("previous_count").and_then(Value::as_u64).ok_or_else(invalid)?;
+    let runs = page.get("runs").and_then(Value::as_array).ok_or_else(invalid)?;
+    if row["version"].as_i64() != Some(1)
+        || !is_hex64(head)
+        || count == 0
+        || page.len() != 4
+        || page.get("count").and_then(Value::as_u64) != Some(count)
+        || !(1..=PAGE_RUNS).contains(&runs.len())
+        || count.checked_sub(previous_count) != Some(runs.len() as u64)
+        || previous.is_empty() != (previous_count == 0)
+        || (!previous.is_empty() && !is_hex64(previous))
+    {
+        return Err(invalid());
+    }
+    let encoded = crate::json_util::canonical_json_sorted(value);
+    if encoded.len() > MAX_PROGRAM_BYTES || crate::json_util::sha256_hex(encoded.as_bytes()) != head {
+        return Err(invalid());
+    }
+    if normalize_run_evidence(&page["runs"])? != *runs
+        || runs.iter().any(|run| run["execution_status"] != "completed")
+    {
+        return Err(invalid());
+    }
+    Ok(value)
 }
 
 pub fn normalize_history(value: &Value) -> ResearchResult<Value> {

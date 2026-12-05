@@ -94,7 +94,9 @@ impl Wave8MockStore {
             json!({
                 "id": id,
                 "title": title,
-                "type": kind,
+                "source": "inline_fence",
+                "format": kind,
+                "conv_id": "wave8-artifact-conversation",
                 "content": content,
             }),
         );
@@ -137,6 +139,9 @@ impl ApiStoragePort for Wave8MockStore {
                     if rns == ns && rkey.starts_with(prefix) {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
+                }
+                if ns == "myday.goal.v1" {
+                    return Ok(Value::Array(items));
                 }
                 Ok(json!({ "items": items, "next_cursor": null }))
             }
@@ -196,10 +201,21 @@ impl ApiStoragePort for Wave8MockStore {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let arts = self.artifacts.lock().unwrap();
-                Ok(arts
-                    .get(&(owner, id.to_owned()))
-                    .cloned()
-                    .unwrap_or(Value::Null))
+                let Some(mut artifact) = arts.get(&(owner, id.to_owned())).cloned() else {
+                    return Ok(Value::Null);
+                };
+                if payload.get("include_content").and_then(Value::as_bool) != Some(true) {
+                    artifact.as_object_mut().unwrap().remove("content");
+                }
+                Ok(artifact)
+            }
+            "project.dispatch.get" if payload["collection"] == "head" => Ok(Value::Null),
+            "conversation.get" => {
+                if owner == 1 && payload["conv_id"] == "wave8-artifact-conversation" {
+                    Ok(json!({"id": "wave8-artifact-conversation"}))
+                } else {
+                    Ok(Value::Null)
+                }
             }
             "oauth_token.list" => {
                 let guard = self.oauth_tokens.lock().unwrap();
@@ -555,7 +571,15 @@ const TINY_PNG_B64: &str =
 const SAMPLE_PDF: &[u8] =
     b"%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n4 0 obj << /Length 44 >> stream\nBT (Attention Is All You Need Wave8 Test) Tj ET\nendstream endobj\n%%EOF\n";
 
-async fn spawn_mock_external_http_server() -> SocketAddr {
+#[derive(Default)]
+struct ChatExchange {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+    request: Mutex<Option<Value>>,
+}
+
+async fn spawn_mock_external_http_server(chat_reply: &'static str, exchange: Option<Arc<ChatExchange>>) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -563,6 +587,7 @@ async fn spawn_mock_external_http_server() -> SocketAddr {
             let Ok((mut s, _)) = listener.accept().await else {
                 break;
             };
+            let exchange = exchange.clone();
             tokio::spawn(async move {
                 let mut req_buf = vec![0u8; 64 * 1024];
                 let n = s.read(&mut req_buf).await.unwrap_or(0);
@@ -571,7 +596,58 @@ async fn spawn_mock_external_http_server() -> SocketAddr {
                 let target = first_line.split_whitespace().nth(1).unwrap_or("/");
                 let body_part = req_text.split("\r\n\r\n").nth(1).unwrap_or("");
 
-                if target.starts_with("/chat/completions") {
+                if target == "/responses" {
+                    let length = req_text.lines().find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                    }).unwrap();
+                    let mut body = body_part.as_bytes().to_vec();
+                    if body.len() < length {
+                        let offset = body.len();
+                        body.resize(length, 0);
+                        s.read_exact(&mut body[offset..]).await.unwrap();
+                    }
+                    let body: Value = serde_json::from_slice(&body).unwrap();
+                    assert_eq!(body["model"], "mock-gpt");
+                    assert_eq!(body["store"], false);
+                    assert_eq!(body["stream"], false);
+                    assert_eq!(body["max_output_tokens"], 2048);
+                    assert!(body.get("messages").is_none());
+                    assert_eq!(body["input"][0]["role"], "developer");
+                    assert!(body["input"][1]["content"][0]["text"].as_str().unwrap().contains("Publish the release"));
+                    if let Some(exchange) = exchange.as_ref() {
+                        let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
+                        if previous == 0 {
+                            exchange.started.notify_one();
+                            exchange.release.notified().await;
+                        }
+                    }
+                    let incomplete = chat_reply == "No structured suggestions";
+                    let (status, text) = if incomplete { ("incomplete", r#"{"items":[{"text":"Do not publish partial output"}]}"#) } else { ("completed", chat_reply) };
+                    let response = json!({"id":"resp-mock-1", "model":"mock-gpt", "status":status, "output":[
+                        {"type":"message", "role":"assistant", "content":[{"type":"output_text", "text":text}]}
+                    ]}).to_string();
+                    let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len());
+                    s.write_all(response.as_bytes()).await.unwrap();
+                } else if target.starts_with("/chat/completions") {
+                    if let Some(exchange) = exchange.as_ref() {
+                        let length = req_text.lines().find_map(|line| {
+                            let (name, value) = line.split_once(':')?;
+                            name.eq_ignore_ascii_case("content-length").then(|| value.trim().parse::<usize>().unwrap())
+                        }).unwrap();
+                        let mut body = body_part.as_bytes().to_vec();
+                        if body.len() < length {
+                            let offset = body.len();
+                            body.resize(length, 0);
+                            s.read_exact(&mut body[offset..]).await.unwrap();
+                        }
+                        *exchange.request.lock().unwrap() = Some(serde_json::from_slice(&body).unwrap());
+                        let previous = exchange.calls.fetch_add(1, Ordering::SeqCst);
+                        if previous == 0 {
+                            exchange.started.notify_one();
+                            exchange.release.notified().await;
+                        }
+                    }
                     if body_part.contains("\"stream\":true") {
                         let sse = concat!(
                             "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello \"},\"finish_reason\":null}]}\n\n",
@@ -591,7 +667,7 @@ async fn spawn_mock_external_http_server() -> SocketAddr {
                             "model": "mock-gpt",
                             "choices": [{
                                 "index": 0,
-                                "message": { "role": "assistant", "content": "Hello from mock provider!" },
+                                "message": { "role": "assistant", "content": chat_reply },
                                 "finish_reason": "stop"
                             }],
                             "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 }
@@ -707,7 +783,36 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
         .with_data_dir(tmp.0.join("data"))
         .with_logs_dir(tmp.0.join("logs"))
         .with_uploads_dir(tmp.0.join("uploads"))
-        .with_project_root(repo_root);
+        .with_project_root(repo_root.clone());
+
+    let (upstream, upstream_hits) = spawn_spy_upstream().await;
+    let bridge_secret = "workspace-bridge-fixture";
+    let gate = Arc::new(AuthGate::with_policy(
+        Arc::new(MapValidator {
+            tokens: HashMap::from([(
+                bridge_secret.to_owned(),
+                make_principal(1, "workspace-key", &["agents:bridge"]),
+            )]),
+        }),
+        AuthMode::MultiUser,
+        false,
+    ));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let front = listener.local_addr().unwrap();
+    let host = FrontHost::new(Config {
+        listen: front,
+        upstream: format!("http://{upstream}").parse().unwrap(),
+        static_root: repo_root.clone(),
+        index_file: repo_root.join("index.html"),
+        push_secret: None,
+        push_bridge: None,
+        proxy_secret: None,
+    })
+    .unwrap()
+    .with_auth(gate)
+    .with_native_routes(routes.clone());
+    let (shutdown, receiver) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move { serve(listener, host, receiver).await });
 
     let admin = make_principal(1, "audit-key", &["admin", "chat", "agents:run"]);
     let mut headers = HeaderMap::new();
@@ -741,6 +846,27 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
                 || path == "/api/v4/conversations/<conversation_id>/events")
         {
             native_v4 += 1;
+            continue;
+        }
+
+        if path == "/api/desktop/workspace-stream/<transfer_id>" {
+            // Workspace streams own the raw body before JSON dispatch.
+            let transfer = path.replace("<transfer_id>", "00000000000000000000000000000000");
+            let (without_bridge, _, _) = send_http_raw(front, method_str, &transfer, &[], b"").await;
+            assert_eq!(without_bridge, 401);
+            let (status, _, body) = send_http_raw(
+                front,
+                method_str,
+                &transfer,
+                &[("X-Bridge-Secret", bridge_secret)],
+                b"",
+            )
+            .await;
+            assert_eq!(status, 404, "the bridge credential has no active transfer offer");
+            assert!(body.is_empty());
+            assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+            *response_statuses.entry(status).or_insert(0usize) += 1;
+            native_non_v4 += 1;
             continue;
         }
 
@@ -820,6 +946,8 @@ async fn audit_wave8_100pct_endpoint_coverage_v4_and_total() {
     );
     assert_eq!(native_v4, total_v4);
     assert_eq!(native_all, total_all);
+    shutdown.send(()).unwrap();
+    server.await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -969,9 +1097,167 @@ async fn wave8_streaming_video_upload_bounded_memory_and_validation() {
 }
 
 #[tokio::test]
+async fn myday_decomposition_persists_pending_suggestions_for_the_owned_goal() {
+    verify_myday_decomposition("local", false).await;
+}
+
+#[tokio::test]
+async fn myday_decomposition_accepts_responses_provider() {
+    verify_myday_decomposition("openai_responses", false).await;
+}
+
+#[tokio::test]
+async fn myday_decomposition_keeps_the_exact_linked_worker_history() {
+    verify_myday_decomposition("local", true).await;
+}
+
+async fn verify_myday_decomposition(protocol: &str, linked: bool) {
+    use http_body_util::BodyExt;
+
+    let tmp = new_temp_dir("myday-decompose");
+    let exchange = Arc::new(ChatExchange::default());
+    let mock_provider = spawn_mock_external_http_server(
+        r#"{"items":[{"text":"Draft the release checklist"}]}"#, Some(Arc::clone(&exchange)),
+    ).await;
+    let store = Wave8MockStore::new();
+    let set_myday_provider = |address| {
+        *store.model_routing_doc.lock().unwrap() = Some(json!({
+            "contract_version":"tofu.model-routing/v2", "revision":1,
+            "creators":[{"creator_id":"local","name":"Local"}],
+            "models":[{"creator_id":"local","model_id":"mock-gpt","display_name":"Mock","capabilities":["text"],"context_window":8192}],
+            "providers":[{"provider_id":"mock-openai","name":"Mock","scope":"local"}],
+            "provider_accesses":[{"provider_access_id":"myday-local","provider_id":"mock-openai","enabled":true,"quota_policy":{}}],
+            "connections":[{"connection_id":"myday-local","provider_access_id":"myday-local","base_url":format!("http://{address}"),"protocol":protocol,"priority":1,"enabled":true}],
+            "credentials":[{"credential_id":"myday-key","provider_access_id":"myday-local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["myday-local"],"models":[{"creator_id":"local","model_id":"mock-gpt"}]},"quota_policy":{}}],
+            "offerings":[{"offering_id":"myday-local","provider_access_id":"myday-local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"mock-gpt"},"capabilities":["text"],"context_window":8192,"enabled":true,"stale":false,"priority":1}],
+            "deployments":[{"deployment_id":"myday-local","offering_id":"myday-local","connection_id":"myday-local","wire_model_id":"mock-gpt","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+            "revocation_history":[]
+        }));
+    };
+    set_myday_provider(mock_provider);
+    let routes = NativeRoutes::with_store(Arc::clone(&store) as Arc<dyn ApiStoragePort>)
+        .with_data_dir(tmp.0.join("data"));
+    let owner = make_principal(1, "myday-owner", &["admin"]);
+    let mut headers = HeaderMap::new();
+    headers.insert(CONTENT_TYPE, "application/json".parse().unwrap());
+    let created = routes.handle(
+        &Method::POST, "/api/v4/myday/goals", None, &headers,
+        Bytes::from_static(br#"{"text":"Publish the release"}"#), Some(&owner), "create-goal",
+    ).await.unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+    let created: Value = serde_json::from_slice(&created.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let id = created["data"]["goal"]["id"].as_str().unwrap();
+    if linked {
+        let project = "/test/workspace";
+        let mut records = store.records.lock().unwrap();
+        let (goal, _) = records.get_mut(&("myday.goal.v1".into(), format!("1:{id}"))).unwrap();
+        goal["link"] = json!({
+            "projectPath":project,"sourceAttemptId":"source-old",
+            "coordinatorId":"owned-coordinator","requestTurnId":"owned-turn",
+        });
+        let worker = |id: &str, source: &str, coordinator: &str, brief: &str| json!({
+            "id":id,
+            "request":{"delegation":{"attemptId":source},"coordinatorId":coordinator,
+                "recipientId":format!("conversation-{id}"),"brief":brief},
+            "grant":{"createdAt":1,"revoked":false},
+            "execution":{"attemptId":"attempt-worker"},
+            "review":{"decision":"accept"},
+        });
+        let mut assignments = vec![
+            worker("linked-old", "source-old", "owned-coordinator", "Verified earlier worker"),
+            worker("other-coordinator", "source-old", "different-coordinator", "Unrelated coordinator work"),
+        ];
+        for index in 0..tofu_contracts::project_dispatch::HISTORY_PAGE_ROWS {
+            assignments.push(worker(&format!("new-{index}"), "source-new", "owned-coordinator", "Unrelated new work"));
+        }
+        let key = tofu_project::dispatch_repo_ext::seg_key(project);
+        records.insert(("project.dispatch.v1".into(), format!("1:{key}")), (json!({
+            "assignments":assignments,
+            "coordinatorSettlements":[{"sourceAttemptId":"source-old"}],
+        }), 1));
+    }
+    let route = format!("/api/v4/myday/goals/{id}/decompose");
+    let foreign = make_principal(2, "other-owner", &["admin"]);
+    let refused = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&foreign), "foreign-decompose").await.unwrap();
+    assert_eq!(refused.status(), StatusCode::NOT_FOUND);
+    let first = {
+        let routes = Arc::clone(&routes);
+        let route = route.clone();
+        let headers = headers.clone();
+        let owner = owner.clone();
+        tokio::spawn(async move {
+            routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "decompose-first").await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), exchange.started.notified()).await.unwrap();
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+
+    let active = routes.handle(&Method::GET, "/api/v4/myday/goals", None, &headers, Bytes::new(), Some(&owner), "active-goals").await.unwrap();
+    assert_eq!(active.status(), StatusCode::OK);
+    let active: Value = serde_json::from_slice(&active.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(active["data"]["goals"][0]["decomposing"], true);
+    let edited = routes.handle(&Method::POST, &format!("/api/v4/myday/goals/{id}/items"), None, &headers,
+        Bytes::from_static(br#"{"text":"Confirm rollout owner"}"#), Some(&owner), "keep-owner-edit").await.unwrap();
+    assert_eq!(edited.status(), StatusCode::OK);
+
+    let follower = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "decompose-join");
+    tokio::pin!(follower);
+    tokio::select! {
+        biased;
+        _ = &mut follower => panic!("joined decomposition returned while the provider was paused"),
+        _ = tokio::task::yield_now() => {},
+    }
+    exchange.release.notify_one();
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), follower).await.unwrap().unwrap();
+    assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let items = body["data"]["goal"]["items"].as_array().unwrap();
+    let item = items.iter().find(|item| item["origin"] == "agent").unwrap();
+    assert_eq!(item["text"], "Draft the release checklist");
+    assert_eq!(item["proposal"], "pending");
+    assert!(items.iter().any(|item| item["text"] == "Confirm rollout owner"));
+    if linked {
+        let request = exchange.request.lock().unwrap();
+        let prompt = request.as_ref().unwrap()["messages"][1]["content"].as_str().unwrap();
+        assert!(prompt.contains("Verified earlier worker"), "{prompt}");
+        assert!(!prompt.contains("Unrelated coordinator work"), "{prompt}");
+        assert!(!prompt.contains("Unrelated new work"), "{prompt}");
+        let view = &body["data"]["goal"];
+        assert_eq!(view["request"], json!({"available":true,"settled":true,"workers":1,"reason":null}));
+        assert!(items.iter().any(|item| item["origin"] == "evidence" && item["text"] == "Verified earlier worker"));
+        assert_eq!(view["progress"]["percent"], 50);
+    }
+    let key = ("myday.goal.v1".to_owned(), format!("1:{id}"));
+    let before = store.records.lock().unwrap()[&key].clone();
+    assert!(before.0["items"].as_array().unwrap().iter().any(|stored| stored["id"] == item["id"]));
+    assert!(before.0["decomposedAt"].is_number());
+
+    let config = tmp.0.join("data/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("key_stats.json"), json!({
+        "stats":{"owner:1:mock-openai::myday-key":{"exhausted_models":{"mock-gpt":"credit exhausted"}}},
+        "overrides":{"owner:1:mock-openai::myday-key":true}
+    }).to_string()).unwrap();
+    let stopped = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "billing-stop").await.unwrap();
+    assert_eq!(stopped.status(), StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(exchange.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(store.records.lock().unwrap()[&key], before);
+
+    let invalid_provider = spawn_mock_external_http_server("No structured suggestions", None).await;
+    std::fs::remove_file(config.join("key_stats.json")).unwrap();
+    set_myday_provider(invalid_provider);
+    let failed = routes.handle(&Method::POST, &route, None, &headers, Bytes::new(), Some(&owner), "invalid-suggestions").await.unwrap();
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(store.records.lock().unwrap()[&key], before);
+}
+
+#[tokio::test]
 async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
     let tmp = new_temp_dir("llm");
-    let mock_provider_addr = spawn_mock_external_http_server().await;
+    let mock_provider_addr = spawn_mock_external_http_server("Hello from mock provider!", None).await;
     let store = Wave8MockStore::new();
     store.set_mock_provider(&format!("http://{mock_provider_addr}"));
 
@@ -1262,7 +1548,7 @@ async fn wave8_live_llm_agent_sse_images_audio_and_compat_zero_upstream() {
 #[tokio::test]
 async fn wave8_paper_pipeline_external_and_conditional_routes() {
     let tmp = new_temp_dir("paper8");
-    let mock_ext = spawn_mock_external_http_server().await;
+    let mock_ext = spawn_mock_external_http_server("Hello from mock provider!", None).await;
     let store = Wave8MockStore::new();
     store.set_mock_provider(&format!("http://{mock_ext}"));
     let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1613,8 +1899,10 @@ async fn wave8_non_v4_routes_and_standalone_zero_upstream_mode() {
     )
     .await;
     assert_eq!(st_art, 200);
-    assert!(hdr_art.contains_key("content-security-policy"));
-    assert_eq!(art_body, b"<h1>Wave8</h1>");
+    assert!(hdr_art["content-security-policy"].contains("script-src 'none'"));
+    let art_body = std::str::from_utf8(&art_body).unwrap();
+    assert!(art_body.starts_with("<!doctype html>"));
+    assert!(art_body.contains("<h1>Wave8</h1>"));
 
     let (st_zip, _, zip_bytes) = send_http_raw(
         addr,

@@ -1,17 +1,28 @@
 //! Admission and cancellation for the resident's owner-scoped text role jobs.
 
 use super::*;
-use tofu_orchestration::engine_runtime::TextRoleFlow;
+use tofu_orchestration::engine_runtime::{TextRoleChain, TextRoleFlow};
 use tofu_orchestration::graph::project_definition_layout;
 use tofu_orchestration::recovery_runtime::build_begin_events;
 
 const RUN_PREFIX: &str = "orch_role_";
+const CHAIN_RUN_PREFIX: &str = "orch_chain_";
 pub(super) const WORKER_PREFIX: &str = "orchestration-role:";
 
 pub(crate) fn is_run_id(value: &str) -> bool {
-    value.strip_prefix(RUN_PREFIX).is_some_and(|suffix| {
+    valid_run_id(value, RUN_PREFIX) || valid_run_id(value, CHAIN_RUN_PREFIX)
+}
+
+fn valid_run_id(value: &str, prefix: &str) -> bool {
+    value.strip_prefix(prefix).is_some_and(|suffix| {
         suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
     })
+}
+
+pub(super) enum RolePlan {
+    Single(TextRoleFlow),
+    Chain(TextRoleChain),
+    Checklist(TextRoleChain),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -25,14 +36,29 @@ pub(super) async fn start(
     orch_id: &str,
     input: &str,
     created_by: &str,
-    plan: TextRoleFlow,
+    plan: RolePlan,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
     if !tenant.is_empty() {
         return None;
     }
     let execution = routes.task_execution()?.clone();
-    if !tokio::task::spawn_blocking(move || execution.supports_durable_orchestration_role(owner))
+    let version = match &plan {
+        RolePlan::Checklist(chain) if chain.has_branches() => 5,
+        RolePlan::Checklist(_) => 4,
+        RolePlan::Single(_) => 1,
+        RolePlan::Chain(chain) if chain.has_branches() => 3,
+        RolePlan::Chain(_) => 2,
+    };
+    if !tokio::task::spawn_blocking(move || {
+        match version {
+            5 => execution.supports_durable_orchestration_first_edge_checklist(owner),
+            4 => execution.supports_durable_orchestration_checklist_role(owner),
+            3 => execution.supports_durable_orchestration_first_edge_branch(owner),
+            2 => execution.supports_durable_orchestration_role_chain(owner),
+            _ => execution.supports_durable_orchestration_role(owner),
+        }
+    })
         .await
         .unwrap_or(false)
     {
@@ -46,9 +72,21 @@ pub(super) async fn start(
             request_id,
         ));
     };
-    let run_id = format!("{RUN_PREFIX}{random}");
-    let messages = plan.messages();
-    let definition = project_definition_layout(&plan.definition);
+    let run_id = format!("{}{random}", if version > 1 { CHAIN_RUN_PREFIX } else { RUN_PREFIX });
+    let (definition, inspection, node_id, model, messages) = match &plan {
+        RolePlan::Single(role) => (
+            &role.definition, &role.inspection, &role.node["id"], &role.model_route["resolved_model"],
+            role.messages(),
+        ),
+        RolePlan::Chain(chain) | RolePlan::Checklist(chain) => {
+            let first = chain.next_step(&[])?;
+            (
+                &chain.definition, &chain.inspection, &first.node["id"], &first.model_route["resolved_model"],
+                first.messages(),
+            )
+        }
+    };
+    let definition = project_definition_layout(definition);
     let journal = build_begin_events(&definition, input, &Map::new(), "", false, None);
     let payload = Map::from_iter([
         ("user_id".into(), json!(owner)),
@@ -61,8 +99,8 @@ pub(super) async fn start(
         (
             "native_text_role".into(),
             json!({
-                "version":1, "definition":definition, "node_id":plan.node["id"],
-                "model":plan.model_route["resolved_model"], "messages":messages, "events":journal,
+                "version":version, "definition":definition, "node_id":node_id,
+                "model":model, "messages":messages, "events":journal,
             }),
         ),
     ]);
@@ -80,7 +118,7 @@ pub(super) async fn start(
                     method,
                     &run_id,
                     source,
-                    &plan.inspection,
+                    inspection,
                     true,
                     request_id,
                 )
@@ -99,6 +137,16 @@ pub(crate) async fn request_cancel(
     run_id: &str,
 ) -> Result<Value, crate::routes::RouteStorageError> {
     let now = now_millis();
+    if valid_run_id(run_id, CHAIN_RUN_PREFIX) {
+        return routes.command(
+            "orchestration.run.update_status",
+            Map::from_iter([
+                ("user_id".into(), json!(owner)), ("run_id".into(), json!(run_id)),
+                ("status".into(), json!("running")), ("native_text_role_stop".into(), json!(true)),
+            ]),
+            Some(format!("orchestration-role-stop:{run_id}:{now}")),
+        ).await;
+    }
     routes
         .command(
             "worker_job.request_cancel",

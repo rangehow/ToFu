@@ -8,6 +8,7 @@ import type { ResourceChange } from './model';
 
 const settlementLabel = {
   awaiting_confirmation: 'devicesPage.change.awaiting',
+  model_endpoint_reviewed: 'devicesPage.change.awaiting',
   applying: 'devicesPage.change.applying',
   applied: 'devicesPage.change.applied',
   revision_changed: 'devicesPage.change.revisionChanged',
@@ -16,7 +17,9 @@ const settlementLabel = {
   colab_failed: 'devicesPage.colab.failed',
 } as const;
 
-export function openResourceChange(store: DevicesStore, id: string, closed: () => void): () => void {
+export function openResourceChange(
+  store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
+): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
     actions: [{ id: 'close', label: t('common.close') }] });
@@ -36,8 +39,34 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
       return;
     }
     const { intent } = current.preview;
+    if (intent.operation === 'register_workspace') {
+      body.append(el('h3', '', t('devicesPage.change.registerWorkspace')));
+      renderFacts([
+        [t('devicesPage.wizard.name'), intent.name],
+        ...(intent.native ? [[t('devicesPage.drawer.colDevice'), intent.native.node_id] as [string, string]] : []),
+        [t('devicesPage.fabric.sshRootPath'), intent.workspace_root],
+      ]);
+      renderApproval(current, t(intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly'));
+      return;
+    }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
+      return;
+    }
+    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
+      renderWorkspaceMigration(current);
+      return;
+    }
+    if (intent.operation === 'move_model_endpoint' || intent.operation === 'rollback_model_endpoint') {
+      renderModelEndpoint(current);
+      return;
+    }
+    if (intent.operation === 'move_service' || intent.operation === 'rollback_service') {
+      renderServiceEndpoint(current);
+      return;
+    }
+    if (intent.operation === 'deploy_oci_service') {
+      renderOciService(current);
       return;
     }
     body.append(el('h3', '', intent.operation === 'register_ssh'
@@ -60,16 +89,141 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     }
     fact(t('devicesPage.wizard.name'), intent.name || (intent.operation === 'register_ssh' ? intent.host : ''));
     body.append(facts);
-    const status = el('p', 'devices-muted', t(settlementLabel[current.state]));
+    renderApproval(current, t(intent.operation === 'register_ssh' && intent.workspace_root
+      ? (intent.workspace_write ? 'devicesPage.change.readWrite' : 'devicesPage.change.readOnly')
+      : 'devicesPage.change.registrationOnly'));
+  }
+
+  function renderWorkspaceMigration(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'move_workspace' && intent.operation !== 'rollback_workspace') return;
+    const migration = change.workspace_migration;
+    const moving = intent.operation === 'move_workspace';
+    body.append(el('h3', '', t(moving ? 'devicesPage.change.moveWorkspace' : 'devicesPage.change.rollbackWorkspace')));
+    const rows: [string, string][] = [];
+    if (migration) {
+      rows.push(
+        [t('devicesPage.resources.workspace'), migration.workspace_id],
+        [t('devicesPage.change.workspaceBinding'), migration.alias],
+        [t('devicesPage.change.workspaceSource'), migration.source_resource],
+        [t('devicesPage.change.workspaceTarget'), migration.target_resource],
+        [t('devicesPage.change.workspaceBytes'), new Intl.NumberFormat(undefined, { style: 'unit', unit: 'byte' }).format(migration.version.bytes)],
+      );
+    } else if (moving) {
+      rows.push([t('devicesPage.resources.workspace'), intent.workspace_id]);
+      if (intent.alias) rows.push([t('devicesPage.change.workspaceBinding'), intent.alias]);
+      rows.push([t('devicesPage.change.workspaceTarget'), intent.target_resource_id]);
+    } else {
+      rows.push([t('devicesPage.change.workspaceMoveId'), intent.change_id]);
+    }
+    renderFacts(rows);
+    if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
+    renderApproval(change, t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview'));
+  }
+
+  function renderServiceEndpoint(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'move_service' && intent.operation !== 'rollback_service') return;
+    const movement = change.service_endpoint;
+    const moving = intent.operation === 'move_service';
+    body.append(el('h3', '', t(moving ? 'devicesPage.change.moveService' : 'devicesPage.change.rollbackService')));
+    const rows: [string, string][] = [];
+    if (movement) {
+      rows.push(
+        [t('devicesPage.resources.service'), movement.service_id],
+        [t('devicesPage.change.workspaceSource'), movement.source],
+        [t('devicesPage.change.workspaceTarget'), movement.target],
+        [t('devicesPage.change.serviceReadiness'), movement.readiness_endpoint],
+      );
+    } else if (moving) {
+      rows.push(
+        [t('devicesPage.resources.service'), intent.service_id],
+        [t('devicesPage.change.serviceUrl'), intent.endpoint],
+      );
+      if (intent.health_endpoint) rows.push([t('devicesPage.change.serviceReadiness'), intent.health_endpoint]);
+    } else {
+      rows.push([t('devicesPage.change.serviceMoveId'), intent.change_id]);
+      if (intent.health_endpoint) rows.push([t('devicesPage.change.serviceReadiness'), intent.health_endpoint]);
+    }
+    renderFacts(rows);
+    renderApproval(change, t('devicesPage.change.serviceMoveReview'));
+  }
+
+  function isModelMove(change: ResourceChange): boolean {
+    const operation = change.preview.intent.operation;
+    return operation === 'move_model_endpoint' || operation === 'rollback_model_endpoint';
+  }
+
+  function renderModelEndpoint(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'move_model_endpoint' && intent.operation !== 'rollback_model_endpoint') return;
+    const moving = intent.operation === 'move_model_endpoint';
+    body.append(el('h3', '', t(moving ? 'devicesPage.change.moveModelEndpoint' : 'devicesPage.change.rollbackModelEndpoint')));
+    const rows: [string, string][] = [];
+    const model = change.model_endpoint;
+    if (model) {
+      rows.push(
+        [t('devicesPage.resources.model'), model.wire_model],
+        [t('devicesPage.change.workspaceSource'), model.before.target.endpoint],
+        [t('devicesPage.change.workspaceTarget'), model.after.target.endpoint],
+        [t('devicesPage.change.modelCatalogEndpoint'), model.after.target.readiness],
+      );
+    } else if (moving) {
+      rows.push([t('devicesPage.change.modelDeployment'), intent.deployment_id]);
+      rows.push([t('devicesPage.change.modelConnection'), intent.target_connection_id]);
+    } else {
+      rows.push([t('devicesPage.change.serviceMoveId'), intent.change_id]);
+    }
+    renderFacts(rows);
+    if (change.state === 'awaiting_confirmation') {
+      if (change.can_confirm && error) {
+        body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
+      } else if (change.can_confirm) {
+        body.append(createSpinner({ size: 'sm', label: t('devicesPage.loading') }));
+      } else {
+        body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
+      }
+      return;
+    }
+    renderApproval(change, t('devicesPage.change.modelMoveReview'));
+  }
+
+  function renderOciService(change: ResourceChange): void {
+    const intent = change.preview.intent;
+    if (intent.operation !== 'deploy_oci_service') return;
+    body.append(el('h3', '', t('devicesPage.change.deployOciService')));
+    const rows: [string, string][] = [
+      [t('devicesPage.wizard.name'), intent.spec.name],
+      [t('devicesPage.change.ociImage'), intent.spec.image],
+      [t('devicesPage.change.ociPort'), String(intent.spec.container_port)],
+      [t('devicesPage.change.serviceReadiness'), intent.spec.readiness_path || '/'],
+    ];
+    const runtime = change.oci_service;
+    if (runtime?.endpoint) rows.push([t('devicesPage.change.serviceUrl'), runtime.endpoint]);
+    renderFacts(rows);
+    if (runtime?.reason) body.append(createAlert({ variant: 'warning', title: runtime.reason }).el);
+    renderApproval(change, t('devicesPage.change.ociReview'));
+  }
+
+  function renderFacts(rows: readonly [string, string][]): void {
+    const facts = el('dl', 'devices-drawer__facts');
+    for (const [label, value] of rows) {
+      const row = el('div', 'devices-drawer__fact');
+      row.append(el('dt', '', label), el('dd', '', value));
+      facts.append(row);
+    }
+    body.append(facts);
+  }
+
+  function renderApproval(change: ResourceChange, description: string): void {
+    const status = el('p', 'devices-muted', t(settlementLabel[change.state]));
     status.setAttribute('role', 'status');
     body.append(status);
-    const reviewable = current.state === 'awaiting_confirmation' || current.state === 'applying';
-    if (!reviewable) return;
-    body.append(el('p', 'devices-muted', t(intent.operation === 'register_ssh' && intent.workspace_root
-      ? 'devicesPage.change.readOnly' : 'devicesPage.change.registrationOnly')));
-    if (current.can_confirm && store.client.confirmResourceChange) {
+    if (change.state !== 'awaiting_confirmation' && change.state !== 'model_endpoint_reviewed' && change.state !== 'applying') return;
+    body.append(el('p', 'devices-muted', description));
+    if (change.can_confirm && store.client.confirmResourceChange) {
       body.append(createButton({
-        label: t(current.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),
+        label: t(change.state === 'applying' || error ? 'devicesPage.retry' : 'devicesPage.wizard.confirm'),
         variant: 'primary', disabled: busy, onClick: () => void confirm(),
       }));
     } else {
@@ -93,7 +247,12 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     const status = el('p', 'devices-muted', t(statusKey));
     status.setAttribute('role', 'status');
     body.append(status);
-    if (!change.can_confirm && change.state !== 'applied' && change.state !== 'colab_failed') {
+    if (change.colab?.runtime && change.state === 'applied' && openColabInChat) {
+      body.append(createButton({
+        label: t('devicesPage.resources.openInChat'), variant: 'primary',
+        onClick: () => openColabInChat(change.id),
+      }));
+    } else if (!change.can_confirm && change.state !== 'applied' && change.state !== 'colab_failed') {
       body.append(el('p', 'devices-muted', t('devicesPage.change.adminOnly')));
     } else if (change.state === 'awaiting_confirmation' && error) {
       body.append(createButton({ label: t('devicesPage.retry'), onClick: () => void load() }));
@@ -111,13 +270,16 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     try {
       if (!store.client.resourceChange) throw new Error(t('devicesPage.resources.unavailable'));
       current = await store.client.resourceChange(id, controller.signal);
-      if (current.preview.intent.operation === 'prepare_colab' && current.can_confirm) {
+      if ((current.preview.intent.operation === 'prepare_colab' || isModelMove(current)) && current.can_confirm) {
         if (current.state === 'awaiting_confirmation' && store.client.prepareResourceChange) {
           render();
           current = await store.client.prepareResourceChange(id);
         } else if (current.state === 'applying') {
           await confirm();
         }
+      } else if (current.preview.intent.operation === 'deploy_oci_service'
+          && current.state === 'applying' && current.can_confirm) {
+        await confirm();
       }
     } catch (failure) {
       if (disposed) return;
@@ -137,7 +299,7 @@ export function openResourceChange(store: DevicesStore, id: string, closed: () =
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
-      if (current?.preview.intent.operation === 'prepare_colab' && store.client.resourceChange) {
+      if (current && (current.preview.intent.operation === 'prepare_colab' || isModelMove(current)) && store.client.resourceChange) {
         try { current = await store.client.resourceChange(id, controller.signal); } catch { /* Keep the last confirmed status. */ }
       }
     } finally {

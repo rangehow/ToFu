@@ -399,11 +399,11 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let extension = &pending_extension["execution"]["service_reviews"][0];
     assert_eq!(extension["reason"], "consumer_access_missing");
     assert_eq!(extension["consumer"], "tcp-consumer");
-    let request = &extension["review_request"];
-    assert_eq!(request["operation"], "extend_named_service_access");
-    assert_eq!(request["service_id"], "tofu://service/home-only");
-    assert_eq!(request["consumer"], "tcp-consumer");
-    assert_eq!(request["grant"].as_str().unwrap().len(), 64);
+    let extension_request = &extension["review_request"];
+    assert_eq!(extension_request["operation"], "extend_named_service_access");
+    assert_eq!(extension_request["service_id"], "tofu://service/home-only");
+    assert_eq!(extension_request["consumer"], "tcp-consumer");
+    assert_eq!(extension_request["grant"].as_str().unwrap().len(), 64);
     assert!(!extension.to_string().contains(&endpoint));
     let home_advice = workspace_placement(&directory.0, json!({"network":"tofu://service/home-only"})).await.unwrap();
     assert_eq!(home_advice["network"], json!({"mode":"service_relay", "consumer":"home",
@@ -449,10 +449,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(service_reviews[0].advice(), *extension);
     assert!(!consumer_root.join("should-not-run").exists());
 
-    let mut tampered = request.clone();
+    let mut tampered = extension_request.clone();
     tampered["consumer"] = json!("tcp-provider");
     assert_eq!(send_raw(address, "POST", reviews, &owner, tampered.to_string().as_bytes()).await.0, 400);
-    let draft = fixture_change(address, &owner, request.clone()).await;
+    let draft = fixture_change(address, &owner, extension_request.clone()).await;
     assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], endpoint);
     assert_eq!(draft["data"]["preview"]["intent"]["providers"], json!(["tcp-provider"]));
     let updated = workspace_placement(&directory.0, json!({

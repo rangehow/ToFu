@@ -43,18 +43,21 @@ const APP_PROBE_PATHS: [(&str, &str); 3] = [
     ("livenessProbe", "/health/live"),
 ];
 
+const SIDECAR_COMMAND: &[&str] = &[
+    "tofu-sql-authority",
+    "serve",
+    "--backend",
+    "postgres",
+    "--root",
+    "/app",
+];
+const SIDECAR_PROBE_BINARY: &str = "/app/packages/tofu-server/target/release/tofu-server";
 const SIDECAR_PROBE_COMMANDS: [(&str, &[&str]); 3] = [
-    (
-        "startupProbe",
-        &["python", "-m", "lib.storage.connection_probe"],
-    ),
-    (
-        "readinessProbe",
-        &["python", "-m", "lib.storage.connection_probe"],
-    ),
+    ("startupProbe", &[SIDECAR_PROBE_BINARY, "probe-storage"]),
+    ("readinessProbe", &[SIDECAR_PROBE_BINARY, "probe-storage"]),
     (
         "livenessProbe",
-        &["python", "-m", "lib.storage.connection_probe", "--liveness"],
+        &[SIDECAR_PROBE_BINARY, "probe-storage", "--liveness"],
     ),
 ];
 
@@ -80,6 +83,13 @@ fn mapping(value: Option<&Value>) -> &Map<String, Value> {
 
 fn list(value: Option<&Value>) -> &[Value] {
     value.and_then(Value::as_array).map_or(&[], Vec::as_slice)
+}
+
+fn command_matches(command: &[Value], expected: &[&str]) -> bool {
+    command
+        .iter()
+        .map(Value::as_str)
+        .eq(expected.iter().copied().map(Some))
 }
 
 fn py_str(value: &Value) -> String {
@@ -274,15 +284,15 @@ fn validate_deployment(role: &str, deployment: &Map<String, Value>, errors: &mut
         );
     }
 
+    require(
+        command_matches(list(sidecar.get("command")), SIDECAR_COMMAND),
+        format!("{identity} sidecar must start the native PostgreSQL authority"),
+        errors,
+    );
     for (probe_name, expected_cmd) in SIDECAR_PROBE_COMMANDS {
         let command = list(mapping(mapping(sidecar.get(probe_name)).get("exec")).get("command"));
-        let matches_cmd = command.len() == expected_cmd.len()
-            && command
-                .iter()
-                .zip(expected_cmd.iter())
-                .all(|(actual, expected)| actual.as_str() == Some(*expected));
         require(
-            matches_cmd,
+            command_matches(command, expected_cmd),
             format!("{identity} sidecar {probe_name} has the wrong dependency boundary"),
             errors,
         );
@@ -686,11 +696,12 @@ mod tests {
                                     {
                                         "name": "storage-sidecar",
                                         "image": img,
+                                        "command": ["tofu-sql-authority", "serve", "--backend", "postgres", "--root", "/app"],
                                         "env": full_env(role),
                                         "securityContext": rootless_sec(),
-                                        "startupProbe": {"exec": {"command": ["python", "-m", "lib.storage.connection_probe"]}},
-                                        "readinessProbe": {"exec": {"command": ["python", "-m", "lib.storage.connection_probe"]}},
-                                        "livenessProbe": {"exec": {"command": ["python", "-m", "lib.storage.connection_probe", "--liveness"]}}
+                                        "startupProbe": {"exec": {"command": ["/app/packages/tofu-server/target/release/tofu-server", "probe-storage"]}},
+                                        "readinessProbe": {"exec": {"command": ["/app/packages/tofu-server/target/release/tofu-server", "probe-storage"]}},
+                                        "livenessProbe": {"exec": {"command": ["/app/packages/tofu-server/target/release/tofu-server", "probe-storage", "--liveness"]}}
                                     }
                                 ]
                             }
@@ -748,6 +759,21 @@ mod tests {
     fn valid_release_passes_with_zero_errors() {
         let errors = validate_rendered_release(&valid_release());
         assert!(errors.is_empty(), "unexpected errors: {errors:?}");
+    }
+
+    #[test]
+    fn rejects_offline_readiness_and_dependency_aware_liveness() {
+        let mut release = valid_release();
+        let sidecar = &mut release[0]["spec"]["template"]["spec"]["containers"][1];
+        sidecar["readinessProbe"]["exec"]["command"] = json!(["tofu-sql-authority", "status"]);
+        sidecar["livenessProbe"]["exec"]["command"] = json!([
+            "/app/packages/tofu-server/target/release/tofu-server",
+            "probe-storage"
+        ]);
+        let errors = validate_rendered_release(&release);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors[0].contains("readinessProbe"), "{errors:?}");
+        assert!(errors[1].contains("livenessProbe"), "{errors:?}");
     }
 
     #[test]

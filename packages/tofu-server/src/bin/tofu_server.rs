@@ -3,6 +3,7 @@
 //! Usage:
 //! - `tofu-server serve` (default): compose, bind and serve native routes.
 //! - `tofu-server check`: compose, print the truthful composition JSON, exit.
+//! - `tofu-server probe-storage [--liveness]`: check an independent sidecar.
 //! - `--listen ADDR`: override `TOFU_FRONT_LISTEN` or `BIND_HOST` + `PORT`
 //!   (ephemeral `:0` is valid).
 //! - `--log-level debug|info|warn|error`: logging detail only.
@@ -14,20 +15,24 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use tofu_server::config::ConfigError;
 use tofu_server::server::{run_check, run_serve};
 use tofu_server::{LogLevel, Logger, ServerConfig, ServerError};
+use tofu_storage_client::{read_connection_file, StorageV2Client};
 
 const USAGE: &str = "\
 tofu-server — Rust-only server composition
 
 Usage:
   tofu-server [serve|check] [options]
+  tofu-server probe-storage [--liveness]
 
 Commands:
   serve                 Compose, bind and serve native routes (default)
   check                 Compose, print the composition JSON, exit
+  probe-storage         Check storage readiness or the local liveness handoff
 
 Options:
   --listen ADDR         Listener address (default: TOFU_FRONT_LISTEN, else
@@ -50,7 +55,18 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
-    let cli = match parse_cli() {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.next_if(|arg| arg == "probe-storage").is_some() {
+        return match probe_storage(args) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("tofu-server: storage probe failed: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
+    let cli = match parse_cli(args) {
         Ok(Some(cli)) => cli,
         Ok(None) => {
             print!("{USAGE}");
@@ -125,8 +141,26 @@ fn main() -> ExitCode {
     }
 }
 
-fn parse_cli() -> Result<Option<Cli>, ConfigError> {
-    let mut args = std::env::args().skip(1);
+fn probe_storage(mut args: impl Iterator<Item = String>) -> Result<(), &'static str> {
+    let liveness = match args.next().as_deref() {
+        None => false,
+        Some("--liveness") if args.next().is_none() => true,
+        _ => return Err("expected probe-storage [--liveness]"),
+    };
+    let path = std::env::var_os("TOFU_STORAGE_CONNECTION_FILE")
+        .filter(|path| !path.is_empty())
+        .ok_or("TOFU_STORAGE_CONNECTION_FILE is missing")?;
+    let config = read_connection_file(&PathBuf::from(path))
+        .map_err(|_| "invalid or unavailable storage connection document")?;
+    let client = StorageV2Client::new(config).map_err(|_| "invalid connection parameters")?;
+    if liveness || client.health(Some(Duration::from_millis(1500)))["ready"] == true {
+        Ok(())
+    } else {
+        Err("storage is not ready")
+    }
+}
+
+fn parse_cli(mut args: impl Iterator<Item = String>) -> Result<Option<Cli>, ConfigError> {
     let mut command = Command::Serve;
     let mut listen = None;
     let mut log_level = None;

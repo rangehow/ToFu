@@ -47,6 +47,13 @@ pub(super) fn checked_oid(value: &str) -> ProjectResult<&str> {
     }
 }
 
+pub(super) fn direct_revision(project: &Path, reference: &str) -> ProjectResult<Option<String>> {
+    if git(project, &["symbolic-ref", "--quiet", reference], false)?.code == 0 {
+        return Err(lane_err("An integration reference is symbolic"));
+    }
+    revision(project, reference)
+}
+
 /// Capture a workspace without moving its HEAD or staging its live index.
 /// The Git ref retains the object until the authority accepts the exact
 /// workspace witness. An uncertain ACK leaves the object pinned for recovery.
@@ -192,7 +199,7 @@ pub fn prepare_integration_checkpoint(
     };
     checked_oid(&commit)?;
     let reference = format!("refs/tofu/checkpoints/u{owner}/{safe_work}");
-    let current = revision(&writer.project, &reference)?;
+    let current = direct_revision(&writer.project, &reference)?;
     let empty = "0".repeat(commit.len());
     // The reflog retains the previously accepted checkpoint across a crash
     // between the ref update and the authority transaction.
@@ -200,6 +207,7 @@ pub fn prepare_integration_checkpoint(
         &writer.project,
         &[
             "update-ref",
+            "--no-deref",
             "--create-reflog",
             &reference,
             &commit,
@@ -221,10 +229,17 @@ impl CheckpointPin {
         if confirmed_checkpoint == self.checkpoint {
             return Ok(());
         }
+        direct_revision(&self.project, &self.reference)?;
         if confirmed_checkpoint.is_empty() {
             git(
                 &self.project,
-                &["update-ref", "-d", &self.reference, &self.checkpoint],
+                &[
+                    "update-ref",
+                    "--no-deref",
+                    "-d",
+                    &self.reference,
+                    &self.checkpoint,
+                ],
                 true,
             )?;
         } else {
@@ -233,6 +248,7 @@ impl CheckpointPin {
                 &self.project,
                 &[
                     "update-ref",
+                    "--no-deref",
                     "--create-reflog",
                     &self.reference,
                     confirmed_checkpoint,

@@ -88,6 +88,8 @@ mod response_document_publish;
 mod response_surfaces;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
+#[path = "support/artifact_pptx_preview.rs"]
+mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
 #[path = "support/paper_report_cache.rs"]
@@ -122,6 +124,9 @@ mod scheduler_creator_view;
 mod research_workspace_history;
 #[path = "support/research_workspace_save.rs"]
 mod research_workspace_save;
+#[cfg(target_os = "linux")]
+#[path = "support/project_shared_files.rs"]
+mod project_shared_files;
 #[path = "support/research_manuscript_scaffold.rs"]
 mod research_manuscript_scaffold;
 #[path = "support/research_protocol_draft.rs"]

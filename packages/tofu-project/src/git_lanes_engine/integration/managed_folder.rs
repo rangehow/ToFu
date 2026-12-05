@@ -14,8 +14,8 @@ use crate::git_lanes_engine::{
     read_managed_manifest, TempDirGuard, BULK_DIRECTORY_FILES, LARGE_FILE_BYTES,
 };
 use crate::managed_repo_core::{
-    ambiguous_payload, anchored_pattern, hidden_candidates, outermost, plan_content, runtime_path,
-    safe_relative_str, validate_shared_folders, write_exclude,
+    ambiguous_payload, anchored_pattern, hidden_candidates, managed_exclude_bytes, outermost,
+    plan_content, runtime_path, safe_relative_str, validate_shared_folders, write_exclude,
 };
 use fs2::FileExt;
 use rustix::fs::{linkat, renameat_with, AtFlags, RenameFlags, CWD};
@@ -200,11 +200,7 @@ impl<'a> Candidate<'a> {
     }
 
     fn excludes(&self, shared: &[String], skipped: &[String]) -> ProjectResult<()> {
-        let parts = RUNTIME_PARTS
-            .iter()
-            .chain([&".env", &".env.*"])
-            .map(|s| (*s).into())
-            .collect::<Vec<_>>();
+        let parts = managed_exclude_parts();
         let roots = RUNTIME_ROOTS
             .iter()
             .map(|s| (*s).into())
@@ -267,6 +263,176 @@ struct Content {
 fn credential_path(path: &str) -> bool {
     path.split('/')
         .any(|part| part == ".env" || part.starts_with(".env."))
+}
+
+fn managed_exclude_parts() -> Vec<String> {
+    RUNTIME_PARTS
+        .iter()
+        .chain([&".env", &".env.*"])
+        .map(|part| (*part).into())
+        .collect()
+}
+
+fn recorded_paths(manifest: &Value, field: &str) -> Vec<String> {
+    manifest[field]
+        .as_array()
+        .expect("validated folder manifest")
+        .iter()
+        .map(|entry| entry.as_str().expect("validated path").to_owned())
+        .collect()
+}
+
+pub(crate) fn refresh_managed_exclude(current: &[u8], manifest: &Value) -> Vec<u8> {
+    managed_exclude_bytes(
+        current,
+        &recorded_paths(manifest, "shared"),
+        &recorded_paths(manifest, "skipped"),
+        ARTIFACT_PREFIX,
+        ".tofu*",
+        &managed_exclude_parts(),
+        &RUNTIME_ROOTS
+            .iter()
+            .map(|path| (*path).into())
+            .collect::<Vec<_>>(),
+    )
+}
+
+/// Classify untracked content against the captured HEAD index. Explicit adds
+/// keep Git's own ignore rules in force and never stage a directory by name.
+pub(in crate::git_lanes_engine) fn stage_managed_input(
+    root: &Path,
+    env: &HashMap<String, String>,
+    index_env: &[(&str, &str)],
+    manifest: &mut Value,
+) -> ProjectResult<()> {
+    let git = |args: &[&str], input: Option<&[u8]>| {
+        lanes_git(root, args, env, index_env, "", input, true)
+    };
+    let paths = |args: &[&str]| -> ProjectResult<Vec<String>> {
+        let result = git(args, None)?;
+        Ok(std::str::from_utf8(&result.stdout)
+            .map_err(|_| lane_err("Managed project contains a path that is not UTF-8"))?
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect())
+    };
+    let parts = RUNTIME_PARTS.iter().map(|path| (*path).into()).collect();
+    let roots = RUNTIME_ROOTS.iter().map(|path| (*path).into()).collect();
+    let mut shared = recorded_paths(manifest, "shared");
+    let mut skipped = recorded_paths(manifest, "skipped");
+    let old: HashSet<&str> = shared.iter().chain(&skipped).map(String::as_str).collect();
+    let already_excluded = |entry: &str| {
+        Path::new(entry)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|parent| old.contains(parent))
+    };
+    let mut untracked = paths(&["ls-files", "--others", "--exclude-standard", "-z"])?;
+    untracked.retain(|path| {
+        let entry = path.trim_end_matches('/');
+        safe_relative_str(entry)
+            && !credential_path(entry)
+            && !runtime_path(entry, ARTIFACT_PREFIX, &parts, &roots)
+            && !already_excluded(entry)
+    });
+    let tracked = paths(&["ls-files", "-z"])?;
+    let plan = plan_content(
+        path_text(root)?,
+        &untracked,
+        &tracked,
+        manifest["policy"]["largeFileBytes"]
+            .as_u64()
+            .unwrap_or(LARGE_FILE_BYTES),
+        manifest["policy"]["bulkDirectoryFiles"]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+            .unwrap_or(BULK_DIRECTORY_FILES),
+        manifest["nestedProjects"].as_str(),
+        &PROJECT_MANIFESTS
+            .iter()
+            .map(|path| (*path).into())
+            .collect(),
+    );
+    shared.extend(
+        plan["shared"]
+            .as_object()
+            .expect("content selection")
+            .keys()
+            .cloned(),
+    );
+    skipped.extend(recorded_paths(&plan, "skipped"));
+    let known = shared.iter().chain(&skipped).cloned().collect();
+    let occupied: HashSet<&Path> = tracked
+        .iter()
+        .flat_map(|path| Path::new(path).ancestors())
+        .collect();
+    let ignored = paths(&[
+        "ls-files",
+        "--others",
+        "--ignored",
+        "--exclude-standard",
+        "--directory",
+        "-z",
+    ])?;
+    shared.extend(
+        hidden_candidates(&ignored, &known, ARTIFACT_PREFIX, &parts, &roots)
+            .into_iter()
+            .filter(|path| !credential_path(path) && !occupied.contains(Path::new(path))),
+    );
+    let shared = outermost(&shared);
+    skipped.sort_unstable();
+    skipped.dedup();
+    let versioned = recorded_paths(&plan, "versioned");
+    let references = shared.iter().map(String::as_str).collect::<HashSet<_>>();
+    if versioned.iter().any(|path| {
+        Path::new(path)
+            .ancestors()
+            .filter_map(Path::to_str)
+            .any(|parent| references.contains(parent))
+    }) {
+        return Err(ProjectError::workspace_busy(
+            "Managed ignore rules changed during discovery",
+        ));
+    }
+    git(&["add", "-u"], None)?;
+    if !versioned.is_empty() {
+        let mut selected = versioned.join("\0").into_bytes();
+        selected.push(0);
+        git(
+            &[
+                "--literal-pathspecs",
+                "add",
+                "--pathspec-from-file=-",
+                "--pathspec-file-nul",
+            ],
+            Some(&selected),
+        )?;
+        let added = paths(&[
+            "diff",
+            "--cached",
+            "--diff-filter=A",
+            "--raw",
+            "--no-renames",
+            "-z",
+        ])?;
+        let allowed: HashSet<&str> = versioned.iter().map(String::as_str).collect();
+        let mut entries = added.chunks_exact(2);
+        if entries.any(|entry| {
+            !allowed.contains(entry[1].as_str())
+                || !matches!(
+                    entry[0].split_ascii_whitespace().nth(1),
+                    Some("100644" | "100755" | "120000")
+                )
+        }) || !entries.remainder().is_empty()
+        {
+            return Err(ProjectError::workspace_busy(
+                "A managed source changed during staging",
+            ));
+        }
+    }
+    manifest["shared"] = json!(shared);
+    manifest["skipped"] = json!(skipped);
+    Ok(())
 }
 
 fn content_plan(
@@ -575,10 +741,20 @@ pub fn prepare_managed_folder(
         }
         if let Some(mut report) = existing_repository(&root, options)? {
             if report["state"] == "unchanged" && linear_checkpoint(&root, &env)? {
-                let baseline = record_working_input(&root, &env, before_apply)?;
-                if report["baseline"] != baseline {
+                let baseline = record_working_input(&root, &env, || {
+                    validate_root_identity(&root, &root_handle)?;
+                    before_apply()
+                })?;
+                let refreshed = existing_repository(&root, options)?
+                    .ok_or_else(|| lane_err("Refreshed managed repository is unavailable"))?;
+                if refreshed["baseline"] != baseline {
+                    return Err(ProjectError::workspace_busy(
+                        "Managed revision changed after input capture",
+                    ));
+                }
+                if report != refreshed {
+                    report = refreshed;
                     report["state"] = json!("refreshed");
-                    report["baseline"] = json!(baseline);
                 }
             }
             return Ok(report);

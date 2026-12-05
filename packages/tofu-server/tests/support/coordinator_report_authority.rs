@@ -480,6 +480,22 @@ fn verify(
             .unwrap(),
         attached_receipt,
     );
+    let mut reordered_metadata = attached_report.clone();
+    let info = reordered_metadata["files"][1]["info"].as_object_mut().unwrap();
+    let mut entries: Vec<_> = std::mem::take(info).into_iter().collect();
+    entries.reverse();
+    info.extend(entries);
+    assert_eq!(
+        client
+            .command(
+                PUBLISH_OPERATION,
+                reordered_metadata.as_object(),
+                Some("attached-report-reordered-metadata"),
+                None,
+            )
+            .unwrap(),
+        attached_receipt,
+    );
     let mut changed_files = attached_report.clone();
     changed_files["files"][0] = report_attachment("findings.md", "# Replacement");
     assert_eq!(

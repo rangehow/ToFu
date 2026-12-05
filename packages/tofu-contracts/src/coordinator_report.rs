@@ -200,7 +200,10 @@ impl Publication {
         let evidence: Vec<_> = self
             .files
             .iter()
-            .map(|file| (&file.path, &file.format, &file.info))
+            .map(|file| {
+                let canonical_info: std::collections::BTreeMap<_, _> = file.info.iter().collect();
+                (&file.path, &file.format, canonical_info)
+            })
             .collect();
         digest(&serde_json::to_string(&evidence).expect("serialize Coordinator file evidence"))
     }

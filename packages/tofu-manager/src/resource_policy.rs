@@ -1297,40 +1297,17 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Python oracle retired with the zero-Python tree"]
-    fn server_env_keys_match_python_server_manager_and_runtime_guards() {
-        let server_manager_py = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../server_manager.py"),
-        )
-        .unwrap();
-        let start = server_manager_py
-            .find("SERVER_ENV_KEYS = frozenset({")
-            .unwrap();
-        let end = start + server_manager_py[start..].find("})").unwrap();
-        let mut parsed = BTreeSet::new();
-        for token in server_manager_py[start..end].split('\'') {
-            if token
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-                && !token.is_empty()
-                && token.chars().next().unwrap().is_ascii_uppercase()
-            {
-                parsed.insert(token.to_owned());
-            }
+    fn server_environment_whitelists_the_native_budget_and_lifecycle_contracts() {
+        let budget: BTreeSet<_> = resource_policy().classes.keys().cloned().collect();
+        let base: BTreeSet<_> = SERVER_ENV_BASE_KEYS.iter().map(|key| (*key).to_owned()).collect();
+        let allowed = server_env_keys();
+        assert_eq!(allowed, base.union(&budget).cloned().collect());
+        for lifecycle_key in ["PORT", "BIND_HOST", "TOFU_TLS"] {
+            assert!(allowed.contains(lifecycle_key));
         }
-        let base_set: BTreeSet<String> = SERVER_ENV_BASE_KEYS
-            .iter()
-            .map(|k| (*k).to_owned())
-            .collect();
-        assert_eq!(parsed, base_set);
-
-        let runtime_guards_py = fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../runtime_guards.py"),
-        )
-        .unwrap();
-        assert!(runtime_guards_py.contains(&format!(
-            "RESOURCE_BUDGET_POLICY_VERSION = '{RESOURCE_BUDGET_POLICY_VERSION}'"
-        )));
+        for ambient_only in ["LD_PRELOAD", "PATH", "CODEX_HOME", RESOURCE_BUDGET_POLICY_ENV] {
+            assert!(!allowed.contains(ambient_only), "serverEnv unexpectedly forwards {ambient_only}");
+        }
     }
 
     #[test]

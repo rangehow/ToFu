@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::Duration;
 
 pub const WORKSPACE_EXEC_FRAME: u8 = 0;
+pub const WORKSPACE_EXEC_STOP: u8 = 1;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -83,9 +84,21 @@ pub fn request_workspace_exec(
     owner: u64,
     request: &WorkspaceExecRequest,
 ) -> io::Result<WorkspaceExecReply> {
+    send_workspace_exec(&mut stream, owner, request)?;
+    receive_workspace_exec(stream)
+}
+
+pub fn send_workspace_exec(
+    stream: &mut UnixStream,
+    owner: u64,
+    request: &WorkspaceExecRequest,
+) -> io::Result<()> {
     let mut payload = vec![WORKSPACE_EXEC_FRAME];
     serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
-    send(&mut stream, owner, &payload)?;
+    send(stream, owner, &payload)
+}
+
+pub fn receive_workspace_exec(stream: UnixStream) -> io::Result<WorkspaceExecReply> {
     // The provider's own process deadline governs command completion.
     stream.set_read_timeout(None)?;
     let mut reply = Vec::new();

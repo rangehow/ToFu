@@ -754,7 +754,11 @@ pub(crate) async fn handle(
             };
             if let Some(tid) = query_param(query, "task_id") {
                 if let Some(task) =
-                    crate::routes::paper_pipeline::get_paper_task(owner_id, tid.trim())
+                    crate::routes::paper_pipeline::get_paper_task(
+                        owner_id,
+                        &crate::routes::tenant_id_str(principal),
+                        tid.trim(),
+                    )
                 {
                     return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
                 }
@@ -5851,7 +5855,11 @@ pub(crate) fn handle_paper_poll_idle(
         return Some(v4_bad_request(method, "task_id required", path, request_id));
     }
     if !tid.is_empty() {
-        if let Some(task) = crate::routes::paper_pipeline::get_paper_task(owner_id, &tid) {
+        if let Some(task) = crate::routes::paper_pipeline::get_paper_task(
+            owner_id,
+            &crate::routes::tenant_id_str(principal),
+            &tid,
+        ) {
             return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
         }
     }
@@ -6041,8 +6049,15 @@ async fn handle_report_lookup(
         }
         phash = paper_text_hash(paper_text);
     }
-    if routes.has_recent_paper_report_start() {
-        return None;
+    let tenant = crate::routes::tenant_id_str(principal);
+    if let Some(task) = crate::routes::paper_pipeline::lookup_paper_report_task(
+        owner_id,
+        &tenant,
+        &phash,
+        &lang,
+        include_cache,
+    ) {
+        return Some(v4_json_response(method, StatusCode::OK, &task, request_id));
     }
     if include_cache {
         let fallback_lang = match lang.as_str() {

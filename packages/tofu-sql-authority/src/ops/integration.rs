@@ -382,6 +382,14 @@ fn register_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         return Err(conflict("Workspace already belongs to another work item"));
     }
     let existing = workspace_row(session, user_id, &project_root, &task_id)?;
+    if let Some(require_absent) = payload.get("require_absent") {
+        if require_absent != true {
+            return Err(protocol("Invalid integration registration precondition"));
+        }
+        if existing.is_some() {
+            return Err(conflict("Workspace registration already exists"));
+        }
+    }
     if let Some(existing) = &existing {
         if delivery_denied(&origin_document(existing.get("origin_json"))) {
             return Err(conflict("Task delivery has been revoked"));
@@ -498,6 +506,11 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    if let Some(witness) = payload.get("workspace_witness") {
+        if witness != &row_document(&row)? {
+            return Err(conflict("Integration workspace changed during the operation"));
+        }
+    }
     let state = row.text("state");
     if matches!(state.as_str(), "ready" | "integrating") {
         return Err(conflict("The submitted checkpoint is immutable while it is in the integration queue"));
@@ -841,6 +854,11 @@ fn discard(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let now = number(payload, "now")?;
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
+    if let Some(witness) = payload.get("workspace_witness") {
+        if witness != &row_document(&row)? && row.text("state") != "discarded" {
+            return Err(conflict("Integration workspace changed during the operation"));
+        }
+    }
     match row.text("state").as_str() {
         "integrating" => return Err(conflict("Cannot discard while the checkpoint is integrating")),
         "merged" => return Err(conflict("A merged integration record is terminal and cannot be discarded")),

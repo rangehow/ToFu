@@ -79,7 +79,7 @@ pub fn looks_binary(sample: &[u8]) -> bool {
 }
 
 /// One attempt in the Home's ordered stream for a logical binding.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MutationTicket {
     pub stream: String,
@@ -113,6 +113,7 @@ pub enum MutationReceipt {
     Unknown,
     Busy,
     CommandRunning { boot: String },
+    CommandFinished { cancelled: bool },
 }
 
 impl MutationReceipt {

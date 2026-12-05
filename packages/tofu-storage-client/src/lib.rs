@@ -39,6 +39,7 @@ pub mod semantics;
 mod session;
 mod sql_session;
 pub mod swarm_archive;
+pub mod trading_archive;
 mod timed_lock;
 
 pub use cancel::Cancellation;

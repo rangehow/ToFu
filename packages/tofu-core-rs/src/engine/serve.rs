@@ -1907,6 +1907,18 @@ fn build_provider_from_config(
     conversation_id: &str,
     attempt_id: &str,
 ) -> Result<ResidentStreamingProvider, String> {
+    build_provider_with_context_window(ctx, attempt_config, model, fallback_model, conversation_id, attempt_id)
+        .map(|(provider, _)| provider)
+}
+
+fn build_provider_with_context_window(
+    ctx: &ServeContext,
+    attempt_config: &Map<String, Value>,
+    model: &str,
+    fallback_model: Option<&str>,
+    conversation_id: &str,
+    attempt_id: &str,
+) -> Result<(ResidentStreamingProvider, Option<u64>), String> {
     let explicit_base_url = attempt_config
         .get("providerBaseUrl")
         .or_else(|| attempt_config.get("baseUrl"))
@@ -1930,6 +1942,12 @@ fn build_provider_from_config(
     let reasoning = attempt_config.get("reasoning").cloned();
 
     let mut routes: HashMap<String, Vec<WireEndpointTarget>> = HashMap::new();
+    let mut route_window = None;
+    let known_window = |routes: &[super::provider_routing::ResolvedProviderRoute]| {
+        routes.iter().try_fold(u64::MAX, |smallest, route| {
+            route.context_window.filter(|window| *window > 0).map(|window| smallest.min(window))
+        })
+    };
 
     if let Some(base_url) = explicit_base_url {
         // Explicit test override (`--provider-base-url` or attempt config override).
@@ -1988,6 +2006,7 @@ fn build_provider_from_config(
         let resolved_list = resolver
             .resolve_all(&primary_lookup)
             .map_err(|err| format!("storage provider route failed for {model:?}: {err}"))?;
+        route_window = known_window(&resolved_list);
         let config_max = attempt_config
             .get("maxTokens")
             .or_else(|| attempt_config.get("max_tokens"))
@@ -2007,6 +2026,9 @@ fn build_provider_from_config(
         if let Some(fb) = fallback_model.filter(|s| !s.is_empty() && *s != model) {
             let fb_lookup = RouteLookup::for_model(ctx.owner_user_id, fb);
             if let Ok(fb_list) = resolver.resolve_all(&fb_lookup) {
+                if !fb_list.is_empty() {
+                    route_window = route_window.zip(known_window(&fb_list)).map(|(a, b)| a.min(b));
+                }
                 let fb_targets: Vec<WireEndpointTarget> = fb_list
                     .into_iter()
                     .map(|fb_resolved| {
@@ -2020,7 +2042,7 @@ fn build_provider_from_config(
         }
     }
 
-    Ok(ResilientStreamingProvider {
+    Ok((ResilientStreamingProvider {
         routes,
         transport: Arc::clone(&ctx.transport),
         retry: RetryBackoffConfig::default(),
@@ -2032,7 +2054,7 @@ fn build_provider_from_config(
         trace_id: format!("resident-{attempt_id}"),
         sleep_fn: None,
         circuit_breaker: Some(Arc::clone(&ctx.circuit_breaker)),
-    })
+    }, route_window))
 }
 
 fn finish_worker_job(
@@ -2769,9 +2791,17 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
+    let background_poll_allowed = conversation_input_allowed && !conversation_id.is_empty()
+        && super::tools::command_background::permits_poll(&attempt_config);
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
-        specs.retain(|spec| spec["function"]["name"] != "kill"
-            && spec["function"]["name"] != "kill_background_command");
+        specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
+            Some("kill" | "kill_background_command" | "poll" | "check_background_command")));
+    }
+    if background_poll_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.push(super::tools::command_background::poll_specification());
+        }
     }
     if background_stop_allowed {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
@@ -2937,7 +2967,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         attempt_config.insert("tools".into(), json!([swarm_native::specification()]));
     }
 
-    let mut provider = match build_provider_from_config(
+    let (mut provider, route_window) = match build_provider_with_context_window(
         ctx,
         &attempt_config,
         &model,
@@ -3126,24 +3156,22 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         attempt_id,
     );
 
-    let max_output_tokens = attempt_config
-        .get("maxTokens")
-        .or_else(|| attempt_config.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
-        .unwrap_or(4096);
+    let max_output_tokens = provider.routes.values().flatten().map(|target| target.max_tokens)
+        .max().unwrap_or(4096);
     let max_inline_tool_chars = attempt_config
         .get("maxInlineToolChars")
         .or_else(|| attempt_config.get("max_inline_tool_chars"))
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(DEFAULT_MAX_INLINE_TOOL_CHARS);
-    let context_budget = attempt_config
-        .get("contextWindow")
+    let configured_window = attempt_config.get("contextWindow")
         .or_else(|| attempt_config.get("context_window"))
-        .and_then(Value::as_u64)
-        .filter(|&w| w > 0)
-        .map(|window| {
+        .and_then(Value::as_u64).filter(|window| *window > 0);
+    let context_window = match (configured_window, route_window) {
+        (Some(configured), Some(capacity)) => Some(configured.min(capacity)),
+        (configured, capacity) => configured.or(capacity),
+    };
+    let context_budget = context_window.map(|window| {
             let mut cfg = ContextBudgetConfig::new(conversation_id, window, max_output_tokens);
             cfg.tool_schema_tokens = estimate_tool_schemas_tokens(
                 attempt_config

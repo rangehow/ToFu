@@ -134,6 +134,15 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+pub(super) fn owned_view(
+    ctx: &StorageToolContext<'_>,
+    task: &TaskSources,
+    cancel: &CancelToken,
+) -> Option<Value> {
+    ctx.verify_owner().ok()?;
+    execute_owned(ctx, task, "read_working_facts", &json!({}), cancel).ok()
+}
+
 fn execute_owned(
     ctx: &StorageToolContext<'_>,
     task: &TaskSources,

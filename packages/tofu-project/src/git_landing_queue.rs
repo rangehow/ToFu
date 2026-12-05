@@ -24,6 +24,16 @@ pub struct LandingQueue {
     env: HashMap<String, String>,
 }
 
+struct QueueLease(File);
+
+impl Drop for QueueLease {
+    fn drop(&mut self) {
+        // A concurrently forked Git process may still have a copy of the file
+        // description until exec. End the lease when its owner leaves scope.
+        let _ = FileExt::unlock(&self.0);
+    }
+}
+
 fn lock(common: &Path, name: &str) -> ProjectResult<File> {
     Ok(OpenOptions::new()
         .create(true)
@@ -105,13 +115,13 @@ impl LandingQueue {
         Ok(branch)
     }
 
-    fn state_lock(&self) -> ProjectResult<File> {
+    fn state_lock(&self) -> ProjectResult<QueueLease> {
         let lease = lock(&self.common, "tofu-merge-queue.lock")?;
         FileExt::lock_exclusive(&lease)?;
-        Ok(lease)
+        Ok(QueueLease(lease))
     }
 
-    fn driver_lock(&self) -> ProjectResult<File> {
+    fn driver_lock(&self) -> ProjectResult<QueueLease> {
         let lease = lock(&self.common, "tofu-merge-queue.driver.lock")?;
         lease.try_lock_exclusive().map_err(|error| {
             if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -120,7 +130,7 @@ impl LandingQueue {
                 error.into()
             }
         })?;
-        Ok(lease)
+        Ok(QueueLease(lease))
     }
 
     fn read(&self) -> ProjectResult<Value> {
@@ -691,7 +701,11 @@ mod tests {
 
         let queue = LandingQueue::open(&target, env.clone()).unwrap();
         queue.drain().unwrap();
-        queue.drain().unwrap();
+        let driver = queue.driver_lock().unwrap();
+        let inherited = driver.0.try_clone().unwrap();
+        drop(driver);
+        queue.drain().expect("an inherited descriptor must not retain the previous driver's lease");
+        drop(inherited);
         assert_eq!(
             fs::read_to_string(target.join("ready")).unwrap(),
             "submitted\n"

@@ -25,6 +25,10 @@ fn schema() -> &'static Value {
     })
 }
 
+pub fn max_facts() -> usize {
+    schema()["x-limits"]["maxFacts"].as_u64().expect("working-facts population bound") as usize
+}
+
 /// Model-facing arguments derive from the same proposal accepted by HTTP.
 pub fn record_tool_schema() -> Value {
     let mut record = schema()["$defs"]["WorkingFactRecord"].clone();

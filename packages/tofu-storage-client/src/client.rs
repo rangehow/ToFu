@@ -1072,8 +1072,8 @@ impl StorageV2Client {
         }
         if operation == "record.put"
             && payload.is_some_and(|payload| {
-                payload.get("namespace").and_then(Value::as_str)
-                    == Some(tofu_db::working_facts_records::FACTS)
+                use tofu_db::working_facts_records::{CONSUMERS, FACTS};
+                matches!(payload.get("namespace").and_then(Value::as_str), Some(FACTS | CONSUMERS))
             })
             && payload != redacted.as_ref()
         {

@@ -1408,9 +1408,12 @@ pub fn format_poll_command_section(
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .unwrap_or("(no output)");
-        return format!(
-            "== {command_id} (background command) ==\ncompleted (elapsed {elapsed_s}s):\n\n{result_text}"
-        );
+        let elapsed = if map.get("elapsed_s").is_none_or(|value| !value.is_null()) {
+            format!(" (elapsed {elapsed_s}s)")
+        } else {
+            String::new()
+        };
+        return format!("== {command_id} (background command) ==\ncompleted{elapsed}:\n\n{result_text}");
     }
     let state = if let Some(adm) = map
         .get("admission")

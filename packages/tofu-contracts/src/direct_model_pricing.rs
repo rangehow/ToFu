@@ -25,6 +25,15 @@ pub struct DirectModelPriceWitness {
     pub margin: f64,
 }
 
+/// The original catalog terms frozen with one paid direct request.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DirectModelPriceTerms {
+    pub rates: [f64; 4],
+    pub context_tokens: u64,
+    pub held_micro: i64,
+}
+
 impl DirectModelPriceWitness {
     pub fn valid(&self) -> bool {
         self.revision > 0
@@ -42,7 +51,7 @@ impl DirectModelPriceWitness {
             .all(|id| !id.is_empty() && id.chars().count() <= 256)
     }
 
-    pub fn verified_hold(&self, authority: &Value, owner: u64) -> Option<i64> {
+    pub fn verified_terms(&self, authority: &Value, owner: u64) -> Option<DirectModelPriceTerms> {
         if !self.valid()
             || authority["owner_user_id"] != owner
             || authority["revision"] != self.revision
@@ -90,13 +99,54 @@ impl DirectModelPriceWitness {
         if self.output_tokens > limit {
             return None;
         }
-        hold_micro(
-            usd_rates(&offer["actual_pricing"])?,
-            context,
-            self.output_tokens,
-            self.margin,
-        )
+        let rates = usd_rates(&offer["actual_pricing"])?;
+        Some(DirectModelPriceTerms {
+            rates,
+            context_tokens: context,
+            held_micro: hold_micro(rates, context, self.output_tokens, self.margin)?,
+        })
     }
+}
+
+/// Quote one direct exchange using the wallet's component-wise ties-to-even
+/// microcredit rounding and truncation of the margin.
+pub fn direct_request_quote(
+    rates: [f64; 4],
+    model: &str,
+    provider: &str,
+    margin: f64,
+    tokens: [i64; 4],
+    usage: Value,
+) -> Option<Value> {
+    if !margin.is_finite() || margin < 0.0 {
+        return None;
+    }
+    let money = |value: f64| {
+        (value.is_finite() && value >= 0.0 && value < i64::MAX as f64).then_some(value as i64)
+    };
+    let mut components = [0; 4];
+    for (index, (tokens, rate)) in tokens.into_iter().zip(rates).enumerate() {
+        if tokens < 0 || !rate.is_finite() || rate < 0.0 {
+            return None;
+        }
+        let usd = (tokens as f64 / 1_000_000.0) * rate;
+        components[index] = money((usd * 1_000_000.0).round_ties_even())?;
+    }
+    let base = components.into_iter().try_fold(0_i64, i64::checked_add)?;
+    let margin = money(base as f64 * margin)?;
+    let total = base.checked_add(margin)?;
+    let fields = |values: [Value; 4]| {
+        let [input, output, cache_read, cache_write] = values;
+        json!({"input":input,"output":output,"cache_read":cache_read,"cache_write":cache_write})
+    };
+    Some(json!({
+        "model":model,"provider_id":provider,"usage":usage,"cost_micro":total,
+        "snapshot":{
+            "source":"model_routing_actual_pricing","currency":"USD","unit":"per_million_tokens",
+            "rates":fields(rates.map(Value::from)),"componentsMicro":fields(components.map(Value::from)),
+            "baseMicro":base,"marginMicro":margin,"totalMicro":total,
+        },
+    }))
 }
 
 /// Exact provisioned pricing required for one paid or free call.

@@ -29,7 +29,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use tofu_contracts::account_patch::{AccountPatch, AccountPatchActor, ADMIN_USER_PATCH, USER_ROLES, USER_STATUSES};
-use tofu_contracts::account_read::{AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD};
+use tofu_contracts::account_read::{AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD};
 use tofu_contracts::ui_language::{ui_languages, UI_LANGUAGE_NAMESPACE};
 
 const RESERVED_USER_SEGMENTS: [&str; 4] = ["me", "login", "logout", "signup"];
@@ -138,7 +138,7 @@ pub(crate) async fn handle(
     if path == "/api/v4/users" {
         return match *method {
             Method::GET | Method::HEAD => {
-                Some(handle_list_users(routes, method, query, headers, request_id).await)
+                Some(handle_list_users(routes, method, query, headers, principal, request_id).await)
             }
             Method::POST => {
                 Some(handle_admin_create_user(routes, method, headers, body, request_id).await)
@@ -630,9 +630,16 @@ async fn handle_list_users(
     method: &Method,
     query: Option<&str>,
     headers: &HeaderMap,
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
     let instance = "/api/v4/users";
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, instance, request_id);
+    };
+    if principal.is_none_or(|actor| !actor.has_scope(ADMIN_SCOPE)) {
+        return v4_forbidden(method, "Missing required scope: admin", instance, request_id);
+    }
     let limit = match query_param(query, "limit").filter(|s| !s.is_empty()) {
         None => 100i64,
         Some(raw) => match raw.trim().parse::<i64>() {
@@ -677,9 +684,18 @@ async fn handle_list_users(
     payload.insert("limit".to_owned(), Value::from(limit));
     payload.insert("offset".to_owned(), Value::from(offset));
     payload.insert("status".to_owned(), Value::String(status));
-    let rows = match routes.query("tenant.user.list", payload).await {
+    if routes.store.bound_sqlite_owner().is_some() {
+        payload.insert("user_id".to_owned(), Value::from(owner));
+        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), sqlite_admin_user_scope(owner));
+    }
+    let rows = match routes.query(ADMIN_USER_LIST, payload).await {
         Ok(Value::Array(items)) => items,
-        Ok(_) => Vec::new(),
+        Ok(_) => {
+            let error = RouteStorageError::new(
+                "database_integrity", "tenant.user.list returned non-array", false, None, None,
+            );
+            return v4_storage_problem(method, &error, instance, request_id, false);
+        }
         Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
     };
     let mut users = Vec::with_capacity(rows.len());
@@ -701,12 +717,16 @@ fn admin_user_lookup_payload(routes: &NativeRoutes, owner: i64, user_id: &str) -
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
     if routes.store.bound_sqlite_owner().is_some() {
-        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), json!(AccountReadScope {
-            owner_user_id: owner as u64,
-            access: AccountReadAccess::Admin,
-        }));
+        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), sqlite_admin_user_scope(owner));
     }
     payload
+}
+
+fn sqlite_admin_user_scope(owner: i64) -> Value {
+    json!(AccountReadScope {
+        owner_user_id: owner as u64,
+        access: AccountReadAccess::Admin,
+    })
 }
 
 async fn handle_get_user(

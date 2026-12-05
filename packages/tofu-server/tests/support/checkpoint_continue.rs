@@ -602,6 +602,17 @@ fn tofudb_ordinary_live_human_guidance() {
 }
 
 #[test]
+fn sqlite_ordinary_late_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::SqliteOrdinary);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_ordinary_late_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::TofuDbOrdinary);
+}
+
+#[test]
 fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
     verify_guidance_http(true, GuidanceFixture::Ordinary);
 }
@@ -659,6 +670,10 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
     use tofu_core_rs::engine::resident::{CommandControlClient, ControlEndpoint};
     use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_checkpoint_archive};
 
+    const QUESTION_INPUT_TOKENS: u64 = 12;
+    const QUESTION_OUTPUT_TOKENS: u64 = 7;
+    const ANSWER_INPUT_TOKENS: u64 = 10;
+    const ANSWER_OUTPUT_TOKENS: u64 = 5;
     let root = scratch(if late { "late-guidance" } else { "scoped-live-guidance" });
     let coordinator = matches!(fixture, GuidanceFixture::Coordinator { .. } | GuidanceFixture::ReboundCoordinator { .. });
     let sqlite = matches!(fixture, GuidanceFixture::Coordinator { sqlite: true }
@@ -783,14 +798,14 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
                 sent.send(payload).unwrap();
                 vec![
                     json!({"choices":[{"index":0,"delta":{"content":"Answered the live question"},"finish_reason":"stop"}],
-                    "usage":{"prompt_tokens":10,"completion_tokens":5}}),
+                    "usage":{"prompt_tokens":ANSWER_INPUT_TOKENS,"completion_tokens":ANSWER_OUTPUT_TOKENS}}),
                 ]
             } else {
                 vec![
                     json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"ask-live","type":"function",
                     "function":{"name":"ask_human","arguments":"{\"question\":\"Which target?\"}"}}]},"finish_reason":null}]}),
                     json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],
-                        "usage":{"prompt_tokens":12,"completion_tokens":7}}),
+                        "usage":{"prompt_tokens":QUESTION_INPUT_TOKENS,"completion_tokens":QUESTION_OUTPUT_TOKENS}}),
                 ]
             };
             let mut stream = String::new();
@@ -864,12 +879,20 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         worker.child.wait().unwrap();
         verify_process_dead(pid).unwrap();
         let task_id = format!("conversation-attempt:{attempt_id}");
+        let source_events = read_all_task_events(&client, &task_id).unwrap();
+        let archive = read_checkpoint_archive(&client, 1, conversation, &format!("ckpt-{attempt_id}")).unwrap();
+        let witness = tofu_db::pending_guidance::PendingGuidanceWitness::from_checkpoint(&archive["archive"]["receipt"])
+            .expect("checkpoint from the model's actual ask_human call");
+        assert_eq!(witness.guidance_id, guidance_id);
+        let paid_round = witness.paid_round(&source_events)
+            .expect("the original tool call has one completed provider usage receipt");
+        assert_eq!(paid_round["tokensIn"], QUESTION_INPUT_TOKENS);
+        assert_eq!(paid_round["tokensOut"], QUESTION_OUTPUT_TOKENS);
         let query = json!({"task_id":task_id,"user_id":1});
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
         if sqlite {
-            let next_sequence = read_all_task_events(&client, &task_id)
-                .unwrap().last().unwrap()["sequence"].as_u64().unwrap() + 1;
+            let next_sequence = source_events.last().unwrap()["sequence"].as_u64().unwrap() + 1;
             let identity = StorageIdentity {
                 owner_user_id: 1, conversation_id: conversation.into(), turn_id: turn_id.into(),
                 attempt_id: attempt_id.into(), task_id: task_id.clone(),
@@ -919,6 +942,30 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             assert!(received.try_recv().is_err());
             return;
         }
+        if sqlite && !coordinator {
+            let metadata = client.query("conversation.get", json!({
+                "user_id":1,"conv_id":conversation,"derive_messages":false,
+            }).as_object(), None, None).unwrap();
+            let mut config = stored["config"].clone();
+            let other = root.join("different-managed-workspace");
+            config["_conversationWorkspace"]["path"] = json!(other);
+            config["projectPath"] = json!(other);
+            config["projectPaths"] = json!([other]);
+            config["_humanGuidanceAnswer"] = json!({"response":"Moved workspace"});
+            config["_dispatchRequestStartedAtMs"] = json!(now());
+            let command = "late-guidance-different-workspace";
+            let payload = json!({
+                "user_id":1,"conversation_id":conversation,"turn_id":turn_id,
+                "command_id":command,"operation":"answer_guidance","dispatch_mode":"conversation_executor",
+                "expected_conversation_revision":metadata["metadata"]["rev"],
+                "expected_projection_revision":revision,"resume_anchor":offer["anchor"],
+                "dispatch_principal":config["_conversationExecutionIdentity"]["principal"],"config":config,
+            });
+            let error = client.command("turn.attempt.create", payload.as_object(), Some(command), None).unwrap_err();
+            assert_eq!(error.code, "database_conflict", "{error:?}");
+            assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), held);
+            assert!(received.try_recv().is_err());
+        }
         if sqlite {
             request.as_object_mut().unwrap().remove("resumeAnchor");
         }
@@ -927,6 +974,14 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         assert!(mismatched_response.starts_with("HTTP/1.1 409 "), "{mismatched_response}");
         let next = accepted["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
         assert_ne!(next, attempt_id);
+        if !coordinator && registered_model {
+            let continued = read_attempt(&client, 1, &next, true).unwrap();
+            for key in ["_conversationWorkspace", "projectPath", "projectPaths", "readOnlyPaths"] {
+                assert_eq!(continued["config"][key], stored["config"][key], "{key}");
+            }
+            let original = &stored["config"]["_conversationExecutionIdentity"]["principal"];
+            assert_eq!(continued["config"]["_conversationExecutionIdentity"]["principal"], *original);
+        }
         assert_eq!(accepted["data"]["attempt"]["resumeAnchor"]["guidanceId"], guidance_id);
         assert_eq!(accepted["data"]["idempotentReplay"], false);
         let replay = post(&server, &route, &request, 200);
@@ -1037,8 +1092,8 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0]["guidanceAnswerAttemptId"], answered_attempt);
             assert_eq!(receipts[0]["guidanceAnswerCommandId"], command_id);
-            assert_eq!(turn["projection"]["usage"]["inputTokens"], 22);
-            assert_eq!(turn["projection"]["usage"]["outputTokens"], 12);
+            assert_eq!(turn["projection"]["usage"]["inputTokens"], QUESTION_INPUT_TOKENS + ANSWER_INPUT_TOKENS);
+            assert_eq!(turn["projection"]["usage"]["outputTokens"], QUESTION_OUTPUT_TOKENS + ANSWER_OUTPUT_TOKENS);
             break;
         }
         assert!(Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(), "{turn}");

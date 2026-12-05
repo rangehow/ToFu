@@ -350,6 +350,10 @@ pub struct NativeRoutes {
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     paper_build_instance: String,
+    /// Wake hint for paper-build task settlement. The durable task record in
+    /// `paper.build.task.v1` remains the source of truth; this only lets a
+    /// caller wait for "something changed" instead of polling a fixed count.
+    paper_build_settlements: Arc<tokio::sync::Notify>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
     license_store: OnceLock<Arc<tofu_licensing::LicenseStore>>,
 }
@@ -472,6 +476,7 @@ impl NativeRoutes {
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             paper_build_instance: paper_build_instance(),
+            paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
             dispatch_effects: None,
             license_store: OnceLock::new(),
         })
@@ -634,6 +639,14 @@ impl NativeRoutes {
 
     pub(crate) fn task_execution(&self) -> Option<&execution::SharedTaskExecutionPort> {
         self.task_execution.as_ref()
+    }
+
+    /// Wake hint fired when a durable paper-build task settles. The
+    /// `paper.build.task.v1` record stays authoritative, so a waiter must
+    /// re-read the status route after each wake; this only removes fixed-count
+    /// polling from callers such as the resident integration tests.
+    pub fn paper_build_settlements(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.paper_build_settlements)
     }
 
     /// Override the auth-mode state provider (used by deterministic tests).

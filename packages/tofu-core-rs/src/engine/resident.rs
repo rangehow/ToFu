@@ -3433,6 +3433,25 @@ fn reply_work_budget(method: &str) -> Duration {
     }
 }
 
+/// Read deadline for a control reply. `u64::MAX` means the caller supplied no
+/// deadline: a synchronous paper build then waits for actual owned completion,
+/// while every other method keeps the acknowledgement + work budget. A caller
+/// deadline is honored exactly, with no upper clamp.
+fn reply_read_timeout(method: &str, deadline_unix_ms: u64) -> Option<Duration> {
+    if deadline_unix_ms == u64::MAX {
+        return if method == "paper_build" {
+            None
+        } else {
+            Some(Duration::from_millis(
+                ACKNOWLEDGEMENT_MS + reply_work_budget(method).as_millis() as u64,
+            ))
+        };
+    }
+    Some(Duration::from_millis(
+        deadline_unix_ms.saturating_sub(now_unix_ms()).max(1),
+    ))
+}
+
 /// One-shot loopback `command_control_v1` client (no automatic replay).
 pub struct CommandControlClient;
 
@@ -3458,7 +3477,17 @@ impl CommandControlClient {
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
         let budget_ms = ACKNOWLEDGEMENT_MS + reply_work_budget(method).as_millis() as u64;
-        let deadline = deadline_unix_ms.unwrap_or_else(|| now_unix_ms() + budget_ms);
+        let deadline = deadline_unix_ms.unwrap_or_else(|| {
+            // A paper build is synchronous work, not an acknowledgement: the
+            // compiler contract says to wait for actual owned completion and
+            // install no private deadline. `u64::MAX` encodes "no deadline";
+            // an explicit caller deadline is still carried and honored.
+            if method == "paper_build" {
+                u64::MAX
+            } else {
+                now_unix_ms() + budget_ms
+            }
+        });
         let payload = json!({
             "format": FORMAT,
             "serviceId": endpoint.service_id,
@@ -3516,8 +3545,16 @@ impl CommandControlClient {
                 code: "control_unavailable".into(),
                 detail: format!("connect failed: {err}"),
             })?;
-        let reply_timeout = timeout + reply_work_budget(payload["method"].as_str().unwrap_or(""));
-        let _ = stream.set_read_timeout(Some(reply_timeout));
+        let method = payload["method"].as_str().unwrap_or("");
+        let deadline_unix_ms = payload["deadlineUnixMs"].as_u64().unwrap_or(0);
+        match reply_read_timeout(method, deadline_unix_ms) {
+            Some(reply_timeout) => {
+                let _ = stream.set_read_timeout(Some(reply_timeout));
+            }
+            None => {
+                let _ = stream.set_read_timeout(None);
+            }
+        }
         let _ = stream.set_write_timeout(Some(timeout));
         let _ = stream.set_nodelay(true);
         let encoded = encode_frame(payload).map_err(|err| ControlClientError {
@@ -3551,6 +3588,20 @@ mod tests {
         .unwrap();
         assert_eq!(contract["methods"], serde_json::json!(super::METHODS));
         assert_eq!(contract["ownerMethods"], serde_json::json!(super::OWNER_METHODS));
+    }
+
+    #[test]
+    fn paper_build_reply_waits_for_actual_completion() {
+        assert_eq!(reply_read_timeout("paper_build", u64::MAX), None);
+        let deadline = now_unix_ms() + 60_000;
+        assert!(
+            reply_read_timeout("paper_build", deadline).unwrap() > Duration::from_secs(50),
+            "an explicit build deadline must be honored without the acknowledgement clamp"
+        );
+        assert_eq!(
+            reply_read_timeout("interrupt", u64::MAX),
+            Some(Duration::from_millis(ACKNOWLEDGEMENT_MS))
+        );
     }
 
     use super::*;

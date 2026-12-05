@@ -992,6 +992,19 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
         String::from_utf8_lossy(&dispatched.stdout),
         "exec-ok:alpha --beta\n"
     );
+
+    let project_dir = scratch.path().join("packages/tofu-project/target/release");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::copy(&fake_bin, project_dir.join("tofu-project-cli")).unwrap();
+    let prepared = Command::new(&isolated_tofu)
+        .args(["project", "prepare-folder", "folder with spaces"])
+        .current_dir(scratch.path())
+        .env("TOFU_PROJECT_PATH", scratch.path())
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(prepared.status.success(), "{:?}", prepared.stderr);
+    assert_eq!(prepared.stdout, b"exec-ok:prepare-folder folder with spaces\n");
 }
 
 #[test]

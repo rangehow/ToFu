@@ -12,9 +12,10 @@ use tofu_contracts::project_file_grant::{
 use tofu_contracts::project_model_settlement::{ModelSettlement, WorkerClaim as SettlementClaim};
 use tofu_project::{
     dispatch_core::{scope_relative_allowed, scope_validate_profile_rules},
+    error::ProjectError,
     git_lanes_engine::{
-        create_assignment_writer, integration_project_root, integration_writer,
-        prepare_integration_checkpoint,
+        create_assignment_writer, integration_project_root, integration_writer, lanes_head_commit,
+        prepare_integration_checkpoint, prepare_managed_folder, ManagedFolderOptions,
     },
 };
 
@@ -69,7 +70,9 @@ impl<'a> FileWorker<'a> {
             return Err("Project file grant differs from its accepted Attempt".into());
         }
         let root = Path::new(project);
-        if integration_project_root(root).map_err(|error| error.to_string())? != root {
+        if root.canonicalize().map_err(|error| error.to_string())? != root
+            || integration_project_root(root).is_ok_and(|top| top != root)
+        {
             return Err("Project file grant requires the canonical Git checkout".into());
         }
         let safe_work = format!("assignment-{}", digest(&identity.task_id));
@@ -95,8 +98,15 @@ impl<'a> FileWorker<'a> {
         };
         let mut workspace = worker.workspace()?;
         if workspace.is_null() {
-            if !queue_grant_matches(&row["grant"], admission, false) {
-                return Err("Project file grant is no longer active".into());
+            worker.check_workspace_admission(&row)?;
+            if lanes_head_commit(root).is_err() {
+                let options = ManagedFolderOptions { apply: true, ..Default::default() };
+                prepare_managed_folder(root, &options, || {
+                    let current = read_grant(ctx, project, assignment).map_err(ProjectError::runtime)?;
+                    worker.check_workspace_admission(&current).map_err(ProjectError::aborted)
+                }).map_err(|error| error.to_json_string())?;
+                let current = read_grant(ctx, project, assignment)?;
+                worker.check_workspace_admission(&current)?;
             }
             let writer = create_assignment_writer(
                 root,
@@ -201,12 +211,27 @@ impl<'a> FileWorker<'a> {
             && delivery["checkpointSha"] == row["checkpoint_sha"]
     }
 
-    fn check_live(&self) -> Result<(), String> {
+    fn check_claim(&self) -> Result<(), String> {
         if !verify_worker_claim_state(&self.ctx.client, self.task, self.claim, now_unix_ms())
             .is_ok_and(|state| state["ok"] == true && !worker_cancellation_requested(&state))
         {
             return Err("Project file worker claim is no longer active".into());
         }
+        Ok(())
+    }
+
+    fn check_workspace_admission(&self, row: &Value) -> Result<(), String> {
+        self.check_claim()?;
+        if !queue_grant_matches(&row["grant"], self.admission, false)
+            || now_unix_ms() as f64 / 1000.0 >= self.limits.deadline
+        {
+            return Err("Project file grant is no longer active".into());
+        }
+        Ok(())
+    }
+
+    fn check_live(&self) -> Result<(), String> {
+        self.check_claim()?;
         let row = read_grant(self.ctx, self.project, self.assignment)?;
         let workspace = self.workspace()?;
         if !queue_grant_matches(&row["grant"], self.admission, false)

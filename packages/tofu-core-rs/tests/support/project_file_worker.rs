@@ -6,11 +6,12 @@ use tofu_contracts::project_dispatch::result_revision;
 #[test]
 fn native_file_grant_runs_only_approved_tools_and_publishes_after_review() {
     for sqlite in [true, false] {
-        exercise_file_grant(sqlite);
+        exercise_file_grant(sqlite, false);
+        exercise_file_grant(sqlite, true);
     }
 }
 
-fn exercise_file_grant(sqlite: bool) {
+fn exercise_file_grant(sqlite: bool, prepare: bool) {
     const BRIEF: &str = "Write and deliver the approved file";
     const DOWNSTREAM: &str = "Read the delivered prerequisite result";
     const CONTENT: &str = "Native file-grant delivery\n";
@@ -38,11 +39,13 @@ fn exercise_file_grant(sqlite: bool) {
             String::from_utf8_lossy(&output.stderr)
         );
     };
-    git(&["init", "-b", "main"]);
-    git(&["config", "--local", "tofu.linearCheckpoint", "false"]);
     fs::write(project.join("readme.txt"), "Base\n").unwrap();
-    git(&["add", "--", "readme.txt"]);
-    git(&["commit", "-m", "Base"]);
+    if !prepare {
+        git(&["init", "-b", "main"]);
+        git(&["config", "--local", "tofu.linearCheckpoint", "false"]);
+        git(&["add", "--", "readme.txt"]);
+        git(&["commit", "-m", "Base"]);
+    }
 
     let storage = root.join("storage.json");
     let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
@@ -248,6 +251,14 @@ fn exercise_file_grant(sqlite: bool) {
         CONTENT
     );
     assert!(!project.join("deliver.txt").exists());
+    if prepare {
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(project.join(".git/tofu-managed.json")).unwrap(),
+        ).unwrap();
+        assert_eq!(manifest["baseline"], staged["base_sha"]);
+        assert!(project.join("AGENTS.md").is_file());
+        assert_eq!(fs::read_to_string(project.join("readme.txt")).unwrap(), "Base\n");
+    }
 
     let downstream_request = json!({
         "projectPath":project,"coordinatorId":"lead","recipientId":"downstream",

@@ -23,6 +23,7 @@ base64 = "0.22"
 hex = "0.4"
 fs2 = "0.4"
 regex = "1"
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }
 sha2 = "0.10"

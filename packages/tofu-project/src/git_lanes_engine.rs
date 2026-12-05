@@ -21,8 +21,9 @@ pub(crate) use integration::linear_checkpoint;
 pub use integration::{
     create_assignment_writer, create_integration_writer, integration_checkpoint_diff, integration_porcelain,
     integration_project_root, integration_status_facts, integration_writer,
-    prepare_integration_checkpoint, prune_integration_worktrees, CandidatePreparation,
-    update_integration_refs, CandidateTransaction, CheckpointPin, IntegrationRefAction,
+    prepare_integration_checkpoint, prepare_managed_folder, prune_integration_worktrees,
+    CandidatePreparation, update_integration_refs, CandidateTransaction, CheckpointPin,
+    IntegrationRefAction, ManagedFolderOptions,
 };
 
 use crate::deep_retire_core::{ln_cleanup_dry_run_entry, ln_cleanup_wip_ref_entry};
@@ -85,18 +86,24 @@ struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(prefix: &str) -> ProjectResult<Self> {
+        Self::new_in(&std::env::temp_dir(), prefix)
+    }
+
+    fn new_in(parent: &Path, prefix: &str) -> ProjectResult<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+
         let now_ns = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
+        let dir = parent.join(format!(
             "{prefix}{}-{}-{}",
             std::process::id(),
             now_ns,
             seq
         ));
-        fs::create_dir_all(&dir)
+        fs::DirBuilder::new().mode(0o700).create(&dir)
             .map_err(|e| ProjectError::os(format!("cannot create temp dir: {e}")))?;
         Ok(Self(dir))
     }

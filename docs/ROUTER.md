@@ -468,7 +468,7 @@ lease, the same transaction commits a nonhuman steer if the exact notice fits
 the steer preview. The running Attempt can include it in its next provider
 request. The accepted provider round is the authority for consumption. The
 steer adds one bounded entry to the existing Turn projection under the same
-retention policy (942 JSON bytes in the SQLite fixture). Longer notices remain
+retention policy (942 JSON bytes in each backend fixture). Longer notices remain
 available as complete passive Turns. Idle model wake, attachments and question
 relays remain separate capabilities.
 

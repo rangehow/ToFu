@@ -4,6 +4,73 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 
 const PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const PNG_BYTES: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x04\0\0\0\xb5\x1c\x0c\x02\0\0\0\x0bIDAT\x78\xda\x63\x64\xf8\x0f\0\x01\x05\x01\x01\x27\x18\xe3\x66\0\0\0\0IEND\xae\x42\x60\x82";
+
+#[test]
+fn native_image_draft_uses_owned_knowledge_source_in_tofu_db() {
+    let root = scratch("image-draft-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let connection = json!({
+        "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
+    });
+    assert_image_draft(&start_server_at_connection(root, connection, |_, _| {}));
+}
+
+#[test]
+fn native_image_draft_uses_owned_knowledge_source_in_sqlite() {
+    let root = scratch("image-draft-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    assert_image_draft(&start_server_at_connection(root, connection, |_, _| {}));
+}
+
+fn assert_image_draft(server: &RunningServer) {
+    let upload = |bytes: &[u8], expected_status: u16| {
+        let mut body = b"--image-draft\r\nContent-Disposition: form-data; name=\"file\"; filename=\"example.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(b"\r\n--image-draft--\r\n");
+        let mut socket = TcpStream::connect(server.address).unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        write!(socket,
+            "POST /api/v4/media/attachments HTTP/1.1\r\nHost: test\r\nContent-Type: multipart/form-data; boundary=image-draft\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len(),
+        ).unwrap();
+        socket.write_all(&body).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {expected_status} ")), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let first = upload(PNG_BYTES, 200);
+    let attachment = &first["data"]["attachment"];
+    assert_eq!(attachment["kind"], "image");
+    assert_eq!(attachment["mimeType"], "image/png");
+    assert_eq!(attachment["sizeBytes"], PNG_BYTES.len());
+    assert_eq!(first["data"]["duplicate"], false);
+    let repeat = upload(PNG_BYTES, 200);
+    assert_eq!(repeat["data"]["duplicate"], true);
+    assert_eq!(&repeat["data"]["attachment"], attachment);
+    assert_eq!(upload(b"<svg/>", 415)["code"], "attachment_format_unsupported");
+
+    let source = attachment["sourceUrl"].as_str().unwrap();
+    let content = request_with_body_bytes(server.address, "GET", source, None, "");
+    let body_start = content.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap() + 4;
+    let header = String::from_utf8_lossy(&content[..body_start]).to_ascii_lowercase();
+    assert!(header.starts_with("http/1.1 200 "));
+    assert!(header.contains("content-type: image/png\r\n"));
+    assert!(header.contains("x-content-type-options: nosniff\r\n"));
+    assert_eq!(&content[body_start..], PNG_BYTES);
+
+    let delete = format!("/api/v4/media/attachments/{}?draft=1", attachment["attachmentId"].as_str().unwrap());
+    assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 200 "));
+    assert!(request(server.address, "GET", source).starts_with("HTTP/1.1 404 "));
+}
 
 #[test]
 fn image_only_submission_is_refused_by_native_route_with_tofu_db() {

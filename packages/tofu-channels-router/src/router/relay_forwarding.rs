@@ -11,8 +11,7 @@ use serde_json::{json, Map, Value};
 use crate::rpc::RpcError;
 use crate::util::{canonical_json_sorted, compact_json, sha256_hex};
 
-pub const NOTICE_HEADER: &str =
-    "[Project report relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
+pub use tofu_contracts::router_report_notice::{render_notice, NOTICE_HEADER};
 pub const QUESTION_NOTICE_HEADER: &str =
     "[Project question relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
 pub const ROUTER_EVIDENCE_HEADER: &str =
@@ -265,65 +264,6 @@ fn question_lines(question: &Value) -> Vec<String> {
         lines.extend(option_lines(opts, ""));
     }
     lines
-}
-
-pub fn render_notice(report: &Value) -> String {
-    let mut lines = vec![
-        NOTICE_HEADER.to_string(),
-        format!(
-            "Project: {}",
-            report
-                .get("projectPath")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        ),
-        format!(
-            "Project Router conversation: {}",
-            report
-                .get("coordinatorId")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-        ),
-        format!(
-            "Report: kind={}, Turn {}",
-            report.get("kind").and_then(Value::as_str).unwrap_or(""),
-            report.get("turnId").and_then(Value::as_str).unwrap_or("")
-        ),
-    ];
-    if let Some(tasks) = report
-        .get("tasks")
-        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-    {
-        lines.push(format!("Tasks: {}", compact_json(tasks)));
-    }
-    if let Some(files) = report
-        .get("files")
-        .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-    {
-        lines.push(format!("Files: {}", compact_json(files)));
-    }
-    lines.push(format!(
-        "Title: {}",
-        report.get("title").and_then(Value::as_str).unwrap_or("")
-    ));
-    lines.push("Message:".to_string());
-    lines.push(
-        report
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_string(),
-    );
-    lines.push(String::new());
-    lines.push(
-        "The report Turn in the Project Router conversation is the canonical record; this notice already \
-holds its title, message, tasks and files, so decide from it and read the conversation with \
-get_conversation only for evidence the message does not hold. Decide whether, when and where \
-the owner needs to hear about this; output exactly [SILENT] alone when no new owner decision \
-or action is needed."
-            .to_string(),
-    );
-    lines.join("\n")
 }
 
 pub fn render_question_notice(

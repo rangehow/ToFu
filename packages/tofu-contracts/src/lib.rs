@@ -43,6 +43,7 @@ pub mod project_file_grant;
 pub mod project_model_settlement;
 pub mod project_dispatch_cutover;
 pub mod project_responsibility;
+pub mod router_report_notice;
 pub mod research_discovery;
 pub mod research_discovery_birth;
 pub mod research_protocol_draft;

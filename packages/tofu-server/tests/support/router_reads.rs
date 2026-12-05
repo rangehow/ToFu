@@ -87,10 +87,15 @@ fn sqlite_router_reads_filter_exact_partitions() {
         |_, _| {},
     );
     let fetch = |suffix, status| {
-        json_response(
+        let body = json_response(
             &get(server.address, &format!("/api/v4/router/{suffix}")),
             status,
-        )
+        );
+        if status == 200 {
+            body["data"].clone()
+        } else {
+            body
+        }
     };
     let list = fetch("instructions", 200);
     assert_eq!(list["instructions"].as_array().unwrap().len(), 1);

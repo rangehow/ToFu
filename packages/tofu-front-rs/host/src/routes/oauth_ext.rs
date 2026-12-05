@@ -162,11 +162,12 @@ async fn verify_antigravity(
         boundary.insert("expected_revision".into(), json!(revision));
         boundary.insert("updated_at".into(), json!(verified_at));
         boundary.insert("document".into(), document);
+        let command_id = super::random_hex(16).map_err(|_| storage_error())?;
         routes
             .command(
                 "model_routing.commit",
                 boundary,
-                super::random_hex(16).map(|id| format!("oauth.antigravity.verify:{id}")),
+                Some(format!("oauth.antigravity.verify:{command_id}")),
             )
             .await?;
     }

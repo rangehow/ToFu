@@ -84,11 +84,24 @@ impl NativeRoutes {
                     else {
                         continue;
                     };
-                    return tokio::task::spawn_blocking(move || {
-                        ssh_read_file_prefix(&PathBuf::from(root), &ssh, &file)
-                    })
-                    .await
-                    .map_err(io::Error::other)?;
+                    let reader =
+                        tokio::task::spawn_blocking(move || SshWorkspaceFileReader::prepare(&ssh))
+                            .await
+                            .map_err(io::Error::other)??;
+                    let mut process =
+                        tokio::process::Command::from(reader.command(Path::new(&root), &file)?);
+                    let mut child = process.kill_on_drop(true).spawn()?;
+                    let mut stdout = child.stdout.take().expect("piped SSH workspace output");
+                    let prefix =
+                        desktop_workspace::read_file_prefix(&mut stdout, file.max_bytes).await;
+                    if prefix
+                        .as_ref()
+                        .is_err_and(|error| error.kind() != io::ErrorKind::UnexpectedEof)
+                    {
+                        return prefix;
+                    }
+                    reader.check_status(child.wait().await?)?;
+                    return prefix;
                 }
                 _ => {}
             }

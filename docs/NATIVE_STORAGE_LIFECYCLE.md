@@ -883,9 +883,11 @@ silently, which hid the capability gap.
 (includes uncommitted working-tree edits) is still compiled from that exact
 source, identity-verified, smoke-probed on a disposable authority and deployed
 with an audited `owner-policy` environment override; an unchanged source keeps
-the existing engine. Certification remains available (`scripts/engine_certify.py`)
-but is no longer a prerequisite for a planned restart. The owner rejected
-keeping an older certified binary when the engine source changed.
+the existing engine. The Python certification writer was later removed with the
+Python tree; restart preparation compiles, identity-checks and smoke-probes a
+changed engine natively, so certification is no longer a prerequisite for a
+planned restart. The owner rejected keeping an older certified binary when the
+engine source changed.
 
 Problem (2026-11-12): restart preparation treated "compiles from the checkout and
 passes three disposable probes" as deployable, and every path that spawned a
@@ -911,18 +913,19 @@ toolchain environment. Copying the whole project configuration into the test
 checkout was rejected because unrelated runtime configuration and credentials
 must not become certification inputs.
 
-- **Record.** `scripts/engine_certify.py` (owner `scripts/engine_certification/gate.py`)
-  is the only writer. For one commit, in a private detached checkout, it runs
+- **Record (historical).** The retired Python gate
+  (`scripts/engine_certify.py`, owner `scripts/engine_certification/gate.py`)
+  was the only writer. For one commit, in a private detached checkout, it ran
   every check in `serverctl_pkg.engine_certification.REQUIRED_CHECKS` and, only
-  when all passed, publishes `packages/tofu-db/target/engine-certifications/
+  when all passed, published `packages/tofu-db/target/engine-certifications/
   <source_sha256>/<storage_contract_sha256>/` (`tofu-db`, its library, the
   isolated `build.json` and `certification.json` with every check's command,
   exit, duration, log digest and summary, the previous engines drilled, the
   fixture and the operator) by one atomic rename. A record is never replaced.
   Every run, passing or not, keeps its logs and `result.json` in
-  `engine-certifications/runs/<run>/`. `serverctl_pkg/engine_certification.py`
-  reads records and re-verifies the bytes, required check verdicts and the
-  engine's reported source; it has no write path.
+  `engine-certifications/runs/<run>/`. Rust still reads and byte-verifies
+  existing records (`tofu-manager/src/certification.rs`); nothing writes a new
+  record in this tree.
 - **Storage contract identity.** `native_engine.storage_contract_sha256` hashes
   `contracts/storage_v2.json`, `contracts/native_storage_connection_v2.json`,
   the operation IR `contracts/tofudb_ir_v1.json` (an engine kept across an IR
@@ -976,9 +979,10 @@ must not become certification inputs.
 - **Automatic certification before a normal start** (requested 2026-11-16 by the project coordinator for the owner:
   an IR-only contract change must not leave `serverctl start`/`restart` or
   `migrate_host.py --start` refusing). Before serverctl asks the manager for
-  anything, `native_engine.certify_head_before_start` checks the same decision;
-  when preparation would refuse, it runs `scripts/engine_certify.py` for HEAD's
-  commit itself (outside the 1,200 s preparation budget: the gate takes 1-2 h;
+  anything, `native_engine.certify_head_before_start` checked the same decision;
+  when preparation would refuse, it ran `scripts/engine_certify.py` for HEAD's
+  commit itself (retired with the Python tree; now preparation refuses or the
+  audited override deploys once; outside the 1,200 s preparation budget: the gate took 1-2 h;
   measured 2026-11-16 on this host: build 166 s, both isolated certifications
   7 s and 6 s, the recorded f3102951 run's cargo/load/ff-native/rollback
   checks 623-4,011 s each), then the ordinary preparation deploys the new
@@ -1114,8 +1118,12 @@ fixture only (the start-path gate uses whatever store the host has). Verify
 (386 and 4,096 segments) and, opt-in against a real engine and drill source,
 `tests/deploy/test_engine_certify_crash_probe.py`.
 
-Operating it: `.venv/bin/python3 scripts/engine_certify.py --fixture <authority>
-[--commit REV] [--work-root DIR]`. The fixture is required (no hidden default):
+Operating it was `.venv/bin/python3 scripts/engine_certify.py --fixture <authority>
+[--commit REV] [--work-root DIR]` before the Python tree was retired; the command
+no longer exists. The native path is `tofu ctl restart`, whose preparation
+compiles, identity-checks and smoke-probes a changed engine, or the audited
+`tofu ctl restart --deploy-uncertified-engine "<reason>"`. The fixture was
+required (no hidden default):
 a settled TofuDB authority directory (`CONTROL`, `payload-segments/`,
 `blocks/`), for example a stopped copy of a production-shaped store such as the
 4,096-segment bench ENGINE-CATALOG-HOLD produced. It is only read: snapshots

@@ -1056,7 +1056,7 @@ async fn handle_recent(
 
 // ── 2–8. Project Brain projections ───────────────────────────────────
 
-async fn read_brain_projection(
+pub(super) async fn read_brain_projection(
     routes: &NativeRoutes,
     owner: i64,
     project_path: &str,
@@ -2842,7 +2842,7 @@ fn value_as_string(val: Option<&Value>) -> String {
     }
 }
 
-async fn brain_command(
+pub(super) async fn brain_command(
     routes: &NativeRoutes,
     operation: &'static str,
     project_path: &str,

@@ -6,25 +6,27 @@ This domain owns isolated checkpoint/candidate integration, task-owned canonical
 
 | Concern | Owner |
 |---|---|
-| State machine, Git operations, gates, worker, status | `lib/integration_control.py` |
+| Candidate Git operations, ref updates and evidence | `packages/tofu-project/src/git_lanes_engine/integration/` |
+| Durable candidate worker and process gates | `packages/tofu-core-rs/src/engine/serve/integration.rs`, `packages/tofu-core-rs/src/engine/tools/command.rs` |
 | Task root binding, terminal intent, delivery receipts | `lib/tasks_pkg/workspace_delivery.py`, `lib/project_mod/delivery.py` |
 | Direct/isolated execution selection (independent of publication) | `lib/project_mod/workspace_policy.py` |
 | Retry fingerprints, bounded conflict dossiers and scoped repair proposals | `lib/project_mod/delivery_retry.py`; `contracts/workspace_delivery_{retry,repair}_v1.schema.json`; [contract](../CONTINUOUS_DELIVERY.md) |
-| Version-bound candidate checks and acceptance projection | `lib/project_mod/delivery_acceptance.py`; [contract](../WORKSPACE_ACCEPTANCE.md) |
+| Version-bound candidate checks and acceptance projection | `packages/tofu-project/src/workspace_meta.rs`; [contract](../WORKSPACE_ACCEPTANCE.md) |
 | Task delta publication and lazy dependency bridges | `lib/project_mod/task_delta_delivery.py`, `lib/project_mod/workspace_runtime.py` |
 | Git command target effects and read preparation | `lib/project_mod/git_command_scope.py`, `lib/project_mod/git_inspection_execution.py` |
 | Cooperative lease for Tofu's own whole-workspace operations | `lib/project_mod/workspace_lease.py` |
 | Canonical-checkout task-end commit, short Git lock, stable/export source policy | `lib/linear_git_checkpoint.py` |
-| Shared forbidden-path, semantic-suffix and repo-scoped gate selection; retirement of publication refs from an unrelated history | `lib/git_checkpoint_policy.py` |
+| Forbidden paths, semantic suffixes, repo-scoped gate selection | `packages/tofu-core-lib/src/git_benchmark.rs`, `packages/tofu-project/src/git_lanes_engine/integration.rs` |
 | Landing agent worktree branches | `packages/tofu-project/src/git_landing_engine.rs`; [Landing worktree branches](#landing-worktree-branches) |
-| Owner-scoped transition API | `lib/integration_control.py` through `lib.storage` |
-| Selected durable authority | `lib/storage_authority_sql/operation_domains/integration.py` or `packages/tofu-db/src/integration_workspace.rs` |
-| Isolation creation and fail-closed queueing | `lib/integration_control.py` |
-| REST projection | `routes/api_v1/integration.py` |
+| Owner-scoped transition API | `packages/tofu-contracts/src/integration_execution.rs` and `storage.v2` |
+| Selected durable authority | `packages/tofu-sql-authority/src/ops/integration.rs` or `packages/tofu-db/src/integration_workspace.rs` |
+| Managed workspace creation and recovery | `packages/tofu-project/src/git_lanes_engine/integration/create.rs` |
+| REST projection | `packages/tofu-front-rs/host/src/routes/project_workspace/integration/` |
 | Retained UI | `frontend/src/runtime/sections/project-brain-integration.js` |
 | Shared-mode Git guard (classification, ack nonce, refusal, dispatch) | [`GIT_WORKSPACE_GUARD.md`](../runbooks/GIT_WORKSPACE_GUARD.md) |
 
-Every durable transition receives explicit `user_id`. A worker may claim globally, but its row carries the owner for all subsequent reads/writes; it never substitutes a process-global identity.
+Every durable transition receives explicit owner scope. The resident worker
+proves the exact job lease and submission generation before changing a workspace.
 
 ## Execution policy: direct by default
 

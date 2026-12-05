@@ -13,7 +13,7 @@ publish = false
 
 [lib]
 name = "tofu_search_native"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 # Standalone pure-Rust CLI / JSON-lines / MCP pipeline binary (zero CPython link).
 [[bin]]
@@ -28,15 +28,10 @@ path = "src/bin/tofu_search_mcp.rs"
 required-features = ["http-runtime"]
 
 [features]
-# Pure-Rust library & CLI build by default (`--no-default-features` links zero
-# CPython symbols so `tofu-core-rs` / `tofu-front-host` can embed the rlib
-# directly). Enable `python` to build the `tofu_search._native` PyO3 cdylib.
 default = ["http-runtime"]
 http-runtime = ["dep:tokio", "dep:reqwest", "dep:futures-util"]
-python = ["dep:pyo3"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 unicode-normalization = "0.1"
 rustc-hash = "2"
 tokio = { version = "1", optional = true, features = ["rt", "rt-multi-thread", "macros", "time", "sync", "io-util", "io-std", "net"] }

@@ -11,7 +11,7 @@ publish = false
 
 [lib]
 name = "tofu_turn_lifecycle"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 # Standalone pure-Rust CLI & persistent JSON-lines RPC daemon (zero CPython link).
 [[bin]]
@@ -21,12 +21,10 @@ path = "src/bin/tofu_turn_lifecycle_cli.rs"
 [features]
 # Pure-Rust library & CLI build by default (`--no-default-features` links zero
 # CPython symbols so `tofu-front-host` / `tofu-engine` can embed the rlib
-# directly). Enable `python` to build the `tofu_turn_lifecycle` PyO3 cdylib.
+# directly).
 default = []
-python = ["dep:pyo3"]
 
 [dependencies]
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 regex = "1"

@@ -13,7 +13,7 @@ use std::{
 mod candidate;
 mod checkpoint;
 mod create;
-pub use candidate::{CandidatePreparation, CandidateTransaction};
+pub use candidate::{update_integration_refs, CandidatePreparation, CandidateTransaction, IntegrationRefAction};
 pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
 pub use create::create_integration_writer;
 

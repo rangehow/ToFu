@@ -57,10 +57,11 @@ installer, engine gate, storage supervisor, settings panel and CLI all call it):
   an interrupted migration is offered as resume-or-discard after a restart.
   Startup never creates a native authority over that data and never
   double-writes.
-- The default selection enters the same engine certification gate as an
+- The default selection enters the same native engine preparation as an
   explicit native selection (`NATIVE_STORAGE_LIFECYCLE.md`, "Engine
-  certification gate"): an uncertified engine is certified before start or
-  refused with an actionable message; it is never deployed by default.
+  certification gate"): restart preparation compiles, identity-checks and
+  smoke-probes a changed engine, or refuses with an actionable message. The
+  retired Python certification writer was never a native prerequisite.
 
 Preserve the selected authority and its existing data: a failure is repaired
 within the selected backend, never by silently opening an old SQLite file or

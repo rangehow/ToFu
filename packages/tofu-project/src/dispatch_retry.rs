@@ -8,6 +8,7 @@ use std::collections::HashSet;
 pub const MAX_BATCH_ASSIGNMENTS: usize = 8;
 
 use serde_json::{json, Value};
+use tofu_contracts::project_dispatch::tool_free_consultation_profile;
 
 use crate::{
     deep_retire_part4::{
@@ -126,7 +127,8 @@ impl AdmissionDraft {
     /// The selected storage authority rechecks the live evidence before birth.
     pub fn consultation_birth_payload(&self) -> Option<Value> {
         let request = &self.assignment["request"];
-        if ["profile", "delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
+        if !tool_free_consultation_profile(&request["profile"])
+            || ["delegation", "coordinatorWake"].iter().any(|field| !request[*field].is_null())
             || ["attachments", "acceptance"].iter().any(|field| {
                 request.get(*field).is_some_and(|value| !value.as_array().is_some_and(Vec::is_empty))
             })

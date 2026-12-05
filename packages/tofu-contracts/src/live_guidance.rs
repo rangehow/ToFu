@@ -1,9 +1,35 @@
 //! Scope and command fence for a browser answer to a running Turn.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 
 pub const SQLITE_COORDINATOR_CAPABILITY: &str = "ownerScopedCoordinatorLiveGuidance";
 pub const SQLITE_COORDINATOR_SCOPE: &str = "_nativeCoordinatorLiveGuidance";
+pub const SQLITE_MANAGED_CAPABILITY: &str = "ownerScopedManagedLiveGuidance";
+pub const SQLITE_MANAGED_SCOPE: &str = "_nativeManagedLiveGuidance";
+
+/// Identify the accepted owner-only managed Attempt without consulting a caller config.
+pub fn managed_source(config: &Map<String, Value>, owner: u64, conversation: &str) -> bool {
+    let Some(identity) = config.get("_conversationExecutionIdentity") else { return false };
+    let Some(workspace) = config.get("_conversationWorkspace") else { return false };
+    let Some(path) = workspace["path"].as_str().filter(|path| !path.is_empty()) else { return false };
+    identity["version"] == 1 && identity["attended"] == true
+        && identity["principal"]["kind"] == "user"
+        && identity["principal"]["owner_user_id"] == owner
+        && identity["principal"].get("tenant_id") == Some(&Value::Null)
+        && *workspace == json!({
+            "version":1,"kind":"managed","ownerUserId":owner,"conversationId":conversation,"path":path,
+        })
+        && config.get("chatMode") == Some(&json!("chat"))
+        && config.get("projectPath") == Some(&json!(path))
+        && config.get("projectPaths") == Some(&json!([path]))
+        && config.get("readOnlyPaths") == Some(&json!([]))
+        && [
+            crate::coordinator_report::ATTEMPT_SCOPE, "_projectDispatchAdmission", "tools",
+            "_explicitToolSchemas", "providerRoute", "externalRuntime", "workspace",
+            "workingDir", "working_dir",
+        ].iter().all(|key| !config.contains_key(*key))
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -42,7 +68,7 @@ impl LiveGuidanceCommand {
 
 #[cfg(test)]
 mod tests {
-    use super::LiveGuidanceCommand;
+    use super::{managed_source, LiveGuidanceCommand};
     use serde_json::json;
 
     #[test]
@@ -61,5 +87,28 @@ mod tests {
         assert!(!parse(command.clone()).unwrap().is_valid());
         command["target"].as_object_mut().unwrap().remove("tenantId");
         assert!(parse(command).is_err());
+    }
+
+    #[test]
+    fn managed_source_has_the_same_owner_conversation_and_workspace_roots() {
+        let mut config = json!({
+            "_conversationWorkspace":{"version":1,"kind":"managed","ownerUserId":1,
+                "conversationId":"conversation","path":"/managed"},
+            "_conversationExecutionIdentity":{"version":1,"attended":true,
+                "principal":{"kind":"user","owner_user_id":1,"tenant_id":null}},
+            "chatMode":"chat","projectPath":"/managed","projectPaths":["/managed"],"readOnlyPaths":[],
+        });
+        let matches = |config: &serde_json::Value| managed_source(config.as_object().unwrap(), 1, "conversation");
+        assert!(matches(&config));
+        assert!(!managed_source(config.as_object().unwrap(), 2, "conversation"));
+        assert!(!managed_source(config.as_object().unwrap(), 1, "other"));
+        config["projectPaths"] = json!(["/managed","/unowned"]);
+        assert!(!matches(&config));
+        config["projectPaths"] = json!(["/managed"]);
+        config["_conversationExecutionIdentity"]["principal"]["tenant_id"] = json!(1);
+        assert!(!matches(&config));
+        config["_conversationExecutionIdentity"]["principal"]["tenant_id"] = serde_json::Value::Null;
+        config["_coordinatorReportScope"] = json!({});
+        assert!(!matches(&config));
     }
 }

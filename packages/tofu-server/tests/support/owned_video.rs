@@ -1,7 +1,7 @@
 //! Video-only Turn admission and the resulting native Gemini request.
 use super::*;
 use tofu_core_rs::engine::storage_v2::read_attempt;
-use tofu_storage_client::StorageV2Client;
+use tofu_storage_client::{KnownCredentialRedactor, StorageV2Client};
 
 #[test]
 fn native_owned_video_turn_reaches_gemini_on_tofudb() {
@@ -30,6 +30,7 @@ fn assert_video_request(root: PathBuf, connection: Value, sidecar: Option<&manua
     let storage_config = root.join("resident-storage.json");
     std::fs::write(&storage_config, connection.to_string()).unwrap();
     let client = StorageV2Client::new(tofu_storage_client::read_connection_file(&storage_config).unwrap()).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let config_root = root.join("data/config");
     std::fs::create_dir_all(&config_root).unwrap();
     std::fs::write(config_root.join("server_config.json"), "{}").unwrap();

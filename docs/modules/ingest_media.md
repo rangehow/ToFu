@@ -90,8 +90,8 @@ An ordinary video Turn retains the selected Knowledge video by owner, ID and
 digest. The resident verifies the original and projects its bytes to the
 selected Gemini native route. The request follows the provider's inline
 video size limit, which covers the entire encoded request. The Turn and
-checkpoint keep the reference, and other model protocols continue to use
-their own video admission rules.
+checkpoint keep the reference. Ordinary video Turns currently use Gemini's
+inline media path. Larger requests need separate Files API support.
 
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the

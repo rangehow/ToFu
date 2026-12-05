@@ -14,7 +14,7 @@ use tofu_research::research::{
 
 const OBSERVATIONS: &str = "research.observations.v1";
 
-pub(super) enum Error {
+pub(crate) enum Error {
     BadCursor,
     InvalidWorkspace,
     Storage(RouteStorageError),
@@ -28,13 +28,41 @@ pub(super) async fn snapshot(
     cursor: Option<u64>,
 ) -> Result<Value, Error> {
     let lang = if lang == "zh" { "zh" } else { "en" };
-    for (paper_hash, candidate) in direction_read_candidates(direction) {
-        let payload = json!({"user_id":owner,"paper_hash":paper_hash,"lang":lang});
-        let row = routes
-            .query(
-                "research.workspace.get",
-                payload.as_object().unwrap().clone(),
-            )
+    let selected = load_workspace(routes, owner, direction, lang).await?;
+    let prefix = format!("{owner}:{}:{lang}", selected.paper_hash);
+    project(routes, &prefix, selected.workspace, cursor).await
+}
+
+pub(crate) struct StoredWorkspace {
+    pub(crate) paper_hash: String,
+    pub(crate) workspace: Value,
+}
+
+pub(crate) async fn query_workspace(
+    routes: &NativeRoutes,
+    owner: i64,
+    paper_hash: &str,
+    lang: &str,
+) -> Result<Value, RouteStorageError> {
+    let payload = json!({"user_id":owner,"paper_hash":paper_hash,"lang":lang});
+    routes
+        .query(
+            "research.workspace.get",
+            payload.as_object().unwrap().clone(),
+        )
+        .await
+}
+
+pub(crate) async fn load_workspace(
+    routes: &NativeRoutes,
+    owner: i64,
+    direction: &str,
+    lang: &str,
+) -> Result<StoredWorkspace, Error> {
+    let candidates = direction_read_candidates(direction);
+    let primary_hash = candidates.first().ok_or(Error::InvalidWorkspace)?.0.clone();
+    for (paper_hash, candidate) in candidates {
+        let row = query_workspace(routes, owner, &paper_hash, lang)
             .await
             .map_err(Error::Storage)?;
         if row.is_null() {
@@ -44,16 +72,21 @@ pub(super) async fn snapshot(
             .as_i64()
             .filter(|value| *value > 0)
             .ok_or(Error::InvalidWorkspace)?;
-        let raw = row["workspace"]
-            .as_object()
+        let raw = row
+            .get("workspace")
+            .filter(|value| value.is_object())
             .ok_or(Error::InvalidWorkspace)?;
-        let workspace =
-            normalize_workspace(&candidate, lang, &Value::Object(raw.clone()), revision)
-                .map_err(|_| Error::InvalidWorkspace)?;
-        let prefix = format!("{owner}:{paper_hash}:{lang}");
-        return project(routes, &prefix, workspace, cursor).await;
+        let workspace = normalize_workspace(&candidate, lang, raw, revision)
+            .map_err(|_| Error::InvalidWorkspace)?;
+        return Ok(StoredWorkspace {
+            paper_hash,
+            workspace,
+        });
     }
-    project(routes, "", empty_workspace(direction, lang), cursor).await
+    Ok(StoredWorkspace {
+        paper_hash: primary_hash,
+        workspace: empty_workspace(direction, lang),
+    })
 }
 
 async fn project(

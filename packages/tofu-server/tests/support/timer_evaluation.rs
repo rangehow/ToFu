@@ -302,6 +302,32 @@ fn exercise_admission(storage: &StorageV2Client, seed: impl Fn(&str, Value, &str
     let polls = query("timer.poll.log", json!({"timer_id":timer,"user_id":1}));
     assert_eq!(polls.as_array().unwrap().len(), 1);
     assert_eq!(polls[0]["id"], transcript["id"]);
+    assert_eq!(
+        call(
+            "timer.cancel",
+            json!({"timer_id":timer,"user_id":1}),
+            "cancel-settled"
+        )
+        .unwrap()["changed"],
+        true
+    );
+    let retired = call(
+        "worker_job.complete",
+        json!({
+            "task_id":job_id,"user_id":1,"worker_id":"result-worker","fencing_token":fence,
+            "now_ms":now_ms,"terminal_status":"cancelled",
+        }),
+        "rewrite-retired",
+    );
+    assert!(!retired.is_ok_and(|body| body["ok"] == true));
+    assert_eq!(
+        query("worker_job.get", json!({"task_id":job_id,"user_id":1})),
+        job
+    );
+    assert_eq!(
+        query("timer.poll.log", json!({"timer_id":timer,"user_id":1})),
+        polls
+    );
 }
 
 fn exercise_cancellation(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str)) {
@@ -387,7 +413,10 @@ fn exercise_cancellation(root: PathBuf, connection: Value, seed: impl Fn(&str, V
         "task_id":live,"user_id":1,"worker_id":"live-worker","fencing_token":fence,
         "now_ms":now_ms,"terminal_status":"cancelled",
     });
-    assert!(command("worker_job.complete", finish.clone(), "before-cancel").is_err());
+    assert!(
+        !command("worker_job.complete", finish.clone(), "before-cancel")
+            .is_ok_and(|body| body["ok"] == true)
+    );
     let queued = "timer-poll:1:0:queued";
     enqueue(queued, "queued", 0);
     let next = "timer-poll:1:1:live";

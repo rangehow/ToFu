@@ -1,5 +1,9 @@
 {
   "sourceRevision": "341cea8748f2ab801c1047b18c456937d0124572",
+  "marketArchive": {
+    "table": "trading_sim_prices",
+    "ownerUserId": 0
+  },
   "manifest": {
     "namespace": "tofu.trading",
     "version": 1,

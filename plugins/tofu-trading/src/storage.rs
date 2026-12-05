@@ -1,6 +1,8 @@
 //! Owner-bound access to the existing trading manifest and row identities.
 //! All operations go through the host's selected storage authority.
 
+mod market_archive;
+
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::sync::Arc;
@@ -17,6 +19,8 @@ pub enum RepositoryError {
     InvalidScope,
     InvalidIdentity,
     InvalidReceipt,
+    InvalidArchiveSelection,
+    MissingArchivedSymbol(String),
     Storage(StorageError),
 }
 
@@ -39,6 +43,13 @@ impl fmt::Display for RepositoryError {
             Self::InvalidReceipt => {
                 write!(output, "Trading storage returned an inconsistent receipt")
             }
+            Self::InvalidArchiveSelection => {
+                write!(output, "Historical market selection is invalid")
+            }
+            Self::MissingArchivedSymbol(symbol) => write!(
+                output,
+                "Historical market archive has no bars for {symbol} in the requested dates"
+            ),
             Self::Storage(error) => write!(
                 output,
                 "Trading storage refused the operation ({})",
@@ -117,15 +128,31 @@ impl TradingRepository {
     ) -> Result<Vec<StoredRow>, RepositoryError> {
         let owner = self.client.owner_id();
         let prefix = trading_owner_prefix(owner, table).ok_or(RepositoryError::InvalidScope)?;
+        if after
+            .is_some_and(|key| !key.starts_with(&prefix) || !trading_key_in_owner_scope(owner, key))
+        {
+            return Err(RepositoryError::InvalidScope);
+        }
+        self.list_page(table, owner, &prefix, after, limit, |receipt| {
+            self.decode(table, receipt)
+        })
+    }
+
+    fn list_page(
+        &self,
+        table: &str,
+        owner: u64,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+        decode: impl Fn(&Value) -> Result<StoredRow, RepositoryError>,
+    ) -> Result<Vec<StoredRow>, RepositoryError> {
         let mut request = json!({
             "key_prefix": prefix,
             "filters": {"logical_table": table, "owner_user_id": owner},
             "limit": limit,
         });
         if let Some(after) = after {
-            if !after.starts_with(&prefix) || !trading_key_in_owner_scope(owner, after) {
-                return Err(RepositoryError::InvalidScope);
-            }
             request["after_key"] = json!(after);
         }
         let rows = self
@@ -137,7 +164,10 @@ impl TradingRepository {
         }
         let mut result: Vec<StoredRow> = Vec::with_capacity(rows.len());
         for receipt in rows {
-            let row = self.decode(table, receipt)?;
+            let row = decode(receipt)?;
+            if !row.key.starts_with(prefix) {
+                return Err(RepositoryError::InvalidReceipt);
+            }
             let previous = result
                 .last()
                 .map(|previous| previous.key.as_str())
@@ -250,32 +280,42 @@ impl TradingRepository {
     fn decode(&self, table: &str, receipt: &Value) -> Result<StoredRow, RepositoryError> {
         let owner = self.client.owner_id();
         let spec = trading_owned_table(table).ok_or(RepositoryError::InvalidScope)?;
-        let document = &receipt["document"];
-        let row = document["row"]
-            .as_object()
-            .ok_or(RepositoryError::InvalidReceipt)?;
-        let version = receipt["version"]
-            .as_u64()
-            .filter(|&version| version > 0)
-            .ok_or(RepositoryError::InvalidReceipt)?;
-        let key = row_key(owner, table, &primary_values(spec.primary_key, row)?)
-            .map_err(|_| RepositoryError::InvalidReceipt)?;
-        if document["logical_table"] != table
-            || document["key"] != key
-            || document["owner_user_id"].as_u64() != Some(owner)
-            || document["schema_version"].as_u64() != Some(ROW_SCHEMA_VERSION)
-            || row
-                .get("user_id")
-                .is_some_and(|id| id.as_u64() != Some(owner))
-        {
-            return Err(RepositoryError::InvalidReceipt);
-        }
-        Ok(StoredRow {
-            key,
-            version,
-            data: row.clone(),
+        decode_trading_receipt(table, owner, receipt, |row| {
+            row_key(owner, table, &primary_values(spec.primary_key, row)?)
         })
     }
+}
+
+fn decode_trading_receipt(
+    table: &str,
+    owner: u64,
+    receipt: &Value,
+    row_key: impl FnOnce(&Map<String, Value>) -> Result<String, RepositoryError>,
+) -> Result<StoredRow, RepositoryError> {
+    let document = &receipt["document"];
+    let row = document["row"]
+        .as_object()
+        .ok_or(RepositoryError::InvalidReceipt)?;
+    let version = receipt["version"]
+        .as_u64()
+        .filter(|&version| version > 0)
+        .ok_or(RepositoryError::InvalidReceipt)?;
+    let key = row_key(row).map_err(|_| RepositoryError::InvalidReceipt)?;
+    if document["logical_table"] != table
+        || document["key"] != key
+        || document["owner_user_id"].as_u64() != Some(owner)
+        || document["schema_version"].as_u64() != Some(ROW_SCHEMA_VERSION)
+        || row
+            .get("user_id")
+            .is_some_and(|id| id.as_u64() != Some(owner))
+    {
+        return Err(RepositoryError::InvalidReceipt);
+    }
+    Ok(StoredRow {
+        key,
+        version,
+        data: row.clone(),
+    })
 }
 
 fn check_write_receipt(row: &StoredRow, receipt: &Value) -> Result<(), RepositoryError> {

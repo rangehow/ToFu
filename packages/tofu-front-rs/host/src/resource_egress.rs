@@ -252,7 +252,12 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
                 Ok(WorkspaceDispatch::Remote(reply)) => reply,
                 Err(error) if error.kind() == io::ErrorKind::ConnectionAborted =>
                     WorkspaceExecReply::Unknown { detail: error.to_string() },
-                Err(error) => WorkspaceExecReply::Refused { detail: error.to_string() },
+                Err(error) => WorkspaceExecReply::Refused {
+                    detail: error.to_string(),
+                    approval: error.get_ref()
+                        .and_then(|error| error.downcast_ref::<tofu_resource_fabric::workspace_execution::WorkspaceExecutionApproval>())
+                        .cloned(),
+                },
             };
             if let Ok(bytes) = serde_json::to_vec(&reply) {
                 let _ = stream.write_all(&bytes).await;

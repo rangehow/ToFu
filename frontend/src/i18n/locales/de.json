@@ -5957,6 +5957,7 @@
   "tool.hallucinatedTip": "Das Modell hat ein Tool aufgerufen, das in diesem Durchgang nicht existiert. Der Aufruf wurde abgelehnt und nicht ausgeführt.",
   "tool.noContent": "Kein Inhalt zurückgegeben.",
   "tool.notStarted": "Nicht gestartet",
+  "tool.workspaceExecutionApprovalRequired": "Zum Ausführen von Befehlen in diesem Arbeitsbereich ist eine Genehmigung erforderlich.",
   "tool.notStartedTip": "Das Tool wurde nicht gestartet. Klappen Sie die Details auf, um den Grund anzuzeigen.",
   "tool.outsideWorkspaceItem": "Abgelehnt — außerhalb des Arbeitsbereichs (vollständiger Grund in der QuickInfo).",
   "tool.repoMap.description": "Projektdateien, Funktionen und Klassen auf einen Blick",

@@ -380,7 +380,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert!(plan_refusal.message.contains("not approved for commands on node tcp-consumer"));
     let refused = workspace_command(&directory.0, &json!({"cwd":cwd,"services":home_only}), "touch should-not-run").await;
     assert!(
-        matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail }
+        matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail, approval: None }
         if detail.contains("not approved for commands on node tcp-consumer"))
     );
     assert!(!consumer_root.join("should-not-run").exists());

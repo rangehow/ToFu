@@ -660,7 +660,7 @@ const DEFER_FIELDS: &[&str] = &[
 /// lost-ACK replay performs no write.
 fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let fields: BTreeSet<&str> =
-        payload.keys().map(String::as_str).filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id")).collect();
+        payload.keys().map(String::as_str).filter(|key| !matches!(*key, "observed_wake_sequence" | "user_id" | "automation_clock")).collect();
     if fields != DEFER_FIELDS.iter().copied().collect::<BTreeSet<&str>>() {
         return fail("database_protocol_error", "Invalid worker defer fields");
     }
@@ -670,14 +670,23 @@ fn worker_job_defer(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     let now_ms = job_now(payload)?;
     let available = integer(payload, "available_at_ms", None, Some(now_ms), Some(MAX_CLOCK_MS))?;
     let cursor = integer(payload, "replay_cursor", None, Some(0), None)?;
-    if available - now_ms > MAX_CLOCK_SKEW_MS {
+    let automation_clock = match payload.get("automation_clock") {
+        None => false,
+        Some(Value::Bool(true)) => true,
+        _ => return fail("database_protocol_error", "Invalid automation clock marker"),
+    };
+    if !automation_clock && available - now_ms > MAX_CLOCK_SKEW_MS {
         return fail("database_protocol_error", "Worker defer exceeds its scheduling bound");
     }
     session.lock_key("worker_job", &task_id);
     let Some(row) = scoped_job_row(session, &task_id, optional_job_owner(payload)?, true)? else {
         return Ok(json!({"ok": false, "error": "stale_fence"}));
     };
-    if col_str(&row, "task_kind")? == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+    let task_kind = col_str(&row, "task_kind")?;
+    if automation_clock && (task_kind != "automation-clock" || cursor > now_ms) {
+        return fail("database_protocol_error", "Calendar horizon requires an owned clock job");
+    }
+    if task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
         && cursor > col_int(&row, "replay_cursor")?
     {
         return fail("database_protocol_error", "Timer evaluation cursor requires timer admission");

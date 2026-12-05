@@ -95,7 +95,7 @@ fn deliver(
             .as_u64()
             .ok_or("Automation event count is missing")?;
         let query = json!({
-            "user_id":owner,"namespace":namespace("subscription"),"prefix":prefix,
+            "user_id":owner,"namespace":namespace("subscription"),"prefix":prefix,"automation_tenant":tenant,
             "after_key":after,"limit":batch_rows,
         });
         let page = ctx
@@ -139,7 +139,7 @@ impl TriggerProducer<'_> {
             return Err("Automation subscription escaped its owner partition".into());
         }
         let key = format!("{}{id}", self.prefix);
-        let query = json!({"user_id":owner,"namespace":namespace("definition"),"key":key});
+        let query = json!({"user_id":owner,"namespace":namespace("definition"),"key":key,"automation_tenant":self.tenant});
         let row = self
             .ctx
             .client

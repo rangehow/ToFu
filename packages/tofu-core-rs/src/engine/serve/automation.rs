@@ -15,6 +15,7 @@ use tofu_business_domains::automations::{
     },
 };
 
+pub(super) const CAPABILITY: &str = "ownerScopedAutomationExecution";
 pub(super) const RUN_KIND: &str = "automation-run";
 pub(super) const EVENT_KIND: &str = "automation-event";
 pub(super) const CLOCK_KIND: &str = "automation-clock";
@@ -86,7 +87,7 @@ fn run(
         fence: json!({"jobId":id,"workerId":claim.worker_id,"token":claim.fencing_token}),
     };
     let lookup = json!({
-        "user_id":owner,"namespace":namespace("run"),"key":controller.key,
+        "user_id":owner,"namespace":namespace("run"),"key":controller.key,"automation_tenant":tenant,
     });
     let mut row = ctx
         .client

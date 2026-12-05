@@ -53,6 +53,8 @@ mod myday_linked;
 mod document_attachments;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
+#[path = "support/owned_video.rs"]
+mod owned_video;
 #[path = "support/knowledge_reindex.rs"]
 mod knowledge_reindex;
 #[cfg(target_os = "linux")]

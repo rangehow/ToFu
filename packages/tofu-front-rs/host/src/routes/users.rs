@@ -1074,7 +1074,6 @@ async fn handle_mint_user_key(
     let secret_hash = sha256_hex(plaintext.as_bytes());
     use tofu_contracts::account_patch::{AdminUserKey, AdminUserKeyMint, ADMIN_USER_KEY_MINT};
     let credential = AdminUserKey {
-        owner_user_id: owner_user_id as u64,
         account_user_id,
         credential_id: key_id.clone(),
         name,
@@ -1085,10 +1084,17 @@ async fn handle_mint_user_key(
         rate_limit_tpd: tpd,
         created_at: now_seconds(),
     };
-    let (operation, request) = if let Some((_, actor)) = sqlite_actor {
-        (ADMIN_USER_KEY_MINT, json!(AdminUserKeyMint { actor, credential }))
+    let (operation, request) = if let Some((owner, actor)) = sqlite_actor {
+        let mint = AdminUserKeyMint {
+            requester_owner_user_id: owner as u64,
+            target_owner_user_id: owner_user_id as u64,
+            actor,
+            credential,
+        };
+        (ADMIN_USER_KEY_MINT, json!(mint))
     } else {
         let mut request = json!(credential);
+        request["owner_user_id"] = json!(owner_user_id);
         request["tenant_id"] = json!("");
         request["expires_at"] = Value::Null;
         request["metadata"] = json!({"origin":"admin_mint","email":user_email});

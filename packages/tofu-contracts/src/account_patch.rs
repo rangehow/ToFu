@@ -92,6 +92,10 @@ pub const ADMIN_USER_KEY_MINT_PROOF_FIELD: &str = "_nativeAdminUserKeyMintProof"
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminUserKeyMint {
+    #[serde(rename = "user_id")]
+    pub requester_owner_user_id: u64,
+    #[serde(rename = "owner_user_id")]
+    pub target_owner_user_id: u64,
     pub actor: AccountPatchActor,
     pub credential: AdminUserKey,
 }
@@ -99,7 +103,6 @@ pub struct AdminUserKeyMint {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminUserKey {
-    pub owner_user_id: u64,
     pub account_user_id: String,
     pub credential_id: String,
     pub name: String,
@@ -118,7 +121,9 @@ impl AdminUserKeyMint {
                 owner_user_id,
                 credential_id,
                 tenant_id,
-            } if positive_owner(*owner_user_id)
+            } if *owner_user_id == self.requester_owner_user_id
+                && positive_owner(*owner_user_id)
+                && positive_owner(self.target_owner_user_id)
                 && tenant_id.is_empty()
                 && nonempty_text(credential_id, 128) =>
             {

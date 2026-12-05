@@ -40,7 +40,8 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert_eq!(issued.len(), 1);
         assert!(issued[0][ADMIN_USER_KEY_MINT_PROOF_FIELD].as_str().is_some_and(|proof| proof.len() == 64));
         assert_eq!(issued[0]["actor"]["owner_user_id"], OWNER);
-        assert_eq!(issued[0]["credential"]["owner_user_id"], OWNER + 1);
+        assert_eq!(issued[0]["user_id"], OWNER);
+        assert_eq!(issued[0]["owner_user_id"], OWNER + 1);
         assert!(!dispatched.iter().any(|(operation, _)| operation == "credential.create"));
     }
     let client = tofu_front_host::storage_auth::open_storage_client(
@@ -82,11 +83,12 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         assert_eq!(denied.code, "database_forbidden");
     }
     let credential = json!({
-        "owner_user_id":OWNER + 1,"account_user_id":NEIGHBOR,"credential_id":"fixture-not-issued",
+        "account_user_id":NEIGHBOR,"credential_id":"fixture-not-issued",
         "name":"Denied fixture key","prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest("not-issued")),
         "scopes":["conversations"],"rate_limit_rpm":60,"rate_limit_tpd":0,"created_at":100.0,
     });
     let mut issuance = json!({
+        "user_id":OWNER,"owner_user_id":OWNER + 1,
         "actor":{"kind":"credential","owner_user_id":OWNER,"credential_id":"admin-user-fixture-member","tenant_id":""},
         "credential":credential,
     });
@@ -96,13 +98,15 @@ fn sqlite_admin_user_detail_keeps_wallet_and_directory_scope() {
         "database_forbidden",
     );
     issuance["actor"]["credential_id"] = json!("admin-user-fixture-admin");
-    issuance["credential"]["owner_user_id"] = json!(OWNER);
+    issuance["owner_user_id"] = json!(OWNER);
     assert_eq!(
         issue(&issuance, "admin-key:incorrect-target-owner").unwrap_err().code,
         "database_forbidden",
     );
+    let mut generic = issuance["credential"].clone();
+    generic["owner_user_id"] = json!(OWNER);
     assert_eq!(
-        client.command("credential.create", issuance["credential"].as_object(), Some("admin-key:generic"), None)
+        client.command("credential.create", generic.as_object(), Some("admin-key:generic"), None)
             .unwrap_err().code,
         "database_forbidden",
     );

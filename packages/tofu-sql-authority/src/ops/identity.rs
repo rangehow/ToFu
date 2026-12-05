@@ -355,20 +355,21 @@ fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Va
     use tofu_contracts::account_patch::AdminUserKeyMint;
     let request: AdminUserKeyMint = serde_json::from_value(Value::Object(payload.clone()))
         .map_err(|_| StorageError::protocol("Invalid administrator user key request"))?;
-    if !active_administrator(session, &request.actor)? {
+    if request.sqlite_actor_owner().is_none() || !active_administrator(session, &request.actor)? {
         return fail("database_forbidden", "User key issuance requires an active administrator");
     }
 
     let Some(target) = tenant_user_by_id(session, &request.credential.account_user_id)? else {
         return Ok(Value::Null);
     };
-    if u64::try_from(target.int("owner_user_id")?).ok() != Some(request.credential.owner_user_id) {
+    if u64::try_from(target.int("owner_user_id")?).ok() != Some(request.target_owner_user_id) {
         return fail("database_forbidden", "User key target owner changed");
     }
     let Value::Object(mut key) = serde_json::to_value(request.credential)
         .map_err(|_| StorageError::protocol("Invalid user key"))? else {
         unreachable!("a user key serializes as an object");
     };
+    key.insert("owner_user_id".into(), json!(request.target_owner_user_id));
     key.insert(
         "metadata".into(),
         json!({"origin":"admin_mint","email":target.text("email")}),

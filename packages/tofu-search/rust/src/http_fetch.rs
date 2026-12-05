@@ -1308,7 +1308,11 @@ impl SearchRuntime {
         }
         // Instant Answers use a topic lookup and do not enforce web constraints.
         if !freshness.is_empty() || !site_scopes(query).is_empty() {
-            return Ok(Vec::new());
+            return match resp.status {
+                200 | 204 => Ok(Vec::new()),
+                429 => Err("rate_limited".into()),
+                status => Err(format!("DuckDuckGo web search HTTP {status}")),
+            };
         }
         // Fallback to DDG Instant Answer JSON API
         let api_url = self
@@ -3020,6 +3024,9 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
         let server = spawn_mock_http(move |req| {
+            if req.contains("rate-limit") {
+                return "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n".into();
+            }
             if req.starts_with("GET /instant?") {
                 seen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -3041,6 +3048,10 @@ mod tests {
             .unwrap()
             .is_empty());
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let refused = runtime
+            .search_ddg("rate-limit site:publisher.example", 6, "")
+            .await;
+        assert_eq!(refused.unwrap_err(), "rate_limited");
         let _ = runtime.search_ddg("observatory opening", 6, "").await;
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 1);
     }

@@ -128,6 +128,7 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         "kind":"files_grant","subject":"owned-worker", "authorizationSource":null,
         "assignmentId":worker_assignment,"grantRevision":1,"taskId":worker_task,
     });
+    entries[5]["rootIdentity"] = json!([project_identity.dev(), project_identity.ino() + 1]);
     let mut row = json!({
         "namespace":"project.shared-files.v1",
         "key":format!("1:{:x}", Sha256::digest(project)),
@@ -166,6 +167,8 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     assert!(entries[3]["observedDigest"].is_null());
     assert_eq!(entries[4]["status"], "oversized");
     assert!(entries[4]["observedDigest"].is_null());
+    assert_eq!(entries[5]["status"], "unsafe");
+    assert!(entries[5]["observedDigest"].is_null());
     assert!(entries.iter().all(|entry| {
         entry.get("root").is_none()
             && entry.get("rootIdentity").is_none()
@@ -206,6 +209,12 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     assert_eq!(updated["data"]["revision"], 2);
 
     row["expected_version"] = json!(2);
+    row["value"]["owner"] = json!(2);
+    seed("record.put", row.clone(), "foreign-shared-file-owner");
+    json_response(&request(server.address, "GET", &url), 403);
+
+    row["expected_version"] = json!(3);
+    row["value"]["owner"] = json!(1);
     row["value"]["tenant"] = json!("different-tenant");
     seed("record.put", row, "foreign-shared-file-record");
     json_response(&request(server.address, "GET", &url), 403);

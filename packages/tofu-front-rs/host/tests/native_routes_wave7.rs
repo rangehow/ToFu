@@ -1857,6 +1857,16 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let confirm = format!("{collection}/{}/confirm", upgrade["data"]["id"].as_str().unwrap());
         let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
         assert_eq!(status, StatusCode::OK, "{applied}");
+        let plan = tcp_forward::workspace_placement(&data, json!({
+            "workspace":"Project", "execute":true, "runtimes":["git"]
+        })).await.unwrap();
+        assert_eq!(plan["execution"]["node"], "home");
+        assert_eq!(plan["execution"]["run_command"]["cwd"], preview["address"]);
+        assert_eq!(plan["execution"]["run_command"]["runtimes"], json!(["git"]));
+        let unavailable = tcp_forward::workspace_placement(&data, json!({
+            "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
+        })).await.unwrap_err();
+        assert!(unavailable.message.contains("absent-fixture-toolchain"));
         let subdirectory = root.join("subdirectory");
         std::fs::create_dir(&subdirectory).unwrap();
         std::os::unix::fs::symlink(scratch.path(), root.join("link")).unwrap();

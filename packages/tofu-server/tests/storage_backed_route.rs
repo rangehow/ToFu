@@ -98,6 +98,8 @@ mod research_direction_reads;
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]
 mod timer_evaluation;
+#[path = "support/timer_model_payer.rs"]
+mod timer_model_payer;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
 #[path = "support/timer_due.rs"]
@@ -1530,7 +1532,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two"] {
+    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker"] {
         call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
     }
     let source = call(1, "turn.append_settled", json!({
@@ -1588,7 +1590,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     changes.extend(children);
     changes.extend(invalid_children);
     call(1, "project.dispatch.commit", json!({
-        "user_id":1,"project_path":project,"head":{},"expected_revision":0,"changes":changes,
+        "user_id":1,"project_path":project,"head":{"dagPump":{"owned":true}},"expected_revision":0,"changes":changes,
     }), Some("grants"));
     let mut foreign = assignment("foreign", request("worker"));
     foreign["value"]["grant"]["owner"] = json!(2);
@@ -1640,6 +1642,46 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert!(read(&ids[1])["execution"].is_null());
     let replay = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial, replay);
+
+    let endpoint = "/api/v4/project/coordination/assignments";
+    let address = server.address;
+    let authorize = |input: &Value, status| {
+        let body = input.to_string();
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        write!(stream,
+            "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: browser-assignment\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let requested = request("browser-worker");
+    let (created, retry) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| authorize(&requested, 200));
+        let second = authorize(&requested, 200);
+        (first.join().unwrap(), second)
+    });
+    let id = created["data"]["assignmentId"].as_str().unwrap();
+    assert_eq!(created["data"]["dispatch"], "accepted");
+    assert_eq!(retry["data"], created["data"]);
+    let mut changed = requested;
+    changed["model"] = json!("changed-model");
+    authorize(&changed, 409);
+    let head = call(1, "project.dispatch.get", json!({
+        "user_id":1,"project_path":project,"collection":"head","id":"root",
+    }), None);
+    assert_eq!(head["value"]["state"]["dagPump"]["owned"], true);
+    assert_eq!(head["value"]["state"]["counts"]["assignments"], 1);
+    let index = call(1, "project.dispatch.get", json!({
+        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000001",
+    }), None);
+    assert_eq!(index["value"]["id"], id);
+    assert_eq!(read(id)["grant"]["bindingRevision"], 8);
+    assert_eq!(read(id)["grant"]["revision"], 1);
+    assert_eq!(read(id)["execution"]["attemptId"], created["data"]["execution"]["attemptId"]);
 }
 
 #[test]
@@ -2685,3 +2727,90 @@ fn manual_compaction_over_http(
 
 #[path = "support/checkpoint_continue.rs"]
 mod checkpoint_continue;
+
+#[test]
+fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
+    use sha2::{Digest, Sha256};
+    use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+    let root = scratch("native-project-dag");
+    let backend = fake_authority_for_project(Some(root.join("db")));
+    let client = StorageV2Client::new(ClientConfig::new(
+        "127.0.0.1", backend.port, TOKEN.as_bytes(), 1, Some(1),
+    )).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let project = "/fixture/dag";
+    client.command("conversation.create", json!({
+        "conv_id": "dag-project-lead", "user_id": 1,
+        "settings": {"projectPath": project, "model": "fixture"},
+    }).as_object(), Some("dag-lead"), None).unwrap();
+    client.command("record.put", json!({
+        "namespace": "project.coordination.binding.v1",
+        "key": format!("1:{:x}", Sha256::digest(project.as_bytes())),
+        "expected_version": 0, "user_id": 1,
+        "value": {"user_id": 1, "projectPath": project, "conversationId": "dag-project-lead"},
+    }).as_object(), Some("dag-binding"), None).unwrap();
+
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let provider_url = format!("http://{}/v1", provider.local_addr().unwrap());
+    provider.set_nonblocking(true).unwrap();
+    let model_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls = Arc::clone(&model_requests);
+    let model = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline && calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+            let Ok((mut stream, _)) = provider.accept() else {
+                thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() { break; }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            let event = json!({
+                "id":"dag-fixture","object":"chat.completion.chunk","model":"fixture",
+                "choices":[{"index":0,"delta":{"content":"Verified local fixture"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":8,"completion_tokens":4,"total_tokens":12}
+            });
+            let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+            ).as_bytes()).unwrap();
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let server = start_server_in(root, backend.port, |_, process| {
+        process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
+        process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
+    });
+    let body = json!({"expectedDagRevision":0,"nodes":[
+        {"nodeId":"first","title":"Inspect","promptSpec":"Inspect fixture","model":"fixture"},
+        {"nodeId":"second","title":"Synthesize","promptSpec":"Synthesize fixture","model":"fixture","dependsOn":["first"]}
+    ]}).to_string();
+    let mut stream = TcpStream::connect(server.address).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.write_all(format!(
+        "POST /api/v4/projects/dags?project_path=%2Ffixture%2Fdag HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: fixture-dag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
+    ).as_bytes()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    model.join().unwrap();
+    assert_eq!(model_requests.load(std::sync::atomic::Ordering::SeqCst), 3,
+        "one request per worker and one coordinator wake; HTTP {response}");
+
+    for id in ["first", "second"] {
+        let node = client.query("project.dispatch.get", json!({
+            "user_id": 1, "project_path": project, "collection": "task_nodes", "id": id,
+        }).as_object(), None, None).unwrap();
+        assert_eq!(node["value"]["state"]["status"], "succeeded", "{node}");
+    }
+}

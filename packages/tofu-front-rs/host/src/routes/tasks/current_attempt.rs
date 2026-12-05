@@ -5,7 +5,6 @@ use crate::routes::{NativeRoutes, RouteStorageError};
 use serde_json::{json, Map, Value};
 
 pub(super) enum View {
-    Current,
     Durable,
     CurrentOrDurable,
 }
@@ -57,7 +56,7 @@ pub(super) async fn read(
     }
     let completed = match (text(&attempt, "status")?, view) {
         ("completed", View::Durable | View::CurrentOrDurable) => true,
-        ("pending" | "running", View::Current | View::CurrentOrDurable) => false,
+        ("pending" | "running", View::CurrentOrDurable) => false,
         _ => return Ok(Read::Fallback),
     };
     let conversation = text(&attempt, "conversationId")?;

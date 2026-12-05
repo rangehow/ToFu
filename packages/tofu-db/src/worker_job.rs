@@ -991,6 +991,7 @@ pub(crate) fn start_literal_timer_check(
             worker_id: request.worker_id.clone(),
             fencing_token: job.fencing_token,
         },
+        payer: None,
     };
     if !admit_timer_evaluation(database, transaction, timer, &admission)? {
         return Err(crate::semantic_executor::conflict_fence("Timer evaluation was already admitted"));
@@ -1269,6 +1270,7 @@ fn timer_evaluation_job(
         || job.task_kind != EVALUATION_JOB_KIND
         || job.payload["timerId"] != timer
         || job.payload["pollCount"] != admission.poll_count
+        || job.payload["payer"] != json!(&admission.payer)
         || job.cancel_requested_at_ms > 0
         || !live_claim_matches(
             database,

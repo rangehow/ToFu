@@ -182,8 +182,22 @@ fn tenant_user_by_id(session: &Session<'_>, user_id: &str) -> OpResult<Option<Ro
 }
 
 pub(crate) fn require_wallet_owner(session: &Session<'_>, wallet: &str, owner: i64) -> OpResult<()> {
+    require_wallet_owner_with_status(session, wallet, owner, None)
+}
+
+pub(crate) fn require_active_wallet_owner(session: &Session<'_>, wallet: &str, owner: i64) -> OpResult<()> {
+    require_wallet_owner_with_status(session, wallet, owner, Some("active"))
+}
+
+fn require_wallet_owner_with_status(
+    session: &Session<'_>,
+    wallet: &str,
+    owner: i64,
+    status: Option<&str>,
+) -> OpResult<()> {
     if tenant_user_by_id(session, wallet)?
-        .is_some_and(|row| row.opt_int("owner_user_id") == Some(owner))
+        .is_some_and(|row| row.opt_int("owner_user_id") == Some(owner)
+            && status.is_none_or(|status| row.get("status").as_str() == Some(status)))
     {
         return Ok(());
     }

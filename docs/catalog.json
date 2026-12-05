@@ -553,6 +553,7 @@
     "docs/WORKSPACE_ACCEPTANCE.md",
     "docs/DESKTOP_CLIENTS.md",
     "docs/PROJECT_COORDINATION.md",
+    "docs/PROJECT_DISPATCH_DAG.md",
     "docs/CHANNELS.md",
     "docs/CHANNEL_PROTOCOL.md",
     "docs/NETWORK.md",

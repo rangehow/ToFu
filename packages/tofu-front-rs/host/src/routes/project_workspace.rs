@@ -2019,5 +2019,16 @@ async fn handle_coordination_dispatch_post(
     if path == "/api/v4/project/coordination/assignments/revoke" {
         return Some(consultation::revoke(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
     }
+    if matches!(path, "/api/v4/project/coordination/assignments" | "/api/v4/project/coordination/batches") {
+        return Some(consultation::authorize(
+            routes,
+            method,
+            path,
+            headers,
+            principal.expect("authenticated chat principal"),
+            parsed,
+            request_id,
+        ).await);
+    }
     None
 }

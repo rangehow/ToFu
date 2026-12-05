@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
@@ -45,8 +45,11 @@ struct SettledTask {
     report: SessionReport,
 }
 
+type SettlementObserver = dyn Fn(&StartRequest, &SessionReport) + Send + Sync;
+
 struct HostInner {
     launcher: Arc<dyn SessionLauncher>,
+    settlement: OnceLock<Arc<SettlementObserver>>,
     sink: Arc<dyn EventSink>,
     admission: Mutex<()>,
     active: Mutex<HashMap<String, ActiveTask>>,
@@ -141,6 +144,7 @@ impl NativeExecutionHost {
         Self {
             inner: Arc::new(HostInner {
                 launcher,
+                settlement: OnceLock::new(),
                 sink,
                 admission: Mutex::new(()),
                 active: Mutex::new(HashMap::new()),
@@ -148,6 +152,10 @@ impl NativeExecutionHost {
                 shutting_down: AtomicBool::new(false),
             }),
         }
+    }
+
+    pub fn observe_settlements(&self, observer: Arc<SettlementObserver>) {
+        let _ = self.inner.settlement.set(observer);
     }
 
     fn task_visible(&self, owner_user_id: u64, task_id: &str) -> Result<(), HostError> {
@@ -290,6 +298,9 @@ impl ExecutionHostPort for NativeExecutionHost {
                 };
                 thread_control.finish(report.clone());
                 if let Some(inner) = Weak::upgrade(&weak) {
+                    if let Some(observer) = inner.settlement.get() {
+                        observer(&thread_request, &report);
+                    }
                     let mut settled = inner.settled.lock().unwrap_or_else(|e| e.into_inner());
                     let mut active = inner.active.lock().unwrap_or_else(|e| e.into_inner());
                     if active

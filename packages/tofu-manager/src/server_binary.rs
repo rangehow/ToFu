@@ -2,17 +2,26 @@
 //!
 //! The lifecycle owner is `tofu-manager`; the HTTP/API process is
 //! `tofu-server serve`. Discovery is deterministic and fail-closed: an explicit
-//! `TOFU_SERVER_BINARY`, then the checkout's release/debug outputs, then the
-//! standalone package's outputs and any sibling next to the manager, then
-//! `PATH`. There is no Python fallback.
+//! `TOFU_SERVER_BINARY`, the last ready managed build, checkout build outputs,
+//! then installed binaries. Explicit source restarts prepare a fenced Cargo
+//! build before the manager stops the current worker.
 
+use crate::certification::sha256_file;
+use crate::child::{self, Spec};
 use crate::envpolicy::Env;
+use crate::preparation::{ARTIFACT_PREPARATION_SECONDS, PREFLIGHT_TERMINATION_GRACE};
+use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const EXPLICIT_ENV: &str = "TOFU_SERVER_BINARY";
 pub const BUILD_HINT: &str =
     "cargo build --release --manifest-path packages/tofu-server/Cargo.toml";
+const MANIFEST: &str = "packages/tofu-server/Cargo.toml";
+
+fn build_root(project: &Path) -> PathBuf {
+    project.join("target/tofu-managed-server")
+}
 
 fn is_executable_file(path: &Path) -> bool {
     path.metadata()
@@ -32,6 +41,7 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         return is_executable_file(&candidate).then_some(candidate);
     }
     let mut candidates = vec![
+        build_root(project).join("current/tofu-server"),
         project.join("target/release/tofu-server"),
         project.join("target/debug/tofu-server"),
         project.join("packages/tofu-server/target/release/tofu-server"),
@@ -65,6 +75,171 @@ pub fn discover(project: &Path, source_root: &Path, env: &Env) -> Option<PathBuf
         }
     }
     None
+}
+
+#[derive(Clone, Debug)]
+pub struct PreparedServer {
+    pub binary: PathBuf,
+    pub sha256: String,
+    pub source_revision: Option<String>,
+}
+
+impl PreparedServer {
+    pub fn verify(&self) -> Result<(), String> {
+        if is_executable_file(&self.binary)
+            && sha256_file(&self.binary).ok().as_ref() == Some(&self.sha256)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "Prepared server executable changed: {}",
+                self.binary.display()
+            ))
+        }
+    }
+}
+
+/// Build the project's committed source with Cargo's ordinary incremental
+/// cache. The private index changes only the manager-owned source snapshot.
+/// The shared index, worktree, and currently serving executable are untouched.
+pub fn prepare_restart(
+    project: &Path,
+    source_root: &Path,
+    env: &Env,
+) -> Result<PreparedServer, String> {
+    let pinned = env
+        .get(EXPLICIT_ENV)
+        .is_some_and(|value| !value.trim().is_empty());
+    let (binary, source_revision) = if !pinned
+        && project.join(".git").exists()
+        && project.join(MANIFEST).is_file()
+    {
+        let root = build_root(project);
+        let snapshot = root.join("source");
+        let target = root.join("build");
+        fs::create_dir_all(&snapshot)
+            .map_err(|error| format!("Cannot prepare server source snapshot: {error}"))?;
+        let mut git_env = env.clone();
+        for key in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+            "GIT_INDEX_FILE",
+        ] {
+            git_env.remove(key);
+        }
+        let run = |argv: Vec<String>, cwd: &Path, environment: &Env, failure_subject: &str| {
+            child::run(Spec {
+                argv,
+                cwd,
+                environment,
+                timeout: ARTIFACT_PREPARATION_SECONDS,
+                progress: Some(failure_subject),
+                termination_grace: PREFLIGHT_TERMINATION_GRACE,
+                failure_subject,
+                stdin: None,
+            })
+        };
+        let revision = run(
+            ["git", "rev-parse", "--verify", "HEAD^{commit}"]
+                .map(str::to_owned)
+                .to_vec(),
+            project,
+            &git_env,
+            "Resolve server source revision",
+        )?
+        .stdout
+        .trim()
+        .to_owned();
+        if !matches!(revision.len(), 40 | 64)
+            || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err("Git did not return a valid server source revision".into());
+        }
+        git_env.insert(
+            "GIT_INDEX_FILE".into(),
+            root.join("source.index").to_string_lossy().into_owned(),
+        );
+        run(
+            vec![
+                "git".into(),
+                format!("--work-tree={}", snapshot.display()),
+                "-c".into(),
+                "core.sparseCheckout=false".into(),
+                "read-tree".into(),
+                "--reset".into(),
+                "-u".into(),
+                revision.clone(),
+            ],
+            project,
+            &git_env,
+            "Prepare committed server source",
+        )?;
+        crate::mlog!(Info, "Preparing Rust server executable from {revision}");
+        run(
+            vec![
+                "cargo".into(),
+                "build".into(),
+                "--release".into(),
+                "--locked".into(),
+                "--offline".into(),
+                "--bin".into(),
+                "tofu-server".into(),
+                "--manifest-path".into(),
+                MANIFEST.into(),
+                "--target-dir".into(),
+                target.to_string_lossy().into_owned(),
+            ],
+            &snapshot,
+            env,
+            "Build Rust server executable",
+        )?;
+        (target.join("release/tofu-server"), Some(revision))
+    } else {
+        (
+            discover(project, source_root, env).ok_or_else(|| {
+                format!("Rust serving binary 'tofu-server' not found; build it with: {BUILD_HINT}")
+            })?,
+            None,
+        )
+    };
+    if !is_executable_file(&binary) {
+        return Err(format!(
+            "Rust build did not produce an executable at {}",
+            binary.display()
+        ));
+    }
+    let sha256 = sha256_file(&binary)
+        .map_err(|error| format!("Cannot fingerprint {}: {error}", binary.display()))?;
+    Ok(PreparedServer {
+        binary,
+        sha256,
+        source_revision,
+    })
+}
+
+/// Retain the verified executable only after a replacement reports ready.
+/// Cargo builds never write to this recovery slot.
+pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Result<(), String> {
+    candidate.verify()?;
+    if sha256_file(&PathBuf::from(format!("/proc/{pid}/exe")))
+        .ok()
+        .as_ref()
+        != Some(&candidate.sha256)
+    {
+        return Err(format!(
+            "Ready server PID {pid} is not running the prepared executable"
+        ));
+    }
+    let current = build_root(project).join("current");
+    fs::create_dir_all(&current).map_err(|error| error.to_string())?;
+    let staged = current.join(format!("tofu-server.{}.new", std::process::id()));
+    fs::copy(&candidate.binary, &staged).map_err(|error| error.to_string())?;
+    let result = fs::rename(&staged, current.join("tofu-server"));
+    if result.is_err() {
+        let _ = fs::remove_file(&staged);
+    }
+    result.map_err(|error| error.to_string())
 }
 
 /// Resolve the operator CLI (`tofu`) that owns artifact preparation.
@@ -250,6 +425,88 @@ mod tests {
         env.insert("PATH".into(), path_dir.to_string_lossy().into_owned());
         assert_eq!(discover(&root, &root, &env), Some(package));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restart_builds_committed_source_and_preserves_the_ready_image_on_failure() {
+        let root = scratch("source-restart");
+        let git = |arguments: &[&str]| {
+            let output = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-q"]);
+        let manifest = root.join(MANIFEST);
+        fs::create_dir_all(manifest.parent().unwrap()).unwrap();
+        fs::write(&manifest, "committed input\n").unwrap();
+        git(&["add", MANIFEST]);
+        git(&[
+            "-c",
+            "user.name=Tofu Test",
+            "-c",
+            "user.email=test@example.invalid",
+            "commit",
+            "-qm",
+            "fixture",
+        ]);
+        let revision = git(&["rev-parse", "HEAD"]);
+        fs::write(&manifest, "concurrent local edit\n").unwrap();
+
+        let cargo = root.join("tools/cargo");
+        make_exec(&cargo);
+        fs::write(
+            &cargo,
+            r#"#!/bin/sh
+set -eu
+while [ "$1" != '--target-dir' ]; do shift; done
+mkdir -p "$2/release"
+cp packages/tofu-server/Cargo.toml "$2/release/tofu-server"
+chmod 700 "$2/release/tofu-server"
+"#,
+        )
+        .unwrap();
+        let env = Env::from([(
+            "PATH".into(),
+            format!("{}:/usr/bin:/bin", cargo.parent().unwrap().display()),
+        )]);
+        let ready = build_root(&root).join("current/tofu-server");
+        make_exec(&ready);
+        let ready_before = fs::read(&ready).unwrap();
+
+        let candidate = prepare_restart(&root, &root, &env).unwrap();
+        assert_eq!(
+            candidate.source_revision.as_deref(),
+            Some(revision.as_str())
+        );
+        assert_eq!(
+            fs::read_to_string(&candidate.binary).unwrap(),
+            "committed input\n"
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest).unwrap(),
+            "concurrent local edit\n"
+        );
+        assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
+        assert!(candidate.verify().is_ok());
+
+        fs::write(
+            &cargo,
+            "#!/bin/sh\nprintf 'fixture build failed\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let error = prepare_restart(&root, &root, &env).unwrap_err();
+        assert!(error.contains("fixture build failed"), "{error}");
+        assert_eq!(discover(&root, &root, &env), Some(ready.clone()));
+        assert_eq!(fs::read(ready).unwrap(), ready_before);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

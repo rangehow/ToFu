@@ -1,0 +1,451 @@
+#![forbid(unsafe_code)]
+//! Production DAG admission and exact-attempt completion on the dispatch head.
+
+use super::*;
+
+pub(crate) async fn admit_dag(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    expected: u64,
+    resume_paused: bool,
+    specs: &[NodeInputSpec],
+    command_id: &str,
+) -> Result<Value, DispatchError> {
+    let port = routes.dispatch_effects().ok_or_else(|| {
+        DispatchError::Unavailable("Project dispatch requires a resident execution owner".into())
+    })?;
+    let now = now_millis();
+    let revision = expected
+        .checked_add(1)
+        .ok_or_else(|| DispatchError::Invalid("Invalid DAG revision".into()))?;
+    if specs.is_empty()
+        || specs.iter().any(|node| {
+            node.model
+                .as_deref()
+                .is_none_or(|model| model.trim().is_empty())
+        })
+    {
+        return Err(DispatchError::Invalid(
+            "Supply at least one node and a frozen model for each node".into(),
+        ));
+    }
+    let compiled =
+        compile_dag_plan(revision, None, specs.to_vec()).map_err(DispatchError::Invalid)?;
+    let id = format!("rev:{revision:08}");
+    let issuance = json!({"commandId": command_id, "revision": revision, "specs": specs, "resumePaused": resume_paused});
+    if let Some((_, prior)) = read_document(routes, owner, project, "dag_revisions", &id).await? {
+        if prior.get("issuance") == Some(&issuance) {
+            return Ok(json!({"dagRevision": revision, "replayed": true}));
+        }
+        return Err(DispatchError::Conflict(
+            "Active DAG revision changed".into(),
+        ));
+    }
+    let (_, _, report) = commit_dag_transition_with_effects(
+        routes,
+        owner,
+        project,
+        Some(port),
+        |snapshot| {
+            let mut lifecycle = lifecycle_from_state(&snapshot.head_state)?;
+            if !lifecycle.admits_new_work() {
+                if !resume_paused
+                    || lifecycle.state != tofu_project::project_lifecycle::ProjectFollowUp::Paused
+                {
+                    return Err(DispatchError::Conflict(
+                        "Project follow-up is paused or archived".into(),
+                    ));
+                }
+                lifecycle.state = FollowUpAction::Resume.target();
+                lifecycle.revision = lifecycle.revision.checked_add(1).ok_or_else(|| {
+                    DispatchError::Conflict("Project lifecycle revision exhausted".into())
+                })?;
+                lifecycle.reason = "Owner resumed and submitted work".into();
+                lifecycle.updated_at_ms = now;
+                snapshot
+                    .head_state
+                    .insert(PROJECT_LIFECYCLE.into(), json!(lifecycle));
+            }
+            if snapshot.dag_revision != expected {
+                return Err(DispatchError::Conflict(
+                    "Active DAG revision changed".into(),
+                ));
+            }
+            if snapshot
+                .active_nodes()
+                .values()
+                .any(|node| !node.state.is_terminal())
+            {
+                return Err(DispatchError::Conflict(
+                    "Active project work is still settling".into(),
+                ));
+            }
+            let mut nodes = compiled.clone();
+            let spawns = pump_ready_frontier(project, &mut nodes, usize::MAX, now);
+            let ids = nodes.keys().cloned().collect();
+            snapshot.nodes.extend(nodes);
+            snapshot.set_dag_head_with_nodes(revision, 0, ids, now);
+            snapshot.extra_changes.push(doc_change(
+                "dag_revisions",
+                &id,
+                0,
+                json!({"issuance": issuance}),
+            )?);
+            Ok((
+                (),
+                TransitionEffects {
+                    spawn_commands: spawns,
+                    ..idle()
+                },
+            ))
+        },
+        None,
+    )
+    .await?;
+    Ok(json!({"dagRevision": revision, "effects": report.to_json()}))
+}
+
+pub(super) fn idle() -> TransitionEffects {
+    TransitionEffects {
+        spawn_commands: Vec::new(),
+        abort_commands: Vec::new(),
+        coordinator_wake: None,
+    }
+}
+
+pub(super) fn bind_worker_attempts(
+    snapshot: &mut DispatchSnapshot,
+    effects: &TransitionEffects,
+    owner: i64,
+) -> Result<(), DispatchError> {
+    for spawn in &effects.spawn_commands {
+        let Some(node) = snapshot.nodes.get(&spawn.node_id) else {
+            continue;
+        };
+        let TaskNodeState::Admitting { admitted_at_ms, .. } = node.state else {
+            continue;
+        };
+        let attempt = spawn
+            .spawn_idempotency_key
+            .strip_prefix("spw:")
+            .unwrap_or(&spawn.spawn_idempotency_key);
+        mark_worker_running(
+            &mut snapshot.nodes,
+            &spawn.node_id,
+            format!("dag-{owner}-{attempt}"),
+            attempt.to_owned(),
+            admitted_at_ms,
+        )
+        .map_err(DispatchError::Invalid)?;
+    }
+    Ok(())
+}
+
+pub struct WorkerCompletion<'a> {
+    pub dag_revision: u64,
+    pub node_id: &'a str,
+    pub conversation_id: &'a str,
+    pub attempt_id: &'a str,
+    pub success: bool,
+    pub checkpoint_sha: Option<String>,
+    pub detail: &'a str,
+}
+
+/// Ingest an exact durable Turn settlement. Duplicate and obsolete attempts
+/// leave the current DAG untouched.
+pub async fn settle_dag_worker(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    completion: WorkerCompletion<'_>,
+) -> Result<(), DispatchError> {
+    let WorkerCompletion {
+        dag_revision,
+        node_id,
+        conversation_id,
+        attempt_id,
+        success,
+        checkpoint_sha,
+        detail,
+    } = completion;
+    let now = now_millis();
+    commit_dag_transition_with_effects(routes, owner, project, routes.dispatch_effects(), |snapshot| {
+        let Some(node) = snapshot.nodes.get(node_id).filter(|node|
+            snapshot.dag_revision == dag_revision && node.dag_revision == dag_revision) else {
+            return Ok(((), idle()));
+        };
+        if !matches!(&node.state, TaskNodeState::Running { worker_conv_id, attempt_id: active, .. }
+            if worker_conv_id == conversation_id && active == attempt_id)
+        {
+            return Ok(((), idle()));
+        }
+        let mut active = snapshot.active_nodes();
+        let effects = if success {
+            let checks_needed = !node.acceptance_checks.is_empty() || !node.write_scopes.is_empty();
+            on_worker_code_complete(&mut active, node_id, checkpoint_sha.clone(), now).map_err(DispatchError::Invalid)?;
+            if checks_needed {
+                idle()
+            } else {
+                on_worker_verified_success(project, dag_revision, &mut active, node_id, conversation_id.into(), None, usize::MAX, now)
+                    .map_err(DispatchError::Invalid)?
+            }
+        } else {
+            on_worker_verification_failed(project, dag_revision, &mut active, node_id, "worker_failed".into(),
+                detail.into(), usize::MAX, now).map_err(DispatchError::Invalid)?
+        };
+        snapshot.nodes.extend(active);
+        Ok(((), effects))
+    }, None).await?;
+    Ok(())
+}
+
+const PENDING_EFFECTS: &str = "pendingDispatchEffects";
+
+fn pending_ids(head: &Map<String, Value>) -> Vec<String> {
+    head.get(PENDING_EFFECTS)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Mark quiescent DAGs so the existing tick leaves their documents cold.
+pub(super) fn refresh_liveness_index(snapshot: &mut DispatchSnapshot) {
+    let revision = snapshot.dag_revision;
+    let needs_sweep = !pending_ids(&snapshot.head_state).is_empty()
+        || snapshot
+            .nodes
+            .values()
+            .any(|node| node.dag_revision == revision && !node.state.is_terminal())
+        || snapshot.decisions.values().any(|decision| {
+            decision.expected_dag_revision == revision
+                && matches!(decision.state, DecisionLifecycleState::PendingOwner { .. })
+        });
+    if let Some(index) = snapshot
+        .head_state
+        .get_mut(DAG_STATE_KEY)
+        .and_then(Value::as_object_mut)
+        .and_then(|head| head.get_mut("needsSweep"))
+    {
+        *index = json!(needs_sweep);
+    }
+}
+
+pub(super) async fn persist_effects(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    next: &mut DispatchSnapshot,
+    effects: &TransitionEffects,
+) -> Result<(), DispatchError> {
+    if effects.spawn_commands.is_empty()
+        && effects.abort_commands.is_empty()
+        && effects.coordinator_wake.is_none()
+    {
+        return Ok(());
+    }
+    let body =
+        serde_json::to_value(effects).map_err(|error| DispatchError::Invalid(error.to_string()))?;
+    let id = format!("effects:{}", sha256_hex(body.to_string().as_bytes()));
+    let mut pending = pending_ids(&next.head_state);
+    if pending.contains(&id)
+        || read_document(routes, owner, project, "dispatch_effects", &id)
+            .await?
+            .is_some()
+    {
+        return Ok(());
+    }
+    next.extra_changes
+        .push(doc_change("dispatch_effects", &id, 0, body)?);
+    pending.push(id);
+    next.head_state
+        .insert(PENDING_EFFECTS.into(), json!(pending));
+    Ok(())
+}
+
+/// Drain durable intents after a winning head commit, and on the existing
+/// recovery tick. Runtime commands carry idempotent identities of their own.
+pub(super) async fn replay_effects(
+    routes: &NativeRoutes,
+    port: Option<Arc<dyn DispatchEffectPort>>,
+    owner: i64,
+    project: &str,
+    snapshot: &DispatchSnapshot,
+) -> EffectReport {
+    let mut result = EffectReport::default();
+    for id in pending_ids(&snapshot.head_state) {
+        let body = match read_document(routes, owner, project, "dispatch_effects", &id).await {
+            Ok(Some((_, body))) => body,
+            Ok(None) => {
+                result
+                    .errors
+                    .push(format!("Pending dispatch effect {id} is missing"));
+                break;
+            }
+            Err(error) => {
+                result.errors.push(error.message());
+                break;
+            }
+        };
+        let mut effects: TransitionEffects = match serde_json::from_value(body) {
+            Ok(effects) => effects,
+            Err(error) => {
+                result
+                    .errors
+                    .push(format!("Invalid dispatch effect {id}: {error}"));
+                break;
+            }
+        };
+        if effects.coordinator_wake.as_ref().is_some_and(|wake| {
+            let revision = match wake {
+                CoordinatorWakeSignal::DagAllTerminal { dag_revision, .. }
+                | CoordinatorWakeSignal::NodeExhaustedRetries { dag_revision, .. } => *dag_revision,
+            };
+            revision != snapshot.dag_revision
+        }) {
+            effects.coordinator_wake = None;
+        }
+        effects.spawn_commands.retain(|spawn| {
+            // An old intent may outlive a cancellation or a watchdog retry.
+            snapshot.nodes.get(&spawn.node_id).is_none_or(|node| {
+                let attempt = spawn.spawn_idempotency_key.strip_prefix("spw:")
+                    .unwrap_or(&spawn.spawn_idempotency_key);
+                node.dag_revision == spawn.dag_revision && matches!(
+                    &node.state, TaskNodeState::Running { attempt_id, .. } if attempt_id == attempt
+                )
+            })
+        });
+        let mut report =
+            apply_transition_effects(routes, port.clone(), owner, project, effects).await;
+        result.aborted.append(&mut report.aborted);
+        result.spawned.append(&mut report.spawned);
+        result.wake = report.wake.or(result.wake);
+        result.wake_target = report.wake_target.or(result.wake_target);
+        if !report.errors.is_empty() {
+            result.errors.append(&mut report.errors);
+            continue;
+        }
+        let ack = commit_dag_transition_with_cas(
+            routes,
+            owner,
+            project,
+            |current| {
+                let mut pending = pending_ids(&current.head_state);
+                pending.retain(|entry| entry != &id);
+                current
+                    .head_state
+                    .insert(PENDING_EFFECTS.into(), json!(pending));
+                Ok(())
+            },
+            None,
+        )
+        .await;
+        if let Err(error) = ack {
+            result.errors.push(error.message());
+            continue;
+        }
+    }
+    result
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct VerificationReceipt {
+    pub dag_revision: u64,
+    pub node_id: String,
+    pub worker_conversation_id: String,
+    pub checkpoint_sha: Option<String>,
+    pub landed_sha: Option<String>,
+    pub passed: bool,
+    pub evidence: String,
+}
+
+pub(crate) async fn verify_dag_node(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    receipt: VerificationReceipt,
+) -> Result<Value, DispatchError> {
+    if receipt.evidence.trim().is_empty() || receipt.evidence.chars().count() > 4096 {
+        return Err(DispatchError::Invalid(
+            "Verification evidence is required".into(),
+        ));
+    }
+    if receipt.passed {
+        match (&receipt.checkpoint_sha, &receipt.landed_sha) {
+            (Some(checkpoint), Some(landed)) => {
+                let valid_hash = |value: &str| {
+                    matches!(value.len(), 40 | 64)
+                        && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+                };
+                if !valid_hash(checkpoint) || !valid_hash(landed) {
+                    return Err(DispatchError::Invalid(
+                        "Git proofs must be full object ids".into(),
+                    ));
+                }
+                let project = project.to_owned();
+                let checkpoint = checkpoint.clone();
+                let landed = landed.clone();
+                let reachable = tokio::task::spawn_blocking(move || {
+                    [(&checkpoint, landed.as_str()), (&landed, "HEAD")]
+                        .iter()
+                        .all(|(sha, tip)| {
+                            std::process::Command::new("git")
+                                .current_dir(&project)
+                                .args(["merge-base", "--is-ancestor", sha.as_str(), tip])
+                                .output()
+                                .is_ok_and(|output| output.status.success())
+                        })
+                })
+                .await
+                .map_err(|error| DispatchError::Unavailable(error.to_string()))?;
+                if !reachable {
+                    return Err(DispatchError::Conflict(
+                        "Worker checkpoint has not landed in this project".into(),
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(DispatchError::Invalid(
+                    "Provide both checkpoint and landed commit".into(),
+                ))
+            }
+        }
+    }
+    let now = now_millis();
+    let (_, _, report) = commit_dag_transition_with_effects(routes, owner, project, routes.dispatch_effects(), |snapshot| {
+        let node = snapshot.nodes.get(&receipt.node_id)
+            .filter(|node| node.dag_revision == receipt.dag_revision && snapshot.dag_revision == receipt.dag_revision)
+            .ok_or_else(|| DispatchError::Conflict("The verification targets an obsolete node".into()))?;
+        if !matches!(&node.state, TaskNodeState::Verifying { worker_conv_id, checkpoint_sha, .. }
+            if worker_conv_id == &receipt.worker_conversation_id && checkpoint_sha == &receipt.checkpoint_sha)
+        {
+            return Err(DispatchError::Conflict("The verification targets a different worker or checkpoint".into()));
+        }
+        if receipt.passed && !node.write_scopes.is_empty() && receipt.landed_sha.is_none() {
+            return Err(DispatchError::Invalid("Writable work requires a landed checkpoint".into()));
+        }
+        let mut active = snapshot.active_nodes();
+        let effects = if receipt.passed {
+            on_worker_verified_success(project, receipt.dag_revision, &mut active, &receipt.node_id,
+                receipt.worker_conversation_id.clone(), receipt.landed_sha.clone(), usize::MAX, now)
+                .map_err(DispatchError::Invalid)?
+        } else {
+            on_worker_verification_failed(project, receipt.dag_revision, &mut active, &receipt.node_id,
+                "verification_failed".into(), receipt.evidence.clone(), usize::MAX, now)
+                .map_err(DispatchError::Invalid)?
+        };
+        let mut next = active.remove(&receipt.node_id).expect("verified node exists");
+        if let TaskNodeState::Succeeded { note, .. } = &mut next.state {
+            *note = Some(receipt.evidence.clone());
+        }
+        snapshot.nodes.extend(active);
+        snapshot.nodes.insert(receipt.node_id.clone(), next);
+        Ok(((), effects))
+    }, None).await?;
+    Ok(report.to_json())
+}

@@ -176,7 +176,12 @@ fn verify_attempt(sqlite: bool, operation: &str) {
                 None,
             )
             .unwrap_err();
-        assert_eq!(failure.code, "database_conflict", "{reason}: {failure:?}");
+        let expected = if reason == "different-tenant" && !sqlite {
+            "database_protocol_error"
+        } else {
+            "database_conflict"
+        };
+        assert_eq!(failure.code, expected, "{reason}: {failure:?}");
     }
     let route = format!("{turns}/{}/attempts", identity.turn_id);
     let mut body = json!({

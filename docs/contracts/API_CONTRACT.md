@@ -1270,6 +1270,9 @@ same committed event window while the Attempt is pending or running. Use
 the response's `next_cursor` to continue reading as new events commit.
 `GET /api/v4/tasks/{id}/stream` tails the same task while it runs. Reconnect
 with `cursor` set to the next sequence after the last received SSE event ID.
+For a successfully completed Attempt that still owns its Turn projection,
+the task detail and paged events also support `view=durable` after the API
+reopens. The terminal content and event cursor belong to that exact Attempt.
 
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident

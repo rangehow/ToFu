@@ -1,11 +1,17 @@
-//! Current native task reads use the owned Attempt and its committed Turn projection.
+//! Native task reads use the owned Attempt and its committed Turn projection.
 
 use super::{nonneg_i64, read_event_bounds, DurableSnapshot, TURN_PROJECTION_PUBLIC_FIELDS};
 use crate::routes::{NativeRoutes, RouteStorageError};
 use serde_json::{json, Map, Value};
 
+pub(super) enum View {
+    Current,
+    Durable,
+    CurrentOrDurable,
+}
+
 pub(super) enum Read {
-    Current(DurableSnapshot),
+    Snapshot(DurableSnapshot),
     Missing,
     Fallback,
 }
@@ -32,6 +38,7 @@ pub(super) async fn read(
     owner: i64,
     task_id: &str,
     attempt_id: &str,
+    view: View,
 ) -> Result<Read, RouteStorageError> {
     let attempt = routes
         .query(
@@ -48,9 +55,11 @@ pub(super) async fn read(
     if attempt["attemptId"] != attempt_id || attempt["taskId"] != task_id {
         return Err(invalid_projection());
     }
-    if !matches!(text(&attempt, "status")?, "pending" | "running") {
-        return Ok(Read::Fallback);
-    }
+    let completed = match (text(&attempt, "status")?, view) {
+        ("completed", View::Durable | View::CurrentOrDurable) => true,
+        ("pending" | "running", View::Current | View::CurrentOrDurable) => false,
+        _ => return Ok(Read::Fallback),
+    };
     let conversation = text(&attempt, "conversationId")?;
     let turn_id = text(&attempt, "turnId")?;
     let turn = routes
@@ -69,10 +78,14 @@ pub(super) async fn read(
     if turn["conversationId"] != conversation || turn["turnId"] != turn_id {
         return Err(invalid_projection());
     }
-    let status = text(&turn, "status")?;
-    if turn["currentAttemptId"] != attempt_id || !matches!(status, "pending" | "running") {
+    if turn["currentAttemptId"] != attempt_id {
         return Ok(Read::Fallback);
     }
+    let status = match (text(&turn, "status")?, completed) {
+        ("completed", true) => "done",
+        (status @ ("pending" | "running"), false) => status,
+        _ => return Ok(Read::Fallback),
+    };
     let projection = &turn["projection"];
     let metadata = TURN_PROJECTION_PUBLIC_FIELDS
         .into_iter()
@@ -83,7 +96,7 @@ pub(super) async fn read(
         })
         .collect();
     let (retained_count, base_cursor, next_cursor) = read_event_bounds(routes, task_id).await?;
-    Ok(Read::Current(DurableSnapshot {
+    Ok(Read::Snapshot(DurableSnapshot {
         task_id: task_id.into(),
         user_id: owner,
         status: status.into(),
@@ -94,7 +107,7 @@ pub(super) async fn read(
         metadata,
         created_at_ms: nonneg_i64(attempt.get("createdAt")),
         updated_at_ms: nonneg_i64(turn.get("updatedAt")),
-        completed_at_ms: 0,
+        completed_at_ms: nonneg_i64(attempt.get("settledAt")),
         retained_count,
         base_cursor,
         next_cursor,

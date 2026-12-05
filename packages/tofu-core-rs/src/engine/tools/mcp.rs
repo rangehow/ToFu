@@ -466,6 +466,29 @@ impl McpHostClient {
         self.request_on_process(&process, method, params, None, Some(deadline))
     }
 
+    pub(crate) fn disconnect_configured(
+        &self,
+        owner: u64,
+        name: &str,
+        budget: Duration,
+    ) -> Result<Value, McpCallError> {
+        if !self.has_native_network(owner) {
+            return Err(McpCallError::new("unavailable", "Owner MCP host is unavailable"));
+        }
+        let deadline = Instant::now() + budget;
+        let process = self.process.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let Some(process) = process else {
+            return Ok(json!({"disconnected":true}));
+        };
+        self.request_on_process(
+            &process,
+            "disconnect_saved_server",
+            json!({"owner_user_id":owner,"name":name}),
+            None,
+            Some(deadline),
+        )
+    }
+
     fn request_on_process(
         &self,
         proc: &LiveProcess,

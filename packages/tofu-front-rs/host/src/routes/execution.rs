@@ -225,6 +225,13 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
+    fn disconnect_configured_mcp(&self, _principal: &AuthContext, _server: &str) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+            "MCP runtime unavailable", "The resident MCP owner could not confirm disconnection.",
+        ))
+    }
+
     fn refresh_codex_token(&self, _owner: i64, _form: Vec<u8>) -> CodexRefreshFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }

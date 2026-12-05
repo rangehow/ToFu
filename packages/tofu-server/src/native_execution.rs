@@ -864,6 +864,25 @@ impl TaskExecutionPort for NativeExecution {
         Ok(json!({"servers":servers,"total_tools":total_tools,"execution":execution}))
     }
 
+    fn disconnect_configured_mcp(&self, principal: &AuthContext, server: &str) -> Result<Value, TaskExecutionFailure> {
+        let unavailable = || TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+            "MCP runtime unavailable", "The resident MCP owner could not confirm disconnection.",
+        );
+        let (endpoint, owner, tenant) = self.mcp_control(principal).ok_or_else(unavailable)?;
+        let result = CommandControlClient::call(
+            &endpoint, "mcp_disconnect_configured", "", owner,
+            json!({"tenantId":tenant,"server":server}), None,
+        ).map_err(|_| unavailable())?;
+        if result["disconnected"] != Value::Bool(true) {
+            return Err(unavailable());
+        }
+        Ok(json!({
+            "message": format!("Disconnected from \"{server}\""),
+            "execution": {"state":"disconnected"},
+        }))
+    }
+
     fn supports_durable_research_review(&self, owner: i64) -> bool {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)

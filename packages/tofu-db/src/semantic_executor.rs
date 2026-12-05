@@ -10501,8 +10501,14 @@ fn compile_worker_job(
                 "replay_cursor",
                 "observed_cancel_sequence",
             ];
+            let automation_clock = match payload.get("automation_clock") {
+                None => false,
+                Some(Value::Bool(true)) => true,
+                _ => return Err(SemanticExecutionError::InvalidPayload),
+            };
             if payload.len()
                 != fields.len() + usize::from(payload.contains_key("observed_wake_sequence"))
+                    + usize::from(automation_clock)
                 || fields.iter().any(|f| !payload.contains_key(*f))
             {
                 return Err(SemanticExecutionError::InvalidPayload);
@@ -10514,7 +10520,7 @@ fn compile_worker_job(
                 .filter(|v| {
                     *v >= now
                         && *v <= MAX_WORKER_JOB_CLOCK_MILLISECONDS
-                        && v.saturating_sub(now) <= MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS
+                        && (automation_clock || v.saturating_sub(now) <= MAX_WORKER_JOB_FUTURE_CLOCK_SKEW_MILLISECONDS)
                 })
                 .ok_or(SemanticExecutionError::InvalidPayload)?;
             (
@@ -10524,6 +10530,7 @@ fn compile_worker_job(
                     fencing_token: positive_identity(&payload, "fencing_token")?,
                     now_ms: now,
                     available_at_ms: available,
+                    automation_clock,
                     replay_cursor: payload
                         .get("replay_cursor")
                         .and_then(Value::as_u64)

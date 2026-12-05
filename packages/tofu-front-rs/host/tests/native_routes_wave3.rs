@@ -2905,7 +2905,7 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
     assert_eq!(pn_del.status, 200);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), hits_before);
 
-    // Small <2048-byte PDF stub triggers dynamic fallthrough on library GET.
+    // A small <2048-byte PDF stub is classified as a ghost natively.
     let _ = send_req(
         server.addr,
         "PUT",
@@ -2922,11 +2922,8 @@ async fn artifacts_and_paper_full_crud_and_fallthroughs() {
         b"",
     )
     .await;
-    assert_eq!(stub_get.status, 200);
-    assert_eq!(
-        stub_get.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(stub_get.status, 404);
+    assert_eq!(stub_get.headers.get("x-proxied-by"), None);
 }
 
 // ── Test 9: MyDay Full CRUD + Linked Goal Fallthrough

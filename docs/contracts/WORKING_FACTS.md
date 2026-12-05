@@ -65,6 +65,11 @@ SQL, another backend, or a module-global user. Lost write acknowledgments are
 accepted only after exact revision and commit-digest readback. Otherwise callers
 must query; there is no blind retry or exactly-once claim.
 
+The SQLite transport recomputes the existing aggregate key and verifies the
+consumer cursor prefix from the configured owner and named conversation. The
+SQLite authority checks conversation ownership in the same transaction as the
+record operation. Existing keys and durable documents remain readable.
+
 `GET/POST /api/v4/conversations/{conv_id}/working-facts` uses the normal `chat`
 authority. POST accepts a proposal or an explicit owner confirm/correct/retract
 with a note and aggregate revision. Stale revisions return 409, missing/foreign
@@ -126,6 +131,17 @@ Only current fact revisions are stored; this is not an append-only review
 history. Current external/network state, independent acceptance and whole-task
 verification remain outside this contract. Historical tool observations never
 certify that the external state remains unchanged.
+
+## Artifact sources
+
+The native working-facts route accepts an exact artifact version and a quote
+from the same owned conversation. It reads content only to admit a new quote
+and verifies the content digest against the artifact version. Unknown artifacts,
+artifacts from another conversation and changed versions cannot supply evidence.
+Later reads resolve each cited artifact's metadata once for the active graph.
+A replaced version makes dependent facts stale, and a removed artifact makes
+them unavailable. Corrections keep the source seals still referenced by other
+facts in the same document.
 
 ## Physical file sources
 

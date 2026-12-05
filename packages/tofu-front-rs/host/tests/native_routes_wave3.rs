@@ -1675,6 +1675,87 @@ async fn conversations_mutations_compactions_queue_and_wake_broker() {
 // ── Test 3: Working Facts Mutations/Consumers & Admin User Key Minting
 
 #[tokio::test]
+async fn working_facts_bind_exact_owned_artifact_quotes_and_revalidate_dependents() {
+    let store = Wave3MockStore::new();
+    store.conversations.lock().unwrap().insert(
+        (1, "artifact-facts".into()),
+        json!({"metadata":{"id":"artifact-facts"}}),
+    );
+    let artifact_id = "working-facts-artifact";
+    let content = "The original artifact contains an exact source quote.";
+    let version = sha256_hex(content.as_bytes());
+    let publish = |conversation: &str, content: &str| {
+        store.artifacts.lock().unwrap().insert(
+            artifact_id.to_owned(),
+            json!({
+                "id":artifact_id,"user_id":1,"conv_id":conversation,
+                "content":content,"content_sha256":sha256_hex(content.as_bytes()),
+            }),
+        );
+    };
+    publish("different-conversation", content);
+    let (server, _data_dir, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let endpoint = "/api/v4/conversations/artifact-facts/working-facts";
+    let auth = &[
+        ("Authorization", "Bearer tofu_live_owner1"),
+        ("Content-Type", "application/json"),
+    ];
+    let request = |quote: &str| {
+        serde_json::to_vec(&json!({
+            "action":"record","revision":0,"kind":"observation","text":quote,
+            "sources":[{"kind":"artifact","id":artifact_id,"version":version,"quote":quote}]
+        }))
+        .unwrap()
+    };
+    let quote = "exact source quote";
+    let out_of_scope = send_req(server.addr, "POST", endpoint, auth, &request(quote)).await;
+    assert_eq!(out_of_scope.status, 409);
+
+    publish("artifact-facts", content);
+    let forged = send_req(
+        server.addr,
+        "POST",
+        endpoint,
+        auth,
+        &request("forged quote"),
+    )
+    .await;
+    assert_eq!(forged.status, 400);
+    let accepted = send_req(server.addr, "POST", endpoint, auth, &request(quote)).await;
+    assert_eq!(accepted.status, 200);
+    let accepted = accepted.json();
+    let fact = &accepted["data"]["facts"][0];
+    assert_eq!(fact["status"], "observed");
+    assert_eq!(fact["text"], quote);
+    assert_eq!(fact["sourceStates"], json!(["observed"]));
+    let fact_id = fact["id"].as_str().unwrap();
+    let dependent = serde_json::to_vec(&json!({
+        "action":"record","revision":1,"kind":"observation","text":quote,
+        "sources":[{"kind":"fact","id":fact_id,"version":fact["revision"]}],
+    }))
+    .unwrap();
+    assert_eq!(
+        send_req(server.addr, "POST", endpoint, auth, &dependent)
+            .await
+            .status,
+        200
+    );
+
+    publish(
+        "artifact-facts",
+        "A new artifact version supersedes the quote.",
+    );
+    let current = send_req(server.addr, "GET", endpoint, auth, b"").await;
+    assert_eq!(current.status, 200);
+    let current = current.json();
+    let facts = current["data"]["facts"].as_array().unwrap();
+    assert_eq!(facts.len(), 2);
+    assert!(facts.iter().all(|fact| fact["status"] == "stale"));
+    let artifact_fact = facts.iter().find(|fact| fact["id"] == fact_id).unwrap();
+    assert_eq!(artifact_fact["reasons"], json!(["source_version_changed"]));
+}
+
+#[tokio::test]
 async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     let store = Wave3MockStore::new();
     store.conversations.lock().unwrap().insert(
@@ -1855,7 +1936,7 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     );
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // External file source in working-facts falls through to Python.
+    // A raw path supplies no file witness.
     let ext = send_req(
         server.addr,
         "POST",
@@ -1878,11 +1959,8 @@ async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
         .as_slice(),
     )
     .await;
-    assert_eq!(ext.status, 200);
-    assert_eq!(
-        ext.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
-    );
+    assert_eq!(ext.status, 409);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 4: Channels Reads & Thread Configuration Writes

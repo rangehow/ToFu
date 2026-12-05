@@ -141,6 +141,30 @@ fn guard_dispatch_namespace(payload: &Payload) -> OpResult<()> {
     Ok(())
 }
 
+pub(crate) fn authorize_working_facts(
+    session: &Session<'_>,
+    operation: &str,
+    payload: &Payload,
+) -> OpResult<()> {
+    use tofu_contracts::working_facts_records;
+    if !working_facts_records::owns(payload) {
+        return Ok(());
+    }
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let Some((_, conversation)) = working_facts_records::sqlite_scope(
+        owner as u64, operation, payload, |bytes| format!("{:x}", Sha256::digest(bytes)),
+    ) else {
+        return fail("database_forbidden", "Working facts record escaped its owner or conversation");
+    };
+    if session.fetch_one(
+        "SELECT 1 FROM storage_conversations WHERE id = ? AND user_id = ?",
+        &params![conversation, owner],
+    )?.is_none() {
+        return fail("database_not_found", "Working facts conversation is unavailable");
+    }
+    Ok(())
+}
+
 pub fn record_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     use crate::ops::workflows::text_role;
     if eq_str(map_get(payload, "namespace"), "task_results") {

@@ -511,19 +511,25 @@ fn conflict_inputs(
     env: &HashMap<String, String>,
 ) -> ProjectResult<Option<ConflictInputs>> {
     let path = string(step, "path")?;
-    let Some(mode @ ("100644" | "100755")) = step["old"]["mode"].as_str() else {
+    let Some(mode @ ("100644" | "100755")) = step["new"]["mode"].as_str() else {
         return Ok(None);
     };
-    if Some(mode) != step["new"]["mode"].as_str() || step["current"]["kind"] != "file" {
+    if step["current"]["kind"] != "file" {
         return Ok(None);
     }
-    let base = cl_smudged_rust(
-        Path::new(top),
-        path,
-        mode,
-        string(&step["old"], "oid")?,
-        env,
-    )?;
+    let base = match step["old"]["mode"].as_str() {
+        Some(old_mode) if old_mode == mode => cl_smudged_rust(
+            Path::new(top),
+            path,
+            mode,
+            string(&step["old"], "oid")?,
+            env,
+        )?,
+        None if step["old"].is_null() && step["current"]["executable"] == (mode == "100755") => {
+            Vec::new()
+        }
+        _ => return Ok(None),
+    };
     let landed = cl_smudged_rust(
         Path::new(top),
         path,
@@ -757,10 +763,16 @@ fn publish(
         for row in refusals {
             let path = row[0].as_str().unwrap_or_default();
             let step = steps.iter().find(|step| step["path"] == path);
-            if let (Some(step), Some(LOCAL_TEXT_OVERLAP)) = (step, row[1].as_str()) {
-                if let Some(input) = conflict_inputs(&top, step, env)? {
-                    inputs.push(input);
-                    continue;
+            if let Some(step) = step {
+                let reason = row[1].as_str();
+                let text_overlap = reason == Some(LOCAL_TEXT_OVERLAP);
+                let add_collision = step["old"].is_null()
+                    && reason == Some(crate::landing_ops_core::LOCAL_ADDITION_COLLISION);
+                if text_overlap || add_collision {
+                    if let Some(input) = conflict_inputs(&top, step, env)? {
+                        inputs.push(input);
+                        continue;
+                    }
                 }
             }
             blocked.push(format!(
@@ -1237,6 +1249,45 @@ mod tests {
         );
         assert_eq!(git(top, &["diff", "--cached", "--name-only"]), "");
         assert_eq!(fs::read_to_string(top.join("two.txt")).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn reviewed_text_addition_preserves_an_untracked_edit_without_staging_it() {
+        let checkout = fixture();
+        let bundle_parent = TempDirGuard::new("tofu-resolution-test-").unwrap();
+        let bundle = bundle_parent.path().join("review");
+        let top = checkout.path();
+        let env = std::env::vars().collect();
+        git(top, &["switch", "topic"]);
+        fs::write(top.join("added.txt"), "committed version\n").unwrap();
+        git(top, &["add", "added.txt"]);
+        git(top, &["commit", "-m", "add text file"]);
+        git(top, &["switch", "main"]);
+        fs::write(top.join("added.txt"), "initial local text\n").unwrap();
+
+        assert_eq!(land(top, "topic", &env).unwrap()["status"], "refused");
+        let prepared = prepare_resolution(top, "topic", &bundle, &env).unwrap();
+        assert_eq!(prepared["status"], "prepared", "{prepared}");
+        assert_eq!(fs::read(bundle.join("base/added.txt")).unwrap(), b"");
+        assert_eq!(
+            fs::read(bundle.join("checkout/added.txt")).unwrap(),
+            b"initial local text\n"
+        );
+        fs::write(bundle.join("resolved/added.txt"), "reviewed local text\n").unwrap();
+
+        let head = git(top, &["rev-parse", "HEAD"]);
+        fs::write(top.join("added.txt"), "concurrent local text\n").unwrap();
+        assert_eq!(land_resolved(top, "topic", &bundle, &env).unwrap()["status"], "refused");
+        assert_eq!(git(top, &["rev-parse", "HEAD"]), head);
+        assert_eq!(fs::read(top.join("added.txt")).unwrap(), b"concurrent local text\n");
+
+        fs::write(top.join("added.txt"), "initial local text\n").unwrap();
+        let receipt = land_resolved(top, "topic", &bundle, &env).unwrap();
+        assert_eq!(receipt["status"], "landed", "{receipt}");
+        assert_eq!(git(top, &["show", "HEAD:added.txt"]), "committed version");
+        assert_eq!(git(top, &["diff", "--cached", "--name-only"]), "");
+        assert_eq!(git(top, &["diff", "--name-only"]), "added.txt");
+        assert_eq!(fs::read(top.join("added.txt")).unwrap(), b"reviewed local text\n");
     }
 
     #[test]

@@ -78,12 +78,40 @@ fn columns() -> String {
 }
 
 fn timer_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::timer_management::{
+        matches_timer_creator_evidence, permits_timer_creator_evidence, CREATOR_EVIDENCE_NAMESPACE,
+    };
+    let timer = timer_id(payload)?;
+    let owner = timer_owner(payload)?;
     let sql = format!("SELECT {} FROM storage_timers WHERE id = ? AND user_id = ?", columns());
-    let row = session.fetch_one(&sql, &params![timer_id(payload)?, timer_owner(payload)?])?;
-    match row {
-        None => Ok(Value::Null),
-        Some(row) => timer_document(&row),
+    let Some(row) = session.fetch_one(&sql, &params![&timer, owner])? else {
+        return Ok(Value::Null);
+    };
+    let mut document = timer_document(&row)?;
+    if payload.get("creator_evidence") == Some(&Value::Bool(true)) && document["status"] == "active" {
+        let conversation = document["conv_id"].as_str().unwrap_or("");
+        let settings = session.fetch_one(
+            "SELECT settings_json FROM storage_conversations WHERE id=? AND user_id=?",
+            &params![conversation, owner],
+        )?;
+        if let Some(settings) = settings {
+            let settings = crate::codec::load(settings.get("settings_json"))?;
+            if permits_timer_creator_evidence(conversation, &settings) {
+                let read = json!({
+                    "namespace":CREATOR_EVIDENCE_NAMESPACE,"key":format!("{owner}:{timer}"),
+                });
+                let record = super::core::records::record_get_owned(session, read.as_object().unwrap())?;
+                if !record.is_null() {
+                    let evidence = &record["value"];
+                    if !matches_timer_creator_evidence(document.as_object().unwrap(), evidence) {
+                        return fail("database_integrity", "Timer creator evidence identity mismatch");
+                    }
+                    document["creator_evidence"] = evidence.clone();
+                }
+            }
+        }
     }
+    Ok(document)
 }
 
 pub(crate) fn cancelled_evaluation_frontier(
@@ -231,7 +259,8 @@ fn timer_create(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 fn timer_create_literal(session: &Session<'_>, payload: &Payload, creation: &Value) -> OpResult<Value> {
     use tofu_contracts::timer_management::{
-        permits_literal_conversation, permits_literal_creation, LiteralTimerCreation,
+        permits_literal_conversation, permits_literal_creation, permits_timer_creator_evidence,
+        LiteralTimerCreation, CREATOR_EVIDENCE_NAMESPACE,
     };
     if payload.keys().any(|key| !matches!(key.as_str(), "user_id" | "literal_creation")) {
         return fail("database_protocol_error", "Conflicting literal timer creation fields");
@@ -259,7 +288,17 @@ fn timer_create_literal(session: &Session<'_>, payload: &Payload, creation: &Val
     }
     let now = tofu_contracts::utc::format_utc_iso8601(super::core::records::now_ms() / 1000);
     let fields = request.storage_fields(owner as u64, &now);
-    timer_create(session, fields.as_object().unwrap())
+    let receipt = timer_create(session, fields.as_object().unwrap())?;
+    if permits_timer_creator_evidence(&request.conversation_id, &settings) {
+        if let Some(evidence) = request.creator_evidence(owner as u64, None, &config) {
+            let record = json!({
+                "namespace":CREATOR_EVIDENCE_NAMESPACE,"key":format!("{owner}:{}", request.timer_id),
+                "expected_version":0,"value":evidence,
+            });
+            super::core::records::record_put_owned(session, record.as_object().unwrap())?;
+        }
+    }
+    Ok(receipt)
 }
 
 fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

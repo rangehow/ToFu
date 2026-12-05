@@ -8,6 +8,17 @@ use http::{Method, Response};
 use serde_json::{json, Map, Value};
 use tofu_storage_client::contract::{trading_storage_manifest, TRADING_MANIFEST_GET};
 
+pub(super) enum ReadError {
+    Storage(RouteStorageError),
+    InvalidReceipt,
+}
+
+impl From<RouteStorageError> for ReadError {
+    fn from(error: RouteStorageError) -> Self {
+        Self::Storage(error)
+    }
+}
+
 pub(super) const PLUGIN_INCOMPATIBLE: &str = "plugin_storage_incompatible";
 
 pub(super) async fn manifest_is_missing(

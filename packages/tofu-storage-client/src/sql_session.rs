@@ -107,6 +107,7 @@ impl SessionConnector for SqlConnector {
             coordinator_report_publication: false,
             coordinator_board_write: false,
             coordinator_deadline_delivery: false,
+            coordinator_deadline_recovery: false,
             coordinator_live_guidance: false,
             managed_live_guidance: false,
             managed_late_guidance: false,
@@ -190,6 +191,8 @@ impl SessionConnector for SqlConnector {
             && health[coordinator_board::CAPABILITY] == 1;
         session.coordinator_deadline_delivery = self.backend == "sqlite" && session.worker_owner_scope
             && health[coordinator_deadline::CAPABILITY] == 1;
+        session.coordinator_deadline_recovery = self.backend == "sqlite" && session.worker_owner_scope
+            && health[coordinator_deadline::RECOVERY_CAPABILITY] == 1;
         session.coordinator_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
             && health[SQLITE_COORDINATOR_CAPABILITY] == 1;
         session.managed_live_guidance = self.backend == "sqlite" && session.worker_owner_scope
@@ -289,6 +292,7 @@ struct SqlSession {
     coordinator_report_publication: bool,
     coordinator_board_write: bool,
     coordinator_deadline_delivery: bool,
+    coordinator_deadline_recovery: bool,
     coordinator_live_guidance: bool,
     managed_live_guidance: bool,
     managed_late_guidance: bool,
@@ -1441,6 +1445,13 @@ impl SessionTransport for SqlSession {
         }
         let board_write = payload.contains_key(coordinator_board::WRITE);
         let deadline_delivery = payload.contains_key(coordinator_deadline::DELIVERY);
+        let deadline_recovery = payload.contains_key(coordinator_deadline::RECOVERY);
+        if deadline_recovery && (operation != "record.put" || !self.coordinator_deadline_recovery
+            || !coordinator_deadline::Recovery::from_payload(payload)
+                .is_some_and(|request| request.user_id == self.owner))
+        {
+            return Ok(refusal("database_forbidden", "Deadline recovery requires its owner execution scope"));
+        }
         if deadline_delivery && (operation != "record.put" || !self.coordinator_deadline_delivery
             || !coordinator_deadline::Delivery::from_payload(payload)
                 .is_some_and(|delivery| delivery.user_id == self.owner))
@@ -1942,7 +1953,7 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_command || board_write || deadline_delivery || report_read_update || report_link_create || live_guidance.is_some() {
+            || account_command || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
@@ -2117,7 +2128,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !deadline_recovery && !report_read_update && !report_link_create)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {

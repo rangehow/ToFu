@@ -1533,6 +1533,13 @@ the existing transport budget port observes every physical attempt, including
 retries and abandoned unsent plans. Pricing uses its sealed logical model and
 provider identity. Complete counters, valid cache fields and a verified provider
 outcome are required; default estimated prices cannot fund an invoice.
+For native paid OpenAI Chat streams, the raw usage object must accompany an
+explicit matching finish reason and the provider's `[DONE]` marker. Conflicting
+usage, a provider error, or data after that marker leave usage unresolved.
+Resident stream reports expose the same evidence for a single physical call.
+SQLite client-tool Agent sessions still require an explicitly zero-price
+route. Their resident execution needs a wallet admission and settlement for
+each physical model request before paid routes can be admitted.
 Price conversion, component sums, margin and reserve estimates reject invalid
 values or charges outside the signed microcredit range before writing a hold
 or invoice.

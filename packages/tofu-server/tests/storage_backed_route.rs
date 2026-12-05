@@ -22,6 +22,7 @@ use tofu_db::semantic::{admit_request, AuthenticatedScope};
 use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct PausedStorageCommand {
     operation: &'static str,
@@ -444,11 +445,20 @@ fn request_with_body_bytes(
     token: Option<&str>,
     body: &str,
 ) -> Vec<u8> {
+    request_with_body_bytes_timeout(address, method, path, token, body, HTTP_RESPONSE_TIMEOUT)
+}
+
+fn request_with_body_bytes_timeout(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: &str,
+    response_timeout: Duration,
+) -> Vec<u8> {
     let mut stream =
         TcpStream::connect_timeout(&address, Duration::from_secs(5)).expect("connect server");
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    stream.set_read_timeout(Some(response_timeout)).unwrap();
     let authorization = token
         .map(|token| format!("Authorization: Bearer {token}\r\n"))
         .unwrap_or_default();

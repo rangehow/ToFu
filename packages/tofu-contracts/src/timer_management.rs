@@ -4,6 +4,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub const EVALUATION_JOB_KIND: &str = "timer-poll";
+pub const EVALUATION_JOB_PREFIX: &str = "timer-poll:";
 
 /// The live Worker must own this exact timer and committed poll frontier.
 #[derive(Clone, Debug, Deserialize)]
@@ -22,7 +23,7 @@ pub struct EvaluationClaim {
 
 impl EvaluationAdmission {
     pub fn valid(&self) -> bool {
-        self.poll_count >= 0
+        (0..i64::MAX).contains(&self.poll_count)
             && !self.worker_claim.worker_id.is_empty()
             && self.worker_claim.worker_id.chars().count() <= 256
             && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
@@ -30,7 +31,16 @@ impl EvaluationAdmission {
 }
 
 pub fn evaluation_job_id(owner: u64, timer: &str, committed_polls: i64) -> String {
-    format!("timer-poll:{owner}:{committed_polls}:{timer}")
+    format!("{EVALUATION_JOB_PREFIX}{owner}:{committed_polls}:{timer}")
+}
+
+/// Legacy poll IDs include the timer ID when it fits. The ledger already
+/// keys its deduplication by timer, so long IDs can use only the ordinal.
+pub fn evaluation_poll_id(timer: &str, committed_polls: i64) -> Option<String> {
+    let next_poll = committed_polls.checked_add(1)?;
+    let suffix = format!("p{next_poll}");
+    let full = format!("{timer}.{suffix}");
+    Some(if full.chars().count() <= 80 { full } else { suffix })
 }
 
 /// A ready verdict retains its existing obligation even at the limit.

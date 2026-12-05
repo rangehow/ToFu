@@ -485,9 +485,19 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Pa
         assert_eq!(body, expected);
 
         let export = format!("/api/artifacts/{artifact}/export");
+        // Both GET and HEAD render the PDF before sending response headers.
+        let export_request = |method: &str, path: &str| {
+            request_with_body_bytes_timeout(
+                address,
+                method,
+                path,
+                token,
+                "",
+                tofu_browser::pdf_print::PRINT_TIMEOUT + HTTP_RESPONSE_TIMEOUT,
+            )
+        };
         if browser.is_some() {
-            let response =
-                request_with_body_bytes(address, "GET", &format!("{export}?format=pdf"), token, "");
+            let response = export_request("GET", &format!("{export}?format=pdf"));
             let header_end = response
                 .windows(4)
                 .position(|bytes| bytes == b"\r\n\r\n")
@@ -523,7 +533,8 @@ fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Pa
         }
         let unsupported = json_response(&read(&format!("{export}?format=json")), 400);
         assert_eq!(unsupported["error"], "unsupported export format: json");
-        let head = request_with_token(address, "HEAD", &export, token);
+        let head = export_request("HEAD", &export);
+        let head = String::from_utf8_lossy(&head);
         let (headers, body) = head.split_once("\r\n\r\n").unwrap();
         let expected_status = if browser.is_some() { "200" } else { "503" };
         assert!(

@@ -607,6 +607,7 @@ pub enum Request {
     PollCommit {
         timer_id: String,
         poll: Map<String, Value>,
+        evaluation: Option<tofu_contracts::timer_management::EvaluationAdmission>,
         updated_at_ms: u64,
     },
     Progress {
@@ -696,9 +697,18 @@ impl Request {
             Self::PollCommit {
                 timer_id,
                 poll,
+                evaluation,
                 updated_at_ms,
-            } if valid_poll_document(poll, true) && *updated_at_ms > 0 => {
+            } if valid_poll_document(poll, true)
+                && *updated_at_ms > 0
+                && evaluation.as_ref().is_none_or(|admission| {
+                    admission.valid() && tofu_contracts::timer_management::evaluation_poll_id(
+                        timer_id, admission.poll_count,
+                    ).as_deref() == poll["poll_id"].as_str()
+                }) =>
+            {
                 timer_id.len() + serde_json::to_vec(poll).map_or(0, |raw| raw.len())
+                    + evaluation.as_ref().map_or(0, |value| value.worker_claim.worker_id.len())
             }
             Self::Progress {
                 timer_id,
@@ -1017,8 +1027,24 @@ pub(crate) fn execute(
         Request::PollCommit {
             timer_id,
             poll,
+            evaluation,
             updated_at_ms,
         } => {
+            let timer = read_document(database, tx, timer_id)?
+                .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "timer not found"))?;
+            if let Some(admission) = evaluation {
+                if tofu_contracts::timer_management::evaluation_refusal(
+                    &Value::Object(timer), admission.poll_count,
+                ).is_some() {
+                    return Err(conflict("Timer evaluation frontier changed"));
+                }
+            } else if timer["status"] == "active" {
+                if let Some(count) = timer["poll_count"].as_i64() {
+                    if crate::worker_job::timer_evaluation_admitted(database, tx, timer_id, count)? {
+                        return Err(conflict("The admitted timer evaluation requires its Worker claim"));
+                    }
+                }
+            }
             let response = match append_poll(database, tx, timer_id, poll, true)? {
                 PollAppend::Inserted(id) => {
                     let advanced = update_progress(
@@ -1041,6 +1067,15 @@ pub(crate) fn execute(
                     json!({"inserted":false,"id":null,"advanced":false,"status":status})
                 }
             };
+            if let Some(admission) = evaluation {
+                if response["advanced"] != true {
+                    return Err(conflict("Timer evaluation did not publish a new poll"));
+                }
+                crate::worker_job::settle_timer_evaluation(
+                    database, tx, timer_id, admission, text_field(poll, "poll_id")?,
+                    *updated_at_ms,
+                )?;
+            }
             Ok(Some(serde_json::to_vec(&response).unwrap()))
         }
         Request::Progress {

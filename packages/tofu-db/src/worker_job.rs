@@ -1197,18 +1197,18 @@ pub(crate) fn require_conversation_publication_claim(
     Ok(())
 }
 
-pub(crate) fn admit_timer_evaluation(
+fn timer_evaluation_job(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     timer: &str,
     admission: &tofu_contracts::timer_management::EvaluationAdmission,
-) -> io::Result<bool> {
+) -> io::Result<Job> {
     use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
 
     let refused = || crate::semantic_executor::conflict_fence("Worker claim cannot evaluate this timer");
     let owner = transaction.owner_user_id();
     let id = evaluation_job_id(owner, timer, admission.poll_count);
-    let mut job = read_job(database, transaction, &id)?.ok_or_else(refused)?;
+    let job = read_job(database, transaction, &id)?.ok_or_else(refused)?;
     if job.user_id != owner
         || job.task_kind != EVALUATION_JOB_KIND
         || job.payload["timerId"] != timer
@@ -1224,13 +1224,65 @@ pub(crate) fn admit_timer_evaluation(
     {
         return Err(refused());
     }
-    // The one-stage poll worker records that its physical evaluation may have started.
+    Ok(job)
+}
+
+pub(crate) fn admit_timer_evaluation(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+) -> io::Result<bool> {
+    let mut job = timer_evaluation_job(database, transaction, timer, admission)?;
     if job.replay_cursor != 0 {
         return Ok(false);
     }
-    job.replay_cursor = 1;
+    job.replay_cursor = admission.worker_claim.fencing_token;
     put_job(database, transaction, &job)?;
     Ok(true)
+}
+
+pub(crate) fn settle_timer_evaluation(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    result_ref: &str,
+    now_ms: u64,
+) -> io::Result<()> {
+    let job = timer_evaluation_job(database, transaction, timer, admission)?;
+    let claim = &admission.worker_claim;
+    if job.replay_cursor != claim.fencing_token {
+        return Err(crate::semantic_executor::conflict_fence("Worker did not admit this timer evaluation"));
+    }
+    let response = complete_job(database, transaction, CompleteRequest {
+        task_id: &job.task_id,
+        worker_id: &claim.worker_id,
+        fence: claim.fencing_token,
+        now_ms,
+        terminal_status: "succeeded",
+        result_ref,
+        replay_cursor: job.replay_cursor,
+        error: json!({}),
+    })?;
+    if serde_json::from_slice::<Value>(&response)?["ok"] != true {
+        return Err(crate::semantic_executor::conflict_fence("Timer evaluation Worker lost its fence"));
+    }
+    Ok(())
+}
+
+pub(crate) fn timer_evaluation_admitted(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    timer: &str,
+    count: i64,
+) -> io::Result<bool> {
+    use tofu_contracts::timer_management::{evaluation_job_id, EVALUATION_JOB_KIND};
+    let owner = transaction.owner_user_id();
+    let id = evaluation_job_id(owner, timer, count);
+    Ok(read_job(database, transaction, &id)?.is_some_and(|job| {
+        job.user_id == owner && job.task_kind == EVALUATION_JOB_KIND && job.replay_cursor != 0
+    }))
 }
 
 pub(crate) fn require_research_harvest_claim(
@@ -1360,6 +1412,11 @@ pub(crate) fn heartbeat(
     ) {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     }
+    if job.task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && request.replay_cursor > job.replay_cursor
+    {
+        return Err(invalid_input("Timer evaluation cursor requires timer admission"));
+    }
     database.entity_delete(transaction, lease_key(transaction, &job)?)?;
     let deadline = authority_now
         .checked_add(request.lease_ms)
@@ -1392,6 +1449,11 @@ pub(crate) fn defer(
     let Some(mut job) = read_job(database, transaction, request.task_id)? else {
         return Ok(br#"{"ok":false,"error":"stale_fence"}"#.to_vec());
     };
+    if job.task_kind == tofu_contracts::timer_management::EVALUATION_JOB_KIND
+        && request.replay_cursor > job.replay_cursor
+    {
+        return Err(invalid_input("Timer evaluation cursor requires timer admission"));
+    }
     if request.observed_cancel_sequence > job.cancel_sequence {
         return Err(invalid_input(
             "worker cannot acknowledge a future cancellation",
@@ -1650,6 +1712,9 @@ pub(crate) fn complete(
 ) -> io::Result<Vec<u8>> {
     if request.task_id.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX) {
         return Err(invalid_input("orchestration role chain jobs finish with graph settlement"));
+    }
+    if request.task_id.starts_with(tofu_contracts::timer_management::EVALUATION_JOB_PREFIX) {
+        return Err(invalid_input("Timer evaluation jobs finish with their poll ledger"));
     }
     complete_job(database, transaction, request)
 }

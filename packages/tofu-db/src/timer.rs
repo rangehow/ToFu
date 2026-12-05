@@ -552,6 +552,7 @@ fn update_progress(
         update.updated_at_ms,
         None,
     )?;
+    tx.note_worker_queue_change();
     Ok(true)
 }
 
@@ -955,6 +956,7 @@ pub(crate) fn execute(
             database.entity_put(tx, id_claim_key(tx, timer_id)?, identity_value(document)?)?;
             write_count(database, tx, TIMER_TOTAL_COUNT_NAMESPACE, next_total)?;
             write_count(database, tx, TIMER_ACTIVE_COUNT_NAMESPACE, next_active)?;
+            tx.note_worker_queue_change();
             Ok(Some(
                 serde_json::to_vec(&json!({"applied":true,"timer":document}))
                     .map_err(|_| invalid_data("timer create response cannot be encoded"))?,
@@ -984,7 +986,7 @@ pub(crate) fn execute(
         }
         Request::LiteralCheck { timer_id, request, updated_at_ms } => {
             use tofu_contracts::timer_management::{
-                evaluation_poll_id, evaluation_refusal, literal_condition, literal_result,
+                evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result,
             };
             let response = |outcome: &str| {
                 Ok(Some(serde_json::to_vec(&json!({"outcome":outcome})).unwrap()))
@@ -994,17 +996,27 @@ pub(crate) fn execute(
             };
             let timer = Value::Object(timer);
             if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
-                return response(outcome);
+                return Ok(Some(serde_json::to_vec(&json!({
+                    "outcome":outcome,"poll_count":timer["poll_count"],
+                })).unwrap()));
             }
             let Some(ready) = literal_condition(&timer) else {
                 return response("unsupported");
             };
+            if request.due && literal_due_at(&timer).is_none_or(|due| due > *updated_at_ms) {
+                return response("not_due");
+            }
             let evaluation = crate::worker_job::start_literal_timer_check(
                 database, tx, timer_id, request, *updated_at_ms,
             )?;
             let (decision, reason) = literal_result(ready);
+            let poll_time = if request.due {
+                tofu_contracts::utc::format_timestamp_millis(*updated_at_ms)
+            } else {
+                request.now.clone()
+            };
             let payload = json!({
-                "poll_time":request.now, "poll_id":evaluation_poll_id(timer_id, request.poll_count),
+                "poll_time":poll_time, "poll_id":evaluation_poll_id(timer_id, request.poll_count),
                 "decision":decision, "reason":reason, "tier":"code", "predicate_matched":i64::from(ready),
             });
             let poll = crate::semantic_executor::timer_poll_document(payload.as_object().unwrap())
@@ -1013,12 +1025,14 @@ pub(crate) fn execute(
                 timer_id: timer_id.clone(), poll, evaluation: Some(evaluation),
                 updated_at_ms: *updated_at_ms,
             })?;
-            Ok(Some(serde_json::to_vec(&json!({"outcome":decision,"reason":reason})).unwrap()))
+            Ok(Some(serde_json::to_vec(&json!({
+                "outcome":decision,"reason":reason,"poll_count":request.poll_count + 1,
+            })).unwrap()))
         }
         Request::List { limit } => {
             let (start, end) = namespace_range(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE)?;
             let rows = database.entity_scan(tx, &start, &end, *limit)?;
-            encode_documents(database, tx, rows.into_iter(), None, false, None)
+            encode_documents(database, tx, rows.into_iter(), None, false, false)
         }
         Request::ListActivePage { limit, before } => {
             let (start, end) = EntityKey::prefix_range(
@@ -1030,8 +1044,7 @@ pub(crate) fn execute(
             };
             let rows = database.entity_scan(tx, &start, &end, *limit)?;
             encode_documents(
-                database, tx, rows.into_iter(), Some("active"), false,
-                Some(&["id", "created_at", "last_poll_decision"]),
+                database, tx, rows.into_iter(), Some("active"), false, true,
             )
         }
         Request::History => Ok(Some(
@@ -1045,7 +1058,7 @@ pub(crate) fn execute(
             let (start, end) =
                 global_namespace_range(tx, TIMER_GLOBAL_ACTIVE_CREATED_INDEX_NAMESPACE)?;
             let rows = scan_rows_paged(database, tx, start, &end, *limit)?;
-            encode_documents(database, tx, rows.into_iter(), Some("active"), true, None)
+            encode_documents(database, tx, rows.into_iter(), Some("active"), true, false)
         }
         Request::Cancel {
             timer_id,
@@ -1065,6 +1078,7 @@ pub(crate) fn execute(
             put_document(database, tx, timer_id, &document, *updated_at_ms, None)?;
             write_indexes(database, tx, &document)?;
             adjust_active_count(database, tx, true, false)?;
+            tx.note_worker_queue_change();
             Ok(Some(br#"{"changed":true}"#.to_vec()))
         }
         Request::Update {
@@ -1244,7 +1258,7 @@ fn encode_documents<I>(
     rows: I,
     required_status: Option<&str>,
     allow_cross_owner: bool,
-    fields: Option<&[&str]>,
+    recovery: bool,
 ) -> io::Result<Option<Vec<u8>>>
 where
     I: Iterator<Item = (EntityKey, Vec<u8>)>,
@@ -1264,15 +1278,17 @@ where
             .get("id")
             .and_then(Value::as_str)
             .ok_or_else(|| invalid_data("timer index ID is malformed"))?;
-        let mut document = read_document_for_owner(database, tx, timer_id, owner)?
+        let document = read_document_for_owner(database, tx, timer_id, owner)?
             .ok_or_else(|| invalid_data("timer index target is missing"))?;
         if required_status.is_some_and(|status| document["status"] != status) {
             return Err(invalid_data("timer status index target differs"));
         }
-        if let Some(fields) = fields {
-            document.retain(|key, _| fields.contains(&key.as_str()));
+        let document = Value::Object(document);
+        if recovery {
+            documents.push(tofu_contracts::timer_management::recovery_projection(&document));
+        } else {
+            documents.push(document);
         }
-        documents.push(Value::Object(document));
     }
     encode_response(&documents, "timer list exceeds 8 MiB")
 }

@@ -34,7 +34,7 @@ fn exercise_checks(
         }),
         "literal-conversation",
     );
-    let now = "2026-12-04T09:00:00";
+    let now = "2099-12-04T09:00:00Z";
     for (id, code, regex) in [
         ("literal-ready", "true", ""),
         ("literal-wait", "false", ""),

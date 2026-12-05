@@ -1323,6 +1323,7 @@ impl StorageV2Client {
             cursor,
             deadline_unix_ms,
             cancellation,
+            false,
         )
     }
 
@@ -1338,7 +1339,26 @@ impl StorageV2Client {
             cursor,
             deadline_unix_ms,
             cancellation,
+            false,
         )
+    }
+
+    /// Wake the owned timer scan on a committed mutation. Only the cursor
+    /// crosses this port; worker cancellation identifiers stay internal.
+    pub fn timer_schedule_watch(
+        &self,
+        cursor: Value,
+        deadline_unix_ms: u64,
+        cancellation: &Cancellation,
+    ) -> StorageResult<Value> {
+        self.commit_watch(
+            &contract().worker_watch_operation, cursor, deadline_unix_ms,
+            Some(cancellation), self.backend != StorageBackend::TofuDb,
+        ).and_then(|reply| {
+            reply["cursor"].as_object().cloned().map(Value::Object).ok_or_else(|| {
+                StorageError::new("database_protocol_error", "Timer watch returned no cursor")
+            })
+        })
     }
 
     fn commit_watch(
@@ -1347,6 +1367,7 @@ impl StorageV2Client {
         cursor: Value,
         deadline_unix_ms: u64,
         cancellation: Option<&Cancellation>,
+        sidecar_timer_schedule: bool,
     ) -> StorageResult<Value> {
         let remaining = deadline_unix_ms as f64 / 1000.0 - now_seconds();
         if remaining <= 0.0 {
@@ -1357,6 +1378,9 @@ impl StorageV2Client {
         }
         let mut body = Map::new();
         body.insert("cursor".to_owned(), cursor);
+        if sidecar_timer_schedule {
+            body.insert("timer_schedule".to_owned(), Value::Bool(true));
+        }
         self.request_once(
             operation,
             &body,

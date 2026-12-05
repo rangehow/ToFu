@@ -18,14 +18,23 @@ pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
 
 /// The coordination record envelope owns its revision. Early projected
 /// bindings carry the same revision and may explicitly mark unavailability.
+pub fn coordination_binding_epoch(binding: &Value, version: u64) -> Option<u64> {
+    if version == 0 || !binding.is_object() {
+        return None;
+    }
+    match binding.get("revision") {
+        Some(revision) => revision.as_u64().filter(|revision| *revision > 0),
+        None => Some(version),
+    }
+}
+
 pub fn coordination_binding_matches(
     binding: &Value, version: u64, owner: u64, project: &str, coordinator: &str, expected: &Value,
 ) -> bool {
-    version > 0 && expected == version
+    coordination_binding_epoch(binding, version).is_some_and(|epoch| expected == epoch)
         && binding.get("user_id").is_none_or(|user| user == owner)
         && binding["projectPath"] == project
         && binding["conversationId"] == coordinator
-        && binding.get("revision").is_none_or(|revision| revision == version)
         && binding.get("availability").is_none_or(|availability| availability == "available")
 }
 
@@ -502,6 +511,27 @@ fn row_in_scope(row: &Value, id: &str, scope: &DependencyScope<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn imported_binding_preserves_its_explicit_authorization_epoch() {
+        let binding = json!({
+            "user_id":11,"projectPath":"/project","conversationId":"lead",
+            "availability":"available","revision":8,
+        });
+        let matches = |binding: &Value, epoch| {
+            super::coordination_binding_matches(binding, 1, 11, "/project", "lead", &json!(epoch))
+        };
+        assert!(matches(&binding, 8));
+        assert!(!matches(&binding, 1));
+        let mut malformed = binding.clone();
+        malformed["revision"] = Value::Null;
+        assert!(!matches(&malformed, 1));
+        let mut legacy = binding;
+        legacy.as_object_mut().unwrap().remove("revision");
+        assert!(matches(&legacy, 1));
+        legacy["user_id"] = json!(12);
+        assert!(!matches(&legacy, 1));
+    }
+
     #[test]
     fn consultation_accepts_only_an_explicit_empty_scope_or_legacy_null() {
         assert!(tool_free_consultation_profile(&Value::Null));

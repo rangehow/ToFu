@@ -1727,10 +1727,11 @@ impl ResidentService {
         let mut deadline = Deadline::after(timeout);
         let native_storage =
             self.kind == Kind::Storage && record.str_of("implementation") == "rust";
+        let live_execution = !native_storage && self.host_matches(&record);
         if native_storage {
             retired =
                 self.stop_native_storage(&record, timeout, &mut deadline, retire_failed_close)?;
-        } else if self.host_matches(&record) {
+        } else if live_execution {
             let pid = record.i64_of("pid").unwrap_or(0) as i32;
             unsafe {
                 libc::kill(pid, libc::SIGTERM);
@@ -1796,9 +1797,13 @@ impl ResidentService {
         }
         self.reap_process();
         if self.lock_path.exists() {
-            // Native shutdown joins the child before waiting for any remaining
-            // references to its lease within the same shutdown deadline.
-            let wait_for_lease = native_storage || retire_failed_close;
+            // A concurrent fork may retain a copy after the stopped child exits.
+            // A retry can resume from the same manager's stopped record.
+            let owned_stopped_execution = self.kind == Kind::Execution
+                && record.str_of("state") == "stopped"
+                && owned_control_descriptor(&record).is_some();
+            let wait_for_lease =
+                native_storage || live_execution || owned_stopped_execution || retire_failed_close;
             let lease = self.acquire_released_lease(wait_for_lease.then_some(deadline))?;
             if !record.is_empty() && self.record().get("serviceId") == record.get("serviceId") {
                 self.record_exit(&record, deadline);
@@ -2257,71 +2262,21 @@ mod tests {
         )
         .unwrap();
 
-        // A fake `tofu-engine` binary that strictly enforces the real `tofu-engine serve`
-        // contract: the prepublished state file MUST already exist on the very first read
-        // (zero race!), managerControl pipe + flock lease MUST be inherited, SIGTERM writes
-        // state="stopped", and pipe EOF unlinks state file.
         let fake_engine = root.join("tofu-engine");
-        write_executable(
-            &fake_engine,
-            r#"#!/usr/bin/env python3
-import fcntl, json, os, select, signal, stat, sys, threading
-from pathlib import Path
-
-assert sys.argv[1] == "serve", sys.argv
-args = {}
-i = 2
-while i < len(sys.argv):
-    args[sys.argv[i]] = sys.argv[i + 1]
-    i += 2
-
-state_path = Path(args["--state-file"])
-service_id = args["--service-id"]
-manager_fd = int(args["--manager-fd"])
-lease_fd = int(args["--lease-fd"])
-
-# Must be prepublished BEFORE execve with matching pid, serviceId, projectPath, managerControl!
-record = json.loads(state_path.read_text(encoding="utf-8"))
-assert record["format"] == "tofu.execution-service/v1", record
-assert record["serviceId"] == service_id, record
-assert record["pid"] == os.getpid(), record
-assert record["managerPid"] == int(args["--manager-pid"]), record
-assert record["managerStartTime"] == int(args["--manager-start"]), record
-
-st = os.fstat(manager_fd)
-assert stat.S_ISFIFO(st.st_mode)
-assert st.st_dev == record["managerControl"]["device"]
-assert st.st_ino == record["managerControl"]["inode"]
-os.fstat(lease_fd)
-
-record["implementation"] = "rust"
-record["state"] = "ready"
-record["error"] = ""
-tmp = state_path.with_name(f".{state_path.name}.{os.getpid()}.tmp")
-fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-with os.fdopen(fd, "w", encoding="utf-8") as fh:
-    json.dump(record, fh)
-os.replace(tmp, state_path)
-
-stopped = threading.Event()
-signal.signal(signal.SIGTERM, lambda *_: stopped.set())
-hit_eof = False
-while not stopped.is_set():
-    if select.select([manager_fd], [], [], 0.05)[0]:
-        if not os.read(manager_fd, 64):
-            hit_eof = True
-            break
-
-if not hit_eof:
-    record["state"] = "stopped"
-    record["error"] = ""
-    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        json.dump(record, fh)
-    os.replace(tmp, state_path)
-else:
-    state_path.unlink(missing_ok=True)
-"#,
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/resident_engine.rs");
+        let build =
+            std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+                .arg("--edition=2021")
+                .arg(fixture)
+                .arg("-o")
+                .arg(&fake_engine)
+                .output()
+                .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
         );
 
         let mut env = Env::new();
@@ -2357,9 +2312,38 @@ else:
         service.ensure(&plan, &env).unwrap();
         assert_eq!(service.record().i64_of("pid").unwrap(), pid_before);
 
-        // Clean SIGTERM stop confirms state="stopped", releases lease, and removes state file.
-        let retired = service.stop(10.0, false).unwrap();
-        assert!(retired.is_empty(), "expected clean stop, got: {retired}");
+        // The engine confirms clean exit before a fork copy of its lease closes.
+        std::thread::scope(|threads| {
+            let (completed, result) = std::sync::mpsc::channel();
+            let service = &service;
+            threads.spawn(move || completed.send(service.stop(10.0, false)).unwrap());
+            let deadline = Deadline::after(10.0);
+            while (service.record().str_of("state") != "stopped"
+                || procfs::pid_is_alive(pid_before))
+                && !deadline.expired()
+            {
+                sleep(0.02);
+            }
+            let stopped = service.record().str_of("state") == "stopped";
+            let still_leased = matches!(
+                acquire_service_lock(&service.lock_path),
+                Err(ServiceError::Draining(_))
+            );
+            let before_release = result.recv_timeout(std::time::Duration::from_millis(100));
+            std::fs::write(
+                service.state_path.with_file_name("release-engine-lease"),
+                [],
+            )
+            .unwrap();
+            assert!(stopped, "the engine did not publish a clean stop");
+            assert!(!procfs::pid_is_alive(pid_before), "the engine did not exit");
+            assert!(still_leased, "the fork fixture did not retain its lease");
+            assert!(
+                matches!(before_release, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
+                "the manager returned before the closed engine's lease became available: {before_release:?}"
+            );
+            assert_eq!(result.recv().unwrap().unwrap(), "");
+        });
         assert!(service.record().is_empty());
         assert!(!procfs::pid_is_alive(pid_before));
 

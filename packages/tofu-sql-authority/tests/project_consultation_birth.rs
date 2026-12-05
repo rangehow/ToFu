@@ -108,7 +108,7 @@ fn project_consultation_birth_and_paid_entry_are_atomic_and_replay_safe() {
          WHEN new.namespace = 'project.dispatch.heads.v2'
          BEGIN SELECT RAISE(ABORT, 'injected publish failure'); END");
     let failed_publish = cutover("legacy-publish").unwrap_err();
-    assert!(format!("{failed_publish:?}").contains("injected publish failure"));
+    assert_eq!(failed_publish.code, "database_integrity", "{failed_publish:?}");
     assert_eq!(read_source()["version"], 2);
     assert_eq!(read_source()["value"]["original"], legacy);
     sql("DROP TRIGGER fail_legacy_publish");

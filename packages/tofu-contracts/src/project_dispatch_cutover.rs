@@ -497,7 +497,7 @@ mod tests {
         });
         let mut source = json!({"version":1,"value":original});
         let mut head = Value::Null;
-        let advance = |head, source| plan(1, "/project", head, source, (2, usize::MAX), hash);
+        let advance = |head: &Value, source: &Value| plan(1, "/project", head, source, (2, usize::MAX), hash);
         let frozen = advance(&head, &source).unwrap();
         let write = frozen.freeze_or_compact.unwrap();
         assert_eq!(write.expected_version, 1);

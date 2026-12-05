@@ -609,7 +609,7 @@ fn update_state(
     };
     let profile = read_profile(database, transaction, user_id)?
         .ok_or_else(|| invalid_data("tenant user profile is missing"))?;
-    if expected_owner_user_id.is_some_and(|owner| owner != profile.owner_user_id) {
+    if expected_owner_user_id.is_some_and(|owner| owner != state.owner_user_id) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "account patch target owner changed",

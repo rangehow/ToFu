@@ -2,7 +2,7 @@
 //!
 //! A record certifies one engine source identity against one storage contract
 //! identity: its exact binary (and embedded library) bytes passed every
-//! required check of the engine gate. `scripts/engine_certify.py` is the only
+//! required check of the engine gate. The storage engine gate is the only
 //! writer; reading never changes a record or a deployment. Contract:
 //! docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine certification gate".
 

@@ -2676,15 +2676,27 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
 
 #[test]
 fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(false);
+    exercise_resident_local_background(false, false);
 }
 
 #[test]
 fn sqlite_resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(true);
+    exercise_resident_local_background(true, false);
 }
 
-fn exercise_resident_local_background(sqlite: bool) {
+#[test]
+#[cfg(target_os = "linux")]
+fn tofudb_resident_recovers_a_background_command_after_sigkill() {
+    exercise_resident_local_background(false, true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn sqlite_resident_recovers_a_background_command_after_sigkill() {
+    exercise_resident_local_background(true, true);
+}
+
+fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     struct ReleaseGate(PathBuf);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -2716,7 +2728,7 @@ fn exercise_resident_local_background(sqlite: bool) {
             sse_text("Command accepted.") + &sse_finish("stop")
         } else {
             let args = json!({
-                "command": "touch background-started; until test -f background-release; do sleep .05; done; printf captured-stdout; printf captured-stderr >&2; exit 7",
+                "command": "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7",
                 "background": true,
             });
             sse_tool_call("explicit-background", "run_command", &args.to_string())
@@ -2726,7 +2738,7 @@ fn exercise_resident_local_background(sqlite: bool) {
         sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
         socket.write_all(b"0\r\n\r\n").unwrap();
     });
-    let child = ResidentChild::spawn(
+    let mut child = ResidentChild::spawn(
         &storage, &data, &control, &provider.base_url(), "explicit-background", root.join("engine.stderr"),
     );
     let gate = ReleaseGate(data.join("background-release"));
@@ -2763,7 +2775,36 @@ fn exercise_resident_local_background(sqlite: bool) {
     };
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
+    if crash {
+        let record = data.join("background_commands").join(command_id).join("record.json");
+        let bytes = fs::read(record).unwrap();
+        let source: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(source["owner_user_id"], OWNER_ID);
+        assert_eq!(source["conversation"], conversation);
+        assert_eq!(source["launcher"]["pid"], child.child.id());
+        assert_eq!(source["child"]["pid"], launches[0]["pid"]);
+        assert!(source["child"]["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0));
+        eprintln!("background launch record: {} bytes", bytes.len());
+        child.child.kill().unwrap();
+        assert_eq!(child.child.wait().unwrap().signal(), Some(libc::SIGKILL));
+        assert!(!data.join("background-exit-reached").exists());
+        child = ResidentChild::spawn(
+            &storage, &data, &control, &provider.base_url(), "explicit-background-restarted",
+            root.join("replacement.stderr"),
+        );
+        assert_eq!(list(&client)["items"], json!([]));
+    }
     fs::write(&gate.0, []).unwrap();
+    wait_until("real child reached exit after gate opened", || {
+        data.join("background-exit-reached").is_file().then_some(())
+    });
+    if crash {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && list(&client)["items"] == json!([]) {
+            thread::sleep(Duration::from_millis(30));
+        }
+        assert_ne!(list(&client)["items"], json!([]), "replacement lost the completed child's receipt");
+    }
     let queued = wait_until("actual background command output", || {
         let result = list(&client);
         result["items"].as_array()?.first().cloned()
@@ -2774,7 +2815,16 @@ fn exercise_resident_local_background(sqlite: bool) {
     assert_eq!(completion["timedOut"], false);
     let result = completion["resultPreview"].as_str().unwrap();
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
+    assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
+    if crash {
+        let other = "conv-background-unrelated";
+        let create = json!({"user_id": OWNER_ID, "conv_id": other});
+        client.command("conversation.create", create.as_object(), Some("background-unrelated"), None).unwrap();
+        let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});
+        let unrelated = client.query("queue.list", scope.as_object(), None, None).unwrap();
+        assert_eq!(unrelated["items"], json!([]));
+    }
     if sqlite {
         let foreign = json!({"user_id":OWNER_ID + 1,"conv_id":conversation,"mode":"background_page"});
         assert_eq!(

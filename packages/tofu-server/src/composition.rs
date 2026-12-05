@@ -218,6 +218,7 @@ pub fn compose_with_resident(
     let routes = routes.with_slide_template_import(Arc::new(move |upload| {
         crate::slide_templates::import(&template_data_dir, upload)
     }));
+    let routes = routes.with_slide_page_inventory(Arc::new(crate::slide_page_inventory::read));
     let resource_network = Arc::new(crate::resource_network::ResourceNetwork::new(
         config.data_dir.join("config"),
     ));

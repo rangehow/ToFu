@@ -34,6 +34,7 @@ pub struct TemplateUpload {
 }
 
 pub type TemplateImport = dyn Fn(TemplateUpload) -> std::io::Result<Value> + Send + Sync;
+pub type PageInventory = dyn Fn(PathBuf, u32) -> std::io::Result<Option<Value>> + Send + Sync;
 
 enum SlidesRoute {
     ImportTemplate,
@@ -269,7 +270,36 @@ pub(crate) async fn handle(
             };
             Some(response)
         }
-        SlidesRoute::PageHtml { task_id, page } | SlidesRoute::PageElements { task_id, page } => {
+        SlidesRoute::PageElements { task_id, page } => {
+            if !(1..=99).contains(&page) {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            }
+            let WorkdirCheck::Owned(workdir) = resolve_finished_workdir(routes, &task_id, owner_id)
+            else {
+                return Some(v4_not_found(method, "not_found", path, request_id));
+            };
+            let Some(read) = routes.slide_page_inventory.clone() else {
+                return Some(v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "slides_render_unavailable",
+                    "Rendering a deck page needs the native slides runtime",
+                    path,
+                    request_id,
+                ));
+            };
+            let response = match tokio::task::spawn_blocking(move || read(workdir, page)).await {
+                Ok(Ok(Some(mut inventory))) => {
+                    inventory["task_id"] = Value::String(task_id);
+                    inventory["page"] = Value::from(page);
+                    v4_json_response(method, StatusCode::OK, &inventory, request_id)
+                }
+                Ok(Ok(None)) => v4_not_found(method, "not_found", path, request_id),
+                _ => v4_not_found(method, "deck_not_ready", path, request_id),
+            };
+            Some(response)
+        }
+        SlidesRoute::PageHtml { task_id, page } => {
             if !(1..=99).contains(&page) {
                 return Some(v4_not_found(method, "not_found", path, request_id));
             }

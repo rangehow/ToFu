@@ -343,11 +343,10 @@ fn probe_ram() -> (Option<u64>, Option<u64>, &'static str) {
 }
 
 fn probe_gpus() -> Vec<GpuInfo> {
-    // Mirror `lib/local_serve/_probe.py:_probe_gpus` exact argv.
     let Ok(output) = Command::new("nvidia-smi")
         .args([
             "--query-gpu=index,name,memory.total,memory.free,driver_version,compute_cap",
-            "--format=csv=noheader,nounits",
+            "--format=csv,noheader,nounits",
         ])
         .output()
     else {

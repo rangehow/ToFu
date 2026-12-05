@@ -91,7 +91,6 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
     );
 
     if task_links {
-        use tofu_turn_lifecycle::task_history::scope_prefix;
         let scope = json!({
             "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
         });
@@ -108,10 +107,12 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
                     "status":"completed","changedRevision":7,"changedAt":5}],
             },
         }), "report-progress-head");
-        let active_prefix = scope_prefix(&scope);
-        let mut prior_scope = scope;
-        prior_scope["bindingRevision"] = json!(2);
-        let stale_prefix = scope_prefix(&prior_scope);
+        let history_prefix = |revision: u64| {
+            let parts = format!(r#"[{board_path}, "{CONVERSATION}", {revision}]"#);
+            format!("1:{}:", tofu_project::dispatch_repo_ext::seg_key(&parts))
+        };
+        let active_prefix = history_prefix(1);
+        let stale_prefix = history_prefix(2);
         for (prefix, key, record, command) in [
             (active_prefix.as_str(), BOARD_TASK,
                 json!({"key":BOARD_TASK,"title":"Old cached label","changedRevision":6,"changedAt":4}),
@@ -398,7 +399,9 @@ fn verify(sqlite: bool, publish: bool, task_links: bool) {
                 .unwrap_or_else(|| panic!("Missing/report in task-filtered deliverables: {deliverables}"));
             assert_eq!(report["tasks"], tasks, "{deliverables}");
         }
-        let prefix = tofu_turn_lifecycle::task_history::report_links_prefix(1, project, CONVERSATION);
+        let quoted = serde_json::to_string(project).unwrap();
+        let parts = format!(r#"[{quoted}, "{CONVERSATION}"]"#);
+        let prefix = format!("1:{}:", tofu_project::dispatch_repo_ext::seg_key(&parts));
         let query = json!({"namespace":"project.coordinator.report_links.v1","prefix":prefix,"user_id":1});
         assert_eq!(client.query("record.list", query.as_object(), None, None).unwrap(), json!([]));
     }

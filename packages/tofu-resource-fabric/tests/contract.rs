@@ -563,10 +563,17 @@ fn plans_and_service_topologies_validate_through_their_fragments() {
 #[test]
 fn the_resource_center_validates() {
     let center = resource_center(&fixture_inventory(), 1_000.0);
+    let mut value = serde_json::to_value(&center).unwrap();
+    value["discovered"] = json!({
+        "workspaces":[{"node_id":"backend-server","directory_id":"source","name":"Read source"}],
+        "services":[{"id":"reports","address":"tofu://service/reports","providers":[
+            {"node_id":"backend-server","protocol":"https"}
+        ]}]
+    });
     assert_valid_def(
         "resource_fabric_v1.schema.json",
         "resourceCenter",
-        &serde_json::to_value(&center).unwrap(),
+        &value,
     );
     assert!(center.counts.nodes >= center.counts.nodes_online);
 }

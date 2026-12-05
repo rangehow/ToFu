@@ -145,7 +145,16 @@ pub(super) fn parse_offer(offer: &crate::discovery::ExportedServiceDecl) -> Opti
         .then_some(ServiceOffer::Http(service))
 }
 
-/// Project advertised destinations for catalog queries.
+/// Identify named offers without exposing their endpoints.
+pub fn named_service_protocols(
+    manifest: &NodeManifest,
+) -> impl Iterator<Item = (&ServiceId, &str)> {
+    declared_offers(manifest).filter_map(|declared| {
+        parse_offer(declared).map(|_| (&declared.service_id, declared.protocol.as_str()))
+    })
+}
+
+/// Project advertised destinations for explicit endpoint queries.
 pub fn named_service_offers(
     manifest: &NodeManifest,
     include_tcp: bool,

@@ -39755,10 +39755,12 @@ paths:
                   paired_workspace:
                     type: object
                     required: [node]
+                    not: {required: [directory, directory_id]}
                     additionalProperties: false
                     properties:
                       node: {type: string, description: Active paired node name or ID.}
                       directory: {type: string, description: Advertised directory name or exact absolute path.}
+                      directory_id: {type: string, description: Advertised directory identity from the resource center.}
                       name: {type: string, description: Optional workspace display name.}
                       workspace_write: {type: boolean, default: false}
                       workspace_exec: {type: boolean, default: false}

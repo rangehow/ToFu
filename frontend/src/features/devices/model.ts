@@ -185,7 +185,10 @@ export interface FabricNodeSummary {
 export interface FabricWorkspaceSummary {
   id: string;
   name: string;
-  bindings: Array<{ alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write' }>;
+  bindings: Array<{
+    alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write';
+    uri?: string; primary?: boolean;
+  }>;
 }
 
 export interface FabricServiceSummary {
@@ -222,6 +225,13 @@ export interface FabricResourceCenter {
   network_exports?: FabricSharedResource[];
   delegated_public_web?: { target: string; paired_nodes: boolean }[];
   network_resources?: FabricNetworkResource[];
+  discovered?: {
+    workspaces?: { node_id: string; directory_id: string; name: string }[];
+    services?: {
+      id: string; address: string;
+      providers: { node_id: string; protocol: FabricNetworkResourceProvider['protocol'] }[];
+    }[];
+  };
 }
 
 export interface FabricGraph {

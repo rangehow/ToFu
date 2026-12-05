@@ -21,6 +21,8 @@ pub mod command;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_records;
+#[cfg(target_os = "linux")]
+pub(super) mod command_background_wake;
 pub(super) mod command_services;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
@@ -106,6 +108,8 @@ pub struct ProductionToolPort {
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     command_background_root: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    command_background_wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
     pub file_mutex: Arc<FileEditMutex>,
     pub mcp_client: Option<Arc<McpHostClient>>,
     pub storage_client: Option<Arc<StorageV2Client>>,
@@ -156,6 +160,8 @@ impl ProductionToolPort {
             client_tools: HashMap::new(),
             command_stdin: false,
             command_background_root: None,
+            #[cfg(target_os = "linux")]
+            command_background_wake: None,
             file_mutex: Arc::clone(FileEditMutex::global()),
             mcp_client,
             storage_client: None,

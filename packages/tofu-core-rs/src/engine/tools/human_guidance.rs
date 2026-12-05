@@ -54,10 +54,19 @@ impl ProductionToolPort {
     }
 
     pub(crate) fn with_owner_command_background(
-        mut self, context: &Map<String, Value>, data_root: &std::path::Path,
+        mut self, context: &Map<String, Value>, data_root: &std::path::Path, attempt_id: &str,
+        shutdown: Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
         self.command_background_root =
             Self::permits_owner_conversation_tools(context).then(|| data_root.to_path_buf());
+        #[cfg(target_os = "linux")]
+        if self.command_background_root.is_some()
+            && context.get("_projectDispatchAdmission").is_none_or(Value::is_null)
+        {
+            self.command_background_wake = Some((attempt_id.to_owned(), shutdown));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (attempt_id, shutdown);
         self
     }
 

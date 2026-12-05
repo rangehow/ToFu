@@ -272,17 +272,7 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             return Ok(());
         }
         let row = self.check_current()?;
-        let mut record = read_record(&row)?;
-        record.status = Status::Cancelled;
-        let data = run_row(self.run_id, &record)?;
-        let row = match self.repository.put(RUN_TABLE, &data, self.version) {
-            Ok(row) => row,
-            Err(error) => self
-                .repository
-                .get(RUN_TABLE, &[json!(self.run_id.to_string())])?
-                .filter(|row| row.data == data)
-                .ok_or(error)?,
-        };
+        let row = cancel_replay_row(self.repository, self.run_id, row)?;
         self.version = row.version;
         self.status = Status::Cancelled;
         Ok(())
@@ -320,6 +310,57 @@ impl<'store, 'market> ReplaySession<'store, 'market> {
             .filter(|row| row.version == self.version)
             .ok_or(SessionError::Stale)?;
         Ok(row)
+    }
+}
+
+/// Cancel the current owner-bound run without reopening its market or decisions.
+/// An already accepted day remains readable. A concurrent settlement can only
+/// advance this request to its newer checkpoint or finish the run first.
+pub fn cancel_replay(
+    repository: &TradingRepository,
+    run_id: Uuid,
+) -> Result<Option<Status>, SessionError> {
+    let key = [json!(run_id.to_string())];
+    let Some(mut row) = repository.get(RUN_TABLE, &key)? else {
+        return Ok(None);
+    };
+    loop {
+        let version = row.version;
+        match cancel_replay_row(repository, run_id, row) {
+            Ok(_) => return Ok(Some(Status::Cancelled)),
+            Err(SessionError::Storage(RepositoryError::Storage(error)))
+                if error.code == "database_conflict" =>
+            {
+                // Reapply the target state only across a proven committed advancement.
+                row = repository
+                    .get(RUN_TABLE, &key)?
+                    .filter(|row| row.version > version)
+                    .ok_or(RepositoryError::Storage(error))?;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn cancel_replay_row(
+    repository: &TradingRepository,
+    run_id: Uuid,
+    row: StoredRow,
+) -> Result<StoredRow, SessionError> {
+    let mut record = read_record(&row)?;
+    match record.status {
+        Status::Cancelled => return Ok(row),
+        Status::Complete => return Err(SessionError::Terminal(Status::Complete)),
+        Status::Running => {}
+    }
+    record.status = Status::Cancelled;
+    let data = run_row(run_id, &record)?;
+    match repository.put(RUN_TABLE, &data, row.version) {
+        Ok(row) => Ok(row),
+        Err(error) => Ok(repository
+            .get(RUN_TABLE, &[json!(run_id.to_string())])?
+            .filter(|row| row.data == data)
+            .ok_or(error)?),
     }
 }
 

@@ -14,19 +14,20 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 use tofu_trading::fees::{FeeBook, FeeSchedule};
 use tofu_trading::market::{Bar, MarketHistory};
 use tofu_trading::replay::{Decision, Replay, ReplayConfig};
-use tofu_trading::session::{read_replay_day, read_replay_status, ReplaySession};
+use tofu_trading::session::{cancel_replay, read_replay_day, read_replay_status, ReplaySession};
 use tofu_trading::storage::TradingRepository;
 use uuid::Uuid;
 
 const USAGE: &str =
-    "usage: tofu-trading <run|status|day> STORAGE.json <SCENARIO.json|RUN_ID> [DATE]";
+    "usage: tofu-trading <run|status|day|cancel> STORAGE.json <SCENARIO.json|RUN_ID> [DATE]";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Scenario {
     run_id: String,
     config: ReplayConfig,
-    bars: Vec<Bar>,
+    bars: Option<Vec<Bar>>,
+    archive_symbols: Option<Vec<String>>,
     #[serde(default)]
     decisions: BTreeMap<NaiveDate, Vec<Decision>>,
     #[serde(default)]
@@ -55,12 +56,16 @@ fn execute() -> Result<(), String> {
         [command, storage, spec] if command == "run" => {
             run_scenario(Path::new(storage), Path::new(spec), &mut output)
         }
-        [command, storage, run_id] if command == "status" => {
+        [command, storage, run_id] if command == "status" || command == "cancel" => {
             let run_id = parse_id(run_id)?;
             let repository = open_repository(Path::new(storage))?;
-            let status = read_replay_status(&repository, run_id)
-                .map_err(|error| error.to_string())?
-                .ok_or("Historical replay is unavailable for the configured owner")?;
+            let status = if command == "cancel" {
+                cancel_replay(&repository, run_id)
+            } else {
+                read_replay_status(&repository, run_id)
+            }
+            .map_err(|error| error.to_string())?
+            .ok_or("Historical replay is unavailable for the configured owner")?;
             write_json(
                 &mut output,
                 &json!({ "run_id": run_id.to_string(), "status": status }),
@@ -88,12 +93,24 @@ fn run_scenario(storage: &Path, spec: &Path, output: &mut dyn Write) -> Result<(
         run_id,
         config,
         bars,
+        archive_symbols,
         decisions,
         zero_cost,
         fee_schedules,
     } = serde_json::from_slice(&bytes)
         .map_err(|error| format!("Invalid scenario JSON: {error}"))?;
     let run_id = parse_id(OsStr::new(&run_id))?;
+    let (bars, repository) = match (bars, archive_symbols) {
+        (Some(bars), None) => (bars, None),
+        (None, Some(symbols)) => {
+            let repository = open_repository(storage)?;
+            let bars = repository
+                .archived_bars(&symbols, config.start_date, config.end_date)
+                .map_err(|error| error.to_string())?;
+            (bars, Some(repository))
+        }
+        _ => return Err("Scenario must provide exactly one of bars or archive_symbols".into()),
+    };
     let history = MarketHistory::new(bars).map_err(|error| error.to_string())?;
     Replay::new(&history, config.clone()).map_err(|error| error.to_string())?;
     let days: BTreeSet<_> = history
@@ -130,7 +147,7 @@ fn run_scenario(storage: &Path, spec: &Path, output: &mut dyn Write) -> Result<(
         serde_json::to_vec(&(zero_cost, &schedules, &decisions))
             .map_err(|error| error.to_string())?,
     );
-    let repository = open_repository(storage)?;
+    let repository = repository.map_or_else(|| open_repository(storage), Ok)?;
     let mut replay = ReplaySession::open_scenario(
         &repository,
         run_id,

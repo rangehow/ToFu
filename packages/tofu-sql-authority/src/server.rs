@@ -497,6 +497,7 @@ impl Server {
                     if !self.read_only_preview {
                         health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
                         health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] = json!(1);
+                        health[tofu_contracts::account_patch::OPERATOR_KEY_HEALTH_FIELD] = json!(1);
                         health[tofu_contracts::account_patch::ADMIN_USER_CREATE_HEALTH_FIELD] = json!(1);
                         health[tofu_contracts::password_session::HEALTH_FIELD] = json!(1);
                         health["ownerScopedAutomationExecution"] = json!(1);
@@ -585,10 +586,13 @@ impl Server {
         use tofu_contracts::account_patch::{
             AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
             ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
-            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
+            ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD, OperatorKeyMutation,
+            OPERATOR_KEY_FIELD, OPERATOR_KEY_PROOF_FIELD,
         };
         use tofu_contracts::password_session::{self, PasswordSessionMint};
         let account_proof_field = match operation.as_str() {
+            "credential.create" | "credential.update" if payload.contains_key(OPERATOR_KEY_FIELD)
+                && payload.contains_key(OPERATOR_KEY_PROOF_FIELD) => Some(OPERATOR_KEY_PROOF_FIELD),
             ADMIN_USER_PATCH => Some(ADMIN_USER_PATCH_PROOF_FIELD),
             ADMIN_USER_CREATE if payload.contains_key(ADMIN_USER_CREATE_PROOF_FIELD) => {
                 Some(ADMIN_USER_CREATE_PROOF_FIELD)
@@ -616,6 +620,12 @@ impl Server {
             let message = if operation == ADMIN_USER_PATCH {
                 let patch: AccountPatch = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 patch.sqlite_proof_message(command_id)
+            } else if proof_field == OPERATOR_KEY_PROOF_FIELD {
+                let key: OperatorKeyMutation = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
+                if key.sqlite_actor_owner(&operation).is_none() {
+                    return Err(refused());
+                }
+                key.sqlite_proof_message(&operation, command_id)
             } else if proof_field == ADMIN_USER_KEY_MINT_PROOF_FIELD {
                 let mint: AdminUserKeyMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 mint.sqlite_proof_message(command_id)
@@ -634,6 +644,8 @@ impl Server {
             if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD)
                 || payload.contains_key(ADMIN_USER_CREATE_PROOF_FIELD)
                 || payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD)
+                || payload.contains_key(OPERATOR_KEY_FIELD)
+                || payload.contains_key(OPERATOR_KEY_PROOF_FIELD)
                 || payload.contains_key(password_session::PROOF_FIELD)
             {
                 return Err(StorageError::new("database_forbidden", "Unexpected scoped account command proof"));
@@ -743,6 +755,8 @@ impl Server {
                 crate::ops::desktop_device_waits::observe(session, payload)?
             } else if device_wait {
                 crate::ops::desktop_device_waits::execute(session, &operation, payload)?
+            } else if account_proof_field == Some(OPERATOR_KEY_PROOF_FIELD) {
+                crate::ops::identity::operator_key_mutation(session, &operation, payload)?
             } else if account_proof_field == Some(ADMIN_USER_KEY_MINT_PROOF_FIELD) {
                 crate::ops::identity::tenant_user_key_mint(session, payload)?
             } else if account_proof_field == Some(password_session::PROOF_FIELD) {

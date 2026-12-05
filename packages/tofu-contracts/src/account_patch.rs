@@ -7,6 +7,9 @@ pub const ADMIN_USER_PATCH_HEALTH_FIELD: &str = "ownerScopedAdminUserPatch";
 pub const ADMIN_USER_PATCH_PROOF_FIELD: &str = "_nativeAdminUserPatchProof";
 pub const USER_ROLES: [&str; 2] = ["user", "admin"];
 pub const USER_STATUSES: [&str; 3] = ["active", "suspended", "deleted"];
+pub const OPERATOR_KEY_HEALTH_FIELD: &str = "ownerScopedOperatorKeys";
+pub const OPERATOR_KEY_FIELD: &str = "operator_key";
+pub const OPERATOR_KEY_PROOF_FIELD: &str = "_nativeOperatorKeyProof";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -81,6 +84,46 @@ fn positive_owner(owner: u64) -> bool {
 
 fn nonempty_text(value: &str, maximum: usize) -> bool {
     !value.trim().is_empty() && value.chars().count() <= maximum
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OperatorKeyMutation {
+    #[serde(rename = "user_id")]
+    pub requester_owner_user_id: u64,
+    pub actor: AccountPatchActor,
+    pub operator_key: serde_json::Map<String, serde_json::Value>,
+}
+
+impl OperatorKeyMutation {
+    pub fn sqlite_actor_owner(&self, operation: &str) -> Option<u64> {
+        use serde_json::Value;
+
+        let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = &self.actor else {
+            return None;
+        };
+        let fields: &[&str] = match operation {
+            "credential.create" => &[
+                "owner_user_id", "tenant_id", "credential_id", "account_user_id", "name", "prefix",
+                "secret_hash", "scopes", "rate_limit_rpm", "rate_limit_tpd", "created_at", "expires_at", "metadata",
+            ],
+            "credential.update" => &["owner_user_id", "tenant_id", "credential_id", "updates"],
+            _ => return None,
+        };
+        let key = &self.operator_key;
+        (positive_owner(*owner_user_id)
+            && *owner_user_id == self.requester_owner_user_id
+            && nonempty_text(credential_id, 128)
+            && tenant_id.is_empty()
+            && key.len() == fields.len() && fields.iter().all(|field| key.contains_key(*field))
+            && key.get("owner_user_id").and_then(Value::as_u64) == Some(*owner_user_id)
+            && key.get("tenant_id").and_then(Value::as_str) == Some(""))
+            .then_some(*owner_user_id)
+    }
+
+    pub fn sqlite_proof_message(&self, operation: &str, command_id: &str) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&("tofu.sqlite.operator-key/v1", operation, command_id, self))
+    }
 }
 
 pub const ADMIN_USER_KEY_MINT: &str = "credential.create";

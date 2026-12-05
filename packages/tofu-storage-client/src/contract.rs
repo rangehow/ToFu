@@ -471,6 +471,63 @@ pub fn trading_storage_manifest() -> &'static serde_json::Value {
     &trading_storage_contract()["manifest"]
 }
 
+/// Read-only public market rows archived by the retired trading importer.
+pub struct TradingMarketArchive {
+    pub table: &'static str,
+    pub owner: u64,
+    key_prefix: String,
+}
+
+pub fn trading_market_archive() -> &'static TradingMarketArchive {
+    static ARCHIVE: std::sync::OnceLock<TradingMarketArchive> = std::sync::OnceLock::new();
+    ARCHIVE.get_or_init(|| {
+        let archive = &trading_storage_contract()["marketArchive"];
+        let table = archive["table"].as_str().expect("market archive table");
+        let owner = archive["ownerUserId"].as_u64().expect("market archive owner");
+        TradingMarketArchive { table, owner, key_prefix: format!("row|{table}|{owner:020}|") }
+    })
+}
+
+impl TradingMarketArchive {
+    pub fn row_key(&self, symbol: &str, date: &str) -> Option<String> {
+        pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[symbol, date]).ok()?)
+    }
+
+    /// The archive key packs a JSON [symbol, date] tuple. Encode only its
+    /// complete Base64 groups through the end of the symbol, so the prefix
+    /// covers all dated keys for exactly this symbol.
+    pub fn symbol_prefix(&self, symbol: &str) -> Option<String> {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        if symbol.is_empty() || symbol.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let check = self.row_key(symbol, "2000-01-01")?;
+        let tuple = serde_json::to_vec(&[symbol, ""]).ok()?;
+        // Remove the second empty string and closing array delimiter, leaving
+        // the open date string. Every packed key for this symbol begins here.
+        let prefix_len = tuple.len().checked_sub(2)?;
+        let complete_bytes = prefix_len - prefix_len % 3;
+        let prefix = format!("{}{}", self.key_prefix, URL_SAFE_NO_PAD.encode(&tuple[..complete_bytes]));
+        check.starts_with(&prefix).then_some(prefix)
+    }
+
+    pub(crate) fn contains_key_prefix(&self, prefix: &str) -> bool {
+        prefix.len() <= 512 && prefix.strip_prefix(&self.key_prefix).is_some_and(is_trading_key_suffix)
+    }
+}
+
+pub fn trading_list_limit() -> usize {
+    trading_storage_manifest()["operations"].as_array().and_then(|operations| {
+        operations.iter().find(|operation| operation["name"] == "list_rows")
+    }).and_then(|operation| operation["limit_max"].as_u64())
+        .and_then(|limit| usize::try_from(limit).ok()).expect("trading list limit")
+}
+
+fn is_trading_key_suffix(encoded: &str) -> bool {
+    !encoded.is_empty() && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
 /// The original ordered columns and primary key for one owner-scoped table.
 pub struct TradingTable {
     pub columns: &'static [serde_json::Value],
@@ -506,9 +563,7 @@ pub fn trading_key_in_owner_scope(owner: u64, key: &str) -> bool {
     let Some((table, _)) = key.strip_prefix("row|").and_then(|rest| rest.split_once('|')) else {
         return false;
     };
-    trading_owner_prefix(owner, table).and_then(|prefix| key.strip_prefix(&prefix)).is_some_and(|encoded| {
-        !encoded.is_empty() && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-    })
+    trading_owner_prefix(owner, table).and_then(|prefix| key.strip_prefix(&prefix)).is_some_and(is_trading_key_suffix)
 }
 
 pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
@@ -517,14 +572,17 @@ pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
 
 /// Encode the original versioned trading row identity.
 pub fn trading_row_key(owner: u64, table: &str, primary: &[serde_json::Value]) -> Option<String> {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use base64::Engine;
     let prefix = trading_owner_prefix(owner, table)?;
     let fields = trading_owned_table(table)?.primary_key;
     if primary.len() != fields.len() || primary.iter().any(|value| !value.is_string() && !value.is_i64()) {
         return None;
     }
-    let packed = serde_json::to_vec(primary).ok()?;
+    pack_trading_row_key(&prefix, &serde_json::to_vec(primary).ok()?)
+}
+
+fn pack_trading_row_key(prefix: &str, packed: &[u8]) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
     let key = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(packed));
     // Retained plugin manifest primary key limit.
     (key.len() <= 512).then_some(key)

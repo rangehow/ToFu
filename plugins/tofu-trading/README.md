@@ -20,10 +20,17 @@ line per newly settled day after the checkpoint and receipt commit together,
 followed by a run status line. The status and day commands read the accepted
 records without reopening the scenario.
 
+A scenario can select retained prices with `"archive_symbols": ["600519"]`.
+Provide exactly one market source, `bars` or `archive_symbols`. The archive
+reader requires bars for each symbol within the configured dates. It uses the
+retained NAV for the close and preserves unavailable opens. Archived inputs
+come from the same configured storage authority and enter the run fingerprint.
+
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json
 tofu-trading status STORAGE.json RUN_ID
 tofu-trading day STORAGE.json RUN_ID YYYY-MM-DD
+tofu-trading cancel STORAGE.json RUN_ID
 ```
 
 Use **交易** in the application header or open `/trading.html` to view a run.
@@ -33,8 +40,12 @@ status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
 
-Running the same scenario again resumes accepted work. The stored run identity
-binds the configuration, market bars, fees and decisions, so changed inputs
+Running the same scenario again resumes accepted work. The cancel command acts
+on the current owner and run ID. Accepted days stay readable. Any unsettled day
+must still pass the checkpoint version fence before publication. A completed
+run keeps its terminal result.
+
+The stored run identity binds the configuration, market bars, fees and decisions, so changed inputs
 require a new run ID. See [simulation](docs/SIMULATION.md) and
 [performance metrics](docs/METRICS.md) for the accounting rules.
 
@@ -55,5 +66,5 @@ repository consumes the resulting versioned documents.
 
 Run `make test-trading` from the repository root. The
 [retired test inventory](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json)
-records parity evidence and the remaining `trading-sim` task, market acquisition,
+records parity evidence and the remaining `trading-sim` task, live market acquisition,
 model-driven simulation, and full portfolio and backtest workflows.

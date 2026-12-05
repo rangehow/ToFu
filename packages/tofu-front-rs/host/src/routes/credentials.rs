@@ -28,6 +28,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
+use tofu_contracts::account_patch::{AccountPatchActor, OPERATOR_KEY_FIELD};
 
 const KEY_CREATE_FIELDS: [&str; 7] = [
     "admin",
@@ -441,6 +442,38 @@ fn boundary_payload(owner_user_id: i64, tenant_id: &str) -> Map<String, Value> {
     payload
 }
 
+fn operator_key_payload(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    payload: Map<String, Value>,
+) -> Result<Map<String, Value>, RouteStorageError> {
+    let Some(owner) = routes.store.bound_sqlite_owner() else {
+        return Ok(payload);
+    };
+    // Keep the pre-existing transport allowlist for SQLite's personal open mode.
+    if principal.is_some_and(|actor| actor.via_open_mode) {
+        return Ok(payload);
+    }
+    let actor = principal
+        .filter(|actor| {
+            actor.tenant_id.is_none()
+                && actor.owner_user_id.and_then(|id| u64::try_from(id).ok()) == Some(owner)
+                && actor.has_scope(ADMIN_SCOPE)
+                && !actor.key_id.is_empty()
+        })
+        .ok_or_else(|| RouteStorageError::new(
+            "database_forbidden", "Key management requires an active SQLite administrator credential",
+            false, None, None,
+        ))?;
+    Ok(Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("actor".into(), json!(AccountPatchActor::Credential {
+            owner_user_id: owner, credential_id: actor.key_id.clone(), tenant_id: String::new(),
+        })),
+        (OPERATOR_KEY_FIELD.into(), Value::Object(payload)),
+    ]))
+}
+
 async fn handle_list_keys(
     routes: &NativeRoutes,
     method: &Method,
@@ -627,6 +660,10 @@ async fn handle_create_key(
     payload.insert("expires_at".to_owned(), expires_at);
     payload.insert("metadata".to_owned(), Value::Object(metadata));
 
+    let payload = match operator_key_payload(routes, principal, payload) {
+        Ok(payload) => payload,
+        Err(error) => return v4_storage_problem(method, &error, instance, request_id, false),
+    };
     let row = match routes
         .command(
             "credential.create",
@@ -838,6 +875,10 @@ async fn handle_update_key(
         let mut cmd_payload = boundary_payload(owner_user_id, &tenant_id);
         cmd_payload.insert("credential_id".to_owned(), Value::String(key_id.to_owned()));
         cmd_payload.insert("updates".to_owned(), Value::Object(updates));
+        let cmd_payload = match operator_key_payload(routes, principal, cmd_payload) {
+            Ok(payload) => payload,
+            Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        };
         match routes
             .command(
                 "credential.update",

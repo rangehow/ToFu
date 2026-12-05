@@ -7,8 +7,9 @@ use super::{
 use crate::{
     auth::AuthContext,
     routes::{
-        desktop_workspace::Link, json_bytes_response, require_owner_id, tenant_id_str,
-        v4_bad_request, v4_forbidden, v4_not_found, v4_storage_problem, v4_unauthorized,
+        desktop_workspace::{Link, TcpAdmission},
+        json_bytes_response, require_owner_id, tenant_id_str, v4_bad_request, v4_forbidden,
+        v4_not_found, v4_storage_problem, v4_unauthorized,
     },
     BoxBody,
 };
@@ -32,9 +33,15 @@ pub(super) async fn approve(
     config: &Map<String, Value>,
     id: &ServiceId,
     endpoint: &str,
+    audience: tcp_service::Audience,
 ) -> Result<Result<Map<String, Value>, String>, RouteStorageError> {
     if !tenant.is_empty() {
         return Ok(Err("TCP service sharing requires a personal Home.".into()));
+    }
+    if audience.includes_home_commands() && !cfg!(target_os = "linux") {
+        return Ok(Err(
+            "TCP access for Home commands requires a personal Linux Home.".into(),
+        ));
     }
     let service = match changes::parse_tcp_service(id, endpoint) {
         Ok(service) => service,
@@ -63,6 +70,7 @@ pub(super) async fn approve(
         &service,
         &home,
         providers,
+        audience,
     ))
 }
 
@@ -113,96 +121,165 @@ pub(in crate::routes::devices) async fn open(
             Ok(None) => return forbidden(),
             Err(error) => return storage(&error),
         };
-    let (config, revision) = match load_config(routes, owner).await {
-        Ok(result) => result,
-        Err(error) => return storage(&error),
-    };
-    let exports = match registered::config_list::<NetworkServiceExport>(&config, "network_exports")
-    {
-        Ok(exports) => exports
-            .into_iter()
-            .filter(|export| {
-                TcpService::from_export(export)
-                    .is_some_and(|service| service.id() == &request.service_id)
-                    && export.allows_consumer(&request.node_id)
-                    && export.provider_node_id != request.node_id
-            })
-            .collect(),
-        Err(error) => return storage(&super::integrity_err(error)),
-    };
-    let Some((mut inventory, mut providers)) = (match routes
-        .egress_provider_inventory(
-            owner,
-            &tenant,
-            Some((&request.node_id, &consumer.credential)),
-            exports,
-        )
+    match routes
+        .connect_tcp_service(owner, Some(consumer), &request.service_id)
         .await
     {
-        Ok(result) => result,
-        Err(error) => return storage(&error),
-    }) else {
-        return unavailable();
-    };
-    providers.retain(|_, (binding, _)| {
-        routes
-            .desktop_commands
-            .web_feature_available(binding, tcp_service::FEATURE)
-    });
-    inventory
-        .network_exports
-        .retain(|export| providers.contains_key(&export.provider_node_id));
-    loop {
-        let now = now_millis() as f64 / 1000.0;
-        let Some((provider, service, grant)) = network::tcp_service::place_tcp_service(
-            &inventory,
-            &request.node_id,
-            &request.service_id,
-            now,
-        ) else {
-            return unavailable();
-        };
-        let Some((_, credential)) = providers.remove(&provider) else {
-            return unavailable();
-        };
-        let provider_link = Link {
-            owner,
-            tenant: tenant.clone(),
-            node: provider.to_string(),
-            credential,
-        };
-        let Ok(admission) = routes.workspace_bridge.prepare_tcp(
-            provider_link,
-            consumer.clone(),
-            grant.clone(),
-            revision,
-        ) else {
-            return unavailable();
-        };
-        // The pending session is now visible to committed grant changes.
-        // Recheck so a revocation between placement and reservation wins.
-        match load_config(routes, owner).await {
-            Ok((_, current)) if current == revision => {}
-            Ok(_) => return unavailable(),
-            Err(error) => return storage(&error),
-        }
-        if let Ok(streams) = admission
-            .connect(&routes.desktop_commands, service.target())
-            .await
-        {
-            return json_bytes_response(
+        Ok(Some(admission)) => match admission.serve_paired() {
+            Ok(streams) => json_bytes_response(
                 method,
                 StatusCode::OK,
                 serde_json::to_vec(&streams).expect("TCP stream IDs serialize"),
                 Some("no-store"),
                 &[],
-            );
+            ),
+            Err(_) => unavailable(),
+        },
+        Ok(None) => unavailable(),
+        Err(error) => storage(&error),
+    }
+}
+
+impl NativeRoutes {
+    pub(in crate::routes) async fn connect_tcp_service(
+        &self,
+        owner: i64,
+        consumer: Option<Link>,
+        id: &ServiceId,
+    ) -> Result<Option<TcpAdmission>, RouteStorageError> {
+        let tenant = consumer.as_ref().map_or("", |link| link.tenant.as_str());
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let consumer_id = match &consumer {
+            Some(link) => match NodeId::parse(&link.node) {
+                Ok(node) => node,
+                Err(_) => return Ok(None),
+            },
+            None => home.clone(),
+        };
+        let (config, revision) = load_config(self, owner).await?;
+        let exports = registered::config_list::<NetworkServiceExport>(&config, "network_exports")
+            .map_err(super::integrity_err)?
+            .into_iter()
+            .filter(|export| {
+                TcpService::from_export(export).is_some_and(|service| service.id() == id)
+                    && tcp_service::allows_consumer(export, &consumer_id, &home)
+                    && export.provider_node_id != consumer_id
+            })
+            .collect::<Vec<_>>();
+        if exports.is_empty() {
+            return Ok(None);
         }
-        // No consumer stream IDs were issued, so a new provider can be
-        // selected without replaying application data.
+        let source = consumer
+            .as_ref()
+            .map(|link| (&consumer_id, link.credential.as_str()));
+        let Some((mut inventory, mut providers)) = self
+            .egress_provider_inventory(owner, tenant, source, exports)
+            .await?
+        else {
+            return Ok(None);
+        };
+        providers.retain(|_, (binding, _)| {
+            self.desktop_commands
+                .web_feature_available(binding, tcp_service::FEATURE)
+        });
         inventory
             .network_exports
-            .retain(|export| export.provider_node_id != provider);
+            .retain(|export| providers.contains_key(&export.provider_node_id));
+        loop {
+            let now = now_millis() as f64 / 1000.0;
+            let Some((provider, service, grant)) =
+                network::tcp_service::place_tcp_service(&inventory, &consumer_id, id, now)
+            else {
+                return Ok(None);
+            };
+            let Some((_, credential)) = providers.remove(&provider) else {
+                return Ok(None);
+            };
+            let provider_link = Link {
+                owner,
+                tenant: tenant.into(),
+                node: provider.to_string(),
+                credential,
+            };
+            let Ok(admission) = self.workspace_bridge.prepare_tcp(
+                provider_link,
+                consumer.clone(),
+                grant.clone(),
+                revision,
+            ) else {
+                return Ok(None);
+            };
+            // Committed changes now observe the pending session. A revision
+            // change between selection and registration wins this admission.
+            let (_, current) = load_config(self, owner).await?;
+            if current != revision {
+                return Ok(None);
+            }
+            if admission
+                .connect_provider(&self.desktop_commands, service.target())
+                .await
+                .is_ok()
+            {
+                return Ok(Some(admission));
+            }
+            // No client bytes entered this failure, so another approved
+            // provider can establish the connection without replay.
+            inventory
+                .network_exports
+                .retain(|export| export.provider_node_id != provider);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn relay_home_command_tcp(
+        &self,
+        owner: i64,
+        id: &ServiceId,
+        socket: tokio::net::TcpStream,
+    ) {
+        if let Ok(Some(admission)) = self.connect_tcp_service(owner, None, id).await {
+            admission.serve_home(socket).await;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn authorize_home_command_services(
+        &self,
+        owner: i64,
+        ids: &[ServiceId],
+    ) -> std::io::Result<()> {
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let (config, _) = load_config(self, owner)
+            .await
+            .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
+        let exports =
+            registered::config_list::<NetworkServiceExport>(&config, "network_exports")
+                .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
+        let now = now_millis() as f64 / 1000.0;
+        let allowed: std::collections::BTreeSet<_> = exports
+            .iter()
+            .filter_map(|export| {
+                let service = TcpService::from_export(export)?;
+                let (permission, _) =
+                    network::evaluate_export_permission(export, &home, &home, None, None, &[], now);
+                (permission.effective
+                    && export.data_policy.allowed_environments.is_empty()
+                    && export
+                        .data_policy
+                        .permits(network::DataClassification::Internal, true))
+                .then(|| service.id().clone())
+            })
+            .collect();
+        if let Some(id) = ids.iter().find(|id| !allowed.contains(*id)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!(
+                    "TCP service {} is not approved for Home commands.",
+                    address(id)
+                ),
+            ));
+        }
+        Ok(())
     }
 }
 

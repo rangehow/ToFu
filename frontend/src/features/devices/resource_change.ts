@@ -82,7 +82,14 @@ export function openResourceChange(
       const rows: [string, string][] = [[t('devicesPage.change.httpServiceAddress'), current.preview.address ?? intent.service_id]];
       if (sharing) rows.push([t('devicesPage.change.serviceUrl'), intent.endpoint]);
       renderFacts(rows);
-      renderApproval(current, t(sharing ? 'devicesPage.change.shareTcpServiceReview' : 'devicesPage.change.revokeTcpServiceReview'));
+      if (sharing) {
+        const scope = [];
+        if (intent.audience !== 'home_commands') scope.push(t('devicesPage.change.shareTcpServiceReview'));
+        if (intent.audience && intent.audience !== 'paired_nodes') scope.push(t('devicesPage.change.shareTcpHomeReview'));
+        renderApproval(current, scope.join(' '));
+      } else {
+        renderApproval(current, t('devicesPage.change.revokeTcpServiceReview'));
+      }
       return;
     }
     if (intent.operation === 'prepare_colab') {

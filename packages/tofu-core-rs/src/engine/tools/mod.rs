@@ -18,6 +18,7 @@
 
 pub mod browser;
 pub mod command;
+pub(super) mod command_services;
 pub mod project_checkers;
 pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
@@ -732,6 +733,8 @@ impl ProductionToolPort {
                         self.registry.clone(),
                         self.default_command_timeout,
                         scratch_env,
+                        self.web_config.home_resources.as_ref(),
+                        self.web_config.timeout,
                         &args,
                         cancel,
                     )
@@ -1260,6 +1263,47 @@ mod tests {
         assert!(matches!(port.run(&registered, &cancel), ToolRun::Finished { output, is_error: false }
             if output == format!("wrote {} bytes to {uri}", payload.len())));
         peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_command_binds_named_services_once_and_releases_at_exit() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::network::relay_socket::{socket_address, HOME_COMMAND_TCP_FRAME};
+
+        let root = temp_workspace("home-command-tcp");
+        let listener = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let call = ToolCall {
+            id: "service-command".into(), name: "run_command".into(),
+            arguments: json!({
+                "command": "printf '%s %s' \"$DB\" \"$OTHER_DB\"",
+                "services": {"DB":"tofu://service/db", "OTHER_DB":"tofu://service/db"}
+            }).to_string(),
+        };
+        let cancel = CancelToken::new();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        assert!(matches!(port.run(&call, &cancel),
+            ToolRun::RefusedBeforeEntry {reason} if reason.contains("cannot use Home TCP")));
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut prefix = [0; 10];
+            socket.read_exact(&mut prefix).unwrap();
+            assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+            let mut payload = vec![0; usize::from(u16::from_be_bytes(prefix[8..].try_into().unwrap()))];
+            socket.read_exact(&mut payload).unwrap();
+            assert_eq!(payload[0], HOME_COMMAND_TCP_FRAME);
+            assert_eq!(serde_json::from_slice::<Value>(&payload[1..]).unwrap(), json!(["db"]));
+            socket.write_all(&[0]).unwrap();
+            socket.write_all(&12345u16.to_be_bytes()).unwrap();
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+        });
+        assert!(matches!(port.run(&call, &cancel), ToolRun::Finished {output, is_error: false}
+            if output.contains("127.0.0.1:12345 127.0.0.1:12345")));
+        server.join().unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 

@@ -379,7 +379,7 @@ impl BackgroundCommandHandle {
     /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
     /// tracking its liveness until physical exit.
     #[allow(clippy::too_many_arguments)]
-    pub fn spawn_tracker(
+    pub(super) fn spawn_tracker(
         owner_user_id: u64,
         task_id: String,
         command_id: String,
@@ -388,6 +388,7 @@ impl BackgroundCommandHandle {
         mut child: Child,
         stdout_handle: Option<JoinHandle<String>>,
         stderr_handle: Option<JoinHandle<String>>,
+        services: Option<super::tools::command_services::CommandServiceLease>,
     ) -> Arc<Self> {
         let running = Arc::new(AtomicBool::new(true));
         let exit_code = Arc::new(Mutex::new(None));
@@ -395,6 +396,7 @@ impl BackgroundCommandHandle {
         let code_slot = Arc::clone(&exit_code);
         let reaper = thread::spawn(move || {
             let status = child.wait().ok();
+            drop(services);
             if let Some(h) = stdout_handle {
                 let _ = h.join();
             }

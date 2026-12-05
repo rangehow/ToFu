@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "撤销通过此资源地址读取服务的权限。",
   "devicesPage.change.shareTcpService": "共享 TCP 服务",
   "devicesPage.change.revokeTcpService": "撤销 TCP 服务共享",
+  "devicesPage.change.shareTcpHomeReview": "获准的 Home 命令可以通过临时本机回环地址访问此端点。命令运行期间，Home 上的其他本地程序也可连接该地址。",
   "devicesPage.change.shareTcpServiceReview": "与此 Home 配对的节点可以通过这个指定端点双向传输应用数据。",
   "devicesPage.change.revokeTcpServiceReview": "断开活动连接并撤销通过此资源地址访问的权限。",
   "devicesPage.change.sharePublicSite": "共享公开站点",

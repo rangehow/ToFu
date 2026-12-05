@@ -67,13 +67,20 @@ it('shows the logical address, exact HTTP endpoint and paired audience before ap
   }
 });
 
-it('shows the paired-node TCP access before confirming the shared destination', async () => {
+it.each([
+  { label: 'an existing paired-node review', audience: undefined, home: false, paired: true },
+  { label: 'a Home-only review', audience: 'home_commands', home: true, paired: false },
+  { label: 'a combined review', audience: 'home_and_paired_nodes', home: true, paired: true },
+] as const)('shows the TCP audience for $label before confirmation', async ({ audience, home, paired }) => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: {
       address: 'tofu://service/builds',
-      intent: { operation: 'share_tcp_service', service_id: 'builds', endpoint: 'tcp://builds.internal:5432' },
+      intent: {
+        operation: 'share_tcp_service', service_id: 'builds', endpoint: 'tcp://builds.internal:5432',
+        ...(audience ? { audience } : {}),
+      },
     },
   };
   const confirm = vi.fn();
@@ -82,7 +89,8 @@ it('shows the paired-node TCP access before confirming the shared destination', 
   try {
     await vi.waitFor(() => expect(document.body.textContent).toContain('tofu://service/builds'));
     expect(document.body.textContent).toContain('tcp://builds.internal:5432');
-    expect(document.body.textContent).toContain(t('devicesPage.change.shareTcpServiceReview'));
+    expect(document.body.textContent?.includes(t('devicesPage.change.shareTcpServiceReview'))).toBe(paired);
+    expect(document.body.textContent?.includes(t('devicesPage.change.shareTcpHomeReview'))).toBe(home);
     expect(confirm).not.toHaveBeenCalled();
   } finally {
     close();

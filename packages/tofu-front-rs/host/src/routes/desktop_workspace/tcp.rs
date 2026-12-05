@@ -7,21 +7,18 @@ use super::{
 use http::Method;
 use serde_json::json;
 use std::{io, sync::Arc, time::Duration};
-use tofu_resource_fabric::{
-    network::{
-        tcp_service::{TunnelStreams, OPEN_COMMAND},
-        DataClassification, NetworkServiceExport,
-    },
-    NodeId,
+use tofu_resource_fabric::network::{
+    tcp_service::{TunnelStreams, OPEN_COMMAND},
+    NetworkServiceExport,
 };
 use tokio::{
-    net::UnixStream,
+    net::{TcpStream, UnixStream},
     sync::{oneshot, watch},
 };
 
 pub(super) struct TunnelState {
     provider: Link,
-    consumer: Link,
+    consumer: Option<Link>,
     grant: NetworkServiceExport,
     revision: i64,
     cancel: watch::Sender<bool>,
@@ -75,17 +72,18 @@ pub(in crate::routes) struct TcpAdmission {
     bridge: Arc<WorkspaceBridge>,
     id: String,
     provider: End,
-    consumer: End,
+    consumer: Option<End>,
     cancel: watch::Sender<bool>,
     provider_link: Link,
     expires: Option<tokio::time::Instant>,
+    settled: bool,
 }
 
 impl WorkspaceBridge {
     pub(in crate::routes) fn prepare_tcp(
         self: &Arc<Self>,
         provider: Link,
-        consumer: Link,
+        consumer: Option<Link>,
         grant: NetworkServiceExport,
         revision: i64,
     ) -> io::Result<TcpAdmission> {
@@ -98,7 +96,14 @@ impl WorkspaceBridge {
                 .and_then(|delay| tokio::time::Instant::now().checked_add(delay))
         });
         let (provider_end, provider_offers) = make_end(&provider, "egress", &cancel)?;
-        let (consumer_end, consumer_offers) = make_end(&consumer, "read", &cancel)?;
+        let consumer_end = consumer
+            .as_ref()
+            .map(|link| make_end(link, "read", &cancel))
+            .transpose()?;
+        let (consumer_end, consumer_offers) = match consumer_end {
+            Some((end, offers)) => (Some(end), Some(offers)),
+            None => (None, None),
+        };
         self.tcp.lock().unwrap().insert(
             id.clone(),
             TunnelState {
@@ -109,10 +114,11 @@ impl WorkspaceBridge {
                 cancel: cancel.clone(),
             },
         );
-        self.streams
-            .lock()
-            .unwrap()
-            .extend(provider_offers.into_iter().chain(consumer_offers));
+        self.streams.lock().unwrap().extend(
+            provider_offers
+                .into_iter()
+                .chain(consumer_offers.into_iter().flatten()),
+        );
         Ok(TcpAdmission {
             bridge: self.clone(),
             id,
@@ -121,6 +127,7 @@ impl WorkspaceBridge {
             cancel,
             provider_link: provider,
             expires,
+            settled: false,
         })
     }
 
@@ -138,16 +145,9 @@ impl WorkspaceBridge {
             .values()
             .filter(|tunnel| tunnel.provider.owner == owner && tunnel.revision < revision)
         {
-            let allowed = NodeId::parse(&tunnel.consumer.node).is_ok_and(|consumer| {
-                exports.iter().any(|export| {
-                    export == &tunnel.grant
-                        && export.is_active(now)
-                        && export.allows_consumer(&consumer)
-                        && export
-                            .data_policy
-                            .permits(DataClassification::Internal, true)
-                })
-            });
+            let allowed = exports
+                .iter()
+                .any(|export| export == &tunnel.grant && export.is_active(now));
             if !allowed {
                 tunnel.cancel.send_replace(true);
             }
@@ -162,7 +162,11 @@ impl WorkspaceBridge {
             .values()
             .filter(|tunnel| tunnel.provider.owner == owner)
         {
-            if tunnel.provider.credential == credential || tunnel.consumer.credential == credential
+            if tunnel.provider.credential == credential
+                || tunnel
+                    .consumer
+                    .as_ref()
+                    .is_some_and(|link| link.credential == credential)
             {
                 tunnel.cancel.send_replace(true);
             }
@@ -234,11 +238,11 @@ fn make_end(
 }
 
 impl TcpAdmission {
-    pub(in crate::routes) async fn connect(
-        self,
+    pub(in crate::routes) async fn connect_provider(
+        &self,
         commands: &Arc<DesktopCommands>,
         exact_target: &str,
-    ) -> io::Result<TunnelStreams> {
+    ) -> io::Result<()> {
         let mut cancelled = self.cancel.subscribe();
         let open = commands.workspace_command(
             &self.provider_link,
@@ -255,39 +259,59 @@ impl TcpAdmission {
         if result["connected"] != true {
             return Err(unavailable());
         }
+        Ok(())
+    }
+
+    pub(in crate::routes) fn serve_paired(self) -> io::Result<TunnelStreams> {
+        let consumer = self.consumer.as_ref().ok_or_else(unavailable)?;
         let reply = TunnelStreams {
-            download: self.consumer.streams.download.clone(),
-            upload: self.consumer.streams.upload.clone(),
+            download: consumer.streams.download.clone(),
+            upload: consumer.streams.upload.clone(),
         };
-        tokio::spawn(self.run());
+        tokio::spawn(self.run(None));
         Ok(reply)
     }
 
-    async fn run(mut self) {
+    pub(in crate::routes) async fn serve_home(self, socket: TcpStream) {
+        self.run(Some(socket)).await;
+    }
+
+    async fn run(mut self, local: Option<TcpStream>) {
         let mut cancelled = self.cancel.subscribe();
         let attach_timeout = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
         let connect = async {
             let [provider_read, provider_write] = &mut self.provider.ready;
-            let [consumer_read, consumer_write] = &mut self.consumer.ready;
+            let consumer_ready = async {
+                if let Some(consumer) = &mut self.consumer {
+                    let [download, upload] = &mut consumer.ready;
+                    tokio::try_join!(download, upload)?;
+                }
+                Ok(())
+            };
             tokio::time::timeout(attach_timeout, async {
-                tokio::try_join!(provider_read, provider_write, consumer_read, consumer_write)
+                tokio::try_join!(provider_read, provider_write, consumer_ready)
             })
             .await
             .map_err(io::Error::other)?
             .map_err(io::Error::other)?;
-            tokio::io::copy_bidirectional(&mut self.provider.socket, &mut self.consumer.socket)
-                .await?;
+            match (&mut self.consumer, local) {
+                (Some(consumer), None) => {
+                    tokio::io::copy_bidirectional(&mut self.provider.socket, &mut consumer.socket)
+                        .await?;
+                }
+                (None, Some(mut socket)) => {
+                    tokio::io::copy_bidirectional(&mut self.provider.socket, &mut socket).await?;
+                }
+                _ => return Err(io::ErrorKind::InvalidInput.into()),
+            }
             Ok::<_, io::Error>(())
         };
-        tokio::select! {
-            _ = cancelled.wait_for(|value| *value) => {}
-            () = expired(self.expires) => { self.cancel.send_replace(true); }
-            outcome = connect => {
-                if outcome.is_err() {
-                    self.cancel.send_replace(true);
-                }
-            }
-        }
+        self.settled = tokio::select! {
+            biased;
+            _ = cancelled.wait_for(|value| *value) => false,
+            () = expired(self.expires) => false,
+            outcome = connect => outcome.is_ok(),
+        };
     }
 }
 
@@ -301,8 +325,11 @@ async fn expired(deadline: Option<tokio::time::Instant>) {
 impl Drop for TcpAdmission {
     fn drop(&mut self) {
         self.bridge.tcp.lock().unwrap().remove(&self.id);
+        if !self.settled {
+            self.cancel.send_replace(true);
+        }
         let mut offers = self.bridge.streams.lock().unwrap();
-        for end in [&self.provider, &self.consumer] {
+        for end in std::iter::once(&self.provider).chain(&self.consumer) {
             offers.remove(&end.streams.download);
             offers.remove(&end.streams.upload);
         }

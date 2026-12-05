@@ -49,6 +49,7 @@ pub(crate) mod resource_download;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
 pub(super) mod coordinator_report;
+pub(in crate::engine) mod coordinator_board;
 mod coordinator_report_tasks;
 pub(super) mod device_wait;
 pub(super) mod timer_create;
@@ -144,6 +145,7 @@ pub struct ProductionToolPort {
     pub browser: Option<browser::BrowserTools>,
     pub pyhost: Option<Arc<PyHostClient>>,
     pub checklist: Arc<Mutex<Vec<Value>>>,
+    coordinator_board_observed: Mutex<Option<Value>>,
     pub tool_schemas: HashMap<String, Value>,
     pub default_command_timeout: Option<Duration>,
     /// Actor role in the multi-level autonomy model. `Unspecified` keeps the
@@ -203,6 +205,7 @@ impl ProductionToolPort {
             browser: None,
             pyhost: None,
             checklist: Arc::new(Mutex::new(Vec::new())),
+            coordinator_board_observed: Mutex::new(None),
             tool_schemas: builtin_tool_schemas(),
             default_command_timeout: None,
             session_role: SessionRole::Unspecified,
@@ -356,6 +359,12 @@ impl ProductionToolPort {
     }
 
     pub(super) fn with_coordinator_report(mut self, binding: coordinator_report::Binding) -> Self {
+        if binding.accepts_board_updates {
+            self.tool_schemas.insert(
+                coordinator_board::NAME.into(),
+                coordinator_board::specification()["function"]["parameters"].clone(),
+            );
+        }
         self.tool_schemas.insert(
             coordinator_report::NAME.into(),
             coordinator_report::specification(binding.accepts_files)["function"]["parameters"].clone(),
@@ -1041,6 +1050,18 @@ impl ProductionToolPort {
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_manage(ctx, &args, cancel)
                 }),
+                coordinator_board::NAME => {
+                    let Some(binding) = self.coordinator_report.as_ref().filter(|binding| binding.accepts_board_updates) else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Task progress requires the current bound Coordinator Attempt".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| {
+                        coordinator_board::execute(
+                            ctx, binding, &self.coordinator_board_observed, &self.checklist, &args, cancel,
+                        )
+                    })
+                }
                 coordinator_report::NAME => {
                     let Some(binding) = &self.coordinator_report else {
                         return ToolRun::RefusedBeforeEntry {

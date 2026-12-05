@@ -596,6 +596,7 @@
     pub(super) fn live_projection_request(attempt_id: &str, content: &str, now_ms: u64) -> EventRecordRequest {
         EventRecordRequest {
             worker_claim: None, model_continuation: Value::Null,
+            steer_delivery: None,
             attempt_id: attempt_id.to_owned(),
             task_id: "projection-head-task".to_owned(),
             terminal: false,
@@ -3588,6 +3589,7 @@ mod event_evidence_witness_tests {
     fn request() -> EventRecordRequest {
         EventRecordRequest {
             worker_claim: None, model_continuation: Value::Null, attempt_id: "a".to_owned(), task_id: "task".to_owned(),
+            steer_delivery: None,
             terminal: false, status: "running".to_owned(), slim: false,
             content: "汉字\"\\\n".repeat(8192), thinking: "思考\"\\\n".to_owned(),
             projection: Value::Null, projection_patch: None, projection_segments_stable: false,
@@ -4307,6 +4309,7 @@ mod event_evidence_witness_tests {
                 &mut settle,
                 &EventRecordRequest {
                     worker_claim: None,
+                    steer_delivery: None,
                     model_continuation: Value::Null,
                     attempt_id: "resumed-attempt".to_owned(),
                     task_id: String::new(),

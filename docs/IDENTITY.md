@@ -17,6 +17,13 @@ numeric owner from a transactionally locked Sidecar sequence. An account ID is
 never parsed into a number and an owner ID is never exposed as the account
 subject.
 
+The Rust login route verifies PBKDF2 and existing bcrypt password records.
+SQLite reads the verifier for the service's configured owner. A signed
+session command binds successful verification to the account's current
+password record and role. The Sidecar checks both and records the new
+credential and login time in one transaction. The plaintext session key
+appears only in the HTTP login response and cookie.
+
 ### Exact owner normalization
 
 Problem: generic `int(value)` silently truncated fractional IDs and accepted

@@ -7,6 +7,7 @@
 pub mod acceptance_records;
 pub mod account_patch;
 pub mod account_read;
+pub mod password_session;
 pub mod automation_agent;
 pub mod automation_flow;
 pub mod continuation_policy;
@@ -38,6 +39,7 @@ pub mod orchestration_role_chain;
 pub mod orchestration_subflow;
 pub mod pending_guidance;
 pub mod project_dispatch;
+pub mod coordinator_board;
 pub mod coordinator_report;
 pub mod coordinator_report_files;
 pub mod project_file_completion;

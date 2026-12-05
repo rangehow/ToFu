@@ -106,6 +106,10 @@ fn record_with_scope(
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let background_ack = get(payload, "background_command_ack");
     let task_event = get(payload, "task_event");
+    let steer_delivery = tofu_contracts::turn_steer::Delivery::from_event(
+        payload.get("steer_delivery"),
+        task_event.get("event").unwrap_or(&Value::Null),
+    ).map_err(crate::error::StorageError::protocol)?;
     if truthy(get(payload, "terminal")) || !background_ack.is_null() {
         let identity = session.fetch_one(
             "SELECT a.conversation_id FROM storage_generation_attempts a JOIN storage_conversation_turns t ON t.turn_id=a.turn_id WHERE a.attempt_id=? AND t.user_id=?",
@@ -210,6 +214,21 @@ fn record_with_scope(
         validate_task_carrier(task_event, user_id, &claim_task, &attempt_id, &flow_root)?;
     }
     let terminal = truthy(get(payload, "terminal"));
+    if steer_delivery.is_some() && (
+        get(payload, "worker_claim").is_null()
+        || terminal
+        || truthy(get(payload, "slim"))
+        || text_or(get(payload, "status"), "running") != "running"
+        || attempt.text("status") != "running"
+        || turn.text("status") != "running"
+        || turn.text("lane_id") != "main"
+        || !flow_root.is_empty()
+        || claim_task != format!("conversation-attempt:{attempt_id}")
+        || get(payload, "task_id").as_str() != Some(claim_task.as_str())
+        || text_or(get(payload, "event_type"), "projection_updated") != "projection_updated"
+    ) {
+        return fail("database_conflict", "Steer delivery requires its live main-lane Worker");
+    }
     require_publication_claim(
         session,
         if flow_root.is_empty() { &attempt_id } else { &flow_root },
@@ -217,7 +236,7 @@ fn record_with_scope(
         user_id,
         get(payload, "worker_claim"),
         terminal && !starts_effect,
-        !starts_effect,
+        !starts_effect && steer_delivery.is_none(),
         owner_only,
     )?;
     let now = payload_now(payload)?;
@@ -312,7 +331,8 @@ fn record_with_scope(
         if truthy(get(payload, "slim")) {
             return fail("database_protocol_error", "Slim turn events cannot carry a projection patch");
         }
-        text_patch = !terminal
+        text_patch = steer_delivery.is_none()
+            && !terminal
             && status == "running"
             && !segments_stable
             && background_ack.is_null()
@@ -431,6 +451,14 @@ fn record_with_scope(
     let mut preserved = preserve_guidance_answers(&as_obj(&wire_previous), &next)?;
     if let Some(previous) = wire_previous.as_object() {
         tofu_contracts::turn_steer::preserve_omitted_records(previous, &mut preserved);
+    }
+    if let Some(delivery) = &steer_delivery {
+        let Some(previous) = wire_previous.as_object() else {
+            return fail("database_conflict", "The Turn has no committed steer projection");
+        };
+        if let Err(message) = tofu_contracts::turn_steer::confirm_records(previous, &mut preserved, delivery) {
+            return fail("database_conflict", message);
+        }
     }
     if !py_eq(&Value::Object(preserved.clone()), &Value::Object(next.clone())) {
         next = preserved;
@@ -802,7 +830,7 @@ fn record_with_scope(
             }
         }
     }
-    Ok(json!({
+    let mut response = json!({
         "applied": true,
         "status": status,
         "projection_revision": new_revision,
@@ -810,7 +838,11 @@ fn record_with_scope(
         "task_event_count": task_event_count,
         "model_continuation_status": continuation_status,
         "_conversationSyncAttemptEvents": events,
-    }))
+    });
+    if let Some(delivery) = steer_delivery {
+        response["steer_delivery"] = json!(delivery);
+    }
+    Ok(response)
 }
 
 // ── private ports of `_model_continuation.py` / `storage/model_continuation.py`;

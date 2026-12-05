@@ -198,49 +198,7 @@ pub(crate) async fn put_review_record(
 }
 
 pub(crate) fn project_criteria(requirements: &Map<String, Value>, revision: i64) -> Value {
-    let criteria = requirements
-        .get("criteria")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let obj_gen = requirements
-        .get("objectiveGeneration")
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut constraints: Vec<Value> = criteria
-        .iter()
-        .filter(|item| item.get("kind").and_then(Value::as_str) == Some("constraint"))
-        .cloned()
-        .collect();
-    constraints.sort_by(|a, b| {
-        a.get("id")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .cmp(b.get("id").and_then(Value::as_str).unwrap_or(""))
-    });
-    let scope = json!([obj_gen, constraints]);
-
-    let mut projected = Vec::with_capacity(criteria.len());
-    for item in &criteria {
-        let kind = item.get("kind").and_then(Value::as_str).unwrap_or("");
-        let version_input = if kind == "requirement" {
-            json!([item, scope])
-        } else {
-            json!([item, obj_gen])
-        };
-        let digest = canonical_digest(&version_input);
-        projected.push(json!({
-            "id": item.get("id").cloned().unwrap_or(Value::Null),
-            "text": item.get("text").cloned().unwrap_or(Value::Null),
-            "kind": item.get("kind").cloned().unwrap_or(Value::Null),
-            "digest": digest,
-        }));
-    }
-    json!({
-        "requirementsRevision": revision,
-        "objective": requirements.get("objective").and_then(Value::as_str).unwrap_or(""),
-        "criteria": projected,
-    })
+    acceptance_records::project_criteria(requirements, revision, sha256_hex)
 }
 
 pub(crate) fn validate_and_generate_requirements(
@@ -573,27 +531,6 @@ async fn load_owned_artifact_meta(
         return Err(ReviewError::NotFound("not_found".to_owned()));
     }
     Ok(meta)
-}
-
-/// Requirement evidence never reads decisions, facts, or artifact output bodies.
-pub(crate) async fn read_turn_criteria(
-    routes: &NativeRoutes,
-    conversation: &str,
-    turn_id: &str,
-    owner: i64,
-    tenant: Option<&str>,
-) -> Result<Value, ReviewError> {
-    let turn = load_owned_ordinary_turn(routes, conversation, turn_id, owner).await?;
-    if turn.get("turnId").and_then(Value::as_str) != Some(turn_id)
-        || turn.get("conversationId").and_then(Value::as_str) != Some(conversation)
-    {
-        return Err(ReviewError::NotFound("not_found".to_owned()));
-    }
-    let record_turn_id = resolve_record_turn_id(routes, &turn, owner, tenant).await?;
-    let key = review_record_key(owner, tenant, "requirements", &json!([conversation, record_turn_id]));
-    let (requirements, revision) =
-        read_review_record(routes, TURN_REVIEW_NAMESPACE, &key, owner, tenant).await?;
-    Ok(project_criteria(&requirements, revision))
 }
 
 async fn build_turn_review_view(

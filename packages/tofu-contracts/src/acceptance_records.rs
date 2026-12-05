@@ -1,6 +1,9 @@
 //! Existing review record identities and the scoped SQL transport contract.
 use serde_json::{json, Map, Value};
 
+mod requirements;
+pub use requirements::{project_criteria, read_requirements, RequirementReadError};
+
 pub const ARTIFACT: &str = "artifact_review_v1";
 pub const TURN: &str = "turn_review_v1";
 pub const SCOPE: &str = "acceptance_review_scope";

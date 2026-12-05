@@ -258,16 +258,16 @@ fn exercise_file_grant(sqlite: bool) {
         "dependencies":[{"assignmentId":id,"grantRevision":1,"resultRevision":result,
             "checkpointSha":staged["checkpoint_sha"]}],
     });
-    let grant_downstream = |key: &str, body: Value| {
+    let grant_downstream = |key: &str, body: Value, status| {
         http.request_with_auth(
             "POST",
             ENDPOINT,
             &format!("Authorization: Bearer {TOKEN}\r\nIdempotency-Key: {key}"),
             Some(body),
-            &[200],
+            &[status],
         )
     };
-    let downstream = grant_downstream("downstream", downstream_request.clone());
+    let downstream = grant_downstream("downstream", downstream_request.clone(), 200);
     assert_eq!(downstream["data"]["dispatch"], "deferred", "{downstream}");
     assert_eq!(
         downstream["data"]["dependencyStates"][0]["status"],
@@ -319,11 +319,8 @@ fn exercise_file_grant(sqlite: bool) {
     );
     let mut stale = downstream_request;
     stale["dependencies"][0]["checkpointSha"] = json!("0".repeat(40));
-    let refused = grant_downstream("wrong-file-checkpoint", stale);
-    assert_eq!(
-        refused["data"]["dependencyStates"][0]["reason"],
-        "checkpoint_changed"
-    );
+    let refused = grant_downstream("wrong-file-checkpoint", stale, 409);
+    assert_eq!(refused["code"], "project_dispatch_refused");
     let admitted = dispatch_downstream();
     assert_eq!(admitted["data"]["dispatch"], "accepted", "{admitted}");
     assert_eq!(admitted["data"]["dependencyStates"][0]["status"], "ready");

@@ -73,6 +73,17 @@ fn tofudb_office_push_observes_native_report_publication_and_read() {
     verify(false, ReportExercise::OfficeLive);
 }
 
+#[test]
+fn sqlite_office_emits_a_committed_coordinator_board_update() {
+    verify(true, ReportExercise::BoardWriter);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_office_emits_a_committed_coordinator_board_update() {
+    verify(false, ReportExercise::BoardWriter);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReportExercise {
     Completion,
@@ -80,6 +91,7 @@ enum ReportExercise {
     TaskLinks,
     Files,
     OfficeLive,
+    BoardWriter,
 }
 
 fn verify(sqlite: bool, exercise: ReportExercise) {
@@ -87,6 +99,12 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let task_links = exercise == ReportExercise::TaskLinks;
     let report_files = exercise == ReportExercise::Files;
     let office_live = exercise == ReportExercise::OfficeLive;
+    let board_writer = exercise == ReportExercise::BoardWriter;
+    let instruction = if board_writer {
+        "Update the project task board."
+    } else {
+        "Publish the verified checkpoint."
+    };
     let root = scratch("coordinator-report-publication");
     let sql = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| {
@@ -233,7 +251,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     assert!(forged.starts_with("HTTP/1.1 403 "), "{forged}");
     let submitted = json_response(&request_with_body(
         initial.address, "POST", &path, None,
-        &json!({"commandId":"report-coordinator-turn","message":"Publish the verified checkpoint.",
+        &json!({"commandId":"report-coordinator-turn","message":instruction,
             "config":{"model":MODEL,"projectPath":project,"projectPaths":[project],"readOnlyPaths":[]}}).to_string(),
     ), 200);
     let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
@@ -281,6 +299,14 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     let office = office_live.then(|| OfficeProbe::subscribe(
         &api, foreign_office.as_ref().map_or(api.address, |server| server.address),
     ));
+    let board_probe = board_writer.then(|| {
+        let mut socket = office_socket(api.address, None);
+        office_send(&mut socket, json!({"action":"subscribe","channel":"office"}));
+        office_barrier(&mut socket, 1);
+        let baseline = json_response(&get(api.address, "/api/v4/router/office"), 200)["data"].clone();
+        assert_eq!(baseline["facts"], json!([]));
+        (socket, baseline)
+    });
     let (offer, observed) = mpsc::channel();
     let responder = thread::spawn(move || {
         let receive = || {
@@ -300,10 +326,27 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
                 .iter()
                 .any(|message| {
                     message["role"] == "user"
-                        && message["content"] == "Publish the verified checkpoint."
+                        && message["content"] == instruction
                 }),
             "{request}"
         );
+        if board_writer {
+            let tools = request["tools"].as_array().unwrap();
+            let offered = tools.iter().any(|tool| tool["function"]["name"] == "update_task_progress");
+            let report = tools.iter().any(|tool| tool["function"]["name"] == "report_to_user");
+            let arguments = json!({"summary":"Prototype verified",
+                "tasks":[{"title":"Deliver prototype","status":"completed"}]});
+            send(&mut wire, json!({"tool_calls":[{"index":0,"id":"commit-board-fixture",
+                "type":"function","function":{"name":"update_task_progress",
+                    "arguments":arguments.to_string()}}]}), "tool_calls");
+            let (mut wire, followup) = receive();
+            let receipt = followup["messages"].as_array().unwrap().iter()
+                .find(|row| row["role"] == "tool" && row["tool_call_id"] == "commit-board-fixture")
+                .map(|row| row["content"].clone());
+            send(&mut wire, json!({"content":"Board update checked.\n[END_TURN: done]"}), "stop");
+            offer.send(Some(json!({"offered":offered,"reportOffered":report,"tool":receipt}))).unwrap();
+            return;
+        }
         if !publish {
             send(
                 &mut wire,
@@ -388,6 +431,28 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
             "owner":1,"projectPath":project,"coordinatorId":CONVERSATION,"bindingRevision":1,
         })
     );
+    if let Some((mut socket, baseline)) = board_probe {
+        responder.join().unwrap();
+        let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
+        let progress = json_response(&get(api.address, &format!(
+            "/api/v4/project/coordination/progress?path={encoded}")), 200);
+        let delta = office_receive(&mut socket);
+        let receipt = receipt.unwrap();
+        assert!(
+            receipt["reportOffered"] == true && receipt["offered"] == true && progress["data"]["board"]["board"]["revision"] == 1
+                && delta.as_ref().is_some_and(|frame| frame["fact"] == "board"),
+            "native Coordinator board update not committed/streamed: receipt={receipt}, progress={progress}, delta={delta:?}",
+        );
+        let frame = delta.unwrap();
+        assert_eq!(frame["type"], "office.fact");
+        assert_eq!(frame["userId"], 1);
+        assert_eq!(frame["streamId"], baseline["streamId"]);
+        assert_eq!(frame["seq"], baseline["seq"].as_u64().unwrap() + 1);
+        assert_eq!(frame["key"], format!("board:{project}"));
+        assert_eq!(frame["revision"], 1);
+        assert!(!frame.to_string().contains("Deliver prototype"));
+        return;
+    }
     if !publish {
         responder.join().unwrap();
         let conversation_query =

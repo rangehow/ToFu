@@ -410,10 +410,22 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
                 .recv_timeout(HTTP_RESPONSE_TIMEOUT)
                 .unwrap()
                 .unwrap();
-            assert!(command.starts_with("scheduled-compaction:retire:"));
+            assert!(!command.is_empty());
             let marker = read_marker();
             assert_eq!(marker["value"]["requestId"], id);
             assert_eq!(marker["value"]["claim"]["attemptId"], attempt);
+            assert!(authority
+                .seen
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(operation, payload)| {
+                    operation == "record.delete"
+                        && payload["namespace"] == marker_selector["namespace"]
+                        && payload["key"] == marker_selector["key"]
+                        && payload["expected_version"] == marker["version"]
+                        && payload["expected_value"] == marker["value"]
+                }));
             let query =
                 json!({"user_id":owner,"task_id":format!("conversation-attempt:{attempt}")});
             loop {

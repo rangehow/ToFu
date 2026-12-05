@@ -25,6 +25,9 @@ mod adapter_status;
 #[cfg(target_os = "linux")]
 #[path = "native_routes_wave7/public_page.rs"]
 mod public_page;
+#[cfg(target_os = "linux")]
+#[path = "native_routes_wave7/tcp_forward.rs"]
+mod tcp_forward;
 
 #[derive(Default)]
 struct Wave7MockStore {

@@ -2440,6 +2440,55 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs
         handler: peer_public_page
+  /api/desktop/tcp-forward:
+    post:
+      operationId: desktop_open_tcp_forward
+      summary: Open an approved paired TCP service
+      description: Returns single-use stream IDs scoped to the caller's active Home pairing. Use GET on the download stream and PUT on the upload stream.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [node_id, service_id]
+              properties:
+                node_id: {type: string}
+                service_id: {type: string}
+      responses:
+        '200':
+          description: Consumer stream IDs for this TCP connection
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [download, upload]
+                properties:
+                  download: {type: string}
+                  upload: {type: string}
+        '400':
+          description: Invalid node or service ID
+        '401':
+          description: Paired bridge credential required
+        '403':
+          description: Pairing is unavailable to this credential
+        '404':
+          description: No approved online provider could open the endpoint
+        '503':
+          description: Resource authority unavailable
+      x-tofu-route:
+        rule: /api/desktop/tcp-forward
+        transport: http
+        responseContract: null
+        rawSuccess: true
+        public: false
+        bridge: true
+        requiredScopes: [agents:bridge]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs
+        handler: open
   /api/desktop/workspace-stream/{transfer_id}:
     get:
       operationId: desktop_receive_workspace_stream
@@ -39613,6 +39662,19 @@ paths:
                 additionalProperties: false
                 properties:
                   operation: {const: revoke_http_service}
+                  service_id: {type: string}
+              - type: object
+                required: [operation, service_id, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_tcp_service}
+                  service_id: {type: string}
+                  endpoint: {type: string, format: uri}
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: revoke_tcp_service}
                   service_id: {type: string}
               - type: object
                 required: [operation]

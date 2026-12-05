@@ -1879,3 +1879,82 @@ fn public_blocking_provider_terminal_evidence_tofudb() {
     backend.shutdown();
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn public_async_agent_requires_provider_terminal_evidence() {
+    const VALID_OUTPUT: &str = "A valid asynchronous deliverable.";
+    const UPSTREAM_PRIVATE: &str = "Private details from the provider";
+    let root = unique_test_dir("async-agent-terminal-tofudb");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    let credential = json!({
+        "owner_user_id": OWNER_ID, "tenant_id": "", "credential_id": "async-terminal-evidence",
+        "name": "Asynchronous terminal evidence", "prefix": "tofu_live_",
+        "scopes": ["agents:run", "tasks"],
+        "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
+        "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
+    });
+    client.command(
+        "credential.create", credential.as_object(), Some("async-terminal-owner"), None,
+    ).unwrap();
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        observed.fetch_add(1, Ordering::SeqCst);
+        let response = match request["messages"][0]["content"].as_str() {
+            Some("provider error") => json!({"error": {"message": UPSTREAM_PRIVATE}}),
+            Some("unfinished") => json!({"choices": [{"message": {"content": "A fragment."}}]}),
+            Some("ready") => json!({
+                "choices": [{"message": {"content": VALID_OUTPUT}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 5, "completion_tokens": 6, "total_tokens": 11},
+            }),
+            other => panic!("Unexpected asynchronous provider request {other:?}"),
+        }
+        .to_string();
+        write!(
+            socket,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len()
+        )
+        .unwrap();
+    });
+    seed_orchestration_role_model_route(&client, &root.join("data/config"), &provider.base_url());
+
+    let app = ComposedHttp::start(&root, &storage);
+    let mut submitted = Vec::new();
+    for (message, expected_terminal) in [("provider error", "error"), ("unfinished", "error"), ("ready", "done")] {
+        let accepted = app.request("POST", "/api/v4/agent/run", TOKEN, Some(json!({
+            "model": "off-1", "async": true,
+            "messages": [{"role": "user", "content": message}],
+        })), 202);
+        let task_id = accepted["data"]["task_id"].as_str().unwrap();
+        let path = format!("/api/v4/tasks/{task_id}/events");
+        wait_until("async task terminal event", || {
+            let events = app.request("GET", &path, TOKEN, None, 200);
+            (events["data"]["events"].as_array()?.len() == 2).then_some(())
+        });
+        submitted.push((path, expected_terminal));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+    drop(app);
+
+    let reopened = ComposedHttp::start(&root, &storage);
+    for (path, terminal) in submitted {
+        let replay = reopened.request("GET", &path, TOKEN, None, 200);
+        assert_eq!(replay["data"]["events"][0]["type"], "start");
+        let event = &replay["data"]["events"][1];
+        assert_eq!(event["type"], terminal);
+        if terminal == "done" {
+            assert_eq!(event["content"], VALID_OUTPUT);
+        } else {
+            assert!(!event.to_string().contains(UPSTREAM_PRIVATE));
+        }
+    }
+    drop(reopened);
+    drop(client);
+    backend.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}

@@ -375,6 +375,12 @@ pub fn execute_project_gate(
 /// Execute an immutable Project Brain checker with the command owner for
 /// process-group cleanup, timeouts, and credential scrubbing.
 pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
+    execute_registered_checker_with_cancel(project, definition, &CancelToken::new())
+}
+
+pub(super) fn execute_registered_checker_with_cancel(
+    project: &Path, definition: &Value, cancel: &CancelToken,
+) -> Value {
     let start = Instant::now();
     let outcome = (|| -> Result<CommandOutcome, &'static str> {
         let root = project.canonicalize().map_err(|_| "Project directory is unavailable")?;
@@ -401,7 +407,7 @@ pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
             extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
             tool_call_id: String::new(), registry: None,
         };
-        Ok(execute_prepared_command(&mut command, &spec, &CancelToken::new(), true))
+        Ok(execute_prepared_command(&mut command, &spec, cancel, true))
     })();
     let elapsed = start.elapsed().as_millis().min(i64::MAX as u128) as i64;
     match outcome {
@@ -423,6 +429,7 @@ pub fn execute_registered_checker(project: &Path, definition: &Value) -> Value {
 
 /// Validate a precise Git delta under the same policy for a queued writer,
 /// canonical-history reconciliation, and stable promotion.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_project_integration_gate(
     transaction: &tofu_project::git_lanes_engine::CandidateTransaction,
     base: &str,
@@ -430,6 +437,7 @@ pub fn verify_project_integration_gate(
     paths: &[String],
     retained_paths: &[String],
     command: Option<&str>,
+    registered: Option<&super::project_checkers::ProjectCheckers<'_>>,
     cancel: &CancelToken,
 ) -> tofu_project::error::ProjectResult<()> {
     use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, gcp_semantic_gate_paths};
@@ -442,19 +450,58 @@ pub fn verify_project_integration_gate(
     if command.is_none() && !gcp_semantic_gate_paths(paths).is_empty() {
         return Err(ProjectError::value("This revision requires a configured integration test command"));
     }
-    if let Some(command) = command {
+    let builtin_files = retained_paths.iter().filter(|path| {
+        [".json", ".js", ".mjs", ".cjs"].iter().any(|suffix| path.ends_with(suffix))
+    }).collect::<Vec<_>>();
+    if command.is_some() || registered.is_some_and(|checkers| !checkers.is_empty()) || !builtin_files.is_empty() {
         transaction.check_checkout(target, |checkout| {
-            for name in retained_paths.iter().filter(|path| path.ends_with(".json")) {
-                let path = checkout.join(name).canonicalize().map_err(|_| ProjectError::value("A changed JSON file is inaccessible"))?;
+            for name in builtin_files {
+                let path = checkout.join(name).canonicalize().map_err(|_| ProjectError::value("A changed source file is inaccessible"))?;
                 if !path.starts_with(checkout) || !path.is_file() {
-                    return Err(ProjectError::value("A changed JSON file is outside the verification checkout"));
+                    return Err(ProjectError::value("A changed source file is outside the verification checkout"));
                 }
-                let file = std::fs::File::open(path).map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
-                serde_json::from_reader::<_, serde_json::Value>(file)
-                    .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+                if name.ends_with(".json") {
+                    let file = std::fs::File::open(path).map_err(|_| ProjectError::value("Cannot open a changed JSON file"))?;
+                    serde_json::from_reader::<_, serde_json::Value>(file)
+                        .map_err(|error| ProjectError::value(format!("{name}: {error}")))?;
+                } else {
+                    check_javascript_syntax(checkout, &path, name, cancel)?;
+                }
             }
-            execute_project_gate(command, checkout, base, target, cancel).map_err(ProjectError::value)
+            if let Some(command) = command {
+                execute_project_gate(command, checkout, base, target, cancel).map_err(ProjectError::value)?;
+                transaction.require_unchanged_checkout(checkout, target)?;
+            }
+            if let Some(checkers) = registered {
+                checkers.run(checkout, target, cancel, || transaction.require_unchanged_checkout(checkout, target))?;
+            }
+            Ok(())
         })?;
+    }
+    if let Some(checkers) = registered {
+        checkers.check_unchanged()?;
+    }
+    Ok(())
+}
+
+fn check_javascript_syntax(
+    checkout: &Path, source: &Path, name: &str, cancel: &CancelToken,
+) -> tofu_project::error::ProjectResult<()> {
+    use tofu_project::error::ProjectError;
+    const JAVASCRIPT_SYNTAX_DEADLINE: Duration = Duration::from_secs(30);
+    let extension = if name.ends_with(".cjs") { "cjs" } else { "mjs" };
+    let input = checkout.join(".git").join(format!("tofu-syntax.{extension}"));
+    std::fs::copy(source, &input).map_err(|_| ProjectError::value("Cannot stage JavaScript syntax input"))?;
+    let mut command = Command::new("node");
+    command.arg("--check").arg(&input);
+    let spec = CommandSpec {
+        command: String::new(), cwd: checkout.to_owned(), timeout: Some(JAVASCRIPT_SYNTAX_DEADLINE),
+        extra_env: BTreeMap::new(), owner_user_id: 0, task_id: String::new(),
+        tool_call_id: String::new(), registry: None,
+    };
+    let outcome = execute_prepared_command(&mut command, &spec, cancel, true);
+    if outcome.is_error() && outcome.error_kind.as_deref() != Some("spawn_failed") {
+        return Err(ProjectError::value(format!("JavaScript syntax check failed for {name}")));
     }
     Ok(())
 }

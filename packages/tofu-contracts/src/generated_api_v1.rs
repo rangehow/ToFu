@@ -314,6 +314,22 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "peer_public_page",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/desktop/tcp-forward"),
+        rule: "/api/desktop/tcp-forward",
+        operation_id: Some("desktop_open_tcp_forward"),
+        transport: Transport::Http,
+        response_contract: None,
+        raw_success: true,
+        scope: None,
+        public: Some(false),
+        required_scopes: Some(&["agents:bridge"]),
+        bridge: true,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs",
+        handler: "open",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/desktop/workspace-stream/{transfer_id}"),
         rule: "/api/desktop/workspace-stream/<transfer_id>",
@@ -20443,6 +20459,26 @@ pub struct DesktopBorrowPublicPageResponseN200 {
     pub body_b64: String,
     #[serde(rename = "truncated")]
     pub truncated: bool,
+}
+
+/// JSON request body of `POST /api/desktop/tcp-forward`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopOpenTcpForwardRequest {
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    #[serde(rename = "service_id")]
+    pub service_id: String,
+}
+
+/// `200` JSON response of `POST /api/desktop/tcp-forward`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopOpenTcpForwardResponseN200 {
+    #[serde(rename = "download")]
+    pub download: String,
+    #[serde(rename = "upload")]
+    pub upload: String,
 }
 
 /// Path and query parameters of `GET /api/desktop/workspace-stream/{transfer_id}`.

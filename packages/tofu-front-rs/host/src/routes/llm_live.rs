@@ -1183,13 +1183,13 @@ async fn handle_agent_run(
                     ).await;
                     match result {
                         Ok(response) if (200..300).contains(&response.status) => {
-                            match serde_json::from_slice::<Value>(&response.body) {
-                                Ok(raw) if raw.is_object() => {
+                            match parse_blocking_completion(&target.protocol, &response.body) {
+                                Ok(raw) => {
                                     let (content, usage, finish_reason) =
                                         extract_completion_parts(&target.protocol, &raw, &target.model_id);
                                     ("done", json!({"content": content, "usage": usage, "finishReason": finish_reason}))
                                 }
-                                _ => ("error", json!({"error": "Provider returned invalid JSON."})),
+                                Err(detail) => ("error", json!({"error": detail})),
                             }
                         }
                         Ok(response) => ("error", json!({"error": format!("Upstream HTTP {}", response.status)})),

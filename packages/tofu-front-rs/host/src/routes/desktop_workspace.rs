@@ -29,6 +29,8 @@ use tofu_resource_fabric::{
     workspace_execution::{WorkspaceExecCommand, WorkspaceExecResult},
     workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
+mod tcp;
+
 use tokio::{
     io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -45,6 +47,7 @@ pub(crate) struct Link {
 #[derive(Default)]
 pub(crate) struct WorkspaceBridge {
     streams: Mutex<HashMap<String, StreamOffer>>,
+    tcp: Mutex<HashMap<String, tcp::TunnelState>>,
 }
 
 struct StreamOffer {
@@ -52,6 +55,7 @@ struct StreamOffer {
     method: Method,
     tier: &'static str,
     stream: LocalStream,
+    tunnel: Option<tcp::TunnelHalf>,
 }
 
 struct Active<'a> {
@@ -101,6 +105,7 @@ impl WorkspaceBridge {
         Ok(BodyExt::boxed(DesktopStreamBody {
             reader: BufReader::new(reader),
             completion: Some(StreamCompletion(task)),
+            tunnel: None,
         }))
     }
 
@@ -233,14 +238,10 @@ impl WorkspaceBridge {
         params: Value,
         stream: Option<LocalStream>,
     ) -> io::Result<Value> {
-        let mut nonce = [0; 16];
-        use ring::rand::SecureRandom;
-        ring::rand::SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| unavailable())?;
+
         let active = Active {
             bridge: self,
-            id: hex::encode(nonce),
+            id: stream_id()?,
         };
         if let Some(stream) = stream {
             let (method, tier) = match command {
@@ -256,6 +257,7 @@ impl WorkspaceBridge {
                     method,
                     tier,
                     stream,
+                    tunnel: None,
                 },
             );
         }
@@ -308,7 +310,7 @@ where
     let Some(principal) = principal else {
         return empty(StatusCode::UNAUTHORIZED);
     };
-    let Some(offer) = routes
+    let Some(mut offer) = routes
         .workspace_bridge
         .claim(request.method(), id, principal)
     else {
@@ -328,29 +330,56 @@ where
     let Ok(mut stream) = opened else {
         return empty(StatusCode::SERVICE_UNAVAILABLE);
     };
+    let mut tunnel = offer.tunnel.take();
+    if let Some(half) = &mut tunnel {
+        half.attached();
+    }
     if offer.method == Method::GET {
         return Response::builder()
             .status(StatusCode::OK)
             .header(http::header::CONTENT_TYPE, "application/octet-stream")
             .header(http::header::CACHE_CONTROL, "no-store")
-            .body(BodyExt::boxed(DesktopStreamBody { reader: BufReader::new(stream), completion: None }))
+            .body(BodyExt::boxed(DesktopStreamBody { reader: BufReader::new(stream), completion: None, tunnel }))
             .expect("workspace stream response");
     }
     let mut body = request.into_body();
-    while let Some(frame) = body.frame().await {
-        let Ok(frame) = frame else {
-            return empty(StatusCode::BAD_REQUEST);
-        };
-        if let Ok(data) = frame.into_data() {
-            if stream.write_all(&data).await.is_err() {
-                return empty(StatusCode::CONFLICT);
+    let upload = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(frame) = frame else {
+                return StatusCode::BAD_REQUEST;
+            };
+            if let Ok(data) = frame.into_data() {
+                if stream.write_all(&data).await.is_err() {
+                    return StatusCode::CONFLICT;
+                }
             }
         }
+        match stream.shutdown().await {
+            Ok(()) => StatusCode::NO_CONTENT,
+            Err(_) => StatusCode::CONFLICT,
+        }
+    };
+    let status = if let Some(half) = &mut tunnel {
+        tokio::select! {
+            status = upload => status,
+            () = half.cancelled() => StatusCode::CONFLICT,
+        }
+    } else {
+        upload.await
+    };
+    if status == StatusCode::NO_CONTENT {
+        if let Some(half) = &mut tunnel {
+            half.finish();
+        }
     }
-    match stream.shutdown().await {
-        Ok(()) => empty(StatusCode::NO_CONTENT),
-        Err(_) => empty(StatusCode::CONFLICT),
-    }
+    empty(status)
+}
+
+fn stream_id() -> io::Result<String> {
+    use ring::rand::SecureRandom;
+    let mut nonce = [0; 16];
+    ring::rand::SystemRandom::new().fill(&mut nonce).map_err(|_| unavailable())?;
+    Ok(hex::encode(nonce))
 }
 
 fn unavailable() -> io::Error {
@@ -368,6 +397,10 @@ fn empty(status: StatusCode) -> Response<BoxBody> {
         .expect("workspace stream response")
 }
 
+fn tcp_stream_closed() -> BoxError {
+    io::Error::new(io::ErrorKind::ConnectionAborted, "TCP service access ended").into()
+}
+
 struct StreamCompletion(tokio::task::JoinHandle<io::Result<()>>);
 
 impl Drop for StreamCompletion {
@@ -379,6 +412,7 @@ impl Drop for StreamCompletion {
 struct DesktopStreamBody {
     reader: BufReader<UnixStream>,
     completion: Option<StreamCompletion>,
+    tunnel: Option<tcp::TunnelHalf>,
 }
 
 impl hyper::body::Body for DesktopStreamBody {
@@ -389,11 +423,20 @@ impl hyper::body::Body for DesktopStreamBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, BoxError>>> {
+        if self.tunnel.as_ref().is_some_and(tcp::TunnelHalf::is_cancelled) {
+            return Poll::Ready(Some(Err(tcp_stream_closed())));
+        }
         let reader = Pin::new(&mut self.reader);
         match reader.poll_fill_buf(context) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Err(error)) => Poll::Ready(Some(Err(error.into()))),
             Poll::Ready(Ok([])) => {
+                if let Some(half) = &mut self.tunnel {
+                    if half.is_cancelled() {
+                        return Poll::Ready(Some(Err(io::Error::new(io::ErrorKind::ConnectionAborted, "TCP service access ended").into())));
+                    }
+                    half.finish();
+                }
                 let Some(completion) = self.completion.as_mut() else {
                     return Poll::Ready(None);
                 };

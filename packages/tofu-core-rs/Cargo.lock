@@ -2374,6 +2374,7 @@ dependencies = [
  "tofu-storage-client",
  "tofu-tasks-handlers",
  "tofu-tools",
+ "tofu-turn-lifecycle",
  "tokio",
  "url",
  "webpki-roots",

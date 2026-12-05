@@ -101,6 +101,8 @@ enum DevicesRoute {
     Fabric,
     FabricConfig,
     FabricPeerPublicPage,
+    #[cfg(unix)]
+    FabricTcpForward,
     FabricSshDiscover(String),
     FabricChangeCreate,
     FabricChange(String),
@@ -115,6 +117,8 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/devices/fabric" | "/api/v4/resources" => Some(DevicesRoute::Fabric),
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
         PEER_PAGE_PATH => Some(DevicesRoute::FabricPeerPublicPage),
+        #[cfg(unix)]
+        tofu_resource_fabric::network::tcp_service::OPEN_PATH => Some(DevicesRoute::FabricTcpForward),
         "/api/v4/resources/changes" => Some(DevicesRoute::FabricChangeCreate),
         "/api/v4/desktop/status" => Some(DevicesRoute::DesktopStatus),
         "/api/v4/desktop/device-waits" => Some(DevicesRoute::DeviceWaits),
@@ -220,6 +224,8 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
 
 pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     match match_route(path) {
+        #[cfg(unix)]
+        Some(DevicesRoute::FabricTcpForward) => *method == Method::POST,
         Some(
             DevicesRoute::DeviceWaitCancel(_)
             | DevicesRoute::DesktopNodeConfirm(_)
@@ -283,6 +289,13 @@ pub(crate) async fn handle(
                 return None;
             }
             Some(fabric::peer_public_page(routes, method, headers, body, principal, request_id).await)
+        }
+        #[cfg(unix)]
+        DevicesRoute::FabricTcpForward => {
+            if method != Method::POST {
+                return None;
+            }
+            Some(fabric::tcp::open(routes, method, body, principal, request_id).await)
         }
         DevicesRoute::FabricChangeCreate if method == Method::POST => Some(
             fabric::changes_api::create(routes, method, path, headers, body, principal, request_id).await
@@ -2308,6 +2321,8 @@ async fn detach_desktop_tokens(
     let scope = dispatch::CommandBinding::owner_scope(owner, &detach.tenant);
     let mut disconnected = std::collections::BTreeSet::new();
     for credential in &credentials {
+        #[cfg(unix)]
+        routes.workspace_bridge.close_tcp_credential(owner, credential);
         routes
             .resource_presence
             .forget_credential(owner, credential);
@@ -3228,6 +3243,10 @@ async fn commit_device_policy(
         .get("version")
         .and_then(Value::as_i64)
         .unwrap_or(expected_version + 1);
+    #[cfg(unix)]
+    if !check_only {
+        routes.workspace_bridge.recheck_tcp_ceilings(owner, |node| ceiling_tiers(updated, node)["egress"] == true);
+    }
     routes.notify_devices_changed(owner);
     Ok(rev)
 }
@@ -3504,6 +3523,8 @@ async fn handle_desktop_node_confirm(
         ).await;
         return Some(match result {
             Ok(receipt) => {
+                #[cfg(unix)]
+                routes.workspace_bridge.close_tcp_credential(owner, &request.old_credential);
                 routes.notify_devices_changed(owner);
                 v4_json_response(method, StatusCode::OK, &receipt, request_id)
             }

@@ -84,24 +84,9 @@ fn fetch(page: &PublicPage, home: Option<&str>, as_json: bool) -> Result<u16, St
 }
 
 fn borrow(url: &str, home: Option<&str>, as_json: bool, service: bool) -> Result<u16, String> {
-    let attachments = config::attachments()?;
-    let attachment = select_home(&attachments, home)?;
-    let base = attachment["url"]
-        .as_str()
-        .and_then(|url| pairing::http_base(url).ok())
-        .ok_or("The saved Home address is invalid.")?;
-    let secret = attachment["secret"]
-        .as_str()
-        .filter(|value| !value.is_empty())
-        .ok_or("The saved Home pairing has no credential.")?;
-    let identity = config::node_identity()?;
-    let node_id = tofu_resource_fabric::NodeId::parse(identity.node_id)
-        .map_err(|error| error.message)?;
-    let request = PeerPageRequest {
-        node_id,
-        url: url.into(),
-    };
-    match http::borrow_public_page(&base, secret, &request, service || !as_json)? {
+    let PairedHome { base, secret, node_id } = paired_home(home)?;
+    let request = PeerPageRequest { node_id, url: url.into() };
+    match http::borrow_public_page(&base, &secret, &request, service || !as_json)? {
         BorrowedPage::Buffered(reply) => display(reply, true, as_json),
         BorrowedPage::Stream(response) => {
             let mut body = response.into_reader();
@@ -116,6 +101,29 @@ fn borrow(url: &str, home: Option<&str>, as_json: bool, service: bool) -> Result
             }
         }
     }
+}
+
+pub(crate) struct PairedHome {
+    pub base: String,
+    pub secret: String,
+    pub node_id: tofu_resource_fabric::NodeId,
+}
+
+pub(crate) fn paired_home(home: Option<&str>) -> Result<PairedHome, String> {
+    let attachments = config::attachments()?;
+    let attachment = select_home(&attachments, home)?;
+    let base = attachment["url"]
+        .as_str()
+        .and_then(|url| pairing::http_base(url).ok())
+        .ok_or("The saved Home address is invalid.")?;
+    let secret = attachment["secret"]
+        .as_str()
+        .filter(|value| !value.is_empty())
+        .ok_or("The saved Home pairing has no credential.")?;
+    let identity = config::node_identity()?;
+    let node_id = tofu_resource_fabric::NodeId::parse(identity.node_id)
+        .map_err(|error| error.message)?;
+    Ok(PairedHome { base, secret: secret.to_owned(), node_id })
 }
 
 fn select_home<'a>(

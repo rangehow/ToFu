@@ -1039,21 +1039,29 @@ impl TaskExecutionPort for NativeExecution {
     ) -> Result<Value, TaskExecutionFailure> {
         use tofu_core_rs::engine::cancel::CancelToken;
         use tofu_core_rs::engine::tools::command::verify_project_integration_gate;
+        use tofu_core_rs::engine::tools::project_checkers::ProjectCheckers;
+        use tofu_project::error::ProjectError;
         use tofu_project::git_lanes_engine::update_integration_refs;
 
-        let authenticated = u64::try_from(owner).is_ok_and(|owner| {
-            self.compaction_storage.as_ref().is_some_and(|(client, _)| client.owner_id() == owner)
-        });
-        if !authenticated {
+        let Some((client, _)) = self.compaction_storage.as_ref().filter(|(client, _)| {
+            u64::try_from(owner).ok() == Some(client.owner_id())
+        }) else {
             return Err(Self::failure(HostError::UnauthorizedOwner));
-        }
+        };
         let cancel = CancelToken::new();
         update_integration_refs(project, action, || {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default().as_millis().try_into().unwrap_or(u64::MAX)
         }, |transaction, base, target, command| {
             let (paths, retained) = transaction.change_inventory(base, target)?;
-            verify_project_integration_gate(transaction, base, target, &paths, &retained, command, &cancel)
+            let checkers = if matches!(action, tofu_project::git_lanes_engine::IntegrationRefAction::Promote { .. }) {
+                let project_key = transaction.project_root().to_str()
+                    .ok_or_else(|| ProjectError::value("Invalid project path"))?;
+                Some(ProjectCheckers::load(client, project_key, "", "release")?)
+            } else {
+                None
+            };
+            verify_project_integration_gate(transaction, base, target, &paths, &retained, command, checkers.as_ref(), &cancel)
         }).map_err(|error| TaskExecutionFailure::new(
             StatusCode::CONFLICT, "integration_ref_update_refused",
             "Integration ref update refused", error.to_string(),

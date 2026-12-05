@@ -79,6 +79,10 @@ impl CandidateTransaction {
         Ok(gates.remove("tofu.integrationtestcommand"))
     }
 
+    pub fn project_root(&self) -> &Path {
+        &self.root
+    }
+
     pub fn check_changes(&self, target: &str) -> ProjectResult<()> {
         self.check_changes_from(&self.base, target)
     }
@@ -202,12 +206,32 @@ impl CandidateTransaction {
         )?;
         git(&checkout, &["checkout", "--detach", target], true)?;
         run(&checkout)?;
+        self.require_unchanged_checkout(&checkout, target)
+    }
+
+    pub fn require_unchanged_checkout(&self, checkout: &Path, target: &str) -> ProjectResult<()> {
+        checked_oid(target)?;
+        let entries = git(checkout, &["ls-files", "-v", "-z"], true)?;
+        let hidden = entries
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter_map(|entry| entry.first())
+            .any(|tag| *tag == b'S' || tag.is_ascii_lowercase());
         let diff = git(
-            &checkout,
-            &["diff", "--quiet", "--no-ext-diff", "HEAD", "--"],
+            checkout,
+            &[
+                "-c",
+                "core.fileMode=true",
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "HEAD",
+                "--",
+            ],
             false,
         )?;
-        if diff.code != 0 || revision(&checkout, "HEAD")?.as_deref() != Some(target) {
+        if hidden || diff.code != 0 || revision(checkout, "HEAD")?.as_deref() != Some(target) {
             return Err(lane_err(
                 "The project gate changed tracked candidate sources",
             ));

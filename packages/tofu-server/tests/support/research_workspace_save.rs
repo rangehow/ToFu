@@ -49,6 +49,26 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         }),
         "existing-frozen-workspace",
     );
+    for (direction, protected) in [
+        (
+            "Selected scope",
+            json!({"selected_idea_id":"owned-selection"}),
+        ),
+        (
+            "Compiled scope",
+            json!({"compilation":{"status":"failing","detail":"Previous build"}}),
+        ),
+    ] {
+        let protected_hash = &direction_read_candidates(direction)[0].0;
+        seed(
+            "research.workspace.put",
+            json!({
+                "user_id":1,"paper_hash":protected_hash,"lang":"en",
+                "expected_revision":0,"updated_at":1000,"workspace":protected
+            }),
+            protected_hash,
+        );
+    }
     let server = start_server_at_connection(root, connection, |_, _| {});
     let route = "/api/v4/research/workspace";
     let get = || {
@@ -96,7 +116,7 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     // Protected artifacts, selection and receipts cannot be introduced via a text save.
     for forged in [
         json!({"selected_idea_id":"forged","selected_idea_source_task_id":"foreign"}),
-        json!({"source_files":[{"path":"paper.tex","content":"unadmitted source"}]}),
+        json!({"source_files":[{"path":"../paper.tex","content":"unadmitted source"}]}),
         json!({"compilation":{"status":"passing","build":{"artifact_ref":"foreign"}}}),
         json!({"runs":[{"id":"fabricated","execution_status":"completed","status":"passed"}]}),
         json!({"history":{"head":"0".repeat(64),"count":1}}),
@@ -165,4 +185,106 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         }
         assert_eq!(get()["data"], winner["data"]);
     }
+
+    for (direction, encoded) in [
+        ("Frozen scope", "Frozen%20scope"),
+        ("Selected scope", "Selected%20scope"),
+        ("Compiled scope", "Compiled%20scope"),
+    ] {
+        let get = || {
+            json_response(
+                &request(
+                    server.address,
+                    "GET",
+                    &format!("{route}?direction={encoded}"),
+                ),
+                200,
+            )
+        };
+        let before = get();
+        let packet = json!({"direction":direction,"lang":"en","expected_revision":1,
+            "workspace":{"source_files":[{"path":"main.tex","content":"Would bypass owner workflow"}]}});
+        let refused = json_response(
+            &request_with_body(server.address, "PUT", route, None, &packet.to_string()),
+            501,
+        );
+        assert_eq!(refused["code"], "research_workspace_workflow_required");
+        assert_eq!(get()["data"], before["data"]);
+    }
+
+    let created = json_response(
+        &put(
+            2,
+            json!({"source_files":[
+                {"path":"main.tex","content":"original"},
+                {"path":"old.tex","content":"delete me"},
+                {"path":"sections/keep.tex","content":"unchanged"}
+            ]}),
+        ),
+        200,
+    );
+    assert_eq!(created["data"]["workspace"]["revision"], 3);
+    let precise = "  中文 café 🧪\r\n\n ";
+    let proposal = json!({"source_files":[
+        {"path":"main.tex","content":precise,"sha256":"forged","updated_at":0},
+        {"path":"sections/keep.tex","content":"unchanged","sha256":"forged","updated_at":0},
+        {"path":"sections/new.tex","content":"\\input{literal}\n"}
+    ]});
+    let edited = json_response(&put(3, proposal.clone()), 200);
+    let committed = &edited["data"]["workspace"];
+    assert_eq!(committed["revision"], 4);
+    let files = committed["source_files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["content"], precise);
+    assert_eq!(
+        files[0]["sha256"],
+        tofu_research::json_util::sha256_hex(precise.as_bytes())
+    );
+    assert_eq!(files[0]["updated_at"], committed["updated_at"]);
+    assert_eq!(files[1], created["data"]["workspace"]["source_files"][2]);
+    assert_eq!(files[2]["path"], "sections/new.tex");
+    assert_eq!(get()["data"], edited["data"]);
+    let stale = json_response(&put(3, proposal), 409);
+    assert_eq!(stale["code"], "research_workspace_stale");
+    for invalid in [
+        json!([{"path":"sections","content":"plain"},{"path":"sections/keep.tex","content":"nested"}]),
+        json!([{"path":"main.tex","content":"first"},{"path":"MAIN.tex","content":"second"}]),
+        json!([{"path":"parts/../main.tex","content":"normalized alias"}]),
+        json!([{"path":"main.tex","content":42}]),
+        Value::Null,
+    ] {
+        json_response(&put(4, json!({"source_files":invalid})), 400);
+    }
+    assert_eq!(get()["data"], edited["data"]);
+    let zip = request_with_body_bytes(
+        server.address,
+        "GET",
+        "/api/v4/research/manuscript/source.zip?direction=Draft%20scope",
+        None,
+        "",
+    );
+    assert!(zip.starts_with(b"HTTP/1.1 200 "));
+    let boundary = zip
+        .windows(4)
+        .position(|bytes| bytes == b"\r\n\r\n")
+        .unwrap();
+    let archived = super::research_manuscript_scaffold::stored_zip_entries(&zip[boundary + 4..]);
+    let persisted = files
+        .iter()
+        .map(|entry| {
+            (
+                entry["path"].as_str().unwrap().to_owned(),
+                entry["content"].as_str().unwrap().as_bytes().to_vec(),
+            )
+        })
+        .collect();
+    assert_eq!(archived, persisted);
+    let omitted = json_response(&put(4, json!({"manuscript":{"title":"New title"}})), 200);
+    assert_eq!(
+        omitted["data"]["workspace"]["source_files"],
+        committed["source_files"]
+    );
+    let cleared = json_response(&put(5, json!({"source_files":[]})), 200);
+    assert_eq!(cleared["data"]["workspace"]["source_files"], json!([]));
+    assert_eq!(get()["data"], cleared["data"]);
 }

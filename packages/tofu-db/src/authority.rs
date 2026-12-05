@@ -131,6 +131,7 @@ mod preparation;
 pub struct AuthorityTransaction {
     prepared_blobs: Option<Arc<preparation::PreparedBlobStore>>,
     conversation_notices: std::collections::BTreeMap<String, u64>,
+    conversation_watch_hints: BTreeSet<String>,
     authority_uuid: Uuid,
     tenant_id: u64,
     owner_user_id: u64,
@@ -191,6 +192,10 @@ impl AuthorityTransaction {
 
     pub(crate) fn note_swarm_result(&mut self, scope: crate::swarm_result_watch::Scope) {
         self.swarm_result_notices.insert(scope);
+    }
+
+    pub(crate) fn note_conversation_watch_hint(&mut self, conversation_id: String) {
+        self.conversation_watch_hints.insert(conversation_id);
     }
 
     pub(crate) fn note_search_invalidation(&mut self) {
@@ -1735,6 +1740,7 @@ impl AuthorityDatabase {
         Ok(AuthorityTransaction {
             prepared_blobs: self.preparation.clone(),
             conversation_notices: std::collections::BTreeMap::new(),
+            conversation_watch_hints: BTreeSet::new(),
             authority_uuid: self.entities.authority_uuid(),
             tenant_id,
             owner_user_id,
@@ -1834,6 +1840,7 @@ impl AuthorityDatabase {
         Ok(Some(AuthorityTransaction {
             prepared_blobs: None,
             conversation_notices: std::collections::BTreeMap::new(),
+            conversation_watch_hints: BTreeSet::new(),
             authority_uuid: self.entities.authority_uuid(),
             tenant_id,
             owner_user_id,
@@ -3159,6 +3166,7 @@ impl AuthorityDatabase {
         let AuthorityTransaction {
             prepared_blobs,
             conversation_notices,
+            conversation_watch_hints,
             tenant_id,
             owner_user_id,
             authority_uuid,
@@ -3329,7 +3337,7 @@ impl AuthorityDatabase {
         self.worker_control
             .publish(worker_queue_changed, &worker_cancelled_tasks);
         self.worker_control
-            .publish_conversations(owner_user_id, conversation_notices.keys());
+            .publish_conversations(owner_user_id, conversation_notices.keys().chain(&conversation_watch_hints));
         self.worker_control.publish_swarm_results(tenant_id, swarm_result_notices);
         if search_invalidated {
             self.note_search_invalidation_commit(tenant_id, owner_user_id);

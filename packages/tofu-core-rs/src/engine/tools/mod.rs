@@ -1332,7 +1332,8 @@ mod tests {
             id: "named".into(), name: "run_command".into(),
             arguments: json!({
                 "workspace":"Shared Reports","cwd":"files/subdir","runtimes":["git"],
-                "command":"pwd","timeout_seconds":15,"services":{"DB_ADDR":"tofu://service/db"}
+                "command":"pwd","timeout_seconds":15,
+                "services":{"DB_ADDR":"tofu://service/db", "SOURCE_URL":"https://docs.example/manual"}
             }).to_string(),
         };
         let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
@@ -1363,7 +1364,12 @@ mod tests {
                 }
                 assert_eq!(request.command, "pwd");
                 assert_eq!(request.timeout_seconds, Some(15.0));
-                assert_eq!(serde_json::to_value(request.services).unwrap(), json!({"DB_ADDR":"db"}));
+                let services = if address.is_some() {
+                    json!({"DB_ADDR":"db"})
+                } else {
+                    json!({"DB_ADDR":"db", "SOURCE_URL":"https://docs.example/manual"})
+                };
+                assert_eq!(serde_json::to_value(request.services).unwrap(), services);
                 stream.write_all(br#"{"state":"finished","node":"paired","output":{"stdout":"/srv/project/subdir\n","stderr":"","exit_code":0,"timed_out":false,"cancelled":false,"truncated":false}}"#).unwrap();
             }
         });

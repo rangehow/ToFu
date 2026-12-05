@@ -653,7 +653,7 @@ fn verify_paid_headless_tools(
             "parameters":{"type":"object"}},"execution":{"mode":"client"}
         }],
     }).to_string();
-    let send = |address: SocketAddr, key: &str| {
+    let send = |address: SocketAddr, key: &str, request: &str| {
         let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
         socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
         write!(socket, "POST /api/v4/agent/run HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).unwrap();
@@ -735,13 +735,14 @@ fn verify_paid_headless_tools(
     for (key, known) in [("paid-agent-complete", true), ("paid-agent-pending", false)] {
         let first = respond(1, initial - HOLD, true);
         let (left, right) = thread::scope(|threads| {
-            let left = threads.spawn(|| send(server.address, key));
-            let right = send(server.address, key);
+            let left = threads.spawn(|| send(server.address, key, &request));
+            let right = send(server.address, key, &request);
             (left.join().unwrap(), right)
         });
-        let (accepted, conflict) = if left.starts_with("HTTP/1.1 202 ") { (left, right) } else { (right, left) };
-        let admitted = json_response(&accepted, 202);
-        json_response(&conflict, 409);
+        let admitted = json_response(&left, 202);
+        let replay = json_response(&right, 202);
+        assert_eq!(admitted["data"], replay["data"]);
+        assert_ne!(left.contains("idempotency-replay: true"), right.contains("idempotency-replay: true"));
         let task = admitted["data"]["task_id"].as_str().unwrap();
         let call = wait_event(server.address, task, "custom_tool_call");
         first.join().unwrap();
@@ -765,7 +766,11 @@ fn verify_paid_headless_tools(
         drop(server);
         server = start();
         assert_eq!(wait_event(server.address, task, terminal_kind), final_event);
-        json_response(&send(server.address, key), 409);
+        let replay = send(server.address, key, &request);
+        assert!(replay.contains("idempotency-replay: true"), "{replay}");
+        assert_eq!(json_response(&replay, 202)["data"], admitted["data"]);
+        let changed = request.replace("Record the handoff.", "Record a different handoff.");
+        assert_eq!(json_response(&send(server.address, key, &changed), 409)["code"], "headless_idempotency_conflict");
         provider.set_nonblocking(true).unwrap();
         assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
         provider.set_nonblocking(false).unwrap();
@@ -777,7 +782,9 @@ fn verify_paid_headless_tools(
         "owner_user_id":owner,"tenant_id":"","expected_revision":1,
         "document":routing,"updated_at":12.0,
     }), "paid-headless-catalog-now-free");
-    json_response(&send(server.address, "paid-agent-complete"), 409);
+    let replay = send(server.address, "paid-agent-complete", &request);
+    assert!(replay.contains("idempotency-replay: true"), "{replay}");
+    json_response(&replay, 202);
     provider.set_nonblocking(true).unwrap();
     assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
     assert_eq!(balance(&client, wallet), initial);

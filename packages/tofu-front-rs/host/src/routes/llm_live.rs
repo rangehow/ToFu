@@ -14,7 +14,7 @@ use crate::routes::http_client::{
 };
 use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested};
 use crate::routes::{
-    now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str,
+    now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, sha256_hex, tenant_id_str,
     v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
     v4_service_unavailable, v4_storage_problem, v4_status_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
@@ -1109,6 +1109,24 @@ async fn handle_agent_run(
                     "SQLite client tools require a standalone owner request.", path, request_id,
                 );
             }
+            let mut birth_nonce = None;
+            let mut replay_digest = None;
+            if headers.contains_key("idempotency-key") {
+                match direct_chat_billing::sqlite_headless_birth(owner_id, ctx, headers) {
+                    Ok((id, nonce)) => {
+                        task_id = id;
+                        birth_nonce = Some(nonce);
+                    }
+                    Err(error) => return super::v4_problem(
+                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    ),
+                }
+                let digest = sha256_hex(tofu_contracts::legacy_json::canonical_json_str(&json!([is_async, obj])).as_bytes());
+                if let Some(response) = client_task::replay(routes, ctx, owner_id, &task_id, &digest, is_async, method, path, request_id).await {
+                    return response;
+                }
+                replay_digest = Some(digest);
+            }
             let selection = match structured_chat_selection(&obj) {
                 Ok(Some(selection)) => selection,
                 Ok(None) => return v4_bad_request(method, "SQLite client tools require a structured model selection.", path, request_id),
@@ -1120,17 +1138,6 @@ async fn handle_agent_run(
                 Ok(target) => target,
                 Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),
             };
-            let birth_nonce = if target.paid_chat.is_some() || headers.contains_key("idempotency-key") {
-                match direct_chat_billing::sqlite_headless_birth(owner_id, ctx, headers) {
-                    Ok((id, nonce)) => {
-                        task_id = id;
-                        Some(nonce)
-                    }
-                    Err(error) => return super::v4_problem(
-                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
-                    ),
-                }
-            } else { None };
             let billing = if let Some(offer) = &target.paid_chat {
                 let output = max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
                 if output == 0 {
@@ -1141,7 +1148,7 @@ async fn handle_agent_run(
                 };
                 Some(Box::new(paid))
             } else { None };
-            client_task::Provider::SqliteClientTools { target, billing, birth_nonce }
+            client_task::Provider::SqliteClientTools { target, billing, birth_nonce, replay_digest }
         } else {
             match obj.get("model").and_then(Value::as_object) {
                 Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {

@@ -12,7 +12,7 @@ pub(super) enum SqliteChatMode {
     Blocking,
     Streaming,
     FreeAgent,
-    ClientTools { birth_nonce: Option<String> },
+    ClientTools { birth_nonce: Option<String>, replay_digest: Option<String> },
 }
 
 pub(crate) struct TaskJournal {
@@ -56,8 +56,11 @@ impl TaskJournal {
             SqliteChatMode::Streaming => {
                 self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
             }
-            SqliteChatMode::ClientTools { birth_nonce } => {
+            SqliteChatMode::ClientTools { birth_nonce, replay_digest } => {
                 self.birth_nonce = birth_nonce;
+                if let Some(digest) = replay_digest {
+                    self.set_metadata(super::client_task::REPLAY_DIGEST, json!(digest));
+                }
                 self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
             }
             SqliteChatMode::FreeAgent => {

@@ -23,12 +23,56 @@ pub(super) fn accepted(method: &Method, task_id: &str, request_id: &str) -> Resp
     response
 }
 
+pub(super) const REPLAY_DIGEST: &str = "_headlessRequestDigest";
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn replay(
+    routes: &NativeRoutes, ctx: &AuthContext, owner: i64, task_id: &str,
+    digest: &str, is_async: bool, method: &Method, path: &str, request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let payload = json!({"key":task_id,"user_id":owner,"include_metadata":true});
+    let result = routes.query("task_results.replay_get", payload.as_object().unwrap().clone()).await;
+    match result {
+        Ok(record) if record.is_null() => None,
+        Ok(record) if record["task_id"] == task_id && record["user_id"] == owner
+            && record["conv_id"] == "" && record["metadata"][REPLAY_DIGEST] == digest =>
+        {
+            let mut response = task_response(routes, ctx, task_id, is_async, method, path, request_id).await;
+            response.headers_mut().insert(
+                http::header::HeaderName::from_static("idempotency-replay"), HeaderValue::from_static("true"),
+            );
+            Some(response)
+        }
+        Ok(_) => Some(super::v4_problem_with_code(
+            method, StatusCode::CONFLICT, "headless_idempotency_conflict",
+            "The Idempotency-Key is already bound to a different request.", path, request_id,
+        )),
+        Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+    }
+}
+
+async fn task_response(
+    routes: &NativeRoutes, ctx: &AuthContext, task_id: &str, is_async: bool,
+    method: &Method, path: &str, request_id: &str,
+) -> Response<BoxBody> {
+    if is_async {
+        return accepted(method, task_id, request_id);
+    }
+    let mut response = handle_task_stream(routes, method, path, task_id, None, Some(ctx), request_id)
+        .await.expect("task stream always returns a response");
+    response.headers_mut().insert(
+        X_TOFU_TASK_ID, HeaderValue::from_str(task_id).expect("generated task id"),
+    );
+    response
+}
+
 pub(super) enum Provider<'a> {
     Direct(ResolvedProviderTarget),
     SqliteClientTools {
         target: ResolvedProviderTarget,
         billing: Option<Box<PaidRoute>>,
         birth_nonce: Option<String>,
+        replay_digest: Option<String>,
     },
     OwnerRoute { model: &'a str, selection: Value },
 }
@@ -121,11 +165,12 @@ pub(super) async fn start(
             selection.clone(),
         ),
     };
-    let (mode, paid_route) = match &target {
-        Provider::SqliteClientTools { billing, birth_nonce, .. } => (
-            Some(SqliteChatMode::ClientTools { birth_nonce: birth_nonce.clone() }), billing.as_deref(),
+    let (mode, paid_route, replay_digest) = match &target {
+        Provider::SqliteClientTools { billing, birth_nonce, replay_digest, .. } => (
+            Some(SqliteChatMode::ClientTools { birth_nonce: birth_nonce.clone(), replay_digest: replay_digest.clone() }),
+            billing.as_deref(), replay_digest.as_deref(),
         ),
-        _ => (None, None),
+        _ => (None, None, None),
     };
     provider["temperature"] = json!(temperature);
     provider["maxTokens"] = json!(paid_route.map(|paid| paid.price.output_tokens).or(max_tokens));
@@ -143,7 +188,14 @@ pub(super) async fn start(
     .await
     {
         Ok(journal) => journal,
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+        Err(error) => {
+            if let Some(digest) = replay_digest.filter(|_| error.code == "database_conflict") {
+                if let Some(response) = replay(routes, ctx, owner, task_id, digest, is_async, method, path, request_id).await {
+                    return response;
+                }
+            }
+            return v4_storage_problem(method, &error, path, request_id, false);
+        }
     };
 
     let mut request = json!({
@@ -184,16 +236,5 @@ pub(super) async fn start(
         );
     }
 
-    if is_async {
-        return accepted(method, task_id, request_id);
-    }
-    let mut response =
-        handle_task_stream(routes, method, path, task_id, None, Some(ctx), request_id)
-            .await
-            .expect("task stream always returns a response");
-    response.headers_mut().insert(
-        X_TOFU_TASK_ID,
-        HeaderValue::from_str(task_id).expect("generated task id"),
-    );
-    response
+    task_response(routes, ctx, task_id, is_async, method, path, request_id).await
 }

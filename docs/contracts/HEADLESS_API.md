@@ -917,8 +917,9 @@ The session keeps the selected deployment and revalidates its exact price
 before authorizing each physical request. Each verified round settles before
 the next client-tool handoff or successful terminal event. If actual usage
 cannot be established, the task reports `billing_pending_usage` and the
-wallet retains that round’s hold. Reusing the same `Idempotency-Key` returns
-409 without restarting an admitted task. Terminal results and ordered events
+wallet retains that round’s hold. Reusing the same `Idempotency-Key` with the
+same request returns the existing task and sets `Idempotency-Replay: true`.
+A changed request with the same key returns 409. Terminal results and ordered events
 remain available after restart. Pending client interactions require their
 live execution process on both authorities.
 

@@ -66,7 +66,7 @@ pub(super) fn sqlite_headless_birth(
 ) -> Result<(String, String), TaskExecutionFailure> {
     let nonce = crate::routes::random_hex(16).map_err(|_| unavailable())?;
     let key = request_identity(headers, &nonce)?;
-    let scope = json!(["headless-client-tools", owner, auth.account_user_id, key]);
+    let scope = json!(["headless-client-tools", owner, auth.account_user_id, auth.key_id, key]);
     let digest = sha256_hex(scope.to_string().as_bytes());
     Ok((format!("{TASK_PREFIX}{}", &digest[..24]), nonce))
 }

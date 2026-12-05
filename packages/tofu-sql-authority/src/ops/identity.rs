@@ -246,6 +246,16 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     }
 }
 
+pub(crate) fn admin_create_user(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let request: tofu_contracts::account_patch::AdminUserCreate =
+        serde_json::from_value(Value::Object(payload.clone()))
+            .map_err(|_| StorageError::protocol("Invalid administrator account creation request"))?;
+    if request.sqlite_actor_owner().is_none() || !active_administrator(session, &request.actor)? {
+        return fail("database_forbidden", "Account creation requires an active administrator");
+    }
+    tenant_user_create(session, payload)
+}
+
 fn tenant_user_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let empty = Value::String(String::new());
     let user_id = payload.get("user_id").unwrap_or(&empty);

@@ -50,7 +50,7 @@ fn format_utc_day(day_num: i64) -> String {
     format!("{:04}-{:02}-{:02}", dt.year, dt.month, dt.day)
 }
 
-fn parse_iso_date_to_day_num(text: &str) -> Option<i64> {
+pub(super) fn parse_iso_date_to_day_num(text: &str) -> Option<i64> {
     if text.len() != 10 {
         return None;
     }

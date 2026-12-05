@@ -156,7 +156,7 @@ impl Drop for Sidecar {
     }
 }
 
-fn read_frame(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+pub(super) fn read_frame(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     let mut length = [0; 4];
     socket.read_exact(&mut length)?;
     let mut bytes = Vec::from(length);

@@ -4308,6 +4308,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         Arc::clone(&registry),
     );
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
+    let claim_incarnation = random_hex(16);
     let mut claim_seq: u64 = 1;
     let mut watch_cursor = Value::Null;
 
@@ -4353,7 +4354,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 if shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                let cmd_id = format!("claim:{worker_id}:{claim_seq}");
+                let cmd_id = format!("claim:{claim_incarnation}:{claim_seq}");
                 claim_seq += 1;
                 match claim_next_worker_job(
                     &authority.client,

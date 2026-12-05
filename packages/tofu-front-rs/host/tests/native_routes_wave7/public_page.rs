@@ -969,6 +969,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     }
 
     let mut replacement = None;
+    let scoped_id = ServiceId::parse("files-scoped").unwrap();
+    let scoped_service = HttpService::parse(&scoped_id, replacement_service.endpoint()).unwrap();
+    let scoped_address = tofu_resource_fabric::network::http_service::address(&scoped_id);
     let replacement_root = directory.0.join("replacement-workspace");
     if named {
         std::fs::create_dir(&replacement_root).unwrap();
@@ -978,6 +981,9 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "share_roots":[{"name":"files","path":replacement_root,"filesystem_id":"replacement-files"}],
             "resource_fabric":{"exported_services":[{
                 "service_id":id, "target":replacement_service.target(),
+                "protocol":"http", "bridge_kind":"service_relay"
+            }, {
+                "service_id":scoped_id, "target":scoped_service.target(),
                 "protocol":"http", "bridge_kind":"service_relay"
             }]}
         }).to_string()).unwrap();
@@ -1026,7 +1032,25 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             "provider":"file-replacement", "target":url, "protocol":"http"}));
         assert!(!advice.to_string().contains(&proxy_url));
         assert_eq!(gets.load(Ordering::SeqCst), 0);
-        let result = workspace_command(&directory.0, &named_inputs, r#"
+        fixture_change(address, &admin, json!({
+            "operation":"share_named_service", "service_id":scoped_address
+        })).await;
+        let scoped_inputs = json!({
+            "workspace":"Replacement downloads", "services":{"DOWNLOAD_URL":scoped_address}
+        });
+        let mut scoped_plan = scoped_inputs.clone();
+        scoped_plan["execute"] = true.into();
+        let pending = workspace_placement(&directory.0, scoped_plan).await.unwrap();
+        let review = &pending["execution"]["service_reviews"][0];
+        assert_eq!(review["consumer"], "file-replacement");
+        assert_eq!(review["review_request"]["operation"], "extend_named_service_access");
+        assert!(!review.to_string().contains(scoped_service.endpoint()));
+        let draft = fixture_change(address, &admin, review["review_request"].clone()).await;
+        assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], scoped_service.endpoint());
+        let other_peer = json!({"node_id":"file-consumer", "url":scoped_address}).to_string();
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, other_peer.as_bytes()).await.0, 404);
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
+        let result = workspace_command(&directory.0, &scoped_inputs, r#"
             if curl --noproxy '*' --fail --silent -o ignored.bin "${DOWNLOAD_URL}/other"; then exit 2; fi
             curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" &&
                 printf '%s' "$DOWNLOAD_URL"

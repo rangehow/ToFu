@@ -1,13 +1,13 @@
 /** Read reviewed resource intents from Home tool results and delegated clicks. */
 import { toolEffectOutcome } from './tool-effect-presentation';
-import type { ResourceChangeRequest } from '../../features/devices/model';
+import type { ResourceChangeRequest, ServiceAccessReviewRequest } from '../../features/devices/model';
 
 export type ToolResourceReviewRequest = Extract<ResourceChangeRequest,
-  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }>;
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }> | ServiceAccessReviewRequest;
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'
-  | 'tool.namedServiceShareApprovalRequired';
+  | 'tool.namedServiceShareApprovalRequired' | 'tool.namedServiceConsumerApprovalRequired';
 type ToolResourceReview = { request: ToolResourceReviewRequest; label: ReviewLabel };
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
@@ -27,18 +27,29 @@ function isPublicPageAddress(value: unknown): value is string {
   }
 }
 
+function isNamedServiceAddress(value: unknown): value is string {
+  return typeof value === 'string' && /^tofu:\/\/service\/[A-Za-z0-9_.-]{1,128}$/u.exec(value)?.[0] === value
+    && !['.', '..'].includes(value.slice('tofu://service/'.length));
+}
+
 function reviewRequest(value: unknown): ToolResourceReviewRequest | null {
   if (!value || typeof value !== 'object') return null;
   const request = value as Record<string, unknown>;
   if (request.operation === 'enable_workspace_execution' && isWorkspaceBindingAddress(request.workspace)) {
     return { operation: request.operation, workspace: request.workspace };
   }
-  if (request.operation === 'share_named_service' && typeof request.service_id === 'string'
-      && /^tofu:\/\/service\/[A-Za-z0-9_.-]{1,128}$/u.exec(request.service_id)?.[0] === request.service_id
-      && !['.', '..'].includes(request.service_id.slice('tofu://service/'.length))
+  if (request.operation === 'share_named_service' && isNamedServiceAddress(request.service_id)
       && (request.paired_nodes === undefined || request.paired_nodes === true)) {
     return { operation: request.operation, service_id: request.service_id,
       ...(request.paired_nodes ? { paired_nodes: true } : {}) };
+  }
+  if (request.operation === 'extend_named_service_access' && isNamedServiceAddress(request.service_id)
+      && typeof request.consumer === 'string' && request.consumer !== 'home'
+      && /^[A-Za-z0-9_.-]{1,128}$/u.exec(request.consumer)?.[0] === request.consumer
+      && !['.', '..'].includes(request.consumer)
+      && typeof request.grant === 'string' && request.grant.length === 64 && /^[a-f0-9]{64}$/u.test(request.grant)) {
+    return { operation: request.operation, service_id: request.service_id,
+      consumer: request.consumer, grant: request.grant };
   }
   if (request.operation === 'share_public_page' && isPublicPageAddress(request.endpoint)
       && request.follow_delegated_providers === true
@@ -59,6 +70,11 @@ function networkReview(value: unknown): ToolResourceReview | null {
   const network = value as Record<string, unknown>;
   if (network.state !== 'approval_required' || 'provider' in network) return null;
   const request = reviewRequest(network.review_request);
+  if (request?.operation === 'extend_named_service_access') {
+    if (network.reason !== 'consumer_access_missing' || network.target !== request.service_id
+        || network.consumer !== request.consumer) return null;
+    return { request, label: 'tool.namedServiceConsumerApprovalRequired' };
+  }
   if (request?.operation === 'share_named_service') {
     if (network.reason !== 'share_missing' || network.target !== request.service_id
         || typeof network.consumer !== 'string' || !network.consumer

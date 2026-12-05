@@ -15,6 +15,26 @@ it('shares the current API transport and unwraps the response under a proxy pref
   expect(String(fetch.mock.calls[0]?.[0])).toBe('/proxy/15000/api/v4/trading/holdings');
 });
 
+it('reads native replay status and receipts through the plugin transport', async () => {
+  window.history.replaceState({}, '', '/proxy/15000/trading.html');
+  const runId = '00000000-0000-0000-0000-000000000007';
+  const date = '2024-01-08';
+  const fetch = vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify({
+    data: String(input).includes('/days/')
+      ? { run_id: runId, date, status: 'complete', report: { equity: 940 } }
+      : { run_id: runId, status: 'complete' },
+    meta: { requestId: 'trading-test' },
+  }), { headers: { 'Content-Type': 'application/json' } }));
+  vi.stubGlobal('fetch', fetch);
+  const { trading } = createPluginHost(document).api;
+  expect(await trading.replayStatus(runId)).toEqual({ ok: true, run_id: runId, status: 'complete' });
+  expect(await trading.replayDay(runId, date)).toMatchObject({ report: { equity: 940 } });
+  expect(fetch.mock.calls.map(([path]) => String(path))).toEqual([
+    `/proxy/15000/api/v4/trading/replays/${runId}`,
+    `/proxy/15000/api/v4/trading/replays/${runId}/days/${date}`,
+  ]);
+});
+
 it('parses formatted Markdown and sanitizes executable content with the shared dependency', () => {
   const host = createPluginHost(document);
   const element = document.createElement('div');

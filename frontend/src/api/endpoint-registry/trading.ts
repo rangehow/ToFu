@@ -1,10 +1,31 @@
 /** trading endpoint facade. Owns wire paths and projections; transport/retry policy arrives through explicit ports. */
 import type { EndpointPorts, EndpointOptions, JsonObject } from './contracts';
+
+export interface TradingReplayStatus {
+  run_id: string;
+  status: 'running' | 'complete' | 'cancelled';
+}
+
+export interface TradingReplayDay {
+  run_id: string;
+  date: string;
+  request_id: string;
+  status: 'running' | 'complete';
+  report: JsonObject;
+}
+
 export function createTradingEndpoints(ports: EndpointPorts) {
   const { request, _resolve } = ports;
   const _TRADING_BASE = '/api/v4/trading';
   const trading = {
     base: () => _resolve(_TRADING_BASE),
+    replayStatus: (runId: string) => request<TradingReplayStatus>(
+      `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json'},
+    ),
+    replayDay: (runId: string, date: string) => request<TradingReplayDay>(
+      `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/days/${encodeURIComponent(date)}`,
+      {method: 'GET', parse: 'json'},
+    ),
     call: (path: string, opts: EndpointOptions = {}) => {
       return request<JsonObject>(_TRADING_BASE + path, {
         method: opts.method || 'GET',

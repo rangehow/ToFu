@@ -127,7 +127,7 @@
       "functions": 298,
       "decision": "gap",
       "suites": [],
-      "note": "Native replay, risk, fee, equity and owned storage suites cover next-open fills, historical row identities and atomic batches through TofuDB and SQLite. Browser delivery, the trading-sim task runtime, model-driven simulation, market acquisition and full backtest workflows still need executable replacements."
+      "note": "Native replay, risk, fee, equity and owned storage suites cover next-open fills, historical row identities, atomic batches, cancellation fencing and replay settlement after restart through TofuDB and SQLite. Browser delivery, the trading-sim task runtime, model-driven simulation, market acquisition and full backtest workflows still need executable replacements."
     },
     {
       "owner": "scripts",

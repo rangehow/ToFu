@@ -472,12 +472,29 @@ pub fn trading_storage_manifest() -> &'static serde_json::Value {
 }
 
 /// The original ordered columns and primary key for one owner-scoped table.
-pub fn trading_owned_table(table: &str) -> Option<&'static serde_json::Value> {
+pub struct TradingTable {
+    pub columns: &'static [serde_json::Value],
+    pub primary_key: &'static [serde_json::Value],
+}
+
+pub fn trading_owned_table(table: &str) -> Option<TradingTable> {
+    for declaration in trading_storage_contract()["ownedRuntimeTables"].as_array()? {
+        if declaration["table"] == table {
+            return Some(TradingTable {
+                columns: declaration["columns"].as_array()?,
+                primary_key: declaration["primaryKey"].as_array()?,
+            });
+        }
+    }
     if !trading_storage_contract()["ownerScopedTables"].as_array()?.iter().any(|name| name == table) {
         return None;
     }
-    trading_storage_manifest()["operations"].as_array()?.iter()
-        .find(|operation| operation["legacy_table"] == table)
+    let operation = trading_storage_manifest()["operations"].as_array()?.iter()
+        .find(|operation| operation["legacy_table"] == table)?;
+    Some(TradingTable {
+        columns: operation["legacy_columns"].as_array()?,
+        primary_key: operation["legacy_order_by"].as_array()?,
+    })
 }
 
 pub fn trading_owner_prefix(owner: u64, table: &str) -> Option<String> {
@@ -492,4 +509,23 @@ pub fn trading_key_in_owner_scope(owner: u64, key: &str) -> bool {
     trading_owner_prefix(owner, table).and_then(|prefix| key.strip_prefix(&prefix)).is_some_and(|encoded| {
         !encoded.is_empty() && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     })
+}
+
+pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
+    uuid::Uuid::parse_str(raw).ok().map(|id| id.to_string())
+}
+
+/// Encode the original versioned trading row identity.
+pub fn trading_row_key(owner: u64, table: &str, primary: &[serde_json::Value]) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let prefix = trading_owner_prefix(owner, table)?;
+    let fields = trading_owned_table(table)?.primary_key;
+    if primary.len() != fields.len() || primary.iter().any(|value| !value.is_string() && !value.is_i64()) {
+        return None;
+    }
+    let packed = serde_json::to_vec(primary).ok()?;
+    let key = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(packed));
+    // Retained plugin manifest primary key limit.
+    (key.len() <= 512).then_some(key)
 }

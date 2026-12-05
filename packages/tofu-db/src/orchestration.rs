@@ -1233,6 +1233,24 @@ fn run_create(
     let p = &request.payload;
     let id = text(p, "run_id", MAX_ORCHESTRATION_RUN_ID_CHARACTERS)?;
     let completed = p.get("completed_control_flow");
+    use tofu_contracts::automation_flow::{self, ADMISSION};
+    let owned_flow = if let Some(raw) = p.get(ADMISSION) {
+        let admission: automation_flow::Admission = serde_json::from_value(raw.clone())
+            .map_err(|_| invalid_input("Invalid automation flow admission"))?;
+        let identity = crate::automation_run::authorize_control_flow(database, tx, &admission, label, p)?;
+        let source = read_definition(database, tx, &identity.definition_id, tx.owner_user_id(), label)?
+            .ok_or_else(|| conflict("Automation orchestration definition is missing"))?;
+        if automation_flow::definition_digest(&source.definition, |bytes| format!("{:x}", Sha256::digest(bytes)))
+            != admission.definition_digest
+        {
+            return Err(conflict("Automation orchestration definition changed during admission"));
+        }
+        Some(identity)
+    } else if automation_flow::targets_reserved_identity(p) {
+        return Err(conflict("An automation flow requires its owning run admission"));
+    } else {
+        None
+    };
     let role = p
         .get(text_role::FIELD)
         .map(|value| text_role::plan(value, label))
@@ -1357,6 +1375,16 @@ fn run_create(
                 now,
             )?;
         }
+    }
+    if let Some(flow) = owned_flow {
+        crate::conversation_header::create(database, tx, &crate::conversation_header::CreateRequest {
+            conversation_id: flow.conversation_id,
+            title: core.name.chars().take(500).collect(),
+            settings_json: b"{}".to_vec(),
+            created_at_ms: now,
+            updated_at_ms: now,
+            committed_at_ms: now,
+        })?;
     }
     create_run(database, tx, &core, &state, now)?;
     if completed.is_some() {

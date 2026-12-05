@@ -12490,6 +12490,22 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "handle",
     },
     Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/transactions"),
+        rule: "/api/v4/trading/transactions",
+        operation_id: Some("getTradingTransactions"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_transactions.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "POST",
         path: Some("/api/v4/translate"),
         rule: "/api/v4/translate",
@@ -13349,6 +13365,31 @@ pub struct TradingCashUpdate {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingTransaction {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "asset_name")]
+    pub asset_name: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(rename = "shares")]
+    pub shares: serde_json::Number,
+    #[serde(rename = "price")]
+    pub price: serde_json::Number,
+    #[serde(rename = "amount")]
+    pub amount: serde_json::Number,
+    #[serde(rename = "note")]
+    pub note: String,
+    #[serde(rename = "tx_date")]
+    pub tx_date: String,
+    #[serde(rename = "created_at")]
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58401,6 +58442,41 @@ pub type GetTradingHoldingsResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/holdings`.
 pub type GetTradingHoldingsResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/transactions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingTransactionsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetTradingTransactionsResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingTransactionsResponseN200Data {
+    #[serde(rename = "transactions")]
+    pub transactions: Vec<TradingTransaction>,
+}
+
+/// `401` JSON response of `GET /api/v4/trading/transactions`.
+pub type GetTradingTransactionsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/transactions`.
+pub type GetTradingTransactionsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/transactions`.
+pub type GetTradingTransactionsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/transactions`.
+pub type GetTradingTransactionsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/transactions`.
+pub type GetTradingTransactionsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/transactions`.
+pub type GetTradingTransactionsResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2,8 +2,10 @@
 //!
 //! A record certifies one engine source identity against one storage contract
 //! identity: its exact binary (and embedded library) bytes passed every
-//! required check of the engine gate. The storage engine gate is the only
-//! writer; reading never changes a record or a deployment. Contract:
+//! required check of the engine gate. This tree is read-only for records: the
+//! Python gate that wrote them was retired with the Python tree, and restart
+//! preparation now compiles, identity-checks and smoke-probes a changed engine
+//! natively. Reading never changes a record or a deployment. Contract:
 //! docs/NATIVE_STORAGE_LIFECYCLE.md, "Engine certification gate".
 
 use crate::child::{self, Spec};

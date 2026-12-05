@@ -1186,7 +1186,7 @@ async fn handle_decide_suggestions(
         "dismissed"
     };
 
-    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, false, |goal| {
+    let updated = match cas_update_goal(routes.route_store(), owner_id, goal_id, true, |goal| {
         let Some(items) = goal.get_mut("items").and_then(Value::as_array_mut) else {
             return Ok(false);
         };
@@ -1212,7 +1212,7 @@ async fn handle_decide_suggestions(
         Ok(g) => g,
         Err(err) => return err.into_opt_response(method, path, request_id),
     };
-    let view = project_unlinked_goal_view(&updated);
+    let view = project_ordinary_goal_edit(routes, owner_id, principal, &updated).await;
     Some(v4_json_response(
         method,
         StatusCode::OK,

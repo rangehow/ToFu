@@ -7258,7 +7258,10 @@
     "convTools.toastEnabled": "32da7e0146e84136",
     "convTools.toastRestoredAll": "b2e29481822188da",
     "devicesPage.change.sharePublicSiteReview": "213d9d1269d58acf",
-    "devicesPage.change.sharePublicPageReview": "a724c407627295e4"
+    "devicesPage.change.sharePublicPageReview": "a724c407627295e4",
+    "devicesPage.change.followDelegatedSiteReview": "e7baea35a3b29916",
+    "devicesPage.change.followDelegatedPageReview": "356e03cc1548182b",
+    "devicesPage.fabric.waitingForDelegatedProvider": "e13b4d1fa07b9568"
   },
   "studioGate.kicker": "b1cac023d4f78e2e",
   "studioGate.title": "d1ce4b36840f86b5",

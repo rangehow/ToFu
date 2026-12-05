@@ -39649,6 +39649,9 @@ paths:
                   operation: {enum: [share_public_page, revoke_public_page, share_public_site, revoke_public_site]}
                   endpoint: {type: string, format: uri}
                   paired_nodes: {type: boolean}
+                  follow_delegated_providers:
+                    type: boolean
+                    description: Review current and future providers that delegate public web access to this Home.
               - type: object
                 required: [operation, service_id, endpoint]
                 additionalProperties: false
@@ -39875,6 +39878,16 @@ paths:
         schema:
           type: string
           pattern: ^rch-[a-f0-9]{32}$
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                follow_delegated_providers:
+                  type: boolean
+                  description: Set to true to acknowledge a review covering current and future delegated public web providers.
       responses:
         '200':
           description: Resource change with its approval and settlement state

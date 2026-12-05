@@ -93,6 +93,8 @@ pub enum ChangeIntent {
         endpoint: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         paired_nodes: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow_delegated_providers: bool,
     },
     RevokePublicPage {
         endpoint: String,
@@ -101,6 +103,8 @@ pub enum ChangeIntent {
         endpoint: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         paired_nodes: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow_delegated_providers: bool,
     },
     RevokePublicSite {
         endpoint: String,
@@ -702,6 +706,7 @@ impl ChangeIntent {
                 crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
             exports.retain(|export| !share.matches_export(export));
             config.insert("network_exports".into(), json!(exports));
+            remove_delegated_public_web(&mut config, &share)?;
             return Ok(config);
         }
         let registration = self.registration(default_known_hosts)?;
@@ -758,6 +763,23 @@ impl ChangeIntent {
             Self::RevokePublicSite { endpoint } => Some((PublicWebScope::Site, endpoint, false)),
             _ => None,
         }
+    }
+
+    /// Ordinary chat prepares an exact URL review for the current and later
+    /// delegating providers. Existing drafts keep their saved provider scope.
+    pub fn follow_public_web_delegation(&mut self) {
+        match self {
+            Self::SharePublicPage { follow_delegated_providers, .. }
+            | Self::SharePublicSite { follow_delegated_providers, .. } => {
+                *follow_delegated_providers = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn follows_public_web_delegation(&self) -> bool {
+        matches!(self, Self::SharePublicPage { follow_delegated_providers: true, .. }
+            | Self::SharePublicSite { follow_delegated_providers: true, .. })
     }
 
     pub fn shares_with_paired_nodes(&self) -> bool {
@@ -888,6 +910,7 @@ pub fn share_public_web_with_delegation(
     delegated_providers: impl IntoIterator<Item = NodeId>,
     paired_nodes: bool,
 ) -> Result<Map<String, Value>, String> {
+    remove_delegated_public_web(&mut config, share)?;
     let mut exports = crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
     // Renewal replaces the provider set and audience, including offline nodes.
     exports.retain(|export| !share.matches_export(export));
@@ -907,6 +930,73 @@ pub fn share_public_web_with_delegation(
     });
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
+}
+
+pub const DELEGATED_PUBLIC_WEB_FIELD: &str = "delegated_public_web";
+
+/// Persist one exact approved scope independently of its serving nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedPublicWebGrant {
+    pub target: String,
+    pub paired_nodes: bool,
+}
+
+pub fn delegated_public_web(config: &Map<String, Value>) -> Result<Vec<DelegatedPublicWebGrant>, String> {
+    let grants: Vec<DelegatedPublicWebGrant> = crate::registered::config_list(config, DELEGATED_PUBLIC_WEB_FIELD)?;
+    let mut targets = std::collections::BTreeSet::new();
+    for grant in &grants {
+        if PublicWebShare::from_target(&grant.target).is_none() || !targets.insert(&grant.target) {
+            return Err("Invalid or duplicate delegated public web scope.".into());
+        }
+    }
+    Ok(grants)
+}
+
+fn remove_delegated_public_web(config: &mut Map<String, Value>, share: &PublicWebShare) -> Result<(), String> {
+    let mut grants = delegated_public_web(config)?;
+    grants.retain(|grant| grant.target != share.target());
+    if grants.is_empty() {
+        config.remove(DELEGATED_PUBLIC_WEB_FIELD);
+    } else {
+        config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(grants));
+    }
+    Ok(())
+}
+
+pub fn share_public_web_following_delegation(
+    config: Map<String, Value>,
+    share: &PublicWebShare,
+    home: &NodeId,
+    providers: impl IntoIterator<Item = NodeId>,
+    paired_nodes: bool,
+) -> Result<Map<String, Value>, String> {
+    let mut config = share_public_web(config, share, home, providers, paired_nodes)?;
+    let mut grants = delegated_public_web(&config)?;
+    grants.push(DelegatedPublicWebGrant { target: share.target().into(), paired_nodes });
+    config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(grants));
+    Ok(config)
+}
+
+impl DelegatedPublicWebGrant {
+    pub fn project_provider(
+        &self,
+        share: &PublicWebShare,
+        home: &NodeId,
+        provider: NodeId,
+        exports: &mut Vec<NetworkServiceExport>,
+    ) {
+        if self.target != share.target() {
+            return;
+        }
+        add_service_exports(exports, home, [provider], self.paired_nodes, ExportScope {
+            id_prefix: "delegated-page-share",
+            target: share.target(),
+            service_scope: share.scope().delegated_service_scope(),
+            protocol: share.page().protocol(),
+            data: DataPolicy::default(),
+        });
+    }
 }
 
 struct ExportScope<'a> {
@@ -1259,5 +1349,32 @@ mod public_web_review_tests {
         assert!(sites[0].allows_consumer(&home));
         assert!(!sites[0].allows_consumer(&consumer));
         assert!(exports.iter().any(|grant| page.matches_export(grant) && grant.provider_node_id == offline));
+    }
+
+    #[test]
+    fn replace_and_revoke_keep_delegation_bound_to_the_reviewed_scope() {
+        let home = NodeId::parse("home").unwrap();
+        let peer = NodeId::parse("peer").unwrap();
+        let site = PublicWebShare::parse("https://pages.example/", PublicWebScope::Site).unwrap();
+        let page = PublicWebShare::parse("https://pages.example/docs", PublicWebScope::Page).unwrap();
+        let prior: ChangeIntent = serde_json::from_value(json!({
+            "operation":"share_public_site", "endpoint":site.page().target(), "paired_nodes":true,
+        })).unwrap();
+        assert!(!prior.follows_public_web_delegation());
+
+        let config = share_public_web_following_delegation(Map::new(), &site, &home, [], true).unwrap();
+        let config = share_public_web_following_delegation(config, &page, &home, [], false).unwrap();
+        let config = share_public_web_following_delegation(config, &site, &home, [], false).unwrap();
+        let grants = delegated_public_web(&config).unwrap();
+        assert_eq!(grants.len(), 2);
+        let site_grant = grants.iter().find(|grant| grant.target == site.target()).unwrap();
+        let mut exports = Vec::new();
+        site_grant.project_provider(&site, &home, peer.clone(), &mut exports);
+        assert_eq!(exports.len(), 1);
+        assert!(exports[0].allows_consumer(&home));
+        assert!(!exports[0].allows_consumer(&peer));
+        let revoke = ChangeIntent::RevokePublicSite { endpoint: site.page().target().into() };
+        let config = revoke.next_config(config, "").unwrap();
+        assert_eq!(delegated_public_web(&config).unwrap()[0].target, page.target());
     }
 }

@@ -131,6 +131,8 @@ pub struct ResourceCenter {
     pub reachability_matrix: Option<ReachabilityMatrix>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_exports: Vec<SharedResourceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_public_web: Vec<crate::changes::DelegatedPublicWebGrant>,
 }
 
 pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
@@ -304,6 +306,7 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
         services,
         reachability_matrix,
         network_exports: all_exports,
+        delegated_public_web: Vec::new(),
     }
 }
 

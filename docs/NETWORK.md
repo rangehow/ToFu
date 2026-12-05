@@ -103,8 +103,9 @@ settle placement. The provider uses its existing outbound proxy policy.
 Paired-node clients can also borrow an explicitly shared route from their
 Home after a DNS or TCP failure.
 The node operator can delegate public web reads to a specific saved pairing.
-Confirmation of an exact public page or site uses the existing node-local
-route to probe the target and admits reachable delegated providers. Reads
+An exact public page or site review can cover current and future delegating
+providers. The node uses its ordinary outbound route on the first read.
+Fixed-provider reviews probe the exact target during confirmation. Reads
 check the current delegation and the Home grant on every request.
 The default `tofu node fetch` streams the full public response to stdout.
 Home uses the same placement and authorization check for previews and

@@ -6,6 +6,8 @@ use tofu_storage_client::{
 };
 
 const CACHE: &str = "/api/v4/paper/report/cache";
+const LOOKUP: &str = "/api/v4/paper/report/lookup";
+const MONOLINGUAL_HASH: &str = "89a5ad6ff2518ec179fbe329447f2d06";
 const HASH: &str = "b0feefd65b2f047442d150a3b25219f7";
 const FIGURE: &str = "fig_01_p1.png";
 const OTHER_FIGURE: &str = "fig_02_p1.png";
@@ -112,6 +114,22 @@ fn seed(mut save: impl FnMut(Value, &str)) {
             "",
             json!({"items":[{"id":"checkpoint-1"}]}),
             "checkpoints-en",
+        ),
+        (
+            1,
+            MONOLINGUAL_HASH,
+            "zh",
+            "# 单语报告\n\n保存的报告。",
+            json!({}),
+            "monolingual-zh",
+        ),
+        (
+            1,
+            MONOLINGUAL_HASH,
+            "checkpoints:zh",
+            "",
+            json!({"items":[{"id":"zh-cp"}]}),
+            "monolingual-checkpoints",
         ),
         (2, HASH, "en", "# Other owner's body", json!({}), "other-en"),
         (
@@ -226,6 +244,32 @@ fn verify_cache(root: PathBuf, connection: Value) {
         &json!({"paper_text":" Paper fixture "}).to_string(),
     );
     assert_eq!(json_response(&from_text, 200)["data"], en);
+    let lookup = |body: Value| {
+        let response = request_with_body(server.address, "POST", LOOKUP, None, &body.to_string());
+        json_response(&response, 200)["data"].clone()
+    };
+    assert_eq!(
+        lookup(json!({"paper_hash":HASH,"lang":"en","include_cache":true})),
+        en
+    );
+    assert_eq!(
+        lookup(json!({"paper_text":" Paper fixture ","lang":"en","include_cache":true})),
+        en
+    );
+    let fallback = lookup(json!({"paper_hash":MONOLINGUAL_HASH,"lang":"en","include_cache":true}));
+    assert_eq!(fallback["lang"], "zh");
+    assert!(fallback["report"]
+        .as_str()
+        .unwrap()
+        .starts_with("# 单语报告"));
+    assert_eq!(fallback["checkpoints"]["items"][0]["id"], "zh-cp");
+    for body in [
+        json!({"paper_hash":MONOLINGUAL_HASH,"lang":"review:neurips:en","include_cache":true}),
+        json!({"paper_hash":FOREIGN_HASH,"lang":"en","include_cache":true}),
+        json!({"paper_hash":HASH,"lang":"en"}),
+    ] {
+        assert_eq!(lookup(body), json!({"ok":false}));
+    }
     let review = reopen(HASH, "review:neurips:en");
     assert!(!review["report"]
         .as_str()

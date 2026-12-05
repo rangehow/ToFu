@@ -4443,41 +4443,38 @@ async fn handle_task_abort(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    mark_task_abort_requested(owner, task_id);
     match owned_task_replay_record(routes, task_id, owner, false, false).await {
-        Ok(Some((rec, _))) => {
-            let status = rec
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if status == "running" || status == "pending" {
-                let mut payload = Map::new();
-                payload.insert("key".to_owned(), Value::String(task_id.to_owned()));
-                payload.insert("user_id".to_owned(), Value::from(owner));
-                payload.insert("status".to_owned(), Value::String("aborted".to_owned()));
-                let _ = routes.command("task_results.upsert", payload, None).await;
-                let mut ev = Map::new();
-                ev.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
-                ev.insert("event_type".to_owned(), Value::String("aborted".to_owned()));
-                ev.insert(
-                    "payload".to_owned(),
-                    json!({"type": "aborted", "status": "aborted"}),
-                );
-                let _ = routes.command("event.append", ev, None).await;
-                wake_task_stream(task_id);
-                return Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({"aborted": true, "task_id": task_id, "status": "aborted"}),
-                    request_id,
-                ));
-            }
-            Some(v4_not_found(method, "Task not found", path, request_id))
-        }
-        Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
-        Err(_) => Some(v4_not_found(method, "Task not found", path, request_id)),
+        Ok(Some((record, _))) if matches!(record["status"].as_str(), Some("running" | "pending")) => {}
+        Ok(_) => return Some(v4_not_found(method, "Task not found", path, request_id)),
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
+    let payload = json!({"task_id":task_id, "user_id":owner, "source":"user"});
+    let command_id = format!("headless-task:{task_id}:stop");
+    let receipt = match routes.command(
+        "task_results.abort",
+        payload.as_object().expect("task stop payload").clone(),
+        Some(command_id),
+    ).await {
+        Ok(receipt) => receipt,
+        Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
+    };
+    if receipt["signaled"] == false {
+        return Some(v4_not_found(method, "Task not found", path, request_id));
+    }
+    if receipt["signaled"] != true || !receipt["changed"].is_boolean() {
+        return Some(v4_problem(
+            method, StatusCode::SERVICE_UNAVAILABLE, "execution_unavailable",
+            "Execution unavailable", "Storage did not confirm the Stop request.",
+            path, request_id,
+        ));
+    }
+    mark_task_abort_requested(owner, task_id);
+    Some(v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"aborted":true, "task_id":task_id, "status":"aborted"}),
+        request_id,
+    ))
 }
 
 #[cfg(test)]

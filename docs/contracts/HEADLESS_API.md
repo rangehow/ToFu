@@ -181,8 +181,10 @@ commit the owned task row and its event together. A completed task's Proof
 and event replay remain available to its owner after an API restart. With the
 SQLite streaming capability, the same standalone task journal also tracks an
 OpenAI provider stream. Its ordered deltas and terminal event remain replayable
-if the caller disconnects. Conversation-bound requests require separate storage
-support.
+if the caller disconnects. Stop acknowledges the stored cancellation request,
+and the relay settles the task as aborted. Cold replay retains the committed
+partial result and aborted event. Conversation-bound requests require separate
+storage support.
 
 **Body**
 

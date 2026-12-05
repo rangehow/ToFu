@@ -109,6 +109,37 @@ impl TaskJournal {
         Ok(())
     }
 
+    pub async fn adopt_durable_stop(&mut self) -> Result<bool, RouteStorageError> {
+        let store = Arc::clone(&self.store);
+        let owner = self.user_id;
+        let task_id = self.task_id.clone();
+        let version = self.version;
+        let current = tokio::task::spawn_blocking(move || {
+            let stop = json!({"task_id":task_id,"user_id":owner});
+            let result = store.query("task_results.abort_requested", stop.as_object().expect("task Stop query"));
+            match result {
+                Ok(reply) if reply["requested"] == false => return Ok(None),
+                Ok(reply) if reply["requested"] == true => {}
+                Ok(_) => return Err(storage_error("database_conflict", "Storage returned an invalid Stop projection.")),
+                Err(error) if error.code == "database_unsupported" => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            let lookup = json!({"key":task_id,"user_id":owner});
+            let record = store.query("task_results.replay_get", lookup.as_object().expect("task Stop checkpoint query"))?;
+            let next = record["version"].as_u64().filter(|next| *next >= version);
+            if record["task_id"] != task_id || record["user_id"] != owner || record["status"] != "running" {
+                return Err(storage_error("database_conflict", "The stopped task checkpoint is no longer active."));
+            }
+            next.map(Some).ok_or_else(|| storage_error("database_conflict", "The Stop checkpoint version is unavailable."))
+        }).await.map_err(|_| storage_error("database_internal", "Task Stop storage call did not finish."))??;
+        if let Some(version) = current {
+            self.version = version;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     pub async fn append_delta(&mut self, content: &str) -> Result<(), RouteStorageError> {
         let event = self.event("delta", json!({"content": content}));
         let mut payload = json!({

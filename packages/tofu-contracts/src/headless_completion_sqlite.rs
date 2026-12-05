@@ -5,6 +5,8 @@ use serde_json::{Map, Value};
 pub const CAPABILITY: &str = "ownerScopedBlockingChatCompletion";
 pub const EVENTS_CAPABILITY: &str = "ownerScopedBlockingChatEvents";
 pub const STREAM_CAPABILITY: &str = "ownerScopedStreamingChatCompletion";
+pub const STOP_CAPABILITY: &str = "ownerScopedStreamingChatStop";
+pub const STOP_SCOPE: &str = "_nativeStreamingChatStop";
 pub const STREAM_RECORD_SCOPE: &str = "_nativeStreamingChatCompletion";
 pub const DELTA_SCOPE: &str = "_nativeStreamingChatDelta";
 pub const EVENTS_SCOPE: &str = "_nativeBlockingChatEvents";
@@ -54,7 +56,8 @@ pub fn checkpoint(payload: &Map<String, Value>, owner: u64) -> bool {
     ) {
         (Some(0), Some("running"), Some(1)) => "start",
         (Some(1), Some(status @ ("done" | "error")), Some(2)) if !streaming => status,
-        (Some(1), Some(status @ ("done" | "error" | "aborted")), Some(2..)) if streaming => status,
+        (Some(1), Some(status @ ("done" | "error")), Some(2..)) if streaming => status,
+        (Some(2), Some("aborted"), Some(2..)) if streaming => "aborted",
         _ => return false,
     };
     payload.get(CHECKPOINT_SCOPE) == Some(&Value::Bool(true))
@@ -144,6 +147,27 @@ pub fn delta(payload: &Map<String, Value>, owner: u64) -> bool {
         && event.get("content").is_some_and(Value::is_string)
         && event.len() == 4
         && payload.len() == 5
+}
+
+pub fn stop(payload: &Map<String, Value>, owner: u64, command: bool) -> bool {
+    payload
+        .get("task_id")
+        .and_then(Value::as_str)
+        .is_some_and(is_task_id)
+        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && payload.keys().all(|key| {
+            matches!(key.as_str(), "task_id" | "user_id" | STOP_SCOPE)
+                || (command && key == "source")
+        })
+        && (!command || payload.get("source").and_then(Value::as_str) == Some("user"))
+}
+
+pub fn owns_stream(record: &Value, task_id: &str, owner: i64) -> bool {
+    record["task_id"] == task_id
+        && record["user_id"].as_i64() == Some(owner)
+        && record["conv_id"] == ""
+        && record[RECORD_SCOPE] == true
+        && record[STREAM_RECORD_SCOPE] == true
 }
 
 pub fn replay(payload: &Map<String, Value>) -> bool {

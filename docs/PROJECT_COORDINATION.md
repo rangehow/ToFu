@@ -1711,6 +1711,27 @@ resume/replay, completion, human steering, bounded history and synthetic refusal
 
 ### Worker workspace preflight
 
+The native file-grant worker prepares plain local folders before requesting a
+model round. The same Rust operation is available as
+`tofu project prepare-folder <path>`. The command previews the paths to record
+and share. Pass `--apply` to create the repository, `--nested-projects shared`
+or `--nested-projects versioned` to apply the owner's answer, and
+`--shared-folder <directory>` for each existing read-only reference directory.
+`--hash` also constructs the prospective baseline in the preview's private
+scratch repository.
+
+Preparation writes the baseline, index and manifest together in a private
+candidate. An exclusive rename publishes the complete candidate at `.git` and
+protects a concurrently created repository. A worker rechecks its current
+grant and lease before that rename and before binding a writer. Existing
+committed repositories keep their history and configuration.
+
+File grants read declared shared inputs from the canonical folder through the
+same exact path allowance and live grant checks as isolated files. The
+resident opens the project and reference paths by descriptor, rejects
+symbolic redirects, and checks that the project still has the same identity.
+The shared paths are read-only through tool entry, checkpoint and publication.
+
 Problem: Workers run in registered isolated Git worktrees, but nothing made a
 project root able to host one. In a plain folder (the RSI Exam project: notes,
 task packages and about 3.6 GB of data, never under Git) `delegate_project_work`

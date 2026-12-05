@@ -10,6 +10,7 @@ use std::{cell::Cell, collections::BTreeMap, io, path::Path};
 use tofu_project::dispatch_core::{
     scope_file_plan, scope_file_target_check, scope_relative_allowed,
 };
+use tofu_project::git_lanes_engine::ManagedReferences;
 use tofu_resource_fabric::{
     migration::{FileAccess, FileDurabilityError, ScopedFilesystem},
     workspace_file::FileRead,
@@ -22,7 +23,7 @@ pub(crate) fn specification(name: &str) -> Value {
         "required":["path"],"additionalProperties":false});
     let (description, parameters) = match name {
         "read_files" => (
-            "Read explicitly allowed UTF-8 files in the isolated project checkout.",
+            "Read explicitly allowed UTF-8 files from the isolated checkout or its declared shared references.",
             json!({"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},
                 "end_line":{"type":"integer","minimum":1},"reads":{"type":"array","items":file}},"additionalProperties":false}),
         ),
@@ -47,6 +48,7 @@ pub(crate) fn run(
     call: &ToolCall,
     profile: &Value,
     workspace: &Path,
+    references: Option<&ManagedReferences>,
     check_grant: impl Fn() -> io::Result<()>,
     cancel: &CancelToken,
 ) -> ToolRun {
@@ -71,6 +73,12 @@ pub(crate) fn run(
                 .unwrap_or("The file request was refused"),
         );
     };
+    if call.name != "read_files" && references.is_some_and(|source| {
+        paths.iter().filter_map(Value::as_str)
+            .any(|path| source.overlaps_mutation(Path::new(path)))
+    }) {
+        return refused("Managed shared references are read-only for file grants");
+    }
     let read = profile["readPaths"]
         .as_array()
         .map(Vec::as_slice)
@@ -116,12 +124,19 @@ pub(crate) fn run(
                 return refused("This file grant has no source-capture binding");
             }
             let (output, is_error) = tool_read_file_with_prefix(&args, |relative, max_bytes| {
-                filesystem
-                    .read_file(&FileRead {
-                        relative: relative.into(),
-                        max_bytes,
-                    })
-                    .map_err(|error| error.to_string())
+                let request = FileRead { relative: relative.into(), max_bytes };
+                let result = match references.filter(|source| source.contains(Path::new(relative))) {
+                    Some(source) => {
+                        let authorize_reference = |access: FileAccess<'_>| {
+                            source.verify_root()?;
+                            authorize(access)
+                        };
+                        ScopedFilesystem::open(source.root(), &authorize_reference)
+                            .and_then(|shared| shared.read_file(&request))
+                    }
+                    None => filesystem.read_file(&request),
+                };
+                result.map_err(|error| error.to_string())
             });
             let output = if is_error
                 && args["reads"]
@@ -275,6 +290,76 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn managed_references_use_live_scoped_reads_and_refuse_writes() {
+        use tofu_project::git_lanes_engine::{prepare_managed_folder, ManagedFolderOptions};
+
+        let root = super::super::tests::temp_workspace("managed-reference-read")
+            .canonicalize()
+            .unwrap();
+        let source = root.join("project");
+        let checkout = root.join("checkout");
+        fs::create_dir_all(source.join("reference")).unwrap();
+        fs::create_dir_all(checkout.join("reference")).unwrap();
+        fs::write(source.join("reference/note.txt"), b"live reference\n").unwrap();
+        fs::write(checkout.join("reference/note.txt"), b"older copy\n").unwrap();
+        fs::write(source.join("private.txt"), b"private marker\n").unwrap();
+        std::os::unix::fs::symlink("../private.txt", source.join("reference/alias")).unwrap();
+        prepare_managed_folder(
+            &source,
+            &ManagedFolderOptions {
+                apply: true,
+                shared_folders: vec!["reference".into()],
+                ..Default::default()
+            },
+            || Ok(()),
+        ).unwrap();
+        let references = tofu_project::git_lanes_engine::managed_references(&source).unwrap();
+        let profile = json!({"mode":"files","tools":["read_files","write_file","edit_file"],
+            "readPaths":["reference"],"writePaths":["reference"]});
+        let active = Cell::new(true);
+        let call = |name: &str, arguments: Value| {
+            run(
+                &ToolCall { id: "fixture".into(), name: name.into(), arguments: arguments.to_string() },
+                &profile, &checkout, references.as_ref(),
+                || if active.get() { Ok(()) } else { Err(io::Error::from(io::ErrorKind::PermissionDenied)) },
+                &CancelToken::new(),
+            )
+        };
+        assert_eq!(
+            call("read_files", json!({"path":"reference/note.txt"})),
+            ToolRun::Finished { output: "live reference\n".into(), is_error: false }
+        );
+        assert!(matches!(
+            call("read_files", json!({"path":"reference/alias"})),
+            ToolRun::Finished { is_error: true, .. }
+        ));
+        assert!(matches!(
+            call("read_files", json!({"path":"private.txt"})),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        assert!(matches!(
+            call("write_file", json!({"path":"reference/note.txt","content":"overwrite"})),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        assert_eq!(fs::read(checkout.join("reference/note.txt")).unwrap(), b"older copy\n");
+        assert_eq!(fs::read(source.join("reference/note.txt")).unwrap(), b"live reference\n");
+        active.set(false);
+        assert!(matches!(
+            call("read_files", json!({"path":"reference/note.txt"})),
+            ToolRun::RefusedBeforeEntry { .. }
+        ));
+        active.set(true);
+        fs::rename(&source, root.join("previous-project")).unwrap();
+        fs::create_dir_all(source.join("reference")).unwrap();
+        fs::write(source.join("reference/note.txt"), b"replacement root").unwrap();
+        assert!(matches!(
+            call("read_files", json!({"path":"reference/note.txt"})),
+            ToolRun::Finished { is_error: true, .. }
+        ));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn project_files_admit_only_explicit_calls_and_refuse_revoked_writes() {
         let root = super::super::tests::temp_workspace("scoped-project-files")
             .canonicalize()
@@ -294,6 +379,7 @@ mod tests {
                 },
                 &profile,
                 &root,
+                None,
                 || {
                     if active.get() {
                         Ok(())

@@ -31,7 +31,7 @@ FROM debian:bookworm-slim AS runtime-base
 ARG TOFU_UID=10001
 ARG TOFU_GID=10001
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl tini libgcc-s1 \
+    && apt-get install -y --no-install-recommends ca-certificates curl git tini libgcc-s1 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid "${TOFU_GID}" tofu \
     && useradd --uid "${TOFU_UID}" --gid "${TOFU_GID}" \
@@ -54,6 +54,9 @@ COPY --from=rust-builder --chown=tofu:tofu \
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/packages/tofu-mcp/target/release/tofu-mcp-host \
     /usr/local/bin/tofu-mcp-host
+COPY --from=rust-builder --chown=tofu:tofu \
+    /build/packages/tofu-project/target/release/tofu-project-cli \
+    /usr/local/bin/tofu-project-cli
 COPY --from=rust-builder --chown=tofu:tofu \
     /build/target/release/tofu \
     /app/target/release/tofu

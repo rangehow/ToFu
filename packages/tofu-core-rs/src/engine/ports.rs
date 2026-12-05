@@ -29,6 +29,15 @@ pub enum StreamItem {
     ToolCall(super::types::ToolCall),
 }
 
+
+/// Evidence for one physical metered request. Entering transport means
+/// ambiguous failures may have spent funds even when usage is unavailable.
+#[derive(Default)]
+pub struct MeteredChatEvidence {
+    pub entered_transport: bool,
+    pub usage: Option<Value>,
+}
+
 pub trait ProviderPort: Send + Sync {
     fn stream(
         &self,
@@ -36,6 +45,21 @@ pub trait ProviderPort: Send + Sync {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> ProviderOutcome;
+
+    /// The metered wire port must authorize the sealed exchange before it sends.
+    fn stream_authorized_metered_chat(
+        &self,
+        _request: &ProviderRequest,
+        _on_item: &mut dyn FnMut(StreamItem),
+        _cancel: &CancelToken,
+        _output_cap: u64,
+        _authorize: &mut dyn FnMut() -> Result<(), String>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        (
+            ProviderOutcome::Internal { detail: "The metered provider is unavailable".into() },
+            MeteredChatEvidence::default(),
+        )
+    }
 }
 
 /// A waiting tool whose request must be committed and published before it runs.

@@ -398,6 +398,12 @@ impl FrontHost {
             let is_private_index = self.native_routes.is_some()
                 && matches!(request.method(), &Method::GET | &Method::HEAD)
                 && matches!(path, "/" | "/index.html");
+            // `/` is a static shell, not a generated operation, so the gate's
+            // operation lookup would answer NotFound and the private-index
+            // branch would return 401 even in open mode. Open mode serves the
+            // shell to every allowed peer; the SPA's API calls are still
+            // gated by their own operations.
+            let open_shell = is_private_index && auth.open_mode_grants_shell(peer);
             let public_endpoint = matches!(
                 path,
                 "/api/openapi.json"
@@ -418,7 +424,7 @@ impl FrontHost {
                 || path == "/metrics"
                 || is_private_index)
                 && !public_endpoint;
-            if gated && path != "/api/push" && !retired_legacy {
+            if gated && path != "/api/push" && !retired_legacy && !open_shell {
                 let host = request
                     .headers()
                     .get(http::header::HOST)

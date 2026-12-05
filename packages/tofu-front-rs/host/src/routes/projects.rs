@@ -4759,16 +4759,24 @@ async fn handle_coordination_conversations(
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
-    let page_obj = page_raw.as_object()?;
-    let items = page_obj
-        .get("items")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let has_more = page_obj
-        .get("has_more")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // The authority has answered both shapes: a catalog page object and a
+    // bare item array. The conversations list tolerates both; this route must
+    // too, or every read falls through to a missing proxy as HTTP 404.
+    let (items, has_more) = match &page_raw {
+        Value::Array(items) => (items.clone(), false),
+        Value::Object(page_obj) => (
+            page_obj
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+            page_obj
+                .get("has_more")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ),
+        _ => (Vec::new(), false),
+    };
 
     // Fetch live busy conversation IDs from worker_job.active.list.
     let mut busy_ids: HashSet<String> = HashSet::new();
@@ -4788,7 +4796,18 @@ async fn handle_coordination_conversations(
     }
 
     let mut rows = Vec::new();
-    for row in &items {
+    for item in &items {
+        // `conversation.list` returns stored documents: the catalog fields
+        // live in each document's `metadata`, exactly as the conversations
+        // list route reads them. Treating the document itself as the row made
+        // every matching project row look sourceless and, before the skip
+        // above, made the route fall through to HTTP 404.
+        let row = item
+            .get("metadata")
+            .and_then(Value::as_object)
+            .or_else(|| item.as_object())
+            .cloned()
+            .unwrap_or_default();
         let settings = row.get("settings").and_then(Value::as_object);
         let archived = py_val_truthy(settings.and_then(|s| s.get("archived")));
         let read_only = py_val_truthy(settings.and_then(|s| s.get("readOnly")));
@@ -4864,7 +4883,11 @@ async fn handle_coordination_conversations(
     }
 
     let next_cursor = if has_more {
-        let last = items.last()?;
+        let last_doc = items.last()?;
+        let last = last_doc
+            .get("metadata")
+            .and_then(Value::as_object)
+            .or_else(|| last_doc.as_object())?;
         let last_ts = last.get("updated_at").and_then(is_strict_int)?;
         let last_id = last.get("id").and_then(Value::as_str).unwrap_or("");
         if let Some(prev_ts) = timestamp {
@@ -5718,23 +5741,44 @@ async fn handle_coordination_progress(
         Ok(s) => s,
         Err(err) => return Some(project_error_response(method, path, request_id, err)),
     };
-    if state.head.is_some() {
-        // Active task board: fall through to Python for full live work/progress evidence.
-        return None;
+    let mut data = Map::new();
+    data.insert("projectPath".to_owned(), Value::String(project));
+    data.insert(
+        "conversationId".to_owned(),
+        Value::String(state.binding.conversation_id.clone()),
+    );
+    data.insert(
+        "bindingRevision".to_owned(),
+        Value::from(state.binding.revision),
+    );
+    // The head already carries the validated board and its display metadata.
+    // This route used to fall through to the retired Python proxy whenever a
+    // board existed, so every project with a board answered HTTP 404 and the
+    // office source stayed in error. Serve the native head instead: work and
+    // per-task evidence remain omitted, which the schema treats as unknown.
+    let head = state.head.as_ref();
+    data.insert(
+        "board".to_owned(),
+        head.and_then(|h| h.get("board"))
+            .cloned()
+            .unwrap_or(Value::Null),
+    );
+    for key in ["commitments", "taskKeys", "translation"] {
+        if let Some(value) = head.and_then(|h| h.get(key)) {
+            data.insert(key.to_owned(), value.clone());
+        }
     }
-    let data = json!({
-        "projectPath": project,
-        "conversationId": state.binding.conversation_id,
-        "bindingRevision": state.binding.revision,
-        "board": Value::Null,
-        "workEvidence": {
+    data.insert(
+        "workEvidence".to_owned(),
+        json!({
             "scope": "latest_request",
             "coverage": "unknown",
             "requestId": Value::Null,
             "sourceTurnId": Value::Null,
             "rows": [],
-        },
-    });
+        }),
+    );
+    let data = Value::Object(data);
     Some(v4_conditional_read_response(
         method, headers, &data, request_id,
     ))

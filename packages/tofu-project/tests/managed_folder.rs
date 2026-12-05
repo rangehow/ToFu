@@ -1,0 +1,193 @@
+//! Exercise the native preparation command against ordinary folders and Git.
+
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tofu_project::error::ProjectError;
+use tofu_project::git_lanes_engine::{managed_references, prepare_managed_folder, ManagedFolderOptions};
+
+static NEXT: AtomicU64 = AtomicU64::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "tofu-managed-folder-{}-{nonce}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+        ));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn prepare(root: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_tofu-project-cli"))
+        .arg("prepare-folder")
+        .arg(root)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn git(root: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .current_dir(root)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn checked(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn preview_and_apply_preserve_files_and_record_only_the_declared_baseline() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("project");
+    fs::create_dir_all(root.join("reference")).unwrap();
+    fs::write(root.join("README.md"), b"original\n").unwrap();
+    fs::write(root.join(".env"), b"fixture-secret\n").unwrap();
+    fs::write(root.join("reference/input.bin"), b"shared\n").unwrap();
+
+    let options = ["--shared-folder", "reference"];
+    let preview = checked(prepare(&root, &options));
+    assert_eq!(preview["state"], "preview");
+    assert_eq!(preview["shared"], serde_json::json!(["reference"]));
+    assert!(!root.join(".git").exists());
+    assert!(!root.join("AGENTS.md").exists());
+
+    let applied = checked(prepare(&root, &["--apply", "--shared-folder", "reference"]));
+    assert_eq!(applied["state"], "created");
+    assert_eq!(
+        applied["baseline"],
+        git(&root, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(git(&root, &["ls-files"]), "AGENTS.md\nREADME.md\n");
+    assert!(git(&root, &["status", "--porcelain"]).is_empty());
+    assert_eq!(
+        git(&root, &["config", "tofu.linearCheckpoint"]).trim(),
+        "true"
+    );
+    assert_eq!(fs::read(root.join(".env")).unwrap(), b"fixture-secret\n");
+    assert_eq!(
+        fs::read(root.join("reference/input.bin")).unwrap(),
+        b"shared\n"
+    );
+    let retry = checked(prepare(&root, &["--apply"]));
+    assert_eq!(retry["state"], "unchanged");
+    assert_eq!(retry["baseline"], applied["baseline"]);
+
+    let references = managed_references(&root).unwrap().unwrap();
+    assert!(references.contains(Path::new("reference/input.bin")));
+    assert!(!references.contains(Path::new("reference-copy/input.bin")));
+    let manifest = root.join(".git/tofu-managed.json");
+    let outside = fixture.0.join("other-manifest.json");
+    fs::rename(&manifest, &outside).unwrap();
+    std::os::unix::fs::symlink(&outside, &manifest).unwrap();
+    assert!(managed_references(&root).is_err());
+}
+
+#[test]
+fn preserves_existing_history_and_requires_an_explicit_nested_project_decision() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("container");
+    fs::create_dir_all(root.join("child")).unwrap();
+    fs::write(root.join("child/Cargo.toml"), b"[workspace]\n").unwrap();
+    let denied = prepare(&root, &["--apply"]);
+    assert!(!denied.status.success());
+    assert!(String::from_utf8_lossy(&denied.stderr).contains("ambiguous_project_root"));
+    assert!(!root.join(".git").exists());
+    assert!(!root.join("AGENTS.md").exists());
+
+    let accepted = checked(prepare(&root, &["--apply", "--nested-projects", "shared"]));
+    assert_eq!(accepted["shared"], serde_json::json!(["child"]));
+    let enclosed = prepare(&root.join("child"), &["--apply"]);
+    assert!(!enclosed.status.success());
+    assert!(String::from_utf8_lossy(&enclosed.stderr).contains("inside_other_repository"));
+    assert!(!root.join("child/.git").exists());
+
+    let ordinary = fixture.0.join("ordinary");
+    fs::create_dir(&ordinary).unwrap();
+    git(&ordinary, &["init", "-q"]);
+    git(
+        &ordinary,
+        &[
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@invalid",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "untouched",
+        ],
+    );
+    let head = git(&ordinary, &["rev-parse", "HEAD"]);
+    let config = fs::read(ordinary.join(".git/config")).unwrap();
+    assert_eq!(
+        checked(prepare(&ordinary, &["--apply"]))["state"],
+        "user_repository"
+    );
+    assert_eq!(git(&ordinary, &["rev-parse", "HEAD"]), head);
+    assert_eq!(fs::read(ordinary.join(".git/config")).unwrap(), config);
+    assert!(!ordinary.join("AGENTS.md").exists());
+}
+
+#[test]
+fn cancellation_and_concurrent_git_initialization_preserve_the_project() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::write(root.join("notes.txt"), b"keep me\n").unwrap();
+    let options = ManagedFolderOptions {
+        apply: true,
+        ..Default::default()
+    };
+    let cancelled = prepare_managed_folder(root, &options, || {
+        Err(ProjectError::aborted("Fixture cancelled the publication"))
+    });
+    assert!(matches!(cancelled, Err(ProjectError::Aborted(_))));
+    assert!(!root.join(".git").exists());
+    assert!(!root.join("AGENTS.md").exists());
+
+    let concurrent = prepare_managed_folder(root, &options, || {
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::write(root.join(".git/owner"), b"other initializer").unwrap();
+        Ok(())
+    });
+    assert!(concurrent.is_err());
+    assert_eq!(
+        fs::read(root.join(".git/owner")).unwrap(),
+        b"other initializer"
+    );
+    assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"keep me\n");
+    assert!(!root.join("AGENTS.md").exists());
+    assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}

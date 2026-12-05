@@ -166,6 +166,18 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       "evidence": {
         "$ref": "#/components/schemas/TurnTerminationEvidence"
       },
+      "finishReason": {
+        "description": "Engine terminal finish reason recorded with the settlement (legacy readers).",
+        "oneOf": [
+          {
+            "maxLength": 64,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "outcome": {
         "$ref": "#/components/schemas/TurnOutcome"
       },
@@ -202,6 +214,10 @@ export const CONVERSATION_SYNC_SCHEMAS = {
             "type": "null"
           }
         ]
+      },
+      "usage": {
+        "$ref": "#/components/schemas/JsonObject",
+        "description": "Token accounting captured with the terminal settlement."
       }
     },
     "type": "object"
@@ -5255,6 +5271,18 @@ export const CONVERSATION_SYNC_SCHEMAS = {
       "evidence": {
         "$ref": "#/components/schemas/TurnTerminationEvidence"
       },
+      "finishReason": {
+        "description": "Engine terminal finish reason recorded with the settlement (legacy readers).",
+        "oneOf": [
+          {
+            "maxLength": 64,
+            "type": "string"
+          },
+          {
+            "type": "null"
+          }
+        ]
+      },
       "outcome": {
         "$ref": "#/components/schemas/TurnOutcome"
       },
@@ -5291,6 +5319,10 @@ export const CONVERSATION_SYNC_SCHEMAS = {
             "type": "null"
           }
         ]
+      },
+      "usage": {
+        "$ref": "#/components/schemas/JsonObject",
+        "description": "Token accounting captured with the terminal settlement."
       }
     },
     "type": "object"
@@ -7604,6 +7636,8 @@ export type TurnSettlement = {
   "evidence"?: TurnTerminationEvidence;
   "streamState"?: (ProviderStreamState) | (null);
   "providerFinishReason"?: (string) | (null);
+  "finishReason"?: (string) | (null);
+  "usage"?: JsonObject;
   "error"?: (JsonObject) | (string) | (null);
   "resumeOptions"?: ReadonlyArray<TurnResumeOption>;
   "continuation"?: TurnContinuation;
@@ -7619,6 +7653,8 @@ export type AppendSettledTurnSettlement = {
   "evidence"?: TurnTerminationEvidence;
   "streamState"?: (ProviderStreamState) | (null);
   "providerFinishReason"?: (string) | (null);
+  "finishReason"?: (string) | (null);
+  "usage"?: JsonObject;
   "error"?: (JsonObject) | (string) | (null);
   "resumeOptions"?: ReadonlyArray<TurnResumeOption>;
   "continuation"?: TurnContinuation;

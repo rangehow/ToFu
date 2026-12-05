@@ -100,6 +100,15 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         in_process_via_tofu: false,
     },
     BinarySpec {
+        binary: "tofu-project-cli",
+        subcommand: Some("project"),
+        package: "packages/tofu-project",
+        package_dirs: &["packages/tofu-project"],
+        build_hint: "cargo build --locked --release --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli",
+        description: "Native project folder preparation and Git workspace operations",
+        in_process_via_tofu: false,
+    },
+    BinarySpec {
         binary: "tofu-channel-stdio-link",
         subcommand: Some("channel-stdio-link"),
         package: "packages/tofu-channel-stdio",

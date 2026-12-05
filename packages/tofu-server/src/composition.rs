@@ -101,6 +101,18 @@ fn native_execution(
     let mut factory = NativeEnginePortsFactory::new(engine_config)
         .with_public_page_data_dir(config.data_dir.clone())
         .with_model_routing_config_dir(config.data_dir.join("config"));
+    if let Some(client) = storage_client.clone() {
+        factory = factory.with_paid_headless_admitter(Arc::new(move |route, round_id| {
+            let admitted = crate::direct_chat_billing::admit(
+                Some(Arc::clone(&client)),
+                tofu_front_host::routes::execution::DirectChatAdmission {
+                    owner: route.owner, wallet: route.wallet.clone(),
+                    request_id: round_id.to_owned(), price: route.price.clone(),
+                },
+            ).map_err(|error| error.code)?;
+            Ok(Box::new(move |usage| admitted.settle(usage).map_err(|error| error.code)))
+        }));
+    }
     if let Some(binary) = search_host {
         factory = factory.with_web_search_host(binary, config.data_dir.join("config"));
     }
@@ -188,6 +200,14 @@ pub fn compose_with_resident(
             .with_task_execution(Arc::clone(&task_execution))
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
+    let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u16>().ok())
+        .filter(|port| *port > 0)
+    {
+        Some(port) => routes.with_restart_supervisor(port),
+        None => routes,
+    };
     let motion = Arc::new(crate::motion_subtitles::MotionSubtitles::new(
         config.data_dir.clone(), Arc::clone(&push_hub), Arc::clone(&model_factory), storage.client.clone(),
     ));
@@ -266,14 +286,6 @@ pub fn compose_with_resident(
         push_secret: None,
         push_bridge: None,
         proxy_secret: config.proxy_secret.clone(),
-    };
-    let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
-        .ok()
-        .and_then(|value| value.trim().parse::<u16>().ok())
-        .filter(|port| *port > 0)
-    {
-        Some(port) => routes.with_restart_supervisor(port),
-        None => routes,
     };
     let mut host = FrontHost::new(front_config).map_err(ServerError::Host)?;
     host = host

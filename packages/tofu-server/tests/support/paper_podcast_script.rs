@@ -15,6 +15,7 @@ enum Case {
     Publish,
     Stop,
     Audio,
+    PricedAudio,
 }
 
 #[test]
@@ -30,6 +31,11 @@ fn paper_podcast_stop_cancels_owned_provider_through_sqlite() {
 #[test]
 fn paper_podcast_audio_persists_through_sqlite() {
     check_sqlite(Case::Audio);
+}
+
+#[test]
+fn paper_podcast_refuses_media_priced_speech_through_sqlite() {
+    check_sqlite(Case::PricedAudio);
 }
 
 fn check_sqlite(case: Case) {
@@ -60,6 +66,11 @@ fn paper_podcast_stop_cancels_owned_provider_through_tofu_db() {
 #[test]
 fn paper_podcast_audio_persists_through_tofu_db() {
     check_tofu_db(Case::Audio);
+}
+
+#[test]
+fn paper_podcast_refuses_media_priced_speech_through_tofu_db() {
+    check_tofu_db(Case::PricedAudio);
 }
 
 fn check_tofu_db(case: Case) {
@@ -119,9 +130,11 @@ fn check(
             json!({"input":0,"output":0,"currency":"USD"}),
         ),
     ]));
-    let speech = (case == Case::Audio).then(|| {
-        let (address, requests) = speech_provider();
-        let speech_catalog = json!({
+    let mut speech_listener = matches!(case, Case::Audio | Case::PricedAudio)
+        .then(|| TcpListener::bind("127.0.0.1:0").unwrap());
+    if let Some(listener) = &speech_listener {
+        let address = listener.local_addr().unwrap();
+        let mut speech_catalog = json!({
             "models":[{"creator_id":"local","model_id":"fixture-speech","display_name":"Speech fixture","capabilities":["tts"],"context_window":8192}],
             "providers":[{"provider_id":"speech","name":"Local speech","scope":"local"}],
             "provider_accesses":[{"provider_access_id":"speech","provider_id":"speech","enabled":true,"quota_policy":{}}],
@@ -137,10 +150,16 @@ fn check(
                 "wire_model_id":"fixture-speech-wire","priority":1,"max_output_tokens":256,
                 "identity_confidence":"high","probe_status":"passed"}],
         });
+        if case == Case::PricedAudio {
+            speech_catalog["models"][0]["media_pricing"] =
+                json!({"currency":"USD","rates":[{"unit":"per_million_characters","price":10}]});
+        }
         for (table, rows) in speech_catalog.as_object().unwrap() {
             catalog["document"][table].as_array_mut().unwrap().extend(rows.as_array().unwrap().iter().cloned());
         }
-        requests
+    }
+    let speech = (case == Case::Audio).then(|| {
+        speech_provider(speech_listener.take().unwrap())
     });
     seed(
         "model_routing.commit",
@@ -235,6 +254,28 @@ fn check(
         )["data"]
             .clone()
     };
+    if case == Case::PricedAudio {
+        let response = request_with_body(server.address, "POST", START, None, &body(HASH));
+        let listener = speech_listener.take().unwrap();
+        if response.starts_with("HTTP/1.1 200 ") {
+            // Keep the local provider reachable to witness an unexpected paid dispatch.
+            let paid_requests = speech_provider(listener);
+            observed.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+            release.send(()).unwrap();
+            for _ in 0..5 {
+                let spoken = paid_requests.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+                assert_eq!(spoken["model"], "fixture-speech-wire");
+            }
+            panic!("HTTP 200 admitted and dispatched media-priced speech: {response}");
+        }
+        let refusal = json_response(&response, 503);
+        assert!(refusal["detail"].as_str().unwrap().contains("explicit zero"));
+        assert_eq!(post(&server, LOOKUP, HASH)["found"], false);
+        assert!(observed.try_recv().is_err(), "script provider was contacted");
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        return;
+    }
     let start = post(&server, START, HASH);
     let id = start["task_id"]
         .as_str()
@@ -399,9 +440,7 @@ fn check(
 
 const WAV: &[u8] = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\x20\x00\x10\x00";
 
-fn speech_provider() -> (SocketAddr, mpsc::Receiver<Value>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+fn speech_provider(listener: TcpListener) -> mpsc::Receiver<Value> {
     let (send, received) = mpsc::channel();
     thread::spawn(move || {
         for index in 0..5_u8 {
@@ -436,7 +475,7 @@ fn speech_provider() -> (SocketAddr, mpsc::Receiver<Value>) {
             stream.write_all(&wav).unwrap();
         }
     });
-    (address, received)
+    received
 }
 
 fn verify_audio(

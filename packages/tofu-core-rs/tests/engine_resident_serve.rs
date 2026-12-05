@@ -374,8 +374,17 @@ fn wait_until<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 fn read_http_post_json(socket: &mut TcpStream) -> Value {
+    read_http_post_json_with_target(socket, None)
+}
+
+fn read_http_post_json_with_target(socket: &mut TcpStream, expected: Option<&str>) -> Value {
     let mut reader = BufReader::new(socket.try_clone().unwrap());
     let mut line = String::new();
+    if let Some(target) = expected {
+        reader.read_line(&mut line).unwrap();
+        let mut fields = line.split_whitespace();
+        assert_eq!((fields.next(), fields.next()), (Some("POST"), Some(target)), "{line:?}");
+    }
     let mut length = 0usize;
     loop {
         line.clear();

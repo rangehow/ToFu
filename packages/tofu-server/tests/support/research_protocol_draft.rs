@@ -9,6 +9,7 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 enum PaidEndpoint {
     ResearchProtocolDraft,
     DirectChat,
+    AgentTools,
 }
 
 #[test]
@@ -31,13 +32,19 @@ fn tofudb_paid_direct_chat_charges_exact_verified_usage() {
     verify(false, PaidEndpoint::DirectChat);
 }
 
+#[test]
+fn sqlite_paid_headless_settles_each_client_tool_round() {
+    verify(true, PaidEndpoint::AgentTools);
+}
+
 fn verify(sqlite: bool, endpoint: PaidEndpoint) {
-    let direct_chat = endpoint == PaidEndpoint::DirectChat;
+    let direct_chat = endpoint != PaidEndpoint::ResearchProtocolDraft;
     let directory = scratch(match (sqlite, endpoint) {
         (true, PaidEndpoint::ResearchProtocolDraft) => "sqlite-paid-protocol-draft",
         (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
         (true, PaidEndpoint::DirectChat) => "sqlite-paid-direct-chat",
         (false, PaidEndpoint::DirectChat) => "tofudb-paid-direct-chat",
+        (_, PaidEndpoint::AgentTools) => "sqlite-paid-headless-tools",
     });
     let owner = 2;
     let wallet = "research-protocol-wallet";
@@ -75,7 +82,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             Some(1),
         )
     };
-    let client = StorageV2Client::new(config).unwrap();
+    let client = Arc::new(StorageV2Client::new(config).unwrap());
     client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
     let seed = |operation: &str, payload: Value, command: &str| {
         if let Some(sidecar) = &sidecar {
@@ -100,7 +107,11 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         json!({
             "owner_user_id":owner,"tenant_id":"","credential_id":"protocol-test-key","account_user_id":wallet,
             "name":"Protocol fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(token)),
-            "scopes":[if direct_chat { "chat" } else { "research" }],
+            "scopes": match endpoint {
+                PaidEndpoint::AgentTools => json!(["agents:run", "tasks"]),
+                PaidEndpoint::DirectChat => json!(["chat"]),
+                PaidEndpoint::ResearchProtocolDraft => json!(["research"]),
+            },
             "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
         }),
         "protocol-credential",
@@ -127,9 +138,13 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     seed(
         "model_routing.commit",
         json!({"owner_user_id":owner,"tenant_id":"","expected_revision":0,
-        "document":routing,"updated_at":11.0}),
+        "document":routing.clone(),"updated_at":11.0}),
         "protocol-provider",
     );
+    if endpoint == PaidEndpoint::AgentTools {
+        verify_paid_headless_tools(directory, connection, provider, owner, wallet, token, &seed, Arc::clone(&client), routing);
+        return;
+    }
     if direct_chat {
         verify_paid_direct_chat(directory, connection, provider, owner, wallet, token, &seed, &client);
         return;
@@ -336,7 +351,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             let mut reader = BufReader::new(socket);
             let mut line = String::new();
             reader.read_line(&mut line).unwrap();
-            assert!(line.starts_with("POST /v1/chat/completions "));
+            assert!(line.starts_with("POST /v1/chat/completions "), "actual provider request line: {line:?}");
             let mut length = 0;
             loop {
                 line.clear();
@@ -607,6 +622,172 @@ fn verify_paid_direct_chat(
     assert!(!response.contains("\"finish_reason\":\"stop\""), "{response}");
     malformed.join().unwrap();
     assert_eq!(balance(), 49200 - 2 * 16384);
+}
+
+fn verify_paid_headless_tools(
+    directory: PathBuf,
+    connection: Value,
+    provider: TcpListener,
+    owner: u64,
+    wallet: &str,
+    token: &str,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    client: Arc<StorageV2Client>,
+    mut routing: Value,
+) {
+    const HOLD: i64 = 16384;
+    const CALLBACK: &str = "Handoff accepted by its owner.";
+    let topup = 50000;
+    seed("billing.wallet.apply", json!({
+        "user_id":wallet,"kind":"topup","amount_micro":topup,"ref_type":"deposit",
+        "ref_id":"paid-headless-funds","ledger_id":"paid-headless-funds",
+    }), "paid-headless-funds");
+    let start = || start_server_at_connection(directory.clone(), connection.clone(), |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api").env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFUDB_OWNER_ID", owner.to_string()).env("TOFU_RELAY_BILLING", "true");
+    });
+    let request = json!({
+        "async":true,"model":{"creator_id":"local","model_id":"protocol"},"max_tokens":64,
+        "messages":[{"role":"user","content":"Record the handoff."}],"tools":[{
+            "type":"function","function":{"name":"custom__handoff","description":"Record a handoff",
+            "parameters":{"type":"object"}},"execution":{"mode":"client"}
+        }],
+    }).to_string();
+    let send = |address: SocketAddr, key: &str, request: &str| {
+        let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        write!(socket, "POST /api/v4/agent/run HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}", request.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let balance = |client: &StorageV2Client, wallet: &str| client.query(
+        "billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None,
+    ).unwrap()["balance_micro"].as_i64().unwrap();
+    let provider = Arc::new(provider);
+    let respond = |round: u32, held_balance: i64, include_usage: bool| {
+        let listener = Arc::clone(&provider);
+        let client = Arc::clone(&client);
+        let wallet = wallet.to_owned();
+        thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut length = None;
+            loop {
+                line.clear();
+                assert!(socket.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" { break; }
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+            }
+            let mut bytes = vec![0; length.expect("provider request body length")];
+            socket.read_exact(&mut bytes).unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["model"], "protocol-wire");
+            assert_eq!(body["stream_options"]["include_usage"], true);
+            assert_eq!(body["tools"][0]["function"]["name"], "custom__handoff");
+            assert_eq!(balance(&client, &wallet), held_balance);
+            let (delta, finish, tokens) = if round == 1 {
+                assert_eq!(body["messages"].as_array().unwrap().last().unwrap()["role"], "user");
+                (json!({"choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":"handoff-call","type":"function",
+                    "function":{"name":"custom__handoff","arguments":"{}"}
+                }]}}]}), "tool_calls", 800)
+            } else {
+                let message = body["messages"].as_array().unwrap().iter()
+                    .find(|message| message["role"] == "tool").expect("own callback");
+                assert_eq!(message["tool_call_id"], "handoff-call");
+                assert_eq!(message["content"], CALLBACK);
+                (json!({"choices":[{"index":0,"delta":{"content":"Handoff complete."}}]}), "stop", 900)
+            };
+            let terminal = json!({"choices":[{"index":0,"delta":{},"finish_reason":finish}]});
+            let mut output = format!("data: {delta}\n\ndata: {terminal}\n\n");
+            if include_usage {
+                let usage = json!({"choices":[],"usage":{"prompt_tokens":tokens,"completion_tokens":49,"total_tokens":tokens + 49}});
+                output.push_str(&format!("data: {usage}\n\n"));
+            }
+            output.push_str("data: [DONE]\n\n");
+            write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
+        })
+    };
+    let wait_event = |address, task: &str, kind: &str| {
+        let route = format!("/api/v4/tasks/{task}/events");
+        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+        loop {
+            let data = json_response(&request_with_token(address, "GET", &route, Some(token)), 200);
+            if let Some(event) = data["data"]["events"].as_array().unwrap().iter()
+                .find(|event| event["type"] == kind) {
+                return event.clone();
+            }
+            assert!(Instant::now() < deadline, "missing {kind}: {data}");
+            thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let mut server = start();
+    let mut initial = topup;
+    for (key, known) in [("paid-agent-complete", true), ("paid-agent-pending", false)] {
+        let first = respond(1, initial - HOLD, true);
+        let (left, right) = thread::scope(|threads| {
+            let left = threads.spawn(|| send(server.address, key, &request));
+            let right = send(server.address, key, &request);
+            (left.join().unwrap(), right)
+        });
+        let admitted = json_response(&left, 202);
+        let replay = json_response(&right, 202);
+        assert_eq!(admitted["data"], replay["data"]);
+        assert_ne!(left.contains("idempotency-replay: true"), right.contains("idempotency-replay: true"));
+        let task = admitted["data"]["task_id"].as_str().unwrap();
+        let call = wait_event(server.address, task, "custom_tool_call");
+        first.join().unwrap();
+        assert_eq!(balance(&client, wallet), initial - 800);
+        let second = respond(2, initial - 800 - HOLD, known);
+        let callback = format!("/api/v4/tasks/{task}/tool_result");
+        let reply = json!({"call_id":call["callId"],"content":CALLBACK,"is_error":false}).to_string();
+        json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 200);
+        json_response(&request_with_body(server.address, "POST", &callback, Some(token), &reply), 404);
+        let terminal_kind = if known { "done" } else { "error" };
+        let final_event = wait_event(server.address, task, terminal_kind);
+        second.join().unwrap();
+        if known {
+            assert_eq!(final_event["content"], "Handoff complete.");
+            initial -= 800 + 900;
+        } else {
+            assert!(final_event.to_string().contains("billing_pending_usage"), "{final_event}");
+            initial -= 800 + HOLD;
+        }
+        assert_eq!(balance(&client, wallet), initial);
+        drop(server);
+        server = start();
+        assert_eq!(wait_event(server.address, task, terminal_kind), final_event);
+        let replay = send(server.address, key, &request);
+        assert!(replay.contains("idempotency-replay: true"), "{replay}");
+        assert_eq!(json_response(&replay, 202)["data"], admitted["data"]);
+        let changed = request.replace("Record the handoff.", "Record a different handoff.");
+        assert_eq!(json_response(&send(server.address, key, &changed), 409)["code"], "headless_idempotency_conflict");
+        provider.set_nonblocking(true).unwrap();
+        assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+        provider.set_nonblocking(false).unwrap();
+        assert_eq!(balance(&client, wallet), initial);
+    }
+    routing["revision"] = json!(2);
+    routing["offerings"][0]["actual_pricing"]["input"] = json!(0);
+    seed("model_routing.commit", json!({
+        "owner_user_id":owner,"tenant_id":"","expected_revision":1,
+        "document":routing,"updated_at":12.0,
+    }), "paid-headless-catalog-now-free");
+    let replay = send(server.address, "paid-agent-complete", &request);
+    assert!(replay.contains("idempotency-replay: true"), "{replay}");
+    json_response(&replay, 202);
+    provider.set_nonblocking(true).unwrap();
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    assert_eq!(balance(&client, wallet), initial);
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

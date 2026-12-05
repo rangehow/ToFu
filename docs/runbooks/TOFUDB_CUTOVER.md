@@ -93,6 +93,22 @@ The generic SQLite record table has no owner column. Owner-attributed
 enumeration requires a separately verified source ownership mapping.
 Namespace catalog and complete domain verification remain separate steps.
 
+For one v29 conversation header, provide both the conversation ID and its
+persisted SQLite owner ID.
+
+```bash
+tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
+  --conversation-id "$conversation_id" --conversation-owner-id "$owner_id" --json
+```
+
+The `conversation` result contains the seven v29 source columns from the same
+fingerprinted snapshot. Pass the row through the native
+`migration.import.doc.conversation` transform before restoring it under the
+matching explicit target owner. The native
+`migration.import.doc.conversation_from_target` transform normalizes the
+`conversation.get` result for comparison. This witness covers one header.
+Turn history and independent catalog coverage require separate checks.
+
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.
 

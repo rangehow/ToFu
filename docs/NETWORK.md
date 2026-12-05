@@ -45,6 +45,9 @@ anonymous and memory-backed. Curl receives a reference to that file, while
 the payload continues through standard input. The adapter disables curl's
 automatic user configuration load so local curl settings cannot enable
 credential-bearing traces or change redirect behavior.
+Cancellable provider POSTs use the same Hyper and curl routes. For HTTPS
+the adapter retains the curl child through cancellation and waits for it
+to exit before returning a local Stop acknowledgement.
 
 The Rust route specification owner is
 `tofu_core_lib::network_auth::route_specs`. It reads the Settings-owned

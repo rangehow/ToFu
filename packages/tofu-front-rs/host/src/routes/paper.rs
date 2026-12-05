@@ -1510,6 +1510,11 @@ fn value_as_py_text(value: Option<&Value>) -> String {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paper_library_receipt(action: &str, owner_id: i64) -> Result<String, String> {
+    let suffix = random_hex(16)?;
+    Ok(format!("paper-library-{action}:{owner_id}:{suffix}"))
+}
+
 async fn handle_library_put(
     routes: &NativeRoutes,
     raw_paper_id: &str,
@@ -1721,13 +1726,11 @@ async fn handle_library_put(
     put_payload.insert("created_at".to_owned(), Value::from(created_at));
     put_payload.insert("updated_at".to_owned(), Value::from(now));
 
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{now}"));
+    let Ok(receipt) = paper_library_receipt("put", owner_id) else {
+        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+    };
     let saved = match routes
-        .command(
-            "paper.library.put",
-            put_payload,
-            Some(format!("paper-library-put:{owner_id}:{paper_id}:{suffix}")),
-        )
+        .command("paper.library.put", put_payload, Some(receipt))
         .await
     {
         Ok(Value::Object(obj)) => obj.get("saved").and_then(Value::as_bool) == Some(true),
@@ -1768,15 +1771,11 @@ async fn handle_library_delete(
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
     payload.insert("id".to_owned(), Value::String(paper_id.to_owned()));
-    let suffix = random_hex(16).unwrap_or_else(|_| format!("{}", now_millis()));
+    let Ok(receipt) = paper_library_receipt("delete", owner_id) else {
+        return v4_internal_error(method, "Paper library receipt unavailable", path, request_id);
+    };
     let deleted = match routes
-        .command(
-            "paper.library.delete",
-            payload,
-            Some(format!(
-                "paper-library-delete:{owner_id}:{paper_id}:{suffix}"
-            )),
-        )
+        .command("paper.library.delete", payload, Some(receipt))
         .await
     {
         Ok(Value::Object(obj)) => obj.get("deleted").and_then(Value::as_bool) == Some(true),
@@ -2428,10 +2427,9 @@ async fn handle_library_prune_broken(
             ("id".to_owned(), Value::String(id.clone())),
             ("expected_reference".to_owned(), json!(expected)),
         ]);
-        let Ok(suffix) = random_hex(16) else {
+        let Ok(receipt) = paper_library_receipt("prune", owner_id) else {
             return Some(v4_internal_error(method, "Paper cleanup receipt unavailable", path, request_id));
         };
-        let receipt = format!("paper-library-prune:{owner_id}:{suffix}");
         match routes.command("paper.library.delete", payload, Some(receipt)).await {
             Ok(result) if result["deleted"] == true => ids.push(id),
             Ok(result) if result["deleted"] == false => {}

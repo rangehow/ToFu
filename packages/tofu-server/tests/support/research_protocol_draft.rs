@@ -117,6 +117,7 @@ fn verify(sqlite: bool) {
                 "accepted":[{"id":"same","title":"Owner selected idea","linked_gap_id":"gap-1"}]},
         })
     };
+    let (history, published) = complete_direction_source(owner, "history", 10);
     for (record_owner, task, status, survey) in [
         (
             owner,
@@ -136,10 +137,26 @@ fn verify(sqlite: bool) {
         seed(
             "record.put",
             json!({"namespace":"research.runs.v1","key":format!("{record_owner}:{task}"),
-            "value":record(task,status,survey),"expected_version":0}),
+            "value":if task == "history" {history.clone()} else {record(task,status,survey)},"expected_version":0}),
             task,
         );
     }
+    seed(
+        "research.artifact.upsert",
+        json!({"user_id":owner,"publication_pair":published}),
+        "protocol-direction-publication",
+    );
+    let index_run = |run: &Value, task: &str| {
+        let creation = run["created_at"].as_u64().unwrap();
+        let key = format!("{owner}:{:013}:{task}", 9_999_999_999_999_u64 - creation);
+        seed(
+            "record.put",
+            json!({"namespace":"research.run_index.v1","key":key,
+            "expected_version":0,"value":{"task_id":task,"direction":"Exact direction","lang":"en","status":"done","created_at":creation}}),
+            &format!("protocol-index-{task}"),
+        );
+    };
+    index_run(&history, "history");
     let configure = |root: &Path, command: &mut Command| {
         command.env("TOFU_PROCESS_ROLE", "api");
         let config = root.join("data/config");
@@ -156,10 +173,13 @@ fn verify(sqlite: bool) {
             .env("TOFU_RELAY_BILLING", "true");
     };
     let mut server = start_server_at_connection(directory.clone(), connection.clone(), configure);
-    let draft = |address, task, direction, idempotency| {
+    let draft = |address, task: &str, direction, idempotency| {
         let path = "/api/v4/research/workspace/draft-protocol";
         let mut body =
             json!({"source_task_id":task,"direction":direction,"idea_id":"same","lang":"en"});
+        if task.is_empty() {
+            body.as_object_mut().unwrap().remove("source_task_id");
+        }
         if idempotency != "success" {
             body["model"] = json!("local/protocol");
         }
@@ -253,6 +273,22 @@ fn verify(sqlite: bool) {
     assert!(
         matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
     );
+    let mut drift = published[0].clone();
+    drift["user_id"] = json!(owner);
+    drift["report"] = json!("Survey overwritten independently");
+    seed("research.artifact.upsert", drift, "racing-direction-survey");
+    let mixed = json_response(
+        &draft(server.address, "", "Exact direction", "mixed-pair"),
+        409,
+    );
+    assert_eq!(mixed["code"], "research_draft_provenance_unconfirmed");
+    let mut original_survey = published[0].clone();
+    original_survey["user_id"] = json!(owner);
+    seed(
+        "research.artifact.upsert",
+        original_survey,
+        "restore-direction-survey",
+    );
     seed(
         "billing.wallet.apply",
         json!({
@@ -315,7 +351,7 @@ fn verify(sqlite: bool) {
         )
     };
     let proposal = json_response(
-        &draft(server.address, "history", "Exact direction", "success"),
+        &draft(server.address, "", "Exact direction", "success"),
         200,
     );
     assert_eq!(proposal["data"]["draft"]["source_task_id"], "history");
@@ -381,6 +417,24 @@ fn verify(sqlite: bool) {
         200,
     );
     assert_eq!(replay["data"], proposal["data"]);
+    let from_direction = json_response(
+        &draft(server.address, "", "Exact direction", "success"),
+        200,
+    );
+    assert_eq!(from_direction["data"], proposal["data"]);
+    let (duplicate, _) = complete_direction_source(owner, "duplicate", 20);
+    seed(
+        "record.put",
+        json!({"namespace":"research.runs.v1","key":format!("{owner}:duplicate"),
+        "expected_version":0,"value":duplicate}),
+        "duplicate-protocol-source",
+    );
+    index_run(&duplicate, "duplicate");
+    let ambiguous = json_response(
+        &draft(server.address, "", "Exact direction", "ambiguous"),
+        409,
+    );
+    assert_eq!(ambiguous["code"], "research_draft_provenance_unconfirmed");
     let unresolved = json_response(
         &draft(
             server.address,
@@ -402,4 +456,46 @@ fn verify(sqlite: bool) {
         .map(|(_, payload)| payload["ref_id"].as_str().unwrap())
         .collect();
     assert_eq!(settlements.len(), 1);
+}
+
+fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {
+    use tofu_research::research::published_resume::prepare_atomic_publication;
+    let mut record = json!({"schema_version":1,"task_id":task,"direction":"Exact direction",
+        "lang":"en","created_at":created_at,"updated_at":created_at,"status":"done","published_resume_v1":true,
+        "checkpoint":{"version":1,"stages":{}}});
+    for (stage, checkpoint_version, checkpoint_contract, artifact) in [
+        (
+            "harvest",
+            "",
+            "4abc21ca2565e76363d51ea7f8ed250fc0dfaad7725aee61aab2c52b9e04e090",
+            json!({"arxiv_ids":["2210.00001"]}),
+        ),
+        (
+            "survey",
+            "comparison-matrix-v2",
+            "cfde6c54c3300102fad97c6692451b755abae01fa83d711d8ee8055507bde293",
+            json!({"survey_md":"Historical source with claimed evidence",
+                "open_gaps":{"open_gaps":[{"id":"gap-1","statement":"Owner linked gap"}]}}),
+        ),
+        (
+            "ideate",
+            "causal-mechanism-v2",
+            "dda6f4b361ec5555fca218fd0444b7e1a55d12aae2748ea337006b8464543437",
+            json!({"accepted":[{"id":"same","title":"Owner selected idea","linked_gap_id":"gap-1"}],
+                "rejected":[]}),
+        ),
+        (
+            "evaluate",
+            "cross-stage-revision-v2",
+            "dcdfc185aab4c12d927901d819fc264dc0ed4a4a36afb68f46f5e007c507d363",
+            json!({"review_usage":{"total_tokens":3},"research_cycle":{"status":"done"}}),
+        ),
+    ] {
+        record["checkpoint"]["stages"][stage] = json!({"ok":true,"checkpoint_version":checkpoint_version,
+            "checkpoint_contract":checkpoint_contract,"artifact":artifact});
+    }
+    let publication = prepare_atomic_publication(&record, owner, created_at).unwrap();
+    record["result"] = publication.result;
+    record["checkpoint"]["stages"]["publish"] = publication.checkpoint;
+    (record, publication.artifacts)
 }

@@ -400,19 +400,9 @@ pub fn execution_start_plan(
     start_id: &str,
     initial_context: &str,
 ) -> Value {
-    let mut context = initial_context.to_string();
-    if context.trim().is_empty() {
-        if let Some(seed) = nodes
-            .get(start_id)
-            .and_then(|n| n.get("params"))
-            .and_then(|p| p.get("seed"))
-            .and_then(Value::as_str)
-        {
-            if !seed.trim().is_empty() {
-                context = seed.to_string();
-            }
-        }
-    }
+    let context = nodes.get(start_id).map_or(initial_context, |start| {
+        tofu_contracts::orchestration_parallel_control::start_context(initial_context, start)
+    });
     let name = definition.get("name").cloned().unwrap_or(Value::Null);
     json!({
         "context": context,
@@ -499,6 +489,7 @@ pub struct ControlFlowRun {
     pub inspection: Value,
     pub result: Value,
     pub events: [Value; 2],
+    pub control_events: Vec<Value>,
 }
 
 struct LinearFlow {
@@ -508,8 +499,8 @@ struct LinearFlow {
     context: String,
     start_event: Value,
     role_nodes: Vec<Value>,
-    has_branches: bool,
-    human_gate: Option<String>,
+    branch_events: Vec<Value>,
+    human_gate: Option<(String, usize)>,
 }
 
 fn prepare_linear_flow(
@@ -528,6 +519,9 @@ fn prepare_linear_flow(
     let expanded = expand_subflows(&definition, &Map::new(), 0)
         .map_err(|_| RequiresResidentExecutor)?;
     let expanded_nodes = expanded["nodes"].as_array().ok_or(RequiresResidentExecutor)?;
+    if expanded_nodes.iter().any(|node| node["type"] == "subflow") {
+        return Err(RequiresResidentExecutor);
+    }
     let nodes: Map<String, Value> = expanded_nodes.iter()
         .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
         .collect();
@@ -547,7 +541,7 @@ fn prepare_linear_flow(
     let mut node_id = start_id.as_str();
     let mut visited = 0;
     let mut role_nodes = Vec::new();
-    let mut has_branches = false;
+    let mut branch_events = Vec::new();
     let mut human_gate = None;
     loop {
         let step = walk_step(
@@ -565,17 +559,20 @@ fn prepare_linear_flow(
         match (step["type"].as_str(), step["kind"].as_str(), successors) {
             (Some("control"), Some("start"), 1) if visited == 1 => {}
             (Some("control"), Some("barrier"), 1) if visited > 1 => {}
-            (Some("control"), Some("stop"), 0) if has_branches || visited == graph.nodes.len() => break,
+            (Some("control"), Some("stop"), 0) if !branch_events.is_empty() || visited == graph.nodes.len() => break,
             (Some("control"), Some("branch"), count) if admit_branch && count > 0
                 && (count == 1 || classifier.is_null() || classifier == "") =>
             {
-                has_branches = true;
+                let chosen = step["next"].as_str().ok_or(RequiresResidentExecutor)?;
+                branch_events.push(tofu_contracts::orchestration_role_chain::first_edge_branch_event(
+                    node_id, chosen, count,
+                ));
             }
             (Some("role"), Some(""), 1) if admit_role => {
                 role_nodes.push(graph.nodes[node_id].clone());
             }
             (Some("control"), Some("human"), 1) if admit_human && human_gate.is_none() => {
-                human_gate = Some(node_id.to_owned());
+                human_gate = Some((node_id.to_owned(), branch_events.len()));
             }
             _ => return Err(RequiresResidentExecutor),
         }
@@ -593,7 +590,7 @@ fn prepare_linear_flow(
         context: start["context"].as_str().unwrap_or_default().to_owned(),
         start_event: start["flow_start_event"].clone(),
         role_nodes,
-        has_branches,
+        branch_events,
         human_gate,
     })
 }
@@ -605,15 +602,34 @@ pub struct HumanGateFlow {
     definition: Value,
     inspection: Value,
     start_event: Value,
+    before_gate: Vec<Value>,
+    after_gate: Vec<Value>,
 }
 
 pub struct HumanGateOpening {
     pub definition: Value,
     pub inspection: Value,
-    pub events: [Value; 5],
+    pub events: Vec<Value>,
+    pub first_edge_branch: bool,
 }
 
 impl HumanGateFlow {
+    pub fn opening_event_count(&self) -> usize {
+        5 + self.before_gate.len()
+    }
+
+    pub fn before_gate(&self) -> &[Value] {
+        &self.before_gate
+    }
+
+    pub fn after_gate(&self) -> &[Value] {
+        &self.after_gate
+    }
+
+    pub fn has_branches(&self) -> bool {
+        !self.before_gate.is_empty() || !self.after_gate.is_empty()
+    }
+
     pub fn effect_identity(&self) -> (String, String) {
         let id = self.node["id"].as_str().unwrap_or_default();
         let key = crate::journal::format_identity("root", "human", id, 0, 1);
@@ -650,16 +666,13 @@ impl HumanGateFlow {
         );
         let entered =
             json!({"type":"execution_effect_started","kind":"human","key":key,"input_hash":digest});
+        let first_edge_branch = self.has_branches();
         Ok(HumanGateOpening {
             definition,
             inspection: self.inspection,
-            events: [
-                opening[0].clone(),
-                opening[1].clone(),
-                self.start_event,
-                entered,
-                request,
-            ],
+            events: [opening[0].clone(), opening[1].clone(), self.start_event]
+                .into_iter().chain(self.before_gate).chain([entered, request]).collect(),
+            first_edge_branch,
         })
     }
 }
@@ -675,8 +688,8 @@ pub fn prepare_human_gate_continuation(
     if original_nodes.iter().any(|node| node["type"] == "subflow") {
         return Err(RequiresResidentExecutor);
     }
-    let plan = prepare_linear_flow(definition, input, false, false, true)?;
-    let Some(id) = plan.human_gate else {
+    let mut plan = prepare_linear_flow(definition, input, false, true, true)?;
+    let Some((id, branch_split)) = plan.human_gate else {
         return Err(RequiresResidentExecutor);
     };
     let node = original_nodes
@@ -695,6 +708,8 @@ pub fn prepare_human_gate_continuation(
         definition: plan.definition,
         inspection: plan.inspection,
         start_event: plan.start_event,
+        after_gate: plan.branch_events.split_off(branch_split),
+        before_gate: plan.branch_events,
     })
 }
 
@@ -938,7 +953,7 @@ fn plan_text_roles(
         start_event: plan.start_event,
         context: plan.context,
         roles,
-        has_branches: plan.has_branches,
+        has_branches: !plan.branch_events.is_empty(),
     })
 }
 
@@ -989,43 +1004,313 @@ pub fn execute_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
-    let plan = prepare_linear_flow(definition, input, false, false, false)?;
-    let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
+    run_control_flow(definition, input, false)
+}
+
+/// Start deterministic branches through the existing first-edge graph walk.
+/// The linear recovery entry continues to use its existing journal contract.
+pub fn start_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    let has_control = |kind: &str| {
+        definition["nodes"].as_array().is_some_and(|nodes| {
+            nodes
+                .iter()
+                .any(|node| node["type"] == "control" && node["kind"] == kind)
+        })
+    };
+    let has_loop = has_control("loop");
+    if has_control("parallel") {
+        return if has_loop {
+            start_passive_loop(definition, input)
+        } else {
+            start_parallel_control_flow(definition, input)
+        };
+    }
+    match run_control_flow(definition, input, true) {
+        Err(ControlFlowRunError::RequiresResidentExecutor) if has_loop => {
+            start_passive_loop(definition, input)
+        }
+        result => result,
+    }
+}
+
+fn start_passive_loop(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    use crate::loop_engine::{
+        evaluate_iteration, finalize_exit_reason, init_loop_state, BUDGET_POLICY_BOUNDED,
+        DEFAULT_EXECUTOR_MAX_ITERATIONS,
+    };
+    use tofu_contracts::orchestration_passive_loop::{plan, MAX_ITERATIONS_REASON};
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let started = Instant::now();
+    let (definition, inspection) = prepare_definition(definition, false);
+    let Some(definition) = definition else {
+        return Err(ControlFlowRunError::InvalidDefinition(inspection));
+    };
+    let proof = plan(definition.as_object().ok_or(RequiresResidentExecutor)?)
+        .ok_or(RequiresResidentExecutor)?;
+    let nodes = definition["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+        .collect();
+    let graph = GraphNavigator::from_edges(
+        nodes,
+        definition["edges"]
+            .as_array()
+            .ok_or(RequiresResidentExecutor)?,
+    );
+    let (body, exit) = graph.loop_parts(proof.loop_id);
+    if body.as_deref() != Some(proof.body_id) || exit.as_deref() != Some(proof.exit_id) {
+        return Err(RequiresResidentExecutor);
+    }
+    let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
+    let entry_end = proof
+        .entry_fork
+        .as_ref()
+        .map_or(proof.loop_id, |fork| fork.fork_id);
+    walk_passive_segment(&graph, proof.start_id, entry_end, None)?;
+    let initial_context = start["context"].as_str().unwrap_or_default();
+    let mut events = Vec::new();
+    let entry_context = proof
+        .entry_fork
+        .as_ref()
+        .map(|fork| walk_passive_fork(&graph, fork, proof.loop_id, initial_context, &mut events))
+        .transpose()?;
+    let context = entry_context.as_deref().unwrap_or(initial_context);
+    let init = init_loop_state(
+        proof.loop_id,
+        None,
+        DEFAULT_EXECUTOR_MAX_ITERATIONS,
+        proof.iterations,
+        BUDGET_POLICY_BOUNDED,
+    )
+    .map_err(|_| RequiresResidentExecutor)?;
+    let mut state = init["state"].clone();
+    events.push(init["start_event"].clone());
+    for iteration in 1..=proof.iterations {
+        state["iteration"] = json!(iteration);
+        state["completed_iterations"] = json!(iteration);
+        events.push(json!({
+            "type":"loop_iteration","node_id":proof.loop_id,"iteration":iteration,"max":state["cap"],
+        }));
+        events.extend(walk_passive_segment(
+            &graph,
+            proof.body_id,
+            proof.loop_id,
+            proof.branch.as_ref(),
+        )?);
+        // A barrier produces no evidence and there is no verifier in this topology.
+        let step = evaluate_iteration(&state, "", "", None, None, None, None, 0, 0, false, 0)
+            .map_err(|_| RequiresResidentExecutor)?;
+        if step["action"] != "continue" {
+            return Err(RequiresResidentExecutor);
+        }
+        state = step["state"].clone();
+    }
+    let reason = finalize_exit_reason(&state);
+    if reason != MAX_ITERATIONS_REASON {
+        return Err(RequiresResidentExecutor);
+    }
+    let exit_end = proof
+        .exit_fork
+        .as_ref()
+        .map_or(proof.stop_id, |fork| fork.fork_id);
+    walk_passive_segment(&graph, proof.exit_id, exit_end, None)?;
+    let merged = proof
+        .exit_fork
+        .as_ref()
+        .map(|fork| walk_passive_fork(&graph, fork, proof.stop_id, context, &mut events))
+        .transpose()?;
+    let receipt = json!({
+        "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
+    });
+    Ok(finish_control_flow(
+        definition,
+        inspection,
+        start["flow_start_event"].clone(),
+        merged.as_deref().unwrap_or(context),
+        started,
+        events,
+        &[receipt],
+    ))
+}
+
+fn walk_passive_fork(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+    end: &str,
+    context: &str,
+    events: &mut Vec<Value>,
+) -> Result<String, ControlFlowRunError> {
+    verify_parallel_join(graph, fork)?;
+    for entry in &fork.branches {
+        walk_passive_segment(graph, entry, fork.join_id, None)?;
+    }
+    walk_passive_segment(graph, fork.join_id, end, None)?;
+    events.push(fork.event());
+    Ok(fork.merge_context(context))
+}
+
+fn walk_passive_segment<'a>(
+    graph: &'a GraphNavigator,
+    node: &'a str,
+    stop: &str,
+    branch: Option<&tofu_contracts::orchestration_passive_loop::PassiveBranch<'_>>,
+) -> Result<Option<Value>, ControlFlowRunError> {
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let mut node = node;
+    let mut guard = 0;
+    let mut branch_event = None;
+    while node != stop {
+        let step = walk_step(
+            &graph.nodes,
+            &graph.fwd,
+            Some(node),
+            Some(stop),
+            guard,
+            graph.nodes.len(),
+        )
+        .map_err(|_| RequiresResidentExecutor)?;
+        match step["action"].as_str() {
+            Some("advance") => {}
+            Some("branch") => {
+                let pick = branch
+                    .filter(|pick| {
+                        pick.node_id == node
+                            && step["next"] == pick.chosen
+                            && graph.fwd[node]
+                                .as_array()
+                                .is_some_and(|edges| edges.len() == pick.options)
+                    })
+                    .ok_or(RequiresResidentExecutor)?;
+                branch_event = Some(pick.event());
+            }
+            _ => return Err(RequiresResidentExecutor),
+        }
+        node = step["next"]
+            .as_str()
+            .and_then(|next| graph.nodes.get_key_value(next))
+            .map(|(id, _)| id.as_str())
+            .ok_or(RequiresResidentExecutor)?;
+        guard += 1;
+    }
+    if branch_event.is_some() != branch.is_some() {
+        return Err(RequiresResidentExecutor);
+    }
+    Ok(branch_event)
+}
+
+fn start_parallel_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    use tofu_contracts::orchestration_parallel_control;
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let started = Instant::now();
+    let (definition, inspection) = prepare_definition(definition, false);
+    let Some(definition) = definition else {
+        return Err(ControlFlowRunError::InvalidDefinition(inspection));
+    };
+    let proof = orchestration_parallel_control::plan(
+        definition.as_object().ok_or(RequiresResidentExecutor)?,
+    )
+    .ok_or(RequiresResidentExecutor)?;
+    let nodes = definition["nodes"]
+        .as_array()
+        .ok_or(RequiresResidentExecutor)?
+        .iter()
+        .filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+        .collect();
+    let graph = GraphNavigator::from_edges(
+        nodes,
+        definition["edges"]
+            .as_array()
+            .ok_or(RequiresResidentExecutor)?,
+    );
+    verify_parallel_join(&graph, &proof.fork)?;
+    let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
+    let context = proof.final_context(input);
+    let event = proof.event();
+    Ok(finish_control_flow(
+        definition,
+        inspection,
+        start["flow_start_event"].clone(),
+        &context,
+        started,
+        vec![event],
+        &[],
+    ))
+}
+
+fn verify_parallel_join(
+    graph: &GraphNavigator,
+    fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+) -> Result<(), ControlFlowRunError> {
+    let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
+    if graph.find_common_barrier(&branches).as_deref() != Some(fork.join_id) {
+        return Err(ControlFlowRunError::RequiresResidentExecutor);
+    }
+    Ok(())
+}
+
+fn run_control_flow(
+    definition: &Value,
+    input: &str,
+    admit_branch: bool,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
+    Ok(finish_control_flow(
+        plan.definition, plan.inspection, plan.start_event, &plan.context, plan.started, plan.branch_events, &[],
+    ))
+}
+
+fn finish_control_flow(
+    definition: Value,
+    inspection: Value,
+    start_event: Value,
+    context: &str,
+    started: Instant,
+    control_events: Vec<Value>,
+    loop_exits: &[Value],
+) -> ControlFlowRun {
+    let outcome = classify_terminal_outcome("completed", "", "", "", None, loop_exits, &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),
         0,
-        plan.started.elapsed().as_secs_f64(),
-        &plan.context,
+        started.elapsed().as_secs_f64(),
+        context,
         &Value::Null,
     );
     let mut result = finish["result_base"].clone();
-    for field in ["transcript", "trace", "loop_exits", "artifacts"] {
+    result["loop_exits"] = json!(loop_exits);
+    for field in ["transcript", "trace", "artifacts"] {
         result[field] = json!([]);
     }
-    Ok(ControlFlowRun {
-        definition: plan.definition,
-        inspection: plan.inspection,
+    ControlFlowRun {
+        definition,
+        inspection,
         result,
         events: [
-            plan.start_event,
+            start_event,
             finish["flow_complete_event"].clone(),
         ],
-    })
+        control_events,
+    }
 }
 
 // ── Parallel runtime helpers (parallel_runtime.py) ──────────────────────
 
 pub fn parallel_merge(context: &str, outputs: &[String]) -> String {
-    let mut merged = context.to_string();
-    for out in outputs {
-        if merged.is_empty() {
-            merged.push_str(out);
-        } else {
-            merged.push_str("\n\n");
-            merged.push_str(out);
-        }
-    }
-    merged
+    tofu_contracts::orchestration_parallel_control::merge_outputs(context, outputs.iter().map(String::as_str))
 }
 
 pub fn parallel_branch_failure(branch_id: &str, error_type: &str, error_msg: &str) -> Value {

@@ -1,0 +1,124 @@
+name: release
+
+# Publish a verified runtime bundle for one-command installs. The installer
+# prefers this archive and falls back to a source build when it is absent.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  NODE_VERSION: "22.12.0"
+
+jobs:
+  bundle:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            asset_os: linux
+            asset_arch: x86_64
+          - runner: macos-14
+            asset_os: darwin
+            asset_arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustc --version
+
+      - name: Build the native binaries
+        run: make build-native
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Build the frontend artifact
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run build:frontend
+
+      - name: Stage the runtime bundle
+        id: stage
+        run: |
+          set -euo pipefail
+          version="$(tr -d '[:space:]' < VERSION)"
+          tag="v${version}"
+          if [[ "${GITHUB_REF_TYPE}" == "tag" && "${GITHUB_REF_NAME}" != "${tag}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not match VERSION ${version}" >&2
+            exit 1
+          fi
+          asset="tofu-${{ matrix.asset_os }}-${{ matrix.asset_arch }}.tar.gz"
+          stage="dist/runtime"
+          rm -rf dist
+          mkdir -p "${stage}"
+          git archive --format=tar HEAD | tar -x -C "${stage}"
+          # The build generated the validated Vite graph and composed sources
+          # in the working tree; the archive must carry those exact bytes.
+          rm -rf "${stage}/frontend" "${stage}/scripts" "${stage}/static"
+          cp -a frontend scripts static "${stage}/"
+          cp -a package.json package-lock.json tsconfig.json vite.config.mjs "${stage}/"
+          copy_bin() {
+            local destination="$1" source="$2"
+            [[ -x "${source}" ]] || { echo "missing binary ${source}" >&2; exit 1; }
+            mkdir -p "$(dirname -- "${stage}/${destination}")"
+            cp "${source}" "${stage}/${destination}"
+          }
+          copy_bin target/release/tofu target/release/tofu
+          copy_bin target/release/tofu-manager target/release/tofu-manager
+          copy_bin packages/tofu-db/target/release/tofu-db packages/tofu-db/target/release/tofu-db
+          copy_bin packages/tofu-sql-authority/target/release/tofu-sql-authority packages/tofu-sql-authority/target/release/tofu-sql-authority
+          copy_bin packages/tofu-core-rs/target/release/tofu-engine packages/tofu-core-rs/target/release/tofu-engine
+          copy_bin packages/tofu-server/target/release/tofu-server packages/tofu-server/target/release/tofu-server
+          copy_bin packages/tofu-mcp/target/release/tofu-mcp-host packages/tofu-mcp/target/release/tofu-mcp-host
+          copy_bin packages/tofu-project/target/release/tofu-project-cli packages/tofu-project/target/release/tofu-project-cli
+          copy_bin packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli packages/tofu-tasks-runtime/target/release/tofu-tasks-runtime-cli
+          # The embedded engine library must sit beside the staged engine.
+          if [[ -f packages/tofu-db/target/release/libtofu_db.so ]]; then
+            cp packages/tofu-db/target/release/libtofu_db.so "${stage}/packages/tofu-db/target/release/libtofu_db.so"
+          elif [[ -f packages/tofu-db/target/release/libtofu_db.dylib ]]; then
+            cp packages/tofu-db/target/release/libtofu_db.dylib "${stage}/packages/tofu-db/target/release/libtofu_db.dylib"
+          fi
+          tar -C "${stage}" -czf "dist/${asset}" .
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd dist && sha256sum "${asset}" > "${asset}.sha256")
+          else
+            (cd dist && shasum -a 256 "${asset}" > "${asset}.sha256")
+          fi
+          echo "asset=${asset}" >> "${GITHUB_OUTPUT}"
+          echo "version=${version}" >> "${GITHUB_OUTPUT}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset_os }}-${{ matrix.asset_arch }}
+          path: |
+            dist/${{ steps.stage.outputs.asset }}
+            dist/${{ steps.stage.outputs.asset }}.sha256
+
+      - name: Publish the release asset
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${{ steps.stage.outputs.version }}"
+          tag="v${version}"
+          asset="${{ steps.stage.outputs.asset }}"
+          if ! gh release view "${tag}" >/dev/null 2>&1; then
+            gh release create "${tag}" --title "Tofu ${version}" \
+              --notes "Native Tofu ${version} runtime bundles; the installer selects this platform's archive or falls back to a source build." || true
+          fi
+          gh release upload "${tag}" "dist/${asset}" "dist/${asset}.sha256" --clobber

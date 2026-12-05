@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::headless_completion_sqlite as blocking_chat;
+use tofu_contracts::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
 use super::invocations::{
@@ -828,6 +828,10 @@ fn metadata_mapping(metadata: &Value) -> Option<Value> {
 }
 
 pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    replay_task_result(session, payload, false)
+}
+
+fn replay_task_result(session: &Session<'_>, payload: &Payload, headless: bool) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
     let blocking_chat_scope = payload.contains_key(blocking_chat::REPLAY_SCOPE);
@@ -874,6 +878,9 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
     let stored_task_id = if truthy(task_id_value) { json::python_str(task_id_value) } else { key.clone() };
     if stored_task_id != key {
         return fail("database_integrity", "Stored task-result identity is invalid");
+    }
+    if headless && !tofu_contracts::headless_client_sqlite::owns_standalone_task(&value, &key, user_id as u64) {
+        return Ok(Value::Null);
     }
     let fields: &[&str] =
         if include_terminal_payload { &["metadata", "error", "content", "thinking"] } else { &["metadata", "error"] };
@@ -929,6 +936,31 @@ pub fn task_results_replay_get(session: &Session<'_>, payload: &Payload) -> OpRe
         result["thinking"] = or_empty("thinking");
     }
     Ok(result)
+}
+
+pub fn task_results_headless_replay_page(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Ok(request) = serde_json::from_value::<tofu_contracts::headless_client_sqlite::ReplayPage>(
+        Value::Object(payload.clone()),
+    ) else {
+        return protocol("Invalid headless task replay page");
+    };
+    if !request.valid_for(request.user_id) {
+        return protocol("Invalid headless task replay page");
+    }
+    let key = &request.key;
+    let selection = json!({"key":key,"user_id":request.user_id});
+    let record = replay_task_result(session, selection.as_object().unwrap(), true)?;
+    if record.is_null() {
+        return Ok(record);
+    }
+    let bounds = super::events::event_bounds(session, json!({"task_id":key}).as_object().unwrap())?;
+    let rows = if let Some(after) = request.after_sequence(&bounds) {
+        let page = json!({"task_id":key,"after_sequence":after,"limit":request.limit});
+        super::events::event_list(session, page.as_object().unwrap())?
+    } else {
+        Value::Array(Vec::new())
+    };
+    Ok(json!({"record":record,"bounds":bounds,"events":rows}))
 }
 
 /// Optional bounded text filter: `None` when absent/null.
@@ -1336,6 +1368,13 @@ fn commit_cache_settings(
 }
 
 pub fn task_results_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(client_tools::CHECKPOINT_SCOPE) {
+        let owner = integer(payload, "user_id", None, Some(1), None)? as u64;
+        if !client_tools::checkpoint(payload, owner) {
+            return protocol("Invalid headless client-tool checkpoint");
+        }
+        return checkpoint_with_event(session, payload, false);
+    }
     if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) {
         let owner = integer(payload, "user_id", None, Some(1), None)? as u64;
         if !blocking_chat::checkpoint(payload, owner) {
@@ -1371,6 +1410,20 @@ pub(super) fn require_live_chat_stream(session: &Session<'_>, task_id: &str, own
     fail("database_conflict", "Streaming completion checkpoint is no longer active")
 }
 
+pub(super) fn require_live_client_tool_task(session: &Session<'_>, task_id: &str, owner: u64) -> OpResult<()> {
+    session.lock_key("task_result", task_id);
+    if let Some(row) = session.fetch_one(
+        "SELECT value_json FROM storage_records WHERE namespace=? AND record_key=?",
+        &params!["task_results", task_id],
+    )? {
+        let record = load(row.get("value_json"))?;
+        if record["status"] == "running" && client_tools::owns_record(&record, task_id, owner) {
+            return Ok(());
+        }
+    }
+    fail("database_conflict", "The headless client-tool task is no longer active")
+}
+
 fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: bool) -> OpResult<Value> {
     let Some(event) = payload.get("headless_event") else {
         if role_birth {
@@ -1402,7 +1455,10 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
     }
     let checkpoint = checkpoint_task_result(session, payload, false)?;
     if checkpoint["owned"] == true {
-        if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && value[blocking_chat::STREAM_RECORD_SCOPE] == true {
+        let scoped_client = payload.contains_key(client_tools::CHECKPOINT_SCOPE);
+        if scoped_client
+            || (payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && value[blocking_chat::STREAM_RECORD_SCOPE] == true)
+        {
             super::events::require_next_chat_sequence(session, &key, event["seq"].as_i64().unwrap_or_default())?;
         }
         let append = json!({
@@ -1417,7 +1473,7 @@ fn checkpoint_with_event(session: &Session<'_>, payload: &Payload, role_birth: b
         if result.get("rejected").is_some() {
             return fail("database_conflict", "Task event was fenced");
         }
-        if payload.contains_key(blocking_chat::CHECKPOINT_SCOPE) && result["inserted"] != true {
+        if (scoped_client || payload.contains_key(blocking_chat::CHECKPOINT_SCOPE)) && result["inserted"] != true {
             return fail("database_conflict", "The blocking completion event already exists");
         }
         if role_birth && result["inserted"] != true {
@@ -1632,6 +1688,15 @@ fn checkpoint_task_result(session: &Session<'_>, payload: &Payload, role_fenced:
                 return Ok(result(false, 0, 0, false, Map::new()));
             }
             let current_status = map_get(current_value, "status").clone();
+            if payload.contains_key(client_tools::CHECKPOINT_SCOPE)
+                && (current_status != "running"
+                    || !client_tools::owns_record(&decoded_current, &key, incoming_user_id as u64)
+                    || map_get(current_value, "created_at") != map_get(&checkpoint_value, "created_at")
+                    || current_value.get("metadata").and_then(|metadata| metadata.get("model"))
+                        != checkpoint_value.get("metadata").and_then(|metadata| metadata.get("model")))
+            {
+                return Ok(result(false, 0, 0, false, Map::new()));
+            }
             let scoped_chat = payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
             let accepted_stop = scoped_chat && truthy(map_get(current_value, "abort_requested_at"));
             let stop_terminal = accepted_stop

@@ -4,6 +4,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
 use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
+use tofu_contracts::orchestration_role_chain::completed_control_events;
 
 use super::goal::goal_event_append;
 use super::text_role;
@@ -144,23 +145,14 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         let Some(final_text) = completed["final"].as_str() else {
             return protocol("completed control flow requires a final result");
         };
-        let Some(events) = completed["events"].as_array().filter(|events| {
-            events.iter().map(|event| event["type"].as_str()).eq([
-                Some("execution_journal_start"),
-                Some("execution_journal_ready"),
-                Some("flow_start"),
-                Some("flow_complete"),
-            ])
-        }) else {
+        let input = text_or_empty(payload, "input");
+        let Some(completion) = completed_control_events(definition, &input, final_text, &completed["events"]) else {
             return protocol("completed control flow requires its ordered events");
         };
-        if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY
-            || events[3]["lifecycle_status"] != "done"
-            || events[3]["ok"] != true
-        {
+        if text_or_empty(payload, "created_by") == GOAL_RUN_CREATED_BY {
             return protocol("invalid completed control flow outcome");
         }
-        Some((final_text, events))
+        Some((final_text, completion))
     } else {
         None
     };
@@ -220,19 +212,22 @@ pub(super) fn run_create(session: &Session<'_>, payload: &Payload) -> OpResult<V
         }
         return text_role::stage(session, &run_id, user_id, now, &role);
     }
-    if let Some((final_text, events)) = completed {
+    if let Some((final_text, completion)) = completed {
         let mut boundary = Payload::from_iter([
             ("run_id".into(), json!(run_id)),
             ("user_id".into(), json!(user_id)),
             ("tenant_id".into(), json!(tenant_id)),
         ]);
-        for (index, event) in events.iter().enumerate() {
+        for (index, event) in completion.events.iter().enumerate() {
             boundary.insert("sequence".into(), json!(index + 1));
             boundary.insert("event".into(), event.clone());
             append_event(session, &boundary)?;
         }
-        boundary.insert("status".into(), json!("done"));
+        boundary.insert("status".into(), json!(completion.status));
         boundary.insert("final".into(), json!(final_text));
+        if let Some(reason) = completion.error {
+            boundary.insert("error".into(), json!(reason));
+        }
         if run_update(session, &boundary)?["changed"] != true {
             return fail(
                 "database_conflict",
@@ -564,7 +559,7 @@ fn settle_human_gate(
         return fail("database_conflict", "Durable human decision source changed");
     }
     let page = event_page(session, &scoped)?;
-    let Some(status) = proof.terminal_status(&page, now_ms() as f64 / 1000.0) else {
+    let Some(status) = proof.terminal_status(&source["definition"], &page, now_ms() as f64 / 1000.0) else {
         return fail(
             "database_conflict",
             "Durable human decision no longer matches the pause",

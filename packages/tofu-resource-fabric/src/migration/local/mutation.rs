@@ -1,6 +1,9 @@
 //! Confined atomic writes on a registered POSIX filesystem.
 
-use super::{invalid, open_relative_directory, permissions, reject_special_modes};
+use super::{
+    invalid, open_relative_directory, permissions, reject_special_modes, FileAccess,
+    ScopedFilesystem,
+};
 use crate::{
     path::normalize_relative,
     workspace_mutation::{looks_binary, FileMutation, FileUpload},
@@ -20,10 +23,26 @@ use std::{
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
-fn same_entry(before: &Stat, after: &Stat) -> bool {
+#[derive(Debug)]
+pub struct FileDurabilityError(io::Error);
+
+impl std::fmt::Display for FileDurabilityError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "The file was published but its directory could not be synced: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for FileDurabilityError {}
+
+pub(super) fn same_entry(before: &Stat, after: &Stat) -> bool {
     before.st_dev == after.st_dev
         && before.st_ino == after.st_ino
         && before.st_mode == after.st_mode
+        && before.st_nlink == after.st_nlink
         && before.st_size == after.st_size
         && before.st_ctime == after.st_ctime
         && before.st_ctime_nsec == after.st_ctime_nsec
@@ -101,14 +120,53 @@ pub fn mutate_file(root: &Path, relative: &str, operation: FileMutation) -> io::
 }
 
 pub fn upload_file(
-    root: &Path, relative: &str, file: FileUpload, mut input: impl Read,
+    root: &Path,
+    relative: &str,
+    file: FileUpload,
+    mut input: impl Read,
 ) -> io::Result<String> {
     publish_file(root, relative, FileSource::Upload(file, &mut input))
+}
+
+pub(super) fn mutate_scoped_file(
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    mutation: FileMutation,
+) -> io::Result<String> {
+    scope.require(FileAccess::Write(relative))?;
+    let create = matches!(mutation, FileMutation::Write { .. });
+    let (directory, name) = scope.parent(relative, create)?;
+    publish_at(
+        directory,
+        name,
+        FileSource::Mutation(mutation),
+        Some((scope, relative)),
+    )
+}
+
+pub(super) fn replace_scoped_edit(
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    previous: &[u8],
+    content: &[u8],
+) -> io::Result<String> {
+    scope.require(FileAccess::Write(relative))?;
+    let (directory, name) = scope.parent(relative, false)?;
+    publish_at(
+        directory,
+        name,
+        FileSource::ScopedEdit { previous, content },
+        Some((scope, relative)),
+    )
 }
 
 enum FileSource<'a> {
     Mutation(FileMutation),
     Upload(FileUpload, &'a mut dyn Read),
+    ScopedEdit {
+        previous: &'a [u8],
+        content: &'a [u8],
+    },
 }
 
 fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Result<String> {
@@ -118,9 +176,21 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
     }
     let (parent, filename) = relative.rsplit_once('/').unwrap_or(("", &relative));
     let directory = open_relative_directory(root, parent)?;
+    publish_at(directory, filename, source, None)
+}
+
+fn publish_at(
+    directory: OwnedFd,
+    filename: &str,
+    source: FileSource<'_>,
+    scope: Option<(&ScopedFilesystem<'_>, &str)>,
+) -> io::Result<String> {
     flock(&directory, FlockOperation::LockExclusive)?;
     let entry = match statat(&directory, filename, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => {
+            if scope.is_some() && stat.st_nlink != 1 {
+                return Err(invalid("A scoped write requires a file with one link"));
+            }
             reject_special_modes(stat.st_mode)?;
             Some(stat)
         }
@@ -128,7 +198,6 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
         Err(Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
-
     let open_current = || -> io::Result<File> {
         let initial = entry.as_ref().ok_or(io::ErrorKind::NotFound)?;
         let file = File::from(openat(
@@ -142,10 +211,19 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
         }
         Ok(file)
     };
+    let preimage = if scope.is_some() && entry.is_some() {
+        Some(file_digest(open_current()?)?)
+    } else {
+        None
+    };
 
     let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref())?;
     let receipt = match source {
-        FileSource::Mutation(FileMutation::Write { content, append, overwrite }) => {
+        FileSource::Mutation(FileMutation::Write {
+            content,
+            append,
+            overwrite,
+        }) => {
             if append && entry.is_some() {
                 io::copy(&mut open_current()?, &mut output)?;
             } else if !overwrite && entry.is_some() {
@@ -177,16 +255,43 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
         }
         FileSource::Upload(file, input) => {
             if !file.overwrite && entry.is_some() {
-                return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file already exists and overwrite is false"));
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "file already exists and overwrite is false",
+                ));
             }
             let bytes = io::copy(&mut (&mut *input).take(file.bytes), &mut output)?;
             if bytes != file.bytes || input.read(&mut [0])? != 0 {
-                return Err(invalid("The uploaded file length does not match the completed download."));
+                return Err(invalid(
+                    "The uploaded file length does not match the completed download.",
+                ));
             }
             format!("wrote {bytes} bytes")
         }
+        FileSource::ScopedEdit { previous, content } => {
+            use sha2::{Digest, Sha256};
+            let expected: [u8; 32] = Sha256::digest(previous).into();
+            if preimage != Some(expected) {
+                return Err(changed());
+            }
+            output.write_all(content)?;
+            format!("wrote {} bytes", content.len())
+        }
     };
     output.sync_all()?;
+    if let Some((scope, relative)) = scope {
+        scope.require(FileAccess::Write(relative))?;
+        scope.check_parent(relative, &directory)?;
+        let current_stage = statat(&directory, &staged.name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if !same_entry(&fstat(&output)?, &current_stage) {
+            return Err(changed());
+        }
+        if let Some(preimage) = preimage {
+            if file_digest(open_current()?)? != preimage {
+                return Err(changed());
+            }
+        }
+    }
     drop(output);
 
     if let Some(initial) = entry {
@@ -207,8 +312,24 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
         )?;
     }
     drop(staged);
-    let _ = File::from(directory).sync_all();
+    let synced = File::from(directory).sync_all();
+    if scope.is_some() {
+        synced.map_err(|error| io::Error::other(FileDurabilityError(error)))?;
+    }
     Ok(receipt)
+}
+
+fn file_digest(mut file: impl Read) -> io::Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    loop {
+        match file.read(&mut buffer)? {
+            0 => break,
+            bytes => digest.update(&buffer[..bytes]),
+        }
+    }
+    Ok(digest.finalize().into())
 }
 
 #[cfg(test)]

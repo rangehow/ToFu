@@ -760,21 +760,28 @@ pub fn render_recovery_crontab(existing: &str, project: &Path, tofu_bin: &Path) 
     out
 }
 
-fn replace_guard_crontab(project: &Path) -> Result<String, String> {
-    let existing = match Command::new("crontab").arg("-l").output() {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+fn read_recovery_crontab() -> Result<String, String> {
+    match Command::new("crontab")
+        .env("LC_ALL", "C")
+        .arg("-l")
+        .output()
+    {
+        Ok(out) if out.status.success() => {
+            String::from_utf8(out.stdout).map_err(|err| err.to_string())
+        }
         Ok(out) => {
-            let stderr = String::from_utf8_lossy(&out.stderr).to_ascii_lowercase();
-            if stderr.contains("no crontab") {
-                String::new()
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if stderr.starts_with("no crontab for ") {
+                Ok(String::new())
             } else {
-                return Err(String::from_utf8_lossy(&out.stderr).trim().to_owned());
+                Err(stderr.trim().to_owned())
             }
         }
-        Err(err) => return Err(err.to_string()),
-    };
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("tofu"));
-    let updated = render_recovery_crontab(&existing, project, &exe);
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn write_recovery_crontab(updated: &str) -> Result<(), String> {
     let mut child = Command::new("crontab")
         .arg("-")
         .stdin(Stdio::piped())
@@ -791,18 +798,33 @@ fn replace_guard_crontab(project: &Path) -> Result<String, String> {
     if !applied.status.success() {
         return Err(String::from_utf8_lossy(&applied.stderr).trim().to_owned());
     }
-    Ok(updated)
+    Ok(())
+}
+
+fn remove_legacy_recovery() -> Result<bool, String> {
+    let existing = read_recovery_crontab()?;
+    let updated: String = existing
+        .split_inclusive('\n')
+        .filter(|line| !line.contains("# tofu_guard"))
+        .collect();
+    let changed = updated != existing;
+    if changed {
+        write_recovery_crontab(&updated)?;
+    }
+    Ok(changed)
 }
 
 fn cmd_install_recovery(config: &CtlConfig, args: &[String]) -> i32 {
     let mut dry_run = false;
+    let mut remove_legacy = false;
     for arg in args {
         match arg.as_str() {
             "--dry-run" => dry_run = true,
+            "--remove-legacy" => remove_legacy = true,
             "-h" | "--help" => {
                 println!(
-                    "Usage: tofu ctl install-recovery [--dry-run] [--project PATH] [--supervisor-port N] [--json]\n\n\
-                     Install boot/session recovery for an existing Tofu checkout and retire legacy tofu_guard."
+                    "Usage: tofu ctl install-recovery [--dry-run | --remove-legacy] [--project PATH] [--supervisor-port N] [--json]\n\n\
+                     Install native boot recovery. --remove-legacy only removes old watchdog cron entries."
                 );
                 return 0;
             }
@@ -811,6 +833,32 @@ fn cmd_install_recovery(config: &CtlConfig, args: &[String]) -> i32 {
                 return 2;
             }
         }
+    }
+
+    if remove_legacy {
+        if dry_run {
+            eprintln!("--remove-legacy and --dry-run cannot be combined");
+            return 2;
+        }
+        return match remove_legacy_recovery() {
+            Ok(changed) => {
+                if config.json {
+                    println!(
+                        "{}",
+                        python_pretty(&json!({"ok": true, "changed": changed}))
+                    );
+                } else if changed {
+                    println!("Removed legacy Tofu watchdog cron entries.");
+                } else {
+                    println!("No legacy Tofu watchdog cron entries found.");
+                }
+                0
+            }
+            Err(err) => {
+                eprintln!("Cannot remove legacy recovery cron entries: {err}");
+                1
+            }
+        };
     }
 
     let project = config.canonical_project();
@@ -876,7 +924,11 @@ fn cmd_install_recovery(config: &CtlConfig, args: &[String]) -> i32 {
         return 0;
     }
 
-    if let Err(err) = replace_guard_crontab(&project) {
+    let result = read_recovery_crontab().and_then(|existing| {
+        let updated = render_recovery_crontab(&existing, &project, &exe);
+        write_recovery_crontab(&updated)
+    });
+    if let Err(err) = result {
         if config.json {
             println!(
                 "{}",

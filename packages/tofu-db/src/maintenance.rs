@@ -3563,7 +3563,23 @@ mod tests {
             );
         }
         assert!(trigger.signal().wal_pressure_reported());
-        let drained = wait_for(&observer, |_| !trigger.needs_drain());
+        // A mounted store can take multiple watchdog intervals to drain while
+        // still publishing real chunks. Watch for a stall between publications.
+        let watchdog = Duration::from_secs(30);
+        let mut deadline = Instant::now() + watchdog;
+        let mut chunks = blocked.overlay_background_chunks;
+        let drained = loop {
+            let metrics = observer.metrics().unwrap();
+            if !trigger.needs_drain() {
+                break metrics;
+            }
+            if metrics.overlay_background_chunks > chunks {
+                chunks = metrics.overlay_background_chunks;
+                deadline = Instant::now() + watchdog;
+            }
+            assert!(Instant::now() < deadline, "overlay drain stalled: {metrics:?}");
+            thread::sleep(Duration::from_millis(2));
+        };
         assert_eq!(
             drained.rounds, blocked.rounds,
             "the scope round was still in progress"

@@ -8,7 +8,7 @@ use tofu_contracts::assignment_publication::{
 use tofu_contracts::integration_execution::IntegrationLease;
 use tofu_project::dispatch_core::scope_relative_allowed;
 use tofu_project::git_landing_engine::publication::{deliver_assignment_delta, AssignmentDelta};
-use tofu_project::git_lanes_engine::integration_project_root;
+use tofu_project::git_lanes_engine::{integration_project_root, managed_references};
 
 pub(super) fn execute(ctx: &ServeContext, job: &Value, id: &str, claim: &WorkerClaim) {
     let Ok(execution) = serde_json::from_value::<AssignmentPublication>(job["payload"].clone())
@@ -128,6 +128,7 @@ fn execute_effect(
         .split_once(':')
         .ok_or("Invalid file publication identity")?
         .1;
+    let references = managed_references(root);
     let git = deliver_assignment_delta(
         root,
         AssignmentDelta {
@@ -136,7 +137,14 @@ fn execute_effect(
             delivery_id: reference,
             workspace: &workspace,
         },
-        |path| scope_relative_allowed(&json!(path), &prefixes, false),
+        |path| {
+            scope_relative_allowed(&json!(path), &prefixes, false)
+                && references.as_ref().is_ok_and(|references| {
+                    references.as_ref().is_none_or(|shared| {
+                        shared.verify_root().is_ok() && !shared.overlaps_mutation(Path::new(path))
+                    })
+                })
+        },
         &HashMap::new(),
     )
     .map_err(|error| error.to_string())?;

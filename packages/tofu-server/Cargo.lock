@@ -2348,6 +2348,7 @@ dependencies = [
  "flate2",
  "libc",
  "rustls",
+ "serde",
  "serde_json",
  "sha1_smol",
  "sha2 0.10.9",
@@ -2492,6 +2493,7 @@ dependencies = [
  "tofu-scheduler",
  "tofu-server-platform",
  "tofu-storage-client",
+ "tofu-tasks-core",
  "tofu-tasks-handlers",
  "tofu-turn-lifecycle",
  "tokio",
@@ -2682,6 +2684,7 @@ dependencies = [
  "regex",
  "serde_json",
  "sha2 0.10.9",
+ "tofu-contracts",
  "tofu-swarm",
  "tofu-tasks-core",
 ]
@@ -2718,6 +2721,7 @@ dependencies = [
  "fs2",
  "hex",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2769,6 +2773,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2811,6 +2816,7 @@ dependencies = [
 name = "tofu-server"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "fs2",
  "http",
  "serde",

@@ -56,7 +56,7 @@
         "owner_home_id": {"$ref": "resource_fabric_v1.schema.json#/$defs/nodeId"},
         "bridge_kind": {"$ref": "#/$defs/bridgeKind"},
         "target": {"type": "string", "minLength": 1, "maxLength": 512},
-        "service_scope": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Public web exports use public_web_read for an exact page URL or public_site_read for a public-site:<canonical origin URL> target."},
+        "service_scope": {"type": "string", "minLength": 1, "maxLength": 256, "description": "Public web exports use public_web_read for an exact page URL or public_site_read for a public-site:<canonical origin URL> target. The corresponding delegated_public_web_read and delegated_public_site_read grant scopes require live consent from the specific paired provider."},
         "protocol": {"type": "string", "minLength": 1, "maxLength": 64},
         "home_allowed": {"type": "boolean"},
         "node_exported": {"type": "boolean"},

@@ -790,6 +790,13 @@ background command handed to the next generation).
 
 ## Verification and measurement
 
+Parallel embedded, C ABI and daemon fixtures put the authority in a child of
+their own temporary directory. The default automatic backup store is a sibling
+of that authority, so fixtures keep the real backup driver enabled while
+keeping its files inside the fixture's lifetime. The embedded regression
+requests backups from two independent authorities and verifies the published
+manifests in both fixture directories.
+
 `tests/server/test_native_storage_service.py` exercises real native clients and
 manager transitions on disposable data. It verifies exact conversation recovery,
 three detach/attach cycles with unchanged PID, native SIGKILL/token rotation,

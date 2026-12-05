@@ -48,9 +48,9 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
     BinarySpec {
         binary: "tofu-front-host",
         subcommand: Some("front-host"),
-        package: "packages/tofu-front-rs",
-        package_dirs: &["packages/tofu-front-rs", "packages/tofu-front-rs/host"],
-        build_hint: "cargo build --release --manifest-path packages/tofu-front-rs/Cargo.toml -p tofu-front-host",
+        package: "packages/tofu-front-rs/host",
+        package_dirs: &["packages/tofu-front-rs/host"],
+        build_hint: "cargo build --release --manifest-path packages/tofu-front-rs/host/Cargo.toml --bin tofu-front-host",
         description: "Rust HTTP/SSE/WebSocket front-door server (front-door topology only)",
         in_process_via_tofu: false,
     },
@@ -97,6 +97,15 @@ pub const BINARY_CATALOG: &[BinarySpec] = &[
         package_dirs: &["packages/tofu-mcp"],
         build_hint: "cargo build --release --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host",
         description: "Rust MCP client host",
+        in_process_via_tofu: false,
+    },
+    BinarySpec {
+        binary: "tofu-project-cli",
+        subcommand: Some("project"),
+        package: "packages/tofu-project",
+        package_dirs: &["packages/tofu-project"],
+        build_hint: "cargo build --locked --release --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli",
+        description: "Native project folder preparation and Git workspace operations",
         in_process_via_tofu: false,
     },
     BinarySpec {

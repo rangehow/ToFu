@@ -4,8 +4,8 @@
   "sourceProtocol": "storage.v1",
   "sourceSchemaVersion": 71,
   "sourceRegistryVersion": 60,
-  "operationCount": 393,
-  "operationsSha256": "8cacc0a66f7d274be961c3d93062b023bc58fd940f5e31e9b7addf714031b080",
+  "operationCount": 394,
+  "operationsSha256": "c67da73b6228e30086d6a407902743bfb754a70816451d2ec05f49ff66319de6",
   "operations": [
     {
       "name": "artifact.create",
@@ -2490,6 +2490,14 @@
     },
     {
       "name": "task_results.cost_experiment_scan",
+      "domain": "core",
+      "kind": "query",
+      "receiptRequired": false,
+      "transactionTimeoutSeconds": null,
+      "ownerScope": "handler-enforced"
+    },
+    {
+      "name": "task_results.headless_replay_page",
       "domain": "core",
       "kind": "query",
       "receiptRequired": false,

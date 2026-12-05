@@ -20,6 +20,7 @@ pub mod llm_sanitize;
 pub mod mcp_settings;
 pub mod model_catalog;
 pub mod pricing;
+pub mod provider_endpoint;
 pub mod repo_map;
 pub mod rpc;
 pub mod self_update;
@@ -27,3 +28,4 @@ pub mod video_analysis;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const PROTOCOL_VERSION: u32 = 1;
+pub mod server_config;

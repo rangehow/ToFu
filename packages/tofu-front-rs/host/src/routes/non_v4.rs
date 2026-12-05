@@ -54,7 +54,6 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Cursor};
 use tofu_knowledge_studio::knowledge::indexed_document::MAX_OFFICE_XML_MEMBER_BYTES;
 use tofu_knowledge_studio::knowledge::ingest::extract_word_document_text;
-use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const CONTENT_SECURITY_POLICY: HeaderName = HeaderName::from_static("content-security-policy");
@@ -158,7 +157,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     }
 }
 
-fn text_body_response(
+pub(super) fn text_body_response(
     method: &Method,
     status: StatusCode,
     content_type: &'static str,
@@ -183,7 +182,7 @@ fn text_body_response(
     resp
 }
 
-fn plain_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<BoxBody> {
+pub(super) fn plain_json_error(method: &Method, status: StatusCode, msg: &str) -> Response<BoxBody> {
     raw_json_response(method, status, &json!({ "ok": false, "error": msg }))
 }
 
@@ -268,34 +267,6 @@ pub(super) fn build_stored_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     out.extend_from_slice(&cd_offset.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out
-}
-
-fn collect_dir_zip_entries(root: &Path, prefix: &str, out: &mut Vec<(String, Vec<u8>)>) {
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut items: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
-    items.sort();
-    for path in items {
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name.starts_with('.') || name == "__pycache__" || name == "node_modules" {
-            continue;
-        }
-        let rel = if prefix.is_empty() {
-            name.to_owned()
-        } else {
-            format!("{prefix}/{name}")
-        };
-        if path.is_dir() {
-            collect_dir_zip_entries(&path, &rel, out);
-        } else if path.is_file() {
-            if let Ok(bytes) = std::fs::read(&path) {
-                out.push((rel, bytes));
-            }
-        }
-    }
 }
 
 fn strip_xml_tags(xml: &str) -> String {
@@ -1050,40 +1021,9 @@ pub(crate) async fn handle(
 
     // ── Browser Bridge non-v4 ─────────────────────────────────────────
     if matches!(method, &Method::GET | &Method::HEAD) && path == "/api/browser/download" {
-        if require_owner_id(principal).is_none() {
-            return Some(plain_json_error(
-                method,
-                StatusCode::UNAUTHORIZED,
-                "Authentication required",
-            ));
-        }
-        let ext_dir = routes.project_root().join("browser_extension");
-        let zip_bytes = tokio::task::spawn_blocking(move || {
-            let mut entries = Vec::new();
-            collect_dir_zip_entries(&ext_dir, "tofu-browser-extension", &mut entries);
-            if entries.is_empty() {
-                entries.push((
-                    "tofu-browser-extension/manifest.json".to_owned(),
-                    br#"{"manifest_version":3,"name":"ToFu Browser Extension","version":"1.0.0"}"#
-                        .to_vec(),
-                ));
-            }
-            build_stored_zip(&entries)
-        })
-        .await
-        .unwrap_or_default();
-        let mut resp = text_body_response(
-            method,
-            StatusCode::OK,
-            "application/zip",
-            "no-store",
-            zip_bytes,
+        return Some(
+            super::browser::download_extension(routes, method, headers, query, principal).await,
         );
-        resp.headers_mut().insert(
-            CONTENT_DISPOSITION,
-            HeaderValue::from_static("attachment; filename=\"tofu-browser-extension.zip\""),
-        );
-        return Some(resp);
     }
     if let Some(rest) = path.strip_prefix("/api/browser/file-transfers/") {
         let Some(owner_id) = require_owner_id(principal) else {

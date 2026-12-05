@@ -280,17 +280,25 @@ impl DesktopCommands {
         binding: CommandBinding,
         page: &tofu_resource_fabric::network::public_page::PublicPage,
         scope: tofu_resource_fabric::network::public_page::PublicWebScope,
-    ) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
+        delegated: bool,
+    ) -> Option<Result<
+        tofu_resource_fabric::network::public_page::PublicPageReply,
+        tofu_resource_fabric::network::public_page::WebRouteFailure,
+    >> {
         if !self.public_web_scope_available(&binding, scope) {
             return None;
         }
         let feature = scope.feature();
         let ttl = tofu_desktop::config::command_ttl_s();
+        let mut params = json!({"target": feature, "method": "GET", "url": page.target()});
+        if delegated {
+            params["delegated"] = true.into();
+        }
         let result = self
             .run_command(
                 NewCommand {
                     cmd_type: "egress_http".into(),
-                    params: json!({"target": feature, "method": "GET", "url": page.target()}),
+                    params,
                     target_agent_id: Some(binding.agent_key),
                     user_id: binding.owner_scope,
                     cmd_id: format!("{feature}:{}", random_hex(16).ok()?),
@@ -302,7 +310,38 @@ impl DesktopCommands {
                 Duration::from_secs_f64(ttl),
             )
             .await?;
-        serde_json::from_value(result).ok()
+        if result.get("failure").is_some() {
+            return serde_json::from_value(result).ok().map(Err);
+        }
+        serde_json::from_value(result).ok().map(Ok)
+    }
+
+    pub(super) async fn probe_delegated_public_web(
+        &self,
+        binding: CommandBinding,
+        target: String,
+    ) -> Option<u16> {
+        use tofu_resource_fabric::network::public_page::{DELEGATION_FEATURE, PROBE_COMMAND};
+        if !self.web_feature_available(&binding, DELEGATION_FEATURE) {
+            return None;
+        }
+        let ttl = tofu_desktop::config::command_ttl_s();
+        let result = self.run_command(
+            NewCommand {
+                cmd_type: PROBE_COMMAND.into(),
+                params: json!({"target": target}),
+                target_agent_id: Some(binding.agent_key),
+                user_id: binding.owner_scope,
+                cmd_id: format!("{PROBE_COMMAND}:{}", random_hex(16).ok()?),
+                ttl: Some(ttl),
+                stream_limits: None,
+                fire_and_forget: false,
+                now: now_seconds(),
+            },
+            Duration::from_secs_f64(ttl),
+        ).await?;
+        let status = u16::try_from(result["status"].as_u64()?).ok()?;
+        (200..600).contains(&status).then_some(status)
     }
 
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {

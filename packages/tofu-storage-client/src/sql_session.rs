@@ -116,6 +116,7 @@ impl SessionConnector for SqlConnector {
             chat_stream_checkpoint: false,
             chat_stream_stop: false,
             free_agent_checkpoint: false,
+            headless_client_tools: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -195,6 +196,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::headless_completion_sqlite::STOP_CAPABILITY] == 1;
         session.free_agent_checkpoint = session.blocking_chat_events
             && health[tofu_db::headless_completion_sqlite::FREE_AGENT_CAPABILITY] == 1;
+        session.headless_client_tools = session.blocking_chat_events
+            && health[tofu_db::headless_client_sqlite::CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -250,6 +253,7 @@ struct SqlSession {
     chat_stream_checkpoint: bool,
     chat_stream_stop: bool,
     free_agent_checkpoint: bool,
+    headless_client_tools: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -485,6 +489,63 @@ fn coordination_binding_list(owner: u64, payload: &Map<String, Value>) -> bool {
                 })
             })
         })
+}
+
+fn project_coordination_read_scope(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<bool> {
+    let namespace = payload.get("namespace")?;
+    let contract = crate::contract::project_coordination();
+    let progress = &contract["taskProgress"];
+    let report_links = &contract["reporting"]["linkNamespace"];
+    let head = namespace == &progress["namespace"]
+        || namespace == crate::contract::project_shared_files_namespace();
+    if !head && namespace != &progress["historyNamespace"] && namespace != report_links {
+        return None;
+    }
+    if !matches!(
+        (head, operation),
+        (true, "record.get") | (false, "record.list")
+    ) {
+        return None;
+    }
+    let owner_prefix = format!("{owner}:");
+    let text = |field| payload.get(field).and_then(Value::as_str);
+    let digest = |text: &str| {
+        text.len() == 64
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    };
+    let scoped = if head {
+        text("key")
+            .and_then(|key| key.strip_prefix(&owner_prefix))
+            .is_some_and(digest)
+    } else {
+        text("prefix").is_some_and(|prefix| {
+            prefix
+                .strip_prefix(&owner_prefix)
+                .and_then(|suffix| suffix.strip_suffix(':'))
+                .is_some_and(digest)
+                && ["after_key", "before_key"].into_iter().all(|field| {
+                    payload.get(field).is_none_or(|value| {
+                        value.as_str().is_some_and(|key| {
+                            key.is_empty()
+                                || key
+                                    .strip_prefix(prefix)
+                                    .is_some_and(|tail| !tail.is_empty())
+                        })
+                    })
+                })
+        })
+    };
+    Some(
+        scoped
+            && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+            && payload.get("tenant_id").is_none_or(|tenant| tenant == ""),
+    )
 }
 
 const MYDAY_GOAL_NAMESPACE: &str = "myday.goal.v1";
@@ -902,7 +963,30 @@ impl SessionTransport for SqlSession {
         let role_record = operation == "record.get"
             && payload.get("namespace").and_then(Value::as_str) == Some("task_results")
             && role_key("key");
-        use tofu_db::headless_completion_sqlite as blocking_chat;
+        use tofu_db::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
+        let client_tool_replay_page = operation == client_tools::REPLAY_PAGE_OPERATION;
+        if client_tool_replay_page {
+            if !self.headless_client_tools {
+                return Ok(refusal("database_unsupported", "SQL Sidecar headless client-tool scope is unavailable"));
+            }
+            let valid = serde_json::from_value::<client_tools::ReplayPage>(Value::Object(payload.clone()))
+                .is_ok_and(|request| request.valid_for(self.owner));
+            if !valid {
+                return Ok(refusal("database_forbidden", "Invalid owner-scoped headless replay page"));
+            }
+        }
+        let client_tool_checkpoint = operation == "task_results.checkpoint"
+            && payload.contains_key(client_tools::CHECKPOINT_SCOPE);
+        let client_tool_events = operation == "event.append_batch"
+            && payload.contains_key(client_tools::EVENT_BATCH_SCOPE);
+        if (client_tool_checkpoint && !client_tools::checkpoint(payload, self.owner))
+            || (client_tool_events && client_tools::event_batch(payload, self.owner).is_none())
+        {
+            return Ok(refusal("database_forbidden", "Invalid owner-scoped headless client-tool write"));
+        }
+        if (client_tool_checkpoint || client_tool_events) && !self.headless_client_tools {
+            return Ok(refusal("database_unsupported", "SQL Sidecar headless client-tool scope is unavailable"));
+        }
         let blocking_chat_checkpoint = operation == "task_results.checkpoint"
             && payload.contains_key(blocking_chat::CHECKPOINT_SCOPE);
         if blocking_chat_checkpoint && !blocking_chat::checkpoint(payload, self.owner) {
@@ -930,6 +1014,13 @@ impl SessionTransport for SqlSession {
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
+            "orchestration.run.create"
+                if payload.len() == 8 && payload.get("completed_control_flow").is_some_and(Value::is_object)
+                    && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                    && payload.get("tenant_id").is_some_and(|tenant| tenant == "")
+                    && ["run_id", "orch_id", "name", "input", "created_by"]
+                        .iter()
+                        .all(|field| payload.get(*field).is_some_and(Value::is_string)) => Some("command"),
             "record.get" if role_record => Some("query"),
             "task_results.replay_get" if role_key("key") => Some("query"),
             "event.bounds" | "event.list" if role_key("task_id") => Some("query"),
@@ -956,6 +1047,10 @@ impl SessionTransport for SqlSession {
             && payload.get("namespace").and_then(Value::as_str) == Some("project.coordination.binding.v1");
         if coordination_bindings && !coordination_binding_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Coordination binding list escaped the configured owner"));
+        }
+        let project_coordination_read = project_coordination_read_scope(self.owner, operation, payload);
+        if project_coordination_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Project coordination read escaped the configured owner"));
         }
         let desktop_read = desktop_read_scope(self.owner, operation, payload);
         if desktop_read == Some(false) {
@@ -1219,6 +1314,23 @@ impl SessionTransport for SqlSession {
                 key.as_str(),
                 "conversation_id" | "user_id" | "limit" | "before_created_at" | "include_request_counts"
             ));
+        let conversation_wire_read = match operation {
+            "event.inspector_summary" => payload.keys().all(|field| {
+                matches!(field.as_str(), "conversation_id" | "user_id" | "task_ids")
+            }),
+            "event.list" => payload.get("types") == Some(&json!(tofu_db::conversation_task_read::WIRE_SNAPSHOT_TYPES))
+                && payload.keys().all(|field| matches!(
+                    field.as_str(), "conversation_id" | "user_id" | "task_id" | "types" | "after_sequence" | "limit"
+                )),
+            _ => false,
+        } && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.get("conversation_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty());
+        let conversation_result_list = operation == "task_results.summary_list"
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && payload.get("conv_id").and_then(Value::as_str).is_some_and(|id| !id.is_empty())
+            && payload.keys().all(|field| matches!(
+                field.as_str(), "conv_id" | "user_id" | "limit" | "scan_limit" | "order_by"
+            ));
         let mailbox_transport = project_mailbox_transport(self.owner, operation, payload);
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
@@ -1257,7 +1369,8 @@ impl SessionTransport for SqlSession {
             mailbox_transport
         } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
-        } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
+        } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
+            || conversation_wire_read || conversation_result_list {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1272,7 +1385,7 @@ impl SessionTransport for SqlSession {
         } else if scheduler_kind.is_some() {
             scheduler_kind
         } else if research_index || coordination_bindings || desktop_read == Some(true)
-            || router_read == Some(true) {
+            || router_read == Some(true) || project_coordination_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind
@@ -1311,11 +1424,13 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if free_agent_checkpoint && self.free_agent_checkpoint {
             Some("command")
+        } else if client_tool_checkpoint || client_tool_events {
+            Some("command")
         } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && !free_agent_checkpoint
             && self.blocking_chat_completion
         {
             Some("command")
-        } else if blocking_chat_replay || blocking_chat_event_read {
+        } else if blocking_chat_replay || blocking_chat_event_read || client_tool_replay_page {
             Some("query")
         } else if role_operation.is_some() {
             role_operation
@@ -1422,6 +1537,7 @@ impl SessionTransport for SqlSession {
                 && !ui_language_record
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)
+                && project_coordination_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload)
                 && !research_action_resume_record(self.owner, payload))
@@ -1470,6 +1586,9 @@ impl SessionTransport for SqlSession {
         }
         if let Some(scope) = conversation_attempt_scope {
             body.insert(scope.into(), Value::Bool(true));
+        }
+        if conversation_wire_read {
+            body.insert(tofu_db::conversation_task_read::NATIVE_WIRE_SCOPE.into(), Value::Bool(true));
         }
         if device_wait_kind.is_some() || desktop_observation {
             body.insert(tofu_db::desktop_device_waits::NATIVE_SCOPE.into(), Value::Bool(true));
@@ -1588,6 +1707,8 @@ impl SessionTransport for SqlSession {
                                 );
                             } else {
                                 schema.remove("projectConsultationDispatch");
+                                schema.remove("projectFileGrantDispatch");
+                                schema.remove("projectFileGrantDependencies");
                                 schema.remove("projectConsultationTextDependencies");
                                 schema.remove("projectConsultationLinkedRework");
                                 schema.remove("projectConsultationSegmentedGrants");
@@ -1661,6 +1782,56 @@ impl SessionTransport for SqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_coordination_reads_require_a_single_owned_record_partition() {
+        let digest = "a".repeat(64);
+        for namespace in [
+            &crate::contract::project_coordination()["taskProgress"]["namespace"],
+            crate::contract::project_shared_files_namespace(),
+        ] {
+            let request = |owner: u64, key: String| json!({
+                "namespace": namespace, "user_id": owner, "key": key
+            });
+            for (user, key, expected) in [
+                (7, format!("7:{digest}"), true),
+                (8, format!("7:{digest}"), false),
+                (7, format!("8:{digest}"), false),
+                (7, "7:".to_owned(), false),
+            ] {
+                let request = request(user, key);
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.get", request.as_object().unwrap()),
+                    Some(expected)
+                );
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.put", request.as_object().unwrap()),
+                    None
+                );
+            }
+        }
+        for namespace in [
+            &crate::contract::project_coordination()["taskProgress"]["historyNamespace"],
+            &crate::contract::project_coordination()["reporting"]["linkNamespace"],
+        ] {
+            let owned = format!("7:{digest}:");
+            for (prefix, cursor, tenant, expected) in [
+                (owned.clone(), format!("{owned}item"), "", true),
+                (owned.clone(), format!("8:{digest}:item"), "", false),
+                ("7:".into(), format!("{owned}item"), "", false),
+                (owned.clone(), format!("{owned}item"), "foreign", false),
+            ] {
+                let request = json!({
+                    "namespace": namespace, "user_id": 7, "prefix": prefix,
+                    "after_key": cursor, "tenant_id": tenant
+                });
+                assert_eq!(
+                    project_coordination_read_scope(7, "record.list", request.as_object().unwrap()),
+                    Some(expected)
+                );
+            }
+        }
+    }
 
     #[test]
     fn project_mailbox_transport_admits_only_the_bound_owner_and_append_slots() {

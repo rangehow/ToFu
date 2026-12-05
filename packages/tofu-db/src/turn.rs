@@ -224,6 +224,7 @@ pub struct CreatePairQueueBinding {
 
 #[derive(Clone, Debug)]
 pub struct CreatePairRequest {
+    pub automation_agent: Option<tofu_contracts::automation_agent::QueueClaim>,
     pub(crate) require_new_conversation: bool,
     pub dispatch_worker: bool,
     pub dispatch_principal: Option<(Value, String)>,
@@ -545,6 +546,7 @@ fn apply_attended_input_edit(
 #[derive(Clone, Debug)]
 pub struct AttemptDispatchWorkerRequest {
     pub attempt_id: String,
+    pub automation_agent: Option<tofu_contracts::automation_agent::QueueClaim>,
     pub project_assignment: Option<String>,
     pub cancel_staged_project_assignment: bool,
     pub project_scope_change_id: Option<String>,
@@ -6009,6 +6011,7 @@ pub(crate) fn create_pair(
             transaction,
             &AttemptDispatchWorkerRequest {
                 attempt_id: request.output_attempt_id.clone(),
+                automation_agent: request.automation_agent.clone(),
                 user_id: owner,
                 project_assignment: None,
                 project_scope_change_id: None,
@@ -12234,6 +12237,9 @@ pub(crate) fn attempt_dispatch_worker(
             &request.principal["tenant_id"], change_id,
         )?;
     }
+    crate::automation_run::authorize_agent_queue(
+        database, transaction, &loaded.document, &loaded.conversation_id, request,
+    )?;
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
     let job_payload = json!({
         "contract": "tofu.conversation-attempt-job/v1",
@@ -14829,6 +14835,7 @@ pub(crate) fn attempt_create(
             database, transaction,
             &AttemptDispatchWorkerRequest {
                 attempt_id: request.attempt_id.clone(),
+                automation_agent: None,
                 user_id: owner,
                 project_assignment: None,
                 project_scope_change_id: None,

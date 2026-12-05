@@ -5,14 +5,13 @@ crate and the selected storage authority. The Resources workspace uses that
 snapshot for search, resource detail, connections, and topology. From ordinary
 chat, `resource_query` reads registered resource identities and
 `resource_change` prepares reviews. Approved Colab allocations support isolated
-execution and transfers through `resource_execute`. Workspace bindings whose
-source and target are registered directories mounted on Home can be moved
-through the same resource review. A registered external HTTP service can
+execution and transfers through `resource_execute`. The same review can
+move a workspace binding between registered Home, paired POSIX, and pinned
+SSH roots while keeping its logical address. A registered external HTTP service can
 switch to a prepared endpoint and roll back under this review. The same
 review can move an existing model deployment between authorized
 OpenAI-compatible connections through its model-routing authority. Approved
-stateless OCI images can run on Home. Native-node workspace transfer still
-requires a remote staging adapter.
+stateless OCI images can run on Home.
 
 The multi-device design ([one Home, equal nodes](../MULTI_DEVICE_NETWORK_DESIGN.md),
 [remote execution](remote_execution.md)) answers *which device executes a
@@ -197,8 +196,9 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   when direct access is unavailable. When no authorized path exists, it refuses
   deterministically (`policy_denied` / `network_unavailable`) rather than
   falling back to an unauthorized node or multi-hop relay.
-- **Registered-target probing only**: `tofu-node/src/inventory/network.rs`
-  probes only explicitly registered targets — never scans LAN/subnet ranges.
+- **Explicit probe targets**: native discovery probes node-local declarations.
+  A review of a fixed provider set can probe one public target on a node
+  that delegated this permission to the current pairing.
 ### Shared public webpage reads
 
 **Problem.** A paired node may have a working route to a public site when
@@ -207,27 +207,58 @@ page, every new path on the site requires a separate approval.
 
 **Decision.** On Linux Home, `web_fetch` and `fetch_url` try the ordinary
 connection first. After a DNS or TCP connection failure, Resource Fabric
-selects one eligible paired node. Its grant, current credential, egress
-ceiling, live connection, and matching reachability evidence must support the
-request. The node also checks its current local declaration before reading
-the page with its existing outbound route.
+selects an eligible paired node. Its grant, current credential, egress
+ceiling and live connection must support the request. A local declaration
+uses fresh reachability evidence. A current delegation can also try an
+approved route with unknown or stale evidence. The node checks its local
+declaration or current pairing's delegation before reading the page with
+its outbound route. A serving node reporting a DNS or
+TCP connection failure lets Home select another currently authorized node
+for the same URL. Home attempts each provider at most once per read. Older
+nodes return a generic failure, which ends placement.
 
 Public reads use credential-free HTTP(S) GET requests. Eligible URLs contain
 no query, fragment, or credentials. A page share covers one canonical URL.
 A site share covers an HTTP origin defined by scheme, host, and effective
 port. Its root probe has a distinct target identity from a page probe at the
 same URL. A recorded denial for a requested page still applies to a site
-route for that page. A received HTTP response ends route selection. A
-redirect is admitted and authorized independently at its new destination.
+route for that page. A received HTTP response ends route selection. For
+streaming reads, Home commits to the provider on the first stream bytes and
+requires the existing completion receipt. A redirect is admitted and
+authorized independently at its new destination.
 
-On the paired node, use `tofu node config share-site <URL>` or
-`tofu node config share-page <URL>` to advertise the scope. The node probes
-the declaration automatically. In ordinary chat, ask Tofu to share the
-site or page using its URL. The `resource_change` review displays the scope
-and its canonical URL. One confirmation creates provider grants for the
-connected eligible nodes that already offer that scope. Reading a page
-then needs only its URL. The resource center shows the site origin and
-current evidence in the network view.
+In ordinary chat, ask ToFu to share the site or page using its URL.
+The `resource_change` review displays the scope and canonical URL. A
+paired node can advertise one scope with `tofu node config share-site <URL>`
+or `tofu node config share-page <URL>`. Its inventory probes that declaration.
+
+A node operator can delegate public site approval once to a saved pairing
+with `tofu node config delegate-public-web <ATTACHMENT_ID>`. Use
+`tofu node config list-services` to see the attachment ID. The node's egress
+permission and Home's device ceiling still apply. New chat reviews cover
+the exact URL or site and current and future nodes that delegate public web
+access to this Home. The confirmation acknowledges that provider scope
+and can settle while no provider is online. The first read uses current
+delegations and makes one real GET per attempted route. A later node can
+serve the same URL as soon as its delegation is visible and its live route
+can connect. A fixed-provider review continues to probe connected delegated
+nodes at confirmation and retains the providers it qualified. Existing
+approvals keep the scope originally reviewed. Reapprove the URL to change it.
+
+Delegation adds no per-URL entry to node config. A new credential requires
+local consent again. `tofu node config revoke-public-web <ATTACHMENT_ID>`
+withdraws the pairing's delegation for subsequent requests. An explicit
+local site declaration remains independently usable under its own grant.
+Revoking a page or site removes both its fixed and delegating-provider
+approval for that exact scope. The resource center keeps the approved
+address visible while no delegated provider is usable and groups current
+providers under that address. Route evidence is reported separately.
+`resource_query` also returns the approved address and scope without a probe.
+
+The Home config stores one `delegated_public_web` row per reviewed scope.
+The loopback fixture's site row occupies 67 compact JSON bytes. Refresh,
+provider joins and reads add no durable rows. Renewal replaces the row
+and revocation removes it.
 
 A share can also authorize this Home's paired nodes. In chat, ask to share
 the site or page with the paired network. The confirmation shows that current
@@ -249,6 +280,20 @@ The Home accepts the request only from the active pairing's credential.
 The placement check uses the requesting node as consumer and applies current
 reachability denials and the owner grant. The serving node performs one
 outbound request using its own network policy. This completes the single hop.
+
+**Alternatives considered.** Keeping the first provider for every failure
+leaves other approved exits unused when a probe becomes stale. Racing or
+replaying complete requests can send duplicate reads and switch away from a
+site's response. A typed connection failure keeps retries before the HTTP
+response and the first bytes of a stream.
+
+Treating a generic egress switch as standing consent would expand existing
+pairings' access. Recording remotely created per-site entries on the node
+would give the same Home approval two configuration lifecycles. Pairing
+consent and the existing Home grant remain independent.
+Pinning every serving node at approval would require repetitive reviews
+when a delegated node joins or recovers. Deriving live providers from an
+explicitly reviewed scope keeps that policy stable as nodes change.
 
 The owner can revoke the same scope through chat. A node can withdraw its
 advertisement with `tofu node config unshare-site <URL>` or
@@ -280,13 +325,25 @@ private network. Its node address can change when the service moves.
 
 **Decision.** Register the exact endpoint as a named read resource. On its
 serving node, run `tofu node config share-http <id> <URL>`. In ordinary
-chat, ask Tofu to share that service by ID. The assistant can discover
-declared endpoints using `resource_query` with `http_offers` and open
-the same confirmation used for other resource changes. The confirmation
+chat, ask ToFu to share that service by ID or `tofu://service/<id>`.
+`resource_change` with `share_named_service` resolves a current offer
+and prepares the existing HTTP or TCP review in one call. Home is the
+default audience. Asking to share with the paired network also includes
+current and future paired nodes. When one ID advertises several distinct
+endpoints, choose an exact offered endpoint. Multiple providers advertising
+the same endpoint use the existing provider selection. The confirmation
 shows the exact URL, the stable `tofu://service/<id>` address, and
 whether this Home's paired nodes are included. After approval, use the
 address with `web_fetch`, `download_file`, or `tofu node fetch`.
 `resource_query` also returns addresses already approved for Home.
+
+The draft stores the original selector for chat replay and the concrete
+endpoint for approval. A retried draft returns the same review if offers
+have changed. The `reports` fixture stores a 24-byte selector value in the
+existing change record. Confirmation checks that the reviewed endpoint is still
+offered by an authorized provider. Resolving the ID again on confirmation
+could approve a replacement endpoint the owner never reviewed. Existing
+exact-endpoint HTTP and TCP operations and offer queries remain available.
 
 A provider must be currently paired, online, permitted to use egress, and
 advertising fresh reachable evidence for the precise ID and URL. The node
@@ -325,8 +382,8 @@ both directions of a connection, including cases where the service sends
 the first bytes. Locally addressed services can live on different nodes.
 
 **Decision.** Declare the exact destination on its serving node with
-`tofu node config share-tcp <id> tcp://host:port`. In ordinary chat, ask ToFu
-to share the service by ID. `resource_query` with `service_offers` discovers
+`tofu node config share-tcp <id> tcp://host:port`. Ordinary chat uses the
+same share-by-ID review as named HTTP services. `resource_query` with `service_offers` discovers
 registered HTTP and TCP offers. Review shows the exact endpoint and
 the approved audience for bidirectional access. The audience can be this
 personal Home's current and future paired nodes, Home commands, or both.
@@ -620,19 +677,53 @@ Deployment, Credential}` (`contracts/model_routing_v2.schema.json`).
   Observations do not grant operational capabilities.
 
 The main workspace remains reachable at `#/devices`. Its default view is a
-searchable catalog. Connection settings and topology open on demand. Chat
-handoff preserves the existing draft and requires the user to send it.
-`resource_query` returns registration identities without credentials,
-or configuration bodies. It is advertised in ordinary owner conversations
+searchable catalog. The API supplies reviewed network resources in
+`resource_center.network_resources`. Search by public URL, named service
+address, provider, or protocol. Each entry shows the approved uses.
+Expanding it reveals the providers, each provider’s approved uses when they
+differ, and the latest reachability state. Online means the provider is
+connected. Reachability comes from recorded evidence for that scope. A
+confirmed site or page can stay visible while waiting for a delegated node.
+Connection settings and topology open on demand. Open in Chat puts the
+logical address in the existing draft for the user to send. Registered
+workspaces supply the canonical URI for each binding and use the primary
+binding, or the sole binding, for the default chat action. Searching for
+another exact binding URI passes that binding to chat.
+
+The same catalog includes recent paired-node directory and named service
+declarations in `resource_center.discovered`. These are displayed as
+discovered until the owner approves access. Other offers for an approved
+service appear under its existing address. The browser passes the directory
+ID and node ID or the named service address into the normal conversation
+for registration. The directory selector `directory_id` disambiguates
+identical labels without putting a filesystem path into the conversation.
+The review still shows the exact destination and current permissions.
+`resource_query` with `discoveries: true` uses the same compact projection
+and can filter by resource, node or protocol. It makes no probes or grants.
+The directory and service declarations contain no physical paths, endpoints
+or credentials. Showing all declared endpoints in the default query was
+rejected because selecting one for approval only needs its logical identity.
+
+`resource_query` uses the same registration projection and omits live route
+evidence, physical endpoints, credentials, and configuration bodies. It is advertised in ordinary owner conversations
 with storage when the tool engine supports conversation interaction.
 The optional `placement` request resolves a workspace, execution
 requirements, model service, dependency service, and an observed network
-target using the owner’s inventory and existing placement authorities. The
-response is compact and contains the selected resource and transport IDs.
-Runtime requirements need fresh toolchain evidence before ranking. Network
-placement uses fresh, credential-bound observations from paired nodes and
-starts from the selected execution or storage node, with Home as the default.
-The query never starts probes or launches work.
+target. The private Home resource socket handles the request for the
+authenticated owner. Home uses its live pairing state and current grants.
+The storage decision includes the logical binding address. A caller can
+provide a workspace name, ID, or binding URI. A request without a path uses
+the registered primary binding. If there are several bindings with no
+primary, include the intended binding in the path or URI.
+Runtime requirements need fresh toolchain evidence before ranking.
+For an execution request, Home checks the same workspace and command-service
+permissions as `run_command`. It verifies that each explicitly requested
+named TCP service has an eligible route for the selected command node. The
+response returns the exact `cwd` and optional `services` in `execution.run_command`
+for the caller to use with its own command. The binding address follows a
+migration. Actual execution checks current access and the use of a service
+can still encounter a connection failure. The query uses reported evidence
+and does not start probes, reserve service ports, or launch commands.
 
 Sending every observed node, capability, and relationship to the model was
 rejected in favor of returning the requested plan from a single tool call.
@@ -675,12 +766,21 @@ resource, root grant, and primary logical binding together. The default is
 read-only. An explicit write request appears in the review. The Home server’s
 own storage is excluded.
 
-For a paired node, the same change can name one of that node’s advertised
-workspace shares. `resource_query` with `shared_roots_on` returns the
-share and filesystem identities from its current credential-bound manifest.
-The registration review displays the node and directory. Confirmation checks
-the share’s ID, exact path, filesystem and access against the current manifest
-and Home policy.
+In chat, ask to register a directory shared by a paired node using its node
+name and the directory name or exact path. `resource_change` accepts
+`register_workspace` with `paired_workspace` and resolves the current
+credential-bound manifest in the same call. A node with one advertised
+directory needs only its name. Multiple matches return candidate paths for
+the owner to choose from. Guessing among directories could grant access to
+the wrong files. The review displays the node, exact path, requested access,
+and stable workspace URI. The canonical review keeps the share ID, path,
+and filesystem identity that the owner saw. Confirmation checks these
+against current evidence and Home policy. In the single-directory fixture,
+the selector and reviewed node name add 66 compact JSON bytes to the
+existing change record. Replaying the same chat tool call reads the
+original review without resolving the current manifest again. The existing explicit
+`native` fields and the `shared_roots_on` query remain available to
+clients that already know the share identities.
 
 An automatically registered current directory was rejected because a
 conversation may use an unintended working directory. The saved logical ID
@@ -795,10 +895,22 @@ define the provider boundary.
 
 ### Moving a registered workspace
 
-From chat, ask to move a registered workspace to a registered destination.
-`resource_change` drafts the move using `workspace_id`, the `alias` when the
-workspace has several bindings, and `target_resource_id`. An administrator
-confirms it in Resources. The source requires a root read grant and the
+From chat, ask to move a registered workspace to a named destination node.
+`resource_change` accepts `move_workspace` with a `selection` containing the
+workspace name, ID, or binding URI and the destination node name or ID.
+Supply the exact registered destination path when several eligible roots
+match. A workspace with several bindings needs its alias or binding URI.
+Ambiguous input returns the matching names, paths, or addresses for a
+follow-up question. A resolved request creates the ordinary review directly.
+The review shows the stable address and both node names and paths. It pins
+resource, path, and filesystem identities from the configuration revision
+used to resolve the request. Confirmation checks those identities and the
+current grants and transport before any data is copied. Retrying the same
+chat tool call returns its existing review, even after a registration change.
+The paired-node fixture adds a 419-byte review field in compact JSON to the
+existing change record. Reading or replaying the review adds no durable rows.
+Clients can also supply `workspace_id`, `alias`, and `target_resource_id`. An
+administrator confirms in Resources. The source requires a root read grant and the
 destination requires root read and write grants. The destination is an empty
 directory or an available path in an existing parent. A copy that already
 matches the approved version can be reused after an interrupted request.
@@ -854,6 +966,29 @@ stores counts and one SHA-256 digest for the tree. Only an
 unsettled cutover keeps the exact candidate config. The process cleans up
 its staging directory on ordinary failures. A host terminated mid-copy may
 leave a private `.tofu-migration-*` directory beside the target.
+
+### Moving a named service to another paired node
+
+For an already approved named HTTP or TCP service, ask in ordinary chat
+to move its service ID or `tofu://service/<id>` address to a paired node by
+name. `move_service` with `destination_node` reads the destination's
+current declaration and prepares one approval. If several endpoints or
+transports match, include the exact advertised endpoint. The review shows
+the current providers and the destination. Confirmation checks the
+reviewed provider's current pairing, egress ceiling, exact offer and
+fresh reachability evidence before the existing configuration CAS
+publishes the move. The previous route stays active if the review fails.
+Consumers keep their logical address and the existing audience, task
+scope, expiry and data policy. A TCP connection tied to a replaced route
+closes and the next connection resolves the new provider.
+
+The change moves the service reference to an already running service.
+Re-sharing from scratch would replace the access policy and could include
+other nodes that advertise the same endpoint. The pinned destination and
+existing export policies let the owner review one provider change. The
+existing resource-change record keeps the approved plan for retries. The
+single-source fixture stores a 256-byte JSON plan and the same number of
+network exports before and after the move.
 
 ### Switching a prepared external service endpoint
 

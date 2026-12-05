@@ -16,8 +16,277 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+fn write_fresh_frontend(project: &Path) {
+    fs::create_dir_all(project.join("frontend/src")).unwrap();
+    fs::create_dir_all(project.join("static/vite/assets")).unwrap();
+    fs::write(
+        project.join("frontend/authoring-inputs.json"),
+        r#"{"configPaths":[],"sourceSuffixes":[],"entries":{"main":"frontend/src/main.ts"}}"#,
+    )
+    .unwrap();
+    fs::write(project.join("frontend/src/main.ts"), "export {};\n").unwrap();
+    fs::write(
+        project.join("static/vite/assets/main.js"),
+        "console.log(1);\n",
+    )
+    .unwrap();
+    let digest = tofu_cli::frontend_artifact::authoring_digest(project).unwrap();
+    fs::write(
+        project.join("static/vite/manifest.json"),
+        format!(
+            r#"{{"frontend/src/main.ts":{{"isEntry":true,"file":"assets/main.js","tofuAuthoringSha256":"{digest}"}}}}"#
+        ),
+    )
+    .unwrap();
+}
+
 fn tofu_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tofu")
+}
+
+#[test]
+fn lifecycle_wrappers_delegate_to_native_control_and_fail_closed_without_it() {
+    let temp = TempDir::new("native lifecycle");
+    let project = temp.path().canonicalize().unwrap();
+    fs::create_dir(project.join("scripts")).unwrap();
+    fs::create_dir(project.join("deploy")).unwrap();
+    fs::create_dir(project.join("bin")).unwrap();
+    fs::create_dir(project.join("data")).unwrap();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for file in [
+        "scripts/native-lifecycle-cli.sh",
+        "deploy/tofu_guard.sh",
+        "restart_15000.sh",
+        "stop.sh",
+    ] {
+        fs::copy(source.join(file), project.join(file)).unwrap();
+    }
+
+    let lock = project.join("data/.server.lock");
+    fs::write(&lock, "").unwrap();
+    let bash = fs::canonicalize("/bin/bash").unwrap();
+    let run = |file: &str, args: &[&str]| {
+        Command::new(&bash)
+            .arg(project.join(file))
+            .args(args)
+            .current_dir(project.parent().unwrap())
+            .env_clear()
+            .env("PATH", project.join("bin"))
+            .output()
+            .unwrap()
+    };
+    for utility in ["dirname", "readlink", "cat"] {
+        let binary = ["/usr/bin", "/bin"]
+            .iter()
+            .map(|dir| Path::new(dir).join(utility))
+            .find(|path| path.is_file())
+            .unwrap();
+        std::os::unix::fs::symlink(binary, project.join("bin").join(utility)).unwrap();
+    }
+
+    for file in ["restart_15000.sh", "stop.sh", "deploy/tofu_guard.sh"] {
+        assert!(run(file, &["--help"]).status.success());
+        assert_eq!(run(file, &["--unrecognized"]).status.code(), Some(2));
+        let missing = run(file, &[]);
+        assert_eq!(missing.status.code(), Some(127), "{missing:?}");
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("make build-native"));
+    }
+    assert_eq!(fs::read(&lock).unwrap(), b"");
+
+    let native = project.join("target/release/tofu");
+    fs::create_dir_all(native.parent().unwrap()).unwrap();
+    fs::write(&native, "#!/bin/bash\nprintf '%s\\n' \"$@\"\nexit 19\n").unwrap();
+    fs::set_permissions(&native, fs::Permissions::from_mode(0o755)).unwrap();
+    for (file, action, args, tail) in [
+        (
+            "restart_15000.sh",
+            "restart",
+            &[][..],
+            "--ensure\n--require-approval\n--source\nlegacy-restart_15000.sh\n--wait\n40\n",
+        ),
+        (
+            "stop.sh",
+            "stop",
+            &["-y"][..],
+            "--ensure\n--require-approval\n--source\nlegacy-stop.sh\n-y\n",
+        ),
+        (
+            "deploy/tofu_guard.sh",
+            "ensure",
+            &["--once"][..],
+            "--source\nlegacy-tofu_guard.sh\n",
+        ),
+        (
+            "deploy/tofu_guard.sh",
+            "install-recovery",
+            &["--uninstall"][..],
+            "--source\nlegacy-tofu_guard.sh\n--remove-legacy\n",
+        ),
+    ] {
+        let result = run(file, args);
+        assert_eq!(result.status.code(), Some(19), "{result:?}");
+        assert_eq!(
+            String::from_utf8(result.stdout).unwrap(),
+            format!(
+                "ctl\n{action}\n--project\n{}\n--check-inherited-env\n{tail}",
+                project.display()
+            )
+        );
+    }
+}
+
+#[test]
+fn legacy_recovery_removal_preserves_other_cron_entries_and_read_failures() {
+    let temp = TempDir::new("legacy recovery");
+    let project = temp.path();
+    let crontab = project.join("crontab");
+    fs::write(
+        &crontab,
+        r#"#!/bin/bash
+case "$1:$FIXTURE_MODE" in
+  -l:ok) /bin/cat "$FIXTURE_CURRENT" ;;
+  -l:empty) echo 'no crontab for fixture' >&2; exit 1 ;;
+  -l:error) echo 'cannot read the crontab' >&2; exit 1 ;;
+  -:*) /bin/cat > "$FIXTURE_WRITTEN" ;;
+  *) exit 2 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&crontab, fs::Permissions::from_mode(0o755)).unwrap();
+    let current = project.join("current");
+    let written = project.join("written");
+    let other = "@reboot /usr/local/bin/backup\n\n@reboot tofu ctl ensure # tofu_manager\n";
+    fs::write(
+        &current,
+        format!("{other}* * * * * tofu_guard.sh --ensure # tofu_guard\n"),
+    )
+    .unwrap();
+    let run = |mode: &str| {
+        Command::new(tofu_bin())
+            .args([
+                "ctl",
+                "install-recovery",
+                "--remove-legacy",
+                "--json",
+                "--project",
+            ])
+            .arg(project)
+            .env_clear()
+            .env("PATH", project)
+            .env("FIXTURE_MODE", mode)
+            .env("FIXTURE_CURRENT", &current)
+            .env("FIXTURE_WRITTEN", &written)
+            .output()
+            .unwrap()
+    };
+    assert_eq!(run("error").status.code(), Some(1));
+    let empty = run("empty");
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(!written.exists());
+
+    let removed = run("ok");
+    assert!(removed.status.success(), "{removed:?}");
+    assert_eq!(fs::read_to_string(&written).unwrap(), other);
+    fs::rename(&written, &current).unwrap();
+    let retried = run("ok");
+    assert!(retried.status.success(), "{retried:?}");
+    assert!(!written.exists());
+}
+
+#[test]
+fn retired_cutover_only_reads_existing_status() {
+    let temp = TempDir::new("retired cutover");
+    let project = temp.path();
+    let script = project.join("cutover_tofudb.sh");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cutover_tofudb.sh");
+    fs::copy(source, &script).unwrap();
+    let data = project.join("data");
+    let logs = project.join("logs");
+    let run = |flag: &str| {
+        Command::new("bash")
+            .arg(&script)
+            .arg(flag)
+            .current_dir(project)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run("--help").status.success());
+    assert!(!data.exists());
+    assert!(!logs.exists());
+    let missing = run("--status");
+    assert!(missing.status.success());
+    assert_eq!(missing.stdout, b"no cutover status yet\n");
+    assert!(!data.exists());
+
+    fs::create_dir(&data).unwrap();
+    let receipt = data.join(".cutover_tofudb_status");
+    let session = b"phase=verify\nstate=completed\n";
+    fs::write(&receipt, session).unwrap();
+    for flag in ["--launch", "--run"] {
+        let result = run(flag);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("native importer"));
+    }
+    assert_eq!(run("--status").stdout, session);
+    assert_eq!(fs::read(receipt).unwrap(), session);
+    assert!(!logs.exists());
+}
+
+#[test]
+fn source_install_preserves_an_initialized_empty_native_authority() {
+    let temp = TempDir::new("source-install");
+    let project = temp.path();
+    for marker in [
+        "Cargo.lock",
+        "packages/tofu-cli/Cargo.toml",
+        "packages/tofu-server/Cargo.toml",
+        "packages/tofu-core-rs/Cargo.toml",
+        "contracts/storage_v2.json",
+    ] {
+        let file = project.join(marker);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "").unwrap();
+    }
+    write_fresh_frontend(project);
+    let binary = project.join("tofu-db");
+    fs::write(
+        &binary,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = init ] && [ "$2" = --data-dir ]
+mkdir -p "$3"
+[ ! -e "$3/CONTROL" ]
+printf 'owned store' > "$3/CONTROL"
+printf 'native' > "$3/store-format.v1"
+: > "$3/active.wal"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let source = || {
+        Command::new(tofu_bin())
+            .args(["install", "source", "--no-launch", "--project"])
+            .arg(project)
+            .env_clear()
+            .env("TOFU_DATA_LAYOUT", "intree")
+            .env("TOFU_PERSONAL_STORAGE_BACKEND", "tofudb")
+            .env("TOFUDB_BIN", &binary)
+            .output()
+            .unwrap()
+    };
+    for _ in 0..2 {
+        let result = source();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let authority = project.join("data/tofudb-authority");
+    assert_eq!(fs::read(authority.join("CONTROL")).unwrap(), b"owned store");
+    assert!(!project.join("data/native-storage-connection.json").exists());
 }
 
 struct TempDir {
@@ -43,6 +312,129 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+#[test]
+fn source_installer_refuses_an_incomplete_checkout_before_writing() {
+    let scratch = TempDir::new("rust-installer-preflight");
+    let checkout = scratch.path().join("workspace");
+    for package in ["tofu-server", "tofu-manager"] {
+        let directory = checkout.join("packages").join(package);
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join("Cargo.toml"), "").unwrap();
+    }
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+    let output = Command::new("bash")
+        .arg(installer)
+        .arg("--dir")
+        .arg(&checkout)
+        .args([
+            "--no-update",
+            "--no-launch",
+            "--non-interactive",
+            "--result-json",
+        ])
+        .arg(scratch.path().join("result.json"))
+        .env("GIT_ALLOW_PROTOCOL", "file")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("complete native Tofu checkout"), "{stderr}");
+    assert_eq!(fs::read_dir(scratch.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(checkout).unwrap().count(), 1);
+}
+
+#[test]
+fn source_installer_does_not_update_an_enclosing_git_repository() {
+    fn git(directory: &Path, arguments: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(directory)
+            .args(arguments)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let scratch = TempDir::new("nested-source-install");
+    let origin = scratch.path().join("origin");
+    fs::create_dir(&origin).unwrap();
+    git(&origin, &["init", "-b", "main"]);
+    git(&origin, &["config", "user.name", "Installer Fixture"]);
+    git(&origin, &["config", "user.email", "fixture@localhost"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "initial"]);
+    git(scratch.path(), &["clone", "origin", "enclosing"]);
+    let enclosing = scratch.path().join("enclosing");
+    let original_revision = git(&enclosing, &["rev-parse", "HEAD"]);
+    git(&origin, &["commit", "--allow-empty", "-m", "update"]);
+
+    let selected = enclosing.join("exported-tofu");
+    for marker in [
+        "Cargo.lock",
+        "packages/tofu-cli/Cargo.toml",
+        "packages/tofu-server/Cargo.toml",
+        "packages/tofu-core-rs/Cargo.toml",
+        "contracts/storage_v2.json",
+    ] {
+        let path = selected.join(marker);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+    let bin = scratch.path().join("bin");
+    let tofu = selected.join("target/release/tofu");
+    fs::create_dir(&bin).unwrap();
+    fs::create_dir_all(tofu.parent().unwrap()).unwrap();
+    for (path, script) in [
+        (
+            bin.join("node"),
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' \"$TOFU_TEST_NODE_VERSION\"; fi\nexit 0\n",
+        ),
+        (bin.join("npm"), "#!/bin/sh\nexit 1\n"),
+        (bin.join("make"), "#!/bin/sh\n[ \"$1\" = build-native ]\n"),
+        (
+            tofu,
+            "#!/bin/sh\n[ \"$1 $2 $3 $5\" = 'install source --project --no-launch' ]\n",
+        ),
+    ] {
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let original_path = std::env::var_os("PATH").unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
+            .unwrap();
+    let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
+    let run = |version: &str| {
+        Command::new("bash")
+            .arg(&installer)
+            .arg("--dir")
+            .arg(&selected)
+            .arg("--no-launch")
+            .env("PATH", &path)
+            .env("TOFU_TEST_NODE_VERSION", version)
+            .env("GIT_ALLOW_PROTOCOL", "file")
+            .output()
+            .unwrap()
+    };
+    let prerelease = run("v22.12.0-rc.1");
+    let stderr = String::from_utf8_lossy(&prerelease.stderr);
+    assert_eq!(prerelease.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("found v22.12.0-rc.1"), "{stderr}");
+    assert!(!selected.join("logs").exists());
+
+    let output = run("v22.12.0");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(git(&enclosing, &["rev-parse", "HEAD"]), original_revision);
 }
 
 #[derive(Clone, Debug)]
@@ -751,7 +1143,10 @@ fn version_json_reports_root_version_and_inventory() {
     assert_eq!(payload["binary"], json!("tofu"));
     assert_eq!(payload["crate"], json!("tofu-cli"));
     assert_eq!(payload["version"], json!(expected_version));
-    assert_eq!(payload["supervisorProtocolVersion"], json!(tofu_manager::fingerprint::SUPERVISOR_PROTOCOL_VERSION));
+    assert_eq!(
+        payload["supervisorProtocolVersion"],
+        json!(tofu_manager::fingerprint::SUPERVISOR_PROTOCOL_VERSION)
+    );
     assert!(payload["binariesTotal"].as_u64().unwrap() >= 10);
     assert!(payload["binariesFound"].as_u64().unwrap() >= 1);
 }
@@ -802,6 +1197,22 @@ fn dispatch_fails_closed_when_missing_and_execs_when_present() {
     assert_eq!(
         String::from_utf8_lossy(&dispatched.stdout),
         "exec-ok:alpha --beta\n"
+    );
+
+    let project_dir = scratch.path().join("packages/tofu-project/target/release");
+    fs::create_dir_all(&project_dir).unwrap();
+    fs::copy(&fake_bin, project_dir.join("tofu-project-cli")).unwrap();
+    let prepared = Command::new(&isolated_tofu)
+        .args(["project", "prepare-folder", "folder with spaces"])
+        .current_dir(scratch.path())
+        .env("TOFU_PROJECT_PATH", scratch.path())
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(prepared.status.success(), "{:?}", prepared.stderr);
+    assert_eq!(
+        prepared.stdout,
+        b"exec-ok:prepare-folder folder with spaces\n"
     );
 }
 
@@ -1025,11 +1436,15 @@ fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
     let proj_srv = project_str.clone();
     let fp_srv = expected_fp.clone();
     let version_one_fingerprint = "1".repeat(64);
-    let stale_mgr =
-        MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
+    let stale_mgr = MockHttpServer::start(move |req| {
+        match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {
                 let installed = reloaded_srv.load(Ordering::SeqCst);
-                let fp = if installed { fp_srv.as_str() } else { &version_one_fingerprint };
+                let fp = if installed {
+                    fp_srv.as_str()
+                } else {
+                    &version_one_fingerprint
+                };
                 (
                     200,
                     json!({
@@ -1044,13 +1459,17 @@ fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
             }
             ("POST", "/reload") => {
                 if req.body["expectedFingerprint"] != version_one_fingerprint {
-                    return (409, json!({"ok":false,"error":"The old manager requires its own disk fingerprint"}));
+                    return (
+                        409,
+                        json!({"ok":false,"error":"The old manager requires its own disk fingerprint"}),
+                    );
                 }
                 reloaded_srv.store(true, Ordering::SeqCst);
                 (202, json!({"ok": true, "reloading": true}))
             }
             _ => (404, json!({"ok": false})),
-        });
+        }
+    });
     let out = Command::new(tofu_bin())
         .args([
             "ctl",
@@ -1451,6 +1870,8 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     let stop_bg = stop.clone();
     let storage_ok = Arc::new(AtomicBool::new(true));
     let storage_ok_bg = storage_ok.clone();
+    let private = Arc::new(AtomicBool::new(false));
+    let private_bg = Arc::clone(&private);
     let handle = std::thread::spawn(move || {
         while !stop_bg.load(Ordering::SeqCst) {
             match listener.accept() {
@@ -1474,6 +1895,12 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
                                     },
                                 });
                                 (200, "application/json", payload.to_string())
+                            }
+                            "/" if private_bg.load(Ordering::SeqCst) => {
+                                (401, "text/html", "<html>Sign in required</html>".to_owned())
+                            }
+                            "/login" => {
+                                (200, "text/html", "<html>Sign in to Tofu</html>".to_owned())
                             }
                             "/" => (
                                 200,
@@ -1522,6 +1949,28 @@ fn healthcheck_runtime_and_checkout_modes_end_to_end() {
     assert_eq!(payload["healthy"], json!(true));
     assert_eq!(payload["storageReady"], json!(true));
     assert_eq!(payload["indexHtmlOk"], json!(true));
+
+    private.store(true, Ordering::SeqCst);
+    let locked = Command::new(tofu_bin())
+        .args([
+            "healthcheck",
+            "--runtime",
+            "--port",
+            &port.to_string(),
+            "--project",
+            &project_str,
+            "--json",
+        ])
+        .env("TOFU_DATA_LAYOUT", "intree")
+        .output()
+        .unwrap();
+    assert!(
+        locked.status.success(),
+        "{}",
+        String::from_utf8_lossy(&locked.stdout)
+    );
+    let payload: Value = serde_json::from_slice(&locked.stdout).unwrap();
+    assert_eq!(payload["indexHtmlOk"], true);
 
     // 2. Unhealthy storage -> exit 1
     storage_ok.store(false, Ordering::SeqCst);
@@ -2050,27 +2499,7 @@ fn ctl_prepare_frontend_help_invalid_parts_and_fresh_artifact() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid choice"));
 
     let dir = TempDir::new("prepare-fresh");
-    fs::create_dir_all(dir.path().join("frontend/src")).unwrap();
-    fs::create_dir_all(dir.path().join("static/vite/assets")).unwrap();
-    fs::write(
-        dir.path().join("frontend/authoring-inputs.json"),
-        r#"{"configPaths":[],"sourceSuffixes":[],"entries":{"main":"frontend/src/main.ts"}}"#,
-    )
-    .unwrap();
-    fs::write(dir.path().join("frontend/src/main.ts"), "export {};\n").unwrap();
-    fs::write(
-        dir.path().join("static/vite/assets/main.js"),
-        "console.log(1);\n",
-    )
-    .unwrap();
-    let digest = tofu_cli::frontend_artifact::authoring_digest(dir.path()).unwrap();
-    fs::write(
-        dir.path().join("static/vite/manifest.json"),
-        format!(
-            r#"{{"frontend/src/main.ts":{{"isEntry":true,"file":"assets/main.js","tofuAuthoringSha256":"{digest}"}}}}"#
-        ),
-    )
-    .unwrap();
+    write_fresh_frontend(dir.path());
     let fresh = Command::new(tofu_bin())
         .args([
             "ctl",
@@ -2124,7 +2553,10 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
     let api = format!("http://127.0.0.1:{}", server.port);
 
     // The documented top-level alias and the `tofu ctl` form share one owner.
-    for argv in [vec!["inspect-conversation"], vec!["ctl", "inspect-conversation"]] {
+    for argv in [
+        vec!["inspect-conversation"],
+        vec!["ctl", "inspect-conversation"],
+    ] {
         let mut command = Command::new(tofu_bin());
         command.args(&argv);
         command.args([
@@ -2145,8 +2577,14 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
         );
         let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(payload["source"], json!("authenticated-application-api"));
-        assert_eq!(payload["conversation"]["data"]["metadata"]["title"], json!("Owned inspection"));
-        assert_eq!(payload["compactions"]["data"]["archives"][0]["id"], json!("archive-1"));
+        assert_eq!(
+            payload["conversation"]["data"]["metadata"]["title"],
+            json!("Owned inspection")
+        );
+        assert_eq!(
+            payload["compactions"]["data"]["archives"][0]["id"],
+            json!("archive-1")
+        );
         let logs = payload["logs"].as_array().unwrap();
         assert_eq!(logs.len(), 2, "{logs:?}");
         assert!(logs.iter().all(|row| row["file"] == json!("app.log")));
@@ -2167,5 +2605,8 @@ fn inspect_conversation_reads_the_application_api_and_log_evidence_natively() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("loopback"));
-    assert!(server.requests().iter().all(|request| request.path.starts_with("/api/v4/conversations/")));
+    assert!(server
+        .requests()
+        .iter()
+        .all(|request| request.path.starts_with("/api/v4/conversations/")));
 }

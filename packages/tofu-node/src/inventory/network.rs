@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::time::{Duration, Instant};
 use tofu_resource_fabric::{network::{http_service::HttpService, public_page::PublicWebShare, tcp_service::{self, TcpService}}, ServiceId};
 
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_OBSERVATION_TTL_S: f64 = 300.0;
 
 fn classify_http(status: u16) -> &'static str {

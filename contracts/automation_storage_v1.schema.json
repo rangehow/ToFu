@@ -28,6 +28,36 @@
     }
   ],
   "$defs": {
+    "agentAttemptBinding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run_key", "step_id", "effect_key", "conversation_id", "objective_digest"],
+      "properties": {
+        "run_key": {"type": "string", "minLength": 1, "maxLength": 512},
+        "step_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "effect_key": {"type": "string", "minLength": 1, "maxLength": 512},
+        "conversation_id": {"type": "string", "minLength": 1, "maxLength": 200},
+        "objective_digest": {"type": "string", "pattern": "^[a-f0-9]{64}(?![\\s\\S])"}
+      }
+    },
+    "agentQueueClaim": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["worker_id", "fencing_token"],
+      "properties": {
+        "worker_id": {"type": "string", "minLength": 1, "maxLength": 256},
+        "fencing_token": {"type": "integer", "minimum": 1}
+      }
+    },
+    "agentBudget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["tokens", "deadline_ms"],
+      "properties": {
+        "tokens": {"type": "integer", "minimum": 1},
+        "deadline_ms": {"type": "integer", "minimum": 1}
+      }
+    },
     "admit": {
       "type": "object",
       "additionalProperties": false,

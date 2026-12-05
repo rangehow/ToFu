@@ -157,7 +157,7 @@ pub(super) fn verify(
             .env("TOFU_CHECKPOINT_FIXTURE", root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -165,15 +165,8 @@ pub(super) fn verify(
         data_dir: root.to_owned(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
+    checkpoint_continue::wait_for_resident_ready(&mut worker, &state, &log);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !state.exists() {
-        assert!(
-            Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
-            "{}",
-            std::fs::read_to_string(&log).unwrap()
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
     let queued = loop {
         let response = resume();
         if !response.starts_with("HTTP/1.1 503")

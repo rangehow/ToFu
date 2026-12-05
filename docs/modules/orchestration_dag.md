@@ -43,7 +43,7 @@ the run APIs. Gating, fencing, and translation policy:
 `packages/tofu-orchestration/src/engine_runtime.rs` executes validated linear
 control graphs with an explicit start, optional barriers, and an explicit stop.
 Embedded inline subflows use the shared expansion and graph walk when the
-resulting graph is linear and contains only those controls. The parent input
+selected path contains only supported controls. The parent input
 or seed flows through the inline child. The journal retains the canonical
 parent definition, including the original subflow. Stored subflow references,
 isolated execution, and effectful nodes require the resident graph executor.
@@ -58,10 +58,41 @@ durable-start identity. The owner-scoped `orchestration.run.create` command
 commits the terminal header, execution journal and replay events together in
 both TofuDB and the SQL authority. The completed-control-flow payload nests its
 definition, so an older authority rejects it before creating a pending run.
-The ephemeral `POST /api/v4/orchestrations/run` runs the same linear subset
+The ephemeral `POST /api/v4/orchestrations/run` runs the same control subset
 and returns an ephemeral start identity. Its owner-scoped cursor replay and
 terminal outcome stay in the API process for the original one-hour replay
 window. The existing orchestration push channel carries completion events.
+Both starts also follow the first authored edge at a control branch
+without a classifier, or its sole edge when only one is declared. A replay records
+each actual `branch_pick` between flow start and completion. An effect on
+the unselected path is left untouched. Effects and multi-exit classifiers
+on the selected path still require dedicated execution.
+Durable completion expands the saved inline definition and verifies its
+first-edge path before committing the journal. Branches inside an inline
+child keep the authored exit order, including edges that splice through the
+child's stop. Their replay uses the scoped node IDs from expansion.
+
+Both starts accept one top-level parallel node with passive barrier paths
+that converge at an explicit common barrier. Replay includes
+`parallel_start` with the authored branch count. Each passive branch
+returns the starting context, and the existing merge appends those outputs
+in graph order. Both authorities verify the fork event and the merged bytes
+before committing a durable completion. Parallel graphs with effects,
+nested forks, subflows or implicit joins require their dedicated executor.
+
+Both starts can also run one bounded, top-level loop explicitly authored
+with no verifier. Passive barrier paths return to the loop, and the body
+may contain one classifier-free first-edge branch. The exit leads to the
+graph stop. Replay records `loop_start`, each `loop_iteration`, and
+a `branch_pick` for each iteration through a branch. A single passive
+parallel fork with an explicit join can precede the loop or follow its
+exit. It merges the context once and records `parallel_start` at the
+corresponding point in replay. At the iteration limit the run retains its
+final context and reports the incomplete outcome `max_iterations`.
+Both storage authorities verify the graph, event order, final bytes, and
+outcome before committing the terminal task. Role steps, verifiers, and
+parallel forks within the loop body still require the resident executor.
+
 The ephemeral route also runs one fresh-context assistant role in a linear
 graph on TofuDB when the role selects a model explicitly and declares an
 empty tool list. The ordinary headless execution owner uses the authenticated
@@ -277,7 +308,7 @@ At worker/all-process startup, every non-terminal durable run is settled as `wor
 
 The native `POST /api/v4/orchestrations/tasks/{runId}/resume` can recover an interrupted deterministic control graph on TofuDB and a writable SQLite Sidecar that advertises control recovery. The owner request uses the original definition and input and verifies a complete opening journal with no inherited or entered effects. The selected store verifies the source status and event cursor, then commits the recovery claim and the terminal successor in one transaction. Concurrent calls and later retries return the same successor. The original run keeps its interruption status. Recovery returns a conflict for incomplete evidence, model or tool effects, and other paths that require a different recovery authority.
 
-Native durable task starts admit one human gate surrounded by linear deterministic controls. TofuDB and writable SQLite atomically create the paused Run and its opening journal, including the entered human effect and the `dg.*` request. The task detail and event routes can read that pause after restart. The approval and input routes verify the original owner, gate identity, unique entered human effect, and source cursor before atomically committing the decision receipt, `human_resolved`, and the terminal outcome for the same Run. The first accepted answer wins, and retries of that answer remain accepted after restart. Task detail, list, and event reads also settle overdue approval waits as cancelled with no recorded answer. The store checks the deadline and arbitrates races with replies using the same transaction. Input waits have no approval deadline. Graphs requiring a model, tool, or nested or branching continuation require a different executor.
+Native durable task starts admit one human gate surrounded by deterministic controls, including top-level first-edge branches. TofuDB and writable SQLite atomically create the paused Run and its opening journal, including any branches before the entered human effect and the `dg.*` request. The task detail and event routes can read that pause after restart. The approval and input routes verify the original owner, gate identity, unique entered human effect, and source cursor before atomically committing the decision receipt, `human_resolved`, and the terminal outcome for the same Run. A successful approval or input includes the selected branches after the gate in that transaction. The authority verifies both branch sequences against the saved graph. The first accepted answer wins, and retries of that answer remain accepted after restart. Task detail, list, and event reads also settle overdue approval waits as cancelled with no recorded answer. The store checks the deadline and arbitrates races with replies using the same transaction. Input waits have no approval deadline. Graphs requiring a model, tool, nested flow, parallel execution, or multi-exit classifier require a different executor.
 
 Older runtimes wrote the expiry event separately from the aborted state. When an overdue approval still has exactly that matching event at the end of its pause journal, reads preserve the event and the Run's existing final text while atomically recording the missing receipt and terminal state.
 

@@ -5,13 +5,13 @@ use crate::{
     access::{default_connect_timeout_s, SshAccess},
     capability::{WORKSPACE_READ, WORKSPACE_SEARCH, WORKSPACE_WRITE},
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
-    migration::{TreeVersion, WorkspaceMove},
+    migration::{selection::WorkspaceMoveReview, TreeVersion, WorkspaceMove},
     model_cutover::ModelCutover,
     network::{
         http_service::{self, HttpService},
-        tcp_service::{self, TcpService},
         public_page::{PublicWebScope, PublicWebShare},
         service_exports::{BridgeKind, DataPolicy, NetworkServiceExport},
+        tcp_service::{self, TcpService},
     },
     oci_service::{OciService, OciServiceSpec},
     path::RootPath,
@@ -22,6 +22,18 @@ use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+
+mod draft;
+mod named_service;
+mod named_service_move;
+mod paired_workspace;
+
+pub use draft::DraftRequest;
+pub use named_service::{named_service_offers, named_service_protocols, NamedServiceRequest};
+pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};
+pub use paired_workspace::{select_paired_node, PairedWorkspaceRequest, PairedWorkspaceReview};
+
+const REGISTERED_WORKSPACE_ALIAS: &str = "files";
 
 pub const NAMESPACE: &str = "resource_fabric.change.v1";
 
@@ -81,6 +93,7 @@ pub enum ChangeIntent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         health_endpoint: Option<String>,
     },
+    MoveNamedService { plan: NamedServiceMove },
     RollbackService {
         change_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -93,6 +106,8 @@ pub enum ChangeIntent {
         endpoint: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         paired_nodes: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow_delegated_providers: bool,
     },
     RevokePublicPage {
         endpoint: String,
@@ -101,6 +116,8 @@ pub enum ChangeIntent {
         endpoint: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         paired_nodes: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow_delegated_providers: bool,
     },
     RevokePublicSite {
         endpoint: String,
@@ -154,6 +171,12 @@ pub struct ChangeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     pub intent: ChangeIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_move_review: Option<WorkspaceMoveReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_workspace_review: Option<PairedWorkspaceReview>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub named_service_request: Option<NamedServiceRequest>,
     pub settlement: Settlement,
 }
 
@@ -402,7 +425,7 @@ impl ChangeIntent {
             Self::MoveModelEndpoint { .. } | Self::RollbackModelEndpoint { .. } => {
                 Err("A model endpoint cutover uses the model routing authority.".into())
             }
-            Self::MoveService { .. } | Self::RollbackService { .. } => {
+            Self::MoveService { .. } | Self::MoveNamedService { .. } | Self::RollbackService { .. } => {
                 Err("A service cutover uses the readiness and config authority.".into())
             }
             Self::RegisterSsh {
@@ -493,13 +516,21 @@ impl ChangeIntent {
     /// The eventual commit is reconstructed from the preview's original revision.
     /// The browser displays the returned intent so approval can cover the exact request.
     pub fn preview(&self) -> Result<Value, String> {
+        if let Self::MoveNamedService { plan } = self {
+            return Ok(plan.preview());
+        }
         // Only represent the default trust file here. The Home resolves its
         // actual path when preparing the authorized commit.
         if let Self::PrepareColab { requirements } = self {
             requirements.validate()?;
             return Ok(json!({"intent": self}));
         }
-        if let Self::ShareTcpService { service_id, endpoint, .. } = self {
+        if let Self::ShareTcpService {
+            service_id,
+            endpoint,
+            ..
+        } = self
+        {
             let service = parse_tcp_service(service_id, endpoint)?;
             let mut intent = json!(self);
             intent["endpoint"] = json!(service.endpoint());
@@ -509,7 +540,12 @@ impl ChangeIntent {
             validate_named_service_id(service_id)?;
             return Ok(json!({"intent": self, "address": http_service::address(service_id)}));
         }
-        if let Self::ShareHttpService { service_id, endpoint, .. } = self {
+        if let Self::ShareHttpService {
+            service_id,
+            endpoint,
+            ..
+        } = self
+        {
             let service = parse_http_service(service_id, endpoint)?;
             let mut intent = json!(self);
             intent["endpoint"] = json!(service.endpoint());
@@ -603,6 +639,12 @@ impl ChangeIntent {
                 verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
                 let registration =
                     WorkspaceRegistration::new(name, workspace_root, native.as_ref())?;
+                let address = format!(
+                    "{}{}/{}/",
+                    crate::workspace::WORKSPACE_URI_PREFIX,
+                    registration.workspace,
+                    REGISTERED_WORKSPACE_ALIAS,
+                );
                 let intent = Self::RegisterWorkspace {
                     name: registration.name,
                     workspace_root: registration.root,
@@ -613,6 +655,7 @@ impl ChangeIntent {
                 return Ok(json!({
                     "resource_id": registration.resource,
                     "workspace_id": registration.workspace,
+                    "address": address,
                     "intent": intent,
                 }));
             }
@@ -647,6 +690,7 @@ impl ChangeIntent {
             | Self::MoveWorkspace { .. }
             | Self::RollbackWorkspace { .. }
             | Self::MoveService { .. }
+            | Self::MoveNamedService { .. }
             | Self::RollbackService { .. }
             | Self::MoveModelEndpoint { .. }
             | Self::RollbackModelEndpoint { .. }
@@ -681,8 +725,11 @@ impl ChangeIntent {
         } = self
         {
             verify_workspace_exec(*workspace_exec, *workspace_write, native.as_ref())?;
-            return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?
-                .apply(config, *workspace_write, *workspace_exec);
+            return WorkspaceRegistration::new(name, workspace_root, native.as_ref())?.apply(
+                config,
+                *workspace_write,
+                *workspace_exec,
+            );
         }
         if let Self::RevokeTcpService { service_id } = self {
             validate_named_service_id(service_id)?;
@@ -702,6 +749,7 @@ impl ChangeIntent {
                 crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
             exports.retain(|export| !share.matches_export(export));
             config.insert("network_exports".into(), json!(exports));
+            remove_delegated_public_web(&mut config, &share)?;
             return Ok(config);
         }
         let registration = self.registration(default_known_hosts)?;
@@ -760,10 +808,47 @@ impl ChangeIntent {
         }
     }
 
+    /// Ordinary chat prepares an exact URL review for the current and later
+    /// delegating providers. Existing drafts keep their saved provider scope.
+    pub fn follow_public_web_delegation(&mut self) {
+        match self {
+            Self::SharePublicPage {
+                follow_delegated_providers,
+                ..
+            }
+            | Self::SharePublicSite {
+                follow_delegated_providers,
+                ..
+            } => {
+                *follow_delegated_providers = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn follows_public_web_delegation(&self) -> bool {
+        matches!(
+            self,
+            Self::SharePublicPage {
+                follow_delegated_providers: true,
+                ..
+            } | Self::SharePublicSite {
+                follow_delegated_providers: true,
+                ..
+            }
+        )
+    }
+
     pub fn shares_with_paired_nodes(&self) -> bool {
-        matches!(self,
-            Self::SharePublicPage { paired_nodes: true, .. }
-            | Self::SharePublicSite { paired_nodes: true, .. }
+        matches!(
+            self,
+            Self::SharePublicPage {
+                paired_nodes: true,
+                ..
+            } | Self::SharePublicSite {
+                paired_nodes: true,
+                ..
+            }
         )
     }
 
@@ -806,8 +891,10 @@ fn without_tcp_service(
     config: &Map<String, Value>,
     id: &ServiceId,
 ) -> Result<Vec<NetworkServiceExport>, String> {
-    let mut exports = crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")?;
-    exports.retain(|export| TcpService::from_export(export).is_none_or(|service| service.id() != id));
+    let mut exports =
+        crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")?;
+    exports
+        .retain(|export| TcpService::from_export(export).is_none_or(|service| service.id() != id));
     Ok(exports)
 }
 
@@ -832,10 +919,22 @@ pub fn share_tcp_service(
         },
     };
     if audience.includes_paired_nodes() {
-        add_service_exports(&mut exports, home, providers.iter().cloned(), true, scope("page-share"));
+        add_service_exports(
+            &mut exports,
+            home,
+            providers.iter().cloned(),
+            true,
+            scope("page-share"),
+        );
     }
     if audience.includes_home_commands() {
-        add_service_exports(&mut exports, home, providers, false, scope("tcp-home-share"));
+        add_service_exports(
+            &mut exports,
+            home,
+            providers,
+            false,
+            scope("tcp-home-share"),
+        );
     }
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
@@ -845,8 +944,10 @@ fn without_http_service(
     config: &Map<String, Value>,
     id: &ServiceId,
 ) -> Result<Vec<NetworkServiceExport>, String> {
-    let mut exports = crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")?;
-    exports.retain(|export| HttpService::from_export(export).is_none_or(|service| service.id() != id));
+    let mut exports =
+        crate::registered::config_list::<NetworkServiceExport>(config, "network_exports")?;
+    exports
+        .retain(|export| HttpService::from_export(export).is_none_or(|service| service.id() != id));
     Ok(exports)
 }
 
@@ -858,37 +959,160 @@ pub fn share_http_service(
     paired_nodes: bool,
 ) -> Result<Map<String, Value>, String> {
     let mut exports = without_http_service(&config, service.id())?;
-    add_service_exports(&mut exports, home, providers, paired_nodes, ExportScope {
-        id_prefix: "page-share",
-        target: service.target(),
-        service_scope: http_service::FEATURE,
-        protocol: service.protocol(),
-        data: DataPolicy { max_classification: crate::network::DataClassification::Internal, ..Default::default() },
-    });
+    add_service_exports(
+        &mut exports,
+        home,
+        providers,
+        paired_nodes,
+        ExportScope {
+            id_prefix: "page-share",
+            target: service.target(),
+            service_scope: http_service::FEATURE,
+            protocol: service.protocol(),
+            data: DataPolicy {
+                max_classification: crate::network::DataClassification::Internal,
+                ..Default::default()
+            },
+        },
+    );
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
 }
 
 /// Apply the reviewed web grant to the paired nodes checked by the Home.
 pub fn share_public_web(
-    mut config: Map<String, Value>,
+    config: Map<String, Value>,
     share: &PublicWebShare,
     home: &NodeId,
     providers: impl IntoIterator<Item = NodeId>,
     paired_nodes: bool,
 ) -> Result<Map<String, Value>, String> {
-    let mut exports = crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
+    share_public_web_with_delegation(config, share, home, providers, [], paired_nodes)
+}
+
+pub fn share_public_web_with_delegation(
+    mut config: Map<String, Value>,
+    share: &PublicWebShare,
+    home: &NodeId,
+    providers: impl IntoIterator<Item = NodeId>,
+    delegated_providers: impl IntoIterator<Item = NodeId>,
+    paired_nodes: bool,
+) -> Result<Map<String, Value>, String> {
+    remove_delegated_public_web(&mut config, share)?;
+    let mut exports =
+        crate::registered::config_list::<NetworkServiceExport>(&config, "network_exports")?;
     // Renewal replaces the provider set and audience, including offline nodes.
     exports.retain(|export| !share.matches_export(export));
-    add_service_exports(&mut exports, home, providers, paired_nodes, ExportScope {
-        id_prefix: "page-share",
-        target: share.target(),
-        service_scope: share.scope().service_scope(),
-        protocol: share.page().protocol(),
-        data: DataPolicy::default(),
-    });
+    add_service_exports(
+        &mut exports,
+        home,
+        providers,
+        paired_nodes,
+        ExportScope {
+            id_prefix: "page-share",
+            target: share.target(),
+            service_scope: share.scope().service_scope(),
+            protocol: share.page().protocol(),
+            data: DataPolicy::default(),
+        },
+    );
+    add_service_exports(
+        &mut exports,
+        home,
+        delegated_providers,
+        paired_nodes,
+        ExportScope {
+            id_prefix: "delegated-page-share",
+            target: share.target(),
+            service_scope: share.scope().delegated_service_scope(),
+            protocol: share.page().protocol(),
+            data: DataPolicy::default(),
+        },
+    );
     config.insert("network_exports".into(), json!(exports));
     Ok(config)
+}
+
+pub const DELEGATED_PUBLIC_WEB_FIELD: &str = "delegated_public_web";
+
+/// Persist one exact approved scope independently of its serving nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatedPublicWebGrant {
+    pub target: String,
+    pub paired_nodes: bool,
+}
+
+pub fn delegated_public_web(
+    config: &Map<String, Value>,
+) -> Result<Vec<DelegatedPublicWebGrant>, String> {
+    let grants: Vec<DelegatedPublicWebGrant> =
+        crate::registered::config_list(config, DELEGATED_PUBLIC_WEB_FIELD)?;
+    let mut targets = std::collections::BTreeSet::new();
+    for grant in &grants {
+        if PublicWebShare::from_target(&grant.target).is_none() || !targets.insert(&grant.target) {
+            return Err("Invalid or duplicate delegated public web scope.".into());
+        }
+    }
+    Ok(grants)
+}
+
+fn remove_delegated_public_web(
+    config: &mut Map<String, Value>,
+    share: &PublicWebShare,
+) -> Result<(), String> {
+    let mut grants = delegated_public_web(config)?;
+    grants.retain(|grant| grant.target != share.target());
+    if grants.is_empty() {
+        config.remove(DELEGATED_PUBLIC_WEB_FIELD);
+    } else {
+        config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(grants));
+    }
+    Ok(())
+}
+
+pub fn share_public_web_following_delegation(
+    config: Map<String, Value>,
+    share: &PublicWebShare,
+    home: &NodeId,
+    providers: impl IntoIterator<Item = NodeId>,
+    paired_nodes: bool,
+) -> Result<Map<String, Value>, String> {
+    let mut config = share_public_web(config, share, home, providers, paired_nodes)?;
+    let mut grants = delegated_public_web(&config)?;
+    grants.push(DelegatedPublicWebGrant {
+        target: share.target().into(),
+        paired_nodes,
+    });
+    config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(grants));
+    Ok(config)
+}
+
+impl DelegatedPublicWebGrant {
+    pub fn project_provider(
+        &self,
+        share: &PublicWebShare,
+        home: &NodeId,
+        provider: NodeId,
+        exports: &mut Vec<NetworkServiceExport>,
+    ) {
+        if self.target != share.target() {
+            return;
+        }
+        add_service_exports(
+            exports,
+            home,
+            [provider],
+            self.paired_nodes,
+            ExportScope {
+                id_prefix: "delegated-page-share",
+                target: share.target(),
+                service_scope: share.scope().delegated_service_scope(),
+                protocol: share.page().protocol(),
+                data: DataPolicy::default(),
+            },
+        );
+    }
 }
 
 struct ExportScope<'a> {
@@ -906,7 +1130,10 @@ fn add_service_exports(
     paired_nodes: bool,
     scope: ExportScope<'_>,
 ) {
-    for provider in providers.into_iter().collect::<std::collections::BTreeSet<_>>() {
+    for provider in providers
+        .into_iter()
+        .collect::<std::collections::BTreeSet<_>>()
+    {
         let id = id_for(scope.id_prefix, &format!("{provider}\0{}", scope.target));
         exports.push(NetworkServiceExport {
             id,
@@ -920,7 +1147,11 @@ fn add_service_exports(
             node_exported: true,
             resource_allowed: true,
             // Paired callers still present their own current Home credential.
-            allowed_consumers: if paired_nodes { Default::default() } else { [home.clone()].into() },
+            allowed_consumers: if paired_nodes {
+                Default::default()
+            } else {
+                [home.clone()].into()
+            },
             allowed_task_scopes: Default::default(),
             max_hops: 1,
             data_policy: scope.data.clone(),
@@ -983,13 +1214,16 @@ impl<'a> WorkspaceRegistration<'a> {
         let (node, grant) = if let Some(share) = self.native {
             let mut roots: Vec<crate::registered::NativeRootRegistration> =
                 crate::registered::config_list(&config, "native_roots")?;
-            if execution && roots.iter().any(|existing| {
-                existing.node_id == share.node_id
-                    && existing.root.resource_id.as_ref() == Some(&share.root_id)
-                    && existing.root.path == self.root
-                    && existing.root.filesystem_id.as_deref() == Some(share.filesystem_id.as_str())
-                    && !existing.root.read_only
-            }) {
+            if execution
+                && roots.iter().any(|existing| {
+                    existing.node_id == share.node_id
+                        && existing.root.resource_id.as_ref() == Some(&share.root_id)
+                        && existing.root.path == self.root
+                        && existing.root.filesystem_id.as_deref()
+                            == Some(share.filesystem_id.as_str())
+                        && !existing.root.read_only
+                })
+            {
                 let mut grants: Vec<crate::domain::Grant> =
                     crate::registered::config_list(&config, "grants")?;
                 let write = crate::capability::capability(WORKSPACE_WRITE);
@@ -1006,7 +1240,9 @@ impl<'a> WorkspaceRegistration<'a> {
                     }
                 }
                 if !found {
-                    return Err("Approve workspace write access before adding command execution.".into());
+                    return Err(
+                        "Approve workspace write access before adding command execution.".into(),
+                    );
                 }
                 config.insert("grants".into(), json!(grants));
                 return Ok(config);
@@ -1059,7 +1295,7 @@ impl<'a> WorkspaceRegistration<'a> {
             "id": self.workspace,
             "name": self.name,
             "bindings": [{
-                "alias": "files",
+                "alias": REGISTERED_WORKSPACE_ALIAS,
                 "node_id": node,
                 "resource_id": self.resource,
                 "mode": if write { "read_write" } else { "read_only" },
@@ -1072,9 +1308,15 @@ impl<'a> WorkspaceRegistration<'a> {
     }
 }
 
-fn verify_workspace_exec(execution: bool, write: bool, native: Option<&NativeShare>) -> Result<(), String> {
+fn verify_workspace_exec(
+    execution: bool,
+    write: bool,
+    native: Option<&NativeShare>,
+) -> Result<(), String> {
     if execution && (!write || native.is_none()) {
-        return Err("Workspace execution requires a paired node and an explicitly writable root.".into());
+        return Err(
+            "Workspace execution requires a paired node and an explicitly writable root.".into(),
+        );
     }
     Ok(())
 }
@@ -1127,6 +1369,12 @@ impl ChangeRecord {
             "revision": revision, "conversation_id": self.conversation_id,
             "preview": self.intent.preview()?, "can_confirm": can_confirm,
         });
+        if let Some(review) = &self.paired_workspace_review {
+            response["preview"]["node_name"] = json!(review.node_name);
+        }
+        if let Some(review) = &self.workspace_move_review {
+            response["workspace_move_review"] = review.view();
+        }
         if let Settlement::Colab { allocation } = &self.settlement {
             response["colab"] = match allocation {
                 ColabAllocation::Offered { spec, .. } | ColabAllocation::Creating { spec, .. } => {
@@ -1230,16 +1478,70 @@ mod public_web_review_tests {
         let offline = NodeId::parse("offline-node").unwrap();
         let consumer = NodeId::parse("consumer").unwrap();
         let site = PublicWebShare::parse("https://pages.example/", PublicWebScope::Site).unwrap();
-        let page = PublicWebShare::parse("https://pages.example/docs", PublicWebScope::Page).unwrap();
-        let config = share_public_web(Map::new(), &site, &home, [first.clone(), offline.clone()], true).unwrap();
+        let page =
+            PublicWebShare::parse("https://pages.example/docs", PublicWebScope::Page).unwrap();
+        let config = share_public_web(
+            Map::new(),
+            &site,
+            &home,
+            [first.clone(), offline.clone()],
+            true,
+        )
+        .unwrap();
         let config = share_public_web(config, &page, &home, [offline.clone()], false).unwrap();
         let config = share_public_web(config, &site, &home, [first.clone()], false).unwrap();
-        let exports: Vec<NetworkServiceExport> = crate::registered::config_list(&config, "network_exports").unwrap();
-        let sites: Vec<_> = exports.iter().filter(|grant| site.matches_export(grant)).collect();
+        let exports: Vec<NetworkServiceExport> =
+            crate::registered::config_list(&config, "network_exports").unwrap();
+        let sites: Vec<_> = exports
+            .iter()
+            .filter(|grant| site.matches_export(grant))
+            .collect();
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].provider_node_id, first);
         assert!(sites[0].allows_consumer(&home));
         assert!(!sites[0].allows_consumer(&consumer));
-        assert!(exports.iter().any(|grant| page.matches_export(grant) && grant.provider_node_id == offline));
+        assert!(exports
+            .iter()
+            .any(|grant| page.matches_export(grant) && grant.provider_node_id == offline));
+    }
+
+    #[test]
+    fn replace_and_revoke_keep_delegation_bound_to_the_reviewed_scope() {
+        let home = NodeId::parse("home").unwrap();
+        let peer = NodeId::parse("peer").unwrap();
+        let site = PublicWebShare::parse("https://pages.example/", PublicWebScope::Site).unwrap();
+        let page =
+            PublicWebShare::parse("https://pages.example/docs", PublicWebScope::Page).unwrap();
+        let prior: ChangeIntent = serde_json::from_value(json!({
+            "operation":"share_public_site", "endpoint":site.page().target(), "paired_nodes":true,
+        }))
+        .unwrap();
+        assert!(!prior.follows_public_web_delegation());
+
+        let config =
+            share_public_web_following_delegation(Map::new(), &site, &home, [], true).unwrap();
+        let config =
+            share_public_web_following_delegation(config, &page, &home, [], false).unwrap();
+        let config =
+            share_public_web_following_delegation(config, &site, &home, [], false).unwrap();
+        let grants = delegated_public_web(&config).unwrap();
+        assert_eq!(grants.len(), 2);
+        let site_grant = grants
+            .iter()
+            .find(|grant| grant.target == site.target())
+            .unwrap();
+        let mut exports = Vec::new();
+        site_grant.project_provider(&site, &home, peer.clone(), &mut exports);
+        assert_eq!(exports.len(), 1);
+        assert!(exports[0].allows_consumer(&home));
+        assert!(!exports[0].allows_consumer(&peer));
+        let revoke = ChangeIntent::RevokePublicSite {
+            endpoint: site.page().target().into(),
+        };
+        let config = revoke.next_config(config, "").unwrap();
+        assert_eq!(
+            delegated_public_web(&config).unwrap()[0].target,
+            page.target()
+        );
     }
 }

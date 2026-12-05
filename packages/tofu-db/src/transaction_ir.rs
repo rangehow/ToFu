@@ -586,6 +586,10 @@ pub enum TransactionIrStep {
         include_metadata: bool,
         slot: usize,
     },
+    HeadlessTaskReplayPage {
+        request: tofu_contracts::headless_client_sqlite::ReplayPage,
+        slot: usize,
+    },
     TaskResultSummaryList {
         requested_user_id: Option<u64>,
         status: Option<String>,
@@ -1229,6 +1233,12 @@ pub enum TransactionIrStep {
     ProjectModelSettlement {
         project: String,
         settlement: tofu_contracts::project_model_settlement::ModelSettlement,
+        committed_at_ms: u64,
+        slot: usize,
+    },
+    ProjectFileGrantEffect {
+        project: String,
+        effect: tofu_contracts::project_file_grant::FileGrantEffect,
         committed_at_ms: u64,
         slot: usize,
     },
@@ -2236,6 +2246,12 @@ impl TransactionIr {
                         return Err(invalid_input("invalid task result identity step"));
                     }
                 }
+                TransactionIrStep::HeadlessTaskReplayPage { request, slot } => {
+                    validate_worker_job_slot(&mut initialized_slots, *slot)?;
+                    if !request.valid_for(self.owner_user_id) {
+                        return Err(invalid_input("invalid headless task replay page step"));
+                    }
+                }
                 TransactionIrStep::TaskResultAbort {
                     task_id,
                     requested_user_id,
@@ -2532,6 +2548,20 @@ impl TransactionIr {
                     }
                     *initialized = true;
                     let bytes = serde_json::to_vec(settlement).map_err(io::Error::other)?;
+                    literal_bytes = literal_bytes.checked_add(project.len())
+                        .and_then(|count| count.checked_add(bytes.len()))
+                        .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
+                }
+                TransactionIrStep::ProjectFileGrantEffect { project, effect, committed_at_ms, slot } => {
+                    let initialized = initialized_slots.get_or_insert(*slot);
+                    if *initialized || project.trim().is_empty() || project.contains('\0')
+                        || project.chars().count() > crate::generated_project_dispatch_storage::PROJECT_PATH_CHARACTERS
+                        || !effect.valid() || *committed_at_ms == 0
+                    {
+                        return Err(invalid_input("Invalid project file effect step"));
+                    }
+                    *initialized = true;
+                    let bytes = serde_json::to_vec(effect).map_err(io::Error::other)?;
                     literal_bytes = literal_bytes.checked_add(project.len())
                         .and_then(|count| count.checked_add(bytes.len()))
                         .ok_or_else(|| invalid_input("Transaction IR literal byte count overflow"))?;
@@ -6090,6 +6120,7 @@ impl TransactionIr {
                             | TransactionIrStep::VersionedDocumentPut { .. }
                             | TransactionIrStep::ProjectDispatchCutover { .. }
                             | TransactionIrStep::ProjectModelSettlement { .. }
+                            | TransactionIrStep::ProjectFileGrantEffect { .. }
                             | TransactionIrStep::VersionedDocumentDelete { .. }
                             | TransactionIrStep::RecentProjectTouch { .. }
                             | TransactionIrStep::RecentProjectTouchMany { .. }
@@ -6660,6 +6691,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TurnAttemptBind { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
                 | TransactionIrStep::ProjectModelSettlement { .. }
+                | TransactionIrStep::ProjectFileGrantEffect { .. }
                 | TransactionIrStep::TurnEventsList { .. }
                 | TransactionIrStep::TurnEventsPrune { .. }
                 | TransactionIrStep::TurnSyncSnapshot { .. }
@@ -6704,6 +6736,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TaskResultCheckpoint { .. }
                 | TransactionIrStep::TaskResultRecordGet { .. }
                 | TransactionIrStep::TaskResultReplayGet { .. }
+                | TransactionIrStep::HeadlessTaskReplayPage { .. }
                 | TransactionIrStep::TaskResultAbort { .. }
                 | TransactionIrStep::TaskResultAbortRequested { .. }
                 | TransactionIrStep::TaskResultRecoverRunning { .. }
@@ -7187,6 +7220,8 @@ fn prepare_transaction_ir_mode(
                     serde_json::to_vec(&serde_json::json!({
                         "version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION,
                         "projectConsultationDispatch": 1,
+                        "projectFileGrantDispatch": 1,
+                        "projectFileGrantDependencies": 1,
                         "projectConsultationTextDependencies": 1,
                         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): 1,
                         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): 1,
@@ -8928,6 +8963,11 @@ fn prepare_transaction_ir_mode(
                     database, &mut transaction, project, settlement, *committed_at_ms,
                 )?));
             }
+            TransactionIrStep::ProjectFileGrantEffect { project, effect, committed_at_ms, slot } => {
+                slots[*slot] = Some(Some(crate::turn::project_birth::apply_file_grant_effect(
+                    database, &mut transaction, project, effect, *committed_at_ms,
+                )?));
+            }
             TransactionIrStep::VersionedDocumentGet {
                 key,
                 namespace,
@@ -9031,6 +9071,9 @@ fn prepare_transaction_ir_mode(
                     *include_terminal_payload,
                     *include_metadata,
                 )?);
+            }
+            TransactionIrStep::HeadlessTaskReplayPage { request, slot } => {
+                slots[*slot] = Some(crate::task_result::headless_replay_page(database, &mut transaction, request)?);
             }
             TransactionIrStep::TaskResultSummaryList {
                 requested_user_id,

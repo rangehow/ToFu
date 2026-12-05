@@ -14,6 +14,7 @@ use crate::payload::{char_len, Payload};
 use crate::session::{Row, Session, SqlValue};
 
 mod assignment;
+mod file_completion;
 
 pub fn register(registry: &mut Registry) {
     add(registry, "integration.workspace.register", OperationSpec::command(true, register_workspace));
@@ -501,7 +502,13 @@ fn get_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = integer(payload, "user_id", 1)?;
     let project_root = text(payload, "project_root", 4096, true)?;
     let task_id = text(payload, "task_id", 512, true)?;
-    match workspace_row(session, user_id, &project_root, &task_id)? {
+    owned_workspace(session, user_id, &project_root, &task_id)
+}
+
+pub(in crate::ops) fn owned_workspace(
+    session: &Session<'_>, owner: i64, project: &str, task: &str,
+) -> OpResult<Value> {
+    match workspace_row(session, owner, project, task)? {
         Some(row) => row_document(&row),
         None => Ok(Value::Null),
     }
@@ -534,6 +541,11 @@ fn save_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> 
     }
     if !matches!(state.as_str(), "running" | "checkpointed" | "quarantined" | "failed") {
         return Err(conflict(format!("Workspace state {state} cannot be checkpointed")));
+    }
+    if let Some(origin) = file_completion::origin(
+        session, payload, user_id, &task_id, &row, &checkpoint_sha, now,
+    )? {
+        upsert_meta(session, user_id, &project_root, &task_id, &origin.to_string(), now)?;
     }
     if !base_sha.is_empty() {
         session.execute(
@@ -573,6 +585,9 @@ fn submit_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
+    if origin_document(row.get("origin_json"))["_projectDispatchAdmission"].is_object() {
+        return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
+    }
     if delivery_denied(&origin_document(row.get("origin_json"))) {
         return Err(conflict("Task delivery has been revoked"));
     }
@@ -616,6 +631,9 @@ fn retry_checkpoint(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
     session.lock_key("integration.workspace", &format!("{user_id}|{project_root}|{task_id}"));
     let row = required_workspace(session, user_id, &project_root, &task_id)?;
     require_unpinned_workspace(&row)?;
+    if origin_document(row.get("origin_json"))["_projectDispatchAdmission"].is_object() {
+        return Err(conflict("A project assignment checkpoint requires its reviewed publication"));
+    }
     if delivery_denied(&origin_document(row.get("origin_json"))) {
         return Err(conflict("Task delivery has been revoked"));
     }

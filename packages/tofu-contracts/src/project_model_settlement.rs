@@ -75,7 +75,8 @@ impl ModelSettlement {
             && admission["owner"] == owner
             && admission["projectPath"] == project
             && admission["recipientId"] == self.conversation_id
-            && config["_projectConsultationV1"].is_string()
+            && (config["_projectConsultationV1"].is_string()
+                || config[crate::project_file_grant::MARKER].is_string())
     }
 
     pub fn settle(

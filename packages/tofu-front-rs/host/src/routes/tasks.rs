@@ -4,8 +4,7 @@
 //! (mirrors `routes/api_v1/tasks.py` + `lib/tasks_pkg/{durable_chat_replay,
 //! request_inspector,turn_trace,event_log}.py` + `lib/task_replay/task_replay.py`):
 //! - `GET` / `HEAD` `/api/v4/tasks/by-conv/{conv_id}`
-//! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}` (empty/settled fast-path;
-//!   active workers or populated task rows fall through to Python)
+//! - `GET` / `HEAD` `/api/v4/tasks/conv-wire/{conv_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/events`
 //! - `GET` / `HEAD` `/api/v4/tasks/{task_id}/trace`
@@ -20,10 +19,11 @@
 //! Intentionally kept proxied to Python:
 //! - `GET /api/v4/tasks` (aggregates 15+ in-process `TaskRuntime` registries)
 //! - `GET /api/v4/tasks/{id}/stream` (live SSE replay over `TaskRuntime`)
-//! - `GET /api/v4/tasks/conv-wire/{conv_id}`, `/proof`
+//! - `GET /api/v4/tasks/{task_id}/proof`
 //! - `POST /api/v4/tasks/start`, `POST /api/v4/tasks/{id}/{abort,tool_result}`,
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
+mod conversation_wire;
 mod current_attempt;
 mod native_trace;
 mod round_receipt;
@@ -838,17 +838,6 @@ fn parse_error_envelope(val: Option<&Value>) -> Result<Option<Value>, ()> {
 
 const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
 
-async fn has_active_worker_for_conv(routes: &NativeRoutes, owner: i64, conv_id: &str) -> bool {
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
-    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
-        return false;
-    };
-    rows.iter()
-        .any(|row| row.get("conversationId").and_then(Value::as_str) == Some(conv_id))
-}
-
 async fn has_active_worker_for_task(routes: &NativeRoutes, owner: i64, task_id: &str) -> bool {
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner));
@@ -896,19 +885,23 @@ async fn read_event_bounds(
     let mut payload = Map::new();
     payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     let raw = routes.query("event.bounds", payload).await?;
+    Ok(event_bounds(&raw))
+}
+
+fn event_bounds(raw: &Value) -> (i64, i64, i64) {
     let obj = raw.as_object();
     let retained_count = obj
         .map(|m| nonneg_i64(m.get("retained_count")))
         .unwrap_or(0);
     if retained_count == 0 {
-        return Ok((0, 0, 0));
+        return (0, 0, 0);
     }
     let base_cursor = obj.map(|m| nonneg_i64(m.get("base_cursor"))).unwrap_or(0);
     let next_cursor = obj
         .map(|m| nonneg_i64(m.get("next_cursor")))
         .unwrap_or(0)
         .max(base_cursor + 1);
-    Ok((retained_count, base_cursor, next_cursor))
+    (retained_count, base_cursor, next_cursor)
 }
 
 #[derive(Clone)]
@@ -1185,65 +1178,9 @@ async fn handle_conv_wire(
         }
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     }
-    if has_active_worker_for_conv(routes, owner, conv_id).await {
-        return None;
-    }
-
-    let mut trace_payload = Map::new();
-    trace_payload.insert(
-        "conversation_id".to_owned(),
-        Value::String(conv_id.to_owned()),
-    );
-    trace_payload.insert("user_id".to_owned(), Value::from(owner));
-    trace_payload.insert("limit".to_owned(), Value::from(50));
-    let Ok(trace_res) = routes.query("turn.timing_trace.list", trace_payload).await else {
-        return None;
-    };
-    let trace_records = trace_res
-        .get("records")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    if trace_records > 0 {
-        return None;
-    }
-
-    let mut summary_payload = Map::new();
-    summary_payload.insert("conv_id".to_owned(), Value::String(conv_id.to_owned()));
-    summary_payload.insert("limit".to_owned(), Value::from(200));
-    summary_payload.insert("user_id".to_owned(), Value::from(owner));
-    summary_payload.insert("scan_limit".to_owned(), Value::from(10_000));
-    summary_payload.insert(
-        "order_by".to_owned(),
-        Value::String("created_at_desc".to_owned()),
-    );
-    let Ok(summary_res) = routes
-        .query("task_results.summary_list", summary_payload)
-        .await
-    else {
-        return None;
-    };
-    let legacy_records = summary_res
-        .get("records")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    if legacy_records > 0 {
-        return None;
-    }
-
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &json!({
-            "convId": conv_id,
-            "messages": [],
-            "sections": [],
-            "turns": [],
-            "coverage": "full",
-        }),
-        request_id,
-    ))
+    let page = read_conversation_task_page(routes, owner, conv_id, 100, None).await;
+    let wire = conversation_wire::project(routes, owner, conv_id, &page).await;
+    Some(v4_conditional_read_response(method, headers, &wire, request_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1307,6 +1244,17 @@ async fn handle_by_conv(
         },
     };
 
+    let page = read_conversation_task_page(routes, owner, conv_id, limit, before).await;
+    Some(v4_conditional_read_response(method, headers, &page, request_id))
+}
+
+async fn read_conversation_task_page(
+    routes: &NativeRoutes,
+    owner: i64,
+    conv_id: &str,
+    limit: i64,
+    before: Option<i64>,
+) -> Value {
     let mut rows: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut persisted_ids: HashSet<String> = HashSet::new();
     let mut read_error = false;
@@ -1408,7 +1356,7 @@ async fn handle_by_conv(
                 .and_then(|o| o.get("records"))
                 .and_then(Value::as_array)
             {
-                legacy_has_more = (records.len() as i64) >= fetch_limit;
+                legacy_has_more = val["capped"] == true || (records.len() as i64) >= fetch_limit;
                 for row in records {
                     let Some(row_obj) = row.as_object() else {
                         continue;
@@ -1467,7 +1415,10 @@ async fn handle_by_conv(
         .collect();
 
     if !parent_ids.is_empty() {
-        let mut ev_payload = Map::new();
+        let mut ev_payload = Map::from_iter([
+            ("conversation_id".to_owned(), json!(conv_id)),
+            ("user_id".to_owned(), json!(owner)),
+        ]);
         ev_payload.insert(
             "task_ids".to_owned(),
             Value::Array(parent_ids.iter().cloned().map(Value::String).collect()),
@@ -1606,12 +1557,7 @@ async fn handle_by_conv(
         out.insert("readError".to_owned(), Value::Bool(true));
     }
 
-    Some(v4_conditional_read_response(
-        method,
-        headers,
-        &Value::Object(out),
-        request_id,
-    ))
+    Value::Object(out)
 }
 
 // ── 2. GET /api/v4/tasks/{task_id} ───────────────────────────────────
@@ -1932,6 +1878,19 @@ async fn handle_task_events(
         }
     }
 
+    if tofu_contracts::headless_client_sqlite::is_task_id(task_id)
+        && (routes.route_store().bound_sqlite_owner().is_some()
+            || routes.route_store().bound_tofudb_tenant().is_some())
+    {
+        return match read_headless_event_snapshot(routes, task_id, owner, requested_cursor).await {
+            Ok(Some(snapshot)) => read_task_event_page(
+                routes, method, path, headers, request_id, requested_cursor, snapshot,
+            ).await,
+            Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
+            Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+    }
+
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
         return None;
     }
@@ -1996,6 +1955,39 @@ async fn handle_task_events(
 enum TaskEventSnapshot {
     Native(DurableSnapshot),
     Legacy(DurableSnapshot),
+    Headless {
+        snapshot: DurableSnapshot,
+        rows: Vec<(i64, Value)>,
+        record_version: u64,
+    },
+}
+
+async fn read_headless_event_snapshot(
+    routes: &NativeRoutes,
+    task_id: &str,
+    owner: i64,
+    cursor: i64,
+) -> Result<Option<TaskEventSnapshot>, RouteStorageError> {
+    let raw = routes.query(tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION, json!({
+        "key":task_id,"user_id":owner,"cursor":cursor,"limit":DURABLE_CHAT_REPLAY_FETCH_LIMIT,
+    }).as_object().unwrap().clone()).await?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let invalid = || RouteStorageError::new(
+        "database_protocol_error", "Invalid headless task replay page.", false, None, None,
+    );
+    let record = raw["record"].as_object().ok_or_else(invalid)?;
+    let record_version = raw["record"]["version"].as_u64().ok_or_else(invalid)?;
+    let bounds = raw.get("bounds").filter(|bounds| bounds.is_object()).ok_or_else(invalid)?;
+    let snapshot = DurableSnapshot::from_record(task_id, owner, record,
+        nonneg_i64(record.get("updated_at_ms")), event_bounds(bounds)).map_err(|_| invalid())?;
+    let rows = raw["events"].as_array().ok_or_else(invalid)?.iter().map(|row| {
+        let sequence = row["sequence"].as_i64().ok_or_else(invalid)?;
+        let event = row.get("event").filter(|event| event.is_object()).ok_or_else(invalid)?;
+        Ok((sequence, event.clone()))
+    }).collect::<Result<Vec<_>, RouteStorageError>>()?;
+    Ok(Some(TaskEventSnapshot::Headless { snapshot, rows, record_version }))
 }
 
 async fn read_task_event_page(
@@ -2007,15 +1999,20 @@ async fn read_task_event_page(
     requested_cursor: i64,
     snapshot: TaskEventSnapshot,
 ) -> Option<Response<BoxBody>> {
-    let (snapshot, needs_terminal_payload) = match snapshot {
-        TaskEventSnapshot::Native(snapshot) => (snapshot, false),
-        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true),
+    let (snapshot, needs_terminal_payload, snapshot_rows, record_version) = match snapshot {
+        TaskEventSnapshot::Native(snapshot) => (snapshot, false, None, None),
+        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true, None, None),
+        TaskEventSnapshot::Headless { snapshot, rows, record_version } => {
+            (snapshot, true, Some(rows), Some(record_version))
+        }
     };
     let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
     let boundary = snapshot.next_cursor;
     let effective = requested_cursor.min(boundary).max(base_cursor);
-    let rows = if effective < boundary {
+    let rows = if let Some(rows) = snapshot_rows {
+        rows
+    } else if effective < boundary {
         match read_durable_events(
             routes,
             task_id,
@@ -2139,6 +2136,14 @@ async fn read_task_event_page(
                     ));
                 }
             };
+        if record_version.is_some_and(|version| {
+            full_owned.0.get("version").and_then(Value::as_u64) != Some(version)
+        }) {
+            return Some(super::v4_problem_with_code(
+                method, StatusCode::CONFLICT, "task_replay_changed",
+                "The terminal task changed during replay.", path, request_id,
+            ));
+        }
         let Ok(full_snap) =
             DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
         else {

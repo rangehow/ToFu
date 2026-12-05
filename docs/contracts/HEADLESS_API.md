@@ -898,6 +898,13 @@ terminal completion.
 SDK streaming uses that handle and reconnects to the existing task stream; it
 does not resubmit the agent request after a transport loss.
 
+With an authenticated wallet and enabled billing, standalone asynchronous
+text requests with a structured selection and empty or absent `tools` use the
+same native session, storage scope and exact-price model admission as
+client-tool requests. An `Idempotency-Key` reopens the original task, and its
+terminal event remains readable after restart. The wallet confirms the model
+round's settlement before the task reports success.
+
 Requests with a top-level catalog of explicit `custom__` client tools require
 streaming or asynchronous admission. Streaming returns `X-Tofu-Task-Id` and
 the task's canonical SSE events. Asynchronous admission returns the task
@@ -907,9 +914,28 @@ location and the same events via its `/stream` endpoint. Send the
 The session resumes the provider using the result and writes the terminal
 record and event together. Structured model and provider-offering selections
 use the owner's model-routing authority. A plain model ID or an omitted model
-uses the existing direct route selector. The client-tool path currently
-requires routing without context or price constraints. A pending client
-interaction requires its live execution process.
+uses the existing direct route selector on TofuDB when wallet billing is
+inactive. Wallet-backed client tools require a standalone request with no
+tenant or conversation label. SQLite also requires its owner-scoped sidecar
+capability for client tools. TofuDB binds wallet-backed tasks to the selected
+storage tenant.
+With an authenticated wallet and enabled billing, both authorities accept a
+structured selection for paid OpenAI Chat Completions or Anthropic Messages
+from a local identity on a loopback provider. All four USD rates must be
+explicit. TofuDB also
+accepts authorized explicit-zero deployments in this scope. SQLite keeps its
+loopback requirement for zero-price deployments.
+The session keeps the selected deployment and revalidates its exact price
+before authorizing each physical request. Each verified round settles before
+the next client-tool handoff or successful terminal event. If actual usage
+cannot be established, the task reports `billing_pending_usage` and the
+wallet retains that round’s hold. Reusing the same `Idempotency-Key` with the
+same request returns the existing task and sets `Idempotency-Replay: true`.
+A changed request with the same key returns 409. Terminal results and ordered events
+remain available after restart. Each replay page for a scoped standalone Headless
+task reads the task status, event bounds and events in one storage snapshot.
+Any full terminal payload is read from the task version recorded in that snapshot.
+Pending client interactions require their live execution process on both authorities.
 
 | `trajectory` value | `trajectory` field shape                     |
 |--------------------|----------------------------------------------|
@@ -1513,11 +1539,10 @@ graph short- and long-term trends from the same scraper.
 
 ### Direct request settlement
 
-Direct relays with a positive paid hold use `request_settlement.py` after the
-same preflight reservation. Problem: absent usage previously normalized to zero,
-and a cold sweeper could refund dispatched work with no Task record. Decision:
-the shared wallet barrier acknowledges `request_admission` before provider entry;
-the single-call Rust port returns a grant to only the acknowledged contender.
+Missing usage previously normalized to zero, and a cold sweep could refund
+a dispatched request with no task record. The Rust wallet authority now
+acknowledges `request_admission` before the provider send and grants the
+single exchange only to the acknowledged contender.
 It binds the requested model and provider before any send and refuses a second
 execution path on the same hold. A receipt replay within that contender's
 invocation is safe; another invocation, including after restart, cannot obtain
@@ -1527,6 +1552,18 @@ the existing transport budget port observes every physical attempt, including
 retries and abandoned unsent plans. Pricing uses its sealed logical model and
 provider identity. Complete counters, valid cache fields and a verified provider
 outcome are required; default estimated prices cannot fund an invoice.
+For native paid OpenAI Chat streams, the raw usage object must accompany an
+explicit matching finish reason and the provider's `[DONE]` marker. Conflicting
+usage, a provider error, or data after that marker leave usage unresolved.
+Resident stream reports expose the same evidence for a single physical call.
+Paid Anthropic Messages rounds require a `message_start` for the selected
+wire model with explicit input usage, cumulative output usage in a terminal
+`message_delta`, and an explicit `message_stop`. The wallet prices Anthropic's
+uncached input, cache hits and cache writes separately. A paid cache component
+requires its corresponding counter. Decreasing counters, malformed data and
+additional provider data after `message_stop` leave usage unresolved.
+Paid SQLite and TofuDB client-tool Agent sessions use an independent wallet receipt for
+each model round, tied to the same durable task identity.
 Price conversion, component sums, margin and reserve estimates reject invalid
 values or charges outside the signed microcredit range before writing a hold
 or invoice.

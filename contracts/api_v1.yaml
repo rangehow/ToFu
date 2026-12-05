@@ -2220,9 +2220,16 @@ paths:
       operationId: browser_browser_download_get
       tags:
       - legacy
-      summary: browser.browser_download
-      description: ''
-      parameters: []
+      summary: Download the paired browser extension
+      description: Packages the extension with a fresh bridge credential owned by the authenticated
+        caller. The pairing address must use the request host and may include a proxy prefix.
+      parameters:
+      - name: base
+        in: query
+        required: false
+        schema:
+          type: string
+          format: uri
       responses:
         '200':
           description: OK
@@ -2274,6 +2281,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '503':
+          description: The extension package or bridge credential is temporarily unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
       security:
       - bearerAuth: []
       x-tofu-route:
@@ -2281,13 +2294,14 @@ paths:
         transport: http
         responseContract: null
         rawSuccess: true
-        summary: ''
+        summary: Download the paired browser extension
         tags: []
-        scope: ''
+        scope: chat
         public: false
-        requiredScopes: null
+        requiredScopes:
+        - chat
         documented: true
-        owner: routes/browser.py
+        owner: packages/tofu-front-rs/host/src/routes/browser/extension_package.rs
         handler: browser_download
   /api/desktop/poll:
     post:
@@ -39649,6 +39663,9 @@ paths:
                   operation: {enum: [share_public_page, revoke_public_page, share_public_site, revoke_public_site]}
                   endpoint: {type: string, format: uri}
                   paired_nodes: {type: boolean}
+                  follow_delegated_providers:
+                    type: boolean
+                    description: Review current and future providers that delegate public web access to this Home.
               - type: object
                 required: [operation, service_id, endpoint]
                 additionalProperties: false
@@ -39657,6 +39674,22 @@ paths:
                   service_id: {type: string}
                   endpoint: {type: string, format: uri}
                   paired_nodes: {type: boolean}
+              - type: object
+                required: [operation, service_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_named_service}
+                  service_id:
+                    type: string
+                    description: Advertised service ID or its tofu://service address.
+                  endpoint:
+                    type: string
+                    format: uri
+                    description: Exact advertised endpoint if several destinations use the same ID.
+                  paired_nodes:
+                    type: boolean
+                    default: false
+                    description: Include paired nodes in addition to Home.
               - type: object
                 required: [operation, service_id]
                 additionalProperties: false
@@ -39678,6 +39711,14 @@ paths:
                   operation: {const: revoke_tcp_service}
                   service_id: {type: string}
               - type: object
+                required: [operation, service_id, destination_node]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_service}
+                  service_id: {type: string, description: Approved service ID or its tofu://service address.}
+                  destination_node: {type: string, description: Paired node name or ID.}
+                  endpoint: {type: string, format: uri, description: Exact advertised endpoint when several offers or transports match.}
+              - type: object
                 required: [operation]
                 additionalProperties: false
                 properties:
@@ -39689,6 +39730,62 @@ paths:
                       variant: {type: string}
                       accelerator: {type: string}
                       shape: {type: string}
+              - type: object
+                required: [operation, name, workspace_root]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_workspace}
+                  name: {type: string}
+                  workspace_root: {type: string}
+                  workspace_write: {type: boolean, default: false}
+                  workspace_exec: {type: boolean, default: false}
+                  native:
+                    type: object
+                    required: [node_id, root_id, filesystem_id]
+                    additionalProperties: false
+                    properties:
+                      node_id: {type: string}
+                      root_id: {type: string}
+                      filesystem_id: {type: string}
+              - type: object
+                required: [operation, paired_workspace]
+                additionalProperties: false
+                properties:
+                  operation: {const: register_workspace}
+                  paired_workspace:
+                    type: object
+                    required: [node]
+                    not: {required: [directory, directory_id]}
+                    additionalProperties: false
+                    properties:
+                      node: {type: string, description: Active paired node name or ID.}
+                      directory: {type: string, description: Advertised directory name or exact absolute path.}
+                      directory_id: {type: string, description: Advertised directory identity from the resource center.}
+                      name: {type: string, description: Optional workspace display name.}
+                      workspace_write: {type: boolean, default: false}
+                      workspace_exec: {type: boolean, default: false}
+              - type: object
+                required: [operation, workspace_id, target_resource_id]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_workspace}
+                  workspace_id: {type: string}
+                  alias: {type: string}
+                  target_resource_id: {type: string}
+              - type: object
+                required: [operation, selection]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_workspace}
+                  selection:
+                    type: object
+                    required: [workspace, destination_node]
+                    additionalProperties: false
+                    properties:
+                      workspace: {type: string, description: "Registered workspace name, ID, or logical binding address."}
+                      destination_node: {type: string, description: Registered destination node name or ID.}
+                      destination_path: {type: string, description: Exact registered destination directory when needed to select a root.}
+                      alias: {type: string, description: Workspace binding alias when the workspace has several bindings.}
       responses:
         '201':
           description: Resource change with its approval and settlement state
@@ -39875,6 +39972,16 @@ paths:
         schema:
           type: string
           pattern: ^rch-[a-f0-9]{32}$
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                follow_delegated_providers:
+                  type: boolean
+                  description: Set to true to acknowledge a review covering current and future delegated public web providers.
       responses:
         '200':
           description: Resource change with its approval and settlement state
@@ -91167,10 +91274,10 @@ paths:
       tags:
       - system
       summary: Switch the storage backend
-      description: 'Body: {backend: ''tofudb''|''sqlite'', migrate?: bool}. Persists TOFU_PERSONAL_STORAGE_BACKEND
-        to the project .env and answers restartRequired; the client then runs the approval-gated /api/v1/update/restart
-        flow. sqlite→tofudb with migrate=true first runs the certified offline import as a background
-        job (poll /api/v1/database/migration). Existing data is never deleted by a switch.'
+      description: 'Body: {backend: ''tofudb''|''sqlite'', migrate?: bool}. The native handler
+        returns HTTP 409 with database_backend_switch_unavailable for a valid request to change
+        the selected authority. The selected backend, connection file and approval state stay
+        intact. A request for the active backend returns already_active.'
       parameters: []
       responses:
         '200':
@@ -91216,6 +91323,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: The backend is already active, migration is in progress, or native switching is unavailable.
           content:
             application/problem+json:
               schema:
@@ -95644,6 +95757,14 @@ components:
         minAndroidBuild:
           type: integer
           minimum: 1
+    WorkspaceMoveReviewRoot:
+      type: object
+      additionalProperties: false
+      required: [node, name, path]
+      properties:
+        node: {type: string}
+        name: {type: string}
+        path: {type: string}
     ResourceChangeData:
       type: object
       required: [id, state, base_revision, preview, can_confirm]
@@ -95655,6 +95776,15 @@ components:
         revision: {type: [integer, 'null']}
         preview: {type: object}
         can_confirm: {type: boolean}
+        workspace_move_review:
+          type: object
+          additionalProperties: false
+          required: [workspace_name, address, source, destination]
+          properties:
+            workspace_name: {type: string}
+            address: {type: string}
+            source: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
+            destination: {$ref: '#/components/schemas/WorkspaceMoveReviewRoot'}
         colab:
           type: object
           required: [spec]

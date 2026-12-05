@@ -1224,3 +1224,5 @@ designs/ui-gallery/ui-kit.bundle.js
 # that unignore there after building the graph from the exported sources. It
 # must never appear in this source tree: a task worktree's manifest keys carry
 # its own `../node_modules` depth and cannot merge into the canonical checkout.
+
+/.tofu-prebuilt

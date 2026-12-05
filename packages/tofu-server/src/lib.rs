@@ -50,6 +50,7 @@ mod timer_schedule;
 
 mod browser_bridge;
 mod motion_subtitles;
+mod presentation_preview;
 mod resource_network;
 mod research_protocol_draft;
 mod oci_runtime;

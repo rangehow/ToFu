@@ -2,9 +2,11 @@
 
 use super::*;
 
+mod agent;
 mod clock;
 mod event;
 mod responsibility;
+pub(super) use agent::AgentProvider;
 pub(super) use clock::execute as execute_clock;
 pub(super) use event::execute as execute_event;
 use tofu_business_domains::automations::{
@@ -112,7 +114,10 @@ fn run(
     let actions = actual["actions"]
         .as_object()
         .ok_or("Automation action contracts are missing")?;
-    if actions.keys().any(|action| !matches!(action.as_str(), "task.show_time" | responsibility::ACTION))
+    if actions.keys().any(|action| {
+        !matches!(action.as_str(), "task.show_time" | responsibility::ACTION)
+            && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
+    })
         && actual["deadlineAt"]
             .as_f64()
             .is_some_and(|deadline| deadline > now_secs())
@@ -133,8 +138,14 @@ fn run(
         if controller.complete_if_terminal(actual) {
             return Ok(());
         }
-        if responsibility::has_effect(actual) {
-            let next = responsibility::progress(&controller, actual, cancel)?;
+        let progress = if responsibility::has_effect(actual) {
+            Some(responsibility::progress(&controller, actual, cancel)?)
+        } else if let Some(step) = agent::active_step(actual) {
+            Some(agent::progress(&controller, actual, step, cancel)?)
+        } else {
+            None
+        };
+        if let Some(next) = progress {
             if let Some(next) = next.filter(|next| next != actual) {
                 row = controller.advance(&row, next)?;
             } else {
@@ -167,7 +178,9 @@ fn run(
             }
             return Ok(());
         };
-        if step_id == responsibility::STEP && responsibility::has_effect(&row["value"]) {
+        if (step_id == responsibility::STEP && responsibility::has_effect(&row["value"]))
+            || agent::active_step(&row["value"]) == Some(step_id)
+        {
             continue;
         }
         let settled = controller.perform(&row["value"], step_id)?;
@@ -177,6 +190,13 @@ fn run(
 }
 
 impl Run<'_> {
+    fn query(&self, operation: &str, payload: Value) -> Result<Value, String> {
+        self.ctx
+            .client
+            .query(operation, payload.as_object(), None, None)
+            .map_err(|error| format!("{operation}: {}", error.message))
+    }
+
     fn advance(&self, row: &Value, next: Value) -> Result<Value, String> {
         let revision = row["version"]
             .as_u64()

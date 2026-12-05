@@ -14,7 +14,7 @@ use crate::params;
 use crate::payload::{get, integer, required_text, Payload};
 use crate::session::{Session, SqlValue};
 
-const NAMESPACE: &str = "model.continuation.v1";
+pub(crate) const NAMESPACE: &str = "model.continuation.v1";
 const MAX_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_MESSAGES: usize = 16384;
 const MAX_TURN_WITNESSES: usize = 4096;

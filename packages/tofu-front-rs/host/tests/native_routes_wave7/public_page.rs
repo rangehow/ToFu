@@ -68,7 +68,8 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     let mut attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
     let mut unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
     let mut borrower = make_principal(1, "borrower-key", &["agents:bridge"], false);
-    for principal in [&mut admin, &mut attached, &mut unrelated, &mut borrower] {
+    let mut standby = make_principal(1, "standby-key", &["agents:bridge"], false);
+    for principal in [&mut admin, &mut attached, &mut unrelated, &mut borrower, &mut standby] {
         principal.tenant_id = None;
     }
     let now = SystemTime::now()
@@ -305,6 +306,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
                 tokens: HashMap::from([
                     ("wire-token".into(), borrower.clone()),
                     ("wire-provider".into(), attached.clone()),
+                    ("wire-standby".into(), standby.clone()),
                 ]),
             }),
             AuthMode::MultiUser,
@@ -390,6 +392,85 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
                 assert!(remaining.unwrap().is_err());
             }
         }
+
+        // Both live nodes have previously proved reachability. Select the
+        // next eligible provider only after a connection failure receipt.
+        let standby_record = ("desktop.node.v1".into(), "1:gpu-02".into());
+        {
+            let mut records = store.records.lock().unwrap();
+            records.insert(standby_record.clone(), (json!({
+                "version":1,"owner":1,"nodeId":"gpu-02","state":"active",
+                "credentialId":"standby-key","name":"Standby"
+            }), 1));
+            let (policy, _) = records.get_mut(&("desktop.device_policy.v1".into(), "1".into())).unwrap();
+            policy["ceilings"]["gpu-02"] = policy["ceilings"]["gpu-01"].clone();
+        }
+        let mut standby_agent = manifest_update.clone();
+        standby_agent["agent_id"] = json!("gpu-02");
+        standby_agent["protocol_features"][STREAM_FEATURE] = json!(1);
+        standby_agent["manifest"]["node"]["id"] = json!("gpu-02");
+        standby_agent["manifest"]["node"]["boot_id"] = json!("standby-boot");
+        standby_agent["manifest"]["network"]["reachability"][0]["source_node_id"] = json!("gpu-02");
+        let first_poll = poll(&standby, standby_agent.clone(), json!([])).await;
+        assert_eq!(first_poll["manifest_resync_required"], false, "{first_poll}");
+        standby_agent.as_object_mut().unwrap().remove("manifest");
+        confirm_change(share_operation).await;
+        let standby_command = || async {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let batch = poll(&standby, standby_agent.clone(), json!([])).await;
+                    if let Some(command) = batch["commands"].as_array().and_then(|commands| commands.first()) {
+                        return command.clone();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }).await.expect("The approved standby serves a failed route.")
+        };
+        let unavailable = json!({"failure":"connection_unavailable"});
+        let buffered = read(1, page.clone());
+        let failed = next_command().await;
+        poll(&attached, agent.clone(), json!([{"id":failed["id"],"error":null,"result":unavailable}])).await;
+        let backup = standby_command().await;
+        assert_eq!(backup["params"], failed["params"]);
+        let denial = json!({
+            "status":403,"content_type":"text/plain","location":null,"body_b64":"","truncated":false
+        });
+        poll(&standby, standby_agent.clone(), json!([{"id":backup["id"],"error":null,"result":denial}])).await;
+        assert_eq!(buffered.await.unwrap().unwrap().unwrap().status, 403);
+
+        let buffered = read(1, page.clone());
+        let refused = next_command().await;
+        poll(&attached, agent.clone(), json!([{"id":refused["id"],"error":null,"result":denial}])).await;
+        assert_eq!(buffered.await.unwrap().unwrap().unwrap().status, 403);
+        assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
+
+        let streaming = tokio::spawn(request_stream(address, target));
+        let failed = next_command().await;
+        assert_eq!(failed["type"], STREAM_COMMAND);
+        poll(&attached, agent.clone(), json!([{"id":failed["id"],"error":null,"result":unavailable}])).await;
+        let backup = standby_command().await;
+        let upload_path = format!("/api/desktop/workspace-stream/{}", backup["id"].as_str().unwrap());
+        let payload = b"standby bytes";
+        let head = PublicPageHead {
+            status: 200, content_type: "application/octet-stream".into(), location: None,
+            content_length: Some(payload.len() as u64),
+        };
+        let mut encoded = head.encode().unwrap();
+        encoded.extend(payload);
+        assert_eq!(send_raw(address, "PUT", &upload_path, &[("X-Bridge-Secret", "wire-standby")], &encoded).await.0, 204);
+        poll(&standby, standby_agent.clone(), json!([{"id":backup["id"],"error":null,"result":{"complete":true}}])).await;
+        let received = streaming.await.unwrap().collect().await.unwrap().to_bytes();
+        assert_eq!(received.as_ref(), encoded.as_slice());
+
+        let buffered = read(1, page.clone());
+        let failed = next_command().await;
+        confirm_change(revoke_operation).await;
+        poll(&attached, agent.clone(), json!([{"id":failed["id"],"error":null,"result":unavailable}])).await;
+        assert!(buffered.await.unwrap().unwrap().is_none());
+        assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
+        store.records.lock().unwrap().remove(&standby_record);
+        confirm_change(share_operation).await;
+
         stop.send(()).unwrap();
         front.await.unwrap();
 
@@ -468,16 +549,28 @@ async fn request_stream(address: std::net::SocketAddr, url: &str) -> hyper::body
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_download_a_public_file_through_the_stream() {
-    exercise_download(false).await;
+    exercise_download(false, false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn paired_nodes_and_home_can_read_an_exact_named_http_endpoint() {
-    exercise_download(true).await;
+    exercise_download(true, false, false).await;
 }
 
-async fn exercise_download(named: bool) {
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn one_owner_review_shares_a_site_through_a_delegated_node() {
+    exercise_download(false, true, false).await;
+}
+
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn approved_site_adopts_a_later_delegated_provider() {
+    exercise_download(false, true, true).await;
+}
+
+async fn exercise_download(named: bool, delegated: bool, follows_delegation: bool) {
     use tofu_resource_fabric::{network::http_service::{address, HttpService}, ServiceId};
     use super::{send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap, TestValidator};
     use std::process::Stdio;
@@ -494,8 +587,12 @@ async fn exercise_download(named: bool) {
     let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
     let id = ServiceId::parse("files").unwrap();
     let service = HttpService::parse(&id, &format!("{proxy_url}/data.bin")).unwrap();
+    let replacement_service = HttpService::parse(&id, &format!("{proxy_url}/replacement.bin")).unwrap();
     let url = if named { address(&id) } else { public_file.to_owned() };
     let proxy_bytes = bytes.clone();
+    let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    use std::sync::atomic::Ordering;
+    let origin_heads = heads.clone();
     let origin = tokio::spawn(async move {
         let mut downloads = 0;
         loop {
@@ -513,12 +610,15 @@ async fn exercise_download(named: bool) {
                 }
             }
             let head_target = if named { "/data.bin" } else { site };
-            if first == format!("HEAD {head_target} HTTP/1.1\r\n") {
+            if first == format!("HEAD {head_target} HTTP/1.1\r\n")
+                || (named && first == "HEAD /replacement.bin HTTP/1.1\r\n")
+            {
+                origin_heads.fetch_add(1, Ordering::SeqCst);
                 proxy_io.get_mut().write_all(
                     b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 ).await.unwrap();
             } else {
-                let get_target = if named { "/data.bin" } else { public_file };
+                let get_target = if named { "/replacement.bin" } else { public_file };
                 assert_eq!(first, format!("GET {get_target} HTTP/1.1\r\n"));
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -532,7 +632,11 @@ async fn exercise_download(named: bool) {
         }
     });
     let store = Wave7MockStore::new();
-    for (node, key) in [("file-provider", "provider-key"), ("file-consumer", "consumer-key")] {
+    for (node, key) in [
+        ("file-provider", "provider-key"),
+        ("file-consumer", "consumer-key"),
+        ("file-replacement", "replacement-key"),
+    ] {
         store.records.lock().unwrap().insert(
             ("desktop.node.v1".into(), format!("1:{node}")),
             (json!({"version":1,"owner":1,"nodeId":node,"state":"active","credentialId":key,"name":node}), 1),
@@ -542,7 +646,10 @@ async fn exercise_download(named: bool) {
         ("desktop.device_policy.v1".into(), "1".into()),
         (json!({
             "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
-            "ceilings":{"file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}}
+            "ceilings":{
+                "file-provider":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false},
+                "file-replacement":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false}
+            }
         }), 1),
     );
     let principal = |id, scopes: &[&str]| {
@@ -568,6 +675,7 @@ async fn exercise_download(named: bool) {
             ("owner-token".into(), principal("owner", &["admin"])),
             ("file-provider-token".into(), principal("provider-key", &["agents:bridge"])),
             ("file-consumer-token".into(), principal("consumer-key", &["agents:bridge"])),
+            ("file-replacement-token".into(), principal("replacement-key", &["agents:bridge"])),
         ]) }),
         AuthMode::MultiUser, false,
     ))).with_native_routes(routes);
@@ -576,30 +684,58 @@ async fn exercise_download(named: bool) {
 
     let provider_config = directory.0.join("provider.json");
     let offer = if named { service.target().to_owned() } else { format!("public-site:{site}") };
-    std::fs::write(&provider_config, json!({
+    let mut local_provider = json!({
         "agent_id":"file-provider",
-        "resource_fabric":{"exported_services":[{
+        "attachments":[{"id":"provider-home","label":"Fixture","url":home,
+            "state":"active","secret":"file-provider-token"}]
+    });
+    if !delegated {
+        local_provider["resource_fabric"] = json!({"exported_services":[{
             "service_id":"files", "target":offer,
             "protocol":"http", "bridge_kind":"service_relay"
-        }]}
-    }).to_string()).unwrap();
-    let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
-    let mut provider = Command::new(&binary)
-        .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
-        .env("TOFU_DESKTOP_CONFIG", &provider_config)
-        .env("http_proxy", &proxy_url).env("no_proxy", "127.0.0.1")
-        .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
-        .kill_on_drop(true).spawn().unwrap();
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if store.records.lock().unwrap().contains_key(
-                &("desktop.resource_manifest.v1".into(), "1:file-provider".into())
-            ) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+        }]});
+    }
+    std::fs::write(&provider_config, local_provider.to_string()).unwrap();
+    let change_delegation = |action: &'static str| {
+        let node_binary = &binary;
+        let config = &provider_config;
+        async move {
+            let output = Command::new(node_binary).args(["config", action, "provider-home", "--json"])
+                .env("TOFU_DESKTOP_CONFIG", config).output().await.unwrap();
+            assert!(output.status.success(), "{output:?}");
         }
-    }).await.unwrap_or_else(|_| panic!("{}", std::fs::read_to_string(directory.0.join("provider.log")).unwrap()));
+    };
+    if delegated {
+        change_delegation("delegate-public-web").await;
+    }
+    let start_provider = || {
+        let log = std::fs::File::create(directory.0.join("provider.log")).unwrap();
+        Command::new(&binary)
+            .args(["--server", &home, "--bridge-token", "file-provider-token", "--allow-egress"])
+            .env("TOFU_DESKTOP_CONFIG", &provider_config)
+            .env("http_proxy", &proxy_url).env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null()).stdout(log.try_clone().unwrap()).stderr(log)
+            .kill_on_drop(true).spawn().unwrap()
+    };
+    let wait_for_provider = || async {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if store.records.lock().unwrap().contains_key(
+                    &("desktop.resource_manifest.v1".into(), "1:file-provider".into())
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("{}", std::fs::read_to_string(directory.0.join("provider.log")).unwrap()));
+    };
+    let mut provider = if follows_delegation {
+        None
+    } else {
+        let provider = start_provider();
+        wait_for_provider().await;
+        Some(provider)
+    };
 
     let admin = [("Authorization", "Bearer owner-token"), ("Content-Type", "application/json")];
     let reviews = "/api/v4/resources/changes";
@@ -609,21 +745,104 @@ async fn exercise_download(named: bool) {
         ("Accept", STREAM_MEDIA_TYPE),
     ];
     let peer_request = json!({"node_id":"file-consumer", "url":url}).to_string();
-    let request = if named {
+    let mut request = if named {
+        let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(status, 200, "{catalog}");
+        let center = &catalog["data"]["resource_center"];
+        assert!(center["network_resources"].is_null());
+        assert_eq!(center["discovered"]["services"], json!([{
+            "id":"files", "address":url, "providers":[{"node_id":"file-provider","protocol":"http"}]
+        }]));
         let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
-        json!({"operation":"share_http_service","service_id":id,"endpoint":service.endpoint(),"paired_nodes":true})
+        json!({"operation":"share_named_service","service_id":url,"paired_nodes":true})
     } else {
         json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
     };
+    if follows_delegation {
+        request["follow_delegated_providers"] = true.into();
+    }
     let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
-    if named { assert_eq!(draft["data"]["preview"]["address"], url); }
+    if delegated {
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        assert_eq!(heads.load(Ordering::SeqCst), 0);
+    }
+    if named {
+        let preview = &draft["data"]["preview"];
+        assert_eq!(preview["address"], url);
+        assert_eq!(preview["intent"]["operation"], "share_http_service");
+        assert_eq!(preview["intent"]["endpoint"], service.endpoint());
+        assert_eq!(preview["intent"]["paired_nodes"], true);
+    }
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+    let approval = if follows_delegation {
+        assert_eq!(draft["data"]["preview"]["intent"]["follow_delegated_providers"], true);
+        assert_eq!(send_raw(address, "POST", &confirm, &admin, b"{}").await.0, 400);
+        br#"{"follow_delegated_providers":true}"#.as_slice()
+    } else {
+        b"{}".as_slice()
+    };
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, approval).await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied", "{receipt}");
+    if delegated {
+        assert_eq!(heads.load(Ordering::SeqCst), usize::from(!follows_delegation));
+        let config = std::fs::read_to_string(&provider_config).unwrap();
+        assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
+    }
+    if follows_delegation {
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
+            {"target":format!("public-site:{site}"), "paired_nodes":true}
+        ]));
+        let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
+        let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
+        assert_eq!(shared["kind"], "public_site");
+        assert_eq!(shared["access"], json!(["home_web_read", "paired_web_read"]));
+        assert_eq!(shared["follows_delegation"], true);
+        assert!(shared.get("providers").is_none());
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        provider = Some(start_provider());
+        wait_for_provider().await;
+    }
+
+    let mut replacement = None;
+    if named {
+        let config = directory.0.join("replacement.json");
+        std::fs::write(&config, json!({
+            "agent_id":"file-replacement",
+            "resource_fabric":{"exported_services":[{
+                "service_id":id, "target":replacement_service.target(),
+                "protocol":"http", "bridge_kind":"service_relay"
+            }]}
+        }).to_string()).unwrap();
+        replacement = Some(Command::new(&binary)
+            .args(["--server", &home, "--bridge-token", "file-replacement-token", "--allow-egress"])
+            .env("TOFU_DESKTOP_CONFIG", &config)
+            .env("no_proxy", "127.0.0.1")
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+            .kill_on_drop(true).spawn().unwrap());
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if store.records.lock().unwrap().contains_key(
+                    &("desktop.resource_manifest.v1".into(), "1:file-replacement".into())
+                ) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        let selection = json!({"operation":"move_service","service_id":url,"destination_node":"file-replacement"});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, selection.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["intent"]["endpoint"], replacement_service.endpoint());
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{receipt}");
+        assert_eq!(receipt["data"]["state"], "applied");
+    }
 
     let consumer_config = directory.0.join("consumer.json");
     std::fs::write(&consumer_config, json!({
@@ -633,7 +852,7 @@ async fn exercise_download(named: bool) {
     let closed_proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let unavailable_proxy = format!("http://{}", closed_proxy.local_addr().unwrap());
     drop(closed_proxy);
-    let output = Command::new(binary).args(["fetch", &url])
+    let output = Command::new(&binary).args(["fetch", &url])
         .env("TOFU_DESKTOP_CONFIG", consumer_config)
         .env("http_proxy", unavailable_proxy).env("no_proxy", "127.0.0.1")
         .kill_on_drop(true).output().await.unwrap();
@@ -657,6 +876,25 @@ async fn exercise_download(named: bool) {
     }).await.unwrap();
     assert_eq!(length, Some(bytes.len() as u64));
     assert_eq!(from_home, bytes);
+    if follows_delegation {
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(snapshot["data"]["rev"], receipt["data"]["revision"]);
+        let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
+        let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
+        let candidates = shared["providers"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["node_id"], "file-provider");
+        assert_eq!(candidates[0]["online"], true);
+        let routes = snapshot["data"]["resource_center"]["network_exports"].as_array().unwrap();
+        assert!(routes.iter().any(|route| {
+            route["target"] == format!("public-site:{site}") && route["provider_node_id"] == "file-provider"
+                && route["authorized"] == true
+        }));
+    }
+    if delegated {
+        change_delegation("revoke-public-web").await;
+        assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+    }
     if named {
         let revoke = json!({"operation":"revoke_http_service","service_id":id});
         let (status, _, draft) = send_raw(address, "POST", reviews, &admin, revoke.to_string().as_bytes()).await;
@@ -667,8 +905,21 @@ async fn exercise_download(named: bool) {
         assert_eq!(receipt["data"]["state"], "applied");
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
     }
+    if follows_delegation {
+        let revoke = json!({"operation":"revoke_public_site","endpoint":site});
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, revoke.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        assert_eq!(status, 200, "{receipt}");
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
+    }
     origin.await.unwrap();
-    provider.kill().await.unwrap();
+    provider.unwrap().kill().await.unwrap();
+    if let Some(mut replacement) = replacement {
+        replacement.kill().await.unwrap();
+    }
     stop.send(()).unwrap();
     server.await.unwrap();
 }

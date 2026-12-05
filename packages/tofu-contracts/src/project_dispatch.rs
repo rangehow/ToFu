@@ -1,7 +1,7 @@
 //! Shared evidence checks for reviewed text prerequisites of a consultation.
 //! Callers supply rows from the selected owner-scoped repository.
 
-use serde_json::{Map, Value, json};
+use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 pub const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
@@ -29,21 +29,37 @@ pub fn coordination_binding_epoch(binding: &Value, version: u64) -> Option<u64> 
 }
 
 pub fn coordination_binding_matches(
-    binding: &Value, version: u64, owner: u64, project: &str, coordinator: &str, expected: &Value,
+    binding: &Value,
+    version: u64,
+    owner: u64,
+    project: &str,
+    coordinator: &str,
+    expected: &Value,
 ) -> bool {
     coordination_binding_epoch(binding, version).is_some_and(|epoch| expected == epoch)
         && binding.get("user_id").is_none_or(|user| user == owner)
         && binding["projectPath"] == project
         && binding["conversationId"] == coordinator
-        && binding.get("availability").is_none_or(|availability| availability == "available")
+        && binding
+            .get("availability")
+            .is_none_or(|availability| availability == "available")
 }
 
 /// A cancellation-only job is admitted for an already withdrawn grant. It
 /// can settle the same staged Attempt even when prerequisites have changed.
 pub fn queue_grant_matches(grant: &Value, admission: &Value, cancel_only: bool) -> bool {
-    let Some(version) = grant["revision"].as_u64() else { return false };
-    let Some(admitted) = admission["revision"].as_u64() else { return false };
-    grant["revoked"] == cancel_only && if cancel_only { version > admitted } else { version == admitted }
+    let Some(version) = grant["revision"].as_u64() else {
+        return false;
+    };
+    let Some(admitted) = admission["revision"].as_u64() else {
+        return false;
+    };
+    grant["revoked"] == cancel_only
+        && if cancel_only {
+            version > admitted
+        } else {
+            version == admitted
+        }
 }
 
 /// The native consultation executor accepts legacy implicit scope and the
@@ -233,7 +249,7 @@ pub const HISTORY_PAGE_ROWS: usize = 32;
 
 /// Text prerequisites use a review and a result revision. A checkpoint
 /// reference also requires delivery and workspace evidence.
-pub fn text_references<'a>(request: &'a Value, assignment_id: &str) -> Option<&'a [Value]> {
+pub fn dependency_references<'a>(request: &'a Value, assignment_id: &str) -> Option<&'a [Value]> {
     let references = match request.get("dependencies") {
         None => return Some(&[]),
         Some(value) => value.as_array()?.as_slice(),
@@ -245,16 +261,27 @@ pub fn text_references<'a>(request: &'a Value, assignment_id: &str) -> Option<&'
     references
         .iter()
         .all(|reference| {
-            valid_text_reference(reference, assignment_id)
+            valid_dependency_reference(reference, assignment_id)
                 && ids.insert(reference["assignmentId"].as_str().unwrap())
         })
         .then_some(references)
 }
 
-fn valid_text_reference(reference: &Value, assignment_id: &str) -> bool {
+fn valid_dependency_reference(reference: &Value, assignment_id: &str) -> bool {
     reference
         .as_object()
-        .is_some_and(|fields| fields.len() == 3)
+        .is_some_and(|fields| match fields.get("checkpointSha") {
+            None => fields.len() == 3,
+            Some(checkpoint) => {
+                fields.len() == 4
+                    && checkpoint.as_str().is_some_and(|sha| {
+                        matches!(sha.len(), 40 | 64)
+                            && sha
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+            }
+        })
         && reference["assignmentId"].as_str().is_some_and(|id| {
             !id.is_empty()
                 && id.len() <= 128
@@ -280,8 +307,9 @@ pub fn rework_reference<'a>(
     else {
         return Ok(None);
     };
-    if !valid_text_reference(reference, assignment_id)
-        || text_references(request, assignment_id).is_none_or(|references| {
+    if reference.get("checkpointSha").is_some()
+        || !valid_dependency_reference(reference, assignment_id)
+        || dependency_references(request, assignment_id).is_none_or(|references| {
             references
                 .iter()
                 .any(|dependency| dependency["assignmentId"] == reference["assignmentId"])
@@ -302,7 +330,7 @@ fn review_requirements<'a>(
     request: &'a Value,
     id: &str,
 ) -> Option<Vec<(&'a Value, ReviewRequirement)>> {
-    let mut references = text_references(request, id)?
+    let mut references = dependency_references(request, id)?
         .iter()
         .map(|reference| (reference, ReviewRequirement::Accept))
         .collect::<Vec<_>>();
@@ -320,35 +348,37 @@ pub struct DependencyScope<'a> {
     pub project: &'a str,
 }
 
-struct TextEvidence<'a> {
+struct DependencyEvidence<'a> {
     pub assignment: &'a Value,
     pub attempt: &'a Value,
     pub turn: &'a Value,
+    pub workspace: &'a Value,
     pub binding: &'a Value,
     pub stopped: bool,
     pub participants_valid: bool,
 }
 
 #[derive(Default)]
-pub struct TextDependency {
+pub struct ProjectDependency {
     pub assignment: Value,
     pub attempt: Value,
     pub turn: Value,
+    pub workspace: Value,
     pub stopped: bool,
     pub participants_valid: bool,
 }
 
 /// Traverse the immutable graph while reading each assignment at most once.
-pub struct TextDependencyGraph {
+pub struct ProjectDependencyGraph {
     root: String,
     references: Vec<(Value, ReviewRequirement)>,
     pending: Vec<String>,
     discovered: HashSet<String>,
-    nodes: HashMap<String, TextDependency>,
+    nodes: HashMap<String, ProjectDependency>,
     exceeded: bool,
 }
 
-impl TextDependencyGraph {
+impl ProjectDependencyGraph {
     pub fn new(root: &Value) -> Option<Self> {
         let id = root["id"].as_str()?;
         let references = review_requirements(&root["request"], id)?;
@@ -392,7 +422,7 @@ impl TextDependencyGraph {
         self.pending.pop()
     }
 
-    pub fn add(&mut self, id: String, node: TextDependency, scope: &DependencyScope<'_>) {
+    pub fn add(&mut self, id: String, node: ProjectDependency, scope: &DependencyScope<'_>) {
         if row_in_scope(&node.assignment, &id, scope) {
             if let Some(references) = review_requirements(&node.assignment["request"], &id) {
                 self.discover(&references);
@@ -431,7 +461,7 @@ impl TextDependencyGraph {
         reference: &'a Value,
         required_review: ReviewRequirement,
         ancestors: &mut HashSet<&'a str>,
-        checked: &mut HashSet<(&'a str, u64, u64, ReviewRequirement)>,
+        checked: &mut HashSet<(&'a str, u64, u64, Option<&'a str>, ReviewRequirement)>,
     ) -> Value {
         let id = reference["assignmentId"]
             .as_str()
@@ -440,6 +470,7 @@ impl TextDependencyGraph {
             id,
             reference["grantRevision"].as_u64().unwrap(),
             reference["resultRevision"].as_u64().unwrap(),
+            reference["checkpointSha"].as_str(),
             required_review,
         );
         if ancestors.contains(id) {
@@ -451,14 +482,15 @@ impl TextDependencyGraph {
         let Some(node) = self.nodes.get(id) else {
             return unknown(reference);
         };
-        let mut state = text_state(
+        let mut state = dependency_state(
             scope,
             reference,
             required_review,
-            &TextEvidence {
+            &DependencyEvidence {
                 assignment: &node.assignment,
                 attempt: &node.attempt,
                 turn: &node.turn,
+                workspace: &node.workspace,
                 binding,
                 stopped: node.stopped,
                 participants_valid: node.participants_valid,
@@ -618,7 +650,7 @@ mod tests {
     #[test]
     fn transitive_withdrawal_is_visible_even_when_an_intermediate_result_is_unknown() {
         let root = assignment("root", Some("middle"));
-        let mut graph = TextDependencyGraph::new(&root).unwrap();
+        let mut graph = ProjectDependencyGraph::new(&root).unwrap();
         let scope = DependencyScope {
             owner: 1,
             tenant: &Value::Null,
@@ -627,7 +659,7 @@ mod tests {
         assert_eq!(graph.next_assignment().as_deref(), Some("middle"));
         graph.add(
             "middle".into(),
-            TextDependency {
+            ProjectDependency {
                 assignment: assignment("middle", Some("first")),
                 ..Default::default()
             },
@@ -638,7 +670,7 @@ mod tests {
         withdrawn["grant"]["revoked"] = json!(true);
         graph.add(
             "first".into(),
-            TextDependency {
+            ProjectDependency {
                 assignment: withdrawn,
                 ..Default::default()
             },
@@ -687,16 +719,17 @@ mod tests {
             "status":"completed","projectionRevision":3,"modelContextRevision":2,
         });
         let mut graph_for = |decision, review_revision, revoked| {
-            let mut graph = TextDependencyGraph::new(&root).unwrap();
+            let mut graph = ProjectDependencyGraph::new(&root).unwrap();
             assert_eq!(graph.next_assignment().as_deref(), Some("first"));
             predecessor["review"] = json!({"decision":decision,"resultRevision":review_revision});
             predecessor["grant"]["revoked"] = json!(revoked);
             graph.add(
                 "first".to_owned(),
-                TextDependency {
+                ProjectDependency {
                     assignment: predecessor.clone(),
                     attempt: attempt.clone(),
                     turn: turn.clone(),
+                    workspace: Value::Null,
                     stopped: false,
                     participants_valid: true,
                 },
@@ -721,7 +754,7 @@ mod tests {
             true
         ));
         root["request"]["dependencies"] = json!([reference("first")]);
-        assert!(TextDependencyGraph::new(&root).is_none());
+        assert!(ProjectDependencyGraph::new(&root).is_none());
     }
 
     #[test]
@@ -761,16 +794,17 @@ pub fn result_revision(turn: &Value) -> Option<u64> {
     })
 }
 
-fn text_state(
+fn dependency_state(
     scope: &DependencyScope<'_>,
     reference: &Value,
     required_review: ReviewRequirement,
-    evidence: &TextEvidence<'_>,
+    evidence: &DependencyEvidence<'_>,
 ) -> Value {
-    let TextEvidence {
+    let DependencyEvidence {
         assignment,
         attempt,
         turn,
+        workspace,
         binding,
         stopped,
         participants_valid,
@@ -809,24 +843,40 @@ fn text_state(
     {
         return state("invalid", "scope_changed");
     }
-    // The consultation worker fences one paid occurrence and admits zero
-    // tools. That receipt makes a text result independent of delivery state.
-    let Some([usage]) = assignment["modelAttempts"].as_array().map(Vec::as_slice) else {
-        return state("unknown", "evidence_unavailable");
-    };
     let admission = json!({
         "version":1,"owner":scope.owner,"tenant":scope.tenant,"projectPath":scope.project,
         "assignmentId":reference["assignmentId"],"revision":reference["grantRevision"],
         "recipientId":request["recipientId"],
     });
-    if attempt["config"][ADMISSION] != admission
-        || !attempt["config"][CONSULTATION].is_string()
-        || attempt["config"]["executionLimits"]["max_tool_calls"] != 0
-        || usage["phase"] != "settled"
-        || usage["usage_complete"] != true
-        || usage["root_task_id"] != attempt["taskId"]
-        || usage["attempt_task_id"] != attempt["taskId"]
-    {
+    let file = request["profile"]["mode"] == "files";
+    let task = &attempt["taskId"];
+    let settled = |usage: &Value| {
+        usage["phase"] == "settled"
+            && usage["usage_complete"] == true
+            && usage["root_task_id"] == *task
+            && usage["attempt_task_id"] == *task
+    };
+    let model = assignment["modelAttempts"].as_array();
+    let complete = if file {
+        attempt["config"][crate::project_file_grant::MARKER].is_string()
+            && model.is_some_and(|rows| !rows.is_empty() && rows.iter().all(settled))
+            && assignment.get("toolAttempts").is_none_or(|calls| {
+                calls.as_array().is_some_and(|calls| {
+                    calls.iter().all(|call| {
+                        call["root_task_id"] == *task
+                            && matches!(
+                                call["phase"].as_str(),
+                                Some("not_entered" | "executor_returned")
+                            )
+                    })
+                })
+            })
+    } else {
+        attempt["config"][CONSULTATION].is_string()
+            && attempt["config"]["executionLimits"]["max_tool_calls"] == 0
+            && model.is_some_and(|rows| rows.len() == 1 && settled(&rows[0]))
+    };
+    if attempt["config"][ADMISSION] != admission || !complete {
         return state("unknown", "evidence_unavailable");
     }
     if turn["currentAttemptId"] != attempt["attemptId"] || turn["status"] != "completed" {
@@ -849,18 +899,46 @@ fn text_state(
         }
         return state("ready", "ready");
     }
+    if file != reference["checkpointSha"].is_string() {
+        return state("invalid", "checkpoint_changed");
+    }
+    let delivery = if file {
+        let origin = &workspace["origin"];
+        let receipt = &origin[crate::assignment_publication::WORKSPACE_PUBLICATION_FIELD];
+        if !workspace.is_object()
+            || workspace["project_root"] != scope.project
+            || workspace["task_id"] != *task
+            || origin["delivery"]["taskOutcome"] != "completed"
+            || origin["delivery"]["executorTaskId"] != *task
+        {
+            return state("unknown", "evidence_unavailable");
+        }
+        let delivered = receipt["phase"] == "delivered"
+            && origin["delivery"]["state"] == "delivered"
+            && serde_json::from_value::<crate::assignment_publication::WorktreeReceipt>(
+                receipt["receipt"].clone(),
+            )
+            .is_ok_and(|receipt| {
+                reference["checkpointSha"] == receipt.checkpoint
+                    && origin["delivery"]["headSha"] == receipt.head
+            });
+        json!({"checkpointSha":origin["delivery"]["checkpointSha"],
+            "status":if delivered { "delivered" } else { "pending" }})
+    } else {
+        Value::Null
+    };
     let (status, reason) = evaluate_dependency_edge(
         assignment,
         reference,
         &status,
         &reason,
         &revision,
-        false,
-        &Value::Null,
-        &Value::Null,
+        file,
+        &delivery,
+        workspace,
         scope.owner as i64,
-        &Value::Null,
-        "",
+        &admission,
+        ADMISSION,
     );
     state(&status, &reason)
 }

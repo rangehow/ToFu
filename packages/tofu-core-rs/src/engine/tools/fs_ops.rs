@@ -451,10 +451,9 @@ fn usize_arg(args: &Value, keys: &[&str]) -> Option<usize> {
 }
 
 fn read_single_file(
-    workspace: &Path,
     rel: &str,
     args: &Value,
-    registered_read: &impl Fn(&str, usize) -> Result<FilePrefix, String>,
+    read: &impl Fn(&str, usize) -> Result<(Vec<u8>, bool, u64), String>,
 ) -> Result<String, String> {
     let max_bytes = usize_arg(args, &["max_bytes", "maxBytes"])
         .unwrap_or(DEFAULT_READ_MAX_BYTES)
@@ -470,21 +469,7 @@ fn read_single_file(
     } else {
         max_bytes
     };
-    let (bytes, byte_truncated, total_bytes) = if rel.starts_with(WORKSPACE_URI_PREFIX) {
-        let prefix = registered_read(rel, read_cap)
-            .map_err(|err| format!("Error reading {rel}: {err}"))?;
-        let truncated = prefix.total_bytes > prefix.bytes.len() as u64;
-        (prefix.bytes, truncated, prefix.total_bytes)
-    } else {
-        let resolved = resolve_confined_path(workspace, rel)?;
-        let meta = fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
-        if meta.is_dir() {
-            return Err(format!("Error reading {rel}: path is a directory"));
-        }
-        let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
-            .map_err(|err| format!("Error reading {rel}: {err}"))?;
-        (bytes, truncated, meta.len())
-    };
+    let (bytes, byte_truncated, total_bytes) = read(rel, read_cap)?;
     if looks_binary(&bytes) {
         return Err(format!(
             "Error reading {rel}: binary file detected ({total_bytes} bytes)"
@@ -560,6 +545,42 @@ pub(super) fn tool_read_file_with(
     args: &Value,
     registered_read: impl Fn(&str, usize) -> Result<FilePrefix, String>,
 ) -> (String, bool) {
+    read_files_with(args, |rel, read_cap| {
+        if rel.starts_with(WORKSPACE_URI_PREFIX) {
+            return read_prefix(rel, read_cap, &registered_read);
+        }
+        let resolved = resolve_confined_path(workspace, rel)?;
+        let metadata = fs::metadata(&resolved).map_err(|err| format!("Error reading {rel}: {err}"))?;
+        if metadata.is_dir() {
+            return Err(format!("Error reading {rel}: path is a directory"));
+        }
+        let (bytes, truncated) = read_bounded_bytes(&resolved, read_cap)
+            .map_err(|err| format!("Error reading {rel}: {err}"))?;
+        Ok((bytes, truncated, metadata.len()))
+    })
+}
+
+pub(super) fn tool_read_file_with_prefix(
+    args: &Value,
+    reader: impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> (String, bool) {
+    read_files_with(args, |relative, limit| read_prefix(relative, limit, &reader))
+}
+
+fn read_prefix(
+    relative: &str,
+    limit: usize,
+    reader: &impl Fn(&str, usize) -> Result<FilePrefix, String>,
+) -> Result<(Vec<u8>, bool, u64), String> {
+    let prefix = reader(relative, limit).map_err(|error| format!("Error reading {relative}: {error}"))?;
+    let truncated = prefix.total_bytes > prefix.bytes.len() as u64;
+    Ok((prefix.bytes, truncated, prefix.total_bytes))
+}
+
+fn read_files_with(
+    args: &Value,
+    read: impl Fn(&str, usize) -> Result<(Vec<u8>, bool, u64), String>,
+) -> (String, bool) {
     let reads = args.get("reads").and_then(Value::as_array);
     let paths = args.get("paths").and_then(Value::as_array);
     if let Some(entries) = reads.or(paths) {
@@ -584,7 +605,7 @@ pub(super) fn tool_read_file_with(
                 });
                 continue;
             };
-            match read_single_file(workspace, rel, options, &registered_read) {
+            match read_single_file(rel, options, &read) {
                 Ok(text) => sections.push(format!("=== {rel} ===\n{text}")),
                 Err(err) => {
                     any_error = true;
@@ -601,7 +622,7 @@ pub(super) fn tool_read_file_with(
     else {
         return ("Error: read_file requires path".into(), true);
     };
-    match read_single_file(workspace, rel, args, &registered_read) {
+    match read_single_file(rel, args, &read) {
         Ok(text) => (text, false),
         Err(err) => (err, true),
     }
@@ -703,9 +724,9 @@ fn write_local_file(
     }
 }
 
-struct ParsedEdit {
-    rel_path: String,
-    edit: TextEdit,
+pub(super) struct ParsedEdit {
+    pub(super) rel_path: String,
+    pub(super) edit: TextEdit,
 }
 
 fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdit, String> {
@@ -783,7 +804,7 @@ pub fn tool_edit_file(
     ToolRun::Finished { output, is_error }
 }
 
-fn parse_edits(args: &Value) -> Result<Vec<ParsedEdit>, String> {
+pub(super) fn parse_edits(args: &Value) -> Result<Vec<ParsedEdit>, String> {
     let default_path = args
         .get("path")
         .or_else(|| args.get("Path"))

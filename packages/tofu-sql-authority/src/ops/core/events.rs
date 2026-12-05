@@ -193,12 +193,15 @@ fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard
     Ok(json!({"inserted": count > 0, "task_id": task_id, "sequence": sequence}))
 }
 
-pub(super) fn require_next_chat_sequence(session: &Session<'_>, task_id: &str, sequence: i64) -> OpResult<()> {
-    let last = session.fetch_one(
+fn last_task_sequence(session: &Session<'_>, task_id: &str) -> OpResult<i64> {
+    session.fetch_one(
         "SELECT COALESCE(MAX(sequence), 0) AS last FROM storage_events WHERE task_id=? AND stream_kind='task'",
         &params![task_id],
-    )?.expect("aggregate row").int("last")?;
-    if last.checked_add(1) != Some(sequence) {
+    )?.expect("aggregate row").int("last")
+}
+
+pub(super) fn require_next_chat_sequence(session: &Session<'_>, task_id: &str, sequence: i64) -> OpResult<()> {
+    if last_task_sequence(session, task_id)?.checked_add(1) != Some(sequence) {
         return fail("database_conflict", "Streaming completion event is not the next sequence");
     }
     Ok(())
@@ -224,6 +227,23 @@ pub(crate) fn append_orchestration_role_event(session: &Session<'_>, payload: &P
 }
 
 pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::headless_client_sqlite as client_tools;
+    let client_tail = if payload.contains_key(client_tools::EVENT_BATCH_SCOPE) {
+        let owner = payload.get("events").and_then(Value::as_array).and_then(|events| events.first())
+            .and_then(|event| event["user_id"].as_u64()).filter(|owner| *owner > 0)
+            .ok_or_else(|| crate::error::StorageError::protocol("Invalid headless client-tool event owner"))?;
+        let Some((task, sequence)) = client_tools::event_batch(payload, owner) else {
+            return protocol("Invalid headless client-tool event batch");
+        };
+        super::records::require_live_client_tool_task(session, task, owner)?;
+        let last = last_task_sequence(session, task)?.max(0) as u64;
+        if sequence > last.saturating_add(1) {
+            return fail("database_conflict", "Headless client-tool event sequence has a gap");
+        }
+        Some(last)
+    } else {
+        None
+    };
     let events = match payload.get("events") {
         Some(Value::Array(items)) if !items.is_empty() => items,
         _ => return protocol("Invalid event batch"),
@@ -233,6 +253,12 @@ pub fn event_append_batch(session: &Session<'_>, payload: &Payload) -> OpResult<
     for event in events {
         let Value::Object(item) = event else { return protocol("Invalid event batch item") };
         let result = append_event_row(session, item, false, false)?;
+        if client_tail.is_some_and(|tail| {
+            result.get("rejected").is_some()
+                || (result["inserted"] == true && item["sequence"].as_u64().is_some_and(|seq| seq <= tail))
+        }) {
+            return fail("database_conflict", "Headless client-tool event is fenced or has been pruned");
+        }
         if result["inserted"] == Value::Bool(true) {
             let task = result["task_id"].as_str().expect("task id").to_owned();
             match appended_by_task.iter_mut().find(|(known, _)| *known == task) {
@@ -337,6 +363,30 @@ fn may_read_task_stream(session: &Session<'_>, payload: &Payload, task_id: &str)
     Ok(!text_role::owned_checkpoint(session, task_id, owner)?.is_null())
 }
 
+fn conversation_wire_owns_task(
+    session: &Session<'_>,
+    payload: &Payload,
+    task: &str,
+) -> OpResult<bool> {
+    let conv = required_text_512(payload, "conversation_id")?;
+    let owner = integer(payload, "user_id", None, Some(1), None)?;
+    let root = task.split_once("#agent:").map_or(task, |(root, _)| root);
+    if session.fetch_one(
+        "SELECT 1 FROM storage_generation_attempts a JOIN storage_conversation_turns t \
+         ON t.turn_id=a.turn_id AND t.conversation_id=a.conversation_id \
+         WHERE a.task_id=? AND a.conversation_id=? AND t.user_id=?",
+        &params![root, &conv, owner],
+    )?.is_some() {
+        return Ok(true);
+    }
+    let lookup = json!({"key": root, "user_id": owner});
+    let replay = super::records::task_results_replay_get(
+        session,
+        lookup.as_object().expect("owned task replay lookup"),
+    )?;
+    Ok(replay["conv_id"].as_str() == Some(conv.as_str()))
+}
+
 pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let projection = payload.get("payload_projection").cloned().unwrap_or(Value::from("full"));
     if !eq_str(&projection, "full") && !eq_str(&projection, REQUEST_INSPECTOR_PROJECTION) {
@@ -354,7 +404,20 @@ pub fn event_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     } else {
         (NATIVE_EVENTS_SCOPE, &["after_sequence", "limit"])
     };
-    if !may_read_attempt_events(session, payload, &task_id, scope, page_fields)? {
+    let allowed = if let Some(marker) = payload.get(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+        if marker != true
+            || payload.get("types") != Some(&json!(tofu_contracts::conversation_task_read::WIRE_SNAPSHOT_TYPES))
+            || !payload.keys().all(|field| matches!(field.as_str(),
+                "task_id" | "conversation_id" | "user_id" | "after_sequence" | "limit" | "types"
+            ) || field == tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE)
+        {
+            return protocol("Invalid native conversation wire request");
+        }
+        conversation_wire_owns_task(session, payload, &task_id)?
+    } else {
+        may_read_attempt_events(session, payload, &task_id, scope, page_fields)?
+    };
+    if !allowed {
         return Ok(json!([]));
     }
     let after = integer(payload, "after_sequence", Some(-1), Some(-1), None)?;
@@ -602,6 +665,16 @@ pub fn event_inspector_summary(session: &Session<'_>, payload: &Payload) -> OpRe
         let mut single = Map::new();
         single.insert("task_id".into(), value.clone());
         let task_id = required_text_512(&single, "task_id")?;
+        if let Some(marker) = payload.get(tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+            if marker != true || !payload.keys().all(|field| matches!(field.as_str(),
+                "task_ids" | "conversation_id" | "user_id"
+            ) || field == tofu_contracts::conversation_task_read::NATIVE_WIRE_SCOPE) {
+                return protocol("Invalid native conversation wire summary request");
+            }
+            if !conversation_wire_owns_task(session, payload, &task_id)? {
+                continue;
+            }
+        }
         if !task_ids.contains(&task_id) {
             task_ids.push(task_id);
         }

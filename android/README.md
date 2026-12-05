@@ -240,8 +240,9 @@ reinstates stale fields; swallowing cancellation permits late publication.
 
 Verification: `UrlCredentialsTest`, `ProfileFormTest`, `SessionControllerTest`,
 `UpdateProbeTest`, `HealthProbeTest`, `NativeHttpCancellationTest`, `SecretVaultTest` and the real
-AndroidX `ProfilesViewModelTest`. `tests/test_profile_save_query.py` executes the
-actual Room DAO SQL against in-memory SQLite, not generated Room bindings.
+AndroidX `ProfilesViewModelTest`. Run `./test-local.sh --sql` to execute the
+production Room DAO query and exported schema against in-memory SQLite through
+the locked Rust test harness.
 The local ladder does not prove Compose/Paparazzi/APK packaging, real gateway
 policy, process-kill cookie persistence or on-device intent delivery.
 

@@ -22,6 +22,7 @@ use tofu_db::semantic::{admit_request, AuthenticatedScope};
 use tofu_db::semantic_executor::execute_admitted_request;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const FIXTURE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const HTTP_RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 const PAUSED_STORAGE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -41,8 +42,16 @@ struct FakeAuthority {
 
 #[path = "support/manual_compaction_sql.rs"]
 mod manual_compaction_sql;
+#[path = "support/orchestration_control.rs"]
+mod orchestration_control;
 #[path = "support/automation_reads.rs"]
 mod automation_reads;
+#[path = "support/project_lead_deliverables.rs"]
+mod project_lead_deliverables;
+#[path = "support/conversation_wire.rs"]
+mod conversation_wire;
+#[path = "support/database_backend.rs"]
+mod database_backend;
 #[path = "support/router_reads.rs"]
 mod router_reads;
 #[path = "support/myday_sqlite.rs"]
@@ -81,12 +90,16 @@ mod response_document_publish;
 mod response_surfaces;
 #[path = "support/artifact_owner_reads.rs"]
 mod artifact_owner_reads;
+#[path = "support/artifact_pptx_preview.rs"]
+mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]
 mod paper_podcast_reads;
+#[path = "support/desktop_device_wait_list.rs"]
+mod desktop_device_wait_list;
 #[path = "support/paper_podcast_script.rs"]
 mod paper_podcast_script;
 #[path = "support/paper_shelf_pdfs.rs"]
@@ -95,6 +108,8 @@ mod paper_shelf_pdfs;
 mod native_resource_manifest;
 #[path = "support/desktop_registry_reads.rs"]
 mod desktop_registry_reads;
+#[path = "support/browser_extension_download.rs"]
+mod browser_extension_download;
 #[path = "support/timer_sqlite.rs"]
 mod timer_sqlite;
 #[path = "support/billing_reads.rs"]
@@ -111,6 +126,9 @@ mod scheduler_creator_view;
 mod research_workspace_history;
 #[path = "support/research_workspace_save.rs"]
 mod research_workspace_save;
+#[cfg(target_os = "linux")]
+#[path = "support/project_shared_files.rs"]
+mod project_shared_files;
 #[path = "support/research_manuscript_scaffold.rs"]
 mod research_manuscript_scaffold;
 #[path = "support/research_protocol_draft.rs"]
@@ -293,13 +311,22 @@ fn start_native_authority(root: &Path, enable_search_projection: bool) -> Runnin
 
 #[cfg(target_os = "linux")]
 fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_projection: bool) -> RunningServer {
+    drop(AuthorityDatabase::initialize(&root.join("authority")).unwrap());
+    serve_native_authority_for_owner(root, owner, enable_search_projection)
+}
+
+#[cfg(target_os = "linux")]
+fn serve_native_authority_for_owner(
+    root: &Path,
+    owner: u64,
+    enable_search_projection: bool,
+) -> RunningServer {
     let binary = PathBuf::from(
         std::env::var_os("TOFUDB_CERTIFICATION_BIN")
             .expect("absolute path to a standalone tofu-db built with its default features"),
     );
     assert!(binary.is_absolute() && binary.is_file());
     let data = root.join("authority");
-    drop(AuthorityDatabase::initialize(&data).unwrap());
     let mut command = Command::new(binary);
     command
         .args(["serve", "--data-dir"])
@@ -336,8 +363,10 @@ fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_proje
     authority
 }
 
-fn binary() -> &'static str {
-    env!("CARGO_BIN_EXE_tofu-server")
+fn binary() -> PathBuf {
+    std::env::var_os("TOFU_SERVER_CERTIFICATION_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_tofu-server")))
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -434,7 +463,7 @@ fn start_server_at_connection(
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     let address = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match receiver.recv_timeout(remaining) {
@@ -3006,12 +3035,10 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
         process.env("TOFU_NATIVE_PROVIDER_BASE_URL", provider_url);
         process.env("TOFU_NATIVE_PROVIDER_PROTOCOL", "openai");
     });
-    // Start the mock's request window once the API server can accept the DAG.
-    let model_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let calls = Arc::clone(&model_requests);
+    let (model_call, model_calls) = mpsc::channel();
+    let (model_stop, model_stopped) = mpsc::channel::<()>();
     let model = thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline && calls.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+        while model_stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
             let Ok((mut stream, _)) = provider.accept() else {
                 thread::sleep(Duration::from_millis(5));
                 continue;
@@ -3038,7 +3065,9 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
             stream.write_all(format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
             ).as_bytes()).unwrap();
-            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if model_call.send(()).is_err() {
+                break;
+            }
         }
     });
     let body = json!({"expectedDagRevision":0,"nodes":[
@@ -3046,16 +3075,21 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
         {"nodeId":"second","title":"Synthesize","promptSpec":"Synthesize fixture","model":"fixture","dependsOn":["first"]}
     ]}).to_string();
     let mut stream = TcpStream::connect(server.address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Admission waits for the worker launch before writing the HTTP response.
+    stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
     stream.write_all(format!(
         "POST /api/v4/projects/dags?project_path=%2Ffixture%2Fdag HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: fixture-dag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
     ).as_bytes()).unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream.read_to_string(&mut response).expect("read DAG admission response");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    for call in ["first worker", "dependent worker", "coordinator wake"] {
+        model_calls.recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+            .unwrap_or_else(|error| panic!("missing {call} model call: {error}; HTTP {response}"));
+    }
+    drop(model_stop);
     model.join().unwrap();
-    assert_eq!(model_requests.load(std::sync::atomic::Ordering::SeqCst), 3,
-        "one request per worker and one coordinator wake; HTTP {response}");
+    assert_eq!(model_calls.try_recv(), Err(mpsc::TryRecvError::Disconnected));
 
     for id in ["first", "second"] {
         let node = client.query("project.dispatch.get", json!({

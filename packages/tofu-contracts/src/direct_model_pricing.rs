@@ -6,6 +6,79 @@ use serde_json::{json, Value};
 pub const SINGLE_REQUEST_FORMAT: &str = "tofu.direct-single-request/v1";
 pub const DIRECT_CHAT_REQUEST_PREFIX: &str = "direct-chat:";
 
+/// Original provider usage from one completed OpenAI Chat Completions stream.
+/// Transport and provider completion must both be confirmed before billing.
+#[derive(Default)]
+pub struct OpenAiChatUsage {
+    finish_reason: Option<String>,
+    usage: Option<Value>,
+    done: bool,
+    invalid: bool,
+}
+
+impl OpenAiChatUsage {
+    pub fn observe(&mut self, line: &str) {
+        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
+            return;
+        };
+        if self.done {
+            self.invalid = true;
+            return;
+        }
+        if data == "[DONE]" {
+            self.done = true;
+            return;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            self.invalid = true;
+            return;
+        };
+        if !event.is_object() || event.get("error").is_some_and(|error| !error.is_null()) {
+            self.invalid = true;
+            return;
+        }
+        if let Some(choices) = event.get("choices") {
+            match choices.as_array().map(Vec::as_slice) {
+                Some([choice])
+                    if choice.is_object() && choice.get("index").is_none_or(|index| index == 0) =>
+                {
+                    if let Some(reason) = choice
+                        .get("finish_reason")
+                        .filter(|reason| !reason.is_null())
+                    {
+                        match reason.as_str() {
+                            Some(reason)
+                                if self
+                                    .finish_reason
+                                    .as_deref()
+                                    .is_none_or(|seen| seen == reason) =>
+                            {
+                                self.finish_reason = Some(reason.to_owned());
+                            }
+                            _ => self.invalid = true,
+                        }
+                    }
+                }
+                Some([]) => {}
+                _ => self.invalid = true,
+            }
+        }
+        if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
+            if !usage.is_object() || self.usage.as_ref().is_some_and(|seen| seen != usage) {
+                self.invalid = true;
+            } else if self.usage.is_none() {
+                self.usage = Some(usage.clone());
+            }
+        }
+    }
+
+    pub fn finish(self, terminal_reason: &str) -> Option<Value> {
+        self.usage.filter(|_| {
+            self.done && !self.invalid && self.finish_reason.as_deref() == Some(terminal_reason)
+        })
+    }
+}
+
 pub fn direct_chat_request_id(owner: u64, digest: &str) -> Option<String> {
     (owner > 0 && is_digest(digest))
         .then(|| format!("{DIRECT_CHAT_REQUEST_PREFIX}{owner}:{digest}"))
@@ -93,6 +166,15 @@ impl DirectModelPriceWitness {
     }
 
     pub fn verified_terms(&self, authority: &Value, owner: u64) -> Option<DirectModelPriceTerms> {
+        self.verified_terms_for_protocol(authority, owner, None)
+    }
+
+    pub fn verified_terms_for_protocol(
+        &self,
+        authority: &Value,
+        owner: u64,
+        protocol: Option<&str>,
+    ) -> Option<DirectModelPriceTerms> {
         if !self.valid()
             || authority["owner_user_id"] != owner
             || authority["revision"] != self.revision
@@ -131,6 +213,7 @@ impl DirectModelPriceWitness {
                 connection["connection_id"] == deployment["connection_id"]
                     && connection["provider_access_id"] == access["provider_access_id"]
                     && connection["enabled"] == true
+                    && protocol.is_none_or(|protocol| connection["protocol"] == protocol)
             })?;
         let context = offer["context_window"].as_u64()?;
         let limit = deployment["max_output_tokens"]

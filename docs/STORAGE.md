@@ -5,6 +5,14 @@ running system; Git history contains migration plans and past measurements. Loca
 
 ## One authority
 
+The distributed chart uses `tofu-server probe-storage` to authenticate over
+loopback using the Pod's storage connection document and read the authority's
+readiness. The existing 1.5-second RPC deadline fits the two-second startup
+and readiness probe timeout. `probe-storage --liveness` validates the local
+handoff without connecting to PostgreSQL, so a database outage affects
+readiness while the Kubernetes liveness check can still pass. The offline
+SQLite `tofu-sql-authority status` command serves manual maintenance.
+
 Foreground native RPC admission is FIFO at both the Python session pool and
 the Rust authority mutex. Only the head native waiter polls the mutex; others
 park and retain deadline/cancellation checks. Health-lane lock acquisition,
@@ -28,10 +36,10 @@ Application calls use `StorageClient`; one selected authority owns durable state
 ```text
 route / application service / worker
   -> owner-scoped repository or semantic operation
-  -> StorageClient query | command            (lib/storage/ — client facade)
+  -> StorageClient query | command            (packages/tofu-storage-client/)
   -> selected authority (exclusive process lease)
      -> native storage.v2 -> Rust TofuDB      (packages/tofu-db/ — native authority)
-     OR storage.v1 -> lib/storage_authority_sql/ -> SQLite / PostgreSQL  (SQL authority)
+     OR storage.v1 -> packages/tofu-sql-authority/ -> SQLite / PostgreSQL
 ```
 
 **Default selection and upgrades.** `runtime_guards.load_deployment_configuration`
@@ -67,11 +75,29 @@ Preserve the selected authority and its existing data: a failure is repaired
 within the selected backend, never by silently opening an old SQLite file or
 creating another store. SQL backends remain supported as explicit choices.
 Drivers, physical paths, schema work and SQL stay inside the selected implementation; there is no in-process fallback or runtime store switching. A missing or unhealthy selected authority revokes readiness.
-Linux lifecycle-managed source deployments retain the selected SQL Sidecar in
-the same manager-owned resident host used for native daemons. API detach only
-closes its client; the authority and its crash budget remain alive. SQL keeps
-the authenticated v1 connection handoff, native keeps v2, and the distributed
-preview fence is unchanged. See [resident storage lifecycle](NATIVE_STORAGE_LIFECYCLE.md).
+Linux source deployments start their selected local SQLite Sidecar through
+`tofu-manager`. The manager passes the selected runtime root to
+`tofu-sql-authority serve --backend sqlite` and hands both the API and resident
+executor a private authenticated `storage.v1` connection after verifying
+readiness. The Sidecar holds the lease on that root's `data/tofu.db` until
+the manager drains it. API detach closes the API client while the authority
+continues serving the executor. TofuDB uses the authenticated `storage.v2`
+handoff. Deployments with an external connection document use its declared
+authority. See [resident storage lifecycle](NATIVE_STORAGE_LIFECYCLE.md).
+
+An independent PostgreSQL Sidecar starts with
+`tofu-sql-authority serve --backend postgres --root /app`. With
+`TOFU_STORAGE_CONNECTION_FILE` set to an absolute path in the shared Pod
+volume, it generates a fresh token and publishes a private mode-0600
+loopback connection document after binding. The Sidecar and its client must
+share the same UID. This launch uses signals for shutdown and supplies neither
+`TOFU_STORAGE_TOKEN` nor `TOFU_STORAGE_PARENT_PID`. The manager-supervised
+launch continues to use its injected token and stdin ownership pipe.
+Distributed startup requires `TOFU_DISTRIBUTED_PREVIEW_MODE=read-only`
+and initializes the schema separately through `pg-migrate`. Authenticated
+`system.health` checks the selected PostgreSQL server through a pooled read
+connection so its outage revokes readiness.
+
 See [native storage](STORAGE_TOFUDB.md) for its launch and certification contract.
 With the native authority selected, `TOFUDB_TRANSPORT` (default `auto`)
 chooses how the application reaches the engine: `auto` resolves at launch
@@ -353,36 +379,14 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
   This shared publication avoids a completed native copy appearing absent in
   the panel; backend-specific success returns are insufficient evidence.
 - The panel has no performance benchmark or idle benchmark scheduler. Engine comparison and workload acceptance remain explicit offline harnesses (see `STORAGE_PERFORMANCE_CHARTER.md`), not engine-selection scores in Settings.
-- **Switch refusals keep their cause and typed code.** Problem: `resolve_tofudb_binary` collapsed the supervisor's engine resolution/admission refusal (missing binary, source identity or certification mismatch) to `None`, so the switch reported "engine binary is not installed" even when the binary existed; `kind=exc.code` on a string error was dropped by the v4 Problem adapter, leaving only `bad_request`. Decision: the probe raises `EngineUnavailableError('engine_unavailable', <supervisor reason>)`; `request_switch` re-publishes it as a `SwitchError` carrying that same code and remedy text; the route uses `error_code=exc.code`, which is both an additive legacy-body field and the v4 Problem `code`. The settings owner renders failures through `apiFailureMessage` (the typed error owner: Problem detail, legacy string, envelope detail/hint and request IDs survive, no wire object is ever `String()`-ified) and passes a string Toast type, so a failure is red and readable instead of an info Toast showing `[object Object]`; unexpected non-typed failures stay server faults (500), not client refusals. Alternatives rejected: treating the refusal as an absence hides the remedy; inferring the error shape in each feature owner duplicates parsing and loses request IDs.
-- Backend switching writes `TOFU_PERSONAL_STORAGE_BACKEND` to the project `.env` and takes effect through the existing approval-gated restart — the no-runtime-switching rule above is unchanged. The maintenance-window procedure, settle checkpoint, backup, verification and rollback are in [the cutover runbook](runbooks/TOFUDB_CUTOVER.md). sqlite→tofudb may first run
-  the certified offline import (`tofudb_migration_import`) against a
-  verified snapshot of the live SQLite authority; the import target is a fresh
-  or checkpoint-bound authority, never one holding user content. Each backend
-  keeps its own data; a switch deletes nothing. Status reports `backendSource`
-  and `migrationRequired`; when the default resolver detects legacy SQLite data
-  (`legacy_sqlite`), the panel presents SQLite as the current authority and
-  this same switch starts the import, so the upgrade is explicit and the old
-  store stays readable throughout.
-- **The panel migration owns a write pause and is cancellable.** Problem: the
-  former online-backup path copied a changing WAL-backed source page by page;
-  live writers made SQLite restart the copy continuously, the panel showed only
-  an opaque `snapshot` phase, and there was no way to abandon it. Decision: the
-  migration job first calls `system.begin_migration`, which sets the SQLite
-  writer gate, lets already-accepted jobs drain, and rejects new writes with a
-  retryable `database_unavailable`; only then does it snapshot and import. The
-  UI locks the database panel, publishes phase/domain/row progress from the
-  importer's atomic progress file, and offers `Abandon migration`. Abandoning
-  releases the gate with `system.end_migration` (also cancelling an in-flight
-  backup), reverts a selection already written to `.env`, and deletes only the
-  migration-owned target authority, checkpoint and progress file. The SQLite
-  source is never modified. The gate remains held after a successful import
-  until the approval-gated restart activates TofuDB, so no post-snapshot write
-  can be lost. Alternatives rejected: keep serving writes during the copy
-  (observed multi-terabyte restart thrash and a non-exact snapshot), stop the
-  whole server before the job (no progress or cancel surface), and release the
-  gate on abort after writing `.env` (would boot a partial selection).
-  `system.begin_migration`/`system.end_migration` are private maintenance
-  operations; no ordinary caller may select a backend or suppress writes.
+- The lifecycle manager selects the authority at worker startup. The Rust
+  database settings route returns `409 database_backend_switch_unavailable`
+  for a different backend without staging a configuration change. The former
+  SQLite-to-TofuDB importer was removed with the Python runtime. The native tools can settle a
+  disposable SQLite copy and verify a closed TofuDB authority. A migration must
+  bind the source snapshot and target authority, preserve the verified rollback
+  backup, and preserve the SQLite write pause until an approved target restart.
+  See [the cutover runbook](runbooks/TOFUDB_CUTOVER.md).
 - **Both engines have optional Fast Path, off by default.** SQLite uses capability-gated `TOFU_STORAGE_FASTPATH*`; native uses explicit `TOFU_DB_FASTPATH_DIR` ([native lifecycle](TOFUDB_FASTPATH.md)). The panel distinguishes saved next-launch configuration from actual activation and pending restart. Native local commits are Strict; remote shadow snapshots are asynchronous, so local-volume loss can lose the unreplicated tail. Native activation/fencing locks disable and relocation; exit requires offline verified export, not flipping a checkbox.
 - **TofuDB's reconstructible search projection is required and independent of Fast Path.** It has its own placement controls; changing the index never relocates the database authority. Active/pending/default paths and reset semantics follow [Database path settings](contracts/API_CONTRACT.md#database-path-settings). Before initial status resolves, the panel renders a stable loading structure with disabled actions, never a generic engine's fake state; refresh invalidates editable state and preserves only the loading structure, not stale running-state claims. Failed status disables mutations and offers retry. Normal entry performs no disk capability scan or engine artifact verification; runtime reads, placement discovery and mandatory launch admission are independent.
 - Daemon and embedded launchers share `lib/storage_authority_sql/projection_paths.py`. `TOFUDB_SEARCH_PROJECTION_DIR` overrides persisted `tofudb_search_projection_dir`; custom bases receive an authority-path namespace, preventing shared-disk collisions. No authority bytes are moved or deleted.
@@ -392,6 +396,12 @@ long authority/lock paths and read-only refresh preserving drafts/open folds.
 **Decision: separate authority acceleration from index placement.** Problem: generic static switches appeared before status, then disappeared for TofuDB while the same picker became an index picker; native Fast Path existed but lacked a panel entry. Keep independent optional Fast Path, required search index and verified backup sections with explicit configured/active/pending witnesses. Reject equating search with Fast Path, claiming an absent runtime witness is active, and silently disabling a fenced native authority. Search candidates may be ephemeral because the index is reconstructible; authority/front and backup candidates may not.
 
 ## Owners and entry points
+
+The distributed chart's pre-install and pre-upgrade Job runs
+`tofu-sql-authority pg-migrate` against the mounted PostgreSQL DSN file. Its
+integrity CronJob uses `pg-integrity-check` against the same secret file.
+The integrity command reads the PostgreSQL primary and data checksums status
+through one connection and fails if the server is unreachable or in recovery.
 
 | Concern | Owner |
 |---|---|
@@ -3211,6 +3221,11 @@ sending a request, the client rejects owner mismatches, generic record keys
 outside the verified project namespaces, tenant-bound SQL sessions, and worker
 operations that cannot enforce the configured owner. The public consultation
 capability requires an owner-scoped worker execution path.
+
+The authenticated SQLite transport serves Project Coordination progress and
+shared-file records by exact owner-prefixed key. Task history and report
+links use one owner and project partition per listing, including both
+pagination bounds. All four reads require the connection owner explicitly.
 
 A SQLite Sidecar advertising `ownerScopedManualCompaction: 1` also serves
 the Rust manual compaction route. The bridge maps its recovery records to

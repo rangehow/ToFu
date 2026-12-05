@@ -10,6 +10,7 @@
 //! `_automation_events.py`). Storage inputs are checked by the Draft 2020-12
 //! subset in `schema` (`contract.py::storage_input_validator`).
 
+pub(crate) mod agent;
 mod approval;
 mod definitions;
 mod events;

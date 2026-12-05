@@ -8,18 +8,17 @@ use serde_json::{json, Map, Value};
 
 use crate::io_plane::coerce_list;
 
-pub const SCHEMA_ID: &str = "tofu.orchestration/v1";
+pub use tofu_contracts::orchestration_subflow::{MAX_SUBFLOW_DEPTH, SCHEMA_ID};
 pub const NODE_TYPE_ORDER: &[&str] = &["role", "subflow", "control"];
 pub const MAX_NAME_LEN: usize = 120;
 pub const MAX_NODES: usize = 200;
-pub const MAX_SUBFLOW_DEPTH: usize = 5;
 
 pub const MAX_OBJECTIVE_LEN: usize = 4000;
 pub const MAX_LIST_ITEMS: usize = 20;
 pub const MAX_LIST_ITEM_LEN: usize = 500;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 512;
 
-pub const DEFAULT_MAX_ITERATIONS: i64 = 10;
+pub use tofu_contracts::orchestration_passive_loop::DEFAULT_MAX_ITERATIONS;
 pub const DEFAULT_EXECUTOR_MAX_ITERATIONS: i64 = 12;
 pub const MAX_EXECUTOR_MAX_ITERATIONS: i64 = 64;
 pub const DEFAULT_GOAL_MAX_ITERATIONS: i64 = 40;
@@ -290,15 +289,7 @@ pub fn resolve_isolation(node: &Value) -> String {
 }
 
 pub fn resolve_scope(node: &Value) -> String {
-    if let Some(scope) = node_params(node)
-        .and_then(|p| p.get("scope"))
-        .and_then(Value::as_str)
-    {
-        if VALID_SCOPES.contains(&scope) {
-            return scope.to_string();
-        }
-    }
-    "inline".to_string()
+    tofu_contracts::orchestration_subflow::subflow_scope(node).to_owned()
 }
 
 // ── FieldSpec builders & schemas ────────────────────────────────────────

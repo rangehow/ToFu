@@ -597,11 +597,19 @@ a newer unsaved edit survives an older response.
 Confirmed addresses and stored/preseeded bases
 retain their explicit parsing context when normalized again. Alternatives considered: a
 fixed `/proxy/<port>` regex (the previous tab detector) misses other gateway
-prefixes; probing serially multiplies the deadline by path depth. The server's
-`?base=` preseed check (`routes/browser.py::_external_base_url`) stays a strict
-same-host gate; its output is resolved by the same worker authority before
-storage or logging. A rejected preseed address is not used for connection;
+prefixes; probing serially multiplies the deadline by path depth. The native
+download handler checks the supplied `?base=` against the request host and
+verifies the originating page when a referrer is available. The extension
+resolves the same address through its worker authority before storage or logging.
+A rejected preseed address is not used for connection;
 normal startup detection still runs, and a configured address takes priority.
+The authenticated download requires the caller's chat grant. It packages the
+installed runtime files and provisions one fresh credential restricted to
+`agents:bridge` under the caller's owner and tenant. Missing distribution files
+or credential storage failure return an HTTP error. HEAD verifies the package
+without provisioning a credential. The ZIP response is private and uses
+`Cache-Control: no-store`. Both native authorities are exercised by the
+composed server's `browser_extension_download` integration test.
 Tests: `tests/browser/test_browser_server_url.py` and the packaged Chromium
 popup contract in `tests/browser/test_browser_extension_worker_package.py`.
 The server-URL suite also joins the shipped popup's save handler, synthetic

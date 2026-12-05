@@ -1,6 +1,7 @@
 //! Evidence for settling one durable human effect on its original Run.
 
 use crate::orchestration_control_recovery::{original_control_history, ControlSourceHistory};
+use crate::orchestration_role_chain::human_gate_branch_path;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
@@ -11,7 +12,9 @@ pub const OPEN_FIELD: &str = "native_human_gate_open";
 #[serde(deny_unknown_fields)]
 pub struct HumanGateOpening {
     pub definition: Map<String, Value>,
-    pub events: [Value; 5],
+    pub events: Vec<Value>,
+    #[serde(default)]
+    pub first_edge_branch: bool,
 }
 
 impl HumanGateOpening {
@@ -25,6 +28,10 @@ impl HumanGateOpening {
         let id = request["request_id"].as_str()?;
         let (source, effect) = id.strip_prefix("dg.")?.rsplit_once('.')?;
         let node_id = request["node_id"].as_str()?;
+        let [before, _] = branch_events(&self.definition, node_id, self.first_edge_branch)?;
+        if !same_branch_events(&before, &self.events[3..self.events.len() - 2]) {
+            return None;
+        }
         let deadline = request["continuation"]["expires_at"].as_f64()?;
         let gate = self
             .definition
@@ -55,7 +62,7 @@ impl HumanGateOpening {
                 Value::String(input.to_owned()),
             ),
             (
-                &self.events[3]["input_hash"],
+                &self.events[self.events.len() - 2]["input_hash"],
                 serde_json::json!([gate, request["continuation"]["context"]]),
             ),
         ] {
@@ -68,9 +75,31 @@ impl HumanGateOpening {
     }
 }
 
+fn branch_events(
+    definition: &Map<String, Value>,
+    node_id: &str,
+    first_edge_branch: bool,
+) -> Option<[Vec<Value>; 2]> {
+    if first_edge_branch {
+        return human_gate_branch_path(definition, node_id);
+    }
+    let nodes = definition.get("nodes")?.as_array()?;
+    (!nodes.iter().any(|node| node["kind"] == "branch")).then(|| [Vec::new(), Vec::new()])
+}
+
+pub fn same_branch_events(expected: &[Value], actual: &[Value]) -> bool {
+    expected.len() == actual.len() && expected.iter().zip(actual).all(|(expected, actual)| {
+        let mut actual = actual.clone();
+        if let Some(object) = actual.as_object_mut() {
+            object.remove("seq");
+        }
+        *expected == actual
+    })
+}
+
 /// A run that has entered exactly one human effect and no other effects.
 pub fn pause(events: &[Value]) -> Option<&Value> {
-    let [start, ready, flow, entered, request] = events else {
+    let [start, ready, flow, picks @ .., entered, request] = events else {
         return None;
     };
     if !matches!(
@@ -79,6 +108,7 @@ pub fn pause(events: &[Value]) -> Option<&Value> {
     ) || start["type"] != "execution_journal_start"
         || ready["type"] != "execution_journal_ready"
         || flow["type"] != "flow_start"
+        || picks.iter().any(|event| event["type"] != "branch_pick")
         || entered["type"] != "execution_effect_started"
         || entered["kind"] != "human"
         || entered.get("invocation_id").is_some()
@@ -122,7 +152,9 @@ pub struct HumanGateDecision {
     pub request_id: String,
     pub mode: String,
     pub answer: Value,
-    pub events: [Value; 3],
+    pub events: Vec<Value>,
+    #[serde(default)]
+    pub first_edge_branch: bool,
     #[serde(default)]
     pub legacy_expiry: bool,
     #[serde(default)]
@@ -131,7 +163,7 @@ pub struct HumanGateDecision {
 
 impl HumanGateDecision {
     pub fn final_text(&self) -> Option<&str> {
-        self.events[0]["result"]["context"].as_str()
+        self.events.first()?["result"]["context"].as_str()
     }
 
     pub fn into_new_events(self) -> impl Iterator<Item = Value> {
@@ -142,7 +174,9 @@ impl HumanGateDecision {
             .filter_map(move |(index, event)| (index != 1 || !reuse_resolution).then_some(event))
     }
 
-    pub fn terminal_status(&self, page: &Value, now_seconds: f64) -> Option<&'static str> {
+    pub fn terminal_status(
+        &self, definition: &Value, page: &Value, now_seconds: f64,
+    ) -> Option<&'static str> {
         if page["caught_up"] != true
             || page["cursor_reset"] != false
             || page["next_cursor"].as_u64() != Some(self.source_cursor)
@@ -150,15 +184,21 @@ impl HumanGateDecision {
             return None;
         }
         let events = page["events"].as_array()?;
-        let request = if self.legacy_expiry {
+        let (request, opening) = if self.legacy_expiry {
             if !self.answer.is_null() || self.owner_cancel {
                 return None;
             }
-            legacy_expiry_pause(events)?
+            (legacy_expiry_pause(events)?, events.split_last()?.1)
         } else {
-            pause(events)?
+            (pause(events)?, events.as_slice())
         };
         if request["request_id"] != self.request_id || request["mode"] != self.mode {
+            return None;
+        }
+        let [before, after] = branch_events(
+            definition.as_object()?, request["node_id"].as_str()?, self.first_edge_branch,
+        )?;
+        if !same_branch_events(&before, &opening[3..opening.len() - 2]) {
             return None;
         }
         let deadline = request["continuation"]["expires_at"].as_f64()?;
@@ -194,7 +234,13 @@ impl HumanGateDecision {
         };
         let aborted = matches!(resolution, "cancelled" | "rejected");
         let terminal = if aborted { "aborted" } else { "done" };
-        let [claim, resolved, complete] = &self.events;
+        let [claim, resolved, picks @ .., complete] = self.events.as_slice() else {
+            return None;
+        };
+        let expected = if aborted { &[][..] } else { after.as_slice() };
+        if !same_branch_events(expected, picks) {
+            return None;
+        }
         if claim["type"] != "execution_effect_completed"
             || claim["kind"] != "human"
             || claim["key"] != request["continuation"]["key"]

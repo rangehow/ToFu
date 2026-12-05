@@ -3,6 +3,8 @@
 pub const NATIVE_BOUNDS_SCOPE: &str = "_nativeConversationAttemptBounds";
 pub const NATIVE_EVENTS_SCOPE: &str = "_nativeConversationAttemptEvents";
 pub const NATIVE_ROUND_RECEIPTS_SCOPE: &str = "_nativeConversationAttemptRoundReceipts";
+pub const NATIVE_WIRE_SCOPE: &str = "_nativeConversationWire";
+pub const WIRE_SNAPSHOT_TYPES: [&str; 2] = ["messages_snapshot", "tool_wire_projection"];
 pub const ROUND_ENTRY_TYPE: &str = "round_start";
 pub const ROUND_RECEIPT_TYPES: [&str; 2] = [ROUND_ENTRY_TYPE, "round_usage"];
 

@@ -27,7 +27,7 @@ spec:
         - name: migrate
           image: {{ include "tofu.apiImage" . }}
           imagePullPolicy: {{ .Values.images.pullPolicy }}
-          command: ["tofu-sql-authority", "pg-migrate"]
+          command: ["tofu-sql-authority", "pg-migrate", "--dsn-file", "/run/secrets/tofu/postgres-dsn"]
           env:
 {{ include "tofu.commonEnv" (dict "root" . "role" "scheduler") | indent 12 }}
           securityContext:

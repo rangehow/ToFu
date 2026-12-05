@@ -1,7 +1,7 @@
 //! Admission for named TCP services offered by paired providers.
 
 use super::{
-    load_config, now_millis, public_page::offered_providers, registered, NativeRoutes,
+    load_config, now_millis, public_page::{offered_providers, LiveBindings}, registered, NativeRoutes,
     RouteStorageError,
 };
 use crate::{
@@ -23,7 +23,7 @@ use tofu_resource_fabric::{
         tcp_service::{self, OpenRequest, TcpService, OPEN_PATH},
         NetworkServiceExport,
     },
-    NodeId, ServiceId,
+    Inventory, NodeId, ServiceId,
 };
 
 pub(super) async fn approve(
@@ -157,33 +157,12 @@ impl NativeRoutes {
             None => home.clone(),
         };
         let (config, revision) = load_config(self, owner).await?;
-        let exports = registered::config_list::<NetworkServiceExport>(&config, "network_exports")
-            .map_err(super::integrity_err)?
-            .into_iter()
-            .filter(|export| {
-                TcpService::from_export(export).is_some_and(|service| service.id() == id)
-                    && tcp_service::allows_consumer(export, &consumer_id, &home)
-            })
-            .collect::<Vec<_>>();
-        if exports.is_empty() {
-            return Ok(None);
-        }
-        let source = consumer
-            .as_ref()
-            .map(|link| (&consumer_id, link.credential.as_str()));
         let Some((mut inventory, mut providers)) = self
-            .egress_provider_inventory(owner, tenant, source, exports)
+            .live_tcp_inventory(owner, consumer.as_ref(), &consumer_id, &config, |candidate| candidate == id)
             .await?
         else {
             return Ok(None);
         };
-        providers.retain(|_, (binding, _)| {
-            self.desktop_commands
-                .web_feature_available(binding, tcp_service::FEATURE)
-        });
-        inventory
-            .network_exports
-            .retain(|export| providers.contains_key(&export.provider_node_id));
         loop {
             let now = now_millis() as f64 / 1000.0;
             let Some((provider, service, grant)) =
@@ -227,6 +206,72 @@ impl NativeRoutes {
                 .network_exports
                 .retain(|export| export.provider_node_id != provider);
         }
+    }
+
+    async fn live_tcp_inventory(
+        &self,
+        owner: i64,
+        consumer: Option<&Link>,
+        consumer_id: &NodeId,
+        config: &Map<String, Value>,
+        includes: impl Fn(&ServiceId) -> bool,
+    ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
+        let tenant = consumer.map_or("", |link| link.tenant.as_str());
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let exports = registered::config_list::<NetworkServiceExport>(config, "network_exports")
+            .map_err(super::integrity_err)?
+            .into_iter()
+            .filter(|export| {
+                TcpService::from_export(export).is_some_and(|service| includes(service.id()))
+                    && tcp_service::allows_consumer(export, consumer_id, &home)
+            })
+            .collect::<Vec<_>>();
+        if exports.is_empty() {
+            return Ok(None);
+        }
+        let source = consumer
+            .as_ref()
+            .map(|link| (consumer_id, link.credential.as_str()));
+        let Some((mut inventory, mut providers)) = self
+            .egress_provider_inventory(owner, tenant, source, exports)
+            .await?
+        else {
+            return Ok(None);
+        };
+        providers.retain(|_, (binding, _)| {
+            self.desktop_commands
+                .web_feature_available(binding, tcp_service::FEATURE)
+        });
+        inventory
+            .network_exports
+            .retain(|export| providers.contains_key(&export.provider_node_id));
+        Ok(Some((inventory, providers)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) async fn check_tcp_service_placement(
+        &self,
+        owner: i64,
+        consumer: &Link,
+        consumer_id: &NodeId,
+        config: &Map<String, Value>,
+        ids: &std::collections::BTreeSet<ServiceId>,
+    ) -> tofu_resource_fabric::error::Result<()> {
+        use tofu_resource_fabric::error::{codes, FabricError};
+        let current = self.live_tcp_inventory(owner, Some(consumer), consumer_id, config, |id| ids.contains(id))
+            .await.map_err(|_| FabricError::new(codes::NETWORK_UNAVAILABLE, "The TCP service inventory is unavailable."))?;
+        let now = now_millis() as f64 / 1000.0;
+        for id in ids {
+            if !current.as_ref().is_some_and(|(inventory, _)| {
+                tcp_service::place_tcp_service(inventory, consumer_id, id, now).is_some()
+            }) {
+                return Err(FabricError::new(
+                    codes::NETWORK_UNAVAILABLE,
+                    format!("No currently eligible route from {consumer_id} to {}.", address(id)),
+                ));
+            }
+        }
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]

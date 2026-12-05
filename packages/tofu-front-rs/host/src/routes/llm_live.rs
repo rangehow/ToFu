@@ -14,7 +14,7 @@ use crate::routes::http_client::{
 };
 use crate::routes::tasks::{clear_task_abort_requested, is_task_abort_requested};
 use crate::routes::{
-    now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, tenant_id_str,
+    now_millis, now_seconds, parse_json_body, random_hex, require_owner_id, sha256_hex, tenant_id_str,
     v4_bad_request, v4_forbidden, v4_internal_error, v4_json_response, v4_problem_with_code,
     v4_service_unavailable, v4_storage_problem, v4_status_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
@@ -29,7 +29,7 @@ use tokio::sync::mpsc;
 mod client_task;
 mod direct_chat_billing;
 pub(crate) mod task_journal;
-use task_journal::{SqliteChatMode, TaskJournal};
+use task_journal::{TaskJournalMode, TaskJournal};
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
@@ -259,11 +259,7 @@ pub(crate) fn build_upstream_chat_request(
             body.insert("tools".to_owned(), tl.clone());
         }
     }
-    let url = if target.base_url.ends_with("/chat/completions") {
-        target.base_url.clone()
-    } else {
-        format!("{}/chat/completions", target.base_url)
-    };
+    let url = tofu_core_utils::provider_endpoint::openai_chat(&target.base_url);
     let bytes = serde_json::to_vec(&Value::Object(body)).unwrap_or_else(|_| b"{}".to_vec());
     (url, hdrs, bytes)
 }
@@ -389,11 +385,11 @@ async fn persist_task_upsert(
     model: &str,
     messages: &[Value],
     provider_id: Option<&str>,
-    sqlite_chat_mode: Option<SqliteChatMode>,
+    journal_mode: Option<TaskJournalMode>,
 ) -> Result<TaskJournal, RouteStorageError> {
     let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
-    if let Some(mode) = sqlite_chat_mode {
-        journal.scope_sqlite_completion(mode);
+    if let Some(mode) = journal_mode {
+        journal.configure_headless(mode);
     }
     let mut details = json!({"model": model});
     if let Some(provider_id) = provider_id {
@@ -729,12 +725,12 @@ async fn handle_chat_completions(
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let completion_id = format!("chatcmpl-{task_id}");
-    let sqlite_chat_mode = if conv_id.as_deref().is_none_or(str::is_empty)
+    let journal_mode = if conv_id.as_deref().is_none_or(str::is_empty)
         && routes.route_store().bound_sqlite_owner().is_some()
     {
         match (stream, target.protocol.as_str()) {
-            (false, _) => Some(SqliteChatMode::Blocking),
-            (true, "openai") => Some(SqliteChatMode::Streaming),
+            (false, _) => Some(TaskJournalMode::Blocking),
+            (true, "openai") => Some(TaskJournalMode::Streaming),
             _ => None,
         }
     } else {
@@ -743,7 +739,7 @@ async fn handle_chat_completions(
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
         Some(&target.provider_id),
-        sqlite_chat_mode,
+        journal_mode,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -948,7 +944,7 @@ async fn handle_chat_stream_direct(
         });
         let mut terminal_chunk = None;
         let mut anthropic_stopped = false;
-        let mut paid_usage = direct_chat_billing::StreamUsage::default();
+        let mut paid_usage = tofu_contracts::direct_model_pricing::OpenAiChatUsage::default();
         while let Some(line) = line_rx.recv().await {
             if settlement.is_some() {
                 paid_usage.observe(&line);
@@ -980,7 +976,11 @@ async fn handle_chat_stream_direct(
             let _ = tx.send(sse_task_error(failure)).await;
         }
         let paid_ok = if let Some(settlement) = settlement {
-            if let Err(error) = paid_usage.finish(settlement, failure.is_none()).await {
+            let usage = terminal_chunk
+                .as_ref().filter(|_| failure.is_none())
+                .and_then(|chunk| chunk.finish_reason.as_deref())
+                .and_then(|reason| paid_usage.finish(reason));
+            if let Err(error) = direct_chat_billing::settle_stream_usage(settlement, usage).await {
                 let _ = tx.send(direct_chat_billing::error_event(&error)).await;
                 false
             } else {
@@ -1087,34 +1087,12 @@ async fn handle_agent_run(
     let preferred_provider = obj.get("routing").and_then(|routing| routing["preferred_provider_id"].as_str())
         .or(preferred_provider);
     let tenant = tenant_id_str(Some(ctx));
-    let task_id = format!(
-        "agent_{}",
-        random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
-    );
-    if let Some(tools) = client_tools {
-        let target = match obj.get("model").and_then(Value::as_object) {
-            Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
-                Ok(target) => target,
-                Err(message) => return v4_bad_request(method, message, path, request_id),
-            },
-            None => match resolve_owner_provider_target(
-                routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
-            ).await {
-                Ok(target) => client_task::Provider::Direct(target),
-                Err(message) => return v4_service_unavailable(method, &message, path, request_id),
-            },
-        };
-        return client_task::start(
-            routes, ctx, owner_id, &task_id, conv_id.as_deref(), messages, system_prompt, tools,
-            target, temperature, max_tokens, is_async, method, path, request_id,
-        ).await;
-    }
-    let free_standalone_agent = obj.get("model").is_some_and(Value::is_object)
-        && !is_async && !stream && trajectory == "none"
-        && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false))
-        && ["conversation_id", "conv_id"].iter().all(|key| {
-            obj.get(*key).is_none_or(|value| value.is_null() || value == "")
-        })
+    let store = routes.route_store();
+    let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
+        obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
+    });
+    let standalone_text = obj.get("model").is_some_and(Value::is_object)
+        && trajectory == "none" && !conversation_bound
         && obj.get("tools").is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
         && obj.keys().all(|key| matches!(
             key.as_str(),
@@ -1125,6 +1103,107 @@ async fn handle_agent_run(
             matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
                 && message["content"].is_string()
         });
+    let async_text = standalone_text && is_async
+        && obj.get("stream").is_none_or(|value| value == false)
+        && obj.get("async").is_none_or(Value::is_boolean);
+    let wallet_enabled = (client_tools.is_some() || async_text) && direct_chat_billing::has_wallet(ctx)
+        && super::billing::billing_enabled(&routes.data_dir());
+    let bound_sqlite = store.bound_sqlite_owner().is_some();
+    let wallet_tenant = wallet_enabled.then(|| store.bound_tofudb_tenant()).flatten();
+    let wallet_async_text = wallet_enabled && async_text
+        && (bound_sqlite || wallet_tenant.is_some());
+    let empty_tools = Value::Array(Vec::new());
+    let session_tools = client_tools.or(wallet_async_text.then_some(&empty_tools));
+    let sqlite_session = session_tools.is_some() && bound_sqlite;
+    let tofudb_tenant = wallet_tenant.filter(|_| session_tools.is_some());
+    let scoped_session = sqlite_session || tofudb_tenant.is_some();
+    let prefix = if scoped_session {
+        tofu_contracts::headless_client_sqlite::TASK_PREFIX
+    } else {
+        "agent_"
+    };
+    let mut task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
+    if let Some(tools) = session_tools {
+        let target = if scoped_session {
+            if !tenant.is_empty() || conversation_bound {
+                let detail = if wallet_async_text {
+                    "Wallet-backed text sessions require a standalone request under the configured owner."
+                } else if sqlite_session {
+                    "SQLite client tools require a standalone owner request."
+                } else {
+                    "Wallet-backed client tools require a standalone request under the configured owner."
+                };
+                return super::v4_problem_with_code(
+                    method, StatusCode::UNPROCESSABLE_ENTITY, "database_unsupported",
+                    detail, path, request_id,
+                );
+            }
+            let mut birth_nonce = None;
+            let mut replay_digest = None;
+            if headers.contains_key("idempotency-key") {
+                match direct_chat_billing::scoped_headless_birth(owner_id, ctx, headers, tofudb_tenant) {
+                    Ok((id, nonce)) => {
+                        task_id = id;
+                        birth_nonce = Some(nonce);
+                    }
+                    Err(error) => return super::v4_problem(
+                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    ),
+                }
+                let digest = sha256_hex(tofu_contracts::legacy_json::canonical_json_str(&json!([is_async, obj])).as_bytes());
+                if let Some(response) = client_task::replay(routes, ctx, owner_id, &task_id, &digest, is_async, method, path, request_id).await {
+                    return response;
+                }
+                replay_digest = Some(digest);
+            }
+            let selection = match structured_chat_selection(&obj) {
+                Ok(Some(selection)) => selection,
+                Ok(None) => return v4_bad_request(method, "Scoped client tools require a structured model selection.", path, request_id),
+                Err(detail) => return v4_bad_request(method, detail, path, request_id),
+            };
+            let target = match super::http_client::resolve_owner_headless_chat_target(
+                routes, owner_id, &tenant, &selection, direct_chat_billing::has_wallet(ctx), tofudb_tenant.is_some(),
+            ).await {
+                Ok(target) => target,
+                Err(detail) if tofudb_tenant.is_some() => return v4_problem_with_code(
+                    method, StatusCode::SERVICE_UNAVAILABLE, "headless_wallet_route_unavailable",
+                    &format!("{detail} Standalone wallet requests need an explicit zero-price deployment or a priced OpenAI Chat or Anthropic Messages deployment on a local identity."),
+                    path, request_id,
+                ),
+                Err(detail) => return v4_service_unavailable(method, &detail, path, request_id),
+            };
+            let billing = if let Some(offer) = &target.paid_chat {
+                let output = max_tokens.map_or(offer.output_limit, |asked| asked.min(offer.output_limit));
+                if output == 0 {
+                    return v4_bad_request(method, "max_tokens must be positive.", path, request_id);
+                }
+                let Some(paid) = direct_chat_billing::paid_headless_route(routes, ctx, owner_id, &target, offer, output, tofudb_tenant) else {
+                    return v4_service_unavailable(method, "The native wallet owner cannot admit this request.", path, request_id);
+                };
+                Some(Box::new(paid))
+            } else { None };
+            client_task::Provider::ScopedClientTools { target, billing, birth_nonce, replay_digest, tofudb_tenant }
+        } else {
+            match obj.get("model").and_then(Value::as_object) {
+                Some(model) => match client_task::owner_route(model, obj.get("routing"), preferred_provider, &tenant) {
+                    Ok(target) => target,
+                    Err(message) => return v4_bad_request(method, message, path, request_id),
+                },
+                None => match resolve_owner_provider_target(
+                    routes, owner_id, &tenant, requested_model, preferred_provider, "chat",
+                ).await {
+                    Ok(target) => client_task::Provider::Direct(target),
+                    Err(message) => return v4_service_unavailable(method, &message, path, request_id),
+                },
+            }
+        };
+        return client_task::start(
+            routes, ctx, owner_id, &task_id, conv_id.as_deref(), messages, system_prompt, tools,
+            target, temperature, max_tokens, is_async, method, path, request_id,
+        ).await;
+    }
+    let free_standalone_agent = standalone_text && !is_async && !stream
+        && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false));
     let target_res = if free_standalone_agent {
         let selection = match structured_chat_selection(&obj) {
             Ok(Some(selection)) => selection,
@@ -1148,8 +1227,8 @@ async fn handle_agent_run(
     }
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
-        (free_standalone_agent && routes.route_store().bound_sqlite_owner().is_some())
-            .then_some(SqliteChatMode::FreeAgent),
+        (free_standalone_agent && bound_sqlite)
+            .then_some(TaskJournalMode::FreeAgent),
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

@@ -160,4 +160,6 @@ pub struct RemoteMutation {
 #[cfg(unix)]
 mod checkpoint;
 #[cfg(unix)]
-pub use checkpoint::{apply_remote_mutation, apply_remote_upload, execute_remote_command, seal_remote_mutation};
+pub use checkpoint::{
+    apply_remote_mutation, apply_remote_upload, execute_remote_command, seal_remote_mutation,
+};

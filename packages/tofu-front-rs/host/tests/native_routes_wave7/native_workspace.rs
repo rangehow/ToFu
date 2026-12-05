@@ -245,6 +245,23 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             ["native_roots"]
             .is_array()
     );
+    let (_, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+    let offered = &catalog["data"]["resource_center"]["discovered"]["workspaces"][0];
+    assert_eq!(offered["node_id"], "fixture-native");
+    assert_eq!(offered["directory_id"], "fixture-native.destination");
+    assert!(!offered.to_string().contains(target.to_str().unwrap()));
+    let adopt = json!({
+        "operation":"register_workspace",
+        "paired_workspace":{"node":"Native fixture","name":"Project destination","workspace_write":true},
+    });
+    let mut unknown = adopt.clone();
+    unknown["paired_workspace"]["directory"] = json!("/unadvertised");
+    let (status, _, _) = send_raw(
+        address, "POST", collection, &admin, unknown.to_string().as_bytes(),
+    ).await;
+    assert_eq!(status, 400);
+    let mut adopt = adopt;
+    adopt["paired_workspace"]["directory_id"] = offered["directory_id"].clone();
     let (status, _, draft) = send_raw(
         address,
         "POST",
@@ -254,6 +271,12 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     )
     .await;
     assert_eq!(status, 201, "{draft}");
+    let preview = &draft["data"]["preview"];
+    assert_eq!(preview["node_name"], "Native fixture");
+    let workspace_id = preview["workspace_id"].as_str().unwrap();
+    assert_eq!(preview["address"], format!("tofu://workspace/{workspace_id}/files/"));
+    assert_eq!(preview["intent"]["native"]["filesystem_id"], "native-volume");
+    assert!(!draft.to_string().contains("fixture-bridge"));
     assert_eq!(
         draft["data"]["preview"]["resource_id"],
         "fixture-native.destination"
@@ -269,6 +292,13 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
     assert_eq!(status, 200, "{receipt}");
     assert_eq!(receipt["data"]["state"], "applied");
+    let (_, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+    let center = &catalog["data"]["resource_center"];
+    assert!(center["discovered"]["workspaces"].is_null());
+    let approved = center["workspaces"].as_array().unwrap().iter()
+        .find(|workspace| workspace["id"] == workspace_id).unwrap();
+    assert_eq!(approved["bindings"][0]["uri"], preview["address"]);
+    assert_eq!(approved["bindings"][0]["primary"], true);
     let root = store.records.lock().unwrap()[&("resource_fabric_config".into(), "1".into())].0
         ["native_roots"][0]
         .clone();
@@ -339,7 +369,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
                 WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
             let mut execution_grant = adopt.clone();
-            execution_grant["workspace_exec"] = json!(true);
+            execution_grant["paired_workspace"]["workspace_exec"] = json!(true);
             let (status, _, draft) = send_raw(address, "POST", collection, &admin,
                 execution_grant.to_string().as_bytes()).await;
             assert_eq!(status, 201, "{draft}");

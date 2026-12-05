@@ -1049,11 +1049,8 @@ fn prepare_scoped(
                 ("Authorization".to_owned(), format!("Bearer {api_key}")),
             ];
             headers.extend(extra);
-            (
-                to_chat(&body, route)?,
-                format!("{base}/chat/completions"),
-                headers,
-            )
+            let url = tofu_core_utils::provider_endpoint::openai_chat(route.base_url);
+            (to_chat(&body, route)?, url, headers)
         }
         Protocol::Anthropic => {
             let url = if base.ends_with("/messages") {

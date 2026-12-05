@@ -268,32 +268,34 @@
         };
         gate.armed.store(true, std::sync::atomic::Ordering::Release);
         let encoder = std::thread::spawn(move || {
+            // Completion or unwind before reaching the gate closes the channel.
+            let _entered_sender = entered_sender;
             let outcome = encode_rotation_segments(&snapshot);
             (snapshot, outcome)
         });
-        let entered = entered_receiver.recv_timeout(std::time::Duration::from_secs(2));
-        let writer_engine = Arc::clone(&engine);
-        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-        let writer = std::thread::spawn(move || {
-            let mut engine = writer_engine.lock().unwrap();
-            let result = engine.commit_transaction(b"second", &[b"independent successor payload"])
-                .and_then(|commit| {
-                    assert_eq!(engine.transaction_at(1)?.unwrap().envelope.inline_payload, b"first");
-                    assert_eq!(engine.transaction_at(2)?.unwrap().envelope.inline_payload, b"second");
-                    assert_eq!(engine.transaction_snapshot()?.len(), 2);
-                    assert_eq!(engine.read_block(commit.block_ids[0])?, b"independent successor payload");
-                    Ok((commit.sequence, engine.state.active_log_generation))
-                });
-            sender.send(result).unwrap();
+        let entered = entered_receiver.recv_timeout(std::time::Duration::from_secs(30));
+        let committed = entered.is_ok().then(|| {
+            let writer_engine = Arc::clone(&engine);
+            std::thread::spawn(move || {
+                let mut engine = writer_engine.lock().unwrap();
+                let commit = engine.commit_transaction(b"second", &[b"independent successor payload"])?;
+                assert_eq!(engine.transaction_at(1)?.unwrap().envelope.inline_payload, b"first");
+                assert_eq!(engine.transaction_at(2)?.unwrap().envelope.inline_payload, b"second");
+                assert_eq!(engine.transaction_snapshot()?.len(), 2);
+                assert_eq!(engine.read_block(commit.block_ids[0])?, b"independent successor payload");
+                Ok::<_, io::Error>((commit.sequence, engine.state.active_log_generation))
+            })
+            .join()
         });
-        let committed = receiver.recv_timeout(std::time::Duration::from_secs(2));
-        // Release and join before asserting, so regressions cannot leak a thread.
+        // The gate watchdog bounds a writer that waits behind the paused sync.
         *gate.released.lock().unwrap() = true;
         gate.wake.notify_all();
-        writer.join().unwrap();
         let (snapshot, outcome) = encoder.join().unwrap();
-        entered.expect("prefix fsync must reach the real VFS gate");
-        assert_eq!(committed.expect("successor writer parked behind predecessor fsync").unwrap(), (2, 2));
+        let committed = committed.unwrap_or_else(|| {
+            panic!("rotation did not reach real prefix fsync: {entered:?}; {:?}", outcome.as_ref().err())
+        });
+        assert!(outcome.is_ok(), "paused prefix fsync failed: {:?}", outcome.as_ref().err());
+        assert_eq!(committed.unwrap().unwrap(), (2, 2));
         {
             let mut engine = engine.lock().unwrap();
             engine.finish_rotation_checkpoint(snapshot, outcome).unwrap();
@@ -412,38 +414,41 @@
     #[cfg(unix)]
     #[test]
     fn generation_sigkill_child() {
+        use std::io::{Read, Write};
+
         let Some(path) = std::env::var_os("TOFUDB_GENERATION_SIGKILL_CHILD_DIRECTORY") else { return; };
         let directory = PathBuf::from(path);
         let (entered_sender, entered_receiver) = std::sync::mpsc::sync_channel(1);
         let entered_sender = Arc::new(entered_sender);
         let gate = Arc::new(GenerationIoGate { entered: Arc::downgrade(&entered_sender),
             armed: std::sync::atomic::AtomicBool::new(false), released: Mutex::new(false), wake: std::sync::Condvar::new(),
-            maximum_pause: Some(std::time::Duration::from_secs(10)) });
+            maximum_pause: None });
         let vfs = Arc::new(GenerationPausedVfs(Arc::clone(&gate), false));
         let mut engine = Engine::initialize_with_vfs(&directory, vfs).unwrap();
         engine.attach_rotation_driver();
         engine.commit_transaction(b"predecessor before kill", &[b"durable predecessor before kill"]).unwrap();
         let snapshot = generation_snapshot(&mut engine);
         gate.armed.store(true, std::sync::atomic::Ordering::Release);
-        std::thread::spawn(move || { let _ = encode_rotation_segments(&snapshot); });
-        entered_receiver.recv_timeout(std::time::Duration::from_secs(2)).expect("real prefix fsync never entered");
+        std::thread::spawn(move || {
+            let _entered_sender = entered_sender;
+            let _ = encode_rotation_segments(&snapshot);
+        });
+        entered_receiver.recv().expect("real prefix fsync never entered");
+        println!("prefix-fsync-paused");
+        std::io::stdout().flush().unwrap();
         engine.commit_transaction(b"successor ACK before kill", &[b"durable successor before kill"]).unwrap();
         assert_eq!(engine.state.active_log_generation, 2);
         assert!(engine.state.sealed_log.is_some());
-        // The marker witnesses an actual strict successor ACK while predecessor
-        // fsync is paused. It is test transport, never authority state.
-        let marker = directory.join("successor-ack.ready");
-        std::fs::write(&marker, b"2").unwrap();
-        std::fs::File::open(&marker).unwrap().sync_all().unwrap();
-        std::fs::File::open(&directory).unwrap().sync_all().unwrap();
-        // A canceled parent must not leave an orphan actor indefinitely.
-        std::thread::sleep(std::time::Duration::from_secs(10));
-        panic!("parent did not SIGKILL the child within its lifetime bound");
+        println!("successor-ack");
+        std::io::stdout().flush().unwrap();
+        // The parent owns the kill and keeps this pipe open until it exits.
+        let _ = std::io::stdin().lock().read(&mut [0_u8; 1]);
     }
 
     #[cfg(unix)]
     #[test]
     fn generation_sigkill_during_real_prefix_fsync_recovers_both_acknowledged_wals() {
+        use std::io::{BufRead, BufReader};
         use std::os::unix::process::ExitStatusExt;
         struct ChildGuard(std::process::Child);
         impl Drop for ChildGuard {
@@ -459,18 +464,30 @@
         let mut child = ChildGuard(std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "engine::tests::generation_sigkill_child", "--nocapture"])
             .env("TOFUDB_GENERATION_SIGKILL_CHILD_DIRECTORY", &directory)
-            .stdout(log.try_clone().unwrap()).stderr(log).spawn().unwrap());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-        let marker = directory.join("successor-ack.ready");
-        while !marker.exists() {
-            assert!(child.0.try_wait().unwrap().is_none(), "child exited before successor ACK: {}",
-                std::fs::read_to_string(root.path().join("sigkill-child.log")).unwrap());
-            assert!(std::time::Instant::now() < deadline, "successor ACK marker timed out");
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped()).stderr(log).spawn().unwrap());
+        let stdout = child.0.stdout.take().unwrap();
+        let (events, received) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if matches!(line.as_str(), "prefix-fsync-paused" | "successor-ack")
+                    && events.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        for expected in ["prefix-fsync-paused", "successor-ack"] {
+            let event = received.recv_timeout(std::time::Duration::from_secs(30))
+                .unwrap_or_else(|error| {
+                    let status = child.0.try_wait().unwrap();
+                    let log = std::fs::read_to_string(root.path().join("sigkill-child.log")).unwrap();
+                    panic!("waiting for {expected}: {error}; child status {status:?}\n{log}");
+                });
+            assert_eq!(event, expected);
         }
-        assert_eq!(std::fs::read(&marker).unwrap(), b"2");
         child.0.kill().unwrap();
         assert_eq!(child.0.wait().unwrap().signal(), Some(9), "child was not reaped after SIGKILL");
+        reader.join().unwrap();
         let witness = ControlFile::open(&directory).unwrap().read_current().unwrap();
         assert_eq!(witness.active_log_generation, 2);
         assert_eq!(witness.sealed_log.as_ref().unwrap().generation, 1);

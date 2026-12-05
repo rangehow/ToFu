@@ -18,7 +18,7 @@ pub(super) fn attempt_is_scoped(ctx: &Dispatch<'_>, row: &Value, attempt: &Value
         && admission["recipientId"] == row["request"]["recipientId"]
 }
 
-async fn read_workspace(
+pub(super) async fn read_workspace(
     ctx: &Dispatch<'_>,
     row: &Value,
     attempt: &Value,

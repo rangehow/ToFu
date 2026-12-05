@@ -1,8 +1,9 @@
 //! Framing for the private Home resource connection.
 
 use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, MAX_REPLY_BYTES};
-use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
+use crate::placement_advice::AdviceRequest;
 use crate::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
+use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
 use std::io::{self, BufWriter, Read, Write};
@@ -18,6 +19,7 @@ pub const WORKSPACE_EXEC_STOP: u8 = 1;
 pub const PUBLIC_STREAM_FRAME: u8 = 2;
 pub const WORKSPACE_UPLOAD_FRAME: u8 = 3;
 pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
+pub const PLACEMENT_FRAME: u8 = 5;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -56,20 +58,26 @@ pub fn request(
 /// Request complete page bytes. A frame of length zero is written only after
 /// the Home has received the serving node's terminal receipt.
 pub fn request_public_stream(
-    stream: UnixStream, owner: u64, page: &PublicPage,
+    stream: UnixStream,
+    owner: u64,
+    page: &PublicPage,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
     request_web_stream(stream, owner, page.target())
 }
 
 pub fn request_http_service(
-    stream: UnixStream, owner: u64, id: &crate::ServiceId,
+    stream: UnixStream,
+    owner: u64,
+    id: &crate::ServiceId,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
     let address = super::http_service::address(id);
     request_web_stream(stream, owner, &address)
 }
 
 fn request_web_stream(
-    mut stream: UnixStream, owner: u64, target: &str,
+    mut stream: UnixStream,
+    owner: u64,
+    target: &str,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
     let mut request = vec![PUBLIC_STREAM_FRAME];
     request.extend_from_slice(target.as_bytes());
@@ -79,7 +87,11 @@ fn request_web_stream(
     match status[0] {
         0 => Ok(None),
         1 => {
-            let mut body = PublicStream { stream, remaining: 0, finished: false };
+            let mut body = PublicStream {
+                stream,
+                remaining: 0,
+                finished: false,
+            };
             let head = PublicPageHead::read(&mut body)?;
             Ok(Some((head, body)))
         }
@@ -131,15 +143,18 @@ pub fn request_command_tcp_ports(
     let mut status = [0];
     control.read_exact(&mut status)?;
     match status[0] {
-        0 => service_ids.iter().map(|_| {
-            let mut port = [0; 2];
-            control.read_exact(&mut port)?;
-            let port = u16::from_be_bytes(port);
-            if port == 0 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(port)
-        }).collect(),
+        0 => service_ids
+            .iter()
+            .map(|_| {
+                let mut port = [0; 2];
+                control.read_exact(&mut port)?;
+                let port = u16::from_be_bytes(port);
+                if port == 0 {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+                Ok(port)
+            })
+            .collect(),
         1 => {
             let mut message = String::new();
             control.take(u16::MAX.into()).read_to_string(&mut message)?;
@@ -151,10 +166,15 @@ pub fn request_command_tcp_ports(
 
 pub fn validate_command_tcp_ids(service_ids: &[crate::ServiceId]) -> io::Result<()> {
     let mut seen = std::collections::BTreeSet::new();
-    if service_ids.is_empty() || service_ids.iter().any(|id| {
-        crate::ids::validate_alias(id.as_str()).is_err() || !seen.insert(id)
-    }) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected distinct TCP service IDs."));
+    if service_ids.is_empty()
+        || service_ids
+            .iter()
+            .any(|id| crate::ids::validate_alias(id.as_str()).is_err() || !seen.insert(id))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected distinct TCP service IDs.",
+        ));
     }
     Ok(())
 }
@@ -188,6 +208,25 @@ pub fn request_workspace_read(
     }
 }
 
+/// Ask the same authenticated Home that admits workspace commands for placement advice.
+pub fn request_placement(
+    mut stream: UnixStream,
+    owner: u64,
+    request: &AdviceRequest,
+) -> io::Result<crate::error::Result<serde_json::Value>> {
+    let mut payload = vec![PLACEMENT_FRAME];
+    serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
+    send(&mut stream, owner, &payload)?;
+    let mut reply = Vec::new();
+    stream
+        .take(MAX_REPLY_BYTES as u64 + 1)
+        .read_to_end(&mut reply)?;
+    if reply.len() > MAX_REPLY_BYTES {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&reply).map_err(io::Error::other)
+}
+
 pub fn request_workspace_exec(
     mut stream: UnixStream,
     owner: u64,
@@ -211,7 +250,9 @@ pub fn receive_workspace_exec(stream: UnixStream) -> io::Result<WorkspaceExecRep
     // The provider's own process deadline governs command completion.
     stream.set_read_timeout(None)?;
     let mut reply = Vec::new();
-    stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut reply)?;
+    stream
+        .take(MAX_REPLY_BYTES as u64 + 1)
+        .read_to_end(&mut reply)?;
     if reply.len() > MAX_REPLY_BYTES {
         return Err(io::ErrorKind::InvalidData.into());
     }
@@ -236,7 +277,10 @@ pub fn request_workspace_mutation(
 }
 
 pub fn upload_workspace_file(
-    mut stream: UnixStream, owner: u64, request: &WorkspaceUploadRequest, mut bytes: impl Read,
+    mut stream: UnixStream,
+    owner: u64,
+    request: &WorkspaceUploadRequest,
+    mut bytes: impl Read,
 ) -> io::Result<Result<String, String>> {
     let mut head = vec![WORKSPACE_UPLOAD_FRAME];
     serde_json::to_writer(&mut head, request).map_err(io::Error::other)?;

@@ -36,11 +36,13 @@ struct Handle {
 impl Handle {
     fn open() -> Self {
         let directory = tempfile::tempdir().unwrap();
-        drop(crate::authority::AuthorityDatabase::initialize(directory.path()).unwrap());
+        let data_dir = directory.path().join("authority");
+        drop(crate::authority::AuthorityDatabase::initialize(&data_dir).unwrap());
         Self::reopen(directory)
     }
     fn reopen(directory: tempfile::TempDir) -> Self {
-        let path = CString::new(directory.path().to_str().unwrap()).unwrap();
+        let data_dir = directory.path().join("authority");
+        let path = CString::new(data_dir.to_str().unwrap()).unwrap();
         let mut secret = b"checkpoint-cabi-test-secret-0000001".to_vec();
         let mut error = vec![0; 4096];
         let pointer = unsafe {
@@ -231,7 +233,7 @@ fn checkpoint_cabi_forget_and_handle_close_never_release_inflight_lease() {
     assert_eq!(handle.call("forget", payload(id), cap)["accepted"], true);
     unsafe { tofudb_embed_close(handle.pointer) };
     handle.pointer = std::ptr::null_mut();
-    let path = handle.directory.path().to_path_buf();
+    let path = handle.directory.path().join("authority");
     let mut secret = b"checkpoint-cabi-test-secret-0000001".to_vec();
     let runtime = EmbeddedRuntime::open(&path, 7, Some(3), None, &mut secret).unwrap();
     assert!(matches!(

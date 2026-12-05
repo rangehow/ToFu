@@ -28,6 +28,10 @@ This domain owns isolated checkpoint/candidate integration, task-owned canonical
 Every durable transition receives explicit owner scope. The resident worker
 proves the exact job lease and submission generation before changing a workspace.
 
+The native CI revision preflight verifies the expected commit, comparison
+ancestor and clean tree before the caller runs its selected checks. The Git
+receipt is independent of the repository's test runner.
+
 ## Execution policy: direct by default
 
 Ordinary unregistered canonical roots execute directly without eager input capture or checkout. `TOFU_WORKSPACE_MODE` overrides repository-local `tofu.workspaceMode` (`direct` default / `isolated` opt-in); invalid/unreadable policy refuses admission. Existing task-owned workspaces retain ownership, and unregistered linked roots still refuse.

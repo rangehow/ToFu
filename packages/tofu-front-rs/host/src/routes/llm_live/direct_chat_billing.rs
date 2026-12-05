@@ -2,15 +2,16 @@
 
 use bytes::Bytes;
 use http::{HeaderMap, StatusCode};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
+use tofu_contracts::headless_client_sqlite::{PaidProtocol, PaidRoute, TASK_PREFIX};
 
 use crate::auth::AuthContext;
 use crate::routes::execution::{
-    direct_model_pricing::{direct_chat_request_id, DirectModelPriceWitness},
     DirectChatAdmission, DirectChatSettlement, SharedTaskExecutionPort, TaskExecutionFailure,
+    direct_model_pricing::{DirectModelPriceWitness, direct_chat_request_id},
 };
 use crate::routes::http_client::{PaidChatRoute, ResolvedProviderTarget};
-use crate::routes::{billing, sha256_hex, NativeRoutes};
+use crate::routes::{NativeRoutes, billing, sha256_hex};
 
 pub(super) fn has_wallet(auth: &AuthContext) -> bool {
     !auth.via_open_mode && !auth.account_user_id.is_empty()
@@ -46,23 +47,7 @@ pub(super) fn prepare(
         .ok()
         .filter(|owner| *owner > 0)
         .ok_or_else(unavailable)?;
-    let identity = if let Some(key) = headers.get("idempotency-key") {
-        let key = key
-            .to_str()
-            .ok()
-            .filter(|key| !key.trim().is_empty())
-            .ok_or_else(|| {
-                TaskExecutionFailure::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_idempotency_key",
-                    "Invalid Idempotency-Key",
-                    "The idempotency key must be nonempty text.",
-                )
-            })?;
-        ["client", key]
-    } else {
-        ["request", request_id]
-    };
+    let identity = request_identity(headers, request_id)?;
     let wallet = auth.account_user_id.clone();
     let scope = json!([owner, tenant, wallet, identity]).to_string();
     let request = DirectChatAdmission {
@@ -70,18 +55,68 @@ pub(super) fn prepare(
         wallet,
         request_id: direct_chat_request_id(owner, &sha256_hex(scope.as_bytes()))
             .ok_or_else(unavailable)?,
-        price: DirectModelPriceWitness {
-            revision: offer.revision,
-            offering: offer.offering.clone(),
-            deployment: offer.deployment.clone(),
-            model: target.model_id.clone(),
-            provider: target.provider_id.clone(),
-            tenant_label: tenant.to_owned(),
-            output_tokens,
-            margin: billing::read_default_margin(&routes.data_dir()),
-        },
+        price: price_witness(routes, tenant, target, offer, output_tokens),
     };
     Ok(PreparedAdmission { execution, request })
+}
+
+
+pub(super) fn scoped_headless_birth(
+    owner: i64, auth: &AuthContext, headers: &HeaderMap, storage_tenant: Option<u64>,
+) -> Result<(String, String), TaskExecutionFailure> {
+    let nonce = crate::routes::random_hex(16).map_err(|_| unavailable())?;
+    let key = request_identity(headers, &nonce)?;
+    let mut scope = vec![json!("headless-client-tools"), json!(owner), json!(auth.account_user_id), json!(auth.key_id), json!(key)];
+    if let Some(tenant) = storage_tenant {
+        scope.push(json!(tenant));
+    }
+    let digest = sha256_hex(Value::Array(scope).to_string().as_bytes());
+    Ok((format!("{TASK_PREFIX}{}", &digest[..24]), nonce))
+}
+
+pub(super) fn paid_headless_route(
+    routes: &NativeRoutes, auth: &AuthContext, owner: i64, target: &ResolvedProviderTarget,
+    offer: &PaidChatRoute, output_tokens: u64, storage_tenant: Option<u64>,
+) -> Option<PaidRoute> {
+    let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)?;
+    let protocol = match target.protocol.as_str() {
+        "openai" => PaidProtocol::OpenAi,
+        "anthropic" => PaidProtocol::Anthropic,
+        _ => return None,
+    };
+    Some(PaidRoute {
+        owner, wallet: auth.account_user_id.clone(), storage_tenant, protocol,
+        price: price_witness(routes, "", target, offer, output_tokens),
+    })
+}
+
+fn request_identity<'a>(headers: &'a HeaderMap, fallback: &'a str) -> Result<[&'a str; 2], TaskExecutionFailure> {
+    let Some(key) = headers.get("idempotency-key") else { return Ok(["request", fallback]); };
+    let key = key.to_str().ok().filter(|key| !key.trim().is_empty()).ok_or_else(|| {
+        TaskExecutionFailure::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_idempotency_key",
+            "Invalid Idempotency-Key",
+            "The idempotency key must be nonempty text.",
+        )
+    })?;
+    Ok(["client", key])
+}
+
+fn price_witness(
+    routes: &NativeRoutes, tenant: &str, target: &ResolvedProviderTarget,
+    offer: &PaidChatRoute, output_tokens: u64,
+) -> DirectModelPriceWitness {
+    DirectModelPriceWitness {
+        revision: offer.revision,
+        offering: offer.offering.clone(),
+        deployment: offer.deployment.clone(),
+        model: target.model_id.clone(),
+        provider: target.provider_id.clone(),
+        tenant_label: tenant.to_owned(),
+        output_tokens,
+        margin: billing::read_default_margin(&routes.data_dir()),
+    }
 }
 
 pub(super) fn unavailable() -> TaskExecutionFailure {
@@ -93,66 +128,28 @@ pub(super) fn unavailable() -> TaskExecutionFailure {
     )
 }
 
-#[derive(Default)]
-pub(super) struct StreamUsage {
-    done: bool,
-    value: Option<Value>,
-    ambiguous: bool,
-}
-
-impl StreamUsage {
-    pub(super) fn observe(&mut self, line: &str) {
-        let Some(data) = line.trim().strip_prefix("data:").map(str::trim) else {
-            return;
-        };
-        if data == "[DONE]" {
-            self.done = true;
-        } else if let Ok(event) = serde_json::from_str::<Value>(data) {
-            if let Some(usage) = event.get("usage").filter(|usage| !usage.is_null()) {
-                if self.done
-                    || self
-                        .value
-                        .as_ref()
-                        .is_some_and(|observed| observed != usage)
-                {
-                    self.ambiguous = true;
-                } else if self.value.is_none() {
-                    self.value = Some(usage.clone());
-                }
-            }
-            if event.get("error").is_some_and(|error| !error.is_null()) {
-                self.ambiguous = true;
-            }
-        }
-    }
-
-    pub(super) async fn finish(
-        self,
-        settlement: Box<dyn DirectChatSettlement>,
-        completed: bool,
-    ) -> Result<(), TaskExecutionFailure> {
-        let Some(usage) = self
-            .value
-            .filter(|_| completed && self.done && !self.ambiguous)
-        else {
-            return Err(TaskExecutionFailure::new(
+pub(super) async fn settle_stream_usage(
+    settlement: Box<dyn DirectChatSettlement>,
+    usage: Option<Value>,
+) -> Result<(), TaskExecutionFailure> {
+    let usage = usage.ok_or_else(|| {
+        TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_pending_usage",
+            "Direct chat usage pending",
+            "The upstream stream did not establish complete usage.",
+        )
+    })?;
+    tokio::task::spawn_blocking(move || settlement.settle(usage))
+        .await
+        .map_err(|_| {
+            TaskExecutionFailure::new(
                 StatusCode::SERVICE_UNAVAILABLE,
-                "billing_pending_usage",
-                "Direct chat usage pending",
-                "The upstream stream did not establish complete usage.",
-            ));
-        };
-        tokio::task::spawn_blocking(move || settlement.settle(usage))
-            .await
-            .map_err(|_| {
-                TaskExecutionFailure::new(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "billing_pending_settlement",
-                    "Direct chat settlement pending",
-                    "The wallet settlement acknowledgement is unavailable.",
-                )
-            })?
-    }
+                "billing_pending_settlement",
+                "Direct chat settlement pending",
+                "The wallet settlement acknowledgement is unavailable.",
+            )
+        })?
 }
 
 pub(super) fn error_event(failure: &TaskExecutionFailure) -> Bytes {

@@ -221,6 +221,10 @@ pub trait ApiStoragePort: Send + Sync {
         None
     }
 
+    fn bound_tofudb_tenant(&self) -> Option<u64> {
+        None
+    }
+
     fn query(
         &self,
         operation: &str,
@@ -247,6 +251,14 @@ impl ApiStoragePort for StorageV2ApiPort {
 
     fn bound_tenant_id(&self) -> Option<u64> {
         self.client.tenant_id()
+    }
+
+    fn bound_tofudb_tenant(&self) -> Option<u64> {
+        if self.client.backend() == tofu_storage_client::StorageBackend::TofuDb {
+            self.client.tenant_id()
+        } else {
+            None
+        }
     }
 
     fn query(
@@ -318,6 +330,7 @@ pub struct NativeRoutes {
     wake_broker: Option<Arc<ConversationWakeBroker>>,
     browser_bridge: Option<Arc<dyn tofu_browser::bridge::BridgePort>>,
     motion_subtitle_tasks: Option<Arc<dyn motion::SubtitleTaskPort>>,
+    presentation_page_html: Option<Arc<artifacts::PresentationPageHtml>>,
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     dispatch_effects: Option<Arc<dyn crate::project_dispatch_service::DispatchEffectPort>>,
@@ -334,6 +347,10 @@ impl RouteStore {
 
     fn bound_sqlite_owner(&self) -> Option<u64> {
         self.0.bound_sqlite_owner()
+    }
+
+    fn bound_tofudb_tenant(&self) -> Option<u64> {
+        self.0.bound_tofudb_tenant()
     }
 
     async fn query(
@@ -429,6 +446,7 @@ impl NativeRoutes {
             wake_broker: None,
             browser_bridge: None,
             motion_subtitle_tasks: None,
+            presentation_page_html: None,
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             dispatch_effects: None,
@@ -480,6 +498,16 @@ impl NativeRoutes {
 
     pub fn with_browser_bridge(mut self: Arc<Self>, bridge: Arc<dyn tofu_browser::bridge::BridgePort>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("browser bridge attaches before routes are shared").browser_bridge = Some(bridge);
+        self
+    }
+
+    pub fn with_presentation_page_html(
+        mut self: Arc<Self>,
+        render: Arc<artifacts::PresentationPageHtml>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("presentation renderer attaches before routes are shared")
+            .presentation_page_html = Some(render);
         self
     }
 
@@ -1170,9 +1198,11 @@ impl NativeRoutes {
     ) -> Option<Response<BoxBody>> {
         // Durable roles expose the orchestration ID. Ephemeral role aliases
         // retain the same owner-only scope as their orchestration entry.
-        if orchestrations_ext::hides_text_role_task_alias(
-            path, principal.is_some_and(|auth| auth.tenant_id.is_some()),
-        ) {
+        let tenant_labeled = principal.is_some_and(|auth| auth.tenant_id.is_some());
+        if orchestrations_ext::task_alias_id(path).is_some_and(|task| {
+            orchestrations_ext::hides_text_role_task_alias(&task, tenant_labeled)
+                || (tenant_labeled && tofu_contracts::headless_client_sqlite::is_task_id(&task))
+        }) {
             return Some(v4_not_found(method, "Task not found", path, request_id));
         }
         if let Some(response) = pages::handle(self, method, path, headers, request_id).await {

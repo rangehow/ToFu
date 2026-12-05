@@ -153,6 +153,7 @@ pub fn place_tcp_service<'a>(
         &request,
         now,
         PlacementPaths::NamedTcpRelay,
+        |_| false,
         |export| {
             export.data_policy.allowed_environments.is_empty()
                 && TcpService::from_export(export).is_some_and(|service| {

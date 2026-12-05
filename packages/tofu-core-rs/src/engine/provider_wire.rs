@@ -1996,6 +1996,46 @@ pub fn interruptible_sleep(duration: Duration, cancel: &CancelToken) -> bool {
 
 type SleepHook = Arc<dyn Fn(Duration, &CancelToken) -> bool + Send + Sync>;
 
+impl ProviderReport {
+    /// Extract the unmodified usage object from a confirmed physical Chat exchange.
+    /// A compatibility outcome alone cannot prove that its stream had an
+    /// explicit terminal frame or that its provider usage was unambiguous.
+    pub fn verified_openai_chat_usage(&self, protocol: Protocol) -> Option<Value> {
+        let ProviderOutcome::Completed { finish_reason, .. } = &self.outcome else {
+            return None;
+        };
+        if protocol != Protocol::OpenAi
+            || self.response.status != Some(200)
+            || self.response.failure.is_some()
+        {
+            return None;
+        }
+        let mut usage = tofu_contracts::direct_model_pricing::OpenAiChatUsage::default();
+        for line in std::str::from_utf8(&self.response.body).ok()?.lines() {
+            usage.observe(line);
+        }
+        usage.finish(finish_reason)
+    }
+
+    /// Extract native usage from one confirmed Anthropic Messages exchange.
+    pub fn verified_anthropic_messages_usage(&self, expected_model: &str) -> Option<Value> {
+        let ProviderOutcome::Completed { finish_reason, .. } = &self.outcome else {
+            return None;
+        };
+        if self.response.status != Some(200) || self.response.failure.is_some() {
+            return None;
+        }
+        stream::verified_anthropic_stream_usage(&self.response.body, expected_model, finish_reason)
+    }
+}
+
+pub use super::ports::MeteredChatEvidence;
+
+struct MeteredChatDispatch<'evidence, 'authorize> {
+    evidence: &'evidence mut MeteredChatEvidence,
+    authorize: Option<&'authorize mut dyn FnMut() -> Result<(), String>>,
+}
+
 /// Multi-endpoint streaming provider adapter with bounded transient HTTP
 /// 429/5xx retry and failover across ranked endpoints.
 ///
@@ -2032,7 +2072,8 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         &self,
         request: &ProviderRequest,
         target: &WireEndpointTarget,
-        require_metered_chat: bool,
+        metered_protocol: Option<Protocol>,
+        output_cap: Option<u64>,
     ) -> Result<PreparedRequest, String> {
         let wire_request = ProviderRequest {
             model: target.wire_model_id.clone(),
@@ -2051,7 +2092,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         let options = RequestOptions {
             protocol: target.protocol,
             route,
-            max_tokens: target.max_tokens,
+            max_tokens: output_cap.map_or(target.max_tokens, |cap| cap.min(target.max_tokens)),
             temperature: self.temperature,
             tools: self.tools.as_deref(),
             reasoning: self.reasoning.as_ref(),
@@ -2066,10 +2107,10 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
             None,
         );
         merge_extra_headers(&mut prepared.sealed, &target.extra_headers);
-        if require_metered_chat {
-            if target.protocol != Protocol::OpenAi {
-                return Err("Metered Chat Completions requires the OpenAI Chat protocol".into());
-            }
+        if metered_protocol.is_some_and(|protocol| protocol != target.protocol) {
+            return Err("The metered request protocol does not match the admitted route".into());
+        }
+        if metered_protocol == Some(Protocol::OpenAi) {
             let mut body: Value =
                 serde_json::from_slice(&prepared.sealed.payload).map_err(|error| error.to_string())?;
             body["stream_options"] = json!({"include_usage":true});
@@ -2087,7 +2128,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, on_item, cancel, false)
+        self.stream_with_policy(request, on_item, cancel, None, None, None)
     }
 
     /// A durable physical intent permits exactly one metered chat request.
@@ -2105,7 +2146,66 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         cancel: &CancelToken,
     ) -> (ProviderOutcome, u32) {
-        self.stream_with_policy(request, &mut |_| {}, cancel, true)
+        self.stream_with_policy(request, &mut |_| {}, cancel, Some(Protocol::OpenAi), None, None)
+    }
+
+    pub(super) fn stream_metered_chat_with_cap(
+        &self, request: &ProviderRequest, on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken, output_cap: u64,
+    ) -> (ProviderOutcome, u32) {
+        self.stream_with_policy(request, on_item, cancel, Some(Protocol::OpenAi), Some(output_cap), None)
+    }
+
+    /// Execute exactly one OpenAI Chat exchange and retain its billing evidence.
+    /// The caller must commit the physical request's wallet authorization first.
+    pub fn stream_metered_chat_with_evidence(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        self.metered_exchange(Protocol::OpenAi, request, on_item, cancel, output_cap, None)
+    }
+
+    /// Bind the wallet immediately after the exact exchange has been sealed.
+    /// A refused admission stops the physical call before entering transport.
+    pub fn stream_authorized_metered_chat(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
+        authorize: &mut dyn FnMut() -> Result<(), String>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        self.metered_exchange(Protocol::OpenAi, request, on_item, cancel, output_cap, Some(authorize))
+    }
+
+    fn metered_exchange(
+        &self,
+        protocol: Protocol,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
+        authorize: Option<&mut dyn FnMut() -> Result<(), String>>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        let mut evidence = MeteredChatEvidence::default();
+        if output_cap == 0 {
+            return (
+                ProviderOutcome::Internal { detail: "Metered chat requires a positive output budget".into() },
+                evidence,
+            );
+        }
+        let (outcome, _) = self.stream_with_policy(
+            request,
+            on_item,
+            cancel,
+            Some(protocol),
+            Some(output_cap),
+            Some(MeteredChatDispatch { evidence: &mut evidence, authorize }),
+        );
+        (outcome, evidence)
     }
 
     fn stream_with_policy(
@@ -2113,7 +2213,9 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         on_item: &mut dyn FnMut(StreamItem),
         cancel: &CancelToken,
-        require_metered_chat: bool,
+        metered_protocol: Option<Protocol>,
+        output_cap: Option<u64>,
+        mut dispatch: Option<MeteredChatDispatch<'_, '_>>,
     ) -> (ProviderOutcome, u32) {
         let Some(targets) = self.routes.get(&request.model).filter(|v| !v.is_empty()) else {
             return (
@@ -2126,7 +2228,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 0,
             );
         };
-        let (max_total, max_passes) = if require_metered_chat {
+        let (max_total, max_passes) = if metered_protocol.is_some() {
             (1, 0)
         } else {
             (self.retry.max_total_attempts.max(1), self.retry.max_retries_per_endpoint)
@@ -2156,7 +2258,7 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                 }
                 total_attempts += 1;
 
-                let prepared = match self.prepare_for_target(request, target, require_metered_chat) {
+                let prepared = match self.prepare_for_target(request, target, metered_protocol, output_cap) {
                     Ok(p) => p,
                     Err(detail) => return (ProviderOutcome::Internal { detail }, total_attempts),
                 };
@@ -2167,6 +2269,14 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                     format!("{}-a{total_attempts}", self.trace_id)
                 };
                 let ep_key = target.endpoint_key();
+                if let Some(dispatch) = dispatch.as_mut() {
+                    if let Some(authorize) = dispatch.authorize.as_mut() {
+                        if let Err(detail) = authorize() {
+                            return (ProviderOutcome::Internal { detail }, total_attempts);
+                        }
+                    }
+                    dispatch.evidence.entered_transport = true;
+                }
 
                 match self
                     .transport
@@ -2208,6 +2318,13 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
                             },
                             cancel,
                         );
+                        if let Some(dispatch) = dispatch.as_mut() {
+                            dispatch.evidence.usage = match metered_protocol {
+                                Some(Protocol::OpenAi) => report.verified_openai_chat_usage(prepared.protocol),
+                                Some(Protocol::Anthropic) => report.verified_anthropic_messages_usage(&prepared.model),
+                                _ => None,
+                            };
+                        }
                         match &report.outcome {
                             ProviderOutcome::HttpError {
                                 status,
@@ -2271,5 +2388,27 @@ impl<T: StreamingTransportPort> ProviderPort for ResilientStreamingProvider<T> {
         cancel: &CancelToken,
     ) -> ProviderOutcome {
         self.stream_with_stats(request, on_item, cancel).0
+    }
+
+    fn stream_authorized_metered_chat(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
+        authorize: &mut dyn FnMut() -> Result<(), String>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        Self::stream_authorized_metered_chat(self, request, on_item, cancel, output_cap, authorize)
+    }
+
+    fn stream_authorized_metered_messages(
+        &self,
+        request: &ProviderRequest,
+        on_item: &mut dyn FnMut(StreamItem),
+        cancel: &CancelToken,
+        output_cap: u64,
+        authorize: &mut dyn FnMut() -> Result<(), String>,
+    ) -> (ProviderOutcome, MeteredChatEvidence) {
+        self.metered_exchange(Protocol::Anthropic, request, on_item, cancel, output_cap, Some(authorize))
     }
 }

@@ -10,8 +10,9 @@ use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
     socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
-    WORKSPACE_UPLOAD_FRAME,
+    WORKSPACE_UPLOAD_FRAME, PLACEMENT_FRAME,
 };
+use tofu_resource_fabric::placement_advice::AdviceRequest;
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use tofu_resource_fabric::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
@@ -68,6 +69,7 @@ enum Request {
     Mutation(WorkspaceMutationRequest),
     Upload(WorkspaceUploadRequest),
     Execute(WorkspaceExecRequest),
+    Placement(AdviceRequest),
 }
 
 async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<Request> {
@@ -98,6 +100,9 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
     }
     if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Upload).map_err(io::Error::other);
+    }
+    if bytes.first() == Some(&PLACEMENT_FRAME) {
+        return serde_json::from_slice(&bytes[1..]).map(Request::Placement).map_err(io::Error::other);
     }
     if bytes.first() == Some(&WORKSPACE_EXEC_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Execute).map_err(io::Error::other);
@@ -179,6 +184,19 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
             let (incoming, mut outgoing) = stream.into_split();
             let result = routes.upload_workspace(owner, request, incoming).await;
             let _ = mutation_reply(&mut outgoing, result).await;
+        }
+        Request::Placement(request) => {
+            let reply = tokio::select! {
+                result = tokio::time::timeout(ttl, Box::pin(routes.advise_resource_placement(owner, request))) => {
+                    result.unwrap_or_else(|_| Err(tofu_resource_fabric::error::FabricError::new(
+                        tofu_resource_fabric::error::codes::NO_CANDIDATE, "Home placement advice timed out.",
+                    )))
+                }
+                _ = stream.read_u8() => return,
+            };
+            if let Ok(bytes) = serde_json::to_vec(&reply) {
+                let _ = stream.write_all(&bytes).await;
+            }
         }
         Request::Execute(request) => {
             let (stop, signal) = tokio::sync::watch::channel(false);

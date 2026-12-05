@@ -44,6 +44,8 @@ pub fn register(registry: &mut Registry) {
             .with_timeout(project::PROJECT_RELINK_STORAGE_DEADLINE_SECONDS),
     );
     add(registry, "task_results.replay_get", OperationSpec::query(records::task_results_replay_get));
+    add(registry, tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION,
+        OperationSpec::query(records::task_results_headless_replay_page));
     add(registry, "task_results.summary_list", OperationSpec::query(records::task_results_summary_list));
     add(
         registry,
@@ -105,6 +107,8 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
     Ok(json!({
         "version": version,
         "projectConsultationDispatch": consultations,
+        "projectFileGrantDispatch": consultations,
+        "projectFileGrantDependencies": consultations,
         "projectConsultationTextDependencies": consultations,
         (tofu_contracts::project_dispatch::LINKED_REWORK_CAPABILITY): consultations,
         (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): consultations,

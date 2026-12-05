@@ -261,9 +261,8 @@ pub fn evaluate_export_permission(
     } else {
         export.allows_consumer(consumer_node_id)
     };
-    let resource_allowed = export.resource_allowed
-        && consumer_allowed
-        && export.allows_task_scope(task_scope);
+    let resource_allowed =
+        export.resource_allowed && consumer_allowed && export.allows_task_scope(task_scope);
 
     // Task-scoped egress REQUIRES an explicit active TaskNetworkGrant for the task.
     // Service relay and network gateway honor an explicit task grant if present,

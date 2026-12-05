@@ -305,6 +305,7 @@ impl ApiStoragePort for Wave8MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(1);
         match operation {
+            "credential.create" => Ok(json!({"id":payload["credential_id"]})),
             "paper.library.put" => {
                 let id = payload["id"].as_str().expect("paper library ID");
                 let read_json = |field: &str| {

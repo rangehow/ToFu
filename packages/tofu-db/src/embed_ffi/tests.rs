@@ -47,15 +47,15 @@ const OUT_CAP: usize = 1 << 20;
 
 struct Seed {
     _directory: tempfile::TempDir,
-    _projection_parent: tempfile::TempDir,
     data_dir: CString,
     projection_dir: CString,
 }
 
 fn seed_authority() -> Seed {
     let directory = tempfile::tempdir().unwrap();
+    let data_dir = directory.path().join("authority");
     {
-        let mut authority = AuthorityDatabase::initialize(directory.path()).unwrap();
+        let mut authority = AuthorityDatabase::initialize(&data_dir).unwrap();
         let mut transaction = authority.begin(7, 11).unwrap();
         authority
             .entity_put(
@@ -67,13 +67,11 @@ fn seed_authority() -> Seed {
         authority.commit(transaction).unwrap();
         drop(authority);
     }
-    let projection_parent = tempfile::tempdir().unwrap();
-    let projection = projection_parent.path().join("projection");
+    let projection = directory.path().join("projection");
     Seed {
-        data_dir: CString::new(directory.path().to_str().unwrap()).unwrap(),
+        data_dir: CString::new(data_dir.to_str().unwrap()).unwrap(),
         projection_dir: CString::new(projection.to_str().unwrap()).unwrap(),
         _directory: directory,
-        _projection_parent: projection_parent,
     }
 }
 

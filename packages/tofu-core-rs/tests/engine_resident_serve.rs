@@ -24,6 +24,10 @@ use std::process::{Child, Command, Stdio};
 mod project_integration_status;
 #[path = "support/assignment_publication.rs"]
 mod assignment_publication;
+#[path = "support/project_file_worker.rs"]
+mod project_file_worker;
+#[path = "support/automation_agent.rs"]
+mod automation_agent;
 #[path = "support/project_checker.rs"]
 mod project_checker;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -48,6 +52,19 @@ use tofu_storage_client::{
     ClientConfig, KnownCredentialRedactor, ModelRoutingKnownSecrets, OwnerCredentialSource,
     StorageV2Client,
 };
+
+#[cfg(target_os = "linux")]
+#[path = "support/live_resource_placement.rs"]
+mod live_resource_placement_tests;
+
+#[path = "support/paired_workspace_selection.rs"]
+mod paired_workspace_selection_tests;
+
+#[path = "support/named_service_selection.rs"]
+mod named_service_selection_tests;
+
+#[path = "support/workspace_move_selection.rs"]
+mod workspace_move_selection_tests;
 
 #[path = "support/colab_execution.rs"]
 mod colab_execution_tests;
@@ -369,8 +386,17 @@ fn wait_until<T>(label: &str, mut f: impl FnMut() -> Option<T>) -> T {
 }
 
 fn read_http_post_json(socket: &mut TcpStream) -> Value {
+    read_http_post_json_with_target(socket, None)
+}
+
+fn read_http_post_json_with_target(socket: &mut TcpStream, expected: Option<&str>) -> Value {
     let mut reader = BufReader::new(socket.try_clone().unwrap());
     let mut line = String::new();
+    if let Some(target) = expected {
+        reader.read_line(&mut line).unwrap();
+        let mut fields = line.split_whitespace();
+        assert_eq!((fields.next(), fields.next()), (Some("POST"), Some(target)), "{line:?}");
+    }
     let mut length = 0usize;
     loop {
         line.clear();

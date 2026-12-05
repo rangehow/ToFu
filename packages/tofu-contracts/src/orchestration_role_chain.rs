@@ -67,6 +67,13 @@ struct BranchPick {
     options: usize,
 }
 
+pub fn first_edge_branch_event(node_id: &str, chosen: &str, options: usize) -> Value {
+    json!({
+        "type":"branch_pick","node_id":node_id,"chosen":chosen,
+        "options":options,"how":"first-edge",
+    })
+}
+
 impl Cursor {
     pub fn new(definition: &Map<String, Value>) -> Option<Self> {
         let cursor = selected_roles(definition, false, false)?;
@@ -106,12 +113,7 @@ impl Cursor {
             .get(&after)
             .into_iter()
             .flatten()
-            .map(|pick| {
-                json!({
-                    "type":"branch_pick","node_id":pick.node_id,"chosen":pick.chosen,
-                    "options":pick.options,"how":"first-edge",
-                })
-            })
+            .map(|pick| first_edge_branch_event(&pick.node_id, &pick.chosen, pick.options))
     }
 
     pub fn remaining_branch_count(&self) -> usize {
@@ -156,12 +158,128 @@ impl Cursor {
     }
 }
 
+pub struct CompletedControl<'a> {
+    pub events: &'a [Value],
+    pub status: &'static str,
+    pub error: Option<&'static str>,
+}
+
+/// Verify a terminal control journal and derive the stored outcome.
+pub fn completed_control_events<'a>(
+    definition: &Map<String, Value>,
+    input: &str,
+    final_text: &str,
+    events: &'a Value,
+) -> Option<CompletedControl<'a>> {
+    let events = events.as_array()?.as_slice();
+    let [journal_start, journal_ready, start, middle @ .., finish] = events else {
+        return None;
+    };
+    if journal_start["type"] != "execution_journal_start"
+        || journal_ready["type"] != "execution_journal_ready"
+        || start["type"] != "flow_start"
+        || finish["type"] != "flow_complete"
+    {
+        return None;
+    }
+    let success = (finish["lifecycle_status"] == "done" && finish["ok"] == true)
+        .then_some(CompletedControl { events, status: "done", error: None });
+    let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
+        return middle.is_empty().then_some(()).and(success);
+    };
+    let has_subflow = nodes.iter().any(|node| node["type"] == "subflow");
+    let expanded;
+    let definition = if has_subflow {
+        expanded = crate::orchestration_subflow::expand_subflows(
+            &Value::Object(definition.clone()),
+            &Map::new(), 0, &|_| {},
+        ).ok()?;
+        expanded.as_object()?
+    } else {
+        definition
+    };
+    let nodes = definition.get("nodes")?.as_array()?;
+    if nodes.iter().any(|node| node["type"] == "subflow") {
+        return None;
+    }
+    let loop_opening = match middle {
+        [first, next, ..] if first["type"] == "parallel_start" => next["type"] == "loop_start",
+        [first, ..] => first["type"] == "loop_start",
+        [] => false,
+    };
+    if loop_opening {
+        use crate::orchestration_passive_loop::{plan, MAX_ITERATIONS_REASON};
+        if has_subflow || start.get("name") != definition.get("name") {
+            return None;
+        }
+        let proof = plan(definition)?;
+        return proof.verify_completion(input, final_text, start, middle, finish)
+            .then_some(CompletedControl {
+                events, status: "error", error: Some(MAX_ITERATIONS_REASON),
+            });
+    }
+    if nodes.iter().any(|node| node["kind"] == "parallel") {
+        if has_subflow {
+            return None;
+        }
+        let [fork] = middle else {
+            return None;
+        };
+        let plan = crate::orchestration_parallel_control::plan(definition)?;
+        return (fork == &plan.event()
+            && start["nodes"] == nodes.len()
+            && start.get("name") == definition.get("name")
+            && finish["agents_run"] == 0
+            && plan.matches_final(input, final_text))
+            .then_some(())
+            .and(success);
+    }
+    if middle.is_empty() && !nodes.iter().any(|node| matches!(node["kind"].as_str(), Some("branch" | "loop"))) {
+        return success;
+    }
+    let cursor = selected_roles(definition, true, false)?;
+    if !cursor.node_ids.is_empty()
+        || cursor.branch_picks.is_empty()
+        || !cursor.branch_events(0).eq(middle.iter().cloned())
+        || finish["agents_run"] != 0
+    {
+        return None;
+    }
+    success
+}
+
 /// Verify the role order from the saved edges at the storage boundary.
 /// The public planner also validates invocation policies and typed inputs.
 fn selected_roles(
     definition: &Map<String, Value>,
     allow_branch: bool,
     checklist: bool,
+) -> Option<Cursor> {
+    selected_path(definition, allow_branch, checklist, false)
+}
+
+/// Reconstruct the only human effect and its surrounding branch picks from
+/// the same saved edge order used by role admission.
+pub(crate) fn human_gate_branch_path(
+    definition: &Map<String, Value>,
+    node_id: &str,
+) -> Option<[Vec<Value>; 2]> {
+    let nodes = definition.get("nodes")?.as_array()?;
+    if nodes.iter().any(|node| node["type"] == "subflow") {
+        return None;
+    }
+    let cursor = selected_path(definition, true, false, true)?;
+    if cursor.node_ids.as_slice() != [node_id] || cursor.branch_picks.is_empty() {
+        return None;
+    }
+    Some([cursor.branch_events(0).collect(), cursor.branch_events(1).collect()])
+}
+
+fn selected_path(
+    definition: &Map<String, Value>,
+    allow_branch: bool,
+    checklist: bool,
+    human_gate: bool,
 ) -> Option<Cursor> {
     let nodes = definition.get("nodes")?.as_array()?;
     let edges = definition.get("edges")?.as_array()?;
@@ -218,12 +336,17 @@ fn selected_roles(
             (Some("control"), Some("start")) if index == 0 && outgoing.len() == 1 => {}
             (Some("control"), Some("barrier")) if outgoing.len() == 1 => {}
             (Some("role"), _)
-                if authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
+                if !human_gate && authorized_role_model(node, checklist).is_some() && outgoing.len() == 1 =>
             {
                 result.node_ids.push(id.to_owned());
                 has_checklist_tool |= node["params"]["tools"]
                     .as_array()
                     .is_some_and(|tools| !tools.is_empty());
+            }
+            (Some("control"), Some("human"))
+                if human_gate && result.node_ids.is_empty() && outgoing.len() == 1 =>
+            {
+                result.node_ids.push(id.to_owned());
             }
             (Some("control"), Some("branch"))
                 if allow_branch

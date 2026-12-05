@@ -123,7 +123,7 @@ tofu-server
 launcher's `PORT` + `BIND_HOST` pair, or the explicit front-door
 `TOFU_FRONT_LISTEN` (ephemeral `:0` is valid), and runs the front host in
 `standalone` mode. It writes the same `data/.server.lock` (`<pid>@<host>`) that
-`tofu-manager`, `serverctl`, `stop.sh` and the pre-cutover entrypoint read, and
+the Rust lifecycle manager and `tofu ctl` read, and
 refuses a second live holder unless `TOFU_SKIP_LOCK=1` is explicit. `tofu-server
 check` composes the same graph without binding and prints the boot report JSON.
 A named `TOFU_FRONT_UPSTREAM` is a typed configuration error: the binary never
@@ -144,8 +144,12 @@ system-supervisord template is `tofu-server serve`; the manager resolves it via
 closed with the build hint when absent. `tofu serve` dispatches to the same
 binary; `tofu-front-host` moved to `tofu front-host` for the optional
 front-door-only topology. The Python entrypoints, backend source and test
-oracles were removed on 2026-12-04. The Docker image and supervisord program
-exec the compiled binary directly.
+oracles were removed on 2026-12-04. The Docker API image and supervisord
+program exec the compiled binary directly. The personal Compose worker
+starts the native manager as its lifecycle owner. It initializes an empty
+authority through the source installer, and the manager starts storage, the
+resident worker and HTTP together. The container forwards shutdown to the
+manager and waits for its children to exit.
 The manager embeds the fingerprint of its native compilation inputs and reports
 it alongside the running executable digest. Reload compares the requested
 checkout generation with the installed candidate and pins its open executable

@@ -6,13 +6,22 @@
 > The inventories and per-phase tables below describe historical milestones.
 
 On 2026-12-05, `audit_endpoint_coverage_inventory` on source revision
-`6268c70e4` counted native ownership for all 752 indexed v4 operations
+`bd0ddb579` counted native ownership for all 752 indexed v4 operations
 (310 reads and 442 writes). The count includes two FrontHost streaming reads
 outside the test's mock dispatcher. The other operations use a mock storage
-authority and generic request bodies. A valid error response satisfies the
-routing assertion. Behavioral parity requires operation-specific evidence
-for persistence, authorization, execution and recovery where applicable.
-The v4 index entries are identical on source revision `a5c420249`.
+authority and generic request bodies. The fixture reported 21 HTTP 500
+responses and four HTTP 503 responses. A valid error response satisfies the
+routing assertion. Operation-specific tests verify persistence, authorization,
+execution and recovery. The v4 index entries were identical on `7e19ce6b9`.
+
+The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
+cases and both execution audits. It included paid SQLite Agent rounds, speech
+price admission and deterministic parallel orchestration. The internal resident
+child fixture was filtered from top-level execution. The server, standalone
+TofuDB, MCP host and both test runners had matching hashes before and after
+verification. Chromium was available to the HTTP fixtures. The later paid
+TofuDB change `c093720ca` passed six real HTTP cases across both authorities,
+including the funded Agent and neighboring direct and Research charges.
 
 On source revision `5ce89c16f`, the local `tofu-server` release suite passed
 184 storage-backed HTTP cases, with the internal resident child fixture
@@ -21,9 +30,48 @@ both cases. The server, standalone TofuDB, MCP host and both test runners had
 matching hashes before and after verification. These results describe that
 revision's local build and the exercised workflows.
 
-The SQLite authority suite passed 183 tests on source revision
-`0ee5aba22`. The Rust contract check and offline Linux dependency resolution
-for all 64 supported Cargo manifests passed on source revision `a5c420249`.
+On source revision `50d35e70a`, the release suite passed 191 of 192 HTTP
+cases and both execution audit cases. Its five binary hashes matched before
+and after execution. The remaining HTTP case stopped in the resident fixture's
+startup wait before the request. The case passed in isolation and in a
+parallel rerun with the readiness-event fixture, using the same server, TofuDB
+and MCP binaries. Both neighboring resident review cases also passed.
+
+The composed release run on `de103d6ca` passed all 204 storage-backed HTTP cases
+and both execution audit cases. The internal resident child fixture was filtered
+from top-level execution. The server, standalone TofuDB, MCP host and both test
+runners had matching hashes before and after both suites.
+
+The SQLite authority suite passed all 184 tests on source revision
+`de103d6ca`, including the SQLite client-tool Session and deterministic
+orchestration start changes. The TofuDB library run on `50d35e70a` recorded
+2802 passes, three failures and 56 ignored tests. All three failures occurred
+in timed fixture waits and passed in isolation with the same test binary.
+On `f6456e092`, the four storage fixture regressions (generation handover,
+SIGKILL recovery, owned outbox worker and background WAL drain) passed in
+one run. The generation test group also passed all 16 entries, including
+the internal child entry. The subsequent backup isolation revision
+`4dd861324`, merged in `a83e73498`, completed all 2,862 library test entries
+in two groups. The disk fastpath group recorded 19 passes and one ignored test.
+The remaining group used tmpfs and recorded 2,787 passes and 55 ignored tests.
+Both groups recorded zero failures, with a matching binary hash before and
+after the runs. Neither group created a shared default backup directory.
+The busy-search daemon process probe passed on disk on `df540d822`. It checked
+graceful shutdown in 7.58 seconds and a durable read after reopening the
+authority. The six-entry daemon process group also passed with tmpfs fixtures.
+
+The root Cargo workspace passed 927 tests on `1ae4c7299` with eight ignored
+and zero failures. The CLI and manager suites on the native-source installer
+revision `1a253fbeb` passed 170 tests, with one ignored and zero failures.
+The manager suite on `7e19ce6b9` passed 106 tests. An isolated process probe
+started the `de103d6ca` SQLite authority through that manager library, verified
+that the private connection record named the selected data directory and that a
+second ensure kept the process ID, then stopped the authority cleanly.
+The Rust contract check passed on `bbb658712`. All 64 supported Cargo
+manifests passed locked offline Linux dependency resolution on `bd0ddb579`,
+including the updated server, execution-host and orchestration lockfiles.
+The contract check, 113 conversation-sync frontend tests, and 16 frontend API
+contract checks passed on `9b3313356`.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

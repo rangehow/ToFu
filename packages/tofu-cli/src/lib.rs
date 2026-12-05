@@ -233,6 +233,7 @@ Dispatched Rust subsystem binaries:
   sql-authority        tofu-sql-authority       (Rust SQL storage authority)
   node                 tofu-node                (Peer node daemon)
   mcp-host             tofu-mcp-host            (Rust MCP client host)
+  project              tofu-project-cli         (Project folder and Git workspace operations)
   channel-stdio-link   tofu-channel-stdio-link  (Rust stdio channel bridge)
   agent-runtime        tofu-agent-runtime       (External agent runtime adapter)
   fabric               tofu-fabric              (Resource Fabric 2.0 CLI)"

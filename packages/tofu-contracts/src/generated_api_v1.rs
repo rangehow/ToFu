@@ -161,12 +161,12 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: None,
         raw_success: true,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/browser.py",
+        owner: "packages/tofu-front-rs/host/src/routes/browser/extension_package.rs",
         handler: "browser_download",
     },
     Operation {
@@ -14142,6 +14142,17 @@ pub struct ApiMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceMoveReviewRoot {
+    #[serde(rename = "node")]
+    pub node: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "path")]
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResourceChangeData {
     #[serde(rename = "id")]
     pub id: String,
@@ -14160,6 +14171,12 @@ pub struct ResourceChangeData {
     pub preview: serde_json::Map<String, serde_json::Value>,
     #[serde(rename = "can_confirm")]
     pub can_confirm: bool,
+    #[serde(
+        rename = "workspace_move_review",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_move_review: Option<ResourceChangeDataWorkspaceMoveReview>,
     #[serde(rename = "colab", default, skip_serializing_if = "Option::is_none")]
     pub colab: Option<ResourceChangeDataColab>,
     /// Properties the schema does not name; kept for lossless round trips.
@@ -14183,6 +14200,19 @@ pub enum ResourceChangeDataState {
     ColabOffered,
     #[serde(rename = "colab_failed")]
     ColabFailed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceChangeDataWorkspaceMoveReview {
+    #[serde(rename = "workspace_name")]
+    pub workspace_name: String,
+    #[serde(rename = "address")]
+    pub address: String,
+    #[serde(rename = "source")]
+    pub source: WorkspaceMoveReviewRoot,
+    #[serde(rename = "destination")]
+    pub destination: WorkspaceMoveReviewRoot,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -20386,6 +20416,14 @@ pub type BrowserBrowserPollPostResponseN429 = ErrorEnvelope;
 /// `500` JSON response of `POST /api/browser/poll`.
 pub type BrowserBrowserPollPostResponseN500 = ErrorEnvelope;
 
+/// Path and query parameters of `GET /api/browser/download`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrowserBrowserDownloadGetParams {
+    #[serde(rename = "base", default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+}
+
 /// `400` JSON response of `GET /api/browser/download`.
 pub type BrowserBrowserDownloadGetResponseN400 = ErrorEnvelope;
 
@@ -20403,6 +20441,9 @@ pub type BrowserBrowserDownloadGetResponseN429 = ErrorEnvelope;
 
 /// `500` JSON response of `GET /api/browser/download`.
 pub type BrowserBrowserDownloadGetResponseN500 = ErrorEnvelope;
+
+/// `503` JSON response of `GET /api/browser/download`.
+pub type BrowserBrowserDownloadGetResponseN503 = ErrorEnvelope;
 
 /// JSON request body of `POST /api/desktop/poll`.
 pub type DesktopDesktopPollPostRequest = serde_json::Map<String, serde_json::Value>;
@@ -42324,6 +42365,21 @@ pub type ResourcesPrepareChangeResponseN502 = Problem;
 pub struct ResourcesConfirmChangeParams {
     #[serde(rename = "change_id")]
     pub change_id: String,
+}
+
+/// JSON request body of `POST /api/v4/resources/changes/{change_id}/confirm`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourcesConfirmChangeRequest {
+    /// Set to true to acknowledge a review covering current and future delegated public web providers.
+    #[serde(
+        rename = "follow_delegated_providers",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub follow_delegated_providers: Option<bool>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `200` JSON response of `POST /api/v4/resources/changes/{change_id}/confirm`.
@@ -66028,6 +66084,9 @@ pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/database/backend`.
 pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/database/backend`.
+pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/database/backend`.
 pub type ApiV1DatabasePanelV4DatabaseBackendSwitch4PostResponseN429 = Problem;

@@ -24,6 +24,8 @@ pub use super::client_tool_handoff::ClientOnlyToolPort;
 pub(crate) mod command_stdin;
 pub mod domain_cli;
 pub mod fs_ops;
+#[cfg(unix)]
+pub(crate) mod project_files;
 mod human_guidance;
 pub mod mcp;
 pub mod pyhost;
@@ -797,7 +799,7 @@ impl ProductionToolPort {
                     None => ToolRun::RefusedBeforeEntry { reason: "Colab execution is unavailable for this Turn.".into() },
                 },
                 "resource_query" if self.tool_schemas.contains_key("resource_query") => {
-                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args))
+                    self.run_storage_tool(call, |ctx| resource_tools::query(ctx, &args, &self.web_config, cancel))
                 }
                 "resource_change" if self.tool_schemas.contains_key("resource_change") => {
                     self.run_storage_tool(call, |ctx| resource_tools::draft(ctx, &args))
@@ -994,7 +996,7 @@ mod tests {
     use std::sync::Barrier;
     use std::thread;
 
-    fn temp_workspace(label: &str) -> PathBuf {
+    pub(super) fn temp_workspace(label: &str) -> PathBuf {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         let dir = std::env::temp_dir().join(format!(
             "tofu-tools-{label}-{}-{}",

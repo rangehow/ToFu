@@ -22,18 +22,28 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help build-native test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e test-frontend test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+
+build-native: ## Build the native application, storage, execution and frontend build tools
+	$(CARGO) build --locked --release --target-dir target -p tofu-cli -p tofu-manager
+	$(CARGO) build --locked --release --target-dir packages/tofu-db/target --manifest-path $(NATIVE_STORAGE_MANIFEST) --features embedded-mimalloc
+	$(CARGO) build --locked --release --target-dir packages/tofu-sql-authority/target --manifest-path packages/tofu-sql-authority/Cargo.toml
+	$(CARGO) build --locked --release --target-dir packages/tofu-core-rs/target --manifest-path $(ENGINE_MANIFEST) --bin tofu-engine
+	$(CARGO) build --locked --release --target-dir packages/tofu-server/target --manifest-path packages/tofu-server/Cargo.toml --bin tofu-server
+	$(CARGO) build --locked --release --target-dir packages/tofu-mcp/target --manifest-path packages/tofu-mcp/Cargo.toml --bin tofu-mcp-host
+	$(CARGO) build --locked --release --target-dir packages/tofu-project/target --manifest-path packages/tofu-project/Cargo.toml --bin tofu-project-cli
+	$(CARGO) build --locked --release --target-dir packages/tofu-tasks-runtime/target --manifest-path packages/tofu-tasks-runtime/Cargo.toml --bin tofu-tasks-runtime-cli
 
 test: ## Run the root Cargo workspace tests
 	$(RUST_TEST) --workspace
 
 test-full: test test-native ## Run the root workspace and standalone runtime suites
 
-test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp ## Run the standalone runtime suites
+test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops ## Run the standalone native suites
 
 test-unit: test ## Run the root workspace tests
 
@@ -70,6 +80,11 @@ test-channel-stdio: ## Exercise native stdio peer, link and adapter behavior
 
 test-mcp: ## Verify the native MCP client and recorded stdio sessions
 	$(RUST_TEST) --manifest-path packages/tofu-mcp/Cargo.toml
+
+test-ops-tools: ## Verify native packaging and operational tools
+	$(RUST_TEST) --manifest-path packages/tofu-ops-tools/Cargo.toml
+test-runtime-ops: ## Verify native process, desktop and rootless runtime tools
+	$(RUST_TEST) --manifest-path packages/tofu-runtime-ops/Cargo.toml
 
 test-chaos: test-engine-recovery test-storage-recovery ## Exercise real engine and storage process recovery
 

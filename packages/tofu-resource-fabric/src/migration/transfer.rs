@@ -1,8 +1,7 @@
 //! Remote workspace transfers over the exact owner-registered SSH connection.
 //! Only the installed tofu-fabric helper and approved root are invoked remotely.
 use super::{
-    copy_verified, export_tree, import_tree, transport_tree_version, tree_version,
-    TreeVersion,
+    copy_verified, export_tree, import_tree, transport_tree_version, tree_version, TreeVersion,
 };
 use crate::{
     access::SshAccess,
@@ -11,7 +10,10 @@ use crate::{
         TransportError,
     },
     workspace_file::{validate_limit, WorkspaceReadOperation},
-    workspace_mutation::{apply_remote_mutation, apply_remote_upload, seal_remote_mutation, MutationTicket, RemoteMutation, RemoteUpload},
+    workspace_mutation::{
+        apply_remote_mutation, apply_remote_upload, seal_remote_mutation, MutationTicket,
+        RemoteMutation, RemoteUpload,
+    },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
@@ -74,9 +76,16 @@ impl SshWorkspaceConnection {
         validate_limit(request.max_bytes())?;
         let (operation, operand) = match request {
             WorkspaceReadOperation::File(file) => (Operation::Read, serde_json::to_vec(file)),
-            WorkspaceReadOperation::Directory(directory) => (Operation::List, serde_json::to_vec(directory)),
+            WorkspaceReadOperation::Directory(directory) => {
+                (Operation::List, serde_json::to_vec(directory))
+            }
         };
-        let mut command = remote_with_operand(&self.0, operation, root, Some(operand.map_err(io::Error::other)?))?;
+        let mut command = remote_with_operand(
+            &self.0,
+            operation,
+            root,
+            Some(operand.map_err(io::Error::other)?),
+        )?;
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         Ok(command)
     }
@@ -281,7 +290,10 @@ fn remote(
     root: &Path,
     expected: Option<&TreeVersion>,
 ) -> io::Result<Command> {
-    let operand = expected.map(serde_json::to_vec).transpose().map_err(io::Error::other)?;
+    let operand = expected
+        .map(serde_json::to_vec)
+        .transpose()
+        .map_err(io::Error::other)?;
     remote_with_operand(pinned, op, root, operand)
 }
 
@@ -335,9 +347,13 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
         (b"read" | b"list", [request]) => {
             let request = decode(request)?;
             let operation = if op == b"read" {
-                WorkspaceReadOperation::File(serde_json::from_slice(&request).map_err(|_| bad_request())?)
+                WorkspaceReadOperation::File(
+                    serde_json::from_slice(&request).map_err(|_| bad_request())?,
+                )
             } else {
-                WorkspaceReadOperation::Directory(serde_json::from_slice(&request).map_err(|_| bad_request())?)
+                WorkspaceReadOperation::Directory(
+                    serde_json::from_slice(&request).map_err(|_| bad_request())?,
+                )
             };
             io::copy(&mut operation.read_from(root)?.into_reader(), &mut output)?;
             return output.flush();
@@ -351,14 +367,19 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
             import_tree(root, &expected, input)?
         }
         (b"mutate" | b"upload-file" | b"seal-mutation", [operand]) => {
-            let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
-                .ok_or_else(|| io::Error::other("The SSH account has no absolute home directory."))?;
+            let home = std::env::var_os("HOME")
+                .filter(|home| Path::new(home).is_absolute())
+                .ok_or_else(|| {
+                    io::Error::other("The SSH account has no absolute home directory.")
+                })?;
             let directory = Path::new(&home).join(".tofu-workspace-mutations");
             let operand = decode(operand)?;
             let receipt = if op == b"mutate" {
                 let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
-                let operation = serde_json::from_reader(BufReader::new(input)).map_err(|_| bad_request())?;
-                apply_remote_mutation(&directory, root, &request, operation).map_err(io::Error::other)?
+                let operation =
+                    serde_json::from_reader(BufReader::new(input)).map_err(|_| bad_request())?;
+                apply_remote_mutation(&directory, root, &request, operation)
+                    .map_err(io::Error::other)?
             } else if op == b"upload-file" {
                 let request = serde_json::from_slice(&operand).map_err(|_| bad_request())?;
                 apply_remote_upload(&directory, root, request, BufReader::new(input))?

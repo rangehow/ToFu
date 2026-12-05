@@ -71,9 +71,14 @@ pub fn place_network(
     request: &NetworkPlacementRequest,
     now: f64,
 ) -> Result<NetworkPlacementDecision> {
-    place_network_with_exports(inventory, request, now, PlacementPaths::Ordinary, |export| {
-        export.target == request.target
-    })
+    place_network_with_exports(
+        inventory,
+        request,
+        now,
+        PlacementPaths::Ordinary,
+        |_| false,
+        |export| export.target == request.target,
+    )
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -87,6 +92,7 @@ pub(super) fn place_network_with_exports(
     request: &NetworkPlacementRequest,
     now: f64,
     paths: PlacementPaths,
+    may_attempt_without_evidence: impl Fn(&NetworkServiceExport) -> bool,
     allow_export: impl Fn(&NetworkServiceExport) -> bool,
 ) -> Result<NetworkPlacementDecision> {
     if request.target.is_empty() || request.protocol.is_empty() {
@@ -188,7 +194,8 @@ pub(super) fn place_network_with_exports(
         if export.protocol != request.protocol || !allow_export(export) {
             continue;
         }
-        if paths == PlacementPaths::Ordinary && export.provider_node_id == request.consumer_node_id {
+        if paths == PlacementPaths::Ordinary && export.provider_node_id == request.consumer_node_id
+        {
             continue;
         }
         if request
@@ -251,7 +258,13 @@ pub(super) fn place_network_with_exports(
             ));
             continue;
         }
-        if !provider_state.is_usable() {
+        let try_live_route = topology.is_node_online(&export.provider_node_id)
+            && matches!(
+                provider_state,
+                ReachabilityState::Unknown | ReachabilityState::Stale
+            )
+            && may_attempt_without_evidence(export);
+        if !provider_state.is_usable() && !try_live_route {
             reasons.push(format!(
                 "export {} provider {} is {} for {}",
                 export.id,
@@ -272,10 +285,10 @@ pub(super) fn place_network_with_exports(
             BridgeKind::TaskScopedEgress => 1,
             BridgeKind::NetworkGateway => 2,
         };
-        let state_rank = if provider_state == ReachabilityState::Reachable {
-            0
-        } else {
-            1
+        let state_rank = match provider_state {
+            ReachabilityState::Reachable => 0,
+            ReachabilityState::Degraded => 1,
+            _ => 2,
         };
         let pref_rank = request
             .preferred_provider_nodes

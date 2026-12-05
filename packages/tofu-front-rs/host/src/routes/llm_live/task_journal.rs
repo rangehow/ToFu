@@ -3,15 +3,16 @@
 use std::sync::Arc;
 
 use serde_json::{json, Map, Value};
-use tofu_contracts::headless_completion_sqlite;
+use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
 
 use crate::routes::tasks::wake_task_stream;
 use crate::routes::{now_millis, ApiStoragePort, RouteStorageError};
 
-pub(super) enum SqliteChatMode {
+pub(super) enum TaskJournalMode {
     Blocking,
     Streaming,
     FreeAgent,
+    ClientTools { birth_nonce: Option<String>, replay_digest: Option<String>, tofudb_tenant: Option<u64> },
 }
 
 pub(crate) struct TaskJournal {
@@ -21,6 +22,7 @@ pub(crate) struct TaskJournal {
     record: Value,
     version: u64,
     next_sequence: u64,
+    birth_nonce: Option<String>,
 }
 
 impl TaskJournal {
@@ -43,17 +45,36 @@ impl TaskJournal {
             }),
             version: 0,
             next_sequence: 1,
+            birth_nonce: None,
         }
     }
 
-    pub(super) fn scope_sqlite_completion(&mut self, mode: SqliteChatMode) {
-        self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+    pub(super) fn configure_headless(&mut self, mode: TaskJournalMode) {
+        if !matches!(&mode, TaskJournalMode::ClientTools { tofudb_tenant: Some(_), .. }) {
+            self.record[headless_completion_sqlite::RECORD_SCOPE] = json!(true);
+        }
         match mode {
-            SqliteChatMode::Blocking => {}
-            SqliteChatMode::Streaming => {
+            TaskJournalMode::Blocking => {}
+            TaskJournalMode::Streaming => {
                 self.record[headless_completion_sqlite::STREAM_RECORD_SCOPE] = json!(true);
             }
-            SqliteChatMode::FreeAgent => {
+            TaskJournalMode::ClientTools { birth_nonce, replay_digest, tofudb_tenant } => {
+                self.birth_nonce = birth_nonce;
+                if let Some(digest) = replay_digest {
+                    self.set_metadata(super::client_task::REPLAY_DIGEST, json!(digest));
+                }
+                if let Some(tenant) = tofudb_tenant {
+                    self.set_metadata(headless_client_sqlite::STORAGE_TENANT_METADATA, json!(tenant));
+                    // TofuDB acknowledges a byte-identical record before version
+                    // checking. Only this contender may win the task birth.
+                    if let Some(nonce) = &self.birth_nonce {
+                        self.set_metadata("_headlessBirthNonce", json!(nonce));
+                    }
+                } else {
+                    self.record[headless_client_sqlite::RECORD_SCOPE] = json!(true);
+                }
+            }
+            TaskJournalMode::FreeAgent => {
                 self.record[headless_completion_sqlite::FREE_AGENT_RECORD_SCOPE] = json!(true);
             }
         }
@@ -92,10 +113,18 @@ impl TaskJournal {
             "guard_contract": "tofu.task-results.checkpoint.guard/v1",
             "value": record, "headless_event": event,
         });
-        if record[headless_completion_sqlite::RECORD_SCOPE] == true {
+        if record[headless_client_sqlite::RECORD_SCOPE] == true {
+            payload[headless_client_sqlite::CHECKPOINT_SCOPE] = json!(true);
+            payload["tenant_id"] = json!("");
+        } else if record[headless_completion_sqlite::RECORD_SCOPE] == true {
             payload[headless_completion_sqlite::CHECKPOINT_SCOPE] = json!(true);
         }
-        let command_id = format!("headless-task:{}:{event_type}", self.task_id);
+        let command_id = match self.birth_nonce.as_ref().filter(|_| event_type == "start") {
+            // A distinct contender must hit the version-zero CAS even when its
+            // request bytes and timestamp match the first request exactly.
+            Some(nonce) => format!("headless-task:{}:{event_type}:{nonce}", self.task_id),
+            None => format!("headless-task:{}:{event_type}", self.task_id),
+        };
         let reply = self
             .command("task_results.checkpoint", payload, Some(command_id))
             .await?;

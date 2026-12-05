@@ -136,6 +136,26 @@ export interface FabricSharedResource {
   authorized: boolean;
 }
 
+export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
+
+export interface FabricNetworkResourceProvider {
+  node_id: string;
+  protocol: 'http' | 'https' | 'tcp';
+  online: boolean;
+  reachability: FabricReachabilityState;
+  access: FabricNetworkResourceAccess[];
+}
+
+export interface FabricNetworkResource {
+  id: string;
+  address: string;
+  name: string;
+  kind: 'public_page' | 'public_site' | 'service';
+  access: FabricNetworkResourceAccess[];
+  follows_delegation: boolean;
+  providers?: FabricNetworkResourceProvider[];
+}
+
 export interface FabricResourceSummary {
   id: string;
   kind: 'workspace' | 'model_service' | 'compute' | 'service' | 'browser' | 'terminal';
@@ -165,7 +185,10 @@ export interface FabricNodeSummary {
 export interface FabricWorkspaceSummary {
   id: string;
   name: string;
-  bindings: Array<{ alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write' }>;
+  bindings: Array<{
+    alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write';
+    uri?: string; primary?: boolean;
+  }>;
 }
 
 export interface FabricServiceSummary {
@@ -200,6 +223,15 @@ export interface FabricResourceCenter {
   services: FabricServiceSummary[];
   reachability_matrix?: FabricReachabilityMatrix;
   network_exports?: FabricSharedResource[];
+  delegated_public_web?: { target: string; paired_nodes: boolean }[];
+  network_resources?: FabricNetworkResource[];
+  discovered?: {
+    workspaces?: { node_id: string; directory_id: string; name: string }[];
+    services?: {
+      id: string; address: string;
+      providers: { node_id: string; protocol: FabricNetworkResourceProvider['protocol'] }[];
+    }[];
+  };
 }
 
 export interface FabricGraph {
@@ -481,9 +513,9 @@ export type ResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
-  | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean }
+  | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_page'; endpoint: string }
-  | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean }
+  | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
   | { operation: 'share_http_service'; service_id: string; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_http_service'; service_id: string }
@@ -496,6 +528,8 @@ export type ResourceChangeIntent =
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
   | { operation: 'move_service'; service_id: string; endpoint: string; health_endpoint?: string }
+  | { operation: 'move_named_service'; service_id: string; sources: [string, string][];
+      destination: string; destination_node: string; endpoint: string }
   | { operation: 'rollback_service'; change_id: string; health_endpoint?: string }
   | { operation: 'move_model_endpoint'; deployment_id: string; target_connection_id: string; catalog_endpoint?: string }
   | { operation: 'rollback_model_endpoint'; change_id: string }
@@ -506,7 +540,7 @@ export interface ResourceChange {
   state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
-  preview: { resource_id?: string; address?: string; intent: ResourceChangeIntent };
+  preview: { resource_id?: string; address?: string; node_name?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
   oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
   model_endpoint?: {
@@ -515,6 +549,12 @@ export interface ResourceChange {
     after: { id: string; target: { endpoint: string; readiness: string } };
   };
   service_endpoint?: { service_id: string; source: string; target: string; readiness_endpoint: string };
+  workspace_move_review?: {
+    workspace_name: string;
+    address: string;
+    source: { node: string; name: string; path: string };
+    destination: { node: string; name: string; path: string };
+  };
   workspace_migration?: { workspace_id: string; alias: string; source_resource: string; target_resource: string;
     version: { sha256: string; files: number; bytes: number }; reason?: string | null };
   can_confirm: boolean;

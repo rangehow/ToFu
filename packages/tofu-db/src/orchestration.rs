@@ -18,6 +18,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::orchestration_control_recovery::{self as recovery, ControlRecovery, ControlSourceHistory};
 use tofu_contracts::orchestration_human_gate::{self as human_gate, HumanGateDecision, HumanGateOpening};
+use tofu_contracts::orchestration_role_chain::completed_control_events;
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TENANT_GLOBAL_OWNER_ID;
@@ -1333,27 +1334,19 @@ fn run_create(
         let final_text = completed["final"]
             .as_str()
             .ok_or_else(|| invalid_input("completed control flow requires a final result"))?;
-        let events = completed["events"]
-            .as_array()
-            .filter(|events| {
-                events.iter().map(|event| event["type"].as_str()).eq([
-                    Some("execution_journal_start"),
-                    Some("execution_journal_ready"),
-                    Some("flow_start"),
-                    Some("flow_complete"),
-                ])
-            })
+        let completion = core.definition.as_object()
+            .and_then(|definition| completed_control_events(definition, &core.input, final_text, &completed["events"]))
             .ok_or_else(|| invalid_input("completed control flow requires its ordered events"))?;
-        if core.created_by == GOAL_CREATED_BY
-            || events[3]["lifecycle_status"] != "done"
-            || events[3]["ok"] != true
-        {
+        if core.created_by == GOAL_CREATED_BY {
             return Err(invalid_input("invalid completed control flow outcome"));
         }
-        state.status = "done".into();
+        state.status = completion.status.into();
         state.finished_at = now;
         state.final_text = final_text.into();
-        for (index, event) in events.iter().enumerate() {
+        if let Some(reason) = completion.error {
+            state.error = json!(reason);
+        }
+        for (index, event) in completion.events.iter().enumerate() {
             append_event(
                 database,
                 tx,
@@ -1556,7 +1549,7 @@ fn settle_human_gate(
     .ok_or_else(|| invalid_data("durable human decision returned no source events"))?;
     let page: Value = decode(&raw, "durable human decision source events")?;
     let status = proof
-        .terminal_status(&page, now_ms as f64 / 1000.0)
+        .terminal_status(&core.definition, &page, now_ms as f64 / 1000.0)
         .ok_or_else(|| conflict("durable human decision no longer matches the pause"))?;
     if !proof.legacy_expiry && !proof.owner_cancel {
         state.final_text = proof.final_text().unwrap_or_default().to_owned();

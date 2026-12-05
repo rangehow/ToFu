@@ -2,7 +2,7 @@ use super::{
     make_principal, new_temp_dir, send_raw, serve, AuthGate, AuthMode, Config, FrontHost, HashMap,
     NativeRoutes, TestValidator, Wave7MockStore,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::{process::Stdio, sync::Arc, time::Duration};
 use tofu_resource_fabric::network::tcp_service::OPEN_PATH;
 use tokio::{
@@ -12,23 +12,14 @@ use tokio::{
     time::timeout,
 };
 
-#[tokio::test]
-#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
-async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
-    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
-    let directory = new_temp_dir("paired-tcp");
-    let provider_root = directory.0.join("provider-workspace");
-    let consumer_root = directory.0.join("consumer-workspace");
-    std::fs::create_dir(&provider_root).unwrap();
-    std::fs::create_dir(&consumer_root).unwrap();
-    std::fs::write(consumer_root.join("origin.txt"), b"paired workspace").unwrap();
+async fn tcp_origin(greeting: &'static [u8; 5]) -> (String, tokio::task::JoinHandle<()>) {
     let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let endpoint = format!("tcp://{}", origin.local_addr().unwrap());
     let server = tokio::spawn(async move {
         while let Ok((mut socket, _)) = origin.accept().await {
             tokio::spawn(async move {
                 // The service speaks before the consumer sends anything.
-                if socket.write_all(b"ready").await.is_err() {
+                if socket.write_all(greeting).await.is_err() {
                     return;
                 }
                 let mut message = [0; 4];
@@ -45,10 +36,25 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
             });
         }
     });
+    (endpoint, server)
+}
+
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
+    let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
+    let directory = new_temp_dir("paired-tcp");
+    let provider_root = directory.0.join("provider-workspace");
+    let consumer_root = directory.0.join("consumer-workspace");
+    std::fs::create_dir(&provider_root).unwrap();
+    std::fs::create_dir(&consumer_root).unwrap();
+    std::fs::write(consumer_root.join("origin.txt"), b"paired workspace").unwrap();
+    let (endpoint, server) = tcp_origin(b"ready").await;
     let store = Wave7MockStore::new();
     for (node, key) in [
         ("tcp-provider", "provider-key"),
         ("tcp-consumer", "consumer-key"),
+        ("tcp-replacement", "replacement-key"),
     ] {
         store.records.lock().unwrap().insert(
             ("desktop.node.v1".into(), format!("1:{node}")),
@@ -61,6 +67,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
             "version":1,"owner":1,"defaults":{"computer":null,"server":null,"browser":null},
             "ceilings":{
                 "tcp-provider":{"write":true,"exec":true,"gui":false,"egress":true,"codex_login":false},
+                "tcp-replacement":{"write":false,"exec":false,"gui":false,"egress":true,"codex_login":false},
                 "tcp-consumer":{"write":true,"exec":true,"gui":false,"egress":false,"codex_login":false}
             }
         }), 1),
@@ -113,6 +120,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
                 (
                     "tcp-consumer-token".into(),
                     principal("consumer-key", &["agents:bridge"]),
+                ),
+                (
+                    "tcp-replacement-token".into(),
+                    principal("replacement-key", &["agents:bridge"]),
                 ),
             ]),
         }),
@@ -230,8 +241,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         home_binding().await.unwrap().unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
-    let share = json!({"operation":"share_tcp_service","endpoint":endpoint,
-        "service_id":"fixture","audience":"home_and_paired_nodes"});
+    let share = json!({"operation":"share_named_service","service_id":"fixture","paired_nodes":true});
     let (status, _, draft) = send_raw(
         address,
         "POST",
@@ -241,10 +251,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     )
     .await;
     assert_eq!(status, 201, "{draft}");
-    assert_eq!(
-        draft["data"]["preview"]["intent"]["audience"],
-        "home_and_paired_nodes"
-    );
+    let preview = &draft["data"]["preview"]["intent"];
+    assert_eq!(preview["operation"], "share_tcp_service");
+    assert_eq!(preview["endpoint"], endpoint);
+    assert_eq!(preview["audience"], "home_and_paired_nodes");
     let confirm = format!(
         "{reviews}/{}/confirm",
         draft["data"]["id"].as_str().unwrap()
@@ -280,18 +290,18 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     .unwrap();
     let local: std::net::SocketAddr = line.trim().parse().unwrap();
     assert!(local.ip().is_loopback());
-    let exchange = |destination, data: &'static [u8; 4]| async move {
+    let exchange = |destination, greeting: &'static [u8; 5], data: &'static [u8; 4]| async move {
         let mut socket = TcpStream::connect(destination).await.unwrap();
         let mut ready = [0; 5];
         socket.read_exact(&mut ready).await.unwrap();
-        assert_eq!(&ready, b"ready");
+        assert_eq!(&ready, greeting);
         socket.write_all(data).await.unwrap();
         let mut reply = [0; 4];
         socket.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, data);
         socket
     };
-    let mut first = timeout(Duration::from_secs(15), exchange(local, b"ping"))
+    let mut first = timeout(Duration::from_secs(15), exchange(local, b"ready", b"ping"))
         .await
         .unwrap_or_else(|_| {
             panic!(
@@ -362,14 +372,29 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await;
 
     let cwd = format!("tofu://workspace/{workspace}/files/");
-    let refused = workspace_command(&directory.0, &cwd, "home-only", "touch should-not-run").await;
+    let home_only = json!({"SERVICE_ADDR":"tofu://service/home-only"});
+    let plan_refusal = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":home_only
+    })).await.unwrap_err();
+    assert_eq!(plan_refusal.code, "unauthorized");
+    assert!(plan_refusal.message.contains("not approved for commands on node tcp-consumer"));
+    let refused = workspace_command(&directory.0, &cwd, &home_only, "touch should-not-run").await;
     assert!(
         matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail }
         if detail.contains("not approved for commands on node tcp-consumer"))
     );
     assert!(!consumer_root.join("should-not-run").exists());
 
-    check_workspace_tcp(&directory.0, &cwd, "tcp-consumer").await;
+    let plan = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project", "execute":true, "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+    })).await.unwrap();
+    assert_eq!(plan["storage"]["address"], cwd);
+    assert_eq!(plan["execution"]["node"], "tcp-consumer");
+    assert_eq!(plan["execution"]["run_command"], json!({
+        "cwd":cwd, "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+    }));
+    assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.workspace_write.v1"));
+    check_workspace_tcp(&directory.0, &plan, "tcp-consumer").await;
     stop_workspace_tcp(&directory.0, &cwd, &consumer_root).await;
     fixture_change(
         address,
@@ -383,14 +408,19 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         std::fs::read(provider_root.join("origin.txt")).unwrap(),
         b"paired workspace"
     );
-    check_workspace_tcp(&directory.0, &cwd, "tcp-provider").await;
+    let plan = workspace_placement(&directory.0, json!({
+        "workspace":cwd, "execute":true, "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+    })).await.unwrap();
+    assert_eq!(plan["execution"]["run_command"]["cwd"], cwd);
+    assert_eq!(plan["execution"]["node"], "tcp-provider");
+    check_workspace_tcp(&directory.0, &plan, "tcp-provider").await;
     consumer_node.kill().await.unwrap();
 
-    let mut active = timeout(Duration::from_secs(15), exchange(local, b"keep"))
+    let mut old_active = timeout(Duration::from_secs(15), exchange(local, b"ready", b"keep"))
         .await
         .unwrap();
     let (closed_control, closed_local) = home_binding().await.unwrap().unwrap();
-    let mut closed_stream = timeout(Duration::from_secs(15), exchange(closed_local, b"keep"))
+    let mut closed_stream = timeout(Duration::from_secs(15), exchange(closed_local, b"ready", b"keep"))
         .await
         .unwrap();
     drop(closed_control);
@@ -404,9 +434,56 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert!(TcpStream::connect(closed_local).await.is_err());
 
     let (_home_control, home_local) = home_binding().await.unwrap().unwrap();
-    let mut home_active = timeout(Duration::from_secs(15), exchange(home_local, b"keep"))
+    let mut old_home_active = timeout(Duration::from_secs(15), exchange(home_local, b"ready", b"keep"))
         .await
         .unwrap();
+    let (replacement_endpoint, replacement_server) = tcp_origin(b"moved").await;
+    let replacement_config = directory.0.join("replacement.json");
+    std::fs::write(&replacement_config, r#"{"agent_id":"tcp-replacement"}"#).unwrap();
+    let offered = Command::new(&binary)
+        .args(["config", "share-tcp", "fixture", &replacement_endpoint, "--json"])
+        .env("TOFU_DESKTOP_CONFIG", &replacement_config)
+        .output().await.unwrap();
+    assert!(offered.status.success(), "{}", String::from_utf8_lossy(&offered.stderr));
+    let mut replacement = Command::new(&binary)
+        .args(["--server", &home, "--bridge-token", "tcp-replacement-token", "--allow-egress"])
+        .env("TOFU_DESKTOP_CONFIG", &replacement_config)
+        .env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        .kill_on_drop(true).spawn().unwrap();
+    let replacement_node = ("desktop.node.v1".into(), "1:tcp-replacement".into());
+    store.records.lock().unwrap().get_mut(&replacement_node).unwrap().0["name"] = json!("Replacement");
+    timeout(Duration::from_secs(20), async {
+        loop {
+            if store.records.lock().unwrap().contains_key(&("desktop.resource_manifest.v1".into(), "1:tcp-replacement".into())) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let selection = json!({"operation":"move_service","service_id":"tofu://service/fixture","destination_node":"Replacement"});
+    let (status, _, draft) = send_raw(address, "POST", reviews, &owner, selection.to_string().as_bytes()).await;
+    assert_eq!(status, 201, "{draft}");
+    assert_eq!(draft["data"]["preview"]["address"], "tofu://service/fixture");
+    let intent = &draft["data"]["preview"]["intent"];
+    assert_eq!(intent["destination_node"], "tcp-replacement");
+    assert_eq!(intent["endpoint"], replacement_endpoint);
+    assert_eq!(intent["sources"], json!([["tcp-provider", endpoint]]));
+    assert!(!draft.to_string().contains("replacement-key"));
+    let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+    store.records.lock().unwrap().get_mut(&replacement_node).unwrap().0["credentialId"] = json!("different-key");
+    let (status, _, _) = send_raw(address, "POST", &confirm, &owner, b"{}").await;
+    store.records.lock().unwrap().get_mut(&replacement_node).unwrap().0["credentialId"] = json!("replacement-key");
+    assert_eq!(status, 400);
+    drop(timeout(Duration::from_secs(15), exchange(local, b"ready", b"keep")).await.unwrap());
+    let (status, _, receipt) = send_raw(address, "POST", &confirm, &owner, b"{}").await;
+    assert_eq!(status, 200, "{receipt}");
+    assert_eq!(receipt["data"]["state"], "applied");
+    for socket in [&mut old_active, &mut old_home_active] {
+        assert_eq!(timeout(Duration::from_secs(10), socket.read(&mut [0])).await.unwrap().unwrap(), 0);
+    }
+    let mut active = timeout(Duration::from_secs(15), exchange(local, b"moved", b"keep")).await.unwrap();
+    let mut home_active = timeout(Duration::from_secs(15), exchange(home_local, b"moved", b"keep")).await.unwrap();
     let revoke = json!({"operation":"revoke_tcp_service","service_id":"fixture"});
     let (status, _, draft) = send_raw(
         address,
@@ -450,9 +527,11 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     );
     consumer.kill().await.unwrap();
     provider.kill().await.unwrap();
+    replacement.kill().await.unwrap();
     stop.send(()).unwrap();
     front.await.unwrap();
     server.abort();
+    replacement_server.abort();
 }
 
 async fn fixture_change(
@@ -474,20 +553,29 @@ async fn fixture_change(
     draft
 }
 
+async fn workspace_placement(
+    data: &std::path::Path, input: Value,
+) -> tofu_resource_fabric::error::Result<Value> {
+    use tofu_resource_fabric::{network::relay_socket, placement_advice::AdviceRequest};
+    let data = data.to_path_buf();
+    let request = AdviceRequest::parse(&input)?;
+    tokio::task::spawn_blocking(move || {
+        let control = relay_socket::connect(&data, Duration::from_secs(20)).unwrap();
+        relay_socket::request_placement(control, 1, &request).unwrap()
+    }).await.unwrap()
+}
+
 async fn workspace_command(
     data: &std::path::Path,
     cwd: &str,
-    service: &str,
+    services: &Value,
     command: &str,
 ) -> tofu_resource_fabric::workspace_execution::WorkspaceExecReply {
     use tofu_resource_fabric::{
         command_services::CommandServices, network::relay_socket,
         workspace_execution::WorkspaceExecRequest,
     };
-    let services = CommandServices::from_tool(Some(
-        &json!({"SERVICE_ADDR":format!("tofu://service/{service}")}),
-    ))
-    .unwrap();
+    let services = CommandServices::from_tool(Some(services)).unwrap();
     let request = WorkspaceExecRequest {
         uri: cwd.into(),
         command: command.into(),
@@ -503,10 +591,11 @@ async fn workspace_command(
     .unwrap()
 }
 
-async fn check_workspace_tcp(data: &std::path::Path, cwd: &str, expected_node: &str) {
+async fn check_workspace_tcp(data: &std::path::Path, plan: &Value, expected_node: &str) {
     use tofu_resource_fabric::workspace_execution::WorkspaceExecReply;
     let script = r#"bash -ec 'IFS=: read -r host port <<< "$SERVICE_ADDR"; exec 3<>"/dev/tcp/$host/$port"; IFS= read -r -N 5 hello <&3; printf work >&3; IFS= read -r -N 4 echo <&3; printf "%s %s %s\n" "$hello" "$echo" "$SERVICE_ADDR"'"#;
-    let result = workspace_command(data, cwd, "fixture", script).await;
+    let inputs = &plan["execution"]["run_command"];
+    let result = workspace_command(data, inputs["cwd"].as_str().unwrap(), &inputs["services"], script).await;
     let WorkspaceExecReply::Finished { node, output } = result else {
         panic!("Workspace service command failed: {result:?}");
     };

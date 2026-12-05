@@ -1105,11 +1105,6 @@ pub fn lv_check_revision_prep_rust(
             "CI verification requires a clean committed checkout",
         ));
     }
-    if !top_p.join("scripts/test_select.py").is_file() {
-        return Err(ProjectError::value(
-            "CI verification requires a declared test selector",
-        ));
-    }
     Ok(json!({
         "head": head,
         "ancestor": anc_sha,

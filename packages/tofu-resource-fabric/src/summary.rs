@@ -17,6 +17,9 @@ use crate::workspace::WorkspaceMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod discovered;
+pub use discovered::{discovered_resources, DiscoveredResources};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceCounts {
@@ -105,6 +108,10 @@ pub struct WorkspaceBindingSummary {
     pub node_id: crate::ids::NodeId,
     pub resource_id: crate::ids::ResourceId,
     pub mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,11 +138,32 @@ pub struct ResourceCenter {
     pub reachability_matrix: Option<ReachabilityMatrix>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_exports: Vec<SharedResourceSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delegated_public_web: Vec<crate::changes::DelegatedPublicWebGrant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_resources: Vec<crate::network::catalog::NetworkResource>,
+    #[serde(default, skip_serializing_if = "DiscoveredResources::is_empty")]
+    pub discovered: DiscoveredResources,
 }
 
 pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
-    let topology = NetworkTopology::build(inventory, now).ok();
     let graph = ResourceGraph::project(inventory, now).ok();
+    resource_center_with_graph(inventory, Vec::new(), graph.as_ref(), now)
+}
+
+pub fn resource_center_with_graph(
+    inventory: &Inventory,
+    delegated_public_web: Vec<crate::changes::DelegatedPublicWebGrant>,
+    graph: Option<&ResourceGraph>,
+    now: f64,
+) -> ResourceCenter {
+    let topology = NetworkTopology::build(inventory, now).ok();
+    let network_resources = crate::network::catalog::network_resources(
+        inventory,
+        &delegated_public_web,
+        topology.as_ref(),
+        now,
+    );
     let mut resources = 0;
     let mut model_services = 0;
     let mut nodes = Vec::with_capacity(inventory.nodes.len());
@@ -262,6 +290,8 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
                     node_id: binding.node_id.clone(),
                     resource_id: binding.resource_id.clone(),
                     mode: binding.mode,
+                    uri: crate::workspace::binding_uri(&workspace.id, binding),
+                    primary: binding.primary,
                 })
                 .collect(),
         })
@@ -304,6 +334,9 @@ pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
         services,
         reachability_matrix,
         network_exports: all_exports,
+        delegated_public_web,
+        network_resources,
+        discovered: discovered_resources(inventory, now),
     }
 }
 

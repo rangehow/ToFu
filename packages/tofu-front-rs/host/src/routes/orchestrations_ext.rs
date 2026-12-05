@@ -25,7 +25,7 @@ pub(super) mod durable_role;
 mod live_replay;
 mod text_role;
 
-pub(super) fn hides_text_role_task_alias(path: &str, tenant_labeled: bool) -> bool {
+pub(super) fn task_alias_id(path: &str) -> Option<String> {
     [
         "/api/v4/tasks/",
         "/api/v4/chat/abort/",
@@ -35,11 +35,12 @@ pub(super) fn hides_text_role_task_alias(path: &str, tenant_labeled: bool) -> bo
     .iter()
     .find_map(|prefix| path.strip_prefix(prefix))
     .and_then(|tail| percent_decode_segment(tail.split('/').next()?))
-    .is_some_and(|task| {
-        task.starts_with(durable_role::WORKER_PREFIX)
-            || task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
-            || (tenant_labeled && task.starts_with(text_role::ID_PREFIX))
-    })
+}
+
+pub(super) fn hides_text_role_task_alias(task: &str, tenant_labeled: bool) -> bool {
+    task.starts_with(durable_role::WORKER_PREFIX)
+        || task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
+        || (tenant_labeled && task.starts_with(text_role::ID_PREFIX))
 }
 
 

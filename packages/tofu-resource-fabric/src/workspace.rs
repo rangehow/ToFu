@@ -452,7 +452,9 @@ fn resolve_location(
                 if relative.is_empty() { "/" } else { &relative }
             ),
         )
-        .with_reasons(missing_reasons(inventory, resource, &relative, capability, now)?));
+        .with_reasons(missing_reasons(
+            inventory, resource, &relative, capability, now,
+        )?));
     }
     let access = access_refs(node, capability)?;
     Ok(ResolvedPath {
@@ -528,10 +530,7 @@ fn missing_reasons(
 ) -> Result<Vec<String>> {
     let required = crate::capability::capability(capability);
     let mut reasons = Vec::new();
-    if !resource
-        .available
-        .contains(&required)
-    {
+    if !resource.available.contains(&required) {
         reasons.push("capability is not available now".to_string());
     }
     let granted = inventory.granted_capabilities_for_path(resource, relative, now)?;
@@ -781,9 +780,11 @@ mod tests {
         let uri = binding_uri(&id, binding);
         let resource = binding.resource_id.clone();
         let search = crate::capability::capability(crate::capability::WORKSPACE_SEARCH);
-        let grant = inventory.grants.iter_mut().find(|grant| {
-            grant.resource_id == resource && grant.capabilities.contains(&search)
-        }).unwrap();
+        let grant = inventory
+            .grants
+            .iter_mut()
+            .find(|grant| grant.resource_id == resource && grant.capabilities.contains(&search))
+            .unwrap();
         grant.capabilities.remove(&search);
         let mut inherited = grant.clone();
         inherited.id = crate::ids::GrantId::parse("docs-manual-search").unwrap();
@@ -792,12 +793,13 @@ mod tests {
         inventory.grants.push(inherited);
         let search = crate::capability::WORKSPACE_SEARCH;
         assert_eq!(
-            resolve_workspace_uri_for(&inventory, &uri, search, now()).unwrap_err().code,
+            resolve_workspace_uri_for(&inventory, &uri, search, now())
+                .unwrap_err()
+                .code,
             codes::CAPABILITY_MISSING,
         );
-        let listing_dir = resolve_workspace_uri_for(
-            &inventory, &format!("{uri}manual/"), search, now(),
-        ).unwrap();
+        let listing_dir =
+            resolve_workspace_uri_for(&inventory, &format!("{uri}manual/"), search, now()).unwrap();
         assert_eq!(listing_dir.relative, "manual");
         assert!(resolve_workspace_uri(&inventory, &format!("{uri}index.md"), now()).is_ok());
     }
@@ -824,9 +826,13 @@ mod tests {
                 .code,
             codes::PATH_ESCAPE,
         );
-        inventory.grants.retain(|grant| grant.resource_id != resolved.resource_id);
+        inventory
+            .grants
+            .retain(|grant| grant.resource_id != resolved.resource_id);
         assert_eq!(
-            resolve_workspace_uri(&inventory, &uri, now()).unwrap_err().code,
+            resolve_workspace_uri(&inventory, &uri, now())
+                .unwrap_err()
+                .code,
             codes::CAPABILITY_MISSING,
         );
     }

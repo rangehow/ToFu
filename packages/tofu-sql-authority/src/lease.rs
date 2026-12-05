@@ -16,6 +16,28 @@ use serde_json::{json, Map, Value};
 use crate::error::StorageError;
 use crate::server::PROTOCOL_VERSION;
 
+pub(crate) const PROJECT_LOCK_FILE: &str = ".storage-sidecar.lock";
+
+/// Hold an existing project lease against writers without creating or stamping a lock.
+pub(crate) fn lock_existing_for_readonly(data_dir: &Path) -> Result<Option<File>, StorageError> {
+    let lock = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(data_dir.join(PROJECT_LOCK_FILE))
+    {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StorageError::new("database_unavailable", "Cannot read the storage project lease")),
+    };
+    if !lock.metadata().is_ok_and(|metadata| metadata.is_file()) {
+        return Err(StorageError::new("database_unavailable", "Storage project lease is not a regular file"));
+    }
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
+        return Err(StorageError::new("database_forbidden", "Another storage sidecar holds the project lease"));
+    }
+    Ok(Some(lock))
+}
+
 fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|duration| duration.as_millis() as i64).unwrap_or(0)
 }
@@ -193,7 +215,7 @@ impl ProjectLease {
             .read(true)
             .write(true)
             .mode(0o600)
-            .open(data_dir.join(".storage-sidecar.lock"))
+            .open(data_dir.join(PROJECT_LOCK_FILE))
             .map_err(|_| StorageError::new("database_unavailable", "storage project lease is unavailable"))?;
         if lock.seek(SeekFrom::End(0)).unwrap_or(0) == 0 {
             let _ = lock.write_all(&[0u8]);

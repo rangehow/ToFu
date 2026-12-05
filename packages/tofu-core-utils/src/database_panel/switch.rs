@@ -7,13 +7,12 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde_json::{json, Map, Value};
-use uuid::Uuid;
 use walkdir::WalkDir;
 
 use crate::error::{CoreUtilsError, CoreUtilsResult};
 
 use super::util::{
-    format_with_commas, json_as_i64, json_str_or_empty, json_to_py_str, json_truthy, opt_bool,
+    format_with_commas, json_as_i64, json_str_or_empty, json_truthy, opt_bool,
     opt_f64, opt_str, py_repr_str, resolve_path_like_python, run_command_with_timeout,
     switch_error, tail_chars, truncate_prefix_chars,
 };
@@ -613,79 +612,16 @@ pub(crate) fn op_init_authority(payload: &Value) -> CoreUtilsResult<Value> {
     Ok(Value::String(uuid))
 }
 
-/// Build the offline importer argv and bulk-lane environment map, removing any stale progress file.
-pub(crate) fn op_build_import_command(payload: &Value) -> CoreUtilsResult<Value> {
-    let root = Path::new(opt_str(payload, "data_root").unwrap_or(""));
-    let checkpoint = root.join(CHECKPOINT_NAME);
-    let progress = root.join(PROGRESS_NAME);
-    let authority = root.join("tofudb-authority");
-    let log_path = root.join("tofudb-import.log");
+fn import_unavailable() -> CoreUtilsError {
+    switch_error(
+        "migration_import_unavailable",
+        "SQLite-to-TofuDB migration requires a native importer",
+    )
+}
 
-    let _ = fs::remove_file(&progress);
-
-    let python_exe = opt_str(payload, "python_exe").unwrap_or("python3");
-    let source = opt_str(payload, "source").unwrap_or("");
-    let binary = opt_str(payload, "binary").unwrap_or("");
-    let owner_str = payload
-        .get("owner_id")
-        .map_or_else(|| "1".to_owned(), json_to_py_str);
-    let tenant_str = if json_truthy(payload.get("tenant_id")) {
-        payload
-            .get("tenant_id")
-            .map_or_else(|| "1".to_owned(), json_to_py_str)
-    } else {
-        "1".to_owned()
-    };
-    let batch_rows = payload
-        .get("batch_rows")
-        .map_or_else(|| "1000".to_owned(), json_to_py_str);
-
-    let mut command = vec![
-        python_exe.to_owned(),
-        "-m".to_owned(),
-        "lib.storage.tofudb_migration.tofudb_migration_import".to_owned(),
-        "--source".to_owned(),
-        source.to_owned(),
-        "--checkpoint".to_owned(),
-        checkpoint.to_string_lossy().into_owned(),
-        "--binary".to_owned(),
-        binary.to_owned(),
-        "--target".to_owned(),
-        authority.to_string_lossy().into_owned(),
-        "--owner-id".to_owned(),
-        owner_str,
-        "--tenant-id".to_owned(),
-        tenant_str,
-        "--batch-rows".to_owned(),
-        batch_rows,
-    ];
-    if let Some(uuid) = opt_str(payload, "authority_uuid").filter(|u| !u.is_empty()) {
-        command.push("--authority-uuid".to_owned());
-        command.push(uuid.to_owned());
-    }
-    command.push("--progress-file".to_owned());
-    command.push(progress.to_string_lossy().into_owned());
-
-    let mut env_map = payload
-        .get("base_env")
-        .and_then(Value::as_object)
-        .cloned()
-        .unwrap_or_default();
-    for (k, v) in [
-        ("TOFU_MIGRATION_SKIP_ROW_VERIFY", "1"),
-        ("TOFU_DB_PAYLOAD_SEGMENT_CACHE_BYTES", "4294967296"),
-        ("TOFU_DB_CHECKPOINT_MATERIALIZE_BATCH_BYTES", "67108864"),
-    ] {
-        env_map
-            .entry(k.to_owned())
-            .or_insert_with(|| Value::String(v.to_owned()));
-    }
-
-    Ok(json!({
-        "command": command,
-        "env": Value::Object(env_map),
-        "log_path": log_path.to_string_lossy(),
-    }))
+/// The legacy RPC name stays addressable so callers receive a typed refusal.
+pub(crate) fn op_build_import_command(_payload: &Value) -> CoreUtilsResult<Value> {
+    Err(import_unavailable())
 }
 
 /// Evaluate importer subprocess exit code and read bounded log tail on failure.
@@ -870,7 +806,6 @@ pub(crate) fn op_plan_action(payload: &Value) -> CoreUtilsResult<Value> {
     let target = opt_str(payload, "target").unwrap_or("");
     let migrate = opt_bool(payload, "migrate").unwrap_or(false);
     let root = Path::new(opt_str(payload, "data_root").unwrap_or(""));
-    let now = opt_f64(payload, "now").unwrap_or(0.0);
 
     let desc = payload.get("description");
     let sqlite_has_data = json_truthy(
@@ -885,41 +820,7 @@ pub(crate) fn op_plan_action(payload: &Value) -> CoreUtilsResult<Value> {
     if target == "tofudb" {
         let checkpoint_exists = root.join(CHECKPOINT_NAME).is_file();
         if migrate && sqlite_has_data && (!authority_ready || checkpoint_exists) {
-            let job_id = Uuid::new_v4().simple().to_string()[..12].to_owned();
-            let job = json!({
-                "id": job_id,
-                "state": "running",
-                "phase": "prepare",
-                "startedAt": now,
-                "finishedAt": 0.0,
-                "error": "",
-                "resumeSupported": false,
-                "cancelRequested": false,
-                "writesPaused": false,
-                "restartRequired": false,
-                "ownsTarget": false,
-                "switched": false,
-                "progress": {
-                    "phase": "prepare",
-                    "percent": 0,
-                    "message": "Preparing the database migration",
-                    "domain": "",
-                    "rows": 0,
-                    "total": 0,
-                },
-            });
-            return Ok(json!({
-                "action": "start_migration",
-                "job": job,
-                "response": {
-                    "ok": true,
-                    "backend": target,
-                    "restartRequired": false,
-                    "migration": "running",
-                    "migrationId": job_id,
-                    "notices": ["migration_then_restart"],
-                },
-            }));
+            return Err(import_unavailable());
         }
         if checkpoint_exists {
             return Err(switch_error(
@@ -969,6 +870,45 @@ pub(crate) fn op_plan_action(payload: &Value) -> CoreUtilsResult<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn retired_import_keeps_the_existing_progress_and_checkpoint() {
+        let root = std::env::temp_dir().join(format!("tofu-dbp-retired-{}", Uuid::new_v4()));
+        fs::create_dir(&root).unwrap();
+        let progress = root.join(PROGRESS_NAME);
+        let checkpoint = root.join(CHECKPOINT_NAME);
+        fs::write(&progress, b"previous progress").unwrap();
+        fs::write(&checkpoint, b"bound checkpoint").unwrap();
+        let mut state = crate::rpc::RpcState::new();
+        let result = crate::rpc::dispatch_op(
+            &mut state,
+            "dbp_switch_build_import_command",
+            &json!({"data_root": root}),
+        );
+        let planning = crate::rpc::dispatch_op(
+            &mut state,
+            "dbp_switch_plan_action",
+            &json!({
+                "data_root": root,
+                "target": "tofudb",
+                "migrate": true,
+                "description": {"sqlite": {"hasData": true}},
+            }),
+        );
+        let saved_progress = fs::read(&progress);
+        let saved_checkpoint = fs::read(&checkpoint);
+        fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(saved_progress.unwrap(), b"previous progress");
+        assert_eq!(saved_checkpoint.unwrap(), b"bound checkpoint");
+        for response in [result, planning] {
+            assert_eq!(
+                response.unwrap_err().code.as_deref(),
+                Some("migration_import_unavailable")
+            );
+        }
+    }
 
     #[test]
     fn test_preflight_validation_matrix() {

@@ -21,11 +21,35 @@ struct AdmittedChat {
     request: DirectChatAdmission,
     price: DirectModelPrice,
     held_micro: i64,
+    dialect: ProviderDialect,
+    rates: [f64; 4],
 }
 
 pub(crate) fn admit(
     client: Option<Arc<StorageV2Client>>,
     request: DirectChatAdmission,
+) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
+    admit_exchange(client, request, ProviderDialect::Chat, None)
+}
+
+pub(crate) fn admit_headless(
+    client: Arc<StorageV2Client>,
+    request: DirectChatAdmission,
+    protocol: tofu_core_rs::engine::storage_v2::PaidHeadlessProtocol,
+) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
+    use tofu_core_rs::engine::storage_v2::PaidHeadlessProtocol;
+    let dialect = match protocol {
+        PaidHeadlessProtocol::OpenAi => ProviderDialect::Chat,
+        PaidHeadlessProtocol::Anthropic => ProviderDialect::Anthropic,
+    };
+    admit_exchange(Some(client), request, dialect, Some(dialect.as_str()))
+}
+
+fn admit_exchange(
+    client: Option<Arc<StorageV2Client>>,
+    request: DirectChatAdmission,
+    dialect: ProviderDialect,
+    protocol: Option<&str>,
 ) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
     if direct_chat_request_owner(&request.request_id) != Some(request.owner) {
         return Err(unavailable());
@@ -40,7 +64,7 @@ pub(crate) fn admit(
         .map_err(|_| unavailable())?;
     let terms = request
         .price
-        .verified_terms(&authority, request.owner)
+        .verified_terms_for_protocol(&authority, request.owner, protocol)
         .ok_or_else(unavailable)?;
     let offering = authority["document"]["offerings"]
         .as_array()
@@ -57,6 +81,8 @@ pub(crate) fn admit(
         request,
         price,
         held_micro: terms.held_micro,
+        dialect,
+        rates: terms.rates,
     };
     let billing = admitted.billing();
     match billing
@@ -107,6 +133,13 @@ impl DirectChatSettlement for AdmittedChat {
                 "The provider usage could not be verified against the wallet hold.",
             )
         };
+        if self.dialect == ProviderDialect::Anthropic
+            && [("cache_read_input_tokens", self.rates[2]), ("cache_creation_input_tokens", self.rates[3])]
+                .into_iter()
+                .any(|(field, rate)| rate > 0.0 && usage[field].as_u64().is_none())
+        {
+            return Err(pending_usage());
+        }
         let quote = self
             .price
             .quote(
@@ -114,7 +147,7 @@ impl DirectChatSettlement for AdmittedChat {
                 &self.request.price.provider,
                 &usage,
                 self.request.price.margin,
-                ProviderDialect::Chat,
+                self.dialect,
             )
             .ok_or_else(pending_usage)?;
         let cost_micro = quote["cost_micro"]

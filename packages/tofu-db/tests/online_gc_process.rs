@@ -344,8 +344,9 @@ fn assert_foreground_continuity(client: &mut WireClient, round: u32) {
 #[test]
 fn online_collector_reclaims_across_expedited_epochs_while_foreground_traffic_continues() {
     let directory = tempfile::tempdir().unwrap();
-    AuthorityDatabase::initialize(directory.path()).unwrap();
-    let daemon = spawn_daemon(directory.path());
+    let data_dir = directory.path().join("authority");
+    AuthorityDatabase::initialize(&data_dir).unwrap();
+    let daemon = spawn_daemon(&data_dir);
     let mut client = WireClient::connect(daemon.port);
 
     // Health endpoint: the collector is configured and healthy from boot.
@@ -376,7 +377,7 @@ fn online_collector_reclaims_across_expedited_epochs_while_foreground_traffic_co
     // exact artifact a crashed block writer leaves behind. (Overwritten
     // blobs stay marked through retained history envelopes for many more
     // rotations than a test can afford, so they exercise scan load only.)
-    let temporary = block_shard(directory.path()).join(format!(
+    let temporary = block_shard(&data_dir).join(format!(
         ".new-{}",
         uuid::Uuid::from_bytes([0x6c; 16]).hyphenated()
     ));
@@ -458,8 +459,9 @@ fn online_collector_reclaims_across_expedited_epochs_while_foreground_traffic_co
 #[test]
 fn system_reclaim_validates_budget_bounds_before_expediting() {
     let directory = tempfile::tempdir().unwrap();
-    AuthorityDatabase::initialize(directory.path()).unwrap();
-    let daemon = spawn_daemon(directory.path());
+    let data_dir = directory.path().join("authority");
+    AuthorityDatabase::initialize(&data_dir).unwrap();
+    let daemon = spawn_daemon(&data_dir);
     let mut client = WireClient::connect(daemon.port);
 
     for payload in [

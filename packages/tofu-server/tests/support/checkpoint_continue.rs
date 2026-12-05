@@ -13,6 +13,39 @@ use tofu_core_rs::engine::storage_v2::{
 use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
+pub(super) fn wait_for_resident_ready(
+    resident: &mut RunningServer,
+    state_path: &Path,
+    log_path: &Path,
+) {
+    let stdout = resident.child.stdout.take().expect("piped resident stdout");
+    let (ready, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut ready = Some(ready);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if ready.is_none() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if event["event"] == "execution.ready" {
+                let _ = ready.take().unwrap().send(event);
+            }
+        }
+    });
+    let event = receiver.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap_or_else(|error| {
+        let status = resident.child.try_wait().unwrap();
+        let stderr = std::fs::read_to_string(log_path).unwrap_or_default();
+        panic!("resident readiness {error}; child status {status:?}\n{stderr}");
+    });
+    let state: Value = serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(event["pid"], resident.child.id());
+    assert_eq!(state["pid"], event["pid"]);
+    assert_eq!(state["state"], "ready");
+    assert!(resident.child.try_wait().unwrap().is_none());
+}
+
 pub(super) fn wait_for_resident_attempt(
     client: &StorageV2Client,
     attempt_id: &str,
@@ -416,7 +449,9 @@ fn verify_attended_resume(operation: &str) {
         .to_string(),
     )
     .unwrap();
-    let log = std::fs::File::create(root.join("resident.stderr")).unwrap();
+    let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident.stderr");
+    let log = std::fs::File::create(&log_path).unwrap();
     let mut resident = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -427,7 +462,8 @@ fn verify_attended_resume(operation: &str) {
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
-            .stdout(Stdio::null())
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .stdout(Stdio::piped())
             .stderr(log)
             .spawn()
             .unwrap(),
@@ -435,6 +471,7 @@ fn verify_attended_resume(operation: &str) {
         data_dir: root.clone(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
+    wait_for_resident_ready(&mut resident, &state, &log_path);
     let deadline = Instant::now() + Duration::from_secs(25);
     loop {
         let good_state = read_attempt(&client, 1, &good, false).unwrap();
@@ -455,7 +492,7 @@ fn verify_attended_resume(operation: &str) {
         assert!(
             Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
             "good={good_state} held={held_state}\n{}",
-            std::fs::read_to_string(root.join("resident.stderr")).unwrap()
+            std::fs::read_to_string(&log_path).unwrap()
         );
         thread::sleep(Duration::from_millis(25));
     }
@@ -619,6 +656,7 @@ fn verify_guidance_http(late: bool) {
     )
     .unwrap();
     let state = root.join("data/execution-service.json");
+    let log_path = root.join("resident.stderr");
     let spawn_worker = || RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -630,8 +668,8 @@ fn verify_guidance_http(late: bool) {
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(root.join("resident.stderr")).unwrap())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log_path).unwrap())
             .spawn()
             .unwrap(),
         address,
@@ -639,6 +677,7 @@ fn verify_guidance_http(late: bool) {
         stderr: Arc::new(Mutex::new(String::new())),
     };
     let mut worker = spawn_worker();
+    wait_for_resident_ready(&mut worker, &state, &log_path);
     let deadline = Instant::now() + Duration::from_secs(25);
     let (current_turn, guidance_id) = loop {
         let current = read_turn_record(&client, 1, conversation, turn_id).unwrap();
@@ -656,7 +695,8 @@ fn verify_guidance_http(late: bool) {
         }
         assert!(
             Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
-            "{current}"
+            "waiting for initial guidance: {current}\n{}",
+            std::fs::read_to_string(&log_path).unwrap(),
         );
         thread::sleep(Duration::from_millis(25));
     };
@@ -707,6 +747,7 @@ fn verify_guidance_http(late: bool) {
         request["humanResponse"] = json!("Different answer");
         post(&server, &route, &request, 409);
         worker = spawn_worker();
+        wait_for_resident_ready(&mut worker, &state, &log_path);
         next
     } else {
         let endpoint = ControlEndpoint::from_current_service_state(&state).unwrap();
@@ -760,7 +801,7 @@ fn verify_guidance_http(late: bool) {
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["status"] != "failed" && turn["status"] != "interrupted", "{turn}");
         assert!(Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
-            "No provider continuation for {turn}\n{}", std::fs::read_to_string(root.join("resident.stderr")).unwrap());
+            "No provider continuation for {turn}\n{}", std::fs::read_to_string(&log_path).unwrap());
         thread::sleep(Duration::from_millis(25));
     };
     if late {

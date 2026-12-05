@@ -6,6 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tofu_contracts::headless_client_sqlite as client_tools;
+pub use tofu_contracts::headless_client_sqlite::{is_task_id as is_scoped_headless_tool_task_id, owns_record as owns_sqlite_headless_tool_record, owns_tofudb_record as owns_tofudb_headless_tool_record, PaidRoute as PaidHeadlessRoute, PAID_CONTEXT};
+pub use tofu_contracts::headless_client_sqlite::PaidProtocol as PaidHeadlessProtocol;
 use tofu_orchestration::runner_policy::project_child_event;
 use tofu_storage_client::StorageV2Client;
 
@@ -122,6 +126,10 @@ impl HeadlessTaskStore {
             "key": self.task_id, "user_id": self.client.owner_id(), "expected_version": state.version,
             "guard_contract": "tofu.task-results.checkpoint.guard/v1", "value": record,
         });
+        if record[client_tools::RECORD_SCOPE] == true {
+            payload[client_tools::CHECKPOINT_SCOPE] = json!(true);
+            payload["tenant_id"] = json!("");
+        }
         if let Some(claim) = &self.worker_claim {
             payload["worker_claim"] = claim.to_json();
         }
@@ -226,7 +234,14 @@ impl DurableStore for HeadlessTaskStore {
                 },
             }), None)?
         } else {
-            self.command("event.append_batch", &json!({"events": rows}), None)?
+            let mut payload = json!({"events": rows});
+            let command = (state.record[client_tools::RECORD_SCOPE] == true).then(|| {
+                payload[client_tools::EVENT_BATCH_SCOPE] = json!(true);
+                payload["tenant_id"] = json!("");
+                payload["user_id"] = json!(self.client.owner_id());
+                format!("headless-task:{}:event-batch:{start}", self.task_id)
+            });
+            self.command("event.append_batch", &payload, command.as_deref())?
         };
         let confirmed = reply["results"].as_array().is_some_and(|items| {
             items.len() == events.len()
@@ -289,6 +304,14 @@ impl DurableStore for HeadlessTaskStore {
     fn requeue_steers(&self, _: &[Value]) -> Result<(), StoreError> {
         Ok(())
     }
+}
+
+pub fn paid_headless_round_id(owner: u64, task: &str, round: u32) -> Option<String> {
+    if !client_tools::is_task_id(task) || round == 0 {
+        return None;
+    }
+    let digest = Sha256::digest(format!("headless-client-tool-round:{task}:{round}"));
+    tofu_contracts::direct_model_pricing::direct_chat_request_id(owner, &format!("{digest:x}"))
 }
 
 fn protocol(message: &str) -> StoreError {

@@ -67,6 +67,33 @@ it('shows the logical address, exact HTTP endpoint and paired audience before ap
   }
 });
 
+it('shows both providers and the stable address before switching a paired service', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { address: 'tofu://service/builds', intent: {
+      operation: 'move_named_service', service_id: 'builds',
+      sources: [['build-old', 'tcp://127.0.0.1:5001']],
+      destination: 'New Builder', destination_node: 'build-next', endpoint: 'tcp://127.0.0.1:5002',
+    } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, draft.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('tofu://service/builds'));
+    expect(document.body.textContent).toContain('build-old · tcp://127.0.0.1:5001');
+    expect(document.body.textContent).toContain('New Builder · tcp://127.0.0.1:5002');
+    expect(confirm).not.toHaveBeenCalled();
+    const button = [...document.querySelectorAll<HTMLButtonElement>('dialog button')]
+      .find(node => node.textContent === t('devicesPage.wizard.confirm'))!;
+    button.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id));
+  } finally {
+    close();
+  }
+});
+
 it.each([
   { label: 'an existing paired-node review', audience: undefined, home: false, paired: true },
   { label: 'a Home-only review', audience: 'home_commands', home: true, paired: false },
@@ -127,7 +154,7 @@ it('shows command execution before confirming a writable paired workspace grant'
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 5, revision: null, can_confirm: true,
-    preview: { intent: {
+    preview: { node_name: 'Build server', address: 'tofu://workspace/project/files/', intent: {
       operation: 'register_workspace', name: 'Project', workspace_root: '/srv/project',
       workspace_write: true, workspace_exec: true,
       native: { node_id: 'build-node', root_id: 'build-project', filesystem_id: 'build-volume' },
@@ -139,7 +166,8 @@ it('shows command execution before confirming a writable paired workspace grant'
   try {
     await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.tierLong.exec')));
     expect(document.body.textContent).toContain('/srv/project');
-    expect(document.body.textContent).toContain('build-node');
+    expect(document.body.textContent).toContain('Build server');
+    expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
   } finally {
     close();
@@ -175,6 +203,11 @@ it('reviews the workspace destination and displays the verified move receipt', a
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: { operation: 'move_workspace', workspace_id: 'project', target_resource_id: 'backup-root' } },
+    workspace_move_review: {
+      workspace_name: 'Sample Project', address: 'tofu://workspace/project/files/',
+      source: { node: 'home', name: 'Tofu Home', path: '/srv/project' },
+      destination: { node: 'backup', name: 'Backup server', path: '/archive/project' },
+    },
   };
   const confirm = vi.fn().mockResolvedValue({
     ...draft, state: 'applied', revision: 5,
@@ -187,11 +220,13 @@ it('reviews the workspace destination and displays the verified move receipt', a
   const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
   const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
   try {
-    await vi.waitFor(() => expect(document.body.textContent).toContain('backup-root'));
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Backup server · /archive/project'));
+    expect(document.body.textContent).toContain('Tofu Home · /srv/project');
+    expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
     Array.from(document.querySelectorAll('button'))
       .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain('home-root'));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes')));
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
     expect(confirm).toHaveBeenCalledWith(draft.id);
     expect(refresh).toHaveBeenCalledOnce();
@@ -272,17 +307,18 @@ it('prepares the exact model connection review before confirming the switch', as
 });
 
 it.each([
-  ['share_public_page', 'devicesPage.change.sharePublicPageReview'],
-  ['revoke_public_page', 'devicesPage.change.revokePublicPageReview'],
-  ['share_public_site', 'devicesPage.change.sharePublicSiteReview'],
-  ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview'],
-] as const)('shows the public web scope for %s before approval', async (operation, description) => {
+  ['share_public_page', 'devicesPage.change.sharePublicPageReview', false],
+  ['revoke_public_page', 'devicesPage.change.revokePublicPageReview', false],
+  ['share_public_site', 'devicesPage.change.sharePublicSiteReview', false],
+  ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview', false],
+  ['share_public_site', 'devicesPage.change.followDelegatedSiteReview', true],
+] as const)('shows the public web scope for %s before approval', async (operation, description, followsDelegation) => {
   const endpoint = operation.endsWith('_site') ? 'https://pages.example.test/' : 'https://pages.example.test/article';
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: operation === 'share_public_site'
-      ? { operation, endpoint, paired_nodes: true }
+      ? { operation, endpoint, paired_nodes: true, follow_delegated_providers: followsDelegation }
       : { operation, endpoint } },
   };
   const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
@@ -299,7 +335,8 @@ it.each([
     const button = [...dialog!.querySelectorAll('button')]
       .find(node => node.textContent === t('devicesPage.wizard.confirm'));
     button?.click();
-    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(draft.id));
+    const expectedArguments = followsDelegation ? [draft.id, true] : [draft.id];
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledExactlyOnceWith(...expectedArguments));
   } finally {
     close();
   }

@@ -1,11 +1,10 @@
 # tofu-memory
 
-PyO3 (abi3-py310) leaf for the pure relevance pipeline in
-`lib/memory/relevance/`. The Python modules prefer this extension when it
-imports and keep their `_python_*` bodies as the oracle and source-checkout
-fallback:
+Pure-Rust leaf for the relevance pipeline that used to live in the retired
+Python `lib/memory/relevance/` modules. `src/python.rs` was removed with the
+Python tree; Rust owners embed this crate directly.
 
-| Rust | Python owner |
+| Rust | Historical Python owner |
 |---|---|
 | `src/tokenize.rs` | `_tokenize.py`: `_tokenize`, `_cjk_tokens` |
 | `src/score.rs` | `_score.py`: `_score_token_documents`, `score_items`, `TokenCorpusIndex` |

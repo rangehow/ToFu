@@ -8,7 +8,10 @@ pub const FORMAT: &str = "tofu.swarm-run-result/v1";
 
 pub fn key(owner: i64, run: &str, agent: &str) -> String {
     fn digest(value: &str) -> String {
-        Sha256::digest(value.as_bytes()).iter().map(|byte| format!("{byte:02x}")).collect()
+        Sha256::digest(value.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
     }
     format!("{owner}:{}:{}", digest(run), digest(agent))
 }

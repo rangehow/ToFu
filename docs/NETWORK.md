@@ -89,12 +89,15 @@ An operator-configured SearXNG origin can be on a private address. Search tool
 arguments select the query and leave the service origin with the operator.
 Candidate-page reading uses the separate public or paired-browser read tool.
 On Linux Home, the native public page reader can use the Resource Fabric
-route authority after a DNS or TCP failure. It dispatches one credential-free
+route authority after a DNS or TCP failure. It dispatches a credential-free
 GET to a connected provider with a bidirectionally authorized page or site
 scope. Site scope binds the scheme, host, and port. Each redirect re-enters
-destination admission, and an HTTP response terminates route fallback. The
-provider uses its existing outbound proxy policy. Paired-node clients can also
-borrow an explicitly shared route from their Home after a DNS or TCP failure.
+destination admission. An explicit DNS or TCP connection failure from the
+serving node admits another authorized provider. Home rechecks live grants
+and paired identity between attempts. An HTTP response or streamed bytes
+settle placement. The provider uses its existing outbound proxy policy.
+Paired-node clients can also borrow an explicitly shared route from their
+Home after a DNS or TCP failure.
 The default `tofu node fetch` streams the full public response to stdout.
 Home uses the same placement and authorization check for previews and
 streams. The paired data plane carries transfer bytes and the desktop
@@ -104,8 +107,9 @@ authorized shared stream on a DNS or TCP failure and stages the complete
 response before publishing to the requested workspace.
 A reviewed `tofu://service/<id>` address selects an exact HTTP endpoint on a
 paired provider, including private addresses declared locally on that node.
-Named reads use the same paired transfer, restrict the request to GET without
-caller credentials, and leave redirects unfollowed.
+Named reads use the same paired transfer and pre-response connection
+failover, restrict the request to GET without caller credentials, and leave
+redirects unfollowed.
 See [public webpage reads](modules/resource_fabric.md#shared-public-webpage-reads)
 and [named HTTP services](modules/resource_fabric.md#named-http-services).
 Explicitly declared TCP destinations use the provider's native TCP route.

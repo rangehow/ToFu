@@ -2012,7 +2012,7 @@ impl ControlHandler for ResidentControlHandler {
                 }
                 let mcp = self.mcp_catalog.get().ok_or("control_unavailable")?;
                 let result = if request.method == "mcp_connect_configured" {
-                    let name = request.params["server"].as_str().ok_or("control_refused")?;
+                    let name = request.params.get("server").and_then(Value::as_str);
                     mcp.connect_configured(request.owner_id, name, budget)
                 } else {
                     let management = request.params.get("view").and_then(Value::as_str) == Some("management");
@@ -2243,8 +2243,8 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                 params.len() == 1 || (params.len() == 2
                     && params.get("view").and_then(Value::as_str) == Some("management"))
             } else {
-                params.len() == 2 && params.get("server").and_then(Value::as_str)
-                    .is_some_and(|name| !name.is_empty() && name.trim() == name)
+                params.len() == 1 || (params.len() == 2 && params.get("server").and_then(Value::as_str)
+                    .is_some_and(|name| !name.is_empty() && name.trim() == name))
             }
         }
         "mcp_reconcile" => {

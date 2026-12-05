@@ -316,6 +316,12 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     owner_mcp_config(&root, settings_map.clone());
     let connect_all =
         |token: &str| request_with_body(server.address, "POST", CONNECT, Some(token), "{}");
+    json_response(&connect_all("tofu_live_research_mcp_different-owner"), 401);
+    assert_eq!(
+        json_response(&connect_all("tofu_live_research_mcp_different-tenant"), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    assert!(!failed_wire.exists());
     let connected = json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 200);
     assert_eq!(
         connected["data"]["servers"],
@@ -404,6 +410,14 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert_eq!(
         json_response(&tools(TOOLS), 503)["code"],
         "mcp_runtime_unavailable"
+    );
+    assert_eq!(
+        json_response(&connect_all("tofu_live_research_mcp_owner-scope"), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    assert_eq!(
+        std::fs::read_to_string(&failed_wire).unwrap(),
+        "started\nstarted\n"
     );
     assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
     mcp.close();

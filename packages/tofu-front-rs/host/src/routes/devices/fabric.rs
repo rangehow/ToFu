@@ -9,6 +9,8 @@ mod public_page;
 pub(super) use public_page::peer_public_page;
 #[cfg(target_os = "linux")]
 mod workspace_file;
+#[cfg(target_os = "linux")]
+mod workspace_remote_write;
 mod workspace_lease;
 
 use super::{
@@ -546,6 +548,8 @@ pub(super) async fn put(
             request_id,
         );
     }
+    #[cfg(target_os = "linux")]
+    let previous = config.clone();
     // Old clients echo these observation fields with the configuration.
     // Preserve the authoritative values, including when a client omits them.
     patch.remove("ssh_manifests");
@@ -597,6 +601,24 @@ pub(super) async fn put(
     let value = match snapshot(&config, rev + 1, &inventory) {
         Ok(value) => value,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
+    };
+    #[cfg(target_os = "linux")]
+    let _workspace_leases = match workspace_remote_write::guard_configuration_change(
+        routes, owner, &previous, &config,
+    ).await {
+        Ok(leases) => leases,
+        Err(error) => return v4_problem_with_code(
+            method,
+            if error.kind() == std::io::ErrorKind::WouldBlock {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            },
+            "resource_workspace_write_unsettled",
+            &error.to_string(),
+            path,
+            request_id,
+        ),
     };
     match write_config(routes, owner, &config, rev).await {
         Ok(_) => v4_json_response(method, StatusCode::OK, &value, request_id),

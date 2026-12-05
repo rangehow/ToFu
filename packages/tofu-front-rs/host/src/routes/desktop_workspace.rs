@@ -17,9 +17,14 @@ use std::{
 use tofu_resource_fabric::{
     migration::TreeVersion,
     native_workspace::{
-        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, READ, VERSION,
+        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, MUTATE, READ, VERSION,
     },
     workspace_file::{FilePrefix, PREFIX_HEADER_BYTES},
+};
+#[cfg(target_os = "linux")]
+use tofu_resource_fabric::{
+    native_workspace::{NativeWorkspaceMutation, SEAL_MUTATION},
+    workspace_mutation::{FileMutation, MutationReceipt, MutationTicket},
 };
 use tokio::{
     io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -57,6 +62,39 @@ impl Drop for Active<'_> {
 }
 
 impl WorkspaceBridge {
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn mutate(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        request: NativeWorkspaceMutation,
+        operation: FileMutation,
+    ) -> io::Result<MutationReceipt> {
+        let (reader, writer) = LocalStream::pair()?;
+        writer.set_nonblocking(true)?;
+        let mut writer = UnixStream::from_std(writer)?;
+        let params = serde_json::to_value(request).map_err(io::Error::other)?;
+        let body = serde_json::to_vec(&operation).map_err(io::Error::other)?;
+        let send = async {
+            writer.write_all(&body).await?;
+            writer.shutdown().await
+        };
+        let (receipt, _) = tokio::try_join!(self.offer(routes, link, MUTATE, params, Some(reader)), send)?;
+        serde_json::from_value(receipt).map_err(io::Error::other)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) async fn seal_mutation(
+        &self,
+        routes: &NativeRoutes,
+        link: &Link,
+        ticket: &MutationTicket,
+    ) -> io::Result<MutationReceipt> {
+        let params = serde_json::to_value(ticket).map_err(io::Error::other)?;
+        let result = self.offer(routes, link, SEAL_MUTATION, params, None).await?;
+        serde_json::from_value(result).map_err(io::Error::other)
+    }
+
     pub(crate) async fn call(
         &self,
         routes: &NativeRoutes,
@@ -122,7 +160,7 @@ impl WorkspaceBridge {
         if let Some(stream) = stream {
             let method = match command {
                 EXPORT | READ | LIST => Method::PUT,
-                IMPORT => Method::GET,
+                IMPORT | MUTATE => Method::GET,
                 _ => return Err(unavailable()),
             };
             self.streams.lock().unwrap().insert(

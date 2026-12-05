@@ -62,12 +62,44 @@ fn execute(
         migration::{export_tree, import_tree, transport_tree_version},
         native_workspace::{
             valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceList, NativeWorkspaceRead,
-            EXPORT, IMPORT, LIST, READ, STREAM_PREFIX, VERSION,
+            NativeWorkspaceMutation, EXPORT, IMPORT, LIST, MUTATE, READ, SEAL_MUTATION, STREAM_PREFIX,
+            VERSION,
         },
         workspace_file::WorkspaceReadOperation,
+        workspace_mutation::{apply_remote_mutation, seal_remote_mutation, MutationTicket},
     };
 
+    if kind == SEAL_MUTATION {
+        let ticket: MutationTicket =
+            serde_json::from_value(params).map_err(|_| "Invalid workspace mutation ticket.")?;
+        let directory = crate::config::config_path().with_extension("workspace-mutations");
+        let receipt = seal_remote_mutation(&directory, &ticket).map_err(|error| error.to_string())?;
+        return Ok(json!(receipt));
+    }
     let shares = crate::config::share_roots();
+    if kind == MUTATE {
+        let command: NativeWorkspaceMutation = serde_json::from_value(params)
+            .map_err(|_| "Invalid workspace mutation.")?;
+        approved_root(node, &command.root_id, &command.root_path, &shares, true)?;
+        command.mutation.ticket.validate().map_err(|error| error.to_string())?;
+        if !valid_transfer_id(id) || credential.is_empty() {
+            return Err("The paired link could not authorize the workspace stream.".into());
+        }
+        let url = format!("{base}{STREAM_PREFIX}{id}");
+        let response = crate::http::get_workspace_stream(&url, credential)?;
+        let operation = serde_json::from_reader(BufReader::new(response.into_reader()))
+            .map_err(|_| "The workspace mutation body was missing or incomplete.")?;
+        approved_root(node, &command.root_id, &command.root_path, &crate::config::share_roots(), true)?;
+        let directory = crate::config::config_path().with_extension("workspace-mutations");
+        let receipt = apply_remote_mutation(
+            &directory,
+            Path::new(&command.root_path),
+            &command.mutation,
+            operation,
+        )
+        .map_err(|error| error.to_string())?;
+        return Ok(json!(receipt));
+    }
     if matches!(kind, READ | LIST) {
         let (root_id, root_path, operation) = if kind == READ {
             let command: NativeWorkspaceRead =

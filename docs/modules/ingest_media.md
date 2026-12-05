@@ -92,6 +92,9 @@ selected Gemini native route. The request follows the provider's inline
 video size limit, which covers the entire encoded request. The Turn and
 checkpoint keep the reference. Ordinary video Turns currently use Gemini's
 inline media path. Larger requests need separate Files API support.
+Regeneration preserves a retained video or resolves an explicitly edited
+video list against the same owner's sources. The input projection revision
+guards the edit, and an empty list clears the videos.
 
 Ordinary chat Turns accept ready indexed document references. The selected
 storage authority resolves each ID under the signed-in owner, builds the
@@ -109,6 +112,9 @@ The Rust paper library saves and deletes shelf entries through the selected
 storage authority. SQLite binds each command to the configured owner and
 uses the existing transaction receipt. An update preserves the stored
 creation time and fields omitted from the request.
+PDF upload publishes that same library record before acknowledging success.
+When the browser supplies a paper ID, upload and reader reopen use that ID.
+Uploading the same PDF again preserves its saved reader annotations.
 
 **Podcast admission — Problem:** the HTTP adapter coordinated report checks,
 cache selection, index registration and worker submission itself; registering

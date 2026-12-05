@@ -7473,5 +7473,13 @@
   "trading.buyPrice": "Цена покупки",
   "trading.buyDate": "Дата покупки",
   "trading.note": "Примечание",
-  "trading.empty": "Нет позиций"
+  "trading.empty": "Нет позиций",
+  "trading.transactions": "Операции",
+  "trading.side": "Сторона",
+  "trading.price": "Цена за единицу",
+  "trading.amount": "Сумма",
+  "trading.transactionDate": "Дата операции",
+  "trading.buy": "Покупка",
+  "trading.sell": "Продажа",
+  "trading.transactionsEmpty": "Нет операций"
 }

@@ -7473,5 +7473,13 @@
   "trading.buyPrice": "매입가",
   "trading.buyDate": "매입일",
   "trading.note": "메모",
-  "trading.empty": "보유 자산 없음"
+  "trading.empty": "보유 자산 없음",
+  "trading.transactions": "거래 내역",
+  "trading.side": "거래 구분",
+  "trading.price": "단가",
+  "trading.amount": "금액",
+  "trading.transactionDate": "거래일",
+  "trading.buy": "매수",
+  "trading.sell": "매도",
+  "trading.transactionsEmpty": "거래 내역 없음"
 }

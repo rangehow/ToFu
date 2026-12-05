@@ -548,6 +548,24 @@ pub fn assemble_rounds_and_tail(payload: &Value) -> Value {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    Value::Array(assemble_rounds_and_tail_with_rounds(rounds, payload, true))
+}
+
+/// Assemble the historical public blocks from borrowed, normalized round rows.
+pub fn assemble_archived_rounds_and_tail(rounds: &[Value], content: &str, thinking: &str) -> Vec<Value> {
+    let payload = json!({
+        "term_content": content,
+        "term_think": thinking,
+        "live_round_statuses": segments::LIVE_ROUND_STATUSES,
+    });
+    assemble_rounds_and_tail_with_rounds(rounds, &payload, false)
+}
+
+fn assemble_rounds_and_tail_with_rounds(
+    rounds: &[Value],
+    payload: &Value,
+    retain_source_positions: bool,
+) -> Vec<Value> {
     let live_statuses: HashSet<String> = payload
         .get("live_round_statuses")
         .and_then(Value::as_array)
@@ -590,7 +608,7 @@ pub fn assemble_rounds_and_tail(payload: &Value) -> Value {
         let (mut round_segs, batch_emitted_prose) =
             segments::build_round_segments(r, idx, occurrence, new_batch, false);
         if let Some(last_obj) = round_segs.last_mut().and_then(Value::as_object_mut) {
-            if last_obj.get("type").and_then(Value::as_str) == Some("tool_use") {
+            if retain_source_positions && last_obj.get("type").and_then(Value::as_str) == Some("tool_use") {
                 last_obj.insert("_sourceRoundIdx".to_string(), json!(idx));
             }
         }
@@ -660,7 +678,7 @@ pub fn assemble_rounds_and_tail(payload: &Value) -> Value {
         );
     }
 
-    Value::Array(segments_out)
+    segments_out
 }
 
 // ── 3. tool_display/_dispatch.py + _mcp.py + _context.py ────────────────────

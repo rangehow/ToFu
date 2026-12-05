@@ -621,7 +621,13 @@ unmetered spend cannot be authorized silently.
 saved configuration and tool receipts without a model call or write. Supported
 uncertain file publications use their existing domain inspector;
 unknown/background/delegated effects without complete proof refuse. This check
-cannot reconstruct missing provider usage. The proposed budget is finite and
+cannot reconstruct missing provider usage. The current Rust GET/HEAD reads the
+owned Turn and its selected Attempt from either storage authority, validates
+saved effect evidence, and returns a private, uncached blocked preview. Effects
+requiring additional reconciliation remain `operation_unconfirmed`. Once saved
+effects are clear, `configuration_unavailable` keeps the browser from submitting
+until exact saved-message sizing and confirmed dispatch are available in Rust.
+The proposed budget for a ready preview is finite and
 sized from the saved request: the preview rebuilds the ordinary model messages
 locally (no provider call, no budget spend) and rejects a source cap smaller than
 that input plus an output reserve as `budget_insufficient` instead of proposing
@@ -2186,6 +2192,9 @@ A direct settled Turn read runs the same Rust legacy normalizer as snapshot
 and page reads when its fast normalization declines a historical projection.
 Saved activity timelines and stable segment block IDs travel together in the
 existing turn-read envelope.
+When a settled projection lacks usable segments, the normalizer assembles its
+saved rounds and terminal text, restores saved notes at their original anchors,
+and assigns stable IDs while reserving the sidecar IDs.
 
 
 **Problem:** every snapshot and history page re-derives the stable segments

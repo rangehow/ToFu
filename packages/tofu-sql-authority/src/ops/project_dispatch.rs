@@ -482,6 +482,9 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     }
     let empty_witnesses = Value::Array(Vec::new());
     require_turn_witnesses(session, owner, payload.get("turn_witnesses").unwrap_or(&empty_witnesses))?;
+    if payload.contains_key(tofu_contracts::coordinator_deadline::DUE_WITNESS) {
+        require_due_witness(session, owner, &project, &key, payload)?;
+    }
 
     let result = if headless {
         Value::Null
@@ -514,6 +517,36 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         return Ok(receipts.remove(&first_key).expect("a document commit writes its first change"));
     }
     Ok(result)
+}
+
+fn require_due_witness(
+    session: &Session<'_>,
+    owner: i64,
+    project: &str,
+    project_key: &str,
+    payload: &Payload,
+) -> OpResult<()> {
+    use tofu_contracts::coordinator_deadline::ProposedWake;
+    let proposal = ProposedWake::from_dispatch(
+        payload, owner as u64, project, |value| hex::encode(Sha256::digest(value)),
+    ).ok_or_else(|| invalid_message("Invalid Coordinator continuation due witness"))?;
+    let witness = &proposal.witness;
+    let changed = || StorageError::new("database_conflict", "Coordinator continuation due evidence changed");
+    if !super::turns::coordinator_deadline::require_current_due_items(session, witness)? {
+        return Err(changed().into());
+    }
+    let source_id = hex::encode(Sha256::digest(witness.source_assignment_id.as_bytes()));
+    let attempt_id = hex::encode(Sha256::digest(witness.source_attempt_id.as_bytes()));
+    let source_key = format!("{project_key}:assignments:{source_id}");
+    let settlement_key = format!("{project_key}:settlements:{attempt_id}");
+    session.lock_key("record", &format!("{DOCUMENTS}:{source_key}"));
+    session.lock_key("record", &format!("{DOCUMENTS}:{settlement_key}"));
+    let source = record_get(session, DOCUMENTS, &source_key)?;
+    let settlement = record_get(session, DOCUMENTS, &settlement_key)?;
+    if !settlement.is_null() || !proposal.source_matches(&source["value"]["record"]) {
+        return Err(changed().into());
+    }
+    Ok(())
 }
 
 fn cutover(session: &Session<'_>, owner: i64, project: &str, key: &str) -> OpResult<Value> {

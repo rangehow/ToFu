@@ -7473,5 +7473,13 @@
   "trading.buyPrice": "买入价",
   "trading.buyDate": "买入日期",
   "trading.note": "备注",
-  "trading.empty": "暂无持仓"
+  "trading.empty": "暂无持仓",
+  "trading.transactions": "交易记录",
+  "trading.side": "方向",
+  "trading.price": "单价",
+  "trading.amount": "金额",
+  "trading.transactionDate": "交易日期",
+  "trading.buy": "买入",
+  "trading.sell": "卖出",
+  "trading.transactionsEmpty": "暂无交易记录"
 }

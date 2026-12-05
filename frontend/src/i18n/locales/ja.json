@@ -7473,5 +7473,13 @@
   "trading.buyPrice": "取得価格",
   "trading.buyDate": "取得日",
   "trading.note": "メモ",
-  "trading.empty": "保有銘柄はありません"
+  "trading.empty": "保有銘柄はありません",
+  "trading.transactions": "取引履歴",
+  "trading.side": "売買区分",
+  "trading.price": "単価",
+  "trading.amount": "金額",
+  "trading.transactionDate": "取引日",
+  "trading.buy": "買い",
+  "trading.sell": "売り",
+  "trading.transactionsEmpty": "取引履歴はありません"
 }

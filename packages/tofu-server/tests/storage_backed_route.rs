@@ -84,6 +84,8 @@ mod swarm_dependency;
 mod router_reads;
 #[path = "support/coordinator_report_publication.rs"]
 mod coordinator_report_publication;
+#[path = "support/coordinator_due_witness.rs"]
+mod coordinator_due_witness;
 #[path = "support/coordinator_report_relay.rs"]
 mod coordinator_report_relay;
 #[path = "support/coordinator_attempts.rs"]
@@ -95,6 +97,8 @@ mod myday_linked;
 
 #[path = "support/document_attachments.rs"]
 mod document_attachments;
+#[path = "support/usage_recovery_read.rs"]
+mod usage_recovery_read;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]

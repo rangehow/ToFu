@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::coordinator_board as board;
-use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, Recovery, JOB_KIND};
+use tofu_contracts::coordinator_deadline::{self as deadline, Delivery, Job, ProposedWake, Recovery, JOB_KIND};
 use tofu_contracts::coordinator_report::ReportScope;
 use tofu_contracts::utc::format_utc_iso8601;
 
@@ -21,6 +21,36 @@ fn digest(input: &str) -> String {
 
 fn invalid() -> io::Error {
     conflict_fence("The Coordinator deadline differs from its owned board or schedule")
+}
+
+pub(crate) fn require_due_witness(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    proposal: &ProposedWake,
+    now_ms: u64,
+) -> io::Result<()> {
+    use crate::generated_project_dispatch_storage::DOCUMENTS;
+    use crate::coordinator_board::get;
+
+    let witness = &proposal.witness;
+    let scope = &witness.scope;
+    let changed = || conflict_fence("Coordinator continuation due evidence changed");
+    if !crate::coordinator_report_publication::scope_is_current(database, tx, scope)? {
+        return Err(changed());
+    }
+    let (head, version) = get(database, tx, board::namespace(), &board::head_key(scope, digest))?;
+    if !witness.matches_board(&head, version, now_ms) {
+        return Err(changed());
+    }
+    let project = format!("{}:{}", scope.owner, digest(&scope.project_path));
+    let source_key = format!("{project}:assignments:{}", digest(&witness.source_assignment_id));
+    let settlement_key = format!("{project}:settlements:{}", digest(&witness.source_attempt_id));
+    let (source, _) = get(database, tx, DOCUMENTS, &source_key)?;
+    let (settlement, _) = get(database, tx, DOCUMENTS, &settlement_key)?;
+    if !settlement.is_null() || !proposal.source_matches(&source["record"]) {
+        return Err(changed());
+    }
+    Ok(())
 }
 
 fn schedule(

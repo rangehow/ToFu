@@ -7473,5 +7473,13 @@
   "trading.buyPrice": "Prix d’achat",
   "trading.buyDate": "Date d’achat",
   "trading.note": "Note",
-  "trading.empty": "Aucune position"
+  "trading.empty": "Aucune position",
+  "trading.transactions": "Transactions",
+  "trading.side": "Sens",
+  "trading.price": "Prix unitaire",
+  "trading.amount": "Montant",
+  "trading.transactionDate": "Date de transaction",
+  "trading.buy": "Achat",
+  "trading.sell": "Vente",
+  "trading.transactionsEmpty": "Aucune transaction"
 }

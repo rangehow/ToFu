@@ -12821,6 +12821,24 @@
       "handler": "handle"
     },
     {
+      "method": "GET",
+      "path": "/api/v4/trading/transactions",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained portfolio transactions",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_transactions.rs",
+      "handler": "handle"
+    },
+    {
       "method": "POST",
       "path": "/api/v4/translate",
       "transport": "http",

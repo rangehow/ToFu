@@ -374,11 +374,16 @@ fn verify_active_flow_trace(sqlite: bool) {
     }), "claim-active-flow");
     assert_eq!(claim["taskId"], TASK);
     let trace = json!([{"step":"review","brief":"Review the evidence","elapsedMs":42}]);
-    assert_eq!(seed("task_results.checkpoint", json!({
+    let checkpoint = json!({
         "key":TASK,"expected_version":0,
         "value":{"user_id":1,"task_id":TASK,"status":"running",
                  "metadata":{"flowLabel":"Fixture Flow","flowTrace":trace}},
-    }), "write-flow-checkpoint")["version"], 1);
+    });
+    let saved = match &sql {
+        Some(sql) => sql.seed("task_results.checkpoint", checkpoint, "write-flow-checkpoint"),
+        None => seed("task_results.checkpoint", checkpoint, "write-flow-checkpoint"),
+    };
+    assert_eq!(saved["version"], 1);
 
     let server = start_server_at_connection(root, connection, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");

@@ -1804,6 +1804,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-contracts"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tofu-node"
 version = "0.1.0"
 dependencies = [
@@ -1869,6 +1877,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tofu-contracts",
  "url",
  "walkdir",
 ]

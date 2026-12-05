@@ -1,3 +1,6 @@
+    #[path = "swarm_native_dispatch_tests.rs"]
+    mod swarm_native_dispatch_tests;
+
     #[path = "transcript_archive_mutation_tests.rs"]
     mod transcript_archive_mutation_tests;
 

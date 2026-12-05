@@ -1,18 +1,20 @@
-//! Resolve a chat move against the owner's registrations. Execution checks
-//! current capabilities and transport again before touching the workspace.
+//! Resolve a workspace move against registered roots and credential-bound
+//! directory offers. Confirmation can stage a reviewed root for cutover.
 
 use super::{WorkspaceEndpoint, WorkspaceMove};
 use crate::{
     capability::{capability, WORKSPACE_READ, WORKSPACE_WRITE},
-    changes::ChangeIntent,
+    changes::{register_workspace_move_root, ChangeIntent, NativeShare},
+    discovery::RootAccess,
     domain::{Node, Resource},
     error::{codes, FabricError, Result},
     path::RootPath,
+    registered::declared_workspace_roots,
     workspace::{binding_uri, parse_workspace_uri, WORKSPACE_URI_PREFIX},
     Inventory, NodeId, ResourceId,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +23,8 @@ pub struct WorkspaceMoveSelection {
     pub destination_node: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_directory: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias: Option<String>,
 }
@@ -67,16 +71,40 @@ pub struct WorkspaceMoveReview {
     address: String,
     source: ReviewedRoot,
     destination: ReviewedRoot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination_share: Option<NativeShare>,
 }
 
 impl WorkspaceMoveReview {
     pub fn view(&self) -> Value {
-        json!({
+        let mut view = json!({
             "workspace_name":self.workspace_name,
             "address":self.address,
             "source":self.source.view(),
             "destination":self.destination.view(),
-        })
+        });
+        if self.destination_share.is_some() {
+            view["register_destination"] = json!(true);
+        }
+        view
+    }
+
+    pub fn destination_offer(&self) -> Option<(&NativeShare, &str)> {
+        self.destination_share
+            .as_ref()
+            .map(|share| (share, self.destination.path.as_str()))
+    }
+
+    pub fn stage_destination(
+        &self,
+        config: Map<String, Value>,
+    ) -> std::result::Result<Map<String, Value>, String> {
+        match self.destination_offer() {
+            Some((share, path)) => {
+                register_workspace_move_root(config, share.root_id.as_str(), path, share)
+            }
+            None => Ok(config),
+        }
     }
 
     pub fn matches(&self, placement: &WorkspaceMove) -> bool {
@@ -106,6 +134,27 @@ where
 }
 
 impl WorkspaceMoveSelection {
+    pub fn destination_node<'a>(&self, inventory: &'a Inventory) -> Result<&'a Node> {
+        let reference = self.destination_node.trim();
+        if let Some(node) = inventory
+            .nodes
+            .iter()
+            .find(|node| node.id.as_str() == reference)
+        {
+            return Ok(node);
+        }
+        let folded = reference.to_lowercase();
+        unique(
+            inventory
+                .nodes
+                .iter()
+                .filter(|node| node.name.to_lowercase() == folded),
+            FabricError::new(codes::UNKNOWN_NODE, "Choose a destination node."),
+            "Several nodes have that name. Choose the destination node ID.",
+            |node| node.id.to_string(),
+        )
+    }
+
     pub fn resolve(
         &self,
         inventory: &Inventory,
@@ -195,37 +244,38 @@ impl WorkspaceMoveSelection {
                 )
             })?;
 
-        let node_reference = self.destination_node.trim();
-        let node = if let Some(node) = inventory
-            .nodes
-            .iter()
-            .find(|node| node.id.as_str() == node_reference)
-        {
-            node
-        } else {
-            let folded = node_reference.to_lowercase();
-            unique(
-                inventory
-                    .nodes
-                    .iter()
-                    .filter(|node| node.name.to_lowercase() == folded),
-                FabricError::new(codes::UNKNOWN_NODE, "Choose a registered destination node."),
-                "Several nodes have that name. Choose the destination node ID.",
-                |node| node.id.to_string(),
-            )?
-        };
+        let node = self.destination_node(inventory)?;
+        if self.destination_directory.is_some() && self.destination_path.is_some() {
+            return Err(FabricError::invalid(
+                "Choose a destination directory name, ID, or path.",
+            ));
+        }
         let requested_path = self
             .destination_path
             .as_ref()
             .map(RootPath::parse)
             .transpose()?;
+        let requested_directory = self.destination_directory.as_deref().map(str::trim);
+        let folded_directory = requested_directory.map(str::to_lowercase);
+        let matches_directory = |id: &ResourceId, name: Option<&str>, path: &RootPath| {
+            requested_path
+                .as_ref()
+                .is_none_or(|requested| requested == path)
+                && (requested_directory.is_none()
+                    || requested_directory == Some(id.as_str())
+                    || name.is_some_and(|name| Some(name.to_lowercase()) == folded_directory))
+        };
+        let no_destination = || {
+            FabricError::new(
+            codes::NO_CANDIDATE,
+            "Choose a writable registered directory or a current writable directory advertised by the destination node.",
+        )
+        };
         let target = unique(
             node.resources.iter().filter_map(|resource| {
                 let root = resource.workspace.as_ref()?;
                 if root.read_only
-                    || requested_path
-                        .as_ref()
-                        .is_some_and(|path| path != &root.root)
+                    || !matches_directory(&resource.id, Some(&resource.name), &root.root)
                     || workspace
                         .bindings
                         .iter()
@@ -240,11 +290,8 @@ impl WorkspaceMoveSelection {
                     && grants.contains(&capability(WORKSPACE_WRITE)))
                 .then_some(resource)
             }),
-            FabricError::new(
-                codes::NO_CANDIDATE,
-                "Choose a registered destination directory with read and write grants at its root.",
-            ),
-            "Several destination directories match. Specify the exact destination path.",
+            no_destination(),
+            "Several destination directories match. Choose the directory ID or exact path.",
             |resource| {
                 resource
                     .workspace
@@ -254,13 +301,56 @@ impl WorkspaceMoveSelection {
                     .path
                     .clone()
             },
-        )?;
-        let destination =
-            ReviewedRoot::from_resource(node, target).expect("selected workspace root");
+        );
+        let (destination, destination_share) = match target {
+            Ok(target) => (
+                ReviewedRoot::from_resource(node, target).expect("selected workspace root"),
+                None,
+            ),
+            Err(error)
+                if error.code == codes::NO_CANDIDATE && node.id != inventory.home.node_id =>
+            {
+                let roots = inventory
+                    .manifest(&node.id)
+                    .map_or(&[][..], |manifest| declared_workspace_roots(manifest, now));
+                let root = unique(
+                    roots.iter().filter(|root| {
+                        root.access == RootAccess::ReadWrite
+                            && inventory.resource(&root.id).is_none()
+                            && !node.resources.iter().any(|resource| {
+                                resource.workspace.as_ref().is_some_and(|registered| registered.root.path == root.path)
+                            })
+                            && RootPath::parse(&root.path).is_ok_and(|path| {
+                                path.platform == crate::path::RootPlatform::Posix
+                                    && path.path == root.path && path.path != "/"
+                                    && matches_directory(&root.id, root.name.as_deref(), &path)
+                            })
+                    }),
+                    no_destination(),
+                    "Several writable advertised directories match. Choose the directory ID or exact path.",
+                    |root| format!("{} ({})", root.id, root.path),
+                )?;
+                (
+                    ReviewedRoot {
+                        node: node.id.clone(),
+                        node_name: node.name.clone(),
+                        resource: root.id.clone(),
+                        path: root.path.clone(),
+                        filesystem: root.filesystem_id.clone(),
+                    },
+                    Some(NativeShare {
+                        node_id: node.id.clone(),
+                        root_id: root.id.clone(),
+                        filesystem_id: root.filesystem_id.clone(),
+                    }),
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let intent = ChangeIntent::MoveWorkspace {
             workspace_id: workspace.id.clone(),
             alias: Some(binding.alias.clone()),
-            target_resource_id: target.id.clone(),
+            target_resource_id: destination.resource.clone(),
         };
         Ok((
             intent,
@@ -270,6 +360,7 @@ impl WorkspaceMoveSelection {
                 address: binding_uri(&workspace.id, binding),
                 source,
                 destination,
+                destination_share,
             },
         ))
     }
@@ -299,6 +390,89 @@ mod tests {
     }
 
     #[test]
+    fn a_move_can_stage_one_advertised_root_without_creating_a_second_binding() {
+        let config = registered_workspaces();
+        let config = config.as_object().unwrap();
+        let node = crate::inventory::NativeNodeProjection {
+            node_id: NodeId::parse("backup").unwrap(),
+            name: "Backup".into(),
+            online: true,
+            labels: Default::default(),
+            roots: vec![],
+            model_services: vec![],
+            compute: vec![],
+            tiers: ["write".into()].into(),
+            read_write: true,
+        };
+        let manifest = serde_json::from_value(json!({
+            "schema":"tofu.node-manifest/v1",
+            "protocol":{"bridge_version":1,"features":{"workspace_transfer":1}},
+            "node":{"id":"backup","name":"Backup","kind":"server","platform":"linux","architecture":"x86_64"},
+            "inventory":{"generation":1,"discovery_state":"complete","discovery_source":"native","collected_at":1.0,"ttl_seconds":300},
+            "storage":{"roots":[
+                {"id":"backup.reports","name":"Archive","path":"/archive/reports","access":"read_write","filesystem_id":"backup-volume"},
+                {"id":"backup.other","name":"Archive","path":"/archive/other","access":"read_write","filesystem_id":"backup-volume"},
+                {"id":"backup.locked","name":"Locked","path":"/archive/locked","access":"read_only","filesystem_id":"backup-volume"}
+            ]},
+            "models":[],"services":[],"capabilities":[]
+        })).unwrap();
+        let inventory =
+            registered::project(config, vec![node.clone()], vec![manifest], 2.0).unwrap();
+        let mut selection = WorkspaceMoveSelection {
+            workspace: "Report Project".into(),
+            destination_node: "Backup".into(),
+            destination_path: None,
+            destination_directory: None,
+            alias: None,
+        };
+        let error = selection.resolve(&inventory, 2.0).unwrap_err();
+        assert_eq!(error.code, codes::INVALID);
+        assert_eq!(error.reasons.len(), 2);
+        selection.destination_directory = Some("Locked".into());
+        assert_eq!(
+            selection.resolve(&inventory, 2.0).unwrap_err().code,
+            codes::NO_CANDIDATE
+        );
+        selection.destination_directory = Some("backup.reports".into());
+        let (_, review) = selection.resolve(&inventory, 2.0).unwrap();
+        eprintln!(
+            "Advertised destination move review: {} compact JSON bytes",
+            serde_json::to_vec(&review).unwrap().len()
+        );
+        assert_eq!(review.view()["destination"]["path"], "/archive/reports");
+        assert_eq!(review.view()["register_destination"], true);
+        assert_eq!(
+            selection.resolve(&inventory, 302.0).unwrap_err().code,
+            codes::NO_CANDIDATE
+        );
+        assert!(config.get("native_roots").is_none());
+        let mut staged = review.stage_destination(config.clone()).unwrap();
+        assert_eq!(staged["workspaces"], config["workspaces"]);
+        assert_eq!(
+            staged["grants"][3]["capabilities"],
+            json!(["workspace.read", "workspace.search", "workspace.write"])
+        );
+        let projected = registered::project(&staged, vec![node], inventory.manifests, 2.0).unwrap();
+        let movement = WorkspaceMove::plan(
+            &projected,
+            &crate::WorkspaceId::parse("project").unwrap(),
+            Some("project"),
+            &ResourceId::parse("backup.reports").unwrap(),
+            true,
+            2.0,
+        )
+        .unwrap();
+        assert!(review.matches(&movement));
+        movement.apply(&mut staged).unwrap();
+        assert_eq!(staged["workspaces"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            staged["workspaces"][0]["bindings"][0]["resource_id"],
+            "backup.reports"
+        );
+        assert!(review.stage_destination(staged).is_err());
+    }
+
+    #[test]
     fn names_resolve_to_one_pinned_move_and_report_ambiguity_without_guessing() {
         let mut config = registered_workspaces();
         let inventory =
@@ -308,6 +482,7 @@ mod tests {
             destination_node: "Tofu Home".into(),
             alias: None,
             destination_path: None,
+            destination_directory: None,
         };
         let ambiguity = selection.resolve(&inventory, 1.0).unwrap_err();
         assert_eq!(ambiguity.code, codes::INVALID);

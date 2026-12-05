@@ -438,6 +438,33 @@ source attempt identity. Stream files grow with command output and
 publication reads at most 512 KiB per stream. An absent exit sentinel
 never supplies a guessed exit code.
 
+The Linux recovery watcher publishes active commands through the existing
+resident registry after verifying each record's owner, tenant and live kernel
+identity. The activity row carries the original conversation, start time and
+PID. Receipt publication may continue after the row leaves activity.
+Stopping the replacement resident releases its observation and leaves the
+external process running. The owning saved conversation can use the existing
+`kill` tool for an explicit command launched with the native stop handler.
+The resident verifies the active handle against the owner, tenant,
+conversation and full process identity of its launch record. It notifies
+the supervisor through a Linux pidfd. The supervisor signals its own private
+process group with TERM and escalates to KILL after the existing grace
+period. The durable interruption receipt can retain available output when
+the command's exit code is unavailable. The SQLite and TofuDB stop
+fixtures recorded 835 and 832 bytes of launch metadata, respectively.
+The stop protocol adds two empty files within the same launch directory.
+Older launch records continue to
+support activity and completion recovery until their commands finish.
+[Linux pidfd signal semantics](https://man7.org/linux/man-pages/man2/pidfd_send_signal.2.html).
+
+The originating saved conversation can also use `kill` after a manual
+foreground-to-background handoff on Linux. The resident checks the original
+owner, tenant and conversation before asking its reaper to stop the process.
+The reaper verifies the kernel identity and holds the original child unreaped
+through both signals. Its PID stays reserved while descendants keep output
+pipes open or need KILL after the leader exits. Manual handoffs are tracked
+only in the resident that accepted them.
+
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected
 original attempt's configuration and uses the same stable owner, conversation,
@@ -446,8 +473,8 @@ the idle lane and queued human work in the transaction that creates the Turn
 and its worker job. The resident supplies the owned durable receipt bodies to
 the model and cleans up the launch journals after admission. Passive receipt
 consumption acknowledgements, the specialized project-dispatch continuation,
-restored activity and kill controls, registered-workspace detachment, and
-pull-only delivery for child invocations remain migration gaps.
+termination of older launch records, registered-workspace
+detachment, and pull-only delivery for child invocations remain migration gaps.
 
 The Rust API forwards swarm abort and agent stop to the configured resident
 execution process after checking the caller's `agents:swarm` scope. A missing

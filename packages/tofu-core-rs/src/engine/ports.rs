@@ -118,6 +118,15 @@ pub trait ToolPort: Send + Sync {
     fn requires_live_events(&self, _name: &str) -> bool {
         false
     }
+
+    /// Some read arguments bind task-local evidence. Such calls enter only
+    /// through the admitted round that can settle their provenance.
+    fn permits_speculation(&self, _call: &ToolCall) -> bool {
+        true
+    }
+
+    /// Notify the tool host after the canonical completion event has committed.
+    fn committed_result(&self, _event: &Value, _cancel: &CancelToken) {}
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`
     /// itself; the engine never abandons a running call.
     fn run(&self, call: &ToolCall, cancel: &CancelToken) -> ToolRun;
@@ -162,6 +171,17 @@ pub trait DurableStore: Send + Sync {
     }
     /// Commit non-terminal events of a round.
     fn record_events(&self, events: &[Value]) -> Result<(), StoreError>;
+    /// Offer the resident's completed plain-text model history for the same
+    /// terminal commit. Stores without continuation publication ignore it.
+    fn stage_completed_model_view(
+        &self,
+        _turn_id: &str,
+        _model: &str,
+        _content: &str,
+        _messages: &[Message],
+        _compacted: bool,
+    ) {
+    }
     /// Commit the terminal event and the Turn's terminal projection together.
     fn settle_terminal(&self, terminal: &Value, projection: &Value) -> Result<(), StoreError>;
     /// Steers committed for this attempt and not yet consumed, in order.

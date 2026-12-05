@@ -663,7 +663,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
-    let routes = NativeRoutes::with_store(store.clone());
+    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(directory.0.join("data"));
     let _relay = resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
         pid == std::process::id()
     }).unwrap();

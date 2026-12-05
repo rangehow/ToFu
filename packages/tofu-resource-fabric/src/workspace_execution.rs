@@ -19,6 +19,8 @@ pub struct WorkspaceExecRequest {
     pub runtimes: BTreeSet<String>,
     pub command: String,
     pub timeout_seconds: Option<f64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub home_only: bool,
     #[serde(default, skip_serializing_if = "CommandServices::is_empty")]
     pub services: CommandServices,
 }

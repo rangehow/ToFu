@@ -1433,9 +1433,18 @@ age (a guess, and a slow run would read finished).
 Both Rust routes read the resident registry through the authenticated control
 socket. A scoped live response includes the registered run and its roster.
 A conversation Worker or a pending saved spawn assignment alone gives no
-live Swarm evidence. The Rust spawn tool still persists pending assignments
-without scheduling a resident Swarm driver. Live tool timelines require
-that driver and its worker logs.
+live Swarm evidence. With TofuDB, the Rust resident admits one local text
+Swarm agent when the parent's model has an exact zero-price route.
+The accepted session, pending agent and Worker job commit under the parent
+Attempt's live claim. The child uses the shared Session and confirms its exact
+Worker lease before the first model call. Its agent, session, Worker and owned
+`swarm.run_results.v1` archive settle in the same transaction. A new accepted
+launch can replace the exact terminal run after verifying its Worker and
+sealing its archive through the existing teardown. Exact `run` and `agent`
+queries can still find the earlier result after replacement and restart.
+A replacement Worker does not repeat an already-entered model call. Terminal
+runs created before this archive write retain their current-session result.
+Multi-agent graphs, paid routes and child tool timelines remain pending.
 SQLite status reads authenticate the stored owner before returning either the
 session header or its exact page cut. Older run results keep the same
 owner, conversation and agent checks.
@@ -1491,7 +1500,10 @@ Rust `background_activity` command control operation
 (`contracts/command_control_v1.json`). The API reads its in-process commands
 and the resident snapshot, retaining one command per ID. The command handoff
 captures the conversation identity from the owned Turn so activity stays
-attached after the Turn settles. Swarm status, abort and agent stop reach
+attached after the Turn settles. On Linux, the replacement resident also
+shows commands whose durable launch record and live kernel identity match,
+with their original conversation, PID and start time. Swarm status, abort and
+agent stop reach
 the session the same way, the local process first. When the execution host
 does not confirm, each of these routes answers 503: an unconfirmed view is
 never reported as empty, a live swarm never as unknown, and a control never as

@@ -12,6 +12,7 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 
+use crate::engine::resident::{ActiveTurnRegistry, RecoveredBackgroundObservation};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tofu_core_utils::json_store::replace_json_atomically;
@@ -24,6 +25,8 @@ use tofu_tasks_core::runtime_and_workspace::{
 const FORMAT: &str = "tofu.native-background/v1";
 const RECORD: &str = "record.json";
 const WAKE_READY: &str = "wake_ready.json";
+const STOP_READY: &str = "stop_ready";
+const STOP_REQUESTED: &str = "stop_requested";
 
 fn records_root(data_root: &Path) -> PathBuf {
     data_root.join("background_commands")
@@ -56,6 +59,8 @@ pub(super) struct Source {
     started_at_ms: u64,
     launcher: Value,
     child: Value,
+    #[serde(default)]
+    stop_protocol: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_attempt: Option<String>,
 }
@@ -67,6 +72,14 @@ pub(super) struct Record {
 }
 
 impl Record {
+    pub(super) fn supervisor_identity(&self) -> &Value {
+        &self.source.child
+    }
+
+    pub(super) fn started_at_ms(&self) -> u64 {
+        self.source.started_at_ms
+    }
+
     pub(super) fn create(
         data_root: &Path,
         storage: &StorageV2Client,
@@ -95,6 +108,7 @@ impl Record {
                 started_at_ms: crate::engine::resident::now_unix_ms(),
                 launcher,
                 child: Value::Null,
+                stop_protocol: true,
                 wake_attempt: wake_attempt.map(str::to_owned),
             },
         })
@@ -119,14 +133,31 @@ impl Record {
         );
         // The parent writes the byte only after recording this exact child identity.
         // EOF before that bar prevents the user's command from entering at all.
+        let temporary_exit = shlex_quote(&temporary_exit);
+        let exit = shlex_quote(&exit);
+        let ready = shlex_quote(&path_text(STOP_READY)?);
+        let requested = shlex_quote(&path_text(STOP_REQUESTED)?);
+        let grace = super::command::REAP_GRACE_MS as f64 / 1000.0;
+        // The supervisor itself anchors its process group throughout escalation.
+        // The resident sends USR1 only through the verified supervisor's pidfd.
         Ok(format!(
-            "IFS= read -r tofu_launch || exit 125\nunset tofu_launch\nexec </dev/null\n{wrapped} && /bin/mv {} {}",
-            shlex_quote(&temporary_exit),
-            shlex_quote(&exit),
+            "IFS= read -r tofu_launch || exit 125\nunset tofu_launch\nexec </dev/null\n\
+             tofu_stop() {{\n  trap '' TERM USR1\n  : > {requested}\n  kill -s TERM 0\n  /bin/sleep {grace}\n  kill -s KILL 0\n}}\n\
+             trap tofu_stop USR1\n( {wrapped} && /bin/mv {temporary_exit} {exit} ) &\n\
+             tofu_child=$!\n: > {ready}\nwait \"$tofu_child\"\ntofu_result=$?\ntrap '' USR1\nexit \"$tofu_result\"",
         ))
     }
 
     pub(super) fn arm(&mut self, pid: u32) -> io::Result<()> {
+        let group = libc::pid_t::try_from(pid).map_err(io::Error::other)?;
+        if group <= 1
+            || unsafe { libc::getsid(group) } != group
+            || unsafe { libc::getpgid(group) } != group
+        {
+            return Err(io::Error::other(
+                "the background supervisor has no private process group",
+            ));
+        }
         self.source.child = checkpoint_writer::capture_pid(pid)
             .ok_or_else(|| io::Error::other("cannot identify the background command child"))?;
         replace_json_atomically(&self.path.join(RECORD), &self.source)?;
@@ -197,6 +228,8 @@ impl Record {
         }
         let code = self.logged_exit();
         let signal = observed.and_then(|status| status.signal());
+        let interrupted =
+            code.is_none() && self.source.stop_protocol && self.path.join(STOP_REQUESTED).is_file();
         // The wrapper returns the status of writing its sentinel. Only the
         // sentinel records the command's exit code. A locally reaped signal
         // is also evidence; an absent sentinel after restart is not.
@@ -209,7 +242,7 @@ impl Record {
         let payload = match fs::read(self.path.join("completion.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if code.is_none() && signal.is_none() {
+                if code.is_none() && signal.is_none() && !interrupted {
                     return Ok(());
                 }
                 // Completion can race a timeout near the sentinel rename.
@@ -217,7 +250,7 @@ impl Record {
                     exit_code: code,
                     signal: if code.is_some() { None } else { signal },
                     timed_out: code.is_none() && timed_out,
-                    cancelled: false,
+                    cancelled: interrupted,
                     backgrounded: false,
                     background_command_id: None,
                     error_kind: None,
@@ -274,6 +307,51 @@ impl Drop for Record {
             let _ = fs::remove_dir_all(&self.path);
         }
     }
+}
+
+pub(super) fn request_stop(
+    data_root: &Path,
+    storage: &StorageV2Client,
+    conversation: &str,
+    command_id: &str,
+    identity: &Value,
+) -> io::Result<bool> {
+    if !is_background_command_id(&Value::String(command_id.to_owned())) {
+        return Ok(false);
+    }
+    let path = records_root(data_root).join(command_id);
+    if !fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+        return Ok(false);
+    }
+    let source = match fs::read(path.join(RECORD)) {
+        Ok(bytes) => serde_json::from_slice::<Source>(&bytes)?,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if source.format != FORMAT
+        || !source.stop_protocol
+        || source.backend != backend_label(storage)
+        || source.owner_user_id != storage.owner_id()
+        || source.tenant_id != storage.tenant_id()
+        || source.conversation != conversation
+        || source.command_id != command_id
+        || &source.child != identity
+    {
+        return Ok(false);
+    }
+    let record = Record {
+        path,
+        source,
+        armed: true,
+    };
+    if record.logged_exit().is_some()
+        || record.wake_ready()
+        || record.path.join("completion.json").is_file()
+        || !record.path.join(STOP_READY).is_file()
+    {
+        return Ok(false);
+    }
+    checkpoint_writer::request_supervisor_stop(identity)
 }
 
 fn owned_records(root: &Path, storage: &StorageV2Client) -> Vec<Record> {
@@ -364,10 +442,10 @@ pub(in crate::engine) fn recover(
     data_root: &Path,
     storage: Arc<StorageV2Client>,
     shutdown: Arc<AtomicBool>,
+    registry: Arc<ActiveTurnRegistry>,
 ) -> JoinHandle<()> {
     let data_root = data_root.to_path_buf();
     thread::spawn(move || {
-        drive_wakes(&data_root, &storage, &shutdown, None);
         let mut workers = Vec::new();
         for record in owned_records(&records_root(&data_root), &storage) {
             if record.wake_ready()
@@ -377,14 +455,16 @@ pub(in crate::engine) fn recover(
             }
             let storage = Arc::clone(&storage);
             let shutdown = Arc::clone(&shutdown);
+            let registry = Arc::clone(&registry);
             let data_root = data_root.clone();
             workers.push(thread::spawn(move || {
                 let conversation = record.source.conversation.clone();
-                if record.recover_result(&storage, &shutdown) {
+                if record.recover_result(&storage, &shutdown, &registry) {
                     drive_wakes(&data_root, &storage, &shutdown, Some(&conversation));
                 }
             }));
         }
+        drive_wakes(&data_root, &storage, &shutdown, None);
         for worker in workers {
             let _ = worker.join();
         }
@@ -392,7 +472,38 @@ pub(in crate::engine) fn recover(
 }
 
 impl Record {
-    fn recover_result(self, storage: &StorageV2Client, shutdown: &AtomicBool) -> bool {
+    fn observe_if_live(
+        &self,
+        registry: &ActiveTurnRegistry,
+    ) -> Option<RecoveredBackgroundObservation> {
+        if self.logged_exit().is_some() || self.path.join("completion.json").is_file() {
+            return None;
+        }
+        let identity = &self.source.child;
+        let pid = u32::try_from(identity["pid"].as_u64()?).ok()?;
+        if checkpoint_writer::capture_pid(pid).as_ref() != Some(identity)
+            || checkpoint_writer::quiescent(identity) != Ok(false)
+        {
+            return None;
+        }
+        registry.observe_recovered_background_command(
+            self.source.owner_user_id,
+            &self.source.conversation,
+            &self.source.command_id,
+            &self.source.command,
+            pid,
+            self.source.started_at_ms,
+            identity,
+        )
+    }
+
+    fn recover_result(
+        self,
+        storage: &StorageV2Client,
+        shutdown: &AtomicBool,
+        registry: &ActiveTurnRegistry,
+    ) -> bool {
+        let observation = self.observe_if_live(registry);
         while !shutdown.load(Ordering::SeqCst) {
             let finished =
                 self.logged_exit().is_some() || self.path.join("completion.json").is_file();
@@ -403,6 +514,13 @@ impl Record {
                         continue;
                     }
                     Ok(true) => {}
+                    Err(checkpoint_writer::Error::Storage)
+                        if self.source.stop_protocol
+                            && self.path.join(STOP_REQUESTED).is_file() =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                     Err(error) => {
                         eprintln!(
                             "background command {} process identity is unavailable ({error:?})",
@@ -413,6 +531,7 @@ impl Record {
                 }
             }
             // Recheck the sentinel after proving the shell exited.
+            drop(observation);
             let name = self.source.command_id.clone();
             return match self.publish(storage, None, false) {
                 Ok(()) => true,

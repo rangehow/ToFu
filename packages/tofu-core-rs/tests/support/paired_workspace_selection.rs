@@ -104,6 +104,34 @@ fn resource_change_registers_an_advertised_workspace_by_name_and_replays_its_rev
     }).as_object(), None, None).unwrap();
     let size = stored["value"]["paired_workspace_review"].to_string().len();
     eprintln!("Named paired workspace review: {size} compact JSON bytes");
+
+    let config = json!({
+        "home_roots":[{"resource_id":"reports","name":"Reports","path":"/project/reports"}],
+        "grants":[{"id":"reports-read","node_id":"home","resource_id":"reports","capabilities":["workspace.read"]}],
+        "workspaces":[{"id":"reports","name":"Reports","bindings":[
+            {"alias":"files","node_id":"home","resource_id":"reports","mode":"read_only","primary":true}
+        ]}]
+    });
+    put(registered::CONFIG_NAMESPACE, &OWNER_ID.to_string(), 0, config.clone());
+    let move_call = ToolCall {
+        id: "move-call".into(),
+        name: "resource_change".into(),
+        arguments: json!({
+            "operation":"move_workspace",
+            "selection":{"workspace":"Reports","destination_node":"Archive Server","destination_directory":"Reports"}
+        }).to_string(),
+    };
+    observe("old-pair", "/archive/replacement", 3);
+    assert!(matches!(port.run(&move_call, &CancelToken::new()), ToolRun::Finished { is_error: true, .. }));
+    observe("new-pair", "/archive/replacement", 4);
+    let move_review = review(port.run(&move_call, &CancelToken::new()));
+    assert_eq!(move_review["workspace_move_review"]["register_destination"], true);
+    assert_eq!(move_review["workspace_move_review"]["destination"]["path"], "/archive/replacement");
+    assert_eq!(move_review["workspace_move_review"]["address"], "tofu://workspace/reports/files/");
+    observe("new-pair", "/archive/later", 5);
+    assert_eq!(review(port.run(&move_call, &CancelToken::new())), move_review);
+    assert_eq!(client.query("record.get", config_query.as_object(), None, None).unwrap()["value"], config);
+
     drop(port);
     drop(client);
     let _ = db.shutdown();

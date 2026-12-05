@@ -11,6 +11,7 @@ pub mod harvest_pipeline;
 pub mod insight_recommend;
 pub mod overleaf_build;
 pub mod overleaf_ops;
+pub mod paper_build;
 pub mod paper_tools;
 pub mod pdf_fidelity;
 pub mod podcast;

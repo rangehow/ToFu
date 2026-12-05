@@ -1152,6 +1152,11 @@ pub enum TransactionIrStep {
         expected: serde_json::Value,
         worker: crate::worker_job::PublicationClaim,
     },
+    WorkingFactWorkerGuard {
+        conversation: String,
+        api_tenant: Option<String>,
+        admission: tofu_contracts::working_facts_records::WorkerAdmission,
+    },
     EntityPut {
         key: EntityKey,
         value: Vec<u8>,
@@ -3545,6 +3550,15 @@ impl TransactionIr {
                     }
                     worker.validate()?;
                 }
+                TransactionIrStep::WorkingFactWorkerGuard { conversation, admission, .. } => {
+                    if self.operation != "record.put"
+                        || conversation.is_empty()
+                        || conversation.chars().count() > 128
+                        || !admission.valid()
+                    {
+                        return Err(invalid_input("Invalid working-fact Worker admission"));
+                    }
+                }
                 TransactionIrStep::EntityDelete { condition, .. } => {
                     if let Some(slot) = referenced_slot(*condition) {
                         if !initialized_slots.get(slot).copied().unwrap_or(false) {
@@ -5780,6 +5794,11 @@ impl TransactionIr {
                         + serde_json::to_vec(expected).map_err(io::Error::other)?.len()
                         + worker.worker_id.len()
                 }
+                TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
+                    conversation.len()
+                        + api_tenant.as_ref().map_or(0, String::len)
+                        + serde_json::to_vec(admission).map_err(io::Error::other)?.len()
+                }
                 TransactionIrStep::ArtifactCreate { request, .. } => {
                     if request.artifact_id.is_empty()
                         || request.artifact_id.chars().count() > 256
@@ -6716,6 +6735,7 @@ fn prepare_transaction_ir_mode(
                 | TransactionIrStep::TurnAttemptClaim { .. }
                 | TransactionIrStep::TurnAttemptBind { .. }
                 | TransactionIrStep::TurnAttemptStart { .. }
+                | TransactionIrStep::WorkingFactWorkerGuard { .. }
                 | TransactionIrStep::ProjectModelSettlement { .. }
                 | TransactionIrStep::ProjectFileGrantEffect { .. }
                 | TransactionIrStep::TurnEventsList { .. }
@@ -8906,6 +8926,28 @@ fn prepare_transaction_ir_mode(
                     ));
                 }
             }
+            TransactionIrStep::WorkingFactWorkerGuard { conversation, api_tenant, admission } => {
+                let task = admission.task_id();
+                let claim = crate::worker_job::PublicationClaim::parse(Some(&admission.worker_claim))?;
+                crate::worker_job::require_conversation_publication_claim(
+                    database, &mut transaction, &admission.attempt_id, &task,
+                    claim.as_ref(), false, false,
+                )?;
+                let config = crate::turn::current_main_attempt_config(
+                    database, &mut transaction, conversation, &admission.turn_id,
+                    &admission.attempt_id, &task, None,
+                )?;
+                let tenant = config.as_ref().and_then(Value::as_object).and_then(|config| {
+                    tofu_contracts::working_facts_records::attempt_tenant(
+                        config, transaction.owner_user_id(), conversation,
+                    )
+                });
+                if tenant != Some(api_tenant.as_deref()) {
+                    return Err(crate::semantic_executor::conflict_fence(
+                        "Working facts require the current scope of the running attempt",
+                    ));
+                }
+            }
             TransactionIrStep::EntityRequireAbsent { key } => {
                 if database.entity_get(&mut transaction, key)?.is_some() {
                     return Err(io::Error::new(
@@ -9473,6 +9515,9 @@ fn prepare_transaction_ir_mode(
                 updated_at_ms,
                 slot,
             } => {
+                crate::swarm::guard_run_result_write(
+                    database, &mut transaction, namespace, logical_key, Some(value_json),
+                )?;
                 slots[*slot] = Some(Some(crate::versioned_document::put(
                     database,
                     &mut transaction,
@@ -9494,6 +9539,9 @@ fn prepare_transaction_ir_mode(
                 expected_value_json,
                 slot,
             } => {
+                crate::swarm::guard_run_result_write(
+                    database, &mut transaction, namespace, logical_key, None,
+                )?;
                 slots[*slot] = Some(Some(crate::versioned_document::delete_matching(
                     database,
                     &mut transaction,

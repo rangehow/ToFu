@@ -295,6 +295,7 @@ impl Loop<'_> {
             if let Err(error) = self.inject_round_steers() {
                 return self.settle_storage_failure(&error);
             }
+            let mut compacted = false;
             if let Some(ref budget_cfg) = self.runtime.context_budget {
                 let active_model = self.fallback.model_for_request(false).to_owned();
                 let mut summary_usage = None;
@@ -321,7 +322,8 @@ impl Loop<'_> {
                     }
                 }
                 match enforcement {
-                    ContextEnforcement::Admitted { events, .. } => {
+                    ContextEnforcement::Admitted { compacted: adopted, events } => {
+                        compacted = adopted;
                         for (ev_type, fields) in events {
                             self.emit(ev_type, fields);
                         }
@@ -415,6 +417,17 @@ impl Loop<'_> {
                             });
                             let answer = format!("{}{text}", self.live_text);
                             self.trace.content = delivered_answer(&answer).into_owned();
+                            if round == 1 && finish_reason == "stop" && confirmed.is_empty()
+                                && pre_executed.is_empty()
+                            {
+                                self.ports.store.stage_completed_model_view(
+                                    &self.config.turn_id,
+                                    self.fallback.model_for_request(false),
+                                    &self.trace.content,
+                                    &self.trace.messages,
+                                    compacted,
+                                );
+                            }
                             return self.settle_done(round, &finish_reason);
                         }
                         self.flush_events();
@@ -535,7 +548,9 @@ impl Loop<'_> {
                                 } else {
                                     Some(call.clone())
                                 };
-                                if let Some(exec_call) = maybe_repaired {
+                                if let Some(exec_call) =
+                                    maybe_repaired.filter(|call| tools.permits_speculation(call))
+                                {
                                     let sc = &spec_cancel;
                                     spec_handles.push(scope.spawn(move || {
                                         let run =
@@ -1226,6 +1241,9 @@ impl Loop<'_> {
             return false;
         }
         for event in &events {
+            if event["type"] == "tool_complete" {
+                self.ports.tools.committed_result(event, self.cancel);
+            }
             self.ports.sink.publish(event);
         }
         true

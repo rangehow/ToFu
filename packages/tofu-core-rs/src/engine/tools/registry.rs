@@ -94,6 +94,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         // Storage read-only
         | "search_memories"
         | "recall_memory"
+        | "read_working_facts"
         | "schedule_list"
         | "get_agent_result"
         | "list_agents"
@@ -141,7 +142,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Native filesystem, search, shell, patch, git ──────────────────────
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
-        | "search_files" | "run_command" | "git_status" | "git_diff" | "git_log"
+        | "search_files" | "run_command" | "kill" | "kill_background_command" | "git_status" | "git_diff" | "git_log"
         | "integration_checkpoint" => {
             Some(ToolRoute::Native)
         }
@@ -151,7 +152,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 
         // ── Owner-scoped storage tools (memory, schedule, swarm, artifacts) ──
         "search_memories" | "recall_memory" | "create_memory" | "save_memory" | "update_memory"
-        | "delete_memory" | "merge_memories" | "schedule_create" | "schedule_list"
+        | "delete_memory" | "merge_memories" | "read_working_facts" | "record_working_fact"
+        | "schedule_create" | "schedule_list"
         | "schedule_manage" | "timer_manage" | tofu_contracts::timer_management::CREATE_NAME
         | super::device_wait::NAME | "spawn_agents" | "spawn_subagent" | "get_agent_result"
         | "list_agents" | "subagent_status" | "manage_agents" | "terminate_subagent"
@@ -247,6 +249,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Paper & academic (`tofu-paper-cli`) ───────────────────────────────
+        "paper_build" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",
@@ -404,9 +407,28 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
 /// to coerce types and reject missing required parameters before effect entry.
 pub fn builtin_tool_schemas() -> HashMap<String, Value> {
     let mut map = HashMap::new();
+    #[cfg(unix)]
+    map.extend(super::working_facts::tool_schemas());
     map.insert(
         "integration_checkpoint".into(),
         json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),
+    );
+    map.insert(
+        "paper_build".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["compile", "diagnostics"]},
+                "source": {"type": "string", "enum": ["overleaf"]},
+                "project_id": {"type": "string", "description": "Selected 24-hex Overleaf project ID."},
+                "mcp_server": {"type": "string", "description": "Connected Overleaf MCP server name."},
+                "main_file": {"type": "string", "description": "Main .tex file inside the Overleaf project."},
+                "path": {"type": "string"},
+                "engine": {"type": "string"}
+            },
+            "required": ["project_id", "mcp_server", "main_file"],
+            "additionalProperties": false
+        }),
     );
     for (name, spec) in super::browser::specifications() {
         map.insert(name.to_owned(), spec["function"]["parameters"].clone());
@@ -502,7 +524,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Project-relative directory, or a tofu://workspace/ directory address. With workspace, this is an optional relative path in that workspace; use a binding alias when needed."},
-                "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on its paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
+                "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on Home or a paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
                 "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains the registered workspace node must report before starting the command, for example cargo."},
                 "services": {"type": "object", "description": "Map shell names to approved tofu://service addresses or public HTTP(S) URLs. ToFu supplies a local GET URL for HTTP or local host:port for TCP. Use the variable in the command, for example curl --fail \"$DOWNLOAD_URL\".", "additionalProperties": {"type": "string"}},
                 "timeout_seconds": {"type": "number"},
@@ -511,6 +533,10 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["command"]
         }),
     );
+    let stop = super::command_background::kill_specification();
+    for name in ["kill", "kill_background_command"] {
+        map.insert(name.into(), stop["function"]["parameters"].clone());
+    }
     map.insert(
         "grep_search".into(),
         json!({

@@ -64,6 +64,7 @@ fn query_schema() -> Value {
 impl ProductionToolPort {
     pub(super) fn run_registered_workspace_command(
         &self,
+        tool_call_id: &str,
         args: &Value,
         cancel: &super::super::cancel::CancelToken,
     ) -> ToolRun {
@@ -71,7 +72,7 @@ impl ProductionToolPort {
         {
             use std::{io::Write, net::Shutdown};
             use tofu_resource_fabric::{
-                command_services::CommandServices, network::relay_socket,
+                command_services::CommandServices, network::relay_socket::{self, WorkspaceDispatch},
                 workspace::{WorkspaceSelector, WORKSPACE_URI_PREFIX},
                 workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
             };
@@ -86,9 +87,8 @@ impl ProductionToolPort {
             let Some(command) = super::command::requested_command(args) else {
                 return refuse("run_command requires command.");
             };
-            if args["env"].as_object().is_some_and(|env| !env.is_empty()) {
-                return refuse("Registered commands use the node's execution environment. The env argument is available for local commands.");
-            }
+            let background_requested = args["background"] == true;
+            let home_only = background_requested || args["env"].as_object().is_some_and(|env| !env.is_empty());
             let services = match CommandServices::from_tool(args.get("services")) {
                 Ok(services) => services,
                 Err(error) => return refuse(&error.to_string()),
@@ -120,6 +120,7 @@ impl ProductionToolPort {
                 selection,
                 runtimes,
                 command: command.into(),
+                home_only,
                 timeout_seconds: super::command::requested_timeout(args, self.default_command_timeout)
                     .map(|timeout| timeout.as_secs_f64()),
             };
@@ -138,12 +139,40 @@ impl ProductionToolPort {
             if let Err(error) = relay_socket::send_workspace_exec(&mut stream, endpoint.owner, &request) {
                 return refuse(&format!("The workspace command could not be sent to Home: {error}"));
             }
-            let _guard = cancel.on_cancel(move || {
+            let guard = cancel.on_cancel(move || {
                 if cancel_stream.write_all(&[relay_socket::WORKSPACE_EXEC_STOP]).is_err() {
                     let _ = cancel_stream.shutdown(Shutdown::Both);
                 }
             });
-            match relay_socket::receive_workspace_exec(stream) {
+            let reply = match relay_socket::receive_workspace_dispatch(stream) {
+                Ok(WorkspaceDispatch::Local(directory)) => {
+                    drop(guard);
+                    if cancel.is_cancelled() {
+                        return ToolRun::Cancelled { entered: false };
+                    }
+                    let background = if background_requested {
+                        match super::command_background::Delivery::admit(self, cancel) {
+                            Ok(delivery) => Some(delivery),
+                            Err(refusal) => return refusal,
+                        }
+                    } else {
+                        None
+                    };
+                    let scratch = match self.scratch_environment() {
+                        Ok(scratch) => scratch,
+                        Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
+                    };
+                    return super::command::tool_run_command_with_background(
+                        super::command::CommandDirectory::Approved { directory, runtimes: &request.runtimes },
+                        self.owner_user_id, &self.task_id, tool_call_id, self.registry.clone(),
+                        self.default_command_timeout, scratch, Some(endpoint), self.web_config.timeout,
+                        args, cancel, background,
+                    );
+                }
+                Ok(WorkspaceDispatch::Remote(reply)) => Ok(reply),
+                Err(error) => Err(error),
+            };
+            match reply {
                 Ok(WorkspaceExecReply::Finished { output, .. }) if output.cancelled => {
                     ToolRun::Cancelled { entered: true }
                 }
@@ -181,7 +210,7 @@ impl ProductionToolPort {
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (args, cancel);
+            let _ = (tool_call_id, args, cancel);
             ToolRun::RefusedBeforeEntry {
                 reason: "Registered workspace commands require a Linux Home.".into(),
             }
@@ -810,11 +839,12 @@ fn change_schema() -> Value {
                 "required":["node"],"additionalProperties":false
             },
             "selection":{
-                "type":"object","description":"Resolve a move_workspace by registered names or addresses. Supply this or the workspace and target IDs.",
+                "type":"object","description":"Resolve a move_workspace by name or address. A writable directory advertised by a paired node can be registered in the same review. Supply this or the workspace and target IDs.",
                 "properties":{
                     "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
                     "destination_node":{"type":"string","description":"Registered destination node name or ID."},
-                    "destination_path":{"type":"string","description":"Exact registered destination directory if the node has several."},
+                    "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
+                    "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
                     "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
                 },
                 "required":["workspace","destination_node"],"additionalProperties":false
@@ -860,7 +890,7 @@ fn change_schema() -> Value {
             "audience":{"type":"string","enum":["paired_nodes","home_commands","home_and_paired_nodes"],"description":"Audience for share_tcp_service. Use paired_nodes for paired-only TCP access. share_named_service uses paired_nodes separately to include paired nodes alongside Home."},
             "paired_nodes":{"type":"boolean","description":"Include this Home’s current and future paired nodes in the reviewed public web or named service share."},
             "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
-            "workspace_exec":{"type":"boolean","description":"For register_workspace, request command execution on its paired Linux node only when the owner explicitly asks for it. Requires workspace_write."},
+            "workspace_exec":{"type":"boolean","description":"For register_workspace, request command execution on Home or its paired Linux node when the owner explicitly asks for it. Requires workspace_write."},
             "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
                 "properties":{"node_id":{"type":"string"},"root_id":{"type":"string"},"filesystem_id":{"type":"string"}},
                 "required":["node_id","root_id","filesystem_id"],"additionalProperties":false
@@ -1004,20 +1034,38 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
         DraftRequest::MoveWorkspace(selection) => {
             let Some(config) = config["value"].as_object() else {
                 return if config.is_null() {
-                    draft_error("Register a workspace and its destination before moving it.")
+                    draft_error("Register the source workspace before moving it.")
                 } else {
                     invalid_registration()
                 };
             };
-            let nodes = match paired_resource_nodes(ctx, "resource_change", None) {
-                Ok(nodes) => nodes.nodes,
+            let paired = match paired_resource_nodes(ctx, "resource_change", None) {
+                Ok(paired) => paired,
                 Err(error) => return error,
             };
             let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-            let Ok(inventory) = registered::project(config, nodes, Vec::new(), now) else {
+            let Ok(mut inventory) = registered::project(config, paired.nodes, Vec::new(), now) else {
                 return invalid_registration();
             };
-            match selection.resolve(&inventory, now) {
+            let mut resolved = selection.resolve(&inventory, now);
+            if resolved.as_ref().is_err_and(|error| error.code == tofu_resource_fabric::error::codes::NO_CANDIDATE) {
+                if let Ok(node) = selection.destination_node(&inventory) {
+                    let id = node.id.as_str();
+                    if let Some(credential) = paired.credentials.get(id) {
+                        let observation = match read_native_observation(ctx, id, "resource_change") {
+                            Ok(observation) => observation,
+                            Err(error) => return error,
+                        };
+                        if let Some(manifest) = observation.as_ref()
+                            .and_then(|observation| observation.manifest_for(id, credential))
+                        {
+                            inventory.manifests.push(manifest.clone());
+                            resolved = selection.resolve(&inventory, now);
+                        }
+                    }
+                }
+            }
+            match resolved {
                 Ok((intent, review)) => (intent, Some(review), None, None),
                 Err(error) => return ToolRun::Finished { output: json!(error).to_string(), is_error: true },
             }

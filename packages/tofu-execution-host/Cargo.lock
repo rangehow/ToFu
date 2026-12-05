@@ -1423,6 +1423,7 @@ dependencies = [
  "tofu-core-utils",
  "tofu-db",
  "tofu-knowledge-studio",
+ "tofu-memory",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-process-identity",
@@ -1534,6 +1535,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "tofu-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "crc32fast",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "sha2",
+ "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
 name = "tofu-orchestration"
 version = "0.1.0"
 dependencies = [
@@ -1550,6 +1566,7 @@ dependencies = [
 name = "tofu-paper"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "hex",
  "percent-encoding",

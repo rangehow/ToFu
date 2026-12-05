@@ -63,6 +63,57 @@ fn archive_result(result: &Value, rounds_used: u64) -> Value {
     Value::Object(value)
 }
 
+/// Ordinary record writers cannot mint, alter, or drop a native worker archive.
+pub(crate) fn guard_run_result_write(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    namespace: &str,
+    key: &str,
+    incoming: Option<&[u8]>,
+) -> io::Result<()> {
+    if namespace != RUN_RESULT_NAMESPACE {
+        return Ok(());
+    }
+    let native = |value: &Value| {
+        value["swarmRunId"].as_str().and_then(super::native_dispatch::run_digest).is_some()
+    };
+    let incoming = incoming.map(serde_json::from_slice::<Value>).transpose()?;
+    if incoming.as_ref().is_some_and(native)
+        || record_read(database, tx, namespace, key)?.is_some_and(|(value, _)| native(&value))
+    {
+        return Err(conflict("Native Swarm archives require their fenced worker outcome"));
+    }
+    Ok(())
+}
+
+pub(super) fn archive_native_agent(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    identity: &Value,
+    agent_id: &str,
+    now_ms: u64,
+) -> io::Result<()> {
+    let owner = tx.owner_user_id();
+    let run = identity["run_id"].as_str().ok_or_else(|| invalid_data("missing Swarm run"))?;
+    let swarm = identity["swarm_key"].as_str().ok_or_else(|| invalid_data("missing Swarm key"))?;
+    let agents = load_agents(database, tx, swarm)?;
+    let [agent] = agents.as_slice() else {
+        return Err(conflict("Native Swarm archive requires the exact accepted agent"));
+    };
+    if agent["agent_id"] != agent_id
+        || !matches!(agent["status"].as_str(), Some("completed" | "failed" | "cancelled"))
+    {
+        return Err(conflict("Native Swarm archive requires a terminal accepted agent"));
+    }
+    let value = json!({
+        "format":RUN_RESULT_FORMAT,"ownerId":owner,"tenantId":identity["tenant_id"],
+        "swarmRunId":run,"swarmKey":swarm,"conversationId":identity["conversation_id"],
+        "agentId":agent_id,"role":agent["role"],"objective":agent["objective"],
+        "status":agent["status"],"result":archive_result(&agent["result"], agent["rounds_used"].as_u64().unwrap_or(0)),
+    });
+    record_put(database, tx, RUN_RESULT_NAMESPACE, &run_result_key(owner, run, agent_id), &value, 0, now_ms)
+}
+
 fn record_read(
     database: &AuthorityDatabase,
     tx: &mut AuthorityTransaction,

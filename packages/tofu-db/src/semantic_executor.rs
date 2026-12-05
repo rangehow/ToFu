@@ -4123,6 +4123,12 @@ fn compile_record(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
+    use tofu_contracts::working_facts_records as facts;
+    let working_fact_admission = facts::worker_admission(&payload)
+        .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+    if working_fact_admission.is_some() && admitted.operation.name != "record.put" {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
     if admitted.operation.name == "record.device_policy_commit" {
         return compile_device_policy_commit(admitted, &payload, now_unix_ms);
     }
@@ -4511,6 +4517,37 @@ fn compile_record(
                     expected: claim.expected.clone(),
                     worker,
                 });
+            }
+            let working_fact_guard = if let Some(admission) = working_fact_admission {
+                let conversation = required_text(&payload, facts::CONVERSATION, 128)?.to_owned();
+                let document = payload.get("value").and_then(Value::as_object)
+                    .ok_or(SemanticExecutionError::InvalidPayload)?;
+                let tenant = match document.get("tenant") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::String(tenant)) => Some(tenant.as_str()),
+                    _ => return Err(SemanticExecutionError::AuthorityScopeMismatch),
+                };
+                let record_key = facts::key(owner_user_id, tenant, &conversation, |bytes| {
+                    format!("{:x}", Sha256::digest(bytes))
+                });
+                if expected_version.is_none()
+                    || payload.get("user_id").and_then(Value::as_u64) != Some(owner_user_id)
+                    || document.get("owner").and_then(Value::as_u64) != Some(owner_user_id)
+                    || document.get("conversationId").and_then(Value::as_str) != Some(conversation.as_str())
+                    || record_key != logical_key
+                {
+                    return Err(SemanticExecutionError::AuthorityScopeMismatch);
+                }
+                Some(TransactionIrStep::WorkingFactWorkerGuard {
+                    conversation,
+                    api_tenant: tenant.map(str::to_owned),
+                    admission,
+                })
+            } else {
+                None
+            };
+            if let Some(guard) = working_fact_guard {
+                steps.push(guard);
             }
             steps.push(TransactionIrStep::VersionedDocumentPut {
                 key,
@@ -10512,6 +10549,7 @@ fn compile_worker_job(
                 .contains(&task_kind.as_str())
                 || task_kind == tofu_contracts::integration_execution::JOB_KIND
                 || task_kind == tofu_contracts::assignment_publication::JOB_KIND
+                || task_kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }

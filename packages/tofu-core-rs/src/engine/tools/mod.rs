@@ -37,6 +37,7 @@ pub mod pyhost;
 pub mod registry;
 pub mod search;
 pub mod storage_tools;
+pub(crate) mod paper_build;
 pub mod tool_role_policy;
 mod resource_tools;
 pub(crate) mod resource_download;
@@ -48,6 +49,10 @@ pub mod web;
 mod web_archive;
 mod web_evidence;
 mod web_records;
+#[cfg(unix)]
+mod working_fact_files;
+#[cfg(unix)]
+pub(super) mod working_facts;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -100,12 +105,14 @@ pub struct ProductionToolPort {
     pub conversation_id: String,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
+    pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
     guidance_turn_id: Option<String>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     command_background_root: Option<PathBuf>,
+    command_stop_allowed: bool,
     #[cfg(target_os = "linux")]
     command_background_wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
     pub file_mutex: Arc<FileEditMutex>,
@@ -133,6 +140,8 @@ pub struct ProductionToolPort {
     dag_read_only: bool,
     scratch: Option<ScratchBinding>,
     scratch_lease: OnceLock<Result<ScratchLease, String>>,
+    #[cfg(unix)]
+    working_files: Option<working_fact_files::TaskSources>,
 }
 
 impl ProductionToolPort {
@@ -150,12 +159,14 @@ impl ProductionToolPort {
             conversation_id: String::new(),
             registry,
             human_gates: None,
+            native_swarm: None,
             guidance_turn_id: None,
             device_wait: None,
             timer_creation: None,
             client_tools: HashMap::new(),
             command_stdin: false,
             command_background_root: None,
+            command_stop_allowed: false,
             #[cfg(target_os = "linux")]
             command_background_wake: None,
             file_mutex: Arc::clone(FileEditMutex::global()),
@@ -179,6 +190,8 @@ impl ProductionToolPort {
             dag_read_only: false,
             scratch: None,
             scratch_lease: OnceLock::new(),
+            #[cfg(unix)]
+            working_files: None,
         }
     }
 
@@ -546,6 +559,14 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn run_in_round(&self, call: &ToolCall, round: u32, cancel: &CancelToken) -> ToolRun {
+        #[cfg(unix)]
+        if call.name == "read_files" {
+            if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
+                if args["bind_sources"] == true {
+                    return self.run_bound_file_read(round, call, &args, cancel);
+                }
+            }
+        }
         let _round = self.registry.as_ref().and_then(|registry| {
             (call.name == "run_command")
                 .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
@@ -556,6 +577,19 @@ impl ToolPort for ProductionToolPort {
 
     fn requires_live_events(&self, name: &str) -> bool {
         self.client_tools.contains_key(name)
+    }
+
+    fn permits_speculation(&self, call: &ToolCall) -> bool {
+        call.name != "read_files"
+            || serde_json::from_str::<Value>(&call.arguments)
+                .is_ok_and(|args| args["bind_sources"] != true)
+    }
+
+    fn committed_result(&self, event: &Value, cancel: &CancelToken) {
+        #[cfg(unix)]
+        if let Some(scope) = &self.working_files {
+            scope.files.publish(event, cancel);
+        }
     }
 
     fn effect_class(&self, name: &str) -> EffectClass {
@@ -584,6 +618,58 @@ impl ToolPort for ProductionToolPort {
 }
 
 impl ProductionToolPort {
+    #[cfg(unix)]
+    pub(super) fn permits_working_facts(config: &Map<String, Value>) -> bool {
+        Self::permits_owner_conversation_tools(config)
+            && !config.get("plan_mode").or_else(|| config.get("planMode"))
+                .is_some_and(|value| value == true)
+    }
+
+    #[cfg(unix)]
+    pub(super) fn with_working_file_sources(
+        mut self,
+        tenant: Option<String>,
+        turn: &str,
+        attempt: &str,
+        claim: super::storage_v2::WorkerClaim,
+    ) -> Self {
+        self.working_files = Some(working_fact_files::TaskSources::new(
+            tenant, turn.to_owned(), attempt.to_owned(), claim,
+        ));
+        self
+    }
+
+    #[cfg(unix)]
+    fn run_bound_file_read(
+        &self,
+        round: u32,
+        call: &ToolCall,
+        args: &Value,
+        cancel: &CancelToken,
+    ) -> ToolRun {
+        let (Some(scope), Some(client)) = (&self.working_files, &self.storage_client) else {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "The current task has no live working-file source scope".into(),
+            };
+        };
+        if !scope.is_live(client, &self.task_id, cancel) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "The issuing task is no longer authorized to capture working files".into(),
+            };
+        }
+        scope.files.capture(
+            &self.workspace,
+            self.owner_user_id,
+            scope.tenant.as_deref(),
+            &self.conversation_id,
+            &self.task_id,
+            round,
+            call,
+            args,
+            cancel,
+        )
+    }
+
     /// Emit one non-blocking DAG step pulse for an `L2` worker. The sink owns
     /// all I/O; the harness never waits and a missing sink is a no-op.
     fn pulse_tool_completion(&self, call: &ToolCall, run: &ToolRun) {
@@ -655,7 +741,13 @@ impl ProductionToolPort {
 
         match route {
             ToolRoute::Native => match call.name.as_str() {
+                "paper_build" => self.run_paper_build(call, &args, cancel),
                 "read_file" | "read_files" => {
+                    if args["bind_sources"] == true {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "A working-file witness requires a committed read_files call".into(),
+                        };
+                    }
                     let (output, is_error) =
                         fs_ops::tool_read_file_with(&self.workspace, &args, |uri, max_bytes| {
                             self.read_workspace_file(uri, max_bytes, cancel)
@@ -735,12 +827,7 @@ impl ProductionToolPort {
                 "run_command" if args.get("workspace").is_some() || args.get("runtimes").is_some() || args["cwd"].as_str().is_some_and(|path| {
                     path.starts_with(tofu_resource_fabric::workspace::WORKSPACE_URI_PREFIX)
                 }) => {
-                    if args["background"] == true {
-                        return ToolRun::RefusedBeforeEntry {
-                            reason: "Background execution is unavailable for registered workspace commands.".into(),
-                        };
-                    }
-                    self.run_registered_workspace_command(&args, cancel)
+                    self.run_registered_workspace_command(&call.id, &args, cancel)
                 }
                 "run_command" => {
                     let background = if args["background"] == true {
@@ -756,7 +843,7 @@ impl ProductionToolPort {
                         Err(reason) => return ToolRun::RefusedBeforeEntry { reason },
                     };
                     command::tool_run_command_with_background(
-                        &self.workspace,
+                        command::CommandDirectory::Project(&self.workspace),
                         self.owner_user_id,
                         &self.task_id,
                         &call.id,
@@ -770,6 +857,7 @@ impl ProductionToolPort {
                         background,
                     )
                 }
+                "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {
                     let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
@@ -834,6 +922,17 @@ impl ProductionToolPort {
                 "search_memories" | "recall_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_search_memories(ctx, &args, cancel)
                 }),
+                #[cfg(unix)]
+                "read_working_facts" | "record_working_fact" => {
+                    let Some(scope) = &self.working_files else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Working facts require a live owned conversation attempt".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| {
+                        working_facts::execute(ctx, scope, &call.name, &args, cancel)
+                    })
+                }
                 "create_memory" | "save_memory" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_create_memory(ctx, &args, cancel)
                 }),
@@ -879,9 +978,12 @@ impl ProductionToolPort {
                     };
                     self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, &args, cancel))
                 }
-                "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_spawn_agents(ctx, &args, cancel)
-                }),
+                "spawn_agents" | "spawn_subagent" => match &self.native_swarm {
+                    Some(launch) => launch.spawn(call, &args, cancel),
+                    None => ToolRun::RefusedBeforeEntry {
+                        reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
+                    },
+                },
                 "get_agent_result" | "list_agents" | "subagent_status" => self
                     .run_storage_tool(call, |ctx| {
                         storage_tools::tool_get_agent_result(ctx, &args, cancel)
@@ -1422,6 +1524,91 @@ mod tests {
         }
         assert!(!root.join("wrong-node").exists());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn home_workspace_command_pins_the_directory_and_lease_until_cancelled() {
+        use std::io::Read;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        use tofu_resource_fabric::{
+            migration::open_workspace_directory,
+            network::relay_socket::{socket_address, HomeWorkspaceCommand, WORKSPACE_EXEC_FRAME},
+            workspace_execution::WorkspaceExecRequest,
+        };
+
+        let home = temp_workspace("home-workspace-command");
+        let root = home.join("approved");
+        let held = home.join("opened");
+        let outside = home.join("outside");
+        let default = home.join("default");
+        for directory in [&root, &outside, &default] {
+            fs::create_dir(directory).unwrap();
+        }
+        let lock_path = home.join("binding.lock");
+        fs::File::create(&lock_path).unwrap();
+        let relay = UnixListener::bind_addr(&socket_address(&home).unwrap()).unwrap();
+        let mut port = ProductionToolPort::new(default.clone(), 7, "turn", None, None);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: home.clone(), owner: 7 });
+        let cancel = CancelToken::new();
+        let peer_root = root.clone();
+        let peer_held = held.clone();
+        let peer_lock = lock_path.clone();
+        let peer_outside = outside.clone();
+        let peer = thread::spawn(move || {
+            for (runtime, move_directory) in [("absent-fixture-toolchain", false), ("git", true)] {
+                let (stream, _) = relay.accept().unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut stream_ref = &stream;
+                let mut prefix = [0; 10];
+                stream_ref.read_exact(&mut prefix).unwrap();
+                assert_eq!(u64::from_be_bytes(prefix[..8].try_into().unwrap()), 7);
+                let mut frame = vec![0; usize::from(u16::from_be_bytes(prefix[8..].try_into().unwrap()))];
+                stream_ref.read_exact(&mut frame).unwrap();
+                assert_eq!(frame[0], WORKSPACE_EXEC_FRAME);
+                let request: WorkspaceExecRequest = serde_json::from_slice(&frame[1..]).unwrap();
+                assert!(request.home_only);
+                assert!(request.runtimes.contains(runtime));
+                assert_eq!(request.selection.unwrap().workspace, "Home project");
+                let directory = open_workspace_directory(&peer_root, "").unwrap();
+                let lease = fs::File::options().read(true).write(true).open(&peer_lock).unwrap();
+                lease.try_lock_shared().unwrap();
+                if move_directory {
+                    fs::rename(&peer_root, &peer_held).unwrap();
+                    symlink(&peer_outside, &peer_root).unwrap();
+                }
+                HomeWorkspaceCommand::new(directory, lease.into()).send(stream).unwrap();
+            }
+        });
+
+        let call = |runtime: &str, command: &str| ToolCall {
+            id: "home-workspace".into(), name: "run_command".into(),
+            arguments: json!({"workspace":"Home project","runtimes":[runtime],"command":command,
+                "env":{"RESOURCE_TEST_VALUE":"bound"},"timeout_seconds":15}).to_string(),
+        };
+        let result = port.run(&call("absent-fixture-toolchain", "touch should-not-run"), &cancel);
+        assert!(matches!(result, ToolRun::RefusedBeforeEntry { reason } if reason.contains("absent-fixture-toolchain")));
+        assert!(!root.join("should-not-run").exists());
+        let runner_cancel = cancel.clone();
+        let runner = thread::spawn(move || port.run(&call("git",
+            "printf '%s' \"$RESOURCE_TEST_VALUE\" > value; ls -l /proc/$$/fd > descriptors; touch ready; while test ! -e release; do sleep 0.02; done; touch expected-stop",
+        ), &runner_cancel));
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !held.join("ready").exists() && !runner.is_finished() && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(fs::read(held.join("value")).unwrap(), b"bound");
+        assert!(fs::read_to_string(held.join("descriptors")).unwrap().contains("binding.lock"));
+        assert!(!outside.join("value").exists());
+        assert!(!default.join("value").exists());
+        let lock = fs::File::options().read(true).write(true).open(lock_path).unwrap();
+        assert!(lock.try_lock().is_err(), "The running command lost its migration lease.");
+        cancel.cancel("user_stop");
+        assert!(matches!(runner.join().unwrap(), ToolRun::Cancelled { entered: true }));
+        lock.try_lock().unwrap();
+        assert!(!held.join("expected-stop").exists());
+        peer.join().unwrap();
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(target_os = "linux")]

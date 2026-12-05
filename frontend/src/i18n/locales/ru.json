@@ -7150,6 +7150,7 @@
   "devicesPage.change.workspaceTarget": "Целевой ресурс",
   "devicesPage.change.workspaceBytes": "Объём проверенных данных",
   "devicesPage.change.workspaceMoveId": "Подтверждение переноса",
+  "devicesPage.change.workspaceMoveRegisterDestination": "При переключении привязки целевой каталог будет зарегистрирован с правами чтения и записи.",
   "devicesPage.change.workspaceMoveReview": "Привязка изменится после проверки копии. Исходные файлы сохранятся.",
   "devicesPage.change.workspaceRollbackReview": "Исходная привязка восстановится, если обе копии соответствуют подтверждению переноса.",
   "devicesPage.change.shareHttpService": "Открыть доступ к службе HTTP",

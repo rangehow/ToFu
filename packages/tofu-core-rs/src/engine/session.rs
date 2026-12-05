@@ -472,7 +472,18 @@ impl Loop<'_> {
 
     fn inject_round_steers(&mut self) -> Result<bool, StoreError> {
         let records = self.retry_transient(|store| store.take_steers())?;
-        let items = take_steers(&records, Vec::new(), &self.ledger);
+        let mut items = Vec::new();
+        for mut item in take_steers(&records, Vec::new(), &self.ledger) {
+            if let Some(witness) = &item.report_witness {
+                let Some(text) = self.retry_transient(|store| {
+                    store.read_router_report_steer(witness, &item.injection_id, &item.value)
+                })? else {
+                    continue;
+                };
+                item.value = text;
+            }
+            items.push(item);
+        }
         let steered = !items.is_empty();
         inject_steers(&mut self.trace.messages, items, &mut self.ledger);
         Ok(steered)

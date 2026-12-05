@@ -7,6 +7,8 @@ use serde_json::{json, Map, Value};
 
 const COMMITTED_STEER_RECORDS: &str = "_userSteerInjects";
 pub const BLOCK_PREFIX: &str = "injection:user-steer:";
+/// Older executors only consume `BLOCK_PREFIX` and must skip unhydrated reports.
+pub const REPORT_BLOCK_PREFIX: &str = "injection:router-report:";
 /// Stored steer records carry at most this much preview text.
 pub const PREVIEW_CHARS: usize = 1200;
 
@@ -29,6 +31,7 @@ impl Delivery {
                 block
                     .strip_prefix(BLOCK_PREFIX)
                     .is_some_and(|id| !id.is_empty() && id.chars().count() <= 256)
+                    || is_report_block(block)
             })
             || event["type"] != "round_end"
             || event["roundNum"] != delivery.round
@@ -45,7 +48,12 @@ impl Delivery {
 
 pub fn committed_record(record: &Value) -> Option<&str> {
     let block = record.get("blockId")?.as_str()?;
-    block.starts_with(BLOCK_PREFIX).then_some(block)
+    (block.starts_with(BLOCK_PREFIX) || is_report_block(block)).then_some(block)
+}
+
+fn is_report_block(block: &str) -> bool {
+    block.strip_prefix(REPORT_BLOCK_PREFIX)
+        .is_some_and(crate::router_report_notice::is_relay_task_id)
 }
 
 pub fn confirm_records(
@@ -148,5 +156,20 @@ mod tests {
         let mut replay = Map::new();
         confirm_records(&candidate, &mut replay, &exact).unwrap();
         assert_eq!(candidate, replay);
+    }
+
+    #[test]
+    fn long_report_blocks_are_distinct_from_the_legacy_user_steer_lane() {
+        let block = format!("{REPORT_BLOCK_PREFIX}router-relay:{}", "a".repeat(64));
+        assert!(!block.starts_with(BLOCK_PREFIX));
+        let previous = json!({"_userSteerInjects":[{"blockId":block,"deliveryState":"pending"}]});
+        let receipt = json!({"round":1,"blocks":[block]});
+        let event = json!({"type":"round_end","roundNum":1,"reason":"complete"});
+        let delivery = Delivery::from_event(Some(&receipt), &event).unwrap().unwrap();
+        let mut candidate = Map::new();
+        confirm_records(previous.as_object().unwrap(), &mut candidate, &delivery).unwrap();
+        assert_eq!(candidate[COMMITTED_STEER_RECORDS][0]["deliveryState"], "delivered");
+        let malformed = json!({"round":1,"blocks":[format!("{REPORT_BLOCK_PREFIX}router-relay:fake")]});
+        assert!(Delivery::from_event(Some(&malformed), &event).is_err());
     }
 }

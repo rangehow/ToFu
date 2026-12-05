@@ -8227,7 +8227,23 @@ would show two kinds of team for one job); keeping the Chat exploration tools
 as the lead's long-horizon path (unused, and a lead's sustained work is a
 delegation with commitments and wakes, not a separate programme store).
 
-## Native dispatch for an existing tool-free consultation
+## Native authorization and dispatch for a tool-free consultation
+
+The public assignment and batch creation routes resolve the supplied
+`Idempotency-Key` to the same scoped identities used by the history lookup.
+They verify the owned source Turn, participants and current binding before a
+single transaction saves the immutable grant, admission-order index and
+project head. The same transaction witnesses the source Turn revision. Batch
+authorization commits every child and its manifest together. An exact retry
+reuses the original grant, while changing the request under the same
+command identity conflicts. Turn birth and worker admission reuse the normal
+dispatch path after the grant commit. A transport interruption after
+authorization is recoverable through the passive command receipt.
+
+New grants use the native consultation profile and finite one-request
+allowance. This path can extend a ready segmented project and initialize
+history for a project without a legacy dispatch snapshot. Projects still
+owned by a legacy snapshot require cutover before receiving a new grant.
 
 The Rust server accepts `POST /api/v4/project/coordination/assignments/dispatch`
 and `POST /api/v4/project/coordination/batches/dispatch` for existing grants on

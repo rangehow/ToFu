@@ -48,6 +48,11 @@ or seed flows through the inline child. The journal retains the canonical
 parent definition, including the original subflow. Stored subflow references,
 isolated execution, and effectful nodes require the resident graph executor.
 
+For an admitted role graph, the durable start route returns `503`
+(`execution_host_unavailable`) if it cannot verify the configured resident
+executor or its storage capability. This happens before creating a run or a
+worker job. A confirmed unsupported executor or storage capability returns `501`.
+
 `POST /api/v4/orchestrations/tasks` runs this subset and returns the existing
 durable-start identity. The owner-scoped `orchestration.run.create` command
 commits the terminal header, execution journal and replay events together in

@@ -1033,7 +1033,9 @@ generated content in the merge tree.
 Use `tofu-project-cli prepare-landing <branch> --into <checkout> --resolution-dir <new-directory>`
 when a committed merge is clean and its paths overlap concurrent local text
 edits. The command writes a private bundle with the base, checkout and landed
-bytes for each overlapping file. Review the three versions in isolation and
+bytes for each overlapping file. For a regular text file added on both sides
+with the same executable mode, the base file is empty and the checkout file
+holds the original untracked bytes. Review the three versions in isolation and
 put the merged working contents under `resolved/`, using the original relative
 paths. The bundle also includes automatically carried local edits on affected
 text files, with their computed results already under `resolved/` for review.

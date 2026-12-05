@@ -1,6 +1,6 @@
 //! Dispatch an owner-scoped proposal grounded in one completed Research run.
 
-use super::{valid_task_id, RUNS_NAMESPACE};
+use super::{direction_draft_source, valid_task_id, RUNS_NAMESPACE};
 use crate::auth::AuthContext;
 use crate::routes::{
     execution::{
@@ -53,8 +53,34 @@ pub(super) async fn draft(
     } else {
         "en"
     };
-    let source_task_id = match parsed.get("source_task_id") {
-        Some(Value::String(task)) if valid_task_id(task) => task,
+    let (row, direction) = match parsed.get("source_task_id") {
+        Some(Value::String(task)) if valid_task_id(task) => {
+            let lookup = json!({"namespace":RUNS_NAMESPACE,"key":format!("{owner}:{task}")});
+            let row = match routes
+                .query("record.get", lookup.as_object().unwrap().clone())
+                .await
+            {
+                Ok(row) if row.is_null() => {
+                    return v4_not_found(
+                        method,
+                        "Saved Research source not found",
+                        path,
+                        request_id,
+                    )
+                }
+                Ok(row) => row,
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            };
+            if row["value"]["task_id"].as_str() != Some(task) {
+                return v4_bad_request(
+                    method,
+                    "Stored Research source identity changed",
+                    path,
+                    request_id,
+                );
+            }
+            (row, direction.to_owned())
+        }
         Some(_) => {
             return v4_bad_request(
                 method,
@@ -64,44 +90,34 @@ pub(super) async fn draft(
             )
         }
         None => {
-            return v4_problem_with_code(
-                method,
-                StatusCode::NOT_IMPLEMENTED,
-                "research_draft_source_required",
-                "An exact saved Research source is required for native protocol drafting",
-                path,
-                request_id,
-            )
+            use direction_draft_source::Error;
+            match direction_draft_source::resolve(routes, owner, direction, lang).await {
+                Ok(row) => {
+                    let direction = row["value"]["direction"].as_str().unwrap_or_default().to_owned();
+                    (row, direction)
+                }
+                Err(Error::Missing) => return v4_bad_request(method, "No persisted Research artifacts for this direction", path, request_id),
+                Err(Error::Unconfirmed) => return v4_problem_with_code(method, StatusCode::CONFLICT, "research_draft_provenance_unconfirmed",
+                    "The directional publication does not identify one exact completed Research source", path, request_id),
+                Err(Error::Integrity) => return crate::routes::v4_internal_error(method, "internal_error", path, request_id),
+                Err(Error::Storage(error)) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
         }
     };
-    let lookup = json!({"namespace":RUNS_NAMESPACE,"key":format!("{owner}:{source_task_id}")});
-    let row = match routes
-        .query("record.get", lookup.as_object().unwrap().clone())
-        .await
-    {
-        Ok(row) if row.is_null() => {
-            return v4_not_found(method, "Saved Research source not found", path, request_id)
-        }
-        Ok(row) => row,
-        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
-    };
-    let source = match ProtocolSource::from_record(
-        &row["value"],
-        direction,
-        lang,
-        idea_id,
-        source_task_id,
-    ) {
-        Ok(source) => source,
-        Err(_) => {
-            return v4_bad_request(
-                method,
-                "Selected idea is unavailable in the requested completed Research source",
-                path,
-                request_id,
-            )
-        }
-    };
+    let source_task_id = row["value"]["task_id"].as_str().unwrap_or_default();
+    let source =
+        match ProtocolSource::from_record(&row["value"], &direction, lang, idea_id, source_task_id)
+        {
+            Ok(source) => source,
+            Err(_) => {
+                return v4_bad_request(
+                    method,
+                    "Selected idea is unavailable in the requested completed Research source",
+                    path,
+                    request_id,
+                )
+            }
+        };
     let Some(source_version) = row["version"].as_u64().filter(|version| *version > 0) else {
         return v4_problem_with_code(
             method,
@@ -150,7 +166,7 @@ pub(super) async fn draft(
         tenant,
         wallet: billing.as_ref().map(|account| account.wallet.clone()),
         retry_digest: retry_key.map(|key| sha256_hex(key.as_bytes())),
-        source_task_id: source_task_id.clone(),
+        source_task_id: source_task_id.to_owned(),
         source_version,
         idea_id: idea_id.to_owned(),
         model,

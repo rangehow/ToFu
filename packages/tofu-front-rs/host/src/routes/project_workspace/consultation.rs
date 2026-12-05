@@ -3,6 +3,7 @@
 mod admission;
 mod history;
 mod migration;
+pub(super) mod publication;
 pub(super) mod responsibility;
 pub(super) mod scope_change;
 pub(super) use admission::authorize;
@@ -520,7 +521,8 @@ impl Dispatch<'_> {
         let Some((attempt, turn)) = self.execution(row, false).await? else {
             return Ok(assignment_view(row, &Value::Null));
         };
-        Ok(assignment_view(row, &execution_view(&attempt, &turn)))
+        let execution = execution_view(&attempt, &turn);
+        publication::view(self, row, &attempt, &execution).await
     }
 
     async fn review(&self, id: &str, input: &Map<String, Value>) -> Result<Value, Error> {
@@ -543,7 +545,9 @@ impl Dispatch<'_> {
         let Some((attempt, turn)) = self.execution(row, true).await? else {
             return Err(Error::Refused(RetryRefusal::InvalidRecord));
         };
-        if !supported(row, true, true) || !attempt["config"]["_projectConsultationV1"].is_string() {
+        let files = row["request"]["profile"]["mode"] == "files"
+            && publication::attempt_is_scoped(self, row, &attempt);
+        if !files && (!supported(row, true, true) || !attempt["config"]["_projectConsultationV1"].is_string()) {
             return Err(Error::Unsupported);
         }
         let execution = execution_view(&attempt, &turn);
@@ -563,7 +567,7 @@ impl Dispatch<'_> {
             });
             self.commit_assignment(document, &updated, &[witness]).await?;
         }
-        Ok(assignment_view(&updated, &execution))
+        publication::view(self, &updated, &attempt, &execution).await
     }
 
     async fn commit_assignment(&self, mut document: DispatchDocument, updated: &Value, witnesses: &[Value]) -> Result<(), Error> {

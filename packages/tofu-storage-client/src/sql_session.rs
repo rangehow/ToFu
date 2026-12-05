@@ -89,6 +89,7 @@ impl SessionConnector for SqlConnector {
             reusable: false,
             worker_owner_scope: false,
             project_integration: false,
+            assignment_publication: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -151,6 +152,7 @@ impl SessionConnector for SqlConnector {
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
         session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
+        session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -221,6 +223,7 @@ struct SqlSession {
     reusable: bool,
     worker_owner_scope: bool,
     project_integration: bool,
+    assignment_publication: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -1204,11 +1207,18 @@ impl SessionTransport for SqlSession {
             }
             _ => false,
         } && self.project_integration && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner);
+        let assignment_publication = self.assignment_publication
+            && payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+            && match operation {
+                "integration.workspace.submit" => payload.get("assignment_publication").is_some_and(Value::is_object),
+                "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
+                _ => false,
+            };
         let kind = if automation_kind.is_some() {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || account_patch.is_some() {
+        } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")

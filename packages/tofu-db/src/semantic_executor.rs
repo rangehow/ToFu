@@ -10441,6 +10441,7 @@ fn compile_worker_job(
             if crate::generated_tofudb_ir::AUTOMATION_RESERVED_WORKER_TASK_KINDS
                 .contains(&task_kind.as_str())
                 || task_kind == tofu_contracts::integration_execution::JOB_KIND
+                || task_kind == tofu_contracts::assignment_publication::JOB_KIND
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }

@@ -94,6 +94,7 @@ const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
 mod automation;
+mod assignment_delivery;
 mod integration;
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
@@ -2290,6 +2291,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         integration::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::assignment_publication::JOB_KIND {
+        assignment_delivery::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
@@ -3530,6 +3535,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedProjectIntegration"] == 1 {
         kinds.push(tofu_contracts::integration_execution::JOB_KIND);
+    }
+    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedAssignmentPublication"] == 1 {
+        kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {

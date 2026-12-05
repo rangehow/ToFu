@@ -751,7 +751,7 @@ fn version_json_reports_root_version_and_inventory() {
     assert_eq!(payload["binary"], json!("tofu"));
     assert_eq!(payload["crate"], json!("tofu-cli"));
     assert_eq!(payload["version"], json!(expected_version));
-    assert_eq!(payload["supervisorProtocolVersion"], json!(1));
+    assert_eq!(payload["supervisorProtocolVersion"], json!(tofu_manager::fingerprint::SUPERVISOR_PROTOCOL_VERSION));
     assert!(payload["binariesTotal"].as_u64().unwrap() >= 10);
     assert!(payload["binariesFound"].as_u64().unwrap() >= 1);
 }
@@ -1024,25 +1024,28 @@ fn ctl_ensure_checks_allowlist_and_reloads_stale_manager() {
     let reloaded_srv = reloaded.clone();
     let proj_srv = project_str.clone();
     let fp_srv = expected_fp.clone();
+    let version_one_fingerprint = "1".repeat(64);
     let stale_mgr =
         MockHttpServer::start(move |req| match (req.method.as_str(), req.path.as_str()) {
             ("GET", "/health") => {
-                let fp = if reloaded_srv.load(Ordering::SeqCst) {
-                    fp_srv.as_str()
-                } else {
-                    "stale0000000"
-                };
+                let installed = reloaded_srv.load(Ordering::SeqCst);
+                let fp = if installed { fp_srv.as_str() } else { &version_one_fingerprint };
                 (
                     200,
                     json!({
                         "ok": true,
                         "projects": [proj_srv],
                         "managerPid": 321,
+                        "implementation": "rust",
+                        "protocolVersion": if installed { 2 } else { 1 },
                         "sourceFingerprint": fp,
                     }),
                 )
             }
             ("POST", "/reload") => {
+                if req.body["expectedFingerprint"] != version_one_fingerprint {
+                    return (409, json!({"ok":false,"error":"The old manager requires its own disk fingerprint"}));
+                }
                 reloaded_srv.store(true, Ordering::SeqCst);
                 (202, json!({"ok": true, "reloading": true}))
             }

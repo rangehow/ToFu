@@ -146,6 +146,12 @@ binary; `tofu-front-host` moved to `tofu front-host` for the optional
 front-door-only topology. The Python entrypoints, backend source and test
 oracles were removed on 2026-12-04. The Docker image and supervisord program
 exec the compiled binary directly.
+The manager embeds the fingerprint of its native compilation inputs and reports
+it alongside the running executable digest. Reload compares the requested
+checkout generation with the installed candidate and pins its open executable
+before stopping the accept
+loop. The CLI can request a protocol-v1 manager to switch binaries and waits
+for the new manager to report the native source identity.
 
 **Bootstrap recovery.** The foreground launcher validates the configured
 endpoint and supervises the native binary. When the native child fails it exposes a

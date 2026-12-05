@@ -34,7 +34,7 @@ process boundaries are in `docs/ARCHITECTURE.md`.
   `resource_policy.rs` never reads CPU count; only evict-only `retention`
   defaults in `personal` mode consult memory and disk observations.
 - Worker leases (`runtime.rs`, `bytecode_cache.rs`) and checkout ownership
-  (`ownership.rs`, watching the `supervisor.py` sentinel) follow the exact
+  (`ownership.rs`, watching the native manager manifest) follow the exact
   lease and ownership contracts; kernel faults (`EDQUOT`, `TCP_NODELAY`) are
   verified with `parity_shim.c` (`LD_PRELOAD`).
 - Verify with `cargo fmt -p tofu-manager --check`,

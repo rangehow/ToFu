@@ -4,16 +4,21 @@ use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tofu_core_utils::json_store::replace_json_atomically;
 use tofu_process_identity::checkpoint_writer;
 use tofu_storage_client::{StorageBackend, StorageV2Client};
-use tofu_tasks_core::runtime_and_workspace::{is_background_command_id, shlex_quote, wrap_for_record};
+use tofu_tasks_core::runtime_and_workspace::{
+    is_background_command_id, shlex_quote, wrap_for_record,
+};
 
 const FORMAT: &str = "tofu.native-background/v1";
 const RECORD: &str = "record.json";
@@ -23,7 +28,10 @@ fn records_root(data_root: &Path) -> PathBuf {
 }
 
 fn private_directory(path: &Path, recursive: bool) -> io::Result<()> {
-    DirBuilder::new().mode(0o700).recursive(recursive).create(path)
+    DirBuilder::new()
+        .mode(0o700)
+        .recursive(recursive)
+        .create(path)
 }
 
 fn backend_label(storage: &StorageV2Client) -> &'static str {
@@ -88,19 +96,27 @@ impl Record {
 
     pub(super) fn shell(&self) -> io::Result<String> {
         let path_text = |name| {
-            self.path.join(name).into_os_string().into_string()
+            self.path
+                .join(name)
+                .into_os_string()
+                .into_string()
                 .map_err(|_| io::Error::other("background command record path is not UTF-8"))
         };
         let temporary_exit = path_text(".exit_code")?;
         let exit = path_text("exit_code")?;
+        let execution = format!("exec /bin/sh -c {}", shlex_quote(&self.source.command));
         let wrapped = wrap_for_record(
-            &self.source.command, &path_text("stdout.log")?, &path_text("stderr.log")?, &temporary_exit,
+            &execution,
+            &path_text("stdout.log")?,
+            &path_text("stderr.log")?,
+            &temporary_exit,
         );
         // The parent writes the byte only after recording this exact child identity.
         // EOF before that bar prevents the user's command from entering at all.
         Ok(format!(
-            "IFS= read -r tofu_launch || exit 125\nexec </dev/null\n{wrapped} && /bin/mv {} {}",
-            shlex_quote(&temporary_exit), shlex_quote(&exit),
+            "IFS= read -r tofu_launch || exit 125\nunset tofu_launch\nexec </dev/null\n{wrapped} && /bin/mv {} {}",
+            shlex_quote(&temporary_exit),
+            shlex_quote(&exit),
         ))
     }
 
@@ -118,15 +134,31 @@ impl Record {
         self.armed = false;
     }
 
-    fn logged_exit(&self) -> Option<i32> {
-        let text = fs::read_to_string(self.path.join("exit_code")).ok()?;
+    pub(super) fn logged_exit(&self) -> Option<i32> {
+        let mut text = String::new();
+        File::open(self.path.join("exit_code"))
+            .ok()?
+            .take(4)
+            .read_to_string(&mut text)
+            .ok()?;
         text.parse::<u8>().map(i32::from).ok()
+    }
+
+    fn completion_timestamp(&self) -> u64 {
+        fs::metadata(self.path.join("exit_code"))
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|timestamp| timestamp.duration_since(UNIX_EPOCH).ok())
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok())
+            .unwrap_or_else(crate::engine::resident::now_unix_ms)
     }
 
     fn bounded_output(&self, file: &str) -> io::Result<String> {
         let mut bytes = Vec::new();
         let limit = super::command::MAX_CAPTURE_BYTES;
-        File::open(self.path.join(file))?.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+        File::open(self.path.join(file))?
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)?;
         let truncated = bytes.len() > limit;
         bytes.truncate(limit);
         let mut result = String::from_utf8_lossy(&bytes).into_owned();
@@ -137,12 +169,19 @@ impl Record {
     }
 
     pub(super) fn publish(
-        self, storage: &StorageV2Client, observed: Option<std::process::ExitStatus>, timed_out: bool,
+        self,
+        storage: &StorageV2Client,
+        observed: Option<std::process::ExitStatus>,
+        timed_out: bool,
     ) -> io::Result<()> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::ExitStatusExt;
-        let guard = OpenOptions::new().write(true).create(true)
-            .mode(0o600).custom_flags(libc::O_NOFOLLOW).open(self.path.join("publish.lock"))?;
+        let guard = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(self.path.join("publish.lock"))?;
         if unsafe { libc::flock(guard.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = io::Error::last_os_error();
             if error.kind() == io::ErrorKind::WouldBlock {
@@ -155,11 +194,11 @@ impl Record {
         // The wrapper returns the status of writing its sentinel. Only the
         // sentinel records the command's exit code. A locally reaped signal
         // is also evidence; an absent sentinel after restart is not.
-        let output = |file| {
-            match self.bounded_output(file) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound && code.is_none() => Ok(String::new()),
-                value => value,
+        let output = |file| match self.bounded_output(file) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound && code.is_none() => {
+                Ok(String::new())
             }
+            value => value,
         };
         let payload = match fs::read(self.path.join("completion.json")) {
             Ok(bytes) => serde_json::from_slice(&bytes)?,
@@ -181,14 +220,28 @@ impl Record {
                     pid: None,
                 };
                 let prepared = super::command_background::receipt_payload(
-                    storage.owner_id(), &self.source.conversation, &self.source.command_id,
-                    &self.source.command, &outcome, self.source.started_at_ms,
+                    storage.owner_id(),
+                    &self.source.conversation,
+                    &self.source.command_id,
+                    &self.source.command,
+                    &outcome,
+                    self.completion_timestamp(),
                 );
                 replace_json_atomically(&self.path.join("completion.json"), &prepared)?;
                 prepared
             }
             Err(error) => return Err(error),
         };
+        if payload["conv_id"] != self.source.conversation
+            || payload["user_id"] != self.source.owner_user_id
+            || payload["queue_id"] != format!("background:{}", self.source.command_id)
+            || payload["kind"] != "background_receipt"
+            || payload["message"]["_backgroundCommand"] != self.source.command_id
+        {
+            return Err(io::Error::other(
+                "background completion scope differs from source",
+            ));
+        }
         super::command_background::publish_receipt(storage, &payload)
             .map_err(|error| io::Error::other(error.code))?;
         fs::remove_dir_all(&self.path)
@@ -210,21 +263,32 @@ pub(in crate::engine) fn recover(
 ) -> JoinHandle<()> {
     let root = records_root(data_root);
     thread::spawn(move || {
-        let Ok(entries) = fs::read_dir(root) else { return };
+        let Ok(entries) = fs::read_dir(root) else {
+            return;
+        };
         let mut workers = Vec::new();
         for entry in entries.flatten() {
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else { continue };
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
             if !is_background_command_id(&Value::String(name.clone()))
                 || !entry.file_type().is_ok_and(|kind| kind.is_dir())
             {
                 continue;
             }
             let path = entry.path();
-            let Ok(bytes) = fs::read(path.join(RECORD)) else { continue };
-            let Ok(source) = serde_json::from_slice::<Source>(&bytes) else { continue };
-            if source.format != FORMAT || source.backend != backend_label(&storage)
-                || source.owner_user_id != storage.owner_id() || source.tenant_id != storage.tenant_id()
-                || source.command_id != name || source.conversation.is_empty()
+            let Ok(bytes) = fs::read(path.join(RECORD)) else {
+                continue;
+            };
+            let Ok(source) = serde_json::from_slice::<Source>(&bytes) else {
+                continue;
+            };
+            if source.format != FORMAT
+                || source.backend != backend_label(&storage)
+                || source.owner_user_id != storage.owner_id()
+                || source.tenant_id != storage.tenant_id()
+                || source.command_id != name
+                || source.conversation.is_empty()
                 || checkpoint_writer::quiescent(&source.launcher) != Ok(true)
             {
                 continue;
@@ -232,22 +296,38 @@ pub(in crate::engine) fn recover(
             let storage = Arc::clone(&storage);
             let shutdown = Arc::clone(&shutdown);
             workers.push(thread::spawn(move || {
-                let record = Record { path, source, armed: true };
+                let record = Record {
+                    path,
+                    source,
+                    armed: true,
+                };
                 while !shutdown.load(Ordering::SeqCst) {
-                    if record.logged_exit().is_some() || record.path.join("completion.json").is_file() {
+                    if record.logged_exit().is_some()
+                        || record.path.join("completion.json").is_file()
+                    {
                         if let Err(error) = record.publish(&storage, None, false) {
-                            eprintln!("background command {name} recovery publication failed ({error})");
+                            eprintln!(
+                                "background command {name} recovery publication failed ({error})"
+                            );
                         }
                         break;
                     }
-                    if checkpoint_writer::quiescent(&record.source.child) == Ok(true) {
-                        // Recheck the sentinel after proving the shell exited.
-                        if let Err(error) = record.publish(&storage, None, false) {
-                            eprintln!("background command {name} recovery publication failed ({error})");
+                    match checkpoint_writer::quiescent(&record.source.child) {
+                        Ok(false) => thread::sleep(Duration::from_millis(10)),
+                        Ok(true) => {
+                            // Recheck the sentinel after proving the shell exited.
+                            if let Err(error) = record.publish(&storage, None, false) {
+                                eprintln!(
+                                    "background command {name} recovery publication failed ({error})"
+                                );
+                            }
+                            break;
                         }
-                        break;
+                        Err(error) => {
+                            eprintln!("background command {name} process identity is unavailable ({error:?})");
+                            break;
+                        }
                     }
-                    thread::sleep(Duration::from_millis(10));
                 }
             }));
         }

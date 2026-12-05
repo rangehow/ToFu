@@ -2776,6 +2776,15 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
     if crash {
+        let record = data.join("background_commands").join(command_id).join("record.json");
+        let bytes = fs::read(record).unwrap();
+        let source: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(source["owner_user_id"], OWNER_ID);
+        assert_eq!(source["conversation"], conversation);
+        assert_eq!(source["launcher"]["pid"], child.child.id());
+        assert_eq!(source["child"]["pid"], launches[0]["pid"]);
+        assert!(source["child"]["start_ticks"].as_u64().is_some_and(|ticks| ticks > 0));
+        eprintln!("background launch record: {} bytes", bytes.len());
         child.child.kill().unwrap();
         assert_eq!(child.child.wait().unwrap().signal(), Some(libc::SIGKILL));
         assert!(!data.join("background-exit-reached").exists());
@@ -2808,6 +2817,14 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool) {
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
+    if crash {
+        let other = "conv-background-unrelated";
+        let create = json!({"user_id": OWNER_ID, "conv_id": other});
+        client.command("conversation.create", create.as_object(), Some("background-unrelated"), None).unwrap();
+        let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});
+        let unrelated = client.query("queue.list", scope.as_object(), None, None).unwrap();
+        assert_eq!(unrelated["items"], json!([]));
+    }
     if sqlite {
         let foreign = json!({"user_id":OWNER_ID + 1,"conv_id":conversation,"mode":"background_page"});
         assert_eq!(

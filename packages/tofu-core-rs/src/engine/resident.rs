@@ -431,7 +431,10 @@ impl BackgroundCommandHandle {
             drop(services);
             let stdout = stdout_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
             let stderr = stderr_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
-            *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = status.and_then(|s| s.code());
+            *code_slot.lock().unwrap_or_else(|e| e.into_inner()) = match completion.as_ref() {
+                Some(completion) => completion.exit_code(status),
+                None => status.and_then(|status| status.code()),
+            };
             run_flag.store(false, Ordering::SeqCst);
             if let Some(completion) = completion {
                 completion.publish(status, timed_out, stdout, stderr);

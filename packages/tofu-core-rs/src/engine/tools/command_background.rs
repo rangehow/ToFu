@@ -81,7 +81,11 @@ impl Delivery {
             storage: Arc::clone(storage),
             conversation: port.conversation_id.clone(),
             #[cfg(target_os = "linux")]
-            data_root: port.command_background_root.as_ref().expect("admitted root").clone(),
+            data_root: port
+                .command_background_root
+                .as_ref()
+                .expect("admitted root")
+                .clone(),
         })
     }
 
@@ -90,7 +94,11 @@ impl Delivery {
         #[cfg(target_os = "linux")]
         let (record, shell) = {
             let record = Record::create(
-                &self.data_root, &self.storage, &self.conversation, &command_id, command,
+                &self.data_root,
+                &self.storage,
+                &self.conversation,
+                &command_id,
+                command,
             )?;
             let shell = record.shell()?;
             (record, shell)
@@ -128,8 +136,9 @@ impl Prepared {
         #[cfg(target_os = "linux")]
         let record = {
             use std::io::Write;
-            let mut gate = child.stdin.take()
-                .ok_or_else(|| std::io::Error::other("background command launch gate is unavailable"))?;
+            let mut gate = child.stdin.take().ok_or_else(|| {
+                std::io::Error::other("background command launch gate is unavailable")
+            })?;
             let mut record = self.record;
             record.arm(child.id())?;
             if let Err(error) = gate.write_all(b"start\n") {
@@ -145,7 +154,9 @@ impl Prepared {
             command_id: self.command_id,
             #[cfg(not(target_os = "linux"))]
             command: spec.command.clone(),
-            deadline: spec.timeout.and_then(|timeout| Instant::now().checked_add(timeout)),
+            deadline: spec
+                .timeout
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
             #[cfg(target_os = "linux")]
             record,
         })
@@ -172,13 +183,14 @@ impl Prepared {
                     &spec.task_id,
                     &conversation,
                     || {
-                        let completion = match self.release(child.as_mut().expect("untracked child"), spec) {
-                            Ok(completion) => completion,
-                            Err(error) => {
-                                launch_error = Some(error);
-                                return None;
-                            }
-                        };
+                        let completion =
+                            match self.release(child.as_mut().expect("untracked child"), spec) {
+                                Ok(completion) => completion,
+                                Err(error) => {
+                                    launch_error = Some(error);
+                                    return None;
+                                }
+                            };
                         Some(BackgroundCommandHandle::spawn_tracker_with_completion(
                             spec.owner_user_id,
                             spec.task_id.clone(),
@@ -205,13 +217,17 @@ impl Prepared {
             cancelled: !accepted && launch_error.is_none(),
             backgrounded: accepted,
             background_command_id: accepted.then_some(command_id),
-            error_kind: (!accepted).then(|| if launch_error.is_some() {
-                "background_launch_failed".into()
-            } else {
-                "cancelled".into()
+            error_kind: (!accepted).then(|| {
+                if launch_error.is_some() {
+                    "background_launch_failed".into()
+                } else {
+                    "cancelled".into()
+                }
             }),
             stdout: String::new(),
-            stderr: launch_error.map(|error| format!("Error starting durable background command: {error}")).unwrap_or_default(),
+            stderr: launch_error
+                .map(|error| format!("Error starting durable background command: {error}"))
+                .unwrap_or_default(),
             pid: Some(pid),
         }
     }
@@ -228,6 +244,18 @@ pub(in crate::engine) struct Completion {
 }
 
 impl Completion {
+    pub(in crate::engine) fn exit_code(&self, status: Option<ExitStatus>) -> Option<i32> {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = status;
+            self.record.logged_exit()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            status.and_then(|status| status.code())
+        }
+    }
+
     pub(in crate::engine) fn wait_for_exit(&self, child: &mut Child) -> (Option<ExitStatus>, bool) {
         let Some(deadline) = self.deadline else {
             return (child.wait().ok(), false);
@@ -244,19 +272,36 @@ impl Completion {
 
     #[cfg(target_os = "linux")]
     pub(in crate::engine) fn publish(
-        self, status: Option<ExitStatus>, timed_out: bool, _stdout: String, _stderr: String,
+        self,
+        status: Option<ExitStatus>,
+        timed_out: bool,
+        _stdout: String,
+        _stderr: String,
     ) {
-        if let Err(error) = self.record.publish(&self.delivery.storage, status, timed_out) {
-            eprintln!("background command {} completion publication failed ({error})", self.command_id);
+        if let Err(error) = self
+            .record
+            .publish(&self.delivery.storage, status, timed_out)
+        {
+            eprintln!(
+                "background command {} completion publication failed ({error})",
+                self.command_id
+            );
         }
     }
 
     #[cfg(not(target_os = "linux"))]
     pub(in crate::engine) fn publish(
-        self, status: Option<ExitStatus>, timed_out: bool, stdout: String, stderr: String,
+        self,
+        status: Option<ExitStatus>,
+        timed_out: bool,
+        stdout: String,
+        stderr: String,
     ) {
         let Some(status) = status else {
-            eprintln!("background command {} could not establish a subprocess exit", self.command_id);
+            eprintln!(
+                "background command {} could not establish a subprocess exit",
+                self.command_id
+            );
             return;
         };
         #[cfg(unix)]
@@ -279,11 +324,18 @@ impl Completion {
             pid: None,
         };
         let payload = receipt_payload(
-            self.delivery.storage.owner_id(), &self.delivery.conversation, &self.command_id,
-            &self.command, &outcome, crate::engine::resident::now_unix_ms(),
+            self.delivery.storage.owner_id(),
+            &self.delivery.conversation,
+            &self.command_id,
+            &self.command,
+            &outcome,
+            crate::engine::resident::now_unix_ms(),
         );
         if let Err(error) = publish_receipt(&self.delivery.storage, &payload) {
-            eprintln!("background command {} completion publication failed ({})", self.command_id, error.code);
+            eprintln!(
+                "background command {} completion publication failed ({})",
+                self.command_id, error.code
+            );
         }
     }
 }
@@ -301,7 +353,8 @@ pub(super) fn receipt_payload(
         status_fields["exitCode"] = json!(code);
     }
     let result = outcome.format_tool_output(command);
-    let envelope = build_background_completion_envelope(command_id, command, &result, &status_fields);
+    let envelope =
+        build_background_completion_envelope(command_id, command, &result, &status_fields);
     json!({
         "conv_id": conversation,
         "user_id": owner_user_id,
@@ -320,9 +373,15 @@ pub(super) fn receipt_payload(
 }
 
 pub(super) fn publish_receipt(
-    storage: &StorageV2Client, payload: &Value,
+    storage: &StorageV2Client,
+    payload: &Value,
 ) -> tofu_storage_client::StorageResult<Value> {
-    storage.command("queue.enqueue", payload.as_object(), payload["queue_id"].as_str(), None)
+    storage.command(
+        "queue.enqueue",
+        payload.as_object(),
+        payload["queue_id"].as_str(),
+        None,
+    )
 }
 
 fn terminate(child: &mut Child) -> std::io::Result<ExitStatus> {

@@ -192,6 +192,17 @@ pub(super) fn compile(
                     slot: 0,
                 });
             }
+            "project.dispatch.commit" if payload.contains_key(tofu_contracts::project_model_settlement::FIELD) => {
+                let value = &payload[tofu_contracts::project_model_settlement::FIELD];
+                let settlement: tofu_contracts::project_model_settlement::ModelSettlement = serde_json::from_value(value.clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+                if payload.len() != 3 || !settlement.valid() {
+                    return Err(SemanticExecutionError::InvalidPayload);
+                }
+                steps.push(TransactionIrStep::ProjectModelSettlement {
+                    project: project.to_owned(), settlement, committed_at_ms: now, slot: 0,
+                });
+            }
             "project.dispatch.commit" => {
                 let changes = payload
                     .get("changes")

@@ -281,7 +281,7 @@ const PAPER_RECOMMEND_LIVENESS_WINDOW_MS: u64 = 600_000;
 /// Native Rust HTTP domain router attached to [`FrontHost`](crate::FrontHost).
 pub struct NativeRoutes {
     store: RouteStore,
-    restart_supervisor_port: Option<u16>,
+    restart_supervisor_port: OnceLock<u16>,
     auth_mode_provider: Arc<dyn Fn() -> AuthModeState + Send + Sync>,
     server_build: String,
     data_dir_override: Option<PathBuf>,
@@ -392,7 +392,7 @@ impl NativeRoutes {
         };
         Arc::new(Self {
             store: RouteStore(store),
-            restart_supervisor_port: None,
+            restart_supervisor_port: OnceLock::new(),
             auth_mode_provider: Arc::new(AuthMode::current_state),
             server_build,
             data_dir_override: None,
@@ -437,11 +437,16 @@ impl NativeRoutes {
     }
 
     /// Connect browser restarts to the managed worker's loopback supervisor.
-    pub fn with_restart_supervisor(mut self: Arc<Self>, port: u16) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("supervisor attaches before NativeRoutes is shared")
-            .restart_supervisor_port = Some(port);
+    /// Attaching is idempotent and order-independent: the composition may
+    /// already have shared the router (for example with the project-dispatch
+    /// closure) before the supervisor port is known.
+    pub fn with_restart_supervisor(self: Arc<Self>, port: u16) -> Arc<Self> {
+        let _ = self.restart_supervisor_port.set(port);
         self
+    }
+
+    pub fn restart_supervisor_port(&self) -> Option<u16> {
+        self.restart_supervisor_port.get().copied()
     }
 
     /// Attach the native `/api/push` hub so native write mutations broadcast

@@ -182,6 +182,13 @@ receipt-page heads before returning them. A live receipt-progress pointer
 resolves through the same run scope. The read verifies its checkpoint digest,
 its published receipt boundary, and both source and job index roots.
 
+The Rust owner draft save accepts stage, hypothesis, protocol and manuscript
+text through the same workspace revision CAS. It retains omitted draft fields
+and recomputes normalization and readiness. Stale requests return
+`research_workspace_stale` and leave the committed revision untouched. Source
+changes, selection, existing observations or bindings, and artifacts remain
+owned by their evidence and publication workflows.
+
 Alternatives: raising the document ceiling was rejected because it couples
 history to model context and resident memory; scanning all history on each save
 was rejected because cost grows with lifetime. Selecting only the working window

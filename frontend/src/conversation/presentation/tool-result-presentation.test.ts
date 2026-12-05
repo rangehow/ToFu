@@ -128,8 +128,11 @@ it('shows each distinct workspace and service review from one preflight', () => 
     review_request: { operation: 'share_public_page', endpoint: target, follow_delegated_providers: true } });
   const first = pageReview('https://example.com/first');
   const second = pageReview('https://example.com/second');
+  const serviceRequest = { operation: 'share_named_service', service_id: 'tofu://service/reports', paired_nodes: true };
+  const named = { state: 'approval_required', reason: 'share_missing', consumer: 'gpu-01',
+    target: serviceRequest.service_id, review_request: serviceRequest };
   const execution = { state: 'approval_required', code: 'workspace_execution_approval_required',
-    review_request: workspaceRequest, service_reviews: [first, second, first] };
+    review_request: workspaceRequest, service_reviews: [first, second, first, named] };
   const result = { evidence: 'authorized_resource_placement', execution, network: second };
   const placement = { toolName: 'resource_query', status: 'done', roundNum: 1, _deferToolResultBody: true,
     toolContent: JSON.stringify(result) };
@@ -137,12 +140,13 @@ it('shows each distinct workspace and service review from one preflight', () => 
   inspect(presentation.renderGenericResultHtml(placement, {}, header), document => {
     expect(document.querySelector('details')?.open).toBe(false);
     const buttons = [...document.querySelectorAll(selector)];
-    expect(buttons).toHaveLength(3);
+    expect(buttons).toHaveLength(4);
     expect(buttons.map(button => JSON.parse(button.getAttribute('data-tool-resource-review') || 'null')))
-      .toEqual([workspaceRequest, second.review_request, first.review_request]);
+      .toEqual([workspaceRequest, second.review_request, first.review_request, serviceRequest]);
     expect(document.querySelector('.ptool-artifact-request')?.textContent).toContain(first.target);
     expect(buttons[1].closest('details')).toBeNull();
     expect(buttons[1].getAttribute('aria-label')).toContain(second.target);
+    expect(buttons[3].getAttribute('aria-label')).toContain(serviceRequest.service_id);
   });
   const runnable = { ...result, execution: { ...execution, run_command: { cwd: workspaceRequest.workspace } } };
   inspect(presentation.renderGenericResultHtml({ ...placement, toolContent: JSON.stringify(runnable) }, {}, header), document => {

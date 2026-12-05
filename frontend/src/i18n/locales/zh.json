@@ -4832,6 +4832,7 @@
   "tool.agentMessageErrorUnavailable": "未保留错误详情。重试前请核对原运行的回执，并复用不变的幂等键。",
   "tool.notStarted": "未启动",
   "tool.resourcesRequireApproval": "这些资源需要审批。",
+  "tool.namedServiceShareApprovalRequired": "共享此服务需要审批。",
   "tool.publicWebShareApprovalRequired": "共享此公开网页需要审批。",
   "tool.publicWebAudienceApprovalRequired": "配对网络需要审批才能使用此公开网页。",
   "tool.workspaceExecutionApprovalRequired": "在此工作区运行命令需要审批。",

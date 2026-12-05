@@ -41,6 +41,7 @@ pub mod model_cutover;
 pub mod native_workspace;
 pub mod network;
 pub mod oci_service;
+pub mod observations;
 pub mod path;
 pub mod placement;
 pub mod placement_advice;

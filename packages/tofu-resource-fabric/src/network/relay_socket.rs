@@ -2,6 +2,7 @@
 
 use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, PublicWebRead, MAX_REPLY_BYTES};
 use crate::changes::PublicWebReview;
+use crate::observations::ObservationRequest;
 use crate::placement_advice::AdviceRequest;
 use crate::workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
@@ -128,6 +129,7 @@ pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
 pub const PLACEMENT_FRAME: u8 = 5;
 pub const COMMAND_WEB_CHECK_FRAME: u8 = 6;
 pub const COMMAND_NETWORK_FRAME: u8 = 7;
+pub const RESOURCE_OBSERVATION_FRAME: u8 = 8;
 pub const COMMAND_NETWORK_REVIEW_STATUS: u8 = 2;
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -472,11 +474,28 @@ pub fn request_workspace_read(
 
 /// Ask the same authenticated Home that admits workspace commands for placement advice.
 pub fn request_placement(
-    mut stream: UnixStream,
+    stream: UnixStream,
     owner: u64,
     request: &AdviceRequest,
 ) -> io::Result<crate::error::Result<serde_json::Value>> {
-    let mut payload = vec![PLACEMENT_FRAME];
+    request_resource_read(stream, owner, PLACEMENT_FRAME, request)
+}
+
+pub fn request_resource_observations(
+    stream: UnixStream,
+    owner: u64,
+    request: &ObservationRequest,
+) -> io::Result<crate::error::Result<serde_json::Value>> {
+    request_resource_read(stream, owner, RESOURCE_OBSERVATION_FRAME, request)
+}
+
+fn request_resource_read(
+    mut stream: UnixStream,
+    owner: u64,
+    frame: u8,
+    request: &impl serde::Serialize,
+) -> io::Result<crate::error::Result<serde_json::Value>> {
+    let mut payload = vec![frame];
     serde_json::to_writer(&mut payload, request).map_err(io::Error::other)?;
     send(&mut stream, owner, &payload)?;
     let mut reply = Vec::new();

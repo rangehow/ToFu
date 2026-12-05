@@ -156,6 +156,22 @@ fn verify(sqlite: bool) {
         assert_eq!(accepted["turn"]["kind"], "plan_execution_result");
         let attempt = accepted["attempt"]["attemptId"].as_str().unwrap();
         wait_for_resident_attempt(&client, attempt, &mut resident, &log);
+        let mut stale_tail = body.clone();
+        stale_tail["commandId"] = json!(format!("{mode}-old-tail"));
+        json_response(&post(&endpoint, &stale_tail), 409);
+        let settings = client
+            .query(
+                "conversation.get",
+                json!({"conv_id":conversation,"user_id":1,"include_messages":false}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(
+            settings["settings"]["planMode"] == false
+                || settings["metadata"]["settings"]["planMode"] == false,
+            "{settings}"
+        );
         let model_input =
             requests.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap()["messages"].to_string();
         assert!(

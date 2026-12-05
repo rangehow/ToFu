@@ -1798,6 +1798,14 @@ fn load_initial_messages(
         let projection = parent["projection"].as_object();
         let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
         let mut formatted = content.to_owned();
+        if actor == "human" && parent["kind"] == "plan_execution" {
+            let handoff = &parent["projection"]["planExecution"];
+            formatted = tofu_core_lib::turn_contracts::plan_execution_model_prompt(handoff)
+                .map_err(|error| error.to_string())?;
+            if submitted_parent.as_deref() == Some(parent_id.as_str()) && handoff["contextMode"] == "fresh" {
+                cursor = None;
+            }
+        }
         let mut images = Vec::new();
         let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
@@ -1881,7 +1889,7 @@ fn load_initial_messages(
             }
         }
         if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
-            let role = if actor == "assistant" { Role::Assistant } else { Role::User };
+            let role = if matches!(actor, "assistant" | "planner") { Role::Assistant } else { Role::User };
             let mut message = Message::text(role, formatted);
             message.images = images;
             message.videos = videos;

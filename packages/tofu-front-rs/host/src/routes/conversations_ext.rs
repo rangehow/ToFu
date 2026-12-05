@@ -31,6 +31,7 @@ const PENDING_RESUME_MAX_ITEMS: usize = 50;
 mod debug_messages;
 mod stop;
 mod live_guidance;
+mod plan_execute;
 mod turn_attempt;
 mod turn_submit;
 #[cfg(unix)]
@@ -519,9 +520,11 @@ pub(crate) async fn handle(
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
+        ConvExtRoute::PlanExecute { conv_id, turn_id } => Some(plan_execute::execute(
+            routes, method, path, headers, body, principal, request_id, request_started_at_ms, &conv_id, &turn_id,
+        ).await),
         ConvExtRoute::FileChangesUndo { conv_id, turn_id }
-        | ConvExtRoute::FileChangesRedo { conv_id, turn_id }
-        | ConvExtRoute::PlanExecute { conv_id, turn_id } => {
+        | ConvExtRoute::FileChangesRedo { conv_id, turn_id } => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
                 Ok(o) => o,
                 Err(r) => return Some(r),

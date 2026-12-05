@@ -17,6 +17,7 @@
 //! coverage ledger and, with `--git`, recomputes its owner inventory from the
 //! boundary commit.
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
+//! `tofu-xtask server-test-authority` prints the local standalone authority path.
 
 mod api_v1;
 mod events;
@@ -107,6 +108,11 @@ fn parse_args(args: &[String]) -> Result<(Command, PathBuf), String> {
 
 fn run() -> Result<ExitCode, String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.as_slice() == ["server-test-authority"] {
+        let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        println!("{}", native_proof::server_test_authority(&repository)?.display());
+        return Ok(ExitCode::SUCCESS);
+    }
     if args.first().is_some_and(|arg| arg == "native-proof") {
         return native_proof::run(
             &args[1..],

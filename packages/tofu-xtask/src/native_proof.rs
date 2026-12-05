@@ -92,6 +92,27 @@ fn artifact_paths(
     for name in suite.tests {
         command.args(["--test", name]);
     }
+    let paths = reported_executables(&mut command, |item, name| {
+        (name == suite.binary && is_binary_artifact(item))
+            || (suite.tests.contains(&name) && item["target"]["kind"] == json!(["test"]))
+    })?;
+    if !paths.values().all(|path| path.starts_with(target_dir)) {
+        return Err("Cargo reported a native proof executable outside its target directory".into());
+    }
+    if paths.len() != suite.tests.len() + 1 {
+        return Err("Cargo did not produce the declared binary and test executables".into());
+    }
+    Ok(paths)
+}
+
+fn is_binary_artifact(item: &Value) -> bool {
+    item["target"]["kind"] == json!(["bin"]) && item["profile"]["test"] == false
+}
+
+fn reported_executables(
+    command: &mut Command,
+    select: impl Fn(&Value, &str) -> bool,
+) -> Result<BTreeMap<String, PathBuf>, String> {
     let output = command
         .output()
         .map_err(|error| format!("could not start Cargo: {error}"))?;
@@ -114,29 +135,44 @@ fn artifact_paths(
         else {
             continue;
         };
-        if (name != suite.binary
-            || item["target"]["kind"] != json!(["bin"])
-            || item["profile"]["test"] != false)
-            && (!suite.tests.contains(&name) || item["target"]["kind"] != json!(["test"]))
-        {
-            continue;
-        }
-        let path = Path::new(path)
-            .canonicalize()
-            .map_err(|error| error.to_string())?;
-        if !path.starts_with(target_dir) || paths.insert(name.to_owned(), path).is_some() {
-            return Err(format!(
-                "unexpected build path for {name} in the Cargo report"
-            ));
+        if select(&item, name) {
+            let path = Path::new(path)
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            if paths.insert(name.to_owned(), path).is_some() {
+                return Err(format!("Cargo reported multiple executables for {name}"));
+            }
         }
     }
     if !output.status.success() {
-        return Err(format!("native proof build failed with {}", output.status));
-    }
-    if paths.len() != suite.tests.len() + 1 {
-        return Err("Cargo did not produce the declared binary and test executables".into());
+        return Err(format!(
+            "native fixture build failed with {}",
+            output.status
+        ));
     }
     Ok(paths)
+}
+
+/// Resolve the source-matched standalone authority for ordinary server tests.
+/// Cargo reports the executable selected by this checkout's target settings.
+pub fn server_test_authority(repository: &Path) -> Result<PathBuf, String> {
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let mut command = Command::new(cargo);
+    command.current_dir(repository).args([
+        "build",
+        "--locked",
+        "--offline",
+        "--manifest-path",
+        "packages/tofu-db/Cargo.toml",
+        "--bin",
+        "tofu-db",
+        "--message-format=json",
+    ]);
+    reported_executables(&mut command, |item, name| {
+        name == "tofu-db" && is_binary_artifact(item)
+    })?
+    .remove("tofu-db")
+    .ok_or_else(|| "Cargo did not produce the standalone tofu-db test authority".into())
 }
 
 fn passed_count(stdout: &[u8]) -> Option<u64> {

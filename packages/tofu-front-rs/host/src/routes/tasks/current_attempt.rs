@@ -32,13 +32,12 @@ fn text<'a>(value: &'a Value, key: &str) -> Result<&'a str, RouteStorageError> {
         .ok_or_else(invalid_projection)
 }
 
-pub(super) async fn read(
+pub(super) async fn owned_attempt(
     routes: &NativeRoutes,
     owner: i64,
     task_id: &str,
     attempt_id: &str,
-    view: View,
-) -> Result<Read, RouteStorageError> {
+) -> Result<Option<Value>, RouteStorageError> {
     let attempt = routes
         .query(
             "turn.attempt.get",
@@ -49,11 +48,24 @@ pub(super) async fn read(
         )
         .await?;
     if attempt.is_null() {
-        return Ok(Read::Missing);
+        return Ok(None);
     }
     if attempt["attemptId"] != attempt_id || attempt["taskId"] != task_id {
         return Err(invalid_projection());
     }
+    Ok(Some(attempt))
+}
+
+pub(super) async fn read(
+    routes: &NativeRoutes,
+    owner: i64,
+    task_id: &str,
+    attempt_id: &str,
+    view: View,
+) -> Result<Read, RouteStorageError> {
+    let Some(attempt) = owned_attempt(routes, owner, task_id, attempt_id).await? else {
+        return Ok(Read::Missing);
+    };
     let attempt_status = text(&attempt, "status")?;
     let terminal_status = match (attempt_status, view) {
         ("completed", View::Durable | View::CurrentOrDurable) => Some("done"),

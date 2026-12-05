@@ -164,7 +164,7 @@ fn has_unexpected_account_field(value: Option<&Value>) -> bool {
     }
 }
 
-fn model_routing_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+pub(crate) fn model_routing_get(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner_user_id, tenant_id) = owner_boundary(payload)?;
     let row = session.fetch_one(
         "SELECT owner_user_id, tenant_id, revision, document_json, updated_at \

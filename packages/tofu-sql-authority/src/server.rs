@@ -452,6 +452,7 @@ impl Server {
                     health["ownerScopedConversationAttemptTimingList"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedSwarmStatus"] = json!(1);
+                    health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] = json!(1);
                     health[tofu_contracts::account_read::BILLING_HEALTH_FIELD] = json!(1);
                     health[tofu_contracts::account_read::ADMIN_USER_HEALTH_FIELD] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);

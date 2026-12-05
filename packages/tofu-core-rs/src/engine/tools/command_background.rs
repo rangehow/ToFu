@@ -59,7 +59,7 @@ pub(in crate::engine) const BACKGROUND_POLL_WAIT_CAP_S: u64 = 1500;
 pub(in crate::engine) fn poll_specification() -> Value {
     json!({"type":"function","function":{
         "name":"poll",
-        "description":"Read or wait on local background commands in this conversation. Omit handles to list active commands. With handles, wait_s returns when the requested work settles, new input arrives, or this turn is stopped.",
+        "description":"Read local background commands and current Swarm members in this conversation. Omit handles to list active work. For command handles, wait_s returns when the requested work settles, new input arrives, or this turn is stopped.",
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},
@@ -117,14 +117,31 @@ fn poll_owned(
     } else {
         presenters::normalize_poll_ids(args)
     };
+    let read_swarm = || {
+        super::swarm_current::read_current_swarm(&super::storage_tools::StorageToolContext {
+            client: storage,
+            owner_user_id: port.owner_user_id,
+            conversation_id: conversation,
+            task_id: &port.task_id,
+            call_id: "",
+        })
+    };
     if ids.is_empty() {
         let active = registry.background_commands_in_conversation(port.owner_user_id, conversation, scope);
-        return ToolRun::Finished {
-            output: presenters::format_poll_dashboard(
-                &active.into_values().collect::<Vec<_>>(), &[], &[],
-            ),
-            is_error: false,
-        };
+        let swarm_agents = read_swarm().map(|swarm| {
+            swarm.as_ref().map_or_else(Vec::new, super::swarm_current::CurrentSwarm::agents)
+        });
+        let mut output = presenters::format_poll_dashboard(
+            &active.into_values().collect::<Vec<_>>(),
+            swarm_agents.as_deref().unwrap_or(&[]),
+            &[],
+        );
+        if let Err(error) = swarm_agents {
+            if error.code != "database_unsupported" {
+                output.push_str(&format!("\nSwarm status unavailable ({}).", error.code));
+            }
+        }
+        return ToolRun::Finished { output, is_error: false };
     }
 
     let wait_s = presenters::coerce_wait_s(args, BACKGROUND_POLL_WAIT_CAP_S as f64);
@@ -183,11 +200,27 @@ fn poll_owned(
         return ToolRun::Cancelled { entered: true };
     }
 
+    let swarm = if !legacy && snapshots.iter().any(Option::is_none) {
+        read_swarm()
+    } else {
+        Ok(None)
+    };
     let mut sections = Vec::new();
     let mut unavailable = Vec::new();
+    let mut swarm_still_running = false;
+    let requested_run = args["swarm_run_id"].as_str().map(str::trim).filter(|run| !run.is_empty());
     for (id, info) in ids.iter().zip(&snapshots) {
         let Some(info) = info else {
-            unavailable.push(id.as_str());
+            if let Some(member) = swarm.as_ref().ok().and_then(Option::as_ref)
+                .and_then(|swarm| swarm.member(id))
+                .filter(|member| requested_run.is_none_or(|run| member["swarm_run_id"] == run))
+            {
+                swarm_still_running |= matches!(member["agent_status"].as_str(),
+                    Some("queued" | "pending" | "running" | "retrying"));
+                sections.push(format!("== {id} (swarm agent) ==\n{member}"));
+            } else {
+                unavailable.push(id.as_str());
+            }
             continue;
         };
         let text = if info["status"] == "publishing" {
@@ -202,7 +235,14 @@ fn poll_owned(
     }
     let is_error = sections.is_empty();
     if !unavailable.is_empty() {
-        sections.push(format!("Background command(s) unavailable in this conversation: {}.", unavailable.join(", ")));
+        if let Err(error) = swarm {
+            if error.code != "database_unsupported" {
+                sections.push(format!("Swarm status unavailable ({}).", error.code));
+            }
+        }
+        sections.push(format!("Background handle(s) unavailable in this conversation: {}.", unavailable.join(", ")));
+    } else if swarm_still_running && wait_s > 0.0 {
+        sections.push("Swarm members support immediate snapshots. Waiting is available for local command handles.".into());
     } else if pending_input {
         sections.push("The wait ended because new input is ready for this conversation.".into());
     } else if wait_s > 0.0 && Instant::now() >= deadline

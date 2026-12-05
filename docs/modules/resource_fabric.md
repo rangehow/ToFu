@@ -853,6 +853,25 @@ on where the workspace used to be. Opening a connection during advice
 would consume application traffic and exceed the read-only placement
 contract.
 
+**Problem.** Without a current public-web route, callers could not tell
+whether to request an approval or wait for an approved provider.
+
+**Decision.** A public URL query reports `network.state: approval_required`
+with `network.review_request` if the page has no share or its approved
+audience excludes the selected paired node. A site share covers its page
+URLs on the same origin. The new request covers one exact page and shows
+whether current and future paired nodes are included. The button in ordinary
+chat opens the existing owner review. It makes no draft until clicked and
+sends no request to the destination. The model can pass the same intent to
+`resource_change`. An admitted execution plan omits command arguments while
+its requested network route still needs approval. An approved but unavailable
+route reports `network_unavailable` without a review. An explicit export
+policy restriction or recorded denial on the consumer remains a refusal.
+
+**Alternatives considered.** Reopening approval for every unavailable route
+would create repeated reviews while a provider is offline. Proposing a whole
+site from an individual page query would enlarge the scope of that request.
+
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named TCP service has an eligible route for the selected command node.

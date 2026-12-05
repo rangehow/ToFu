@@ -1210,7 +1210,7 @@ pub fn tool_schedule_manage(
 
 // ── Subagent / Swarm tools (`swarm.*` + `subagent_artifact_v1`) ──────────────
 
-fn default_swarm_key(ctx: &StorageToolContext<'_>, args: &Value) -> String {
+pub(super) fn default_swarm_key(ctx: &StorageToolContext<'_>, args: &Value) -> String {
     if let Some(explicit) = args
         .get("swarm_key")
         .or_else(|| args.get("session_key"))

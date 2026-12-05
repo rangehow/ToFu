@@ -4980,6 +4980,51 @@ async fn read_progress_current(
             head: None,
         });
     }
+    let head = read_progress_head(routes, owner, project, &binding.conversation_id, binding.revision)
+        .await?;
+    Ok(ProgressCurrentState { binding, head })
+}
+
+pub(super) async fn coordinator_progress_summary(
+    routes: &NativeRoutes,
+    owner: i64,
+    binding: &super::router::CoordinationBinding,
+) -> Result<Option<Map<String, Value>>, ProjectRouteError> {
+    use tofu_channels_router::router::owner_ops::dispatch_projects_misc;
+
+    let Some(head) = read_progress_head(
+        routes,
+        owner,
+        &binding.project_path,
+        &binding.conversation_id,
+        binding.revision,
+    )
+    .await? else {
+        return Ok(None);
+    };
+    let progress = dispatch_projects_misc("projects.proactive_view", &json!({
+        "head":head,"now_ms":now_millis(),
+    })).map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
+    let mut wire = dispatch_projects_misc("projects.wire", &json!({
+        "page":{"projects":[progress["view"]]},
+    })).map_err(|_| integrity_err("Invalid Coordinator progress summary"))?;
+    let Some(Value::Object(summary)) = wire
+        .get_mut("projects")
+        .and_then(Value::as_array_mut)
+        .and_then(Vec::pop)
+    else {
+        return Err(integrity_err("Invalid Coordinator progress summary").into());
+    };
+    Ok(Some(summary))
+}
+
+async fn read_progress_head(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    conversation: &str,
+    revision: i64,
+) -> Result<Option<Map<String, Value>>, ProjectRouteError> {
     let key = progress_head_key(owner, project);
     let mut gp = Map::new();
     gp.insert(
@@ -4999,14 +5044,13 @@ async fn read_progress_current(
                 .is_some_and(|s| {
                     s.get("owner").and_then(is_strict_int) == Some(owner)
                         && s.get("projectPath").and_then(Value::as_str) == Some(project)
-                        && s.get("coordinatorId").and_then(Value::as_str)
-                            == Some(binding.conversation_id.as_str())
+                        && s.get("coordinatorId").and_then(Value::as_str) == Some(conversation)
                         && s.get("bindingRevision").and_then(is_strict_int)
-                            == Some(binding.revision)
+                            == Some(revision)
                 })
         })
         .cloned();
-    Ok(ProgressCurrentState { binding, head })
+    Ok(head)
 }
 
 fn task_history_is_indexed(row: Option<&Value>, committed: &Value) -> bool {

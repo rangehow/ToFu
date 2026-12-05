@@ -54,8 +54,11 @@ pub(super) async fn read(
         document.insert("tStart".to_owned(), json!(start));
         used_wall_clock = true;
     }
-    if !document.contains_key("tEnd") {
-        let end = attempt["settledAt"].as_u64();
+    let end = attempt["settledAt"].as_u64();
+    if document
+        .get("tEnd")
+        .is_none_or(|prior| prior.is_null() && end.is_some())
+    {
         document.insert("tEnd".to_owned(), json!(end));
         used_wall_clock |= end.is_some();
     }

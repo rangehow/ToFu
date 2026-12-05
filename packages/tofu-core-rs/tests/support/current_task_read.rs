@@ -263,12 +263,12 @@ fn exercise(
     let inspector_list_path = format!("{path}/requests");
     let trace_path = format!("{path}/trace");
     let attempt_id = accepted["data"]["attempt"]["attemptId"].as_str().unwrap();
-    if matches!(exit, Exit::Completed) {
+    let live_trace = matches!(exit, Exit::Completed).then(|| {
         app.request_with_auth("GET", &trace_path, "", None, &[401]);
         let attempt = read_attempt(client, OWNER_ID, attempt_id, false).unwrap();
         assert!(attempt["settledAt"].is_null());
-        read_native_trace(&app, &trace_path, &attempt, true);
-    }
+        read_native_trace(&app, &trace_path, &attempt, true)
+    });
     let inspector_path = format!("{inspector_list_path}/1");
     let conversation_tasks_path = format!("/api/v4/tasks/by-conv/{CONVERSATION}");
     let live_conversation_tasks = matches!(exit, Exit::Completed).then(|| {
@@ -549,6 +549,14 @@ fn exercise(
     let settled_inspection =
         reopened.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503]);
     let live_inspection = live_inspection.unwrap();
+    assert_eq!(
+        live_trace.unwrap()["statusHistory"][0]["tStart"],
+        live_inspection["data"]["ts"],
+    );
+    assert_eq!(
+        settled_trace["statusHistory"][0]["tStart"],
+        settled_inspection["data"]["ts"],
+    );
     let settled_inspection_list = reopened.request_one_of(
         "GET",
         &inspector_list_path,

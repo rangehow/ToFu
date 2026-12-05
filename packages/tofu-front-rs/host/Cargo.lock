@@ -1964,6 +1964,7 @@ dependencies = [
  "percent-encoding",
  "png",
  "regex",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

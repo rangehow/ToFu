@@ -45,3 +45,48 @@ pub(super) async fn check_literal(
         )
         .await
 }
+
+/// A check that obtained a ready verdict can share a racing delivery's
+/// receipt. A later check against an already-triggered timer never calls this.
+pub(super) async fn recover_observed_delivery(
+    routes: &NativeRoutes,
+    owner: u64,
+    timer_id: &str,
+    conversation: &str,
+    poll_count: u64,
+) -> Result<Option<Value>, RouteStorageError> {
+    let timer = routes
+        .query("timer.get", timer_identity(owner, timer_id))
+        .await?;
+    if timer["id"] != timer_id
+        || timer["user_id"] != owner
+        || timer["conv_id"] != conversation
+        || timer["status"] != "triggered"
+        || timer["poll_count"].as_u64() != Some(poll_count)
+    {
+        return Ok(None);
+    }
+    let Some(task) = timer["execution_task_id"].as_str() else {
+        return Ok(None);
+    };
+    let Some(attempt) = task
+        .strip_prefix("conversation-attempt:")
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(None);
+    };
+    let payload = json!({"attempt_id":attempt, "user_id":owner});
+    let attempt = routes
+        .query("turn.attempt.get", payload.as_object().unwrap().clone())
+        .await?;
+    if attempt["taskId"] != task
+        || attempt["conversationId"] != conversation
+        || attempt["commandId"] != format!("timer:{timer_id}")
+    {
+        return Ok(None);
+    }
+    Ok(Some(json!({
+        "ready":true,"decision":"ready","reason":timer["last_poll_reason"],
+        "delivery":"started","execution_task_id":task,
+    })))
+}

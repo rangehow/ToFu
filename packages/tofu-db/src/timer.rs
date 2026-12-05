@@ -996,7 +996,9 @@ pub(crate) fn execute(
             };
             let timer = Value::Object(timer);
             if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
-                return response(outcome);
+                return Ok(Some(serde_json::to_vec(&json!({
+                    "outcome":outcome,"poll_count":timer["poll_count"],
+                })).unwrap()));
             }
             let Some(ready) = literal_condition(&timer) else {
                 return response("unsupported");
@@ -1023,7 +1025,9 @@ pub(crate) fn execute(
                 timer_id: timer_id.clone(), poll, evaluation: Some(evaluation),
                 updated_at_ms: *updated_at_ms,
             })?;
-            Ok(Some(serde_json::to_vec(&json!({"outcome":decision,"reason":reason})).unwrap()))
+            Ok(Some(serde_json::to_vec(&json!({
+                "outcome":decision,"reason":reason,"poll_count":request.poll_count + 1,
+            })).unwrap()))
         }
         Request::List { limit } => {
             let (start, end) = namespace_range(tx, TIMER_STATUS_CREATED_INDEX_NAMESPACE)?;

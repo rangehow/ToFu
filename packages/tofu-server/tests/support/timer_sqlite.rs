@@ -211,25 +211,38 @@ fn sqlite_timer_check_delivers_recorded_readiness_without_an_extra_poll() {
         );
     }
     let post = |path| request_with_body(server.address, "POST", path, None, "{}");
-    let ready = json_response(&post("/api/v4/timer/checked-ready/check"), 200);
+    let check = post("/api/v4/timer/checked-ready/check");
+    let ready = json_response(
+        &get(server.address, "/api/v4/timer/checked-ready/status"),
+        200,
+    );
     let data = &ready["data"];
-    assert_eq!(data["ready"], true);
-    assert_eq!(data["decision"], "ready");
-    assert_eq!(data["reason"], "Committed readiness");
-    assert_eq!(data["delivery"], "started");
+    assert_eq!(data["timer"]["status"], "triggered");
+    assert_eq!(data["timer"]["last_poll_decision"], "ready");
+    assert_eq!(data["timer"]["last_poll_reason"], "Committed readiness");
+    // The service may already have delivered before this request read the timer.
+    if check.starts_with("HTTP/1.1 409") {
+        assert_eq!(json_response(&check, 409)["code"], "timer_inactive");
+    } else {
+        let delivered = json_response(&check, 200);
+        assert_eq!(delivered["data"]["ready"], true);
+        assert_eq!(delivered["data"]["decision"], "ready");
+        assert_eq!(delivered["data"]["delivery"], "started");
+        assert_eq!(delivered["data"]["reason"], "Committed readiness");
+        assert_eq!(
+            delivered["data"]["execution_task_id"],
+            data["timer"]["execution_task_id"]
+        );
+    }
     let job = sidecar.query_fixture(
         "worker_job.get",
         json!({
-            "user_id":1, "task_id":data["execution_task_id"],
+            "user_id":1, "task_id":data["timer"]["execution_task_id"],
         }),
     );
     assert_eq!(
         job["payload"]["conversationId"],
         "checked-timer-conversation"
-    );
-    let ready = json_response(
-        &get(server.address, "/api/v4/timer/checked-ready/status"),
-        200,
     );
     assert_eq!(ready["data"]["timer"]["poll_count"], 1);
     assert_eq!(ready["data"]["poll_log"].as_array().unwrap().len(), 1);

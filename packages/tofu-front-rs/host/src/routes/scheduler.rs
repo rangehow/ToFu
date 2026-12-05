@@ -1026,13 +1026,14 @@ async fn handle_timer_delivery(
             &format!("Timer is not active (status={status})"), path, request_id,
         );
     }
+    let mut observed_count = timer["poll_count"].as_u64();
     if only_if_ready && timer["last_poll_decision"] != "ready" {
         let checked = match timer_check::check_literal(routes, owner, timer_id, &timer, false).await {
             Ok(value) => value,
             Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
         };
         match checked["outcome"].as_str() {
-            Some("ready") => {}
+            Some("ready") => observed_count = checked["poll_count"].as_u64(),
             Some("wait") => return v4_json_response(
                 method, StatusCode::OK,
                 &json!({"ready":false,"decision":"wait","reason":checked["reason"]}), request_id,
@@ -1053,7 +1054,19 @@ async fn handle_timer_delivery(
             _ => return timer_readiness_unavailable(method, path, request_id),
         }
     }
-    match deliver_timer(routes, owner, timer_id, &timer, only_if_ready).await {
+    let delivery = deliver_timer(routes, owner, timer_id, &timer, only_if_ready).await;
+    if only_if_ready && delivery.as_ref().is_ok_and(|value| {
+        value["outcome"] == "inactive" && value["status"] == "triggered"
+    }) {
+        if let (Some(count), Some(conversation)) = (observed_count, timer["conv_id"].as_str()) {
+            match timer_check::recover_observed_delivery(routes, owner, timer_id, conversation, count).await {
+                Ok(Some(receipt)) => return v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                Ok(None) => {}
+                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+            }
+        }
+    }
+    match delivery {
         Ok(value) => match value["outcome"].as_str() {
             Some("started") => {
                 let mut response = json!({"execution_task_id":value["execution_task_id"]});

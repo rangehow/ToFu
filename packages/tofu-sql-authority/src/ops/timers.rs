@@ -482,7 +482,7 @@ fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) 
     let Some(row) = row else { return Ok(json!({"outcome":"missing"})); };
     let timer = timer_document(&row)?;
     if let Some(outcome) = evaluation_refusal(&timer, request.poll_count) {
-        return Ok(json!({"outcome":outcome}));
+        return Ok(json!({"outcome":outcome,"poll_count":timer["poll_count"]}));
     }
     let Some(ready) = literal_condition(&timer) else {
         return Ok(json!({"outcome":"unsupported"}));
@@ -507,7 +507,7 @@ fn timer_literal_check(session: &Session<'_>, payload: &Payload, check: &Value) 
                 "fencing_token":evaluation.worker_claim.fencing_token}},
     });
     timer_poll_commit(session, body.as_object().unwrap())?;
-    Ok(json!({"outcome":decision,"reason":reason}))
+    Ok(json!({"outcome":decision,"reason":reason,"poll_count":request.poll_count + 1}))
 }
 
 fn poll_append(session: &Session<'_>, payload: &Payload, require_active: bool) -> OpResult<Value> {

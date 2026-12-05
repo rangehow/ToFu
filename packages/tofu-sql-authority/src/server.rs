@@ -452,6 +452,7 @@ impl Server {
                         health["ownerScopedDesktopDeviceWaitRegistration"] = json!(1);
                         health["ownerScopedDesktopDeviceWaitDelivery"] = json!(1);
                         health["ownerScopedDesktopConnectionObservation"] = json!(1);
+                        health["ownerScopedDesktopDeviceWaitSelector"] = json!(1);
                         health["ownerScopedDesktopConfirmation"] = json!(1);
                         health["ownerScopedDesktopDefaults"] = json!(1);
                         health["ownerScopedDesktopReplacement"] = json!(1);

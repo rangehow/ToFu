@@ -220,6 +220,7 @@ fn health_payload(observers: &ControlObservers) -> Value {
         "ready": ready,
         "ownerScopedOrchestrationRoleChain": 1,
         "ownerScopedDesktopConnectionObservation": 1,
+        "ownerScopedDesktopDeviceWaitSelector": 1,
         "ownerScopedOrchestrationFirstEdgeBranch": 1,
         "ownerScopedOrchestrationChecklistRole": 1,
         "ownerScopedOrchestrationFirstEdgeChecklist": 1,

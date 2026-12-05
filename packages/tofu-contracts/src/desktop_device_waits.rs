@@ -58,6 +58,43 @@ pub fn pending_key(owner: u64, device: &Value, conversation: &Value) -> Option<S
     Some(format!("{owner}:{device}:{conversation}"))
 }
 
+/// Text matching used by the original desktop selector and its durable index.
+pub fn fold_selector(selector: &str) -> String {
+    let mut folded = String::with_capacity(selector.len());
+    for ch in selector.chars() {
+        if ch == 'ß' {
+            folded.push_str("ss");
+        } else {
+            folded.extend(ch.to_lowercase());
+        }
+    }
+    folded
+}
+
+pub fn lookup_key(kind: &str, value: &str, digest: impl Fn(&[u8]) -> String) -> String {
+    let encoded = digest(format!("{kind}:{value}").as_bytes());
+    encoded[..32].to_owned()
+}
+
+pub fn connection_lookup_keys(
+    agent_id: &str,
+    name: &str,
+    digest: impl Fn(&[u8]) -> String,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    keys.push(lookup_key("id", agent_id, &digest));
+    for selector in [agent_id, name]
+        .into_iter()
+        .filter(|selector| !selector.is_empty())
+    {
+        let candidate = lookup_key("sel", &fold_selector(selector), &digest);
+        if !keys.contains(&candidate) {
+            keys.push(candidate);
+        }
+    }
+    keys
+}
+
 pub fn sqlite_kind(
     owner: u64,
     operation: &str,
@@ -207,20 +244,12 @@ impl Registration {
             && config["project_remote"].is_null()
     }
 
-    pub fn known_agent(&self) -> Result<&str, RegistrationRejection> {
-        self.device["agentId"]
-            .as_str()
-            .ok_or(RegistrationRejection::Forbidden(
-                "Native desktop wait requires a registered desktop device",
-            ))
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn apply<E>(
         &self,
         owner: u64,
         config: &Value,
-        known_device_key: &str,
+        digest: impl Fn(&[u8]) -> String,
         created_at: u64,
         new_wait_id: impl FnOnce() -> String,
         mut record: impl FnMut(RegistrationRecord<'_>) -> Result<Value, E>,
@@ -229,26 +258,40 @@ impl Registration {
         use RegistrationRecord::{Get, Put};
         use RegistrationRejection::{Forbidden, Integrity, Invalid};
 
-        let agent_id = self.known_agent().map_err(&fail)?;
-        if self.device["key"] != known_device_key {
-            return Err(fail(Invalid(
-                "Desktop wait key does not match the device ID",
-            )));
-        }
-        let node = record(Get(
-            crate::desktop_pairing::NODES,
-            &format!("{owner}:{agent_id}"),
-        ))?;
-        if node["value"]["owner"] != owner
-            || node["value"]["nodeId"] != agent_id
-            || node["value"]["state"] != "active"
+        let agent_id = self.device["agentId"].as_str();
+        let selector = self.device["selector"]
+            .as_str()
+            .expect("validated selector");
+        let expected_key = match agent_id {
+            Some(agent) => lookup_key("id", agent, digest),
+            None => lookup_key("sel", &fold_selector(selector), digest),
+        };
+        if self.device["key"] != expected_key
+            || (agent_id.is_none()
+                && (!self.device["name"].is_null() || selector.trim() != selector))
         {
-            return Err(fail(Forbidden(
-                "Native desktop wait requires an owned active desktop registration",
+            return Err(fail(Invalid(
+                "Desktop wait key does not match its device selector",
             )));
         }
-        if record(RegistrationRecord::Online(&node["value"]))? == true {
-            return Ok(json!({"outcome":"online","agentId":agent_id,"created":false,"wait":null}));
+        if let Some(agent_id) = agent_id {
+            let node = record(Get(
+                crate::desktop_pairing::NODES,
+                &format!("{owner}:{agent_id}"),
+            ))?;
+            if node["value"]["owner"] != owner
+                || node["value"]["nodeId"] != agent_id
+                || node["value"]["state"] != "active"
+            {
+                return Err(fail(Forbidden(
+                    "Native desktop wait requires an owned active desktop registration",
+                )));
+            }
+            if record(RegistrationRecord::Online(&node["value"]))? == true {
+                return Ok(
+                    json!({"outcome":"online","agentId":agent_id,"created":false,"wait":null}),
+                );
+            }
         }
         let conversation_id = json!(self.conversation_id);
         let pointer_key = pending_key(owner, &self.device["key"], &conversation_id)
@@ -279,7 +322,7 @@ impl Registration {
                 if !record_matches(owner, WAITS, &key, value)
                     || value["conversationId"] != conversation_id
                     || value["device"]["key"] != self.device["key"]
-                    || value["device"]["agentId"] != agent_id
+                    || value["device"]["agentId"] != self.device["agentId"]
                 {
                     return Err(fail(Integrity(
                         "Desktop wait pointer points to a different registration",
@@ -404,6 +447,7 @@ pub struct PendingWake {
     pub pointer_version: u64,
     pub conversation: String,
     pub wait: Value,
+    resolved_name: Option<String>,
 }
 
 pub enum WakeCandidate {
@@ -419,6 +463,9 @@ impl Delivery {
     pub fn read_pending<E>(
         &self,
         owner: u64,
+        active_node: &Value,
+        now_ms: u64,
+        digest: impl Fn(&[u8]) -> String,
         mut get: impl FnMut(&str, &str) -> Result<Value, E>,
         fail: impl Fn(RegistrationRejection) -> E,
     ) -> Result<WakeCandidate, E> {
@@ -437,7 +484,43 @@ impl Delivery {
         if !record_matches(owner, WAITS, &key, wait) {
             return Err(integrity());
         }
-        if wait["device"]["agentId"] != self.agent_id {
+        let mut resolved = None;
+        let device = &wait["device"];
+        if device.get("agentId").is_some_and(Value::is_null) {
+            let selector = device["selector"]
+                .as_str()
+                .filter(|selector| wait_id(selector) && selector.trim() == *selector)
+                .ok_or_else(integrity)?;
+            let selector = fold_selector(selector);
+            if device["key"] != lookup_key("sel", &selector, digest) {
+                return Err(integrity());
+            }
+            let name = active_node["name"].as_str().unwrap_or("");
+            if selector != fold_selector(&self.agent_id) && selector != fold_selector(name) {
+                return Err(fail(Forbidden(
+                    "Desktop connection does not match the wait selector",
+                )));
+            }
+            if wait["state"] == "pending" {
+                let stamp = Observation::load(
+                    owner,
+                    &self.agent_id,
+                    &get(OBSERVATIONS, &format!("{owner}:{}", self.agent_id))?,
+                )
+                .map_err(&fail)?;
+                if !stamp.is_some_and(|stamp| {
+                    stamp.fresh_at(now_ms)
+                        && stamp.credential_id == self.credential_id
+                        && stamp.tenant_label == self.tenant_label
+                        && stamp.connection_epoch == self.connection_epoch
+                        && stamp.connected_at == self.connected_at
+                        && stamp.observed_at >= self.observed_at
+                }) {
+                    return Ok(WakeCandidate::Unchanged(json!({"outcome":"stale"})));
+                }
+                resolved = Some(name);
+            }
+        } else if device["agentId"] != self.agent_id {
             return Err(fail(Forbidden(
                 "Desktop wake requires the active owner bridge binding",
             )));
@@ -477,6 +560,7 @@ impl Delivery {
             pointer_version,
             conversation,
             wait: wait.clone(),
+            resolved_name: resolved.map(str::to_owned),
         }))
     }
 
@@ -539,10 +623,16 @@ impl Delivery {
     pub fn close(&self, pending: &mut PendingWake, command: Option<&str>, now_ms: u64) {
         pending.wait["closedAt"] = json!(now_ms);
         if let Some(command) = command {
+            if let Some(name) = pending.resolved_name.take() {
+                pending.wait["device"]["agentId"] = json!(self.agent_id);
+                pending.wait["device"]["name"] = json!(Some(name).filter(|name| !name.is_empty()));
+            }
             pending.wait["state"] = json!("delivered");
             pending.wait["closeReason"] = Value::Null;
             pending.wait["delivery"] = self.started(command, now_ms);
         } else {
+            // A missing conversation cancels an unresolved wait without choosing
+            // a device that never received its continuation.
             pending.wait["state"] = json!("cancelled");
             pending.wait["closeReason"] = json!("conversation_missing");
             pending.wait["delivery"] = Value::Null;

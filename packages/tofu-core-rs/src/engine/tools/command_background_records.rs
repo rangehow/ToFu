@@ -28,6 +28,10 @@ const WAKE_READY: &str = "wake_ready.json";
 const STOP_READY: &str = "stop_ready";
 const STOP_REQUESTED: &str = "stop_requested";
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 fn records_root(data_root: &Path) -> PathBuf {
     data_root.join("background_commands")
 }
@@ -61,6 +65,8 @@ pub(super) struct Source {
     child: Value,
     #[serde(default)]
     stop_protocol: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pipe_capture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_attempt: Option<String>,
 }
@@ -109,6 +115,7 @@ impl Record {
                 launcher,
                 child: Value::Null,
                 stop_protocol: true,
+                pipe_capture: false,
                 wake_attempt: wake_attempt.map(str::to_owned),
             },
         })
@@ -165,6 +172,43 @@ impl Record {
         File::open(self.path.parent().expect("record root"))?.sync_all()?;
         self.armed = true;
         Ok(())
+    }
+
+    pub(super) fn prepare_handoff(&mut self, pid: u32) -> io::Result<()> {
+        self.source.stop_protocol = false;
+        self.source.pipe_capture = true;
+        self.arm(pid)?;
+        // A timed-out or cancelled foreground handoff still owns the child.
+        // The caller explicitly accepts this record at the actual transfer.
+        self.armed = false;
+        Ok(())
+    }
+
+    pub(super) fn accept_handoff(&mut self) {
+        self.armed = true;
+    }
+
+    pub(super) fn captures_handoff(&self) -> bool {
+        self.source.pipe_capture
+    }
+
+    pub(super) fn stage_handoff_result(
+        &self, storage: &StorageV2Client, outcome: &super::command::CommandOutcome,
+    ) -> io::Result<()> {
+        let payload = super::command_background::receipt_payload(
+            storage.owner_id(), &self.source.conversation, &self.source.command_id,
+            &self.source.command, outcome, self.completion_timestamp(),
+        );
+        replace_json_atomically(&self.path.join("completion.json"), &payload)?;
+        File::open(&self.path)?.sync_all()
+    }
+
+    pub(super) fn discard_unstaged_handoff(&self) -> io::Result<bool> {
+        if !self.captures_handoff() || self.path.join("completion.json").try_exists()? {
+            return Ok(false);
+        }
+        fs::remove_dir_all(&self.path)?;
+        Ok(true)
     }
 
     pub(super) fn discard(mut self) {
@@ -503,6 +547,16 @@ impl Record {
         shutdown: &AtomicBool,
         registry: &ActiveTurnRegistry,
     ) -> bool {
+        // Pipe capture belonged to the previous resident. Only an actual
+        // staged outcome can participate in completion recovery.
+        match self.discard_unstaged_handoff() {
+            Ok(true) => return true,
+            Ok(false) => {}
+            Err(error) => {
+                eprintln!("background handoff {} journal cleanup failed ({error})", self.source.command_id);
+                return false;
+            }
+        }
         let observation = self.observe_if_live(registry);
         while !shutdown.load(Ordering::SeqCst) {
             let finished =

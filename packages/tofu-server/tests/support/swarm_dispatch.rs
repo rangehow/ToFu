@@ -411,7 +411,7 @@ fn run_roster(
     run_roster_with_poll(root, connection, client, revision, members, PollProbe::Disabled)
 }
 
-fn start_swarm_resident(root: &Path, log: &Path, address: SocketAddr, worker: &str) -> RunningServer {
+pub(super) fn start_swarm_resident(root: &Path, log: &Path, address: SocketAddr, worker: &str) -> RunningServer {
     let state = root.join("data/execution-service.json");
     let mut resident = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())

@@ -122,6 +122,7 @@ pub struct ProductionToolPort {
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     managed_owner_guidance: bool,
+    pub(super) attended_tool_limit: Option<u64>,
     coordinator_report: Option<coordinator_report::Binding>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
@@ -182,6 +183,7 @@ impl ProductionToolPort {
             swarm_sessions: None,
             guidance_turn_id: None,
             managed_owner_guidance: false,
+            attended_tool_limit: None,
             coordinator_report: None,
             device_wait: None,
             timer_creation: None,
@@ -577,6 +579,10 @@ impl Drop for ProductionToolPort {
 }
 
 impl ToolPort for ProductionToolPort {
+    fn attended_tool_limit(&self) -> Option<u64> {
+        self.attended_tool_limit
+    }
+
     #[cfg(unix)]
     fn select_working_fact_input(&self, tokens: u64, cancel: &CancelToken) -> Option<super::ports::WorkingFactInput> {
         working_fact_context::select(&self.working_fact_context()?, self.working_files.as_ref()?, tokens, cancel)

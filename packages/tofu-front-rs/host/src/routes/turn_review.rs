@@ -563,6 +563,27 @@ async fn load_owned_artifact_meta(
     Ok(meta)
 }
 
+/// Requirement evidence never reads decisions, facts, or artifact output bodies.
+pub(crate) async fn read_turn_criteria(
+    routes: &NativeRoutes,
+    conversation: &str,
+    turn_id: &str,
+    owner: i64,
+    tenant: Option<&str>,
+) -> Result<Value, ReviewError> {
+    let turn = load_owned_ordinary_turn(routes, conversation, turn_id, owner).await?;
+    if turn.get("turnId").and_then(Value::as_str) != Some(turn_id)
+        || turn.get("conversationId").and_then(Value::as_str) != Some(conversation)
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    let record_turn_id = resolve_record_turn_id(routes, &turn, owner).await?;
+    let key = review_record_key(owner, tenant, "requirements", &json!([conversation, record_turn_id]));
+    let (requirements, revision) =
+        read_review_record(routes, TURN_REVIEW_NAMESPACE, &key, owner, tenant).await?;
+    Ok(project_criteria(&requirements, revision))
+}
+
 async fn build_turn_review_view(
     routes: &NativeRoutes,
     conv_id: &str,

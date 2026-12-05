@@ -3140,7 +3140,7 @@ request continuation and startup recovery of retained rows still await native
 delivery support. A new assignment blocker requires the assignment evidence
 reader. Each owned binding and due minute retains one scheduler row and one
 Worker record. A representative reservation for `/fixture/project` with the
-34-character Coordinator identifier encodes as 228 JSON bytes, excluding the
+37-character Coordinator identifier encodes as 228 JSON bytes, excluding the
 existing Worker envelope and indexes. Terminal records use the existing Worker
 retention behavior. A retained board without indexed task
 identities stays readable and awaits transcript-based history restoration before

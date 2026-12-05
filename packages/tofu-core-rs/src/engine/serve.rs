@@ -1471,6 +1471,8 @@ struct ServeContext {
     pyhost: Option<Arc<PyHostClient>>,
     browser: Arc<tofu_browser::bridge::BrowserBridge>,
     scratch: Option<ScratchBinding>,
+    #[cfg(target_os = "linux")]
+    skill_transfer_scratch: std::sync::OnceLock<Result<ScratchRoot, String>>,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -4165,6 +4167,8 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
                 )))
             }
         },
+        #[cfg(target_os = "linux")]
+        skill_transfer_scratch: std::sync::OnceLock::new(),
         shutdown: Arc::clone(&shutdown),
     });
 

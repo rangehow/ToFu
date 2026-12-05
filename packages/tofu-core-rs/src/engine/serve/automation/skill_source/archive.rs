@@ -1,32 +1,44 @@
 //! Receive one exact archive from the owner-bound native network host.
 use super::*;
+use crate::engine::scratch::{ScratchLease, ScratchRoot};
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-pub(super) struct ArchiveStage(PathBuf);
+pub(super) struct ArchiveStage {
+    lease: ScratchLease,
+    path: PathBuf,
+    relative: String,
+}
 
 impl ArchiveStage {
-    pub(super) fn open(data_root: &Path) -> Result<Self, String> {
-        let root = data_root
-            .canonicalize()
-            .map_err(|_| "The skill archive data directory is unavailable")?;
-        let root = root.join("automation-skill-transfers");
-        let checked = tofu_knowledge_studio::skills::automation_artifacts::op_check_dir(
-            &json!({"path":root,"create":true}),
-        )
-        .map_err(|_| "The private skill archive directory is unavailable")?;
-        if checked["ok"] != true {
-            return Err("The skill archive directory is not private".into());
-        }
-        super::metadata::private_stage(&root)
-            .map(Self)
-            .map_err(|_| "The private skill archive stage could not be prepared".into())
+    pub(super) fn open(
+        scratch: &ScratchRoot,
+        owner: u64,
+        task: &str,
+        data_root: &Path,
+    ) -> Result<Self, String> {
+        let lease = scratch
+            .acquire(owner, task, data_root)
+            .map_err(|_| "The private skill archive stage could not be prepared")?;
+        let path = super::metadata::private_stage(lease.path())
+            .map_err(|_| "The private skill archive transfer directory could not be prepared")?;
+        let relative = path
+            .strip_prefix(scratch.root())
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or("Invalid skill archive staging identity")?
+            .to_owned();
+        Ok(Self {
+            lease,
+            path,
+            relative,
+        })
     }
 
     pub(super) fn path(&self) -> &Path {
-        &self.0
+        &self.path
     }
 
     pub(super) fn fetch(
@@ -38,22 +50,17 @@ impl ArchiveStage {
     ) -> Result<PathBuf, String> {
         let owner = controller.ctx.owner_user_id;
         let host = network_host(controller)?;
-        let stage = self
-            .0
-            .file_name()
-            .and_then(std::ffi::OsStr::to_str)
-            .ok_or("Invalid skill archive staging identity")?;
         let receipt = host
             .request(
                 "native_skill_archive",
                 json!({
                     "owner_user_id":owner,"environment":source.environment,"source_id":source_id,
-                    "stage":stage,"credential":source.token,
+                    "stage":self.relative,"credential":source.token,
                 }),
                 Some(cancel),
             )
             .map_err(|_| "The managed skill archive could not be downloaded")?;
-        let archive = self.0.join("archive.zip");
+        let archive = self.path().join("archive.zip");
         verify_file(&archive, &receipt, cancel)?;
         Ok(archive)
     }
@@ -61,7 +68,7 @@ impl ArchiveStage {
 
 impl Drop for ArchiveStage {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.lease.release_if_idle(false);
     }
 }
 

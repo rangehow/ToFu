@@ -1758,7 +1758,7 @@ fn canonical_json_str(value: &Value) -> String {
     serde_json::to_string(&sort_json_value(value)).unwrap_or_else(|_| "{}".to_owned())
 }
 
-fn actor_subject_id(principal: &AuthContext, owner_id: i64) -> String {
+pub(super) fn actor_subject_id(principal: &AuthContext, owner_id: i64) -> String {
     if !principal.key_id.is_empty() {
         principal.key_id.clone()
     } else {
@@ -3229,6 +3229,45 @@ async fn handle_definition_publish(
             .into_response(method, path, request_id),
         );
     };
+    publish_definition(
+        routes, entity_id, method, path, ctx, scope, expected_rev, req_id, def_val,
+        None, request_id,
+    ).await
+}
+
+pub(super) async fn publish_responsibility_definition(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: &AuthContext,
+    definition: &Value,
+    publication: &tofu_contracts::project_responsibility::Publication,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    let (ctx, scope) = match require_manage_scopes(Some(principal)) {
+        Ok(pair) => pair,
+        Err(err) => return Some(err.into_response(method, path, request_id)),
+    };
+    let id = definition["id"].as_str()?;
+    publish_definition(
+        routes, id, method, path, ctx, scope, 0, id, definition, Some(publication), request_id,
+    ).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_definition(
+    routes: &NativeRoutes,
+    entity_id: &str,
+    method: &Method,
+    path: &str,
+    ctx: &AuthContext,
+    scope: Scope,
+    expected_rev: i64,
+    req_id: &str,
+    def_val: &Value,
+    responsibility: Option<&tofu_contracts::project_responsibility::Publication>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
     if let Err(err) = check_auto_json_bounds(def_val) {
         return Some(err.into_response(method, path, request_id));
     }
@@ -3826,6 +3865,9 @@ async fn handle_definition_publish(
         first_due_ms.map(Value::from).unwrap_or(Value::Null),
     );
     payload.insert("now_ms".to_owned(), Value::from(now_ms_val));
+    if let Some(publication) = responsibility {
+        payload.insert("responsibility".into(), json!(publication));
+    }
 
     let res = match routes
         .command("automation.definition.update", payload, None)

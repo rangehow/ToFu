@@ -2024,6 +2024,12 @@ async fn handle_coordination_dispatch_post(
             routes, method, path, headers, principal.expect("authenticated chat principal"), parsed, request_id,
         ).await);
     }
+    if path == "/api/v4/project/coordination/responsibilities" {
+        return Some(consultation::responsibility::create(
+            routes, method, path, headers, principal.expect("authenticated chat principal"),
+            parsed, request_id,
+        ).await);
+    }
     if matches!(path, "/api/v4/project/coordination/assignments" | "/api/v4/project/coordination/batches") {
         return Some(consultation::authorize(
             routes,

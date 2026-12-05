@@ -203,7 +203,7 @@ fn participant_evidence(
     Ok((valid, stopped))
 }
 
-fn check_participants(
+pub(crate) fn check_participants(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
     participants: [&str; 2],

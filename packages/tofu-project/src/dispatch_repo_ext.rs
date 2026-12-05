@@ -7,7 +7,8 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::sync::OnceLock;
+use tofu_contracts::project_responsibility::{schema as responsibility_schema, Allowance as ResponsibilityAllowance};
+pub use tofu_contracts::project_responsibility::definition as resp_build_definition;
 
 use crate::dispatch_core::{canonical_compact_json, scope_relative};
 use crate::error::{ProjectError, ProjectResult};
@@ -198,45 +199,10 @@ pub fn resp_validate_create(
     ))
 }
 
-struct ResponsibilityAllowance {
-    deadline: f64,
-    max_runs: u64,
-    total_tokens: u64,
-    per_run_tokens: u64,
-    per_run_seconds: u64,
-}
-
-fn responsibility_schema() -> &'static Value {
-    static SCHEMA: OnceLock<Value> = OnceLock::new();
-    SCHEMA.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../contracts/project_responsibility_v1.schema.json"))
-            .expect("project responsibility schema")
-    })
-}
-
 fn responsibility_allowance(request: &Value) -> ProjectResult<ResponsibilityAllowance> {
-    let schema = responsibility_schema();
-    let allowance = &request["allowance"];
-    let budget = &request["assignment"]["budget"];
-    let invalid = || ProjectError::ProjectDispatch("A finite consistent responsibility allowance is required".into());
-    let bounded = |value: &Value, schema: &Value| {
-        let max = schema["maximum"].as_u64().expect("responsibility maximum");
-        value.as_u64().filter(|value| (1..=max).contains(value)).ok_or_else(invalid)
-    };
-    let fields = &schema["$defs"]["allowance"]["properties"];
-    let create = &schema["$defs"]["create"]["properties"];
-    let token_schema = &create["assignment"]["allOf"][1]["properties"]["budget"]["properties"]["maxTokens"];
-    let limits = ResponsibilityAllowance {
-        deadline: allowance["deadline"].as_f64().filter(|value| value.is_finite() && *value > 0.0).ok_or_else(invalid)?,
-        max_runs: bounded(&allowance["maxRuns"], &fields["maxRuns"])?,
-        total_tokens: bounded(&allowance["maxTotalTokens"], &fields["maxTotalTokens"])?,
-        per_run_tokens: bounded(&budget["maxTokens"], token_schema)?,
-        per_run_seconds: bounded(&request["perRunSeconds"], &create["perRunSeconds"])?,
-    };
-    if budget["deadline"].as_f64() != Some(limits.deadline) || limits.per_run_tokens > limits.total_tokens {
-        return Err(invalid());
-    }
-    Ok(limits)
+    ResponsibilityAllowance::from_request(request).ok_or_else(|| {
+        ProjectError::ProjectDispatch("A finite consistent responsibility allowance is required".into())
+    })
 }
 
 pub fn resp_project_stopped(row: &Value, scope_changes: &[Value]) -> bool {
@@ -310,38 +276,6 @@ pub fn resp_settlement(child: &Value, execution: &Value, cancelling: bool) -> &'
     } else {
         "failed"
     }
-}
-
-pub fn resp_build_definition(view: &Value, project: &str) -> Value {
-    let req = view.get("request").unwrap_or(&Value::Null);
-    json!({
-        "schemaVersion": 1,
-        "id": view.get("automationId").cloned().unwrap_or(Value::Null),
-        "name": req.get("name").cloned().unwrap_or(Value::Null),
-        "enabled": true,
-        "trigger": req.get("trigger").cloned().unwrap_or(Value::Null),
-        "steps": [{
-            "id": "responsibility",
-            "action": "project.responsibility.run",
-            "after": [],
-            "arguments": {
-                "projectPath": project,
-                "responsibilityId": view.get("responsibilityId").cloned().unwrap_or(Value::Null),
-            },
-        }],
-        "policy": {
-            "maxRuntimeSeconds": req.get("perRunSeconds").cloned().unwrap_or(Value::Null),
-            "maxModelTokens": req
-                .get("assignment")
-                .and_then(|a| a.get("budget"))
-                .and_then(|b| b.get("maxTokens"))
-                .cloned()
-                .unwrap_or(Value::Null),
-            "overlap": "serialize",
-            "permissionMode": "auto",
-            "maxStepAttempts": 1,
-        },
-    })
 }
 
 fn responsibility_child_command(identity: &str, occurrence: &str) -> String {

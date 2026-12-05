@@ -332,7 +332,7 @@ fn validate_live(
     Ok(())
 }
 
-fn validate_participants(
+pub(in crate::ops) fn validate_participants(
     session: &Session<'_>,
     owner: i64,
     project: &str,

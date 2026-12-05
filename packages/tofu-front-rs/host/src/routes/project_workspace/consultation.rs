@@ -3,6 +3,7 @@
 mod admission;
 mod history;
 mod migration;
+pub(super) mod responsibility;
 pub(super) mod scope_change;
 pub(super) use admission::authorize;
 pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};

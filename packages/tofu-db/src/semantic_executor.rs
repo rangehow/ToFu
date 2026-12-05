@@ -10168,7 +10168,11 @@ fn compile_automation_run(
             "first_due_ms",
             "now_ms",
         ];
-        if payload.len() != fields.len() || fields.iter().any(|f| !payload.contains_key(*f)) {
+        let companion = payload.get("responsibility");
+        if payload.len() != fields.len() + usize::from(companion.is_some())
+            || companion.is_some_and(|value| !value.is_object())
+            || fields.iter().any(|field| !payload.contains_key(*field))
+        {
             return Err(SemanticExecutionError::InvalidPayload);
         }
         let request: crate::automation_definition::Request =

@@ -110,6 +110,7 @@ impl SessionConnector for SqlConnector {
             orchestration_role_execution: false,
             blocking_chat_completion: false,
             blocking_chat_events: false,
+            chat_stream_checkpoint: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -179,6 +180,8 @@ impl SessionConnector for SqlConnector {
             && health[tofu_db::headless_completion_sqlite::CAPABILITY] == 1;
         session.blocking_chat_events = session.blocking_chat_completion
             && health[tofu_db::headless_completion_sqlite::EVENTS_CAPABILITY] == 1;
+        session.chat_stream_checkpoint = session.blocking_chat_events
+            && health[tofu_db::headless_completion_sqlite::STREAM_CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -228,6 +231,7 @@ struct SqlSession {
     orchestration_role_execution: bool,
     blocking_chat_completion: bool,
     blocking_chat_events: bool,
+    chat_stream_checkpoint: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -826,6 +830,12 @@ impl SessionTransport for SqlSession {
         if blocking_chat_checkpoint && !blocking_chat::checkpoint(payload, self.owner) {
             return Ok(refusal("database_forbidden", "Invalid owner-scoped blocking completion checkpoint"));
         }
+        let streaming_chat_checkpoint = blocking_chat_checkpoint
+            && payload.get("value").is_some_and(|record| record[blocking_chat::STREAM_RECORD_SCOPE] == true);
+        let streaming_chat_delta = operation == "event.append" && payload.contains_key(blocking_chat::DELTA_SCOPE);
+        if streaming_chat_delta && !blocking_chat::delta(payload, self.owner) {
+            return Ok(refusal("database_forbidden", "Invalid owner-scoped streaming completion delta"));
+        }
         let blocking_chat_replay = self.blocking_chat_completion
             && operation == "task_results.replay_get"
             && blocking_chat::replay(payload);
@@ -1174,7 +1184,9 @@ impl SessionTransport for SqlSession {
             )
         {
             Some("command")
-        } else if blocking_chat_checkpoint && self.blocking_chat_completion {
+        } else if (streaming_chat_checkpoint || streaming_chat_delta) && self.chat_stream_checkpoint {
+            Some("command")
+        } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && self.blocking_chat_completion {
             Some("command")
         } else if blocking_chat_replay || blocking_chat_event_read {
             Some("query")

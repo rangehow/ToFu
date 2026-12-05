@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 
 mod client_task;
 pub(crate) mod task_journal;
-use task_journal::TaskJournal;
+use task_journal::{SqliteChatMode, TaskJournal};
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
@@ -366,11 +366,11 @@ async fn persist_task_upsert(
     model: &str,
     messages: &[Value],
     provider_id: Option<&str>,
-    sqlite_blocking_completion: bool,
+    sqlite_chat_mode: Option<SqliteChatMode>,
 ) -> Result<TaskJournal, RouteStorageError> {
     let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
-    if sqlite_blocking_completion {
-        journal.scope_sqlite_blocking_completion();
+    if let Some(mode) = sqlite_chat_mode {
+        journal.scope_sqlite_completion(mode);
     }
     let mut details = json!({"model": model});
     if let Some(provider_id) = provider_id {
@@ -672,11 +672,21 @@ async fn handle_chat_completions(
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let completion_id = format!("chatcmpl-{task_id}");
+    let sqlite_chat_mode = if conv_id.as_deref().is_none_or(str::is_empty)
+        && routes.route_store().bound_sqlite_owner().is_some()
+    {
+        match (stream, target.protocol.as_str()) {
+            (false, _) => Some(SqliteChatMode::Blocking),
+            (true, "openai") => Some(SqliteChatMode::Streaming),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
         Some(&target.provider_id),
-        !stream && conv_id.as_deref().is_none_or(str::is_empty)
-            && routes.route_store().bound_sqlite_owner().is_some(),
+        sqlite_chat_mode,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -976,7 +986,7 @@ async fn handle_agent_run(
         }
     }
     let mut journal = match persist_task_upsert(
-        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None, false,
+        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None, None,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

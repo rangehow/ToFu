@@ -920,9 +920,6 @@ fn exercise_public_canonical_chat_completion(
     unavailable["model"]["creator_id"] = json!("unconfigured-creator");
     app.request("POST", endpoint, TOKEN, Some(unavailable), 503);
     if sqlite {
-        let mut streaming = request.clone();
-        streaming["stream"] = json!(true);
-        app.request("POST", endpoint, TOKEN, Some(streaming), 422);
         let mut attached = request.clone();
         attached["conversation_id"] = json!(CONVERSATION);
         app.request("POST", endpoint, TOKEN, Some(attached), 422);
@@ -1060,6 +1057,37 @@ fn public_canonical_chat_completion_sqlite() {
     drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }
+fn open_chat_completion_stream(
+    app: &ComposedHttp,
+    request: Value,
+) -> (String, BufReader<TcpStream>) {
+    let request = request.to_string();
+    let mut socket = TcpStream::connect(app.address).unwrap();
+    socket.set_read_timeout(Some(WATCHDOG)).unwrap();
+    write!(socket,
+        "POST /api/v4/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}",
+        app.address, request.len(),
+    ).unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 200 "), "{line}");
+    let mut task_id = None;
+    loop {
+        line.clear();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("x-tofu-task-id") {
+                task_id = Some(value.trim().to_owned());
+            }
+        }
+    }
+    (task_id.expect("stream exposes its durable task ID"), reader)
+}
+
 #[test]
 fn public_headless_chat_stream_requires_provider_terminal_evidence() {
     const PARTIAL: &str = "A partial response";
@@ -1109,32 +1137,16 @@ fn public_headless_chat_stream_requires_provider_terminal_evidence() {
         ("http error", "error"),
         ("complete", "done"),
     ] {
-        let request = json!({
-            "model":{"creator_id":"openai","model_id":"gpt-4.1"},
-            "messages":[{"role":"user","content":scenario}],
-            "stream":true,
-        })
-        .to_string();
-        let mut socket = TcpStream::connect(app.address).unwrap();
-        socket.set_read_timeout(Some(WATCHDOG)).unwrap();
-        write!(socket,
-            "POST /api/v4/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}",
-            app.address, request.len(),
-        ).unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).unwrap();
-        let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        assert!(
-            headers.starts_with("HTTP/1.1 200 "),
-            "{scenario}: {headers}"
+        let (task_id, mut stream) = open_chat_completion_stream(
+            &app,
+            json!({
+                "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+                "messages":[{"role":"user","content":scenario}],
+                "stream":true,
+            }),
         );
-        let task_id = headers
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case("x-tofu-task-id"))
-            .unwrap()
-            .1
-            .trim();
+        let mut body = String::new();
+        stream.read_to_string(&mut body).unwrap();
         let snapshot = client.query(
             "task_results.replay_get",
             json!({"key":task_id,"user_id":OWNER_ID,"include_terminal_payload":true,"include_metadata":true}).as_object(),
@@ -1156,5 +1168,161 @@ fn public_headless_chat_stream_requires_provider_terminal_evidence() {
     drop(app);
     drop(client);
     db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_sqlite_chat_stream_settles_and_replays_after_client_disconnect() {
+    use tofu_db::headless_completion_sqlite::DELTA_SCOPE;
+
+    let root = unique_test_dir("sqlite-chat-stream-disconnect");
+    let storage = root.join("storage.json");
+    let sidecar = SqlSidecar::start(&root, &storage);
+    let owner = sidecar.client(&storage);
+    sqlite_fixture_command(
+        &sidecar.backend,
+        "credential.create",
+        "sqlite-chat-stream",
+        json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"sqlite-chat-stream",
+            "name":"SQLite stream owner","prefix":"tofu_live_","scopes":["chat","tasks"],
+            "secret_hash":format!("{:x}",sha2::Sha256::digest(TOKEN)), "rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,
+        }),
+    );
+    let foreign_http = foreign_task_reader(&root, &storage, &|id, body| {
+        sqlite_fixture_command(&sidecar.backend, "credential.create", id, body);
+    });
+    let foreign = sidecar.client(&root.join("foreign-storage.json"));
+    let (release, released) = mpsc::channel();
+    let released = Mutex::new(released);
+    let calls = Arc::new(AtomicU64::new(0));
+    let observed = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["model"], "gpt-4.1-wire-routed");
+        assert_eq!(request["stream"], true);
+        observed.fetch_add(1, Ordering::SeqCst);
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &sse_text("first ")).unwrap();
+        if released.lock().unwrap().recv_timeout(WATCHDOG).is_err() {
+            return;
+        }
+        let tail = sse_text("second") + &sse_finish("stop") + "data: [DONE]\n\n";
+        sse_chunk(&mut socket, &tail).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    seed_sql_fixture_model_route(
+        &sidecar.backend,
+        &root.join("data/config"),
+        &provider.base_url(),
+    );
+
+    let app = ComposedHttp::start(&root, &storage);
+    let (task_id, mut stream) = open_chat_completion_stream(
+        &app,
+        json!({
+            "model":{"creator_id":"openai","model_id":"gpt-4.1"},
+            "messages":[{"role":"user","content":"Write two fragments."}],
+            "stream":true,
+        }),
+    );
+    let first = read_task_stream_event(&mut stream, &mut Vec::new()).unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "first ");
+    let out_of_order = |actor, sequence| {
+        json!({
+            (DELTA_SCOPE):true,"task_id":task_id,"user_id":actor,"sequence":sequence,
+            "event":{"taskId":task_id,"type":"delta","seq":sequence,"content":"unexpected"},
+        })
+    };
+    let foreign_write = out_of_order(OWNER_ID + 1, 3);
+    assert_eq!(
+        foreign
+            .command(
+                "event.append",
+                foreign_write.as_object(),
+                Some("foreign-delta"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    let gap = out_of_order(OWNER_ID, 4);
+    assert_eq!(
+        owner
+            .command("event.append", gap.as_object(), Some("gap-delta"), None)
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    drop(stream);
+    release.send(()).unwrap();
+
+    let checkpoint = wait_until("detached SQLite stream settlement", || {
+        let row = owner.query(
+            "task_results.replay_get",
+            json!({"key":task_id,"user_id":OWNER_ID,"include_terminal_payload":true,"include_metadata":true}).as_object(),
+            None,None,
+        ).ok()?;
+        matches!(row["status"].as_str(), Some("done" | "error" | "aborted")).then_some(row)
+    });
+    assert_eq!(checkpoint["status"], "done");
+    assert_eq!(checkpoint["content"], "first second");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let after_terminal = out_of_order(OWNER_ID, 5);
+    assert_eq!(
+        owner
+            .command(
+                "event.append",
+                after_terminal.as_object(),
+                Some("closed-delta"),
+                None
+            )
+            .unwrap_err()
+            .code,
+        "database_conflict"
+    );
+    drop(app);
+
+    let events_path = format!("/api/v4/tasks/{task_id}/events");
+    let reopened = ComposedHttp::start(&root, &storage);
+    let replay = reopened.request("GET", &events_path, TOKEN, None, 200);
+    let events = replay["data"]["events"].as_array().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["start", "delta", "delta", "done"]
+    );
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["seq"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        [1, 2, 3, 4]
+    );
+    assert_eq!(events[1]["content"], "first ");
+    assert_eq!(events[2]["content"], "second");
+    assert_eq!(events[3]["content"], "first second");
+    let remaining = completed_stream_events(
+        &reopened,
+        &format!("/api/v4/tasks/{task_id}/stream?cursor=3"),
+    );
+    assert_eq!(
+        remaining
+            .iter()
+            .map(|event| event["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["delta", "done"]
+    );
+    foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
+
+    drop(reopened);
+    drop(foreign_http);
+    drop(foreign);
+    drop(owner);
+    drop(sidecar);
     fs::remove_dir_all(root).unwrap();
 }

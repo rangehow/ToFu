@@ -48,6 +48,8 @@ mod orchestration_control;
 mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]
 mod project_lead_deliverables;
+#[path = "support/conversation_wire.rs"]
+mod conversation_wire;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/router_reads.rs"]

@@ -101,8 +101,9 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         .canonicalize()
         .unwrap();
     let wire = root.join("tool-wire.log");
+    let peer_state = root.join("peer-state");
     let settings = json!({
-        "enabled":true,"command":"node","args":[replay,case,wire],"disabled_tools":["disabled"],
+        "enabled":true,"command":"node","args":[replay,case,wire,peer_state],"disabled_tools":["disabled"],
     });
     let mut disabled = settings.clone();
     disabled["enabled"] = json!(false);
@@ -257,6 +258,38 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     std::fs::remove_file(owner_config).unwrap();
     owner_mcp_config(&root, json!({"fixture":settings,"offline":disabled}));
 
+    // An exited peer must not satisfy a repeated connection from its old receipt.
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), baseline);
+    let pid_text = std::fs::read_to_string(peer_state.with_extension("pids")).unwrap();
+    let pid = pid_text.trim().parse::<u32>().unwrap();
+    assert!(pid > 1);
+    assert!(Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    let proc_dir = PathBuf::from(format!("/proc/{pid}"));
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    while proc_dir.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "fixture MCP process did not exit"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let recovered = json_response(&connect("owner-scope", "fixture"), 200);
+    assert_eq!(recovered["data"]["execution"]["reused"], false);
+    let recovered_wire = std::fs::read_to_string(&wire).unwrap();
+    assert_eq!(
+        recovered_wire.matches("\"method\":\"initialize\"").count(),
+        2
+    );
+    assert_eq!(
+        recovered_wire.matches("\"method\":\"tools/list\"").count(),
+        2
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);
     std::fs::write(&state, incarnation.to_string()).unwrap();
@@ -264,6 +297,6 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         json_response(&read(), 503)["code"],
         "mcp_runtime_unavailable"
     );
-    assert_eq!(std::fs::read_to_string(&wire).unwrap(), baseline);
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
     mcp.close();
 }

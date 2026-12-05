@@ -351,7 +351,9 @@ impl Bridge {
         let _guard = lock.lock().await;
         {
             let state = self.lock();
-            if let Some(handle) = state.servers.get(name).filter(|handle| handle.session.is_some()) {
+            if let Some(handle) = state.servers.get(name).filter(|handle| {
+                handle.session.as_ref().is_some_and(|session| !session.is_transport_closed())
+            }) {
                 if handle.config != config {
                     return json!({"error":"mcp_connect_config_changed"});
                 }

@@ -17,14 +17,48 @@ const MODEL: &str = "fixture-voice";
 fn sqlite_native_swarm_dispatch_runs_the_advertised_worker() {
     let root = scratch("sqlite-native-swarm-dispatch");
     let sidecar = super::manual_compaction_sql::Sidecar::start(&root);
-    let connection = json!({
-        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
-        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    let sqlite_connection = |port| json!({
+        "host":"127.0.0.1","port":port,"token":TOKEN,"backend":"sqlite",
+        "protocol":"storage.v1","ownerId":1,
     });
+    let connection = sqlite_connection(sidecar.authority.port);
     let client = connect_authority(&root, &connection);
+    let wrong_owner = client.command(
+        "swarm.session.save",
+        json!({"save_mode":"native_launch","user_id":2}).as_object(),
+        Some("foreign-swarm-owner"),
+        None,
+    ).unwrap_err();
+    assert_eq!(wrong_owner.code, "database_forbidden");
+    assert!(sidecar.try_seed("worker_job.enqueue", json!({
+        "user_id":1,"task_kind":"swarm-native-worker",
+        "task_id":"swarm-native-worker:fixture","idempotency_key":"forged",
+    }), "forged-swarm-worker").is_err());
     let run = run_round(&root, &connection, &client, 1, OBJECTIVE, CHILD_RESULT);
-    let (_, archive) = read_archive(&client, &run);
+    let (key, archive) = read_archive(&client, &run);
     assert_eq!(archive["value"]["result"]["final_answer"], CHILD_RESULT);
+    assert!(sidecar.try_seed("record.delete", json!({
+        "namespace":"swarm.run_results.v1","key":key,"user_id":1,
+        "expected_version":archive["version"],
+    }), "delete-active-native-archive").is_err());
+    const SECOND: &str = "The SQLite child verified PINE_73.";
+    let second = run_round(&root, &connection, &client, 2, "Return marker PINE_73.", SECOND);
+    assert_ne!(run, second);
+    drop(client);
+    drop(sidecar);
+    let sidecar = super::manual_compaction_sql::Sidecar::start(&root);
+    let connection = sqlite_connection(sidecar.authority.port);
+    let client = connect_authority(&root, &connection);
+    let cold = launch_server(&root, &connection, false);
+    let older = json_response(&get(cold.address,
+        &format!("/api/v4/swarm/status/{SWARM}?run={run}&agent=native-agent")), 200);
+    assert_eq!(older["data"]["source"], "run_record", "{older}");
+    assert_eq!(older["data"]["swarm_run_id"], run);
+    let (_, old_archive) = read_archive(&client, &run);
+    assert_eq!(old_archive["value"]["sealedByTeardown"], true);
+    assert_eq!(old_archive["value"]["result"]["final_answer"], CHILD_RESULT);
+    let (_, new_archive) = read_archive(&client, &second);
+    assert_eq!(new_archive["value"]["result"]["final_answer"], SECOND);
 }
 
 #[test]

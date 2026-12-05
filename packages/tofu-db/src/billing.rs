@@ -968,7 +968,95 @@ pub(crate) fn wallet_settle(
     t: &mut AuthorityTransaction,
     q: &WalletSettleRequest,
 ) -> io::Result<Vec<u8>> {
-    reject_timer_wallet_mutation(&q.ref_id)?;
+    if q.ref_id.starts_with(MODEL_CHECK_REQUEST_PREFIX) {
+        let release = find_timer_ledger(db, t, &q.user_id, "reserve_release", "reserve", &q.ref_id)?;
+        let debit = find_timer_ledger(db, t, &q.user_id, "debit", "task", &q.ref_id)?;
+        let reserved = i64::try_from(q.reserved_micro).ok();
+        let actual = i64::try_from(q.actual_micro).ok().and_then(i64::checked_neg);
+        if reserved.is_none() || actual.is_none()
+            || release["amount_micro"].as_i64() != reserved
+            || debit["amount_micro"].as_i64() != actual
+        {
+            reject_timer_wallet_mutation(&q.ref_id)?;
+        }
+        return encode(&json!({"applied":false,"wallet":wallet_value(&read_wallet(db,t,&q.user_id)?)}));
+    }
+    wallet_settle_inner(db, t, q)
+}
+
+fn find_timer_ledger(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    wallet: &str,
+    kind: &str,
+    reference_type: &str,
+    request: &str,
+) -> io::Result<Value> {
+    ledger_find(db, t, wallet, kind, reference_type, request)?
+        .map(|raw| serde_json::from_slice(&raw).map_err(Into::into))
+        .transpose()
+        .map(|entry| entry.unwrap_or(Value::Null))
+}
+
+pub(crate) fn timer_model_transport_hold(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    payer: &ModelCheckPayer,
+    claim: &EvaluationClaim,
+) -> io::Result<(i64, bool)> {
+    let reserve = find_timer_ledger(db, t, &payer.wallet, "reserve", "reserve", &payer.request_id)?;
+    let admission = find_timer_ledger(db, t, &payer.wallet, "request_admission", "reserve", &payer.request_id)?;
+    payer.transport_hold(claim, &reserve, &admission).ok_or_else(|| {
+        err(io::ErrorKind::PermissionDenied, "Timer transport differs from its paid admission")
+    })
+}
+
+/// The timer transaction has already excluded any possible provider entry.
+pub(crate) fn settle_unstarted_model_check(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    payer: &ModelCheckPayer,
+    held: i64,
+    at_seconds: u64,
+) -> io::Result<()> {
+    let note = payer.zero_invoice(t.owner_user_id(), held).to_string();
+    let invoice = WalletApplyRequest {
+        user_id: payer.wallet.clone(),
+        ref_id: payer.request_id.clone(),
+        kind: BILLING_REQUEST_INVOICE_KIND.into(),
+        ref_type: "reserve".into(),
+        amount_micro: 0,
+        note: note.clone(),
+        ledger_id: format!("{}:invoice", payer.request_id),
+        occurred_at: at_seconds,
+        allow_negative: true,
+    };
+    let settled = WalletSettleRequest {
+        user_id: payer.wallet.clone(),
+        ref_id: payer.request_id.clone(),
+        reserved_micro: u64::try_from(held).map_err(|_| err(io::ErrorKind::InvalidData, "Invalid timer hold"))?,
+        actual_micro: 0,
+        note: "Timer cancelled before provider entry".into(),
+        release_id: format!("{}:release", payer.request_id),
+        debit_id: format!("{}:debit", payer.request_id),
+        occurred_at: at_seconds,
+    };
+    let applied: Value = serde_json::from_slice(&wallet_apply_inner(db, t, &invoice)?)?;
+    if applied["applied"] != true {
+        return Err(err(io::ErrorKind::AlreadyExists, "Timer wallet invoice is already recorded"));
+    }
+    let applied: Value = serde_json::from_slice(&wallet_settle_inner(db, t, &settled)?)?;
+    if applied["applied"] != true {
+        return Err(err(io::ErrorKind::AlreadyExists, "Timer wallet was already settled"));
+    }
+    Ok(())
+}
+
+fn wallet_settle_inner(
+    db: &AuthorityDatabase,
+    t: &mut AuthorityTransaction,
+    q: &WalletSettleRequest,
+) -> io::Result<Vec<u8>> {
     if ledger_find(db, t, &q.user_id, "debit", "task", &q.ref_id)?.is_some() {
         return encode(
             &json!({"applied":false,"wallet":wallet_value(&read_wallet(db,t,&q.user_id)?)}),

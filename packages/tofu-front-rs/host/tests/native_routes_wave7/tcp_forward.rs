@@ -230,8 +230,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         home_binding().await.unwrap().unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
-    let share = json!({"operation":"share_tcp_service","endpoint":endpoint,
-        "service_id":"fixture","audience":"home_and_paired_nodes"});
+    let share = json!({"operation":"share_named_service","service_id":"fixture","paired_nodes":true});
     let (status, _, draft) = send_raw(
         address,
         "POST",
@@ -241,10 +240,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     )
     .await;
     assert_eq!(status, 201, "{draft}");
-    assert_eq!(
-        draft["data"]["preview"]["intent"]["audience"],
-        "home_and_paired_nodes"
-    );
+    let preview = &draft["data"]["preview"]["intent"];
+    assert_eq!(preview["operation"], "share_tcp_service");
+    assert_eq!(preview["endpoint"], endpoint);
+    assert_eq!(preview["audience"], "home_and_paired_nodes");
     let confirm = format!(
         "{reviews}/{}/confirm",
         draft["data"]["id"].as_str().unwrap()

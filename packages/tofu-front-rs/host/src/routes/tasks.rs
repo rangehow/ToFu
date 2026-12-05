@@ -25,6 +25,7 @@
 //!   `DELETE /api/v4/tasks/{id}` (process-local task starters & abort signals).
 
 mod current_attempt;
+mod native_trace;
 mod round_receipt;
 
 use crate::auth::AuthContext;
@@ -2493,6 +2494,22 @@ async fn handle_task_trace(
     let Some(owner) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
+
+    if let Some(attempt_id) = tofu_contracts::conversation_task_read::attempt_id(task_id)
+        .filter(|attempt| !attempt.contains("#agent:"))
+    {
+        let response = match native_trace::read(routes, owner, task_id, attempt_id).await {
+            Ok(Some(document)) => v4_conditional_read_response(method, headers, &document, request_id),
+            Ok(None) => v4_not_found(method, "Task not found", path, request_id),
+            Err(_) => crate::routes::v4_service_unavailable(
+                method,
+                "Trace evidence temporarily unavailable",
+                path,
+                request_id,
+            ),
+        };
+        return Some(response);
+    }
 
     let durable = read_persisted_task_trace(routes, task_id, owner).await;
     let is_active_worker = has_active_worker_for_task(routes, owner, task_id).await;

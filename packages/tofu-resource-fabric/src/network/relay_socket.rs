@@ -2,8 +2,10 @@
 
 use super::public_page::{PublicPage, PublicPageReply, MAX_REPLY_BYTES};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
+use crate::workspace_mutation::WorkspaceMutationRequest;
 use sha2::{Digest, Sha256};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
+use std::net::Shutdown;
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixStream};
@@ -69,6 +71,31 @@ pub fn request_workspace_read(
             stream.take(u16::MAX.into()).read_to_string(&mut message)?;
             Err(io::Error::other(message))
         }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+/// A zero payload length selects the mutation frame. Its JSON body ends at
+/// the client's write shutdown, so tool content can exceed the URL frame.
+/// An I/O failure after sending the frame leaves the write outcome unknown.
+pub fn request_workspace_mutation(
+    mut stream: UnixStream,
+    owner: u64,
+    request: &WorkspaceMutationRequest,
+) -> io::Result<Result<String, String>> {
+    send(&mut stream, owner, &[])?;
+    let mut body = BufWriter::new(&mut stream);
+    serde_json::to_writer(&mut body, request).map_err(io::Error::other)?;
+    body.flush()?;
+    drop(body);
+    stream.shutdown(Shutdown::Write)?;
+    let mut status = [0];
+    stream.read_exact(&mut status)?;
+    let mut message = String::new();
+    stream.take(u16::MAX.into()).read_to_string(&mut message)?;
+    match status[0] {
+        0 => Ok(Ok(message)),
+        1 => Ok(Err(message)),
         _ => Err(io::ErrorKind::InvalidData.into()),
     }
 }

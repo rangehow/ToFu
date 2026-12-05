@@ -82,6 +82,10 @@ mod native_resource_manifest;
 mod desktop_registry_reads;
 #[path = "support/timer_sqlite.rs"]
 mod timer_sqlite;
+#[path = "support/billing_reads.rs"]
+mod billing_reads;
+#[path = "support/admin_user_read.rs"]
+mod admin_user_read;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

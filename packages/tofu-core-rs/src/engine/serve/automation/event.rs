@@ -19,14 +19,6 @@ pub(in crate::engine::serve) fn execute(
     }
 }
 
-struct Delivery<'a> {
-    ctx: &'a ServeContext,
-    claim: &'a WorkerClaim,
-    id: &'a str,
-    tenant: &'a str,
-    prefix: String,
-}
-
 fn deliver(
     ctx: &ServeContext,
     job: &Value,
@@ -52,7 +44,7 @@ fn deliver(
     .map_err(|error| error.to_string())?;
     let prefix = repo_prefix_op(&json!({"owner_id":owner,"tenant":tenant}))
         .map_err(|error| error.message)?;
-    let delivery = Delivery {
+    let delivery = TriggerProducer {
         ctx,
         claim,
         id,
@@ -134,7 +126,7 @@ fn deliver(
     Ok(())
 }
 
-impl Delivery<'_> {
+impl TriggerProducer<'_> {
     fn admit(&self, pointer: &Value, event: &Value) -> Result<(), String> {
         let owner = self.ctx.owner_user_id;
         let id = pointer["id"]
@@ -183,37 +175,7 @@ impl Delivery<'_> {
         {
             return Ok(());
         }
-        let mut run = new_run_op(&json!({
-            "definition_id":id,"definition_version":row["version"],
-            "stored":definition,"trigger":event,"now":now_secs(),
-        }))
-        .map_err(|error| error.message)?;
-        let run_id = run["id"]
-            .as_str()
-            .ok_or("Automation occurrence identity is missing")?;
-        let run_key = format!("{}{run_id}", self.prefix);
-        run["ownerId"] = json!(owner);
-        run["tenantId"] = pointer["tenantId"].clone();
-        run["jobId"] = json!(format!(
-            "automation-run:{:x}",
-            Sha256::digest(run_key.as_bytes())
-        ));
-        run["principal"] = definition["grant"]["principal"].clone();
-        let request = json!({
-            "user_id":owner,"tenant_id":self.tenant,"run_key":run_key,"run":run,
-            "now_ms":now_unix_ms(),"definition_key":key,"definition_revision":row["version"],
-            "definition_digest":pointer["definitionDigest"],
-            "producer_fence":{"jobId":self.id,"workerId":self.claim.worker_id,"token":self.claim.fencing_token},
-        });
-        let receipt = self
-            .ctx
-            .client
-            .command("automation.run.admit", request.as_object(), None, None)
-            .map_err(|error| error.message)?;
-        if receipt["run"]["value"]["id"] != run["id"] || receipt["job"]["taskId"] != run["jobId"] {
-            return Err("Automation occurrence admission receipt differs".into());
-        }
-        Ok(())
+        self.admit_occurrence(&key, &row, event)
     }
 
     fn settle(&self, payload: &Value, mode: &str, next: Value) -> Result<Value, String> {

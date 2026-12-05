@@ -167,24 +167,35 @@ pub(crate) async fn handle(
                 Ok(m) => m,
                 Err(msg) => return Some(v4_bad_request(method, &msg, path, request_id)),
             };
+            let target = match parsed.get("server") {
+                Some(Value::String(name)) => Some(name.trim()).filter(|name| !name.is_empty()),
+                None => None,
+                _ => return Some(v4_bad_request(method, "The MCP server name must be a string.", path, request_id)),
+            };
+            if let Some(target) = target {
+                let unavailable = || crate::routes::v4_problem_with_code(
+                    method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
+                    "The resident MCP owner could not confirm disconnection.", path, request_id,
+                );
+                let (Some(principal), Some(port)) = (principal, routes.task_execution()) else {
+                    return Some(unavailable());
+                };
+                let principal = principal.clone();
+                let port = port.clone();
+                let target = target.to_owned();
+                let result = tokio::task::spawn_blocking(move || {
+                    port.disconnect_configured_mcp(&principal, &target)
+                }).await;
+                return Some(match result {
+                    Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                    Ok(Err(error)) => crate::routes::v4_problem(
+                        method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                    ),
+                    Err(_) => unavailable(),
+                });
+            }
             if is_split_execution() || routes.has_execution_activity() {
                 return None;
-            }
-            let target = parsed
-                .get("server")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .unwrap_or("");
-            if !target.is_empty() {
-                return Some(v4_json_response(
-                    method,
-                    StatusCode::OK,
-                    &json!({
-                        "message": format!("Disconnected from \"{target}\""),
-                        "execution": { "state": "not_split" },
-                    }),
-                    request_id,
-                ));
             }
             let cfg = load_owner_mcp_config(routes, owner);
             let mut exec_map = Map::new();

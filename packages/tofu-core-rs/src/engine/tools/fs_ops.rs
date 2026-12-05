@@ -19,13 +19,18 @@ use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use serde_json::Value;
-use tofu_resource_fabric::{workspace::WORKSPACE_URI_PREFIX, workspace_file::FilePrefix};
+use crate::engine::types::ToolRun;
+use tofu_resource_fabric::{
+    workspace::WORKSPACE_URI_PREFIX,
+    workspace_file::FilePrefix,
+    workspace_mutation::{FileMutation, TextEdit, WorkspaceMutationRequest},
+};
+pub use tofu_resource_fabric::workspace_mutation::looks_binary;
 
 /// Default line/byte read ceilings matching the bounded `read_file` surface.
 pub const DEFAULT_READ_MAX_LINES: usize = 800;
 pub const DEFAULT_READ_MAX_BYTES: usize = 64 * 1024;
 pub use tofu_resource_fabric::workspace_file::HARD_READ_MAX_BYTES;
-const BINARY_SNIFF_BYTES: usize = 8192;
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -414,24 +419,6 @@ pub fn atomic_write_file(target: &Path, data: &[u8]) -> io::Result<()> {
 
 // ── Binary detection & bounded read ──────────────────────────────────────────
 
-pub fn looks_binary(sample: &[u8]) -> bool {
-    let inspect = &sample[..sample.len().min(BINARY_SNIFF_BYTES)];
-    if inspect.is_empty() {
-        return false;
-    }
-    if inspect.contains(&0) {
-        return true;
-    }
-    if std::str::from_utf8(inspect).is_ok() {
-        return false;
-    }
-    let non_text = inspect
-        .iter()
-        .filter(|&&b| b < 0x09 || (b > 0x0d && b < 0x20))
-        .count();
-    non_text * 10 > inspect.len() * 3
-}
-
 /// Read a file with one brief retry on FUSE rename-window `ENOENT`.
 fn read_bounded_bytes(path: &Path, limit: usize) -> io::Result<(Vec<u8>, bool)> {
     let mut attempt = 0;
@@ -621,13 +608,18 @@ pub(super) fn tool_read_file_with(
 }
 
 /// Execute `write_file` under the per-path sorted mutex with atomic replacement.
-pub fn tool_write_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+pub fn tool_write_file(
+    workspace: &Path,
+    mutex: &FileEditMutex,
+    args: &Value,
+    registered_mutate: impl FnOnce(WorkspaceMutationRequest) -> ToolRun,
+) -> ToolRun {
     let Some(rel) = args
         .get("path")
         .or_else(|| args.get("Path"))
         .and_then(Value::as_str)
     else {
-        return ("Error: write_file requires path".into(), true);
+        return ToolRun::Finished { output: "Error: write_file requires path".into(), is_error: true };
     };
     let content = args
         .get("content")
@@ -645,6 +637,24 @@ pub fn tool_write_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) ->
         .and_then(Value::as_bool)
         .unwrap_or(true);
 
+    if rel.starts_with(WORKSPACE_URI_PREFIX) {
+        return registered_mutate(WorkspaceMutationRequest {
+            uri: rel.into(),
+            operation: FileMutation::Write { content: content.into(), append, overwrite },
+        });
+    }
+    let (output, is_error) = write_local_file(workspace, mutex, rel, content, append, overwrite);
+    ToolRun::Finished { output, is_error }
+}
+
+fn write_local_file(
+    workspace: &Path,
+    mutex: &FileEditMutex,
+    rel: &str,
+    content: &str,
+    append: bool,
+    overwrite: bool,
+) -> (String, bool) {
     let target = match resolve_confined_path(workspace, rel) {
         Ok(p) => p,
         Err(err) => return (format!("Error writing {rel}: {err}"), true),
@@ -695,9 +705,7 @@ pub fn tool_write_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) ->
 
 struct ParsedEdit {
     rel_path: String,
-    target: String,
-    replacement: String,
-    replace_all: bool,
+    edit: TextEdit,
 }
 
 fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdit, String> {
@@ -738,42 +746,65 @@ fn parse_edit_entry(default_path: Option<&str>, obj: &Value) -> Result<ParsedEdi
         .unwrap_or(false);
     Ok(ParsedEdit {
         rel_path: rel_path.to_owned(),
-        target: target.to_owned(),
-        replacement: replacement.to_owned(),
-        replace_all,
+        edit: TextEdit {
+            target: target.to_owned(),
+            replacement: replacement.to_owned(),
+            replace_all,
+        },
     })
 }
 
-/// Execute `edit_file` under per-path sorted mutexes (**NO workspace lease**),
-/// validating every match before atomically writing any modified file.
-pub fn tool_edit_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
+/// Route an exact edit to one registered file or to the project filesystem.
+pub fn tool_edit_file(
+    workspace: &Path,
+    mutex: &FileEditMutex,
+    args: &Value,
+    registered_mutate: impl FnOnce(WorkspaceMutationRequest) -> ToolRun,
+) -> ToolRun {
+    let edits = match parse_edits(args) {
+        Ok(edits) => edits,
+        Err(error) => return ToolRun::Finished { output: format!("Error: {error}"), is_error: true },
+    };
+    if let Some(registered) = edits.iter().find(|edit| edit.rel_path.starts_with(WORKSPACE_URI_PREFIX)) {
+        let uri = registered.rel_path.clone();
+        if edits.iter().any(|edit| edit.rel_path != uri) {
+            return ToolRun::RefusedBeforeEntry {
+                reason: "Use one logical workspace file per edit call.".into(),
+            };
+        }
+        return registered_mutate(WorkspaceMutationRequest {
+            uri,
+            operation: FileMutation::Edit {
+                edits: edits.into_iter().map(|entry| entry.edit).collect(),
+            },
+        });
+    }
+    let (output, is_error) = edit_local_files(workspace, mutex, edits);
+    ToolRun::Finished { output, is_error }
+}
+
+fn parse_edits(args: &Value) -> Result<Vec<ParsedEdit>, String> {
     let default_path = args
         .get("path")
         .or_else(|| args.get("Path"))
         .and_then(Value::as_str);
 
-    let edits: Vec<ParsedEdit> = if let Some(batch) = args.get("edits").and_then(Value::as_array) {
+    if let Some(batch) = args.get("edits").and_then(Value::as_array) {
         if batch.is_empty() {
-            return (
-                "Error: edit_file edits array must not be empty".into(),
-                true,
-            );
+            return Err("edit_file edits array must not be empty".into());
         }
-        let mut parsed = Vec::with_capacity(batch.len());
-        for item in batch {
-            match parse_edit_entry(default_path, item) {
-                Ok(e) => parsed.push(e),
-                Err(err) => return (format!("Error: {err}"), true),
-            }
-        }
-        parsed
+        batch.iter().map(|item| parse_edit_entry(default_path, item)).collect()
     } else {
-        match parse_edit_entry(default_path, args) {
-            Ok(e) => vec![e],
-            Err(err) => return (format!("Error: {err}"), true),
-        }
-    };
+        Ok(vec![parse_edit_entry(default_path, args)?])
+    }
+}
 
+/// Keep the ordinary multi-file validation under the sorted project path locks.
+fn edit_local_files(
+    workspace: &Path,
+    mutex: &FileEditMutex,
+    edits: Vec<ParsedEdit>,
+) -> (String, bool) {
     let mut resolved_targets: Vec<PathBuf> = Vec::with_capacity(edits.len());
     for edit in &edits {
         match resolve_confined_path(workspace, &edit.rel_path) {
@@ -837,33 +868,10 @@ pub fn tool_edit_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> 
             buffers.insert(path.clone(), text);
         }
         let current = buffers.get_mut(path).expect("loaded above");
-        let count = current.matches(&edit.target).count();
-        if count == 0 {
-            return (
-                format!(
-                    "Error editing {}: exact target text not found",
-                    edit.rel_path
-                ),
-                true,
-            );
+        match edit.edit.apply(current) {
+            Ok(count) => total_replacements += count,
+            Err(error) => return (format!("Error editing {}: {error}", edit.rel_path), true),
         }
-        if count > 1 && !edit.replace_all {
-            return (
-                format!(
-                    "Error editing {}: target matched {count} times; provide more context or set replace_all=true",
-                    edit.rel_path
-                ),
-                true,
-            );
-        }
-        let updated = if edit.replace_all {
-            total_replacements += count;
-            current.replace(&edit.target, &edit.replacement)
-        } else {
-            total_replacements += 1;
-            current.replacen(&edit.target, &edit.replacement, 1)
-        };
-        *current = updated;
     }
 
     // Atomically publish each modified file in deterministic sorted path order.
@@ -885,12 +893,6 @@ pub fn tool_edit_file(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> 
         format!("applied {total_replacements} replacement(s) to {summary_target}"),
         false,
     )
-}
-
-/// Execute `multi_edit`: delegates directly to `tool_edit_file` (which already
-/// supports multi-hunk & multi-file atomic `edits` arrays under sorted per-path mutexes).
-pub fn tool_multi_edit(workspace: &Path, mutex: &FileEditMutex, args: &Value) -> (String, bool) {
-    tool_edit_file(workspace, mutex, args)
 }
 
 /// Execute `delete_file` strictly within `workspace` under the per-path mutex.

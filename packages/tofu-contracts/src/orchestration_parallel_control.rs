@@ -45,6 +45,27 @@ impl PassiveFork<'_> {
         merge_outputs(context, std::iter::repeat_n(context, self.branches.len()))
     }
 
+    pub(crate) fn repeated_copies(&self, iterations: u32) -> Option<usize> {
+        (self.branches.len() + 1).checked_pow(iterations)
+    }
+
+    pub(crate) fn matches_repeated_context(
+        &self,
+        context: &str,
+        iterations: u32,
+        stored: &str,
+    ) -> bool {
+        if context.is_empty() {
+            return stored.is_empty();
+        }
+        let Some(copies) = self.repeated_copies(iterations) else {
+            return false;
+        };
+        merged_parts(context, std::iter::repeat_n(context, copies - 1))
+            .try_fold(stored, |rest, part| rest.strip_prefix(part))
+            == Some("")
+    }
+
     pub fn matches_context(&self, context: &str, stored: &str) -> bool {
         merged_parts(context, std::iter::repeat_n(context, self.branches.len()))
             .try_fold(stored, |rest, part| rest.strip_prefix(part))

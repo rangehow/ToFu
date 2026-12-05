@@ -113,7 +113,7 @@ impl PptxPackage {
         out
     }
 
-    fn slide_parts_and_size(&self) -> Result<(Vec<String>, [f64; 2]), String> {
+    fn slide_parts_and_size(&self, strict_order: bool) -> Result<(Vec<String>, [f64; 2]), String> {
         let pres = self.read_xml("ppt/presentation.xml")?;
         let pres_rels = self.read_rels("ppt/presentation.xml");
         let sld_sz_tag = clark(NS_P, "sldSz");
@@ -135,12 +135,13 @@ impl PptxPackage {
         let r_id_attr = clark(NS_R, "id");
         let mut slides = Vec::new();
         for node in pres.findall_path(&[&sld_id_lst_tag, &sld_id_tag]) {
-            if let Some(rid) = node.get_attr(&r_id_attr) {
-                if let Some((target, external)) = pres_rels.get(rid) {
-                    if !*external {
-                        slides.push(target.clone());
-                    }
+            let part = node.get_attr(&r_id_attr).and_then(|rid| pres_rels.get(rid));
+            match part {
+                Some((target, false)) => slides.push(target.clone()),
+                _ if strict_order => {
+                    return Err("presentation has an unresolved slide relationship".into())
                 }
+                _ => {}
             }
         }
         Ok((slides, [emu_to_pt(cx), emu_to_pt(cy)]))
@@ -206,7 +207,9 @@ impl PptxPackage {
 
 pub fn pptx_geometry(pptx_path: &str) -> RpcResult<Value> {
     let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
-    let (slides, size) = pkg.slide_parts_and_size().map_err(RpcError::value_error)?;
+    let (slides, size) = pkg
+        .slide_parts_and_size(false)
+        .map_err(RpcError::value_error)?;
     Ok(json!({
         "pageCount": slides.len(),
         "width": size[0],
@@ -774,8 +777,46 @@ pub fn import_pptx(
     title: &str,
     slide_numbers: Option<&[usize]>,
 ) -> RpcResult<Value> {
+    import_pptx_into(pptx_path, out_dir, title, slide_numbers, false)
+}
+
+/// Import the exact one-based page from the manifest of an uploaded deck.
+pub fn import_pptx_preview(pptx_path: &str, out_dir: &str, page_number: usize) -> RpcResult<Value> {
+    import_pptx_into(pptx_path, out_dir, "", Some(&[page_number]), true)
+}
+
+/// Read a template's complete slide list and theme without extracting its media.
+pub fn pptx_template_metadata(pptx_path: &str) -> RpcResult<Value> {
     let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
-    let (slide_parts, size) = pkg.slide_parts_and_size().map_err(RpcError::value_error)?;
+    let (slides, size) = pkg.slide_parts_and_size(true).map_err(RpcError::value_error)?;
+    if slides.is_empty() || size.iter().any(|value| !value.is_finite() || *value < 1.0) {
+        return Err(RpcError::value_error("presentation has no usable slides or dimensions"));
+    }
+    let mut visited = HashSet::new();
+    let slide_tag = clark(NS_P, "sld");
+    for part in &slides {
+        if visited.insert(part) && pkg.read_xml(part).map_err(RpcError::value_error)?.tag != slide_tag {
+            return Err(RpcError::value_error("invalid presentation slide root"));
+        }
+    }
+    Ok(json!({
+        "source_pages": slides.len(),
+        "size": [size[0] as i64, size[1] as i64],
+        "theme": pptd_theme(&pkg.extract_theme(size)),
+    }))
+}
+
+fn import_pptx_into(
+    pptx_path: &str,
+    out_dir: &str,
+    title: &str,
+    slide_numbers: Option<&[usize]>,
+    preview: bool,
+) -> RpcResult<Value> {
+    let pkg = PptxPackage::open(pptx_path).map_err(RpcError::value_error)?;
+    let (slide_parts, size) = pkg
+        .slide_parts_and_size(preview)
+        .map_err(RpcError::value_error)?;
     let theme = pkg.extract_theme(size);
 
     let out_root = Path::new(out_dir);
@@ -814,6 +855,7 @@ pub fn import_pptx(
     let mut skipped: Vec<Value> = Vec::new();
     let mut pages_out: Vec<Value> = Vec::new();
     let mut page_files: Vec<String> = Vec::new();
+    let mut preview_media_remaining = MAX_IMPORT_PART_BYTES;
 
     for (idx0, slide_part) in slide_parts.iter().enumerate() {
         let si = idx0 + 1;
@@ -860,7 +902,23 @@ pub fn import_pptx(
                     if let Some(rid) = embed_rid {
                         if let Some((target, external)) = slide_rels.get(rid) {
                             if !*external {
-                                if let Ok(blob) = pkg.read_bytes(target, MAX_IMPORT_PART_BYTES) {
+                                let media = pkg.read_bytes(
+                                    target,
+                                    if preview {
+                                        preview_media_remaining
+                                    } else {
+                                        MAX_IMPORT_PART_BYTES
+                                    },
+                                );
+                                if preview && media.is_err() {
+                                    return Err(RpcError::value_error(
+                                        "cannot read selected page media",
+                                    ));
+                                }
+                                if let Ok(blob) = media {
+                                    if preview {
+                                        preview_media_remaining -= blob.len() as u64;
+                                    }
                                     let ext = Path::new(target)
                                         .extension()
                                         .and_then(|e| e.to_str())
@@ -979,6 +1037,33 @@ pub fn import_pptx(
         pages_out.push(json!({"name": page_name, "data": Value::Object(page)}));
     }
 
+    let resolved_title = if !title.is_empty() {
+        title.to_string()
+    } else {
+        Path::new(pptx_path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("deck")
+            .to_string()
+    };
+    let manifest = json!({
+        "version": "v2",
+        "title": resolved_title,
+        "size": [size[0] as i64, size[1] as i64],
+        "theme": pptd_theme(&theme),
+        "pages": page_files,
+    });
+
+    Ok(json!({
+        "deck_dir": out_dir,
+        "manifest": manifest,
+        "pages": pages_out,
+        "theme": manifest["theme"],
+        "skipped": skipped,
+    }))
+}
+
+fn pptd_theme(theme: &Value) -> Value {
     let colors = theme.get("colors").and_then(Value::as_object);
     let color_or = |key: &str, def: &str| -> String {
         colors
@@ -1009,17 +1094,7 @@ pub fn import_pptx(
     let body_fam = font_pick("minorFont").unwrap_or_else(|| "MiSans".to_string());
     let display_fam = font_pick("majorFont").unwrap_or_else(|| body_fam.clone());
 
-    let resolved_title = if !title.is_empty() {
-        title.to_string()
-    } else {
-        Path::new(pptx_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("deck")
-            .to_string()
-    };
-
-    let manifest_theme = json!({
+    json!({
         "colors": {
             "bg": lt1,
             "ink": dk1,
@@ -1051,20 +1126,5 @@ pub fn import_pptx(
                 "bold": true,
             },
         },
-    });
-    let manifest = json!({
-        "version": "v2",
-        "title": resolved_title,
-        "size": [size[0] as i64, size[1] as i64],
-        "theme": manifest_theme,
-        "pages": page_files,
-    });
-
-    Ok(json!({
-        "deck_dir": out_dir,
-        "manifest": manifest,
-        "pages": pages_out,
-        "theme": manifest["theme"],
-        "skipped": skipped,
-    }))
+    })
 }

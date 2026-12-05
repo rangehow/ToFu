@@ -1083,7 +1083,10 @@ fn start_passive_loop(
         .as_ref()
         .map(|fork| walk_passive_fork(&graph, fork, proof.loop_id, initial_context, &mut events))
         .transpose()?;
-    let context = entry_context.as_deref().unwrap_or(initial_context);
+    let mut context = entry_context.unwrap_or_else(|| initial_context.to_owned());
+    if !proof.body_context_fits(&context) {
+        return Err(RequiresResidentExecutor);
+    }
     let init = init_loop_state(
         proof.loop_id,
         None,
@@ -1100,13 +1103,18 @@ fn start_passive_loop(
         events.push(json!({
             "type":"loop_iteration","node_id":proof.loop_id,"iteration":iteration,"max":state["cap"],
         }));
-        events.extend(walk_passive_segment(
-            &graph,
-            proof.body_id,
-            proof.loop_id,
-            proof.branch.as_ref(),
-        )?);
-        // A barrier produces no evidence and there is no verifier in this topology.
+        if let Some(fork) = &proof.body_fork {
+            walk_passive_segment(&graph, proof.body_id, fork.fork_id, None)?;
+            context = walk_passive_fork(&graph, fork, proof.loop_id, &context, &mut events)?;
+        } else {
+            events.extend(walk_passive_segment(
+                &graph,
+                proof.body_id,
+                proof.loop_id,
+                proof.branch.as_ref(),
+            )?);
+        }
+        // Passive controls produce no verification evidence.
         let step = evaluate_iteration(&state, "", "", None, None, None, None, 0, 0, false, 0)
             .map_err(|_| RequiresResidentExecutor)?;
         if step["action"] != "continue" {
@@ -1126,7 +1134,7 @@ fn start_passive_loop(
     let merged = proof
         .exit_fork
         .as_ref()
-        .map(|fork| walk_passive_fork(&graph, fork, proof.stop_id, context, &mut events))
+        .map(|fork| walk_passive_fork(&graph, fork, proof.stop_id, &context, &mut events))
         .transpose()?;
     let receipt = json!({
         "node_id":proof.loop_id,"reason":reason,"iterations":state["completed_iterations"],
@@ -1135,7 +1143,7 @@ fn start_passive_loop(
         definition,
         inspection,
         start["flow_start_event"].clone(),
-        merged.as_deref().unwrap_or(context),
+        merged.as_deref().unwrap_or(&context),
         started,
         events,
         &[receipt],
@@ -1149,7 +1157,7 @@ fn walk_passive_fork(
     context: &str,
     events: &mut Vec<Value>,
 ) -> Result<String, ControlFlowRunError> {
-    verify_parallel_join(graph, fork)?;
+    verify_parallel_join(graph, fork, Some(end))?;
     for entry in &fork.branches {
         walk_passive_segment(graph, entry, fork.join_id, None)?;
     }
@@ -1236,7 +1244,7 @@ fn start_parallel_control_flow(
             .as_array()
             .ok_or(RequiresResidentExecutor)?,
     );
-    verify_parallel_join(&graph, &proof.fork)?;
+    verify_parallel_join(&graph, &proof.fork, None)?;
     let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
     let context = proof.final_context(input);
     let event = proof.event();
@@ -1254,9 +1262,10 @@ fn start_parallel_control_flow(
 fn verify_parallel_join(
     graph: &GraphNavigator,
     fork: &tofu_contracts::orchestration_parallel_control::PassiveFork<'_>,
+    boundary: Option<&str>,
 ) -> Result<(), ControlFlowRunError> {
     let branches: Vec<String> = fork.branches.iter().map(|id| (*id).to_owned()).collect();
-    if graph.find_common_barrier(&branches).as_deref() != Some(fork.join_id) {
+    if graph.find_common_barrier_before(&branches, boundary).as_deref() != Some(fork.join_id) {
         return Err(ControlFlowRunError::RequiresResidentExecutor);
     }
     Ok(())

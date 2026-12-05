@@ -204,6 +204,7 @@ fn generic_record_witness(db: &Connection, namespace: &str, key: &str) -> Result
     let prefixes = operator["excludedRecordPrefixes"].as_array().expect("record prefix list");
     if namespace.is_empty()
         || namespace.chars().count() > 128
+        || namespace == crate::ops::archives::CONTINUATION_RECORD_NAMESPACE
         || excluded.iter().any(|candidate| candidate.as_str() == Some(namespace))
         || prefixes.iter().any(|candidate| namespace.starts_with(candidate.as_str().expect("record prefix")))
     {
@@ -248,6 +249,65 @@ fn generic_record_witness(db: &Connection, namespace: &str, key: &str) -> Result
     }))
 }
 
+fn conversation_witness(db: &Connection, id: &str, owner_user_id: i64) -> Result<Value, StorageError> {
+    if id.is_empty() || id.chars().count() > 256 || owner_user_id <= 0 {
+        return Err(StorageError::new(
+            "database_invalid_payload",
+            "conversation witness requires a valid id and positive owner",
+        ));
+    }
+    let row_bound =
+        IMPORT_CONTRACT["offlineMigration"]["maximumSourceRowBytes"].as_i64().expect("migration source row bound");
+    // The v29 source row accounting includes all four integer columns.
+    let text_bound = row_bound - 4 * std::mem::size_of::<i64>() as i64;
+    let selected = db
+        .query_row(
+            "SELECT id, user_id, CASE WHEN bounded THEN title END, created_at_ms, updated_at_ms,
+                CASE WHEN bounded AND typeof(settings_json) IN ('text', 'blob')
+                     THEN CAST(settings_json AS BLOB) END, rev
+           FROM (
+             SELECT id, user_id, title, created_at_ms, updated_at_ms, settings_json, rev,
+                    length(CAST(id AS BLOB)) + length(CAST(title AS BLOB))
+                      + length(CAST(settings_json AS BLOB)) <= ?3 AS bounded
+               FROM storage_conversations WHERE id = ?1 AND user_id = ?2
+           )",
+            params![id, owner_user_id, text_bound],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<Vec<u8>>>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(sqlite)?;
+    let Some((id, user_id, title, created_at_ms, updated_at_ms, settings_bytes, rev)) = selected else {
+        return Err(StorageError::new(
+            "database_not_found",
+            "migration source conversation was not found for that owner",
+        ));
+    };
+    let (Some(title), Some(settings_bytes)) = (title, settings_bytes) else {
+        return Err(incompatible("SQLite migration conversation settings storage or row size is invalid"));
+    };
+    let settings_json = String::from_utf8(settings_bytes)
+        .map_err(|_| incompatible("SQLite migration conversation settings are not UTF-8"))?;
+    Ok(json!({
+        "id": id, "user_id": user_id, "title": title, "created_at_ms": created_at_ms,
+        "updated_at_ms": updated_at_ms, "settings_json": settings_json, "rev": rev,
+    }))
+}
+
+enum SourcePoint<'a> {
+    Record { namespace: &'a str, key: &'a str },
+    Conversation { id: &'a str, owner_user_id: i64 },
+}
+
 /// Read a closed, checkpointed SQLite copy and identify it for subsequent import work.
 /// This gate checks physical shape and source-table coverage; namespace codecs,
 /// target verification and migration activation require separate proofs.
@@ -257,10 +317,15 @@ pub fn preflight_import_source(path: &Path) -> Result<Value, StorageError> {
 
 /// Read one generic replay document under the same lease and snapshot as its fingerprint.
 pub fn preflight_import_record(path: &Path, namespace: &str, key: &str) -> Result<Value, StorageError> {
-    preflight(path, Some((namespace, key)))
+    preflight(path, Some(SourcePoint::Record { namespace, key }))
 }
 
-fn preflight(path: &Path, record: Option<(&str, &str)>) -> Result<Value, StorageError> {
+/// Read the seven v29 conversation header columns under the admitted source snapshot.
+pub fn preflight_import_conversation(path: &Path, id: &str, owner_user_id: i64) -> Result<Value, StorageError> {
+    preflight(path, Some(SourcePoint::Conversation { id, owner_user_id }))
+}
+
+fn preflight(path: &Path, point: Option<SourcePoint<'_>>) -> Result<Value, StorageError> {
     if !path.is_absolute() {
         return Err(StorageError::new("database_invalid_payload", "--db requires an absolute path"));
     }
@@ -349,7 +414,13 @@ fn preflight(path: &Path, record: Option<(&str, &str)>) -> Result<Value, Storage
     if integrity != "ok" || db.prepare("PRAGMA foreign_key_check").map_err(sqlite)?.exists([]).map_err(sqlite)? {
         return Err(incompatible("SQLite import source failed integrity or foreign key verification"));
     }
-    let record = record.map(|(namespace, key)| generic_record_witness(&db, namespace, key)).transpose()?;
+    let witness = match point {
+        Some(SourcePoint::Record { namespace, key }) => Some(("record", generic_record_witness(&db, namespace, key)?)),
+        Some(SourcePoint::Conversation { id, owner_user_id }) => {
+            Some(("conversation", conversation_witness(&db, id, owner_user_id)?))
+        }
+        None => None,
+    };
     drop(db);
 
     let mut hash = Sha256::new();
@@ -380,8 +451,8 @@ fn preflight(path: &Path, record: Option<(&str, &str)>) -> Result<Value, Storage
         "legacyPlanSourceSchemaVersion": legacy_version,
         "tables": tables,
     });
-    if let Some(record) = record {
-        result["record"] = record;
+    if let Some((field, witness)) = witness {
+        result[field] = witness;
     }
     Ok(result)
 }

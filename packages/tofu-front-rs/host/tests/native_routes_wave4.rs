@@ -86,6 +86,12 @@ impl ApiStoragePort for Wave4MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "research.directions.list" if owner == 1 => Ok(json!([{
+                "direction":"transformers","lang":"en","created_at":1700000000,
+                "accepted":1,"rejected":0,"gate_reached":"","degraded":false,
+                "has_survey":true,"has_ideas":false,
+            }])),
+            "research.directions.list" => Ok(json!([])),
             "record.get" => {
                 let ns = payload
                     .get("namespace")
@@ -1803,6 +1809,8 @@ async fn research_logs_skills_and_memory_clear_behave_natively() {
     // Research reads
     let r_list = send_req(server.addr, "GET", "/api/v4/research/list", auth1, b"").await;
     assert_eq!(r_list.status, 200);
+    assert_eq!(r_list.json()["data"]["total"], 1);
+    assert_eq!(r_list.json()["data"]["items"][0]["direction"], "transformers");
     let r_recs = send_req(server.addr, "GET", "/api/v4/research/records", auth1, b"").await;
     assert_eq!(r_recs.status, 200);
     let r_unf = send_req(

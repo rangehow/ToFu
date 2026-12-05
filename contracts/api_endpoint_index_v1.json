@@ -12732,6 +12732,42 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/cash",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read available trading cash",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/cash",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Set available trading cash",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_cash.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/holdings",
       "transport": "http",
       "responseContract": "tofu.api/v4",

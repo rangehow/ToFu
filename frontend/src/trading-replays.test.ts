@@ -44,7 +44,7 @@ it('loads and safely renders the owner portfolio under the app mount', async () 
   const fetch = vi.fn(async (path: RequestInfo | URL) => {
     expect(String(path)).toBe('/proxy/15000/api/v4/trading/holdings');
     const data = {
-      available_cash: 503.25,
+      available_cash: 503.25, cash_version: '3',
       holdings: [{
         id: '7', symbol: '600519', asset_name: 'Owned asset', shares: 2.5,
         buy_price: 15, buy_date: '2024-01-08', note: '<img src=x onerror=alert(1)>',
@@ -61,10 +61,40 @@ it('loads and safely renders the owner portfolio under the app mount', async () 
   document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
 
   await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
-  expect(document.getElementById('tradingPortfolioCash')?.textContent).toBe('503.25');
+  expect(document.querySelector<HTMLInputElement>('#tradingPortfolioCash')?.value).toBe('503.25');
   const rows = document.getElementById('tradingPortfolioRows');
   expect(Array.from(rows?.querySelectorAll('td') || [], (cell) => cell.textContent)).toEqual([
     '600519 Owned asset', '2.5', '15', '2024-01-08', '<img src=x onerror=alert(1)>',
   ]);
   expect(rows?.querySelector('img')).toBeNull();
+});
+
+it('submits a cash edit with the last accepted version under the proxy mount', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+    let data: object = { available_cash: 100, cash_version: '5', holdings: [] };
+    if (init?.method === 'POST') {
+      expect(String(path)).toBe('/proxy/15000/api/v4/trading/cash');
+      expect(JSON.parse(String(init.body))).toEqual({ amount: '125.5', expected_version: '5' });
+      data = { cash: 125.5, version: '6' };
+    }
+    return new Response(JSON.stringify({ data, meta: { requestId: 'cash-test' } }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
+  const form = document.querySelector<HTMLFormElement>('#tradingPortfolioCashForm')!;
+  const cash = form.querySelector<HTMLInputElement>('#tradingPortfolioCash')!;
+  const button = form.querySelector<HTMLButtonElement>('button')!;
+  await vi.waitFor(() => expect(button.disabled).toBe(false));
+  cash.value = '125.5';
+  form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(button.disabled).toBe(false));
+  expect(document.getElementById('tradingPortfolioStatus')?.textContent).toBe('');
+  expect(cash.value).toBe('125.5');
 });

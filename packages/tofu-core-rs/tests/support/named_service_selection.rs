@@ -72,7 +72,27 @@ fn resource_change_shares_a_named_offer_and_keeps_its_original_review_on_replay(
         assert!(!output.contains("active-pair"));
         serde_json::from_str::<Value>(&output).unwrap()
     };
+    let discover = || {
+        result(port.run(
+            &ToolCall {
+                id: "discover-reports".into(),
+                name: "resource_query".into(),
+                arguments: json!({"discoveries":true,"query":"Archive"}).to_string(),
+            },
+            &CancelToken::new(),
+        ))
+    };
+    assert_eq!(discover()["discovered"], json!({}));
     observe("active-pair", http, "http", 1);
+    let found = discover();
+    assert_eq!(found["evidence"], "paired_node_declarations");
+    assert_eq!(
+        found["discovered"]["services"],
+        json!([{
+            "id":"reports", "address":"tofu://service/reports", "providers":[{"node_id":"archive","protocol":"http"}]
+        }])
+    );
+    assert!(!found.to_string().contains("archive.test"));
     let original = result(run("first", false));
     let preview = &original["preview"];
     assert_eq!(preview["address"], "tofu://service/reports");

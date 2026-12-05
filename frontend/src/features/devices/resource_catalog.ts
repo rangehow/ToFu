@@ -11,6 +11,23 @@ export interface ResourceCatalogSelection {
   id: string;
   name: string;
   address?: string;
+  registration?: { kind: 'service' } | { kind: 'workspace'; node: string };
+}
+
+export function resourceChatPrompt(resource?: ResourceCatalogSelection): string {
+  const add = t('devicesPage.resources.chatAdd').trim();
+  if (!resource) return add;
+  if (resource.registration?.kind === 'workspace') {
+    return [add, `${t('devicesPage.change.registerWorkspace')} · ${resource.id}`,
+      `${t('devicesPage.drawer.colDevice')} · ${resource.registration.node}`].join('\n');
+  }
+  if (resource.registration?.kind === 'service') {
+    return `${add}\n${resource.address ?? resource.id}`;
+  }
+  if (resource.address && !resource.address.startsWith('tofu://workspace/')) {
+    return t('devicesPage.resources.chatAboutAddress', { address: resource.address });
+  }
+  return t('devicesPage.resources.chatAbout', { name: resource.name, id: resource.address ?? resource.id });
 }
 
 interface ResourceRow extends ResourceCatalogSelection {
@@ -20,6 +37,7 @@ interface ResourceRow extends ResourceCatalogSelection {
   status: string;
   capabilities: readonly string[];
   details: readonly string[];
+  bindings?: readonly string[];
   providers?: readonly (FabricNetworkResourceProvider & { name: string })[];
 }
 
@@ -54,6 +72,7 @@ const healthLabels = {
 
 function rows(center: FabricResourceCenter): ResourceRow[] {
   const nodeNames = new Map(center.nodes.map(node => [node.id, node.name]));
+  const connected = new Set(center.nodes.filter(node => node.online).map(node => node.id));
   const result: ResourceRow[] = center.nodes.flatMap(node => node.resources.map(
     (resource: FabricResourceSummary): ResourceRow => ({
       key: node.id + '/' + resource.id,
@@ -78,11 +97,16 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
     }
   }
   for (const workspace of center.workspaces) {
+    const binding = workspace.bindings.find(item => item.primary)
+      ?? (workspace.bindings.length === 1 ? workspace.bindings[0] : undefined);
     result.push({
       key: 'workspace/' + workspace.id, id: workspace.id, name: workspace.name,
+      ...(binding?.uri && { address: binding.uri }),
       kind: t('devicesPage.fabric.tab.workspaces'),
       location: [...new Set(workspace.bindings.map(binding => nodeNames.get(binding.node_id) ?? binding.node_id))].join(', '),
-      status: '', capabilities: [], details: workspace.bindings.map(binding => binding.alias + ' → ' + binding.resource_id),
+      status: '', capabilities: [],
+      details: workspace.bindings.map(item => item.uri ?? (item.alias + ' → ' + item.resource_id)),
+      bindings: workspace.bindings.flatMap(item => item.uri ? [item.uri] : []),
     });
   }
   for (const service of center.services) {
@@ -92,13 +116,43 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       status: t(healthLabels[service.health]), capabilities: [], details: service.dependencies,
     });
   }
-  for (const asset of center.network_resources ?? []) {
+  for (const root of center.discovered?.workspaces ?? []) {
+    result.push({
+      key: 'offered-workspace/' + root.node_id + '/' + root.directory_id, id: root.directory_id,
+      name: root.name, kind: t(kindLabels.workspace), location: nodeNames.get(root.node_id) ?? root.node_id,
+      status: t('devicesPage.fabric.discovered'), capabilities: [], details: [],
+      registration: { kind: 'workspace', node: root.node_id },
+    });
+  }
+  const namedOffers = new Map((center.discovered?.services ?? []).map(offer => [offer.id, offer]));
+  const approvedAssets = center.network_resources ?? [];
+  const approvedNames = new Set(approvedAssets.filter(asset => asset.kind === 'service').map(asset => asset.id));
+  const assets: FabricNetworkResource[] = [
+    ...approvedAssets,
+    ...[...namedOffers.values()].filter(offer => !approvedNames.has(offer.id)).map(offer => ({
+      id: offer.id, address: offer.address, name: offer.id, kind: 'service' as const,
+      access: [], follows_delegation: false,
+    })),
+  ];
+  for (const asset of assets) {
     const providers = (asset.providers ?? []).map(provider => ({
       ...provider, name: nodeNames.get(provider.node_id) ?? provider.node_id,
     }));
+    const approvedRoutes = new Set(providers.map(provider => provider.node_id + '/' + provider.protocol));
     const online = new Set(providers.filter(provider => provider.online).map(provider => provider.node_id)).size;
+    const offered = asset.kind === 'service' ? namedOffers.get(asset.id) : undefined;
+    for (const provider of offered?.providers ?? []) {
+      if (approvedRoutes.has(provider.node_id + '/' + provider.protocol)) continue;
+      providers.push({
+        ...provider, name: nodeNames.get(provider.node_id) ?? provider.node_id,
+        online: connected.has(provider.node_id), reachability: 'unknown', access: [],
+      });
+    }
+    const needsReview = asset.kind === 'service' && asset.access.length === 0;
     let status = t('devicesPage.resources.offline');
-    if (online) {
+    if (needsReview) {
+      status = t('devicesPage.fabric.discovered');
+    } else if (online) {
       status = t('devicesPage.resources.onlineProviders', { n: String(online) });
     } else if (asset.follows_delegation) {
       status = t('devicesPage.fabric.waitingForDelegatedProvider');
@@ -107,6 +161,7 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       key: 'network/' + asset.kind + '/' + asset.id, id: asset.id, name: asset.name, address: asset.address,
       kind: t(networkKindLabels[asset.kind]), location: '', status,
       capabilities: asset.access.map(access => t(accessLabels[access])), details: [], providers,
+      ...(needsReview && { registration: { kind: 'service' } }),
     });
   }
   return result.sort((left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key));
@@ -132,12 +187,15 @@ export function renderResourceCatalog(
   const all = rows(center);
 
   function update(): void {
-    const query = state.query.trim().toLocaleLowerCase();
+    const entered = state.query.trim();
+    const query = entered.toLocaleLowerCase();
     const matches = all.filter(row => [
-      row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities,
+      row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities, ...row.details,
       ...(row.providers ?? []).flatMap(provider => [provider.name, provider.node_id, provider.protocol]),
     ].some(value => value.toLocaleLowerCase().includes(query)));
     const items = matches.map(row => {
+      const address = row.bindings?.find(binding => binding === entered) ?? row.address;
+      const facts = row.details.filter(value => value !== address);
       const item = el('details', 'resource-catalog__item');
       item.open = state.expanded.has(row.key);
       item.addEventListener('toggle', () => {
@@ -151,18 +209,20 @@ export function renderResourceCatalog(
       const meta = el('span', 'resource-catalog__meta', [row.kind, row.location, row.status].filter(Boolean).join(' · '));
       summary.append(el('span', 'resource-catalog__name', row.name), meta);
       const detail = el('div', 'resource-catalog__detail');
-      if (row.address && row.address !== row.name) detail.append(el('code', 'resource-catalog__address', row.address));
+      if (address && address !== row.name) detail.append(el('code', 'resource-catalog__address', address));
       if (row.capabilities.length) detail.append(el('p', '', row.capabilities.join(', ')));
-      if (row.details.length) {
+      if (facts.length) {
         const details = el('ul', 'resource-catalog__facts');
-        details.append(...row.details.map(value => el('li', '', value)));
+        details.append(...facts.map(value => el('li', '', value)));
         detail.append(details);
       }
       if (row.providers?.length) {
         const routes = el('ul', 'resource-catalog__routes');
         for (const provider of row.providers) {
           const route = el('li', 'resource-catalog__route');
-          const state = provider.online
+          const state = provider.online && !provider.access.length
+            ? el('span', 'ui-badge', t('devicesPage.fabric.discovered'))
+            : provider.online
             ? el('span', reachabilityBadgeClass(provider.reachability), reachabilityLabel(provider.reachability))
             : el('span', 'ui-badge', t('devicesPage.resources.offline'));
           route.append(
@@ -170,7 +230,7 @@ export function renderResourceCatalog(
             el('span', '', provider.protocol.toUpperCase()),
             state,
           );
-          if (provider.access.length !== row.capabilities.length) {
+          if (provider.access.length && provider.access.length !== row.capabilities.length) {
             route.append(el('span', '', provider.access.map(access => t(accessLabels[access])).join(', ')));
           }
           routes.append(route);
@@ -179,7 +239,11 @@ export function renderResourceCatalog(
       }
       const action = createButton({
         label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
-        onClick: () => ask({ id: row.id, name: row.name, ...(row.address && { address: row.address }) }),
+        onClick: () => ask({
+          id: row.id, name: row.name,
+          ...(address && { address }),
+          ...(row.registration && { registration: row.registration }),
+        }),
       });
       action.dataset.focusKey = 'ask-resource:' + row.key;
       detail.append(action);

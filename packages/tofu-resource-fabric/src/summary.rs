@@ -17,6 +17,9 @@ use crate::workspace::WorkspaceMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod discovered;
+pub use discovered::{discovered_resources, DiscoveredResources};
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ResourceCounts {
@@ -105,6 +108,10 @@ pub struct WorkspaceBindingSummary {
     pub node_id: crate::ids::NodeId,
     pub resource_id: crate::ids::ResourceId,
     pub mode: WorkspaceMode,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub primary: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -135,6 +142,8 @@ pub struct ResourceCenter {
     pub delegated_public_web: Vec<crate::changes::DelegatedPublicWebGrant>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_resources: Vec<crate::network::catalog::NetworkResource>,
+    #[serde(default, skip_serializing_if = "DiscoveredResources::is_empty")]
+    pub discovered: DiscoveredResources,
 }
 
 pub fn resource_center(inventory: &Inventory, now: f64) -> ResourceCenter {
@@ -281,6 +290,8 @@ pub fn resource_center_with_graph(
                     node_id: binding.node_id.clone(),
                     resource_id: binding.resource_id.clone(),
                     mode: binding.mode,
+                    uri: crate::workspace::binding_uri(&workspace.id, binding),
+                    primary: binding.primary,
                 })
                 .collect(),
         })
@@ -325,6 +336,7 @@ pub fn resource_center_with_graph(
         network_exports: all_exports,
         delegated_public_web,
         network_resources,
+        discovered: discovered_resources(inventory, now),
     }
 }
 

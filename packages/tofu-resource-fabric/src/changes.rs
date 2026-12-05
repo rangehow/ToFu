@@ -29,7 +29,7 @@ mod named_service_move;
 mod paired_workspace;
 
 pub use draft::DraftRequest;
-pub use named_service::{named_service_offers, NamedServiceRequest};
+pub use named_service::{named_service_offers, named_service_protocols, NamedServiceRequest};
 pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};
 pub use paired_workspace::{select_paired_node, PairedWorkspaceRequest, PairedWorkspaceReview};
 

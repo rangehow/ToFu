@@ -366,15 +366,20 @@ struct ForegroundCommandSlot {
 pub struct BackgroundCommandHandle {
     pub owner_user_id: u64,
     pub task_id: String,
+    conversation_id: String,
     pub command_id: String,
     pub command: String,
     pub pid: u32,
     pub started_at_ms: u64,
+    started_at: Instant,
     running: Arc<AtomicBool>,
     reaped: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
     reaper: Mutex<Option<JoinHandle<()>>>,
 }
+
+// BackgroundCommandCompletion.command.maxLength in conversation_sync_v3.yaml.
+const BACKGROUND_COMMAND_COMPLETION_COMMAND_MAX_CHARS: usize = 2000;
 
 impl BackgroundCommandHandle {
     /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
@@ -383,6 +388,7 @@ impl BackgroundCommandHandle {
     pub(super) fn spawn_tracker(
         owner_user_id: u64,
         task_id: String,
+        conversation_id: String,
         command_id: String,
         command: String,
         pid: u32,
@@ -434,10 +440,12 @@ impl BackgroundCommandHandle {
         Arc::new(Self {
             owner_user_id,
             task_id,
+            conversation_id,
             command_id,
             command,
             pid,
             started_at_ms: now_unix_ms(),
+            started_at: Instant::now(),
             running,
             reaped,
             exit_code,
@@ -451,13 +459,19 @@ impl BackgroundCommandHandle {
 
     pub fn to_activity_json(&self) -> Value {
         let code = *self.exit_code.lock().unwrap_or_else(|e| e.into_inner());
+        let command = self.command.chars()
+            .take(BACKGROUND_COMMAND_COMPLETION_COMMAND_MAX_CHARS)
+            .collect::<String>();
         json!({
             "command_id": self.command_id,
-            "command": self.command,
+            "conv_id": self.conversation_id,
+            "command": command,
             "pid": self.pid,
             "status": if self.is_running() { "running" } else { "exited" },
             "exitCode": code,
             "startedAtMs": self.started_at_ms,
+            "started_at": self.started_at_ms as f64 / 1000.0,
+            "elapsed_s": self.started_at.elapsed().as_secs(),
         })
     }
 
@@ -823,7 +837,7 @@ impl ActiveTurnRegistry {
         task_id: &str,
         pid: u32,
         deadline: Instant,
-    ) -> Option<Instant> {
+    ) -> Option<(Instant, String)> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
         let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
@@ -835,7 +849,7 @@ impl ActiveTurnRegistry {
         }
         turn.foreground_commands.remove(index);
         turn.pid = turn.foreground_commands.last().map(|slot| slot.pid);
-        Some(now)
+        Some((now, turn.conversation_id.clone()))
     }
 
     pub fn register_background_command(&self, handle: Arc<BackgroundCommandHandle>) {

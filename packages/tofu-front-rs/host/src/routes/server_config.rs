@@ -779,10 +779,6 @@ async fn handle_post_server_config(
                 existing.insert("feishu".to_owned(), Value::Object(block));
                 changes.push("feishu".to_owned());
             }
-            if let Some(cost) = data_clone.get("cost_experiment") {
-                existing.insert("cost_experiment".to_owned(), cost.clone());
-                changes.push("cost_experiment".to_owned());
-            }
             if let Some(Value::Array(hm)) = data_clone.get("hidden_models") {
                 existing.insert("hidden_models".to_owned(), Value::Array(hm.clone()));
                 changes.push("hidden_models".to_owned());

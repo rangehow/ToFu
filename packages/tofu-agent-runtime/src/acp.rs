@@ -14,7 +14,7 @@ use crate::contracts::{
 };
 use crate::process::{CancelHandle, Incoming, JsonLineProcess};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -77,13 +77,14 @@ pub fn capabilities(
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 struct Handshake {
     resume: bool,
     fork: bool,
     list: bool,
     delete: bool,
     logout: bool,
+    agent_auth_methods: BTreeSet<String>,
     system_prompt: bool,
 }
 
@@ -141,6 +142,42 @@ impl AcpRuntime {
 
     pub fn probe_until(&mut self, deadline: Instant) -> RuntimeProbe {
         self.with_request_deadline(deadline, Self::probe)
+    }
+
+    pub fn offers_agent_authentication(&self, method: &str) -> bool {
+        self.handshake.agent_auth_methods.contains(method)
+    }
+
+    /// Authenticate only when the CLI advertises the method and requires login.
+    /// The protocol acknowledgement must be followed by a usable session.
+    pub fn authenticate_and_probe(
+        &mut self,
+        method: &str,
+        connect_timeout: Duration,
+        deadline: Instant,
+    ) -> RuntimeProbe {
+        let connect_deadline = || {
+            Instant::now()
+                .checked_add(connect_timeout)
+                .map_or(deadline, |connect| connect.min(deadline))
+        };
+        let mut probe = self.probe_until(connect_deadline());
+        if probe.state != "login_required" || !self.offers_agent_authentication(method) {
+            return probe;
+        }
+        match self.with_request_deadline(deadline, |runtime| {
+            runtime.request("authenticate", json!({"methodId": method}))
+        }) {
+            Ok(_) => self.probe_until(connect_deadline()),
+            Err(RuntimeError::Rpc {
+                code: AUTH_REQUIRED,
+            }) => probe,
+            Err(error) => {
+                probe.state = "unavailable".into();
+                probe.issue = error.kind().into();
+                probe
+            }
+        }
     }
 
     fn with_request_deadline<T>(
@@ -409,7 +446,25 @@ impl AcpRuntime {
             fork: sessions.get("fork").is_some(),
             list: sessions.get("list").is_some(),
             delete: sessions.get("delete").is_some(),
-            logout: agent.get("auth").and_then(|auth| auth.get("logout")).is_some(),
+            logout: agent
+                .get("auth")
+                .and_then(|auth| auth.get("logout"))
+                .is_some(),
+            agent_auth_methods: result
+                .get("authMethods")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|method| {
+                    method
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("agent")
+                        == "agent"
+                })
+                .filter_map(|method| method.get("id").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect(),
             system_prompt: agent
                 .get("_meta")
                 .and_then(|meta| meta.get("antigravity"))
@@ -438,11 +493,13 @@ impl AcpRuntime {
         if !self.handshake.logout {
             return Err(RuntimeError::unsupported("acp_logout"));
         }
-        let result = self.with_request_deadline(deadline()?, |runtime| {
-            runtime.request("logout", json!({}))
-        });
+        let result =
+            self.with_request_deadline(deadline()?, |runtime| runtime.request("logout", json!({})));
         match result {
-            Ok(_) | Err(RuntimeError::Rpc { code: AUTH_REQUIRED }) => Ok(()),
+            Ok(_)
+            | Err(RuntimeError::Rpc {
+                code: AUTH_REQUIRED,
+            }) => Ok(()),
             Err(error) => Err(error),
         }
     }
@@ -663,7 +720,9 @@ impl AcpRuntime {
     }
 
     fn request(&self, method: &str, params: Value) -> Result<Value, RuntimeError> {
-        let process = self.process.as_ref()
+        let process = self
+            .process
+            .as_ref()
             .ok_or_else(|| RuntimeError::unavailable("agent_cli_closed"))?;
         match self.request_deadline {
             Some(deadline) => process.request_until(method, params, deadline),

@@ -591,7 +591,15 @@ impl Dispatch<'_> {
         let document = self.active_document("assignments", id).await?;
         let mut row = document.record().clone();
         self.require_owner(&row)?;
-        if !supported(&row, true, true) {
+        let unstarted_file_grant = row["request"]["profile"]["mode"] == "files"
+            && row["request"]["projectPath"] == self.project
+            && ["execution", "review", "publication", "settledModelUsage", "settledToolUsage"]
+                .iter()
+                .all(|field| row[*field].is_null())
+            && ["modelAttempts", "toolAttempts"].iter().all(|field| {
+                row.get(*field).is_none_or(|attempts| attempts.as_array().is_some_and(Vec::is_empty))
+            });
+        if !supported(&row, true, true) && !unstarted_file_grant {
             return Err(Error::Unsupported);
         }
         let next_revision = expected_revision.checked_add(1).ok_or(Error::InvalidInput)?;

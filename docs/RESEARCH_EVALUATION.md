@@ -45,7 +45,15 @@ Competitive claims require paired end-to-end runs on the same tasks.
 The [native public-source holdout](../evaluations/search_quality/source-probe.md#native-held-out-comparison)
 compares two owner-bound production search hosts with frozen multilingual
 queries and reference targets. An agent follow-up records actual reads and
-checks the delivered facts against those reads.
+checks the delivered facts against those reads. `web_search` standard depth now
+returns exact passage evidence with per-facet coverage, gaps and value
+conflicts; deep depth also follows one strongest source link per page
+(see [free search reliability](../packages/tofu-search/docs/free-search.md#evidence-first-search-depth-2026-12-05)).
+The holdout's URL and host measures remain discovery evidence. Acquisition and
+grounding must grade the delivered passages separately: a reference URL hit is
+not a readable source, an exact quote is not semantic entailment, and a missing
+facet is unknown coverage rather than a negative fact. No aggregate or
+leaderboard score is inferred from these measures.
 
 ## Quality before throughput
 

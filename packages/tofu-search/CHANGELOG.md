@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Web search `standard` depth now reads every returned result and returns an
+  exact-passage evidence dossier with query facets, per-facet coverage, gaps,
+  conservative value conflicts and independent-host corroboration. `deep` also
+  follows the strongest query-relevant source link from each page; `scan` keeps
+  snippets-only discovery. Managed search returns structured result rows so the
+  resident tool can read candidates through the public/browser reader instead
+  of the search-provider transport. Facet extraction, offsets and formatting
+  live in the pure-Rust `evidence` module; network reads stay with the web tool.
+
 - Cross-language relevance no longer rejects a fetched page that literally
   names the query's structured identifier. `_subject_anchors` now uses the
   same identifier grammar as `query_identifiers` (including camel-case names

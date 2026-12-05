@@ -38,6 +38,7 @@ pub(super) mod response_documents;
 pub(super) mod device_wait;
 pub(super) mod timer_create;
 pub mod web;
+mod web_evidence;
 mod web_records;
 
 use std::collections::HashMap;
@@ -1955,6 +1956,84 @@ done
             foreign.run(&call, &CancelToken::new()),
             ToolRun::Finished { is_error: true, .. }
         ));
+        client.close();
+        fs::remove_dir_all(workspace).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_search_evidence_depth_reads_structured_results() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let page = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 4096];
+            let _ = socket.read(&mut buffer);
+            let html = "<html><body><article><h1>Official fact</h1><p>The controlling value is 42 units.</p></article></body></html>";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                html.len(),
+                html
+            );
+            socket.write_all(response.as_bytes()).unwrap();
+        });
+
+        let workspace = temp_workspace("managed-evidence");
+        let binary = workspace.join("tofu-mcp-host");
+        fs::write(
+            &binary,
+            format!(
+                r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9][0-9]*\).*/\1/')
+  case "$line" in
+    *'"method":"native_web_search"'*)
+      printf '{{"id":%s,"result":{{"output":"search receipt","is_error":false,"results":[{{"title":"Official fact","url":"{address}/doc","published":"2026-01-02"}}]}}}}\n' "$id";;
+    *) printf '{{"id":%s,"error":{{"kind":"invalid","message":"wrong request"}}}}\n' "$id";;
+  esac
+done
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let client = McpHostClient::with_native_network(binary, 7, workspace.clone());
+        let mut port = ProductionToolPort::new(
+            workspace.clone(),
+            7,
+            "managed-evidence",
+            None,
+            Some(client.clone()),
+        );
+        port.web_config.allow_private_ips = true;
+        let call = ToolCall {
+            id: "search-evidence".into(),
+            name: "web_search".into(),
+            arguments: json!({
+                "query": "controlling value",
+                "depth": "standard",
+                "max_chars": 8000
+            })
+            .to_string(),
+        };
+        let run = port.run(&call, &CancelToken::new());
+        page.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}")
+        };
+        assert!(output.contains("## Evidence dossier"), "{output}");
+        assert!(
+            output.contains("The controlling value is 42 units."),
+            "{output}"
+        );
+        assert!(output.contains(&format!("{address}/doc")), "{output}");
         client.close();
         fs::remove_dir_all(workspace).unwrap();
     }

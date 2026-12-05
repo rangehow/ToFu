@@ -520,6 +520,14 @@ async fn save_paper_library_entry(
     let retained = if previous["paperHash"] == entry["paper_hash"] { &previous } else { &Value::Null };
     let title = retained["title"].as_str().filter(|title| !title.is_empty())
         .or_else(|| entry["title"].as_str()).unwrap_or_default().to_owned();
+    if retained["pdfFilename"] == entry["filename"]
+        && retained["parsedText"] == entry["parsed_text"]
+        && retained["pageCount"] == entry["pages"]
+        && retained["images"] == entry["images"]
+        && entry.get("arxiv_id").is_none_or(|id| retained["arxivId"] == *id)
+    {
+        return Ok(title);
+    }
     let now = now_millis();
     let payload = json!({
         "user_id":owner_id, "id":paper_id, "title":title,

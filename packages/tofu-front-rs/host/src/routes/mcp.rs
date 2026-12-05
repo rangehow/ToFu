@@ -906,10 +906,26 @@ pub async fn handle(
                 let Some(owner) = require_owner_id(principal) else {
                     return Some(v4_unauthorized(method, path, request_id));
                 };
-                if is_split_execution() || routes.has_recent_mcp_activity() {
-                    return None;
+                if let (Some(principal), Some(port)) = (principal, routes.task_execution()) {
+                    let principal = principal.clone();
+                    let port = port.clone();
+                    let result = tokio::task::spawn_blocking(move || {
+                        port.remove_mcp_server(&principal, &name)
+                    }).await;
+                    return Some(match result {
+                        Ok(Ok(receipt)) => v4_json_response(method, StatusCode::OK, &receipt, request_id),
+                        Ok(Err(error)) => crate::routes::v4_problem(
+                            method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+                        ),
+                        Err(_) => settings_unavailable(method, path, request_id),
+                    });
                 }
-                let config = load_config(routes, owner)?;
+                if is_split_execution() || routes.has_recent_mcp_activity() {
+                    return Some(settings_unavailable(method, path, request_id));
+                }
+                let Some(config) = load_config(routes, owner) else {
+                    return Some(settings_unavailable(method, path, request_id));
+                };
                 if let Some(existing) = config.get(&name).and_then(Value::as_object) {
                     if existing
                         .get("enabled")
@@ -917,7 +933,7 @@ pub async fn handle(
                         .unwrap_or(true)
                         || is_overleaf_or_xuecheng(&name, existing)
                     {
-                        return None;
+                        return Some(settings_unavailable(method, path, request_id));
                     }
                 }
                 let cpath = config_path(routes, owner);

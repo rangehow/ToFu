@@ -6,11 +6,14 @@ use serde_json::Value;
 use std::{collections::BTreeMap, io, time::Duration};
 use tofu_resource_fabric::command_services::CommandServices;
 
+#[derive(Default)]
 pub(in crate::engine) struct CommandServiceLease {
     #[cfg(target_os = "linux")]
     _control: Option<std::os::unix::net::UnixStream>,
     #[cfg(target_os = "linux")]
     _web: Vec<tofu_resource_fabric::network::web_forward::WebForward>,
+    #[cfg(target_os = "linux")]
+    pub(super) workspace: Option<tofu_resource_fabric::network::relay_socket::HomeWorkspaceCommand>,
 }
 
 pub(super) fn bind(
@@ -88,6 +91,7 @@ fn bind_home(
     Ok(CommandServiceLease {
         _control: control,
         _web: web,
+        workspace: None,
     })
 }
 
@@ -137,6 +141,7 @@ mod tests {
             Some(CommandServiceLease {
                 _control: Some(control),
                 _web: Vec::new(),
+                workspace: None,
             }),
         );
         home.set_nonblocking(true).unwrap();

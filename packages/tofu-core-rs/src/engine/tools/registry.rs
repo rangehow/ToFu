@@ -247,6 +247,7 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         }),
 
         // ── Paper & academic (`tofu-paper-cli`) ───────────────────────────────
+        "paper_build" => Some(ToolRoute::Native),
         "paper_search" => Some(ToolRoute::DomainCli {
             domain: DomainKind::Paper,
             op: "paper_search",
@@ -408,6 +409,23 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
         "integration_checkpoint".into(),
         json!({"type":"object","properties":{"note":{"type":"string"}},"additionalProperties":false}),
     );
+    map.insert(
+        "paper_build".into(),
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["compile", "diagnostics"]},
+                "source": {"type": "string", "enum": ["overleaf"]},
+                "project_id": {"type": "string", "description": "Selected 24-hex Overleaf project ID."},
+                "mcp_server": {"type": "string", "description": "Connected Overleaf MCP server name."},
+                "main_file": {"type": "string", "description": "Main .tex file inside the Overleaf project."},
+                "path": {"type": "string"},
+                "engine": {"type": "string"}
+            },
+            "required": ["project_id", "mcp_server", "main_file"],
+            "additionalProperties": false
+        }),
+    );
     for (name, spec) in super::browser::specifications() {
         map.insert(name.to_owned(), spec["function"]["parameters"].clone());
     }
@@ -502,7 +520,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Project-relative directory, or a tofu://workspace/ directory address. With workspace, this is an optional relative path in that workspace; use a binding alias when needed."},
-                "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on its paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
+                "workspace": {"type": "string", "description": "Registered workspace name or ID with approved execution on Home or a paired Linux node. Home resolves it before running, using its primary binding when cwd is omitted."},
                 "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains the registered workspace node must report before starting the command, for example cargo."},
                 "services": {"type": "object", "description": "Map shell names to approved tofu://service addresses or public HTTP(S) URLs. ToFu supplies a local GET URL for HTTP or local host:port for TCP. Use the variable in the command, for example curl --fail \"$DOWNLOAD_URL\".", "additionalProperties": {"type": "string"}},
                 "timeout_seconds": {"type": "number"},

@@ -2747,6 +2747,7 @@ dependencies = [
 name = "tofu-paper"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "hex",
  "percent-encoding",

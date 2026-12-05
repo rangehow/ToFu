@@ -376,7 +376,11 @@ fn paper_podcast_write(operation: &str) -> bool {
 fn conversation_lifecycle_write(operation: &str) -> bool {
     matches!(
         operation,
-        "conversation.delete" | "conversation.restore" | "conversation.clone" | "conversation.metadata.update"
+        "conversation.delete"
+            | "conversation.restore"
+            | "conversation.clone"
+            | "conversation.metadata.update"
+            | "conversation.settings.update"
     )
 }
 

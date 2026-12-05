@@ -1200,7 +1200,8 @@ export function createToolResultPresentation(
         case 'enable_workspace_execution': address = request.workspace; break;
         case 'share_named_service':
         case 'extend_named_service_access': address = request.service_id; break;
-        case 'share_public_page': address = request.endpoint; break;
+        case 'share_public_page':
+        case 'set_public_web_audience': address = request.endpoint; break;
       }
       const reason = translate(label);
       return `<div>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></div>`;

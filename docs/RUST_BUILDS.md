@@ -20,6 +20,9 @@ The composed server and resident recovery targets (`make test-server` and
 `make test-engine-recovery`) launch several native processes per test. They set
 `RUST_TEST_THREADS=8` to keep fixture concurrency within the suites' fixed
 deadlines on many-core hosts. This setting belongs to the test harness.
+`make test-server` builds the standalone TofuDB fixture from the current
+checkout and uses Cargo’s reported executable path. A supplied
+`TOFUDB_CERTIFICATION_BIN` selects the artifact for a pinned certification run.
 The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.

@@ -1,6 +1,6 @@
 //! Private admission for one deterministic orchestration effect owned by an automation step.
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::automation_agent::QueueClaim;
 
@@ -22,6 +22,13 @@ pub struct Identity {
     pub input: String,
     pub run_id: String,
     pub conversation_id: String,
+}
+
+pub struct ResultTurn {
+    pub id: String,
+    pub status: &'static str,
+    pub projection: Value,
+    pub settlement: Value,
 }
 
 fn canonical_bytes(value: &Value) -> Vec<u8> {
@@ -90,6 +97,25 @@ impl Identity {
             && row["created_by"] == self.run_id
             && row["orch_id"] == self.definition_id
             && row["input"] == self.input
+    }
+
+    pub fn result_turn(&self, output: &str, error: Option<&str>) -> ResultTurn {
+        let status = if error.is_some() {
+            "failed"
+        } else {
+            "completed"
+        };
+        let content = if output.is_empty() {
+            error.unwrap_or_default()
+        } else {
+            output
+        };
+        ResultTurn {
+            id: format!("{}:result", self.run_id),
+            status,
+            projection: json!({"role":"assistant","content":content}),
+            settlement: json!({"outcome":status,"cause":"ingested","resumeOptions":[]}),
+        }
     }
 }
 

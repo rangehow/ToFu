@@ -349,8 +349,17 @@ fn exercise_agent(sqlite: bool) {
     assert_eq!(output["resultRef"], format!("orchestration:{run_id}:{version}"));
     assert_eq!(app.request("GET", &format!("/api/v4/conversations/{conversation_id}"), TOKEN, None, 200)["data"]["id"],
         conversation_id);
+    let sync_path = format!("/api/v4/conversations/{conversation_id}/sync");
+    let snapshot = app.request("GET", &sync_path, TOKEN, None, 200);
+    let turns = snapshot["turns"].as_array().expect("visible flow result Turns");
+    assert_eq!(turns.len(), 1, "{snapshot}");
+    assert_eq!(turns[0]["turnId"], format!("{run_id}:result"));
+    assert_eq!(turns[0]["runId"], run_id);
+    assert_eq!(turns[0]["status"], "completed");
+    assert_eq!(turns[0]["projection"]["content"], stored["final"]);
     assert_eq!(app.request("POST", &flow_runs, TOKEN, Some(flow_trigger), 200)["data"]["id"], flow_id);
     assert_eq!(wait_for_run(&flow_runs, &flow_id)["steps"]["flow"]["output"], *output);
+    assert_eq!(app.request("GET", &sync_path, TOKEN, None, 200)["turns"], snapshot["turns"]);
 
     let fabricated = json!({
         "user_id":OWNER_ID,"tenant_id":"","run_id":"automation-flow-fabricated",

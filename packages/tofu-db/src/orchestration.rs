@@ -1377,14 +1377,41 @@ fn run_create(
         }
     }
     if let Some(flow) = owned_flow {
+        let result = flow.result_turn(&state.final_text, state.error.as_str());
         crate::conversation_header::create(database, tx, &crate::conversation_header::CreateRequest {
-            conversation_id: flow.conversation_id,
+            conversation_id: flow.conversation_id.clone(),
             title: core.name.chars().take(500).collect(),
             settings_json: b"{}".to_vec(),
             created_at_ms: now,
             updated_at_ms: now,
             committed_at_ms: now,
         })?;
+        crate::turn::append_settled(
+            database,
+            tx,
+            &crate::turn::AppendSettledRequest {
+                conversation_id: flow.conversation_id,
+                actor: "assistant".into(),
+                status: result.status.into(),
+                projection_json: encode(&result.projection, "automation flow result projection")?,
+                projection_timestamp: None,
+                settlement_json: encode(&result.settlement, "automation flow result settlement")?,
+                lane_id: "main".into(),
+                command_id: result.id.clone(),
+                kind: "orchestration".into(),
+                run_id: flow.run_id,
+                turn_id: result.id.clone(),
+                attempt_id: Some(result.id),
+                created_at_ms: now,
+                committed_at_ms: now,
+                defaults: crate::conversation_header::TurnDefaults {
+                    allow_create: false,
+                    title: String::new(),
+                    settings_json: b"{}".to_vec(),
+                    created_at_ms: now,
+                },
+            },
+        )?;
     }
     create_run(database, tx, &core, &state, now)?;
     if completed.is_some() {

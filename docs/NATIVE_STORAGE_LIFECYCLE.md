@@ -108,6 +108,11 @@ OS lease covers host creation through final native shutdown. The manager passes
 that lease descriptor to the child before publishing its PID/start identity.
 A missing or corrupt record cannot certify that a held service lease is free.
 The record is never a substitute for the actual storage authority lease.
+After joining a managed native storage process, shutdown waits for the
+service lease within the same deadline before retiring its record and
+connection document. The manager explicitly unlocks the final cleanup lease
+after removing the old record, including when a concurrent fork still holds
+a copy of that cleanup descriptor.
 
 ## Restart, upgrade and failures
 

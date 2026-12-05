@@ -203,6 +203,15 @@ pub fn binding_uri(workspace: &WorkspaceId, binding: &WorkspaceBinding) -> Strin
 }
 
 pub fn resolve_workspace_uri(inventory: &Inventory, uri: &str, now: f64) -> Result<ResolvedPath> {
+    resolve_workspace_uri_for(inventory, uri, WORKSPACE_READ, now)
+}
+
+pub fn resolve_workspace_uri_for(
+    inventory: &Inventory,
+    uri: &str,
+    capability: &str,
+    now: f64,
+) -> Result<ResolvedPath> {
     let invalid = || {
         FabricError::new(
             codes::PATH_INVALID,
@@ -221,13 +230,14 @@ pub fn resolve_workspace_uri(inventory: &Inventory, uri: &str, now: f64) -> Resu
             format!("workspace {workspace_id} is not registered"),
         )
     })?;
-    if workspace.binding_for_alias(&alias).is_none() {
-        return Err(FabricError::new(
+    let binding = workspace.binding_for_alias(&alias).ok_or_else(|| {
+        FabricError::new(
             codes::UNKNOWN_ALIAS,
             format!("workspace {workspace_id} has no binding named {alias:?}"),
-        ));
-    }
-    resolve(inventory, &workspace_id, &format!("{alias}/{relative}"), now)
+        )
+    })?;
+    let location = locate_binding(inventory, &workspace_id, binding, relative)?;
+    resolve_location(inventory, location, capability, now)
 }
 
 /// Parse `tofu://node/<node>/workspace/<resource>/<relative>` or
@@ -267,7 +277,7 @@ fn decode_join(parts: &[&str]) -> Result<String> {
     normalize_relative(&joined)
 }
 
-fn encode_path(relative: &str) -> String {
+pub fn encode_path(relative: &str) -> String {
     if relative.is_empty() {
         return String::new();
     }
@@ -350,6 +360,15 @@ pub fn locate(
     })?;
     let normalized = normalize_relative(logical_path)?;
     let (binding, relative) = select_binding(workspace, &normalized)?;
+    locate_binding(inventory, workspace_id, binding, relative)
+}
+
+fn locate_binding(
+    inventory: &Inventory,
+    workspace_id: &WorkspaceId,
+    binding: &WorkspaceBinding,
+    relative: String,
+) -> Result<LocatedPath> {
     let (node, resource) = inventory.resource(&binding.resource_id).ok_or_else(|| {
         FabricError::new(
             codes::UNKNOWN_RESOURCE,
@@ -384,7 +403,7 @@ pub fn locate(
         )
     })?;
     Ok(LocatedPath {
-        workspace_id: workspace.id.clone(),
+        workspace_id: workspace_id.clone(),
         alias: binding.alias.clone(),
         node: node.id.clone(),
         resource: resource.id.clone(),
@@ -402,6 +421,15 @@ pub fn resolve(
     now: f64,
 ) -> Result<ResolvedPath> {
     let located = locate(inventory, workspace_id, logical_path)?;
+    resolve_location(inventory, located, WORKSPACE_READ, now)
+}
+
+fn resolve_location(
+    inventory: &Inventory,
+    located: LocatedPath,
+    capability: &str,
+    now: f64,
+) -> Result<ResolvedPath> {
     let (node, resource) = inventory.resource(&located.resource).ok_or_else(|| {
         FabricError::new(
             codes::UNKNOWN_RESOURCE,
@@ -410,18 +438,18 @@ pub fn resolve(
     })?;
     let relative = located.relative.clone();
     let caps = inventory.usable_capabilities_for_path(resource, &relative, now)?;
-    if !caps.contains(&crate::capability::capability(WORKSPACE_READ)) {
+    if !caps.contains(&crate::capability::capability(capability)) {
         return Err(FabricError::new(
             codes::CAPABILITY_MISSING,
             format!(
-                "resource {} cannot read {}",
+                "resource {} does not grant {capability} for {}",
                 resource.id,
                 if relative.is_empty() { "/" } else { &relative }
             ),
         )
-        .with_reasons(missing_reasons(inventory, resource, &relative, now)?));
+        .with_reasons(missing_reasons(inventory, resource, &relative, capability, now)?));
     }
-    let access = access_refs(node, WORKSPACE_READ)?;
+    let access = access_refs(node, capability)?;
     Ok(ResolvedPath {
         workspace_id: located.workspace_id,
         alias: located.alias,
@@ -490,18 +518,20 @@ fn missing_reasons(
     inventory: &Inventory,
     resource: &Resource,
     relative: &str,
+    capability: &str,
     now: f64,
 ) -> Result<Vec<String>> {
+    let required = crate::capability::capability(capability);
     let mut reasons = Vec::new();
     if !resource
         .available
-        .contains(&crate::capability::capability(WORKSPACE_READ))
+        .contains(&required)
     {
         reasons.push("capability is not available now".to_string());
     }
     let granted = inventory.granted_capabilities_for_path(resource, relative, now)?;
-    if !granted.contains(&crate::capability::capability(WORKSPACE_READ)) {
-        reasons.push("the owner grant does not cover workspace.read here".to_string());
+    if !granted.contains(&required) {
+        reasons.push(format!("the owner grant does not cover {capability} here"));
     }
     if let Some(node) = inventory.node(&resource.node_id) {
         if !node.access.iter().any(|path| path.is_usable()) {
@@ -736,6 +766,35 @@ mod tests {
         .unwrap();
         assert_eq!(docs.node_id.as_str(), "home");
         assert_eq!(docs.relative, "README.md");
+    }
+
+    #[test]
+    fn workspace_listing_uses_the_search_grant_at_the_requested_directory() {
+        let mut inventory = fixture_inventory();
+        let id = WorkspaceId::parse("docs").unwrap();
+        let binding = &inventory.workspace(&id).unwrap().bindings[0];
+        let uri = binding_uri(&id, binding);
+        let resource = binding.resource_id.clone();
+        let search = crate::capability::capability(crate::capability::WORKSPACE_SEARCH);
+        let grant = inventory.grants.iter_mut().find(|grant| {
+            grant.resource_id == resource && grant.capabilities.contains(&search)
+        }).unwrap();
+        grant.capabilities.remove(&search);
+        let mut inherited = grant.clone();
+        inherited.id = crate::ids::GrantId::parse("docs-manual-search").unwrap();
+        inherited.path_prefix = "manual".into();
+        inherited.capabilities = std::collections::BTreeSet::from([search]);
+        inventory.grants.push(inherited);
+        let search = crate::capability::WORKSPACE_SEARCH;
+        assert_eq!(
+            resolve_workspace_uri_for(&inventory, &uri, search, now()).unwrap_err().code,
+            codes::CAPABILITY_MISSING,
+        );
+        let listing_dir = resolve_workspace_uri_for(
+            &inventory, &format!("{uri}manual/"), search, now(),
+        ).unwrap();
+        assert_eq!(listing_dir.relative, "manual");
+        assert!(resolve_workspace_uri(&inventory, &format!("{uri}index.md"), now()).is_ok());
     }
 
     #[test]

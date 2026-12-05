@@ -27,6 +27,8 @@ pub mod formatting;
 pub mod fusion;
 pub mod host_search;
 pub mod html;
+#[cfg(feature = "http-runtime")]
+mod free_references;
 pub mod public_job_boards;
 #[cfg(feature = "http-runtime")]
 pub mod http_fetch;

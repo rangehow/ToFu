@@ -12,11 +12,11 @@ use tofu_resource_fabric::changes::{
 };
 use tofu_resource_fabric::{
     inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
-    workspace_file::FilePrefix, NodeId,
+    workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest}, NodeId,
 };
 
 const DESCRIPTION: &str =
-    "Find registered resources by name or ID, or plan where they can be used. For a workspace, append the relative file path to the returned binding URI and pass it to read_files.";
+    "Find registered resources by name or ID, or plan where they can be used. For a workspace, use the returned binding URI with list_files. Pass returned file addresses directly to read_files.";
 
 fn execution_schema() -> Value {
     json!({
@@ -63,10 +63,21 @@ impl ProductionToolPort {
         max_bytes: usize,
         cancel: &super::super::cancel::CancelToken,
     ) -> Result<FilePrefix, String> {
+        self.read_workspace(
+            WorkspaceReadRequest::File(WorkspaceFileRequest { uri: uri.into(), max_bytes }),
+            cancel,
+        )
+    }
+
+    pub(super) fn read_workspace(
+        &self,
+        request: WorkspaceReadRequest,
+        cancel: &super::super::cancel::CancelToken,
+    ) -> Result<FilePrefix, String> {
         #[cfg(target_os = "linux")]
         {
             use std::net::Shutdown;
-            use tofu_resource_fabric::{network::relay_socket, workspace_file::WorkspaceFileRequest};
+            use tofu_resource_fabric::network::relay_socket;
 
             let endpoint = self.web_config.home_resources.as_ref().ok_or(
                 "This conversation cannot read registered workspaces.",
@@ -77,16 +88,15 @@ impl ProductionToolPort {
             let _guard = cancel.on_cancel(move || {
                 let _ = cancel_stream.shutdown(Shutdown::Both);
             });
-            let request = WorkspaceFileRequest { uri: uri.into(), max_bytes };
-            let reply = relay_socket::request_workspace_file(stream, endpoint.owner, &request);
+            let reply = relay_socket::request_workspace_read(stream, endpoint.owner, &request);
             if cancel.is_cancelled() {
-                return Err("The workspace file read was cancelled.".into());
+                return Err("The workspace request was cancelled.".into());
             }
             reply.map_err(|error| error.to_string())
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (uri, max_bytes, cancel);
+            let _ = (request, cancel);
             Err("Registered workspace reads require a Linux Home.".into())
         }
     }
@@ -137,10 +147,15 @@ impl ProductionToolPort {
         self
     }
 
-    pub fn resource_specs() -> [Value; 2] {
+    pub fn resource_specs() -> [Value; 3] {
         [
             json!({"type": "function", "function": {
                 "name": "resource_query", "description": DESCRIPTION, "parameters": query_schema()
+            }}),
+            json!({"type": "function", "function": {
+                "name": "list_files",
+                "description": "List files and folders. To browse a registered workspace, use its directory address from resource_query or list_files. Pass returned file addresses to read_files.",
+                "parameters": super::search::list_files_schema()
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",

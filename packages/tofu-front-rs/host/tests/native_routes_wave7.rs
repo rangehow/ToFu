@@ -2051,6 +2051,36 @@ async fn workspace_migration_over_ssh_confirms_replays_and_rolls_back() {
     exercise_workspace_migration(Some(access)).await;
 }
 
+#[cfg(target_os = "linux")]
+async fn list_workspace_paths(
+    data: &std::path::Path,
+    owner: u64,
+    uri: &'static str,
+) -> std::io::Result<Vec<String>> {
+    use tofu_resource_fabric::{
+        network::relay_socket,
+        workspace_directory::{DirectoryListing, DirectoryOptions},
+        workspace_file::{WorkspaceDirectoryRequest, WorkspaceReadRequest},
+    };
+    let data = data.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let socket = relay_socket::connect(&data, std::time::Duration::from_secs(15))?;
+        let options = DirectoryOptions {
+            recursive: false,
+            include_ignored: false,
+            max_entries: 2,
+        };
+        let request = WorkspaceReadRequest::Directory(WorkspaceDirectoryRequest {
+            uri: uri.into(),
+            directory: options,
+        });
+        let prefix = relay_socket::request_workspace_read(socket, owner, &request)?;
+        let listing = DirectoryListing::decode(prefix, options)?;
+        assert!(!listing.truncated);
+        Ok(listing.entries.into_iter().map(|entry| entry.path).collect())
+    }).await.unwrap()
+}
+
 #[cfg(unix)]
 async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::SshAccess>) {
     let scratch = tempfile::tempdir().unwrap();
@@ -2069,8 +2099,8 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
             {"resource_id":"target","name":"Target","path":target,"filesystem_id":"two"}
         ],
         "grants":[
-            {"id":"source-rw","node_id":"home","resource_id":"source","capabilities":["workspace.read","workspace.write"]},
-            {"id":"target-rw","node_id":"home","resource_id":"target","capabilities":["workspace.read","workspace.write"]}
+            {"id":"source-rw","node_id":"home","resource_id":"source","capabilities":["workspace.read","workspace.search","workspace.write"]},
+            {"id":"target-rw","node_id":"home","resource_id":"target","capabilities":["workspace.read","workspace.search","workspace.write"]}
         ],
         "workspaces":[{"id":"project","name":"Sample project","bindings":[
             {"alias":"files","node_id":"home","resource_id":"source","mode":"read_write","primary":true}
@@ -2132,6 +2162,10 @@ async fn exercise_workspace_migration(ssh: Option<tofu_resource_fabric::access::
         ).unwrap();
         let dir = data.clone();
         std::fs::remove_file(source.join("payload.bin")).unwrap();
+        assert_eq!(
+            list_workspace_paths(&data, 1, "tofu://workspace/project/files/").await.unwrap(),
+            ["payload.bin"],
+        );
         let result = tokio::task::spawn_blocking(move || {
             let socket = relay_socket::connect(&dir, std::time::Duration::from_secs(15))?;
             relay_socket::request_workspace_file(socket, 1, &WorkspaceFileRequest {

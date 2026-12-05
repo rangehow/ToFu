@@ -126,6 +126,8 @@ The prune action removes an invalid stub's owner-scoped shelf row only
 when the filename, hash and update time still match the inspected row.
 The action skips unavailable files. Shared source files remain under
 upload retention ownership.
+Library write receipts use fixed-width random suffixes so every accepted shelf
+ID fits the separate storage command-ID wire limit.
 
 **Podcast admission — Problem:** the HTTP adapter coordinated report checks,
 cache selection, index registration and worker submission itself; registering

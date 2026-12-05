@@ -111,12 +111,15 @@ impl NativeExecution {
             return None;
         }
         let tenant = storage.tenant_id();
-        let bound_tenant = tenant.map(|tenant| tenant.to_string());
-        let local_scope = principal.via_open_mode && principal.tenant_id.is_none();
-        if !local_scope && principal.tenant_id != bound_tenant {
+        if !Self::control_tenant_matches(principal, tenant) {
             return None;
         }
         Some((owner, tenant))
+    }
+
+    fn control_tenant_matches(principal: &AuthContext, storage_tenant: Option<u64>) -> bool {
+        (principal.via_open_mode && principal.tenant_id.is_none())
+            || principal.tenant_id == storage_tenant.map(|tenant| tenant.to_string())
     }
 
     fn mcp_control(&self, principal: &AuthContext) -> Option<(ControlEndpoint, u64, Option<u64>)> {
@@ -162,6 +165,9 @@ impl NativeExecution {
                 && result["acceptance"]["idempotentReplay"].is_boolean(),
             ("resolved", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
             ("aborted", Some(true)) => result.as_object().is_some_and(|row| row.len() == 1),
+            ("known", Some(true)) if method == "swarm_status" => {
+                Self::valid_swarm_status(&result)
+            }
             ("stopped", Some(true)) => result["status"] == "stopped",
             ("stopped", Some(false)) => result["reason"] == "not_running"
                 && result["status"].as_str().is_some_and(|status| !status.is_empty()),
@@ -579,6 +585,29 @@ impl ExecutionPort for NativeExecution {
 }
 
 impl NativeExecution {
+    fn valid_swarm_status(result: &Value) -> bool {
+        let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+        if !nonempty(&result["swarm_id"])
+            || !nonempty(&result["swarm_run_id"])
+            || !result["active"].is_boolean()
+            || !result["terminated"].is_boolean()
+            || !result["awaitingContinue"].is_boolean()
+            || (result["active"] == true && result["terminated"] == true)
+        {
+            return false;
+        }
+        let Some(agents) = result["agents"].as_array() else {
+            return false;
+        };
+        let mut ids = std::collections::HashSet::new();
+        agents.iter().all(|agent| {
+            agent["agent_id"].as_str().is_some_and(|id| !id.is_empty() && ids.insert(id))
+                && agent["role"].is_string()
+                && nonempty(&agent["status"])
+                && agent["aborted"].is_boolean()
+        })
+    }
+
     fn send_swarm_control(
         &self, owner: u64, swarm: &str, agent: Option<&str>,
     ) -> Result<Value, TaskExecutionFailure> {
@@ -1089,6 +1118,36 @@ impl TaskExecutionPort for NativeExecution {
             billing,
             self.compaction_transport(),
         )
+    }
+
+    fn swarm_status(
+        &self,
+        principal: &AuthContext,
+        task_id: &str,
+    ) -> Result<Option<Value>, TaskExecutionFailure> {
+        if self.resident_control.is_none() {
+            return Ok(None);
+        }
+        let owner = principal.owner_user_id.and_then(|owner| u64::try_from(owner).ok())
+            .filter(|owner| *owner > 0)
+            .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
+        let (storage, _) = self.compaction_storage.as_ref().ok_or_else(|| {
+            TaskExecutionFailure::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "execution_host_unavailable",
+                "Execution host unavailable",
+                "The resident swarm owner has no selected storage scope.",
+            )
+        })?;
+        if !Self::control_tenant_matches(principal, storage.tenant_id()) {
+            return Err(TaskExecutionFailure::new(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Swarm not found",
+                "Swarm not found in the current tenant",
+            ));
+        }
+        self.remote_control("swarm_status", owner, task_id, json!({}), "known")
     }
 
     fn control_swarm(

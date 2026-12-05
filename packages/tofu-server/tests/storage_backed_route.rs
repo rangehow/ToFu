@@ -54,6 +54,8 @@ mod project_lead_deliverables;
 mod conversation_wire;
 #[path = "support/database_backend.rs"]
 mod database_backend;
+#[path = "support/swarm_status.rs"]
+mod swarm_status;
 #[path = "support/router_reads.rs"]
 mod router_reads;
 #[path = "support/myday_sqlite.rs"]

@@ -6,10 +6,8 @@
 //! - `GET` / `HEAD` `/api/v4/agents/swarm/status/{task_id}` (scope `agents:swarm`
 //!   enforced by `AuthGate`)
 //!
-//! When a durable session row is `running` without restart interruption, or when
-//! no durable row exists yet while an active worker job matches `task_id` for the
-//! owner, the status route falls through cleanly to Python so the resident
-//! execution host's live in-memory swarm progress answers without lag.
+//! The resident owner answers live session reads. A durable session row or
+//! exact agent run record can answer when the resident has no matching run.
 //!
 //! The composed API sends abort and per-agent stop to the authenticated
 //! resident execution owner through the native command-control port.
@@ -495,31 +493,6 @@ fn checkpoint_outcome(status: Option<&str>, result: Option<&Map<String, Value>>)
     "completed".to_owned()
 }
 
-const CONVERSATION_TASK_KIND: &str = "conversation-attempt";
-
-async fn has_live_worker_job(routes: &NativeRoutes, owner: i64, candidates: &[&str]) -> bool {
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("task_kinds".to_owned(), json!([CONVERSATION_TASK_KIND]));
-    let Ok(Value::Array(rows)) = routes.query("worker_job.active.list", payload).await else {
-        return false;
-    };
-    rows.iter().any(|row| {
-        let Some(obj) = row.as_object() else {
-            return false;
-        };
-        let task_match = obj
-            .get("taskId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| candidates.contains(&id));
-        let conv_match = obj
-            .get("conversationId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| candidates.contains(&id));
-        task_match || conv_match
-    })
-}
-
 fn run_result_key(owner: i64, swarm_run_id: &str, agent_id: &str) -> String {
     let run_digest = sha256_hex(swarm_run_id.as_bytes());
     let agent_digest = sha256_hex(agent_id.as_bytes());
@@ -624,6 +597,38 @@ async fn recorded_run_status(
     })))
 }
 
+fn project_live_status(task_id: &str, live: &Value) -> Value {
+    let agents: Vec<_> = live["agents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|agent| {
+            json!({
+                "id": agent["agent_id"],
+                "role": agent["role"],
+                "status": agent["status"],
+                "aborted": agent["aborted"],
+            })
+        })
+        .collect();
+    let (running, pending, completed) = agent_status_counts(&agents);
+    json!({
+        "task_id": task_id,
+        "swarm_key": live["swarm_id"],
+        "swarm_run_id": live["swarm_run_id"],
+        "active": live["active"],
+        "known": true,
+        "terminated": live["terminated"],
+        "awaitingContinue": live["awaitingContinue"],
+        "source": "live",
+        "agents": agents,
+        "agent_count": agents.len(),
+        "running": running,
+        "pending": pending,
+        "completed": completed,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_status(
     routes: &NativeRoutes,
@@ -636,13 +641,35 @@ async fn handle_status(
     request_id: &str,
     include_missing_message: bool,
 ) -> Option<Response<BoxBody>> {
-    let Some(owner) = require_owner_id(principal) else {
+    let Some((principal, owner)) = principal.zip(require_owner_id(principal)) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
     let (swarm_run_id, agent_ids) = match parse_status_scope(query) {
         Ok(scope) => scope,
         Err(detail) => return Some(v4_bad_request(method, detail, path, request_id)),
     };
+
+    if let Some(execution) = routes.task_execution().cloned() {
+        let principal = principal.clone();
+        let task = task_id.to_owned();
+        let status = tokio::task::spawn_blocking(move || execution.swarm_status(&principal, &task))
+            .await;
+        match status {
+            Ok(Ok(Some(live))) if swarm_run_id.is_empty() || live["swarm_run_id"] == swarm_run_id => {
+                return Some(v4_conditional_read_response(
+                    method, headers, &project_live_status(task_id, &live), request_id,
+                ));
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(error)) => return Some(crate::routes::v4_problem(
+                method, error.status, &error.code, &error.title, &error.detail, path, request_id,
+            )),
+            Err(_) => return Some(crate::routes::v4_service_unavailable(
+                method, "The resident execution owner did not confirm the swarm status.",
+                path, request_id,
+            )),
+        }
+    }
 
     let session = load_session(routes, task_id).await;
     let mut persisted_status_val: Option<Value> = None;
@@ -792,25 +819,11 @@ async fn handle_status(
 
     let answer = if answers(&persisted_status_val) {
         persisted_status_val
-    } else if swarm_run_id.is_empty() {
-        if has_live_worker_job(routes, owner, &[task_id]).await {
-            return None;
-        }
-        None
-    } else if agent_ids.is_empty() {
-        if has_live_worker_job(routes, owner, &[task_id, swarm_run_id.as_str()]).await {
-            return None;
-        }
+    } else if swarm_run_id.is_empty() || agent_ids.is_empty() {
         None
     } else {
         match recorded_run_status(routes, task_id, &swarm_run_id, &agent_ids, owner).await {
-            Ok(Some(res)) => Some(res),
-            Ok(None) => {
-                if has_live_worker_job(routes, owner, &[task_id, swarm_run_id.as_str()]).await {
-                    return None;
-                }
-                None
-            }
+            Ok(result) => result,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         }
     };

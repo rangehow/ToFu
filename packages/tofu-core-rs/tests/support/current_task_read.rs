@@ -707,6 +707,7 @@ fn exercise(
     );
     assert_eq!(successor_trace["data"]["taskId"], successor_task_id);
     assert_eq!(successor_trace["data"]["eventsAvailable"], false);
+    assert!(successor_trace["data"]["tEnd"].is_null());
     assert!(successor_trace["data"]["statusHistory"].is_null());
     assert_eq!(
         conversation_task_request_count(&conversation_tasks, successor_task_id),

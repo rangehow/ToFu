@@ -17,10 +17,12 @@ pub(super) async fn read(
     else {
         return Ok(None);
     };
+    let attempt_status = attempt["status"].as_str();
+    let active = matches!(attempt_status, Some("pending" | "running"));
     let saved = read_persisted_task_trace(routes, task_id, owner).await;
     let settled_trace = saved
         .as_ref()
-        .filter(|document| document["running"] == false);
+        .filter(|document| !active && document["running"] == false);
     if settled_trace.is_some_and(|document| document["summary"].is_object()) {
         return Ok(saved);
     }
@@ -33,7 +35,7 @@ pub(super) async fn read(
     let mut document = saved
         .and_then(|trace| trace.as_object().cloned())
         .unwrap_or_default();
-    let status = match attempt["status"].as_str() {
+    let status = match attempt_status {
         Some("running") => Some("running"),
         Some("completed") => Some("done"),
         Some("interrupted" | "truncated" | "failed") => Some("error"),
@@ -45,6 +47,8 @@ pub(super) async fn read(
     document.insert("running".into(), json!(status == Some("running")));
     if let Some(status) = status {
         document.insert("status".into(), json!(status));
+    } else {
+        document.remove("status");
     }
     let mut used_wall_clock = false;
     if let Some(start) = attempt["startedAt"]
@@ -55,7 +59,9 @@ pub(super) async fn read(
         used_wall_clock = true;
     }
     let end = attempt["settledAt"].as_u64();
-    if document
+    if active {
+        document.insert("tEnd".to_owned(), Value::Null);
+    } else if document
         .get("tEnd")
         .is_none_or(|prior| prior.is_null() && end.is_some())
     {

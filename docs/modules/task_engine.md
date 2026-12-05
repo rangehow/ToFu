@@ -500,8 +500,10 @@ snapshots of the current Swarm in the originating conversation. The same
 storage authority supplies member status, the exact current run ID and
 terminal results. Positive waits bind to that run when its pending members
 are registered with the current resident. The existing Worker emits the
-wake after its outcome commits. Other-resident members and members awaiting
-local registration return an immediate snapshot. Earlier run archives
+wake after its outcome commits. Stopping the waiting parent Turn leaves the
+Swarm member running so its result can still be read in the same conversation.
+Other-resident members and members awaiting local registration return an
+immediate snapshot. Earlier run archives
 through `poll`, other handle families and cross-process project-mailbox
 interruption remain migration work.
 

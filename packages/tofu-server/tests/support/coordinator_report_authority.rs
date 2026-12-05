@@ -1,4 +1,5 @@
 //! A live Worker publishes one exact report through the real storage transports.
+#![cfg(target_os = "linux")]
 
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect, connect_authority};
@@ -30,18 +31,26 @@ fn report_command(
     )
 }
 
-#[test]
-fn sqlite_coordinator_report_publishes_exact_turn_head_and_retry() {
-    let root = scratch("sqlite-coordinator-report-authority");
-    let sql = Sidecar::start(&root);
-    let client = connect_authority(
-        &root,
+fn sql_connection(root: &Path, sql: &Sidecar) -> StorageV2Client {
+    connect_authority(
+        root,
         &json!({
             "host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
             "backend":"sqlite","protocol":"storage.v1","ownerId":1,
         }),
-    );
-    verify(&client, |op, body, id| sql.seed(op, body, id), Some(&sql));
+    )
+}
+
+#[test]
+fn sqlite_coordinator_report_publishes_exact_turn_head_and_retry() {
+    let root = scratch("sqlite-coordinator-report-authority");
+    let sql = Sidecar::start(&root);
+    let client = sql_connection(&root, &sql);
+    let evidence = verify(&client, |op, body, id| sql.seed(op, body, id), Some(&sql));
+    drop(client);
+    drop(sql);
+    let reopened = Sidecar::start(&root);
+    evidence.verify_after_restart(&sql_connection(&root, &reopened));
 }
 
 #[test]
@@ -50,7 +59,7 @@ fn tofudb_coordinator_report_publishes_exact_turn_head_and_retry() {
     let root = scratch("tofudb-coordinator-report-authority");
     let authority = start_native_authority(&root, false);
     let (_, client) = connect(&root, &authority);
-    verify(
+    let evidence = verify(
         &client,
         |op, body, id| {
             client
@@ -59,13 +68,61 @@ fn tofudb_coordinator_report_publishes_exact_turn_head_and_retry() {
         },
         None,
     );
+    drop(client);
+    drop(authority);
+    let reopened = serve_native_authority_for_owner(&root, 1, false);
+    let (_, client) = connect(&root, &reopened);
+    evidence.verify_after_restart(&client);
+}
+
+fn read_head(client: &StorageV2Client) -> Value {
+    client
+        .query(
+            "record.get",
+            json!({
+                "namespace":coordinator_report::head_namespace(),
+                "key":coordinator_report::head_key(1, PROJECT, digest),"user_id":1,
+            })
+            .as_object(),
+            None,
+        )
+        .unwrap()
+}
+
+fn read_turn(client: &StorageV2Client, report: &Publication) -> Value {
+    client
+        .query(
+            "turn.get",
+            json!({
+                "conversation_id":CONVERSATION,"user_id":1,"turn_id":report.report_turn_id(digest),
+            })
+            .as_object(),
+            None,
+        )
+        .unwrap()
+}
+
+struct Evidence {
+    report: Publication,
+    receipt: Value,
+    turn: Value,
+    head: Value,
+}
+
+impl Evidence {
+    fn verify_after_restart(self, client: &StorageV2Client) {
+        assert_eq!(read_head(client), self.head);
+        assert_eq!(read_turn(client, &self.report), self.turn);
+        assert_eq!(report_command(client, &self.report).unwrap(), self.receipt);
+        assert_eq!(read_head(client), self.head);
+    }
 }
 
 fn verify(
     client: &StorageV2Client,
     seed: impl Fn(&str, Value, &str) -> Value,
     sql: Option<&Sidecar>,
-) {
+) -> Evidence {
     assert_eq!(client.health(None)[PUBLICATION_CAPABILITY], 1);
     let scope = ReportScope {
         owner: 1,
@@ -158,23 +215,8 @@ fn verify(
     assert_eq!(code(&wrong_turn), "database_conflict");
 
     let head_key = coordinator_report::head_key(1, PROJECT, digest);
-    let head = || {
-        client
-            .query(
-                "record.get",
-                json!({
-                    "namespace":coordinator_report::head_namespace(),"key":head_key,"user_id":1,
-                })
-                .as_object(),
-                None,
-            )
-            .unwrap()
-    };
-    let turn = |report: &Publication| {
-        client.query("turn.get", json!({
-        "conversation_id":CONVERSATION,"user_id":1,"turn_id":report.report_turn_id(digest),
-    }).as_object(), None).unwrap()
-    };
+    let head = || read_head(client);
+    let turn = |report: &Publication| read_turn(client, report);
     assert_eq!(head(), Value::Null);
     assert_eq!(turn(&report), Value::Null);
     if let Some(sql) = sql {
@@ -260,4 +302,10 @@ fn verify(
     assert_eq!(code(&stale), "database_conflict");
     assert_eq!(turn(&stale), Value::Null);
     assert_eq!(head(), second_head);
+    Evidence {
+        report,
+        receipt: published,
+        turn: first_turn,
+        head: second_head,
+    }
 }

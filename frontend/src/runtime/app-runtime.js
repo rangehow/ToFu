@@ -8243,9 +8243,9 @@ document.addEventListener("click", handleToolExecutionDisclosureClick);
 document.addEventListener("click", (event) => handleToolCardClick(
   event,
   (conversationId) => loadConversation(conversationId),
-  (workspace, isCurrent) => loadLazyFeature(
-    "workspaceExecutionReview", () => import("../features/devices/workspace-execution-approval"))
-    .then((feature) => feature.openWorkspaceExecutionReview(workspace, isCurrent))
+  (request, isCurrent) => loadLazyFeature(
+    "conversationResourceReview", () => import("../features/devices/conversation-resource-review"))
+    .then((feature) => feature.openConversationResourceReview(request, isCurrent))
     .catch(() => {}), // Lazy loading owns its recovery prompt.
 ));
 

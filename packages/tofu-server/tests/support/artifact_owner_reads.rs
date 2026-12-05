@@ -52,6 +52,7 @@ fn verify_artifacts_through_sqlite(browser: Option<&Path>) {
     );
     persist_response_text_fixture(&owner_storage);
     persist_response_attachment_fixture(&owner_storage);
+    persist_active_response_fixtures(&owner_storage);
     verify_reads(root, owner, foreign, browser, &owner_storage);
     verify_response_snapshot(&owner_storage, &foreign_storage);
     // The historical producer supplied a task ID but left msg_id empty. Its
@@ -119,6 +120,7 @@ fn verify_artifacts_through_tofu_db(browser: Option<&Path>) {
     }
     persist_response_text_fixture(&owner_storage);
     persist_response_attachment_fixture(&owner_storage);
+    persist_active_response_fixtures(&owner_storage);
     verify_reads(root, owner, foreign, browser, &owner_storage);
     verify_response_snapshot(&owner_storage, &foreign_storage);
 }
@@ -177,6 +179,93 @@ fn verify_response_snapshot(owner: &StorageV2Client, foreign: &StorageV2Client) 
 const RESPONSE_TEXT: &str = "发布产物原文\nplain text from the persisted snapshot\n";
 
 const RESPONSE_ATTACHMENT: &[u8] = include_bytes!("../fixtures/composer-document.docx");
+const ACTIVE_RESPONSE_FILES: [(&str, &str, &str, &str); 2] = [
+    ("html", "snapshot.html", "text/html", "<!doctype html><script>void 0</script><p>HTML snapshot</p>\n"),
+    ("svg", "snapshot.svg", "image/svg+xml", "<svg xmlns=\"http://www.w3.org/2000/svg\"><script>void 0</script><text>SVG snapshot</text></svg>\n"),
+];
+
+fn persist_active_response_fixtures(storage: &StorageV2Client) {
+    for (expected, filename, mime, content) in ACTIVE_RESPONSE_FILES {
+        let (format, mut info) =
+            tofu_core_utils::artifacts::response_file_info(content.as_bytes(), filename).unwrap();
+        assert_eq!(format, expected);
+        assert_eq!(info["mime"], mime);
+        assert_eq!(info["scriptRisk"], true);
+        info.insert("ownerUserId".into(), json!(1));
+        let id = format!("published-{format}-snapshot");
+        let request = json!({
+            "user_id":1, "artifact_id":id, "conv_id":"owner-unrelated-conversation",
+            "task_id":"file-publication", "source":"response_file", "format":format,
+            "title":"Published snapshot", "content":content, "created_at":27,
+            "meta":{"responseFile":info},
+        });
+        let response = storage
+            .command("artifact.create", request.as_object(), Some(&id), None)
+            .unwrap();
+        assert_eq!(response["artifact"]["id"], id);
+        assert_eq!(response["artifact"]["format"], format);
+    }
+}
+
+fn verify_active_response_downloads(owner: SocketAddr, foreign: SocketAddr) {
+    let mut unavailable = Vec::new();
+    for (format, filename, mime, expected) in ACTIVE_RESPONSE_FILES {
+        let artifact = format!("/api/artifacts/published-{format}-snapshot");
+        let alias = format!("/api/response-assets/artifacts/published-{format}-snapshot?conversationId=owner-unrelated-conversation");
+        for (path, query_separator) in [
+            (format!("{artifact}/download"), "?"),
+            (format!("{alias}&download=1"), "&"),
+        ] {
+            for interactive in [false, true] {
+                let path = if interactive {
+                    format!("{path}{query_separator}interactive=1")
+                } else {
+                    path.clone()
+                };
+                let response = get(owner, &path);
+                let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+                if !headers.starts_with("HTTP/1.1 200 ") {
+                    unavailable.push(format!("{path}: {}", headers.lines().next().unwrap()));
+                    continue;
+                }
+                assert_eq!(body, expected);
+                let expected_mime = if interactive { mime } else { "text/plain" };
+                assert!(headers.contains(&format!("content-type: {expected_mime}\r\n")));
+                let download_name = if interactive {
+                    filename.to_owned()
+                } else {
+                    format!("{filename}.txt")
+                };
+                assert!(headers.contains(&format!(
+                    "content-disposition: attachment; filename=\"{download_name}\""
+                )));
+                assert!(headers.contains("x-content-type-options: nosniff"));
+                assert!(headers.contains("cache-control: private, no-store"));
+                assert!(headers.contains("content-security-policy: default-src 'none'; sandbox"));
+                assert_eq!(headers.contains("warning: 299 tofu "), interactive);
+                let head = request_with_token(owner, "HEAD", &path, None);
+                let (headers, body) = head.split_once("\r\n\r\n").unwrap();
+                assert!(headers.starts_with("HTTP/1.1 200 "), "{path}: {headers}");
+                assert!(headers.contains(&format!("content-length: {}", expected.len())));
+                assert!(body.is_empty());
+                json_response(
+                    &request_with_token(foreign, "GET", &path, Some(OTHER_KEY)),
+                    404,
+                );
+            }
+        }
+        for path in [
+            format!("{artifact}/raw?interactive=1"),
+            format!("{artifact}/view?interactive=1"),
+            format!("{artifact}/export?format=pdf"),
+            alias.replace("owner-unrelated-conversation", "owner-conversation")
+                + "&download=1&interactive=1",
+        ] {
+            json_response(&get(owner, &path), 404);
+        }
+    }
+    assert!(unavailable.is_empty(), "{}", unavailable.join("\n"));
+}
 
 fn persist_response_attachment_fixture(storage: &StorageV2Client) {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -754,6 +843,7 @@ fn verify_reads(
     ] {
         json_response(&get(server.address, &path), 404);
     }
+    verify_active_response_downloads(server.address, other.address);
     let markdown = get(
         server.address,
         "/api/artifacts/issued-markdown-file/download",

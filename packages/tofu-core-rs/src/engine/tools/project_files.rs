@@ -16,6 +16,33 @@ use tofu_resource_fabric::{
     workspace_mutation::FileMutation,
 };
 
+pub(crate) fn specification(name: &str) -> Value {
+    let file = json!({"type":"object","properties":{"path":{"type":"string"},
+        "start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1}},
+        "required":["path"],"additionalProperties":false});
+    let (description, parameters) = match name {
+        "read_files" => (
+            "Read explicitly allowed UTF-8 files in the isolated project checkout.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"start_line":{"type":"integer","minimum":1},
+                "end_line":{"type":"integer","minimum":1},"reads":{"type":"array","items":file}},"additionalProperties":false}),
+        ),
+        "write_file" => (
+            "Write literal text to an allowed project-relative file.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"},
+                "append":{"type":"boolean"},"description":{"type":"string"}},"required":["path","content"],"additionalProperties":false}),
+        ),
+        _ => (
+            "Edit allowed files using exact text anchors.",
+            json!({"type":"object","properties":{"path":{"type":"string"},"atomic":{"type":"boolean"},
+                "description":{"type":"string"},"edits":{"type":"array","items":{"type":"object","properties":{
+                    "path":{"type":"string"},"anchor":{"type":"string"},"content":{"type":"string"},
+                    "replace_all":{"type":"boolean"},"description":{"type":"string"}},
+                    "required":["anchor","content"],"additionalProperties":false}}},"required":["edits"],"additionalProperties":false}),
+        ),
+    };
+    json!({"type":"function","function":{"name":name,"description":description,"parameters":parameters}})
+}
+
 pub(crate) fn run(
     call: &ToolCall,
     profile: &Value,

@@ -51,7 +51,7 @@ impl Error {
             Self::Unsupported | Self::Refused(RetryRefusal::RequiresSpecializedAdmission) => (
                 StatusCode::NOT_IMPLEMENTED,
                 "project_dispatch_scope_unavailable",
-                "This assignment requires execution or dependency evidence outside the native consultation capability.",
+                "This assignment requires execution or dependency evidence outside the available native project dispatch capabilities.",
             ),
             Self::Refused(RetryRefusal::Forbidden) => (StatusCode::FORBIDDEN, "forbidden", "The dispatch grant is outside this owner or tenant."),
             Self::Refused(_) => (StatusCode::CONFLICT, "project_dispatch_refused", "The project dispatch grant or its live evidence changed."),
@@ -131,6 +131,7 @@ struct Dispatch<'a> {
     text_dependencies: bool,
     linked_rework: bool,
     segmented_grants: bool,
+    file_grants: bool,
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -140,14 +141,16 @@ fn object(value: Value) -> Map<String, Value> {
     }
 }
 
-fn supported(row: &Value, text_dependencies: bool, linked_rework: bool) -> bool {
+fn supported(row: &Value, text_dependencies: bool, linked_rework: bool, file_grants: bool) -> bool {
     let request = &row["request"];
     let id = row["id"].as_str().unwrap_or_default();
     text_references(request, id)
         .is_some_and(|references| text_dependencies || references.is_empty())
         && rework_reference(request, id).is_ok_and(|reference| linked_rework || reference.is_none())
-        && request["budget"]["maxModelRequests"].as_u64() == Some(1)
-        && tool_free_consultation_profile(&request["profile"])
+        && ((request["budget"]["maxModelRequests"].as_u64() == Some(1)
+            && tool_free_consultation_profile(&request["profile"]))
+            || (file_grants && tofu_contracts::project_file_grant::FileGrantLimits::from_request(request).is_some()
+                && tofu_project::dispatch_core::scope_validate_profile_rules(&request["profile"]).is_ok()))
         && ["delegation", "coordinatorWake"]
             .iter()
             .all(|field| request[*field].is_null())
@@ -373,7 +376,7 @@ impl Dispatch<'_> {
                 })),
             )
             .await?;
-        let dependencies = if supported(row, self.text_dependencies, self.linked_rework) {
+        let dependencies = if supported(row, self.text_dependencies, self.linked_rework, self.file_grants) {
             self.dependency_states(row, binding).await?
         } else {
             Vec::new()
@@ -401,9 +404,10 @@ impl Dispatch<'_> {
             "projectPath":self.project,"assignmentId":row["id"],"revision":row["grant"]["revision"],
             "recipientId":row["request"]["recipientId"],
         });
-        if attempt["config"]["_projectConsultationV1"]
-            .as_str()
-            .is_none()
+        let marker = if row["request"]["profile"]["mode"] == "files" {
+            tofu_contracts::project_file_grant::MARKER
+        } else { "_projectConsultationV1" };
+        if !attempt["config"][marker].is_string()
             || attempt["config"]["_projectDispatchAdmission"] != expected_admission
         {
             return Err(Error::Unsupported);
@@ -435,7 +439,7 @@ impl Dispatch<'_> {
             RetryPlan::Existing(association) => association,
             RetryPlan::Admit(draft) => {
                 let payload = draft
-                    .consultation_birth_payload()
+                    .native_birth_payload()
                     .ok_or(Error::Unsupported)?;
                 let id = row["id"]
                     .as_str()
@@ -547,7 +551,7 @@ impl Dispatch<'_> {
         };
         let files = row["request"]["profile"]["mode"] == "files"
             && publication::attempt_is_scoped(self, row, &attempt);
-        if !files && (!supported(row, true, true) || !attempt["config"]["_projectConsultationV1"].is_string()) {
+        if !files && (!supported(row, true, true, false) || !attempt["config"]["_projectConsultationV1"].is_string()) {
             return Err(Error::Unsupported);
         }
         let execution = execution_view(&attempt, &turn);
@@ -591,7 +595,7 @@ impl Dispatch<'_> {
         let document = self.active_document("assignments", id).await?;
         let mut row = document.record().clone();
         self.require_owner(&row)?;
-        if !supported(&row, true, true) {
+        if !supported(&row, true, true, true) {
             return Err(Error::Unsupported);
         }
         let next_revision = expected_revision.checked_add(1).ok_or(Error::InvalidInput)?;
@@ -607,7 +611,8 @@ impl Dispatch<'_> {
         }
         if let Some((attempt, turn)) = self.execution(&row, true).await? {
             let task_id = format!("conversation-attempt:{}", attempt["attemptId"].as_str().ok_or(Error::Refused(RetryRefusal::InvalidRecord))?);
-            if attempt["config"]["_projectConsultationV1"].is_string()
+            if (attempt["config"]["_projectConsultationV1"].is_string()
+                || attempt["config"][tofu_contracts::project_file_grant::MARKER].is_string())
                 && attempt["taskId"] == task_id
                 && matches!(attempt["status"].as_str(), Some("pending" | "running"))
             {
@@ -631,7 +636,7 @@ impl Dispatch<'_> {
         let document = self.active_document("assignments", id).await?;
         self.require_owner(document.record())?;
         if (document.is_segmented() && !self.segmented_grants)
-            || !supported(document.record(), self.text_dependencies, self.linked_rework) {
+            || !supported(document.record(), self.text_dependencies, self.linked_rework, self.file_grants) {
             return Err(Error::Unsupported);
         }
         let binding = self
@@ -682,14 +687,14 @@ impl Dispatch<'_> {
             .map_err(Error::Refused)?;
         if candidates
             .iter()
-            .all(|child| !supported(&child.row, self.text_dependencies, self.linked_rework))
+            .all(|child| !supported(&child.row, self.text_dependencies, self.linked_rework, self.file_grants))
         {
             return Err(Error::Unsupported);
         }
         let mut assignments = Vec::with_capacity(members.len());
         let mut dispatches = Vec::with_capacity(members.len());
         for (child, plan) in candidates.iter().zip(plans) {
-            let outcome = if supported(&child.row, self.text_dependencies, self.linked_rework) {
+            let outcome = if supported(&child.row, self.text_dependencies, self.linked_rework, self.file_grants) {
                 match plan {
                     Ok(plan) => self.apply(&child.row, plan).await,
                     Err(refusal) => Err(Error::Refused(refusal)),
@@ -759,6 +764,7 @@ fn context<'a>(
         text_dependencies: false,
         linked_rework: false,
         segmented_grants: false,
+        file_grants: false,
     })
 }
 
@@ -850,5 +856,6 @@ async fn available_context<'a>(
     context.text_dependencies = capability["projectConsultationTextDependencies"] == 1;
     context.linked_rework = capability[LINKED_REWORK_CAPABILITY] == 1;
     context.segmented_grants = capability[SEGMENTED_GRANTS_CAPABILITY] == 1;
+    context.file_grants = capability["projectFileGrantDispatch"] == 1 && auth.tenant_id.is_none();
     Ok(context)
 }

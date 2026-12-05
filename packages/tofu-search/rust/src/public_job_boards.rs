@@ -39,9 +39,17 @@ pub(crate) fn rank_ashby_postings(
         .ok_or("Ashby response lacks the posting list")?;
     let prefix = format!("https://jobs.ashbyhq.com/{board}/");
     let terms = subject_terms(query);
+    let internships = ["intern", "internship", "internships", "实习", "實習"]
+        .iter()
+        .any(|term| terms.contains(*term));
     let mut ranked = Vec::new();
     for job in jobs {
-        if matches!(job.get("isListed"), Some(JsonValue::Bool(false))) {
+        if matches!(job.get("isListed"), Some(JsonValue::Bool(false)))
+            || (internships
+                && job
+                    .get_str("employmentType")
+                    .is_some_and(|kind| !kind.eq_ignore_ascii_case("Intern")))
+        {
             continue;
         }
         let Some((title, url)) = job.get_str("title").zip(job.get_str("jobUrl")) else {
@@ -50,7 +58,7 @@ pub(crate) fn rank_ashby_postings(
         if !url.starts_with(&prefix) || title.trim().is_empty() {
             continue;
         }
-        let snippet = [
+        let mut details: Vec<_> = [
             "location",
             "workplaceType",
             "department",
@@ -60,17 +68,20 @@ pub(crate) fn rank_ashby_postings(
         .iter()
         .filter_map(|key| job.get_str(key))
         .filter(|field| !field.trim().is_empty())
-        .collect::<Vec<_>>()
-        .join(" · ");
-        let score = (
-            terms.intersection(&subject_terms(title)).count(),
-            terms.intersection(&subject_terms(&snippet)).count(),
-            terms
-                .intersection(&subject_terms(
-                    job.get_str("descriptionPlain").unwrap_or_default(),
-                ))
-                .count(),
-        );
+        .collect();
+        let description = job.get_str("descriptionPlain").unwrap_or_default();
+        let matches = |text: &str| terms.intersection(&subject_terms(text)).count();
+        if let Some((_, passage)) = description
+            .lines()
+            .map(str::trim)
+            .map(|line| (matches(line), line))
+            .filter(|(score, _)| *score > 0)
+            .max_by_key(|(score, _)| *score)
+        {
+            details.push(passage);
+        }
+        let snippet = details.join(" · ");
+        let score = (matches(title), matches(&snippet));
         ranked.push((
             score,
             EngineRow {
@@ -100,7 +111,7 @@ mod tests {
         assert!(ashby_board_scope("jobs.ashbyhq.com/ExampleCo/abc").is_none());
         assert!(ashby_board_scope("jobs.ashbyhq.com.example.test/ExampleCo").is_none());
         let rows = rank_ashby_postings(r#"{"jobs":[
-            {"title":"Account manager","jobUrl":"https://jobs.ashbyhq.com/ExampleCo/account","descriptionPlain":"Internship program at the company","isListed":true},
+            {"title":"Research Internship Program Manager","jobUrl":"https://jobs.ashbyhq.com/ExampleCo/account","descriptionPlain":"Internship program at the company","employmentType":"FullTime","isListed":true},
             {"title":"Research Intern","jobUrl":"https://jobs.ashbyhq.com/ExampleCo/hidden","isListed":false},
             {"title":"Research Intern","jobUrl":"https://jobs.ashbyhq.com/another-company/wrong","isListed":true},
             {"title":"Research Intern","jobUrl":"https://jobs.ashbyhq.com/ExampleCo/correct","descriptionPlain":"Full original requirements","location":"Toronto","isListed":true}

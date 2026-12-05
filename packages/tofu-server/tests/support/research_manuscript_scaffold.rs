@@ -220,7 +220,7 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
 }
 
 /// The public exporter uses standard stored ZIP entries.
-fn stored_zip_entries(mut archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
+pub(super) fn stored_zip_entries(mut archive: &[u8]) -> BTreeMap<String, Vec<u8>> {
     let mut entries = BTreeMap::new();
     while archive.starts_with(b"PK\x03\x04") {
         assert_eq!(u16::from_le_bytes(archive[8..10].try_into().unwrap()), 0);

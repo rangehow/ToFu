@@ -377,6 +377,14 @@ fn require_turn_witnesses(session: &Session<'_>, owner: i64, witnesses: &Value) 
 /// `commit`.
 fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let (owner, project, key) = scope(payload)?;
+    if let Some(value) = payload.get(tofu_contracts::project_model_settlement::FIELD) {
+        let settlement: tofu_contracts::project_model_settlement::ModelSettlement = serde_json::from_value(value.clone())
+            .map_err(|_| invalid_message("Invalid project model settlement"))?;
+        if payload.len() != 3 || !settlement.valid() {
+            return Err(invalid_message("Invalid project model settlement").into());
+        }
+        return super::turns::project_birth::settle_model_request(session, owner, &project, &key, &settlement);
+    }
     if let Some(value) = payload.get("legacy_cutover") {
         if payload.len() != 3 || value != &Value::Bool(true) {
             return Err(invalid_message("Invalid project dispatch cutover command").into());

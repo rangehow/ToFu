@@ -61,6 +61,8 @@ mod knowledge_reindex;
 #[cfg(target_os = "linux")]
 #[path = "support/research_discovery_budget.rs"]
 mod research_discovery_budget;
+#[path = "support/research_analysis_resume.rs"]
+mod research_analysis_resume;
 #[path = "support/research_discovery_birth.rs"]
 mod research_discovery_birth;
 #[path = "support/knowledge_batch_upload.rs"]

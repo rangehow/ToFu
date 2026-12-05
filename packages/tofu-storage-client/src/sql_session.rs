@@ -726,6 +726,26 @@ fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     }
 }
 
+fn research_action_resume_record(owner: u64, payload: &Map<String, Value>) -> bool {
+    let Some(key) = payload.get("key").and_then(Value::as_str) else { return false };
+    let Some((task, detail)) = key.strip_prefix(&format!("{owner}:")).and_then(|suffix| suffix.split_once(':')) else {
+        return false;
+    };
+    if !exact_lower_hex(Some(task), 64) || payload.get("tenant_id").is_some_and(|tenant| tenant != "") {
+        return false;
+    }
+    match payload.get("namespace").and_then(Value::as_str) {
+        Some("research.action_terminal.v1" | "research.action_observation_bindings.v1"
+            | "research.action_observation_basis.v1") => detail.is_empty(),
+        Some("research.model_call_intents.v1" | "research.model_call_usage.v1"
+            | "research.model_responses.v1") => detail == "1",
+        Some("research.request_contexts.v1" | "research.request_context_parts.v1") => {
+            exact_lower_hex(Some(detail), 64)
+        }
+        _ => false,
+    }
+}
+
 fn read_frame(stream: &mut TcpStream) -> TransportResult<Value> {
     let mut length = [0u8; 4];
     loop {
@@ -1042,7 +1062,9 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "Research workspace request escaped the configured scope"));
         }
         if operation == "research.workspace.put" {
-            let revision = payload.get("expected_revision").and_then(Value::as_u64);
+            let analysis = payload.get("expected_revision").is_some_and(|selector| selector == "research-analysis-resume/v1");
+            let revision_field = if analysis { "analysis_expected_revision" } else { "expected_revision" };
+            let revision = payload.get(revision_field).and_then(Value::as_u64);
             let updated_at = payload.get("updated_at").and_then(Value::as_u64);
             let ordinary_workspace = payload.get("workspace").is_some_and(|workspace| {
                 workspace.is_object()
@@ -1050,7 +1072,18 @@ impl SessionTransport for SqlSession {
                     && workspace["updated_at"].as_u64() == updated_at
                     && workspace.get("lang") == payload.get("lang")
             });
-            if payload.len() != 6 || revision.is_none() || updated_at.is_none() || !ordinary_workspace {
+            let exact_payload = if analysis {
+                payload.len() == 8 && payload.get("analysis_settlement").is_some_and(|settlement| {
+                    settlement["terminal"]["action"] == "analyze"
+                        && settlement["terminal"]["user_id"].as_u64() == Some(self.owner)
+                        && settlement["terminal"]["status"] == "done"
+                        && payload.get("workspace") == settlement["terminal"]["result"].get("workspace")
+                        && settlement["evidence"].is_object()
+                })
+            } else {
+                payload.len() == 6
+            };
+            if !exact_payload || revision.is_none() || updated_at.is_none() || !ordinary_workspace {
                 return Ok(refusal(
                     "database_forbidden",
                     "Research workspace commit is outside the ordinary owner CAS transport",
@@ -1386,7 +1419,8 @@ impl SessionTransport for SqlSession {
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
-                && !research_keyed_record(self.owner, payload))
+                && !research_keyed_record(self.owner, payload)
+                && !research_action_resume_record(self.owner, payload))
         {
             return Ok(refusal(
                 "database_forbidden",

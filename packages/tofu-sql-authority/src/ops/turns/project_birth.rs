@@ -7,6 +7,7 @@ use tofu_contracts::project_dispatch::{
     DependencyScope, DispatchDocument, TextDependency, LINKED_REWORK_CONFIG,
     TextDependencyGraph,
 };
+use tofu_contracts::project_model_settlement::ModelSettlement;
 
 use super::core::{now_ms, turn_identity};
 use crate::codec::load;
@@ -55,6 +56,38 @@ fn put_assignment(session: &Session<'_>, project_key: &str, document: &DispatchD
         version, document.stored_value(),
     )?;
     Ok(())
+}
+
+pub(in crate::ops) fn settle_model_request(
+    session: &Session<'_>, owner: i64, project: &str, key: &str, settlement: &ModelSettlement,
+) -> OpResult<Value> {
+    use super::read::{attempt_get, turn_get};
+    session.lock_key("turn_conversation", &format!("{owner}:{}", settlement.conversation_id));
+    let job = super::super::worker_jobs::claimed_job(session, &settlement.task_id, owner, &json!(settlement.worker_claim))?;
+    if job["taskKind"] != "conversation-attempt"
+        || job["payload"]["attemptId"] != settlement.attempt_id
+    {
+        return fail("database_conflict", "Project settlement escaped its worker job");
+    }
+    let turn = json!({"user_id":owner,"conversation_id":settlement.conversation_id,"turn_id":settlement.turn_id,"include_projection":false});
+    let attempt = json!({"user_id":owner,"attempt_id":settlement.attempt_id,"include_execution_config":true});
+    if !settlement.matches_attempt(&attempt_get(session, attempt.as_object().expect("attempt payload"))?,
+        &turn_get(session, turn.as_object().expect("Turn payload"))?, owner as u64, project)
+    {
+        return fail("database_conflict", "Project settlement escaped its live Attempt");
+    }
+    let Some(mut document) = assignment_document(session, key, &settlement.assignment_id)? else {
+        return fail("database_conflict", "Project settlement assignment disappeared");
+    };
+    match settlement.settle(document.record(), owner as u64, project) {
+        Ok(Some(attempts)) => {
+            document.record_mut()["modelAttempts"] = attempts;
+            put_assignment(session, key, &document)?;
+        }
+        Ok(None) => {}
+        Err(error) => return fail("database_conflict", error),
+    }
+    Ok(json!({"ok":true}))
 }
 
 pub(in crate::ops) fn verify_linked_rework(
@@ -567,7 +600,7 @@ pub(super) fn reserve_model(
         "reserved_tokens":tokens,"phase":"dispatch_intent","reported_tokens":0,
         "usage_complete":false,"account_observed_tokens":0,"account_nonce":&nonce[..32],
     });
-    let result = json!({"event":event,"brief":brief,"deadline":deadline,"tokens":tokens});
+    let result = json!({"event":event,"brief":brief,"deadline":deadline,"tokens":tokens,"transactionalSettlement":true});
     document.record_mut()["modelAttempts"] = json!([event]);
     put_assignment(session, &project_key, &document)?;
     Ok(result)

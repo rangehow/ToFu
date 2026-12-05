@@ -2328,8 +2328,14 @@ impl SnapshotRebuilder {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            self.baselines.insert(key, messages.clone());
-            self.baselines.insert(SnapshotKey::V2(turn), messages);
+            let modern_key = SnapshotKey::V2(turn);
+            if full.get("degraded") == Some(&Value::Bool(true)) {
+                self.baselines.remove(&key);
+                self.baselines.remove(&modern_key);
+            } else {
+                self.baselines.insert(key, messages.clone());
+                self.baselines.insert(modern_key, messages);
+            }
             if let Some(srcs) = lineage_sources {
                 if let Some(cl) = full
                     .get_mut("contextLineage")
@@ -2408,20 +2414,20 @@ impl SnapshotRebuilder {
                 }
             }
         }
-        let messages_verified = reason.is_empty();
-        if let Some(th) = payload
+        let messages_verified = reason.is_empty() && payload.get("degraded") != Some(&Value::Bool(true));
+        if let Some(inline_tools) = payload.get("tools").filter(|value| value.is_array()) {
+            full.insert("tools".into(), inline_tools.clone());
+        } else if let Some(hash) = payload
             .get("toolsHash")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|hash| !hash.is_empty())
         {
-            if let Some(inline_tools) = payload.get("tools").filter(|v| v.is_array()) {
-                full.insert("tools".into(), inline_tools.clone());
-            } else if let Some(saved_tools) = self.tools_by_hash.get(th) {
+            if let Some(saved_tools) = self.tools_by_hash.get(hash) {
                 full.insert("tools".into(), saved_tools.clone());
             } else {
                 full.insert("tools".into(), json!([]));
                 if reason.is_empty() {
-                    reason = format!("the row carrying tools hash {th} is missing");
+                    reason = format!("the row carrying tools hash {hash} is missing");
                 }
             }
         }

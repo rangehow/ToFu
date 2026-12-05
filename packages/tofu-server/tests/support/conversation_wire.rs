@@ -304,6 +304,23 @@ fn verify(root: PathBuf, connection: Value, mut seed: impl FnMut(&str, Value, &s
         "local_fixture"
     );
     assert_eq!(recovered["data"]["degraded"], Value::Null);
+    record_snapshot(
+        7,
+        7,
+        json!({
+            "prefixLen":2,"newMessages":[],"messageCount":2,
+            "tools":[{"type":"function","function":{"name":"replacement_fixture"}}],
+        }),
+        &mut seed,
+    );
+    let inline_tools = json_response(
+        &get(server.address, &format!("/api/v4/tasks/{TASK}/requests/7")),
+        200,
+    );
+    assert_eq!(
+        inline_tools["data"]["tools"][0]["function"]["name"],
+        "replacement_fixture"
+    );
     json_response(
         &get(
             server.address,

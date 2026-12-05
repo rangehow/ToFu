@@ -19,7 +19,16 @@ fn catalog(pricing: u64) -> Value {
 
 #[test]
 fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_worker_job() {
-    for (price, dependent) in [(0, false), (1, false), (0, true)] {
+    verify_native_admission_and_recovery(&[(0, 0), (1, 0), (0, 1)]);
+}
+
+#[test]
+fn native_swarm_fanout_rolls_back_late_archive_fault_and_reads_both_cold_workers() {
+    verify_native_admission_and_recovery(&[(0, 2)]);
+}
+
+fn verify_native_admission_and_recovery(cases: &[(u64, usize)]) {
+    for &(price, dependent_count) in cases {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let mut call = |operation, owner, payload, command| {
@@ -47,11 +56,12 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             "price":{"revision":1,"offering":"local","deployment":"local","model":"local-model","provider":"local",
                 "tenant_label":"","output_tokens":50,"margin":0.0},
         });
-        if dependent {
-            launch["additional_agents"] = json!([{
-                "agent_id":"second-agent","role":"analyst","objective":"Consume the exact first outcome.",
+        let dependent_ids = &["second-agent", "third-agent"][..dependent_count];
+        if !dependent_ids.is_empty() {
+            launch["additional_agents"] = Value::Array(dependent_ids.iter().map(|agent| json!({
+                "agent_id":agent,"role":"analyst","objective":format!("Consume the exact first outcome for {agent}."),
                 "depends_on":["one-agent"],
-            }]);
+            })).collect());
         }
         let swarm = "swarm:11:owned-swarm-conversation";
         let session = json!({"swarm_key":swarm,"include_agents":true});
@@ -182,9 +192,11 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             .unwrap(),
             accepted,
         );
-        let dependent_task = dependent.then(|| accepted["spawned"].as_array().unwrap().iter()
-            .find(|member| member["agent_id"] == "second-agent").unwrap()["task_id"].as_str().unwrap());
-        if let Some(task) = dependent_task {
+        let dependent_tasks: Vec<_> = dependent_ids.iter().map(|agent| {
+            accepted["spawned"].as_array().unwrap().iter()
+                .find(|member| member["agent_id"] == *agent).unwrap()["task_id"].as_str().unwrap()
+        }).collect();
+        for task in &dependent_tasks {
             assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
         }
         let stored = call("swarm.session.get", 11, session.clone(), None).unwrap();
@@ -273,12 +285,12 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
         assert_eq!(rolled_back["agents"][0]["status"], "running");
         assert_eq!(call("worker_job.get", 11,
             json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
-        if let Some(task) = dependent_task {
+        for task in &dependent_tasks {
             assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
         }
         call("record.delete", 11, archive.clone(), Some("clear-occupied-native-archive")).unwrap();
-        if let Some(task) = dependent_task {
-            let dependent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(b"second-agent"));
+        if let Some(last_agent) = dependent_ids.last() {
+            let dependent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(last_agent.as_bytes()));
             let target = json!({"namespace":"swarm.run_results.v1","key":dependent_key,"user_id":11});
             let mut occupied = target.clone();
             occupied["value"] = json!({"fixture":"one occupied delayed dependent archive"});
@@ -291,7 +303,13 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             });
             assert!(call("swarm.session.save", 11, unknown, Some("late-dependent-archive-conflict")).is_err());
             assert!(call("record.get", 11, archive.clone(), None).unwrap().is_null());
-            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+            for (agent, task) in dependent_ids.iter().zip(&dependent_tasks) {
+                assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+                if agent != last_agent {
+                    let agent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(agent.as_bytes()));
+                    assert!(call("record.get", 11, json!({"namespace":"swarm.run_results.v1","key":agent_key,"user_id":11}), None).unwrap().is_null());
+                }
+            }
             assert_eq!(call("worker_job.get", 11, json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
             let preserved = call("record.get", 11, target.clone(), None).unwrap();
             assert_eq!(preserved["value"]["fixture"], "one occupied delayed dependent archive");
@@ -301,32 +319,39 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             call("swarm.session.save", 11, start, Some("settle-native-child")).unwrap()["settled"],
             true
         );
-        if let Some(task) = dependent_task {
-            let admitted = call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap();
-            assert_eq!(admitted["status"], "queued");
-            assert_eq!(admitted["attempt"], 0);
+        if !dependent_tasks.is_empty() {
+            for task in &dependent_tasks {
+                let admitted = call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap();
+                assert_eq!(admitted["status"], "queued");
+                assert_eq!(admitted["attempt"], 0);
+            }
             drop(call);
             drop(reopened);
             let mut cold = AuthorityDatabase::open(directory.path()).unwrap();
-            let mut command = |op, data, id| execute(&mut cold, &request(op, 11, data, Some(id)), 2_200);
-            let claim = command("worker_job.claim_next", json!({
-                "user_id":11,"worker_id":"cold-dependent","task_kinds":[WORKER_JOB_KIND],"now_ms":2200,
-            }), "claim-cold-dependent").unwrap();
-            assert_eq!(claim["taskId"], task);
-            let mut enter = json!({
-                "save_mode":"native_worker_start","worker_task_id":task,
-                "worker_claim":{"worker_id":"cold-dependent","fencing_token":claim["fencingToken"]},
-            });
-            let entered = command("swarm.session.save", enter.clone(), "enter-cold-dependent").unwrap();
-            assert_eq!(entered["entered"], true);
-            assert_eq!(entered["prerequisite"]["swarmRunId"], run);
-            assert_eq!(entered["prerequisite"]["agentId"], "one-agent");
-            assert_eq!(entered["prerequisite"]["result"]["final_answer"], "Exact child result");
-            enter["save_mode"] = json!("native_worker_complete");
-            enter["status"] = json!("completed");
-            enter["result"] = json!({"final_answer":"Exact downstream result","rounds_used":1});
-            let settled = command("swarm.session.save", enter, "settle-cold-dependent").unwrap();
-            assert_eq!(settled["terminated"], true);
+            let mut command = |op, data, id: &str| execute(&mut cold, &request(op, 11, data, Some(id)), 2_200);
+            let mut claimed = std::collections::BTreeSet::new();
+            for index in 0..dependent_tasks.len() {
+                let claim = command("worker_job.claim_next", json!({
+                    "user_id":11,"worker_id":"cold-dependent","task_kinds":[WORKER_JOB_KIND],"now_ms":2200,
+                }), &format!("claim-cold-dependent-{index}")).unwrap();
+                let task = claim["taskId"].as_str().unwrap();
+                assert!(dependent_tasks.contains(&task));
+                assert!(claimed.insert(task.to_owned()));
+                let mut enter = json!({
+                    "save_mode":"native_worker_start","worker_task_id":task,
+                    "worker_claim":{"worker_id":"cold-dependent","fencing_token":claim["fencingToken"]},
+                });
+                let entered = command("swarm.session.save", enter.clone(), &format!("enter-cold-dependent-{index}")).unwrap();
+                assert_eq!(entered["entered"], true);
+                assert_eq!(entered["prerequisite"]["swarmRunId"], run);
+                assert_eq!(entered["prerequisite"]["agentId"], "one-agent");
+                assert_eq!(entered["prerequisite"]["result"]["final_answer"], "Exact child result");
+                enter["save_mode"] = json!("native_worker_complete");
+                enter["status"] = json!("completed");
+                enter["result"] = json!({"final_answer":format!("Exact downstream result {index}"),"rounds_used":1});
+                let settled = command("swarm.session.save", enter, &format!("settle-cold-dependent-{index}")).unwrap();
+                assert_eq!(settled["terminated"], index + 1 == dependent_tasks.len());
+            }
             continue;
         }
         let actual = call(

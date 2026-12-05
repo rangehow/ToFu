@@ -5,6 +5,14 @@ running system; Git history contains migration plans and past measurements. Loca
 
 ## One authority
 
+The distributed chart uses `tofu-server probe-storage` to authenticate over
+loopback using the Pod's storage connection document and read the authority's
+readiness. The existing 1.5-second RPC deadline fits the two-second startup
+and readiness probe timeout. `probe-storage --liveness` validates the local
+handoff without connecting to PostgreSQL, so a database outage affects
+readiness while the Kubernetes liveness check can still pass. The offline
+SQLite `tofu-sql-authority status` command serves manual maintenance.
+
 Foreground native RPC admission is FIFO at both the Python session pool and
 the Rust authority mutex. Only the head native waiter polls the mutex; others
 park and retain deadline/cancellation checks. Health-lane lock acquisition,

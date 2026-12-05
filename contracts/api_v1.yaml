@@ -39711,6 +39711,14 @@ paths:
                   operation: {const: revoke_tcp_service}
                   service_id: {type: string}
               - type: object
+                required: [operation, service_id, destination_node]
+                additionalProperties: false
+                properties:
+                  operation: {const: move_service}
+                  service_id: {type: string, description: Approved service ID or its tofu://service address.}
+                  destination_node: {type: string, description: Paired node name or ID.}
+                  endpoint: {type: string, format: uri, description: Exact advertised endpoint when several offers or transports match.}
+              - type: object
                 required: [operation]
                 additionalProperties: false
                 properties:

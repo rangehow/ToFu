@@ -106,6 +106,9 @@ pub fn plan<'a>(definition: &'a Map<String, Value>) -> Option<ParallelControl<'a
         }
         forward.entry(from).or_default().push(to);
     }
+    if forward.contains_key(stop) {
+        return None;
+    }
     let prefix = linear_path(&forward, start, fork)?;
     let (fork, mut visited) = fork_region(&by_id, &forward, fork, stop)?;
     for id in prefix.into_iter().take_while(|id| *id != fork.fork_id) {
@@ -143,21 +146,21 @@ fn linear_path<'a>(
     None
 }
 
-/// Prove the fork, its branches, and the continuation through the stop node.
+/// Prove the fork, its branches, and the continuation to a verified boundary.
 /// The caller proves that the rest of the graph is disjoint from this region.
 pub(crate) fn fork_region<'a>(
     by_id: &HashMap<&str, &Value>,
     forward: &HashMap<&'a str, Vec<&'a str>>,
     fork: &'a str,
-    stop: &'a str,
+    end: &'a str,
 ) -> Option<(PassiveFork<'a>, HashSet<&'a str>)> {
     let branches = forward.get(fork)?;
-    if branches.len() < 2 || forward.contains_key(stop) {
+    if branches.len() < 2 {
         return None;
     }
     let paths = branches
         .iter()
-        .map(|entry| linear_path(forward, entry, stop))
+        .map(|entry| linear_path(forward, entry, end))
         .collect::<Option<Vec<_>>>()?;
     let (first, rest) = paths.split_first()?;
     let join = first
@@ -177,7 +180,7 @@ pub(crate) fn fork_region<'a>(
             }
         }
     }
-    for id in linear_path(forward, join, stop)? {
+    for id in linear_path(forward, join, end)? {
         if !visited.insert(id) {
             return None;
         }

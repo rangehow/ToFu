@@ -38,6 +38,7 @@ pub(super) mod response_documents;
 pub(super) mod device_wait;
 pub(super) mod timer_create;
 pub mod web;
+mod web_archive;
 mod web_evidence;
 mod web_records;
 

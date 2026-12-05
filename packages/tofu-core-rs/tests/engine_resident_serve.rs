@@ -2710,6 +2710,136 @@ fn sqlite_resident_stops_a_verified_recovered_background_command() {
     exercise_resident_local_background(true, true, true);
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+fn tofudb_resident_stops_an_owned_handed_off_command() {
+    exercise_resident_handoff_stop(false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn sqlite_resident_stops_an_owned_handed_off_command() {
+    exercise_resident_handoff_stop(true);
+}
+
+#[cfg(target_os = "linux")]
+fn exercise_resident_handoff_stop(sqlite: bool) {
+    use tofu_process_identity::checkpoint_writer::{capture_pid, quiescent};
+
+    struct ReleaseFixture(PathBuf);
+    impl Drop for ReleaseFixture {
+        fn drop(&mut self) {
+            if self.0.parent().is_some_and(Path::is_dir) {
+                let _ = fs::write(&self.0, []);
+            }
+        }
+    }
+
+    let root = unique_test_dir("handoff-stop");
+    let data = root.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let _release = ReleaseFixture(data.join("release"));
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        let messages = request["messages"].as_array().unwrap();
+        let stop = messages.last().and_then(|message| message["content"].as_str())
+            .and_then(|text| text.strip_prefix("Kill handoff "));
+        let payload = if messages.iter().any(|message| message["role"] == "tool") {
+            sse_text("Tool result reviewed.") + &sse_finish("stop")
+        } else if let Some(id) = stop {
+            sse_tool_call("handoff-kill", "kill", &json!({"id":id}).to_string())
+                + &sse_finish("tool_calls")
+        } else {
+            let args = json!({"command":
+                "printf '%s' \"$$\" > leader; (trap '' TERM; while [ ! -f release ]; do /bin/sleep 1; done) & printf '%s' \"$!\" > resistant; while [ ! -f exit-leader ] && [ ! -f release ]; do /bin/sleep 1; done"
+            });
+            sse_tool_call("handoff-command", "run_command", &args.to_string())
+                + &sse_finish("tool_calls")
+        };
+        write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n").unwrap();
+        sse_chunk(&mut socket, &(payload + "data: [DONE]\n\n")).unwrap();
+        socket.write_all(b"0\r\n\r\n").unwrap();
+    });
+    let control = root.join("control.json");
+    let child = ResidentChild::spawn(
+        &storage, &data, &control, &provider.base_url(), "handoff-stop", root.join("engine.stderr"),
+    );
+    let endpoint = ControlEndpoint::from_file(&control).unwrap();
+    let wake = || CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+    let config = || json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key"});
+    let conversation = "conv-handoff-owner";
+    let (original_turn, _, task) = enqueue_turn(
+        &client, conversation, "Run the foreground fixture.", config(), "handoff-stop",
+    );
+    wake();
+    let identity = |file| wait_until("real foreground process identity", || {
+        let pid = fs::read_to_string(data.join(file)).ok()?.parse().ok()?;
+        capture_pid(pid)
+    });
+    let leader = identity("leader");
+    let resistant = identity("resistant");
+    let params = json!({"round_num":1,"tool_call_id":"handoff-command"});
+    let foreign_handoff = CommandControlClient::call(
+        &endpoint, "background", &task, OWNER_ID + 1, params.clone(), None,
+    ).unwrap();
+    assert_eq!(foreign_handoff, Value::Null);
+    let actual_handoff = CommandControlClient::call(
+        &endpoint, "background", &task, OWNER_ID, params, None,
+    ).unwrap();
+    assert_eq!(actual_handoff["backgrounded"], true, "{actual_handoff}");
+    let id = actual_handoff["commandId"].as_str().unwrap();
+    wait_until("launching Turn ended after manual handoff", || {
+        let turn = read_turn_record(&client, OWNER_ID, conversation, &original_turn).ok()?;
+        (turn["status"] == "completed").then_some(())
+    });
+    let stop_from = |conversation: &str, key: &str| {
+        let (turn, _, _) = enqueue_turn(
+            &client, conversation, &format!("Kill handoff {id}"), config(), key,
+        );
+        wake();
+        wait_until("stored manual stop result", || {
+            let turn = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
+            if turn["status"] != "completed" { return None }
+            turn["projection"]["toolRounds"].as_array()?.iter()
+                .find(|round| round["toolCallId"] == "handoff-kill")?["toolContent"]
+                .as_str().map(str::to_owned)
+        })
+    };
+    assert!(!stop_from("conv-handoff-foreign", "handoff-stop-foreign").contains("kill signalled"));
+    assert_eq!(quiescent(&leader), Ok(false));
+    assert_eq!(quiescent(&resistant), Ok(false));
+    if !sqlite {
+        // The shell exits normally while its TERM-resistant child keeps the
+        // output pipes open. Its unreaped PID must still reserve the group.
+        fs::write(data.join("exit-leader"), []).unwrap();
+        wait_until("real group leader exited before the stop", || {
+            (quiescent(&leader) == Ok(true)).then_some(())
+        });
+        assert_eq!(capture_pid(leader["pid"].as_u64().unwrap() as u32), Some(leader.clone()));
+        assert_eq!(quiescent(&resistant), Ok(false));
+    }
+    let result = stop_from(conversation, "handoff-stop-owned");
+    assert!(result.contains("kill signalled"), "{result}");
+    wait_until("handed off group including its TERM-resistant child exited", || {
+        (quiescent(&leader) == Ok(true) && quiescent(&resistant) == Ok(true)).then_some(())
+    });
+    assert!(!stop_from(conversation, "handoff-stop-finished").contains("kill signalled"));
+    child.terminate_and_expect_clean_exit();
+    drop(client);
+    drop(sidecar);
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
     struct ReleaseGate(PathBuf);
     impl Drop for ReleaseGate {

@@ -4,7 +4,11 @@ Run `make -k test-full` from a source checkout to run the root workspace and
 the standalone runtime suites, continuing after an individual target fails.
 Run `make contracts-check test-frontend` with the locked Node dependencies
 and Chromium available to verify generated HTTP metadata, browser tests and
-the production Vite graph. The Cargo commands use committed lockfiles and
+the production Vite graph. `make -k test-all` runs those checks along with the
+Rust suites and TypeScript SDK. `make test-visual` builds a production Vite
+bundle and verifies that it starts in Chromium before publication. The
+Chromium canary checks application readiness and the conversation and folder
+startup requests. The Cargo commands use committed lockfiles and
 offline resolution. On a fresh runner, hydrate each owning manifest with
 `cargo fetch --locked --manifest-path <manifest>` first.
 When a shared path dependency changes its dependencies, refresh the lockfiles

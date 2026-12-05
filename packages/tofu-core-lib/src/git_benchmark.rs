@@ -1643,8 +1643,13 @@ pub fn ic_parse_porcelain_z(stdout: &str) -> Value {
 }
 
 pub fn ic_parse_worktree_inventory(stdout: &str) -> Vec<Value> {
+    let (block_separator, field_separator) = if stdout.contains('\0') {
+        ("\0\0", '\0')
+    } else {
+        ("\n\n", '\n')
+    };
     let mut inventory = Vec::new();
-    for block in stdout.split("\n\n") {
+    for block in stdout.split(block_separator) {
         if block.trim().is_empty() {
             continue;
         }
@@ -1654,7 +1659,7 @@ pub fn ic_parse_worktree_inventory(stdout: &str) -> Vec<Value> {
         item.insert("branch".into(), Value::String(String::new()));
         item.insert("detached".into(), Value::Bool(false));
         item.insert("prunable".into(), Value::Bool(false));
-        for line in block.lines() {
+        for line in block.split(field_separator) {
             let (key, value) = match line.split_once(' ') {
                 Some((k, v)) => (k, v),
                 None => (line, ""),

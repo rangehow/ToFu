@@ -11,18 +11,16 @@ publish = false
 
 [lib]
 name = "tofu_llm_dispatch"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "tofu-llm-dispatch-cli"
 path = "src/bin/tofu_llm_dispatch_cli.rs"
 
 [features]
-python = ["dep:pyo3"]
 
 [dependencies]
 hex = "0.4"
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

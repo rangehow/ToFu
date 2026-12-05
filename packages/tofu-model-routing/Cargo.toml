@@ -11,20 +11,17 @@ publish = false
 
 [lib]
 name = "tofu_model_routing"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "tofu-model-routing-cli"
 path = "src/bin/tofu_model_routing_cli.rs"
 
-[features]
-python = ["dep:pyo3"]
 
 [dependencies]
 hex = "0.4"
 ipnet = "2"
 percent-encoding = "2"
-pyo3 = { version = "0.27", features = ["abi3-py310"], optional = true }
 regex = "1"
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
 sha2 = "0.10"

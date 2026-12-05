@@ -109,11 +109,13 @@ Verified live on 2026-12-04:
 
 ## Known follow-ups
 
-- Several Rust crates still expose optional PyO3 binding modules
-  (`tofu-event-log`, `tofu-llm-dispatch`, `tofu-search`, `tofu-conversation-sync`,
-  `tofu-memory`, `tofu-model-routing`, `tofu-scheduler`, `tofu-turn-lifecycle`).
-  They contain no `.py` files and do not affect the Rust build; removing the
-  binding modules is a separate API-surface change.
+- The optional PyO3 binding modules were retired on 2026-12-05: the Python
+  tree that imported them is gone. `tofu-event-log` (a Python-only wrapper with
+  no Rust API) was deleted; `tofu-llm-dispatch`, `tofu-search`,
+  `tofu-conversation-sync`, `tofu-memory`, `tofu-model-routing`,
+  `tofu-scheduler`, `tofu-turn-lifecycle` and `tofu-storage-client` now build
+  as plain rlib/CLI crates. Superseded: the earlier note that this removal was
+  a separate API-surface change.
 - Python-era domain documents and tables remain under `docs/` as design
   history. Entry documents now state that status explicitly.
 - The Overleaf MCP catalog entry still expects the retired `tofu-overleaf-mcp`

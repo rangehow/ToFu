@@ -44,6 +44,14 @@ All three executable hashes matched before and after the run. The SQLite
 document regeneration and three SQLite Research cases that timed out during
 resident startup on the earlier `50d5824bb` run passed in this rerun.
 
+The standalone TofuDB opt-in pass recorded 94 successes and one timeout while
+waiting for the second provider request in Research creation. The Research
+case passed a serial rerun with the frozen server, runner and standalone
+authority. Both Router compatibility cases passed with the actual legacy
+resident from `52761366`. The six Chromium opt-in PDF, PPTX and slide-edit
+cases passed. The research MCP catalog case passed with a locally built host
+from `2945ebae1`.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

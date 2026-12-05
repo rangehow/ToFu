@@ -109,6 +109,12 @@ fn source_binding_recovers_after_kill_and_fences_other_owners_and_staged_uploads
         first.call("migration.source.bind", malformed)["error_code"],
         "database_protocol_error"
     );
+    let mut unsupported = source();
+    unsupported["planId"] = json!("tofu-db.offline-import.v999");
+    assert_eq!(
+        first.call("migration.source.bind", unsupported)["message"],
+        "unknown SQLite migration plan identity"
+    );
     let saved = first.call("migration.source.bind", source());
     assert_eq!(saved["ok"], true, "{saved}");
     assert_eq!(saved["value"]["inserted"], true);

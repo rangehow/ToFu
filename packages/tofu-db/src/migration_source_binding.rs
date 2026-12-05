@@ -41,7 +41,7 @@ impl SourceSnapshot {
         uuid.is_ok_and(|uuid| !uuid.is_nil() && uuid.to_string() == self.source_authority_uuid)
             && self.source_schema_version > 0
             && self.source_bytes > 0
-            && self.plan_id == *PLAN_ID
+            && !self.plan_id.is_empty()
             && canonical_sha256(&self.source_sha256)
             && canonical_sha256(&self.plan_sha256)
     }
@@ -110,6 +110,12 @@ impl SourceBinding {
                 ));
             }
             return Ok(json!({"inserted": false, "binding": binding}));
+        }
+        if source.plan_id != *PLAN_ID {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unknown SQLite migration plan identity",
+            ));
         }
         // The private migration session holds the exclusive authority lease from
         // loading the receipt through publication. Commit the receipt before any

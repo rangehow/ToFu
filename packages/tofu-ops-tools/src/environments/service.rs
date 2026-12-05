@@ -426,9 +426,12 @@ pub fn service_status_transition(payload: &Value) -> RpcResult<Value> {
                 }
                 for field in ["image_id", "workspace_id"] {
                     if let Some(val) = rec_obj.get(field) {
-                        let ok = val
-                            .as_str()
-                            .is_some_and(|s| !s.is_empty() && s.chars().count() <= 512);
+                        let existing = record[field].as_str().filter(|id| !id.is_empty());
+                        let ok = val.as_str().is_some_and(|s| {
+                            !s.is_empty()
+                                && s.chars().count() <= 512
+                                && existing.is_none_or(|id| id == s)
+                        });
                         if !ok {
                             return Err(env_err(
                                 "provider_protocol",
@@ -437,6 +440,23 @@ pub fn service_status_transition(payload: &Value) -> RpcResult<Value> {
                             ));
                         }
                     }
+                }
+                let required = if matches!(origin, "creating_workspace" | "activating_workspace") {
+                    "workspace_id"
+                } else {
+                    "image_id"
+                };
+                if !rec_obj
+                    .get(required)
+                    .or_else(|| record.get(required))
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.is_empty())
+                {
+                    return Err(env_err(
+                        "provider_protocol",
+                        "Reconciliation requires the exact resource identifier",
+                        false,
+                    ));
                 }
                 if let Value::Object(ref mut map) = record {
                     for (k, v) in rec_obj {

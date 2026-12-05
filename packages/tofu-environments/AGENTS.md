@@ -3,13 +3,14 @@
 This optional distribution owns provider contracts, immutable plans, external
 operation checkpoints and the Tofu tool adapter. Read README.md first.
 
-`schemas.py` defines shared native/MCP arguments; `mcp_adapter.py` invokes the
-existing services and `mcp_server.py` owns only protocol and connection cleanup.
-The SDK and public providers contain no vendor hosts or credentials. Provider
-side effects happen only after authorization and a successful repository CAS.
-Never retry an uncertain external write. Every owner/project is explicit.
-The host adapter alone imports Tofu application ports. Other modules remain
-standalone; repository implementations must preserve CAS and durability.
+The API v1 JSON schemas are in `tofu_environments/`. `src/service.rs` drives
+the environment workflow with the transition functions in `tofu-ops-tools`.
+`src/repository.rs` owns actor scope and the CAS port.
+`src/storage_repository.rs` binds the existing operation namespace to the
+host's authenticated semantic storage client.
+Provider side effects happen only after exact authorization and a successful
+CAS. Never retry an uncertain external write. All owners, tenants and project
+roots are explicit, and no provider or credential is selected at startup.
 
 The Linux `tofu-job-runner` binary invokes the shared
 `tofu_runtime::process_supervisor`. Its file output receipts are generated from

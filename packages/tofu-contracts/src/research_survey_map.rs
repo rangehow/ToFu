@@ -363,6 +363,30 @@ pub fn synthesis_input(task: &str, run: &Value) -> Option<Value> {
     .then(|| state.settlement.unwrap().response["map_summary"].clone())
 }
 
+/// Read an acknowledged synthesis and the original mapped evidence scope.
+pub fn retained_synthesis_candidate(task: &str, run: &Value) -> Option<(Value, Vec<String>)> {
+    let request = admission(task, run)?;
+    let single = Phase::Synthesis.retained(run);
+    let multi = &run["checkpoint"][MULTI_SYNTHESIS_STATE];
+    let stored = match (single.is_null(), multi.is_null()) {
+        (false, true) => single,
+        (true, false) => multi,
+        _ => return None,
+    };
+    let state: State = serde_json::from_value(stored.clone()).ok()?;
+    let settlement = state.settlement.as_ref()?;
+    usage_tokens(settlement, &request, &state.intent)?;
+    if state.intent.paper_ids != request.seed_arxiv_ids {
+        return None;
+    }
+    let first: State = serde_json::from_value(Phase::Map.retained(run).clone()).ok()?;
+    covered_map_prefix(&request, &first, 0)?;
+    let result = settlement.response.get("synthesis")?;
+    result
+        .is_object()
+        .then(|| (result.clone(), first.intent.paper_ids))
+}
+
 /// Ordered summaries available for the first group of a real reduction. Only a
 /// complete prefix of acknowledged maps can contribute source material.
 pub fn reduction_summaries(task: &str, run: &Value) -> Option<Vec<Value>> {

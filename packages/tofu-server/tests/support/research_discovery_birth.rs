@@ -877,6 +877,13 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                     assert_eq!(result["survey_md"], "The reviewed snapshots compared toy methods.");
                     assert_eq!(result["gap_evidence_verified"], false);
                     assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
+
+                    assert_public_survey_evidence(&server, task, result);
+                    if matches!(survey, SurveyFixture::Synthesis) {
+                        if let Some(sql) = &sql {
+                            assert_other_owner_cannot_read_survey_evidence(sql, task);
+                        }
+                    }
                     assert_eq!(result["gap_map"]["hierarchy_summaries"][0]["paper_ids"], json!(SEEDS));
                     assert_eq!(result["gap_map"]["method_matrix"][0]["paper"], SEEDS[0]);
                 }
@@ -1017,6 +1024,7 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
                 assert_eq!(result["survey_md"], "The complete frozen corpus was surveyed.");
                 assert_eq!(result["gap_evidence_verified"], false);
                 assert_bound_evidence(result, &text.replacen("Toy", "Two", 1));
+                assert_public_survey_evidence(&server, task, result);
                 assert_eq!(result["gap_map"]["hierarchy_summaries"], json!(summaries));
                 assert_eq!(result["gap_map"]["method_matrix"], json!(methods));
                 let result = actual.as_array().unwrap();
@@ -1043,6 +1051,11 @@ fn verify(sqlite: bool, survey: Option<SurveyFixture>) {
             assert!(replay.contains("\"survey_reduce\":\"recorded\""), "{replay}");
         }
         assert_eq!(journal_rows(), retained_rows);
+        if !settled {
+            let detail = get(server.address, &format!("/api/v4/research/records/{task}"));
+            let record = knowledge_batch_upload::json_response(&detail, 200);
+            assert!(record["data"]["record"].get("survey_evidence").is_none());
+        }
     }
     assert_eq!(
         mock.join().unwrap().accept().unwrap_err().kind(),
@@ -1098,4 +1111,44 @@ fn request_survey_dispatch(address: SocketAddr, route: &str) -> String {
         }
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn assert_public_survey_evidence(server: &RunningServer, task: &str, synthesis: &Value) {
+    let response = get(server.address, &format!("/api/v4/research/records/{task}"));
+    let detail = knowledge_batch_upload::json_response(&response, 200);
+    let record = &detail["data"]["record"];
+    assert_eq!(record["task_id"], task);
+    for hidden in ["checkpoint", "request", "settlement", "response", "survey_md"] {
+        assert!(record.get(hidden).is_none(), "{hidden}: {record}");
+    }
+    let evidence = &record["survey_evidence"];
+    assert_eq!(evidence["status"], "semantic_assessment_pending");
+    assert_eq!(evidence["references"].as_array().unwrap().len(), 1);
+    let public = &evidence["references"][0];
+    let bound = &synthesis["bound_evidence_refs"][0];
+    assert_eq!(public["gap_index"], bound["gap_index"]);
+    assert_eq!(public["gap"], synthesis["gap_map"]["open_gaps"][0]["gap"]);
+    assert_eq!(public["claim_sha256"], bound["claim_sha256"]);
+    assert_eq!(public["source_span"], bound["source_span"]);
+    let listed = get(server.address, "/api/v4/research/records");
+    let index = knowledge_batch_upload::json_response(&listed, 200);
+    let summary = index["data"]["items"].as_array().unwrap().iter()
+        .find(|item| item["task_id"] == task).unwrap();
+    assert!(summary.get("survey_evidence").is_none());
+}
+
+fn assert_other_owner_cannot_read_survey_evidence(sql: &manual_compaction_sql::Sidecar, task: &str) {
+    knowledge_batch_upload::seed_other(|operation, body, id| sql.seed(operation, body, id));
+    let other = start_server_at_connection(
+        scratch("research-evidence-other-owner"),
+        json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":2}),
+        |_, cmd| {
+            cmd.env("TOFUDB_OWNER_ID", "2").env("TOFU_AUTH_MODE", "multi-user");
+        },
+    );
+    let response = request_with_token(other.address, "GET", &format!("/api/v4/research/records/{task}"),
+        Some(knowledge_batch_upload::OTHER_KEY));
+    let detail = knowledge_batch_upload::json_response(&response, 200);
+    assert!(detail["data"]["record"].is_null(), "{detail}");
 }

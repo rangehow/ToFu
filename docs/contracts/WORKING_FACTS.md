@@ -264,10 +264,12 @@ is independent: `unknown` or `partial` coverage remains visible.
 
 `read_working_facts(include_tool_sources=true)` exposes bounded newest-first
 metadata pages. A new fact supplies an unchanged descriptor plus an exact quote.
-The native resident issues inline descriptors from acknowledged task-log rows.
-It checks the same row's task, round, tool, call and SHA-256 when admitting a
-quote. The record stores the chosen quote and its private provenance. It does
-not retain a second copy of the result.
+The native resident issues descriptors from acknowledged task-log rows.
+For inline output it checks the row's task, round, tool, call and full SHA-256.
+For native offloads it checks the same row's preview digest and the complete
+owned archive's task, conversation, call and full SHA-256. The selected store
+publishes that archive with an immutable key. The fact stores the chosen quote
+and its provenance. The tool archive retains the complete result body once.
 For inline results, the retained existing round must still match the original
 canonical SHA-256. For spilled/composed results, the owner-scoped canonical
 artifact query verifies the quote. Read pages identify immutable segments; a

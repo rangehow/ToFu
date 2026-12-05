@@ -1072,6 +1072,9 @@ impl Loop<'_> {
                         "compactedContent": notice.preview,
                     }),
                 );
+                self.ports.tools.stage_offloaded_result(
+                    round, &call, &notice.artifact_id, &result, &notice.preview,
+                );
                 result = notice.preview;
             }
         }

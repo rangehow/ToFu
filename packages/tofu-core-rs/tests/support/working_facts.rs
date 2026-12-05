@@ -4,6 +4,7 @@ use super::*;
 
 const QUOTE: &str = "Owned project source retains this exact line.";
 const REQUIREMENT: &str = "Retain exact source evidence.";
+const ARCHIVED_QUOTE: &str = "Only the complete retained tool body contains this sentence.";
 
 #[test]
 fn resident_file_tool_and_requirement_quotes_round_trip_on_both_authorities() {
@@ -187,6 +188,53 @@ fn round_trip(sqlite: bool) {
             6 => {
                 let result = tool_result();
                 assert_eq!(result["revision"], 3, "{result}");
+                (
+                    sse_tool_call(
+                        "archived-read",
+                        "read_files",
+                        r#"{"path":"archive.txt","bind_sources":true}"#,
+                    ),
+                    "tool_calls",
+                )
+            }
+            7 => {
+                let output = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message["role"] == "tool")
+                    .and_then(|message| message["content"].as_str())
+                    .expect("large result preview");
+                assert!(!output.contains(ARCHIVED_QUOTE));
+                assert!(output.contains("offloaded to durable artifact"));
+                (
+                    sse_tool_call(
+                        "discover-archived",
+                        "read_working_facts",
+                        r#"{"include_tool_sources":true}"#,
+                    ),
+                    "tool_calls",
+                )
+            }
+            8 => {
+                let result = tool_result();
+                let mut archive = result["toolSources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|source| source["toolCallId"] == "archived-read")
+                    .expect("the acknowledged archive result")
+                    .clone();
+                archive["quote"] = ARCHIVED_QUOTE.into();
+                (
+                    sse_tool_call("archive-proposal", "record_working_fact", &json!({
+                        "revision":3,"kind":"observation","text":ARCHIVED_QUOTE,"sources":[archive],
+                    }).to_string()),
+                    "tool_calls",
+                )
+            }
+            9 => {
+                let result = tool_result();
+                assert_eq!(result["revision"], 4, "{result}");
                 (sse_text("Working facts verified."), "stop")
             }
             _ => (
@@ -241,6 +289,12 @@ fn round_trip(sqlite: bool) {
     let workspace = Path::new(attempt["config"]["projectPath"].as_str().unwrap());
     let source_file = workspace.join("result.txt");
     fs::write(&source_file, format!("{QUOTE}\n")).unwrap();
+    let padding = "Recorded file text remains readable in the complete archive.\n".repeat(240);
+    fs::write(
+        workspace.join("archive.txt"),
+        format!("{padding}{ARCHIVED_QUOTE}\n{padding}"),
+    )
+    .unwrap();
     let review_path = format!("/api/v4/conversations/{conversation}/turns/{turn}/review");
     let review =
         |revision: i64, text: &str| {
@@ -268,11 +322,11 @@ fn round_trip(sqlite: bool) {
         "{final_turn}; {}",
         fs::read_to_string(stderr).unwrap_or_default()
     );
-    assert_eq!(round.load(Ordering::SeqCst), 7);
+    assert_eq!(round.load(Ordering::SeqCst), 10);
     let endpoint = format!("/api/v4/conversations/{conversation}/working-facts");
     let read = || app.request("GET", &endpoint, token, None, 200)["data"].clone();
     let committed = read();
-    assert_eq!(committed["revision"], 3);
+    assert_eq!(committed["revision"], 4);
     assert_eq!(committed["facts"][0]["producerTaskId"], *task);
     assert_eq!(committed["facts"][0]["status"], "observed");
 
@@ -330,7 +384,12 @@ fn round_trip(sqlite: bool) {
             .unwrap()["status"]
     };
     assert_eq!(status("file"), "stale");
-    assert_eq!(status("tool_result"), "observed");
+    let tool_facts: Vec<_> = facts
+        .iter()
+        .filter(|fact| fact["sources"][0]["kind"] == "tool_result")
+        .collect();
+    assert_eq!(tool_facts.len(), 2);
+    assert!(tool_facts.iter().all(|fact| fact["status"] == "observed"));
     assert_eq!(status("criterion"), "stale");
     child.terminate_and_expect_clean_exit();
 }

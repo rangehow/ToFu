@@ -726,13 +726,7 @@ impl Acquisition<'_, '_> {
         let quote = self
             .task
             .tools
-            .verify(
-                self.ctx.client,
-                self.ctx.owner_user_id,
-                self.ctx.task_id,
-                source,
-                self.remaining(),
-            )
+            .verify(self.ctx, source, self.remaining())
             .map_err(|_| {
                 fault(
                     "working_facts_unavailable",

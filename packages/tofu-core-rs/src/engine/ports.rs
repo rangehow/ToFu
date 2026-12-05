@@ -125,6 +125,11 @@ pub trait ToolPort: Send + Sync {
         true
     }
 
+    /// Bind an existing invocation to a durably offloaded body and its exact preview.
+    fn stage_offloaded_result(
+        &self, _round: u32, _call: &ToolCall, _artifact: &str, _body: &str, _preview: &str,
+    ) {}
+
     /// Notify the tool host after the canonical completion event has committed.
     fn committed_result(&self, _event: &Value, _sequence: Option<u64>, _cancel: &CancelToken) {}
     /// Runs one call. Must observe `cancel` and report `Cancelled{entered}`

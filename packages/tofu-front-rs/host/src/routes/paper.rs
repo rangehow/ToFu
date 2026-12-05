@@ -2428,8 +2428,10 @@ async fn handle_library_prune_broken(
             ("id".to_owned(), Value::String(id.clone())),
             ("expected_reference".to_owned(), json!(expected)),
         ]);
-        let suffix = random_hex(16).unwrap_or_else(|_| now_millis().to_string());
-        let receipt = format!("paper-library-prune:{owner_id}:{id}:{suffix}");
+        let Ok(suffix) = random_hex(16) else {
+            return Some(v4_internal_error(method, "Paper cleanup receipt unavailable", path, request_id));
+        };
+        let receipt = format!("paper-library-prune:{owner_id}:{suffix}");
         match routes.command("paper.library.delete", payload, Some(receipt)).await {
             Ok(result) if result["deleted"] == true => ids.push(id),
             Ok(result) if result["deleted"] == false => {}

@@ -80,6 +80,10 @@ fn synthetic_pdf(page_stream: &str) -> Vec<u8> {
     pdf
 }
 
+fn legacy_paper_id() -> String {
+    "p".repeat(240)
+}
+
 fn seed(root: &Path, put: impl Fn(Value, &str) -> Value) {
     let papers = root.join("uploads/papers");
     std::fs::create_dir_all(&papers).unwrap();
@@ -88,11 +92,12 @@ fn seed(root: &Path, put: impl Fn(Value, &str) -> Value) {
     let long = synthetic_pdf(&format!("%{}\nq\nQ\n", " ".repeat(2048)));
     assert!(long.len() > 2048);
     let xref = short.windows(5).position(|part| part == b"xref\n").unwrap();
+    let legacy_id = legacy_paper_id();
     for (id, filename, bytes) in [
         ("short-paper", "short.pdf", short.as_slice()),
         ("truncated-paper", "truncated.pdf", &short[..xref]),
         (
-            "envelope-only-paper",
+            legacy_id.as_str(),
             "envelope-only.pdf",
             b"%PDF-1.4\n%%EOF\n",
         ),
@@ -104,7 +109,7 @@ fn seed(root: &Path, put: impl Fn(Value, &str) -> Value) {
                 "id":id,"user_id":1,"title":id,"pdf_filename":filename,
                 "parsed_text":"Synthetic public PDF fixture","page_count":1,"created_at":1,"updated_at":1,
             }),
-            id,
+            filename,
         );
     }
     put(
@@ -131,7 +136,7 @@ fn verify(root: PathBuf, connection: Value) {
     let short = json_response(&read("short-paper"), 200);
     assert_eq!(short["data"]["paper"]["pdfFilename"], "short.pdf");
     json_response(&read("truncated-paper"), 404);
-    json_response(&read("envelope-only-paper"), 404);
+    json_response(&read(&legacy_paper_id()), 404);
 
     for path in [LIBRARY.to_owned(), format!("{LIBRARY}/summaries")] {
         let result = json_response(&get(server.address, &path), 200);
@@ -170,7 +175,7 @@ fn verify(root: PathBuf, connection: Value) {
     ids.sort_unstable_by_key(Value::to_string);
     assert_eq!(
         ids,
-        vec![json!("envelope-only-paper"), json!("truncated-paper")]
+        vec![json!(legacy_paper_id()), json!("truncated-paper")]
     );
     json_response(&read("short-paper"), 200);
     json_response(&read("regular-paper"), 200);

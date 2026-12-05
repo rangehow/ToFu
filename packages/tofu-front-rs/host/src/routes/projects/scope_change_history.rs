@@ -235,7 +235,9 @@ impl NotificationMailbox {
         let key = mailbox_key(owner, project, recipient);
         let binding = json!({"owner":owner,"project":project,"recipient":recipient});
         let head = read_mailbox_head(routes, &key, &binding).await.ok()?;
-        let tail = read_mailbox_tail(routes, &key, &head).await.ok()?;
+        let tail = read_mailbox_tail(routes, &key, &binding, &head)
+            .await
+            .ok()?;
         Some(Self {
             key,
             binding,
@@ -286,6 +288,72 @@ async fn notification_evidence(
     .then_some(message)
 }
 
+async fn view_change(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: Option<&str>,
+    project: &str,
+    row: &Value,
+    mailboxes: &mut HashMap<String, Option<NotificationMailbox>>,
+) -> Result<Option<Value>, RouteStorageError> {
+    if row["owner"] != owner || row["request"]["projectPath"] != project {
+        return Err(invalid("Scope change escaped its owned project").into());
+    }
+    if row
+        .get("tenant")
+        .is_none_or(|tenant| !tenant.is_null() && !tenant.is_string())
+    {
+        return Err(invalid("Invalid scope change tenant").into());
+    }
+    let row_tenant = row["tenant"].as_str().filter(|tenant| !tenant.is_empty());
+    if tenant != row_tenant {
+        return Ok(None);
+    }
+    if !row["revocations"].is_array() || row["changeId"].as_str().is_none_or(str::is_empty) {
+        return Err(invalid("Invalid scope change receipt").into());
+    }
+    let notifications = row["notifications"]
+        .as_array()
+        .ok_or_else(|| invalid("Invalid scope change notifications"))?;
+    let mut evidence = Map::new();
+    for notification in notifications {
+        if notification["state"] == "submitted" {
+            let recipient = notification["recipientId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("Missing scope notification recipient"))?;
+            let id = notification["messageId"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("Missing scope notification identity"))?;
+            let mailbox = match mailboxes.entry(recipient.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(NotificationMailbox::load(routes, owner, project, recipient).await)
+                }
+            };
+            if let Some(mailbox) = mailbox {
+                if let Some(message) = notification_evidence(routes, mailbox, id).await {
+                    evidence.insert(recipient.to_owned(), message);
+                }
+            }
+        }
+    }
+    Ok(Some(pd_sc_build_view(row, &evidence)))
+}
+
+pub(in crate::routes) async fn view_owned(
+    routes: &NativeRoutes,
+    owner: i64,
+    tenant: Option<&str>,
+    project: &str,
+    row: &Value,
+) -> Result<Value, RouteStorageError> {
+    view_change(routes, owner, tenant, project, row, &mut HashMap::new())
+        .await?
+        .ok_or_else(|| invalid("Scope change escaped its tenant"))
+}
+
 pub(super) async fn read(
     routes: &NativeRoutes,
     owner: i64,
@@ -297,49 +365,11 @@ pub(super) async fn read(
     let mut views = Vec::new();
     let mut mailboxes = HashMap::new();
     for row in rows(routes, owner, project, &key, command).await? {
-        if row["owner"] != owner || row["request"]["projectPath"] != project {
-            return Err(invalid("Scope change escaped its owned project").into());
-        }
-        if row
-            .get("tenant")
-            .is_none_or(|tenant| !tenant.is_null() && !tenant.is_string())
+        if let Some(view) =
+            view_change(routes, owner, tenant, project, &row, &mut mailboxes).await?
         {
-            return Err(invalid("Invalid scope change tenant").into());
+            views.push(view);
         }
-        let row_tenant = row["tenant"].as_str().filter(|tenant| !tenant.is_empty());
-        if tenant != row_tenant {
-            continue;
-        }
-        if !row["revocations"].is_array() || row["changeId"].as_str().is_none_or(str::is_empty) {
-            return Err(invalid("Invalid scope change receipt").into());
-        }
-        let notifications = row["notifications"]
-            .as_array()
-            .ok_or_else(|| invalid("Invalid scope change notifications"))?;
-        let mut evidence = Map::new();
-        for notification in notifications {
-            if notification["state"] == "submitted" {
-                let recipient = notification["recipientId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| invalid("Missing scope notification recipient"))?;
-                let id = notification["messageId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty())
-                    .ok_or_else(|| invalid("Missing scope notification identity"))?;
-                let mailbox = match mailboxes.entry(recipient.to_owned()) {
-                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(entry) => entry
-                        .insert(NotificationMailbox::load(routes, owner, project, recipient).await),
-                };
-                if let Some(mailbox) = mailbox {
-                    if let Some(message) = notification_evidence(routes, mailbox, id).await {
-                        evidence.insert(recipient.to_owned(), message);
-                    }
-                }
-            }
-        }
-        views.push(pd_sc_build_view(&row, &evidence));
     }
     Ok(json!({"scopeChanges":views}))
 }

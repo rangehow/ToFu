@@ -614,6 +614,38 @@ fn request_brief(row: &Value) -> io::Result<&str> {
 }
 
 /// Fence a public queue operation to the immutable owner-bound birth receipt.
+pub(super) fn check_scope_cancellation(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    attempt: &Map<String, Value>,
+    recipient: &str,
+    tenant: &Value,
+    change_id: &str,
+) -> io::Result<()> {
+    let refusal = || conflict("No exact withdrawn scope association for this Attempt");
+    let config = attempt.get("_config").ok_or_else(refusal)?;
+    let admission = &config[ADMISSION];
+    let project = admission["projectPath"].as_str().ok_or_else(refusal)?;
+    let assignment = admission["assignmentId"].as_str().ok_or_else(refusal)?;
+    let owner = transaction.owner_user_id();
+    if admission["owner"] != owner || admission["tenant"] != *tenant || admission["recipientId"] != recipient {
+        return Err(refusal());
+    }
+    let project_key = format!("{owner}:{:x}", Sha256::digest(project.as_bytes()));
+    let key = format!("{project_key}:scope_changes:{:x}", Sha256::digest(change_id.as_bytes()));
+    let (scope, _) = record(database, transaction, contract::DOCUMENTS, &key)?.ok_or_else(refusal)?;
+    let row = assignment_document(database, transaction, &project_key, assignment)?.ok_or_else(refusal)?;
+    let witness = tofu_contracts::project_dispatch::ScopeCancellation {
+        owner, tenant, project, assignment, recipient,
+        turn: attempt.get("turnId").and_then(Value::as_str).ok_or_else(refusal)?,
+        attempt: attempt.get("attemptId").and_then(Value::as_str).ok_or_else(refusal)?,
+    };
+    if !witness.authorizes(&scope["record"], change_id, row.record()) {
+        return Err(refusal());
+    }
+    Ok(())
+}
+
 pub(super) fn check_queue_association(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

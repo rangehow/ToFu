@@ -2134,11 +2134,17 @@ fn compile_turn(
             .and_then(Value::as_object)
             .ok_or(SemanticExecutionError::InvalidPayload)?;
         let tenant_label = validate_conversation_dispatch_principal(principal, user_id)?;
+        let project_scope_change_id = payload.get("project_scope_change_id").map(|_| {
+            required_text(&payload, "project_scope_change_id", 128).map(str::to_owned)
+        }).transpose()?;
+        if project_assignment.is_some() && project_scope_change_id.is_some() {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
         let priority = optional_nonnegative_integer(&payload, "priority", 100)?;
         if priority > MAX_WORKER_JOB_PRIORITY as u64 {
             return Err(SemanticExecutionError::InvalidPayload);
         }
-        let now_ms = if project_assignment.is_some() {
+        let now_ms = if project_assignment.is_some() || project_scope_change_id.is_some() {
             if payload.contains_key("now_ms") {
                 return Err(SemanticExecutionError::InvalidPayload);
             }
@@ -2155,6 +2161,7 @@ fn compile_turn(
                 request: crate::turn::AttemptDispatchWorkerRequest {
                     attempt_id,
                     project_assignment,
+                    project_scope_change_id,
                     user_id,
                     principal: Value::Object(principal.clone()),
                     tenant_label,

@@ -1,0 +1,193 @@
+//! Append an immutable project message using the existing ticket and locator protocol.
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::LazyLock;
+
+use crate::{mailbox_progress_ops::validate_submit_same, project_domain::claim_locator};
+
+pub trait MailboxStore {
+    type Error;
+
+    fn get(&self, namespace: &str, key: &str) -> Result<Value, Self::Error>;
+    fn put(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        expected: Option<u64>,
+        command: Option<&str>,
+    ) -> Result<Option<Value>, Self::Error>;
+    fn retryable(error: &Self::Error) -> bool;
+    fn error(&self, code: &str, detail: &str) -> Self::Error;
+}
+
+static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../../../contracts/project_messages_v1.json"))
+        .expect("valid project message contract")
+});
+
+pub fn mailbox_namespace() -> &'static str {
+    CONTRACT["namespace"]
+        .as_str()
+        .expect("project mailbox namespace")
+}
+
+pub fn limit(name: &str) -> usize {
+    CONTRACT["limits"][name]
+        .as_u64()
+        .expect("project message limit") as usize
+}
+
+pub fn append<M: MailboxStore>(
+    store: &M,
+    mailbox: &str,
+    binding: &Value,
+    prepared: &Value,
+) -> Result<Value, M::Error> {
+    let namespace = mailbox_namespace();
+    let id = prepared["message_id"]
+        .as_str()
+        .ok_or_else(|| store.error("database_integrity", "No project message ID"))?;
+    let key = format!("{mailbox}:message:{id}");
+    let void = json!({"void":true});
+    let mut past_void = 0;
+    for _ in 0..limit("casAttempts") {
+        let locator = store.get(namespace, &key)?;
+        let version = locator["version"].as_u64().unwrap_or_default();
+        if !locator.is_null() {
+            let (kind, number) = claim_locator(&locator["value"]).map_err(|_| {
+                store.error("database_integrity", "Invalid observation mailbox locator")
+            })?;
+            let ticket = u64::try_from(number).map_err(|_| {
+                store.error("database_integrity", "Invalid observation mailbox position")
+            })?;
+            if kind == "segment" {
+                return observed_in_segment(store, mailbox, binding, ticket, id, prepared);
+            }
+            if ticket != past_void {
+                let value = fill(store, mailbox, ticket, &prepared["message"])?;
+                if value != void {
+                    return validate_receipt(store, prepared, value);
+                }
+                past_void = ticket;
+            }
+        }
+
+        let ticket_key = format!("{mailbox}:tickets");
+        let digest = Sha256::digest(format!("{mailbox}:{id}:{past_void}"));
+        let receipt = store.put(
+            namespace,
+            &ticket_key,
+            &json!({"messageId":id}),
+            None,
+            Some(&format!("project-message-ticket:{digest:x}")),
+        )?;
+        let ticket = receipt
+            .as_ref()
+            .and_then(|receipt| receipt["version"].as_u64())
+            .filter(|ticket| *ticket > 0)
+            .ok_or_else(|| {
+                store.error("database_integrity", "Invalid observation mailbox ticket")
+            })?;
+        let claim = json!({"ticket":ticket});
+        if store
+            .put(namespace, &key, &claim, Some(version), None)?
+            .is_none()
+            && store.get(namespace, &key)?["value"] != claim
+        {
+            fill(store, mailbox, ticket, &void)?;
+            continue;
+        }
+        let value = fill(store, mailbox, ticket, &prepared["message"])?;
+        if value != void {
+            return validate_receipt(store, prepared, value);
+        }
+        past_void = ticket;
+    }
+    Err(store.error(
+        "database_conflict",
+        "Project message mailbox append remains uncertain",
+    ))
+}
+
+fn observed_in_segment<M: MailboxStore>(
+    store: &M,
+    mailbox: &str,
+    binding: &Value,
+    segment: u64,
+    id: &str,
+    prepared: &Value,
+) -> Result<Value, M::Error> {
+    let namespace = mailbox_namespace();
+    let head = store.get(namespace, mailbox)?;
+    let sealed = head["value"]["sealed"].as_u64().unwrap_or_default();
+    if &head["value"]["binding"] != binding || segment > sealed {
+        return Err(store.error(
+            "database_integrity",
+            "Project message locator escaped its mailbox",
+        ));
+    }
+    let row = if segment < sealed {
+        store.get(namespace, &format!("{mailbox}:segment:{segment}"))?
+    } else {
+        head
+    };
+    if &row["value"]["binding"] != binding {
+        return Err(store.error(
+            "database_integrity",
+            "Project message segment escaped its mailbox",
+        ));
+    }
+    let old = row["value"]
+        .get("open")
+        .or_else(|| row["value"].get("messages"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|message| message["id"] == id);
+    let Some(old) = old else {
+        return Err(store.error(
+            "database_conflict",
+            "Project message locator has no confirmed original",
+        ));
+    };
+    validate_receipt(store, prepared, old.clone())
+}
+
+fn validate_receipt<M: MailboxStore>(
+    store: &M,
+    prepared: &Value,
+    old: Value,
+) -> Result<Value, M::Error> {
+    validate_submit_same(
+        &json!({"old":old,"message_id":prepared["message_id"],"body":prepared["body"]}),
+    )
+    .map_err(|_| {
+        store.error(
+            "database_integrity",
+            "Project message mailbox body does not match its receipt",
+        )
+    })
+}
+
+fn fill<M: MailboxStore>(
+    store: &M,
+    mailbox: &str,
+    ticket: u64,
+    content: &Value,
+) -> Result<Value, M::Error> {
+    let namespace = mailbox_namespace();
+    let key = format!("{mailbox}:arrival:{ticket}");
+    match store.put(namespace, &key, content, Some(0), None) {
+        Ok(Some(_)) => Ok(content.clone()),
+        Ok(None) => Ok(store.get(namespace, &key)?["value"].clone()),
+        Err(error) if M::retryable(&error) => {
+            let read = store.get(namespace, &key)?;
+            if read.is_null() {
+                return Err(error);
+            }
+            Ok(read["value"].clone())
+        }
+        Err(error) => Err(error),
+    }
+}

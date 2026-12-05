@@ -1,37 +1,15 @@
 //! Publish truthful, non-waking C3 references through the existing project mailbox.
 
-use std::sync::LazyLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
+use serde_json::{Value, json};
 use tofu_storage_client::{StorageError, StorageResult, StorageV2Client};
-use tofu_turn_lifecycle::mailbox_progress_ops::validate_submit_same;
-use tofu_turn_lifecycle::project_domain::{
-    claim_locator, mailbox_binding_key, prepare_submit_message,
-};
+use tofu_turn_lifecycle::project_domain::{mailbox_binding_key, prepare_submit_message};
+
+use tofu_turn_lifecycle::project_mailbox_write::{self, MailboxStore, limit};
 
 const CHANNELS: &str = "channels.v1";
 const BINDING: &str = "project.coordination.binding.v1";
-static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
-    serde_json::from_str(include_str!(
-        "../../../../contracts/project_messages_v1.json"
-    ))
-    .expect("valid project message contract")
-});
-
-fn mailbox_namespace() -> &'static str {
-    CONTRACT["namespace"]
-        .as_str()
-        .expect("project mailbox namespace")
-}
-
-fn limit(name: &str) -> usize {
-    CONTRACT["limits"][name]
-        .as_u64()
-        .expect("project message limit") as usize
-}
-
 /// Only host-computed plans may reach the append path. This function
 /// independently loads the plans from current durable rows.
 pub(crate) fn append(client: &StorageV2Client, router_home: &str) -> StorageResult<Value> {
@@ -111,7 +89,12 @@ pub(crate) fn append(client: &StorageV2Client, router_home: &str) -> StorageResu
                 limit("messageBytes"),
             )
             .map_err(|_| invalid("Invalid channel observation reference"))?;
-            let stored = append_original(client, &recipient, &binding, &prepared)?;
+            let stored = project_mailbox_write::append(
+                &ObservationMailbox(client),
+                &recipient,
+                &binding,
+                &prepared,
+            )?;
             let mail_id = stored["id"]
                 .as_str()
                 .ok_or_else(|| invalid("Invalid mailbox observation receipt"))?;
@@ -178,137 +161,32 @@ fn is_current(
     Ok(true)
 }
 
-fn append_original(
-    client: &StorageV2Client,
-    mailbox: &str,
-    binding: &Value,
-    prepared: &Value,
-) -> StorageResult<Value> {
-    let namespace = mailbox_namespace();
-    let id = prepared["message_id"]
-        .as_str()
-        .ok_or_else(|| invalid("No observation message ID"))?;
-    let key = format!("{mailbox}:message:{id}");
-    let void = json!({"void":true});
-    let mut past_void = 0;
-    for _ in 0..limit("casAttempts") {
-        let locator = get(client, namespace, &key)?;
-        let version = locator["version"].as_u64().unwrap_or_default();
-        if !locator.is_null() {
-            let (kind, number) = claim_locator(&locator["value"])
-                .map_err(|_| invalid("Invalid observation mailbox locator"))?;
-            let ticket = u64::try_from(number)
-                .map_err(|_| invalid("Invalid observation mailbox position"))?;
-            if kind == "segment" {
-                return observed_in_segment(client, mailbox, binding, ticket, id, prepared);
-            }
-            if ticket != past_void {
-                let value = fill(client, mailbox, ticket, &prepared["message"])?;
-                if value != void {
-                    return validate_receipt(prepared, value);
-                }
-                past_void = ticket;
-            }
-        }
+struct ObservationMailbox<'a>(&'a StorageV2Client);
 
-        let ticket_key = format!("{mailbox}:tickets");
-        let digest = Sha256::digest(format!("{mailbox}:{id}:{past_void}"));
-        let receipt = put(
-            client,
-            namespace,
-            &ticket_key,
-            &json!({"messageId":id}),
-            None,
-            Some(&format!("project-message-ticket:{digest:x}")),
-        )?;
-        let ticket = receipt
-            .as_ref()
-            .and_then(|receipt| receipt["version"].as_u64())
-            .filter(|ticket| *ticket > 0)
-            .ok_or_else(|| invalid("Invalid observation mailbox ticket"))?;
-        let claim = json!({"ticket":ticket});
-        if put(client, namespace, &key, &claim, Some(version), None)?.is_none()
-            && get(client, namespace, &key)?["value"] != claim
-        {
-            fill(client, mailbox, ticket, &void)?;
-            continue;
-        }
-        let value = fill(client, mailbox, ticket, &prepared["message"])?;
-        if value != void {
-            return validate_receipt(prepared, value);
-        }
-        past_void = ticket;
+impl MailboxStore for ObservationMailbox<'_> {
+    type Error = StorageError;
+
+    fn get(&self, namespace: &str, key: &str) -> StorageResult<Value> {
+        get(self.0, namespace, key)
     }
-    Err(StorageError::new(
-        "database_conflict",
-        "Observation mailbox append remains uncertain",
-    ))
-}
 
-fn observed_in_segment(
-    client: &StorageV2Client,
-    mailbox: &str,
-    binding: &Value,
-    segment: u64,
-    id: &str,
-    prepared: &Value,
-) -> StorageResult<Value> {
-    let namespace = mailbox_namespace();
-    let head = get(client, namespace, mailbox)?;
-    let sealed = head["value"]["sealed"].as_u64().unwrap_or_default();
-    if &head["value"]["binding"] != binding || segment > sealed {
-        return Err(invalid("Observation locator escaped its mailbox"));
+    fn put(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        expected: Option<u64>,
+        command: Option<&str>,
+    ) -> StorageResult<Option<Value>> {
+        put(self.0, namespace, key, value, expected, command)
     }
-    let row = if segment < sealed {
-        get(client, namespace, &format!("{mailbox}:segment:{segment}"))?
-    } else {
-        head
-    };
-    if &row["value"]["binding"] != binding {
-        return Err(invalid("Observation segment escaped its mailbox"));
+
+    fn retryable(error: &StorageError) -> bool {
+        error.retryable
     }
-    let old = row["value"]
-        .get("open")
-        .or_else(|| row["value"].get("messages"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .find(|message| message["id"] == id);
-    let Some(old) = old else {
-        return Err(StorageError::new(
-            "database_conflict",
-            "Observation locator has no confirmed original",
-        ));
-    };
-    validate_receipt(prepared, old.clone())
-}
 
-fn validate_receipt(prepared: &Value, old: Value) -> StorageResult<Value> {
-    validate_submit_same(
-        &json!({"old":old,"message_id":prepared["message_id"],"body":prepared["body"]}),
-    )
-    .map_err(|_| invalid("Observation mailbox body does not match its receipt"))
-}
-
-fn fill(
-    client: &StorageV2Client,
-    mailbox: &str,
-    ticket: u64,
-    content: &Value,
-) -> StorageResult<Value> {
-    let namespace = mailbox_namespace();
-    let key = format!("{mailbox}:arrival:{ticket}");
-    match put(client, namespace, &key, content, Some(0), None) {
-        Ok(Some(_)) => Ok(content.clone()),
-        Ok(None) => Ok(get(client, namespace, &key)?["value"].clone()),
-        Err(error) if error.retryable => {
-            let read = get(client, namespace, &key)?;
-            if read.is_null() {
-                return Err(error);
-            }
-            Ok(read["value"].clone())
-        }
-        Err(error) => Err(error),
+    fn error(&self, code: &str, detail: &str) -> StorageError {
+        StorageError::new(code, detail)
     }
 }
 

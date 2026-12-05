@@ -96,6 +96,11 @@ resource bytes trigger activation even when the guide version stays the same.
 An approved activation verifies the frozen bytes of the matching snapshot from
 the same run. Bundled scripts remain data throughout acquisition and activation.
 
+Transfers use the resident scratch lease and process identity. The network host
+requires the lease to belong to the selected owner. Temporary archive, unpacked
+package and CLI files are removed at the end of the transfer. A later worker
+reclaims a dead worker's scratch after checking for live process references.
+
 An Agent can select an exact snapshot from a completed activation in its frozen
 dependency chain. Both storage authorities check that dependency when admitting
 the Agent Attempt. The execution host rechecks the scoped run and complete

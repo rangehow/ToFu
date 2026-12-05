@@ -10,7 +10,10 @@ const { createResourceChange, confirmResourceChange, openResourceChange } = vi.h
 vi.mock('./shell', () => ({
   getDevicesStore: () => ({ client: { createResourceChange, confirmResourceChange } }),
 }));
-vi.mock('./resource_change', () => ({ openResourceChange }));
+vi.mock('./resource_change', async importOriginal => ({
+  ...await importOriginal<typeof import('./resource_change')>(),
+  openResourceChange,
+}));
 
 describe('conversation resource review', () => {
   const workspace = 'tofu://workspace/reports/files/';

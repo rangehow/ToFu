@@ -1,5 +1,12 @@
 # tofu-environments
 
+> **Status (2026-12-06): Python SDK retired, not yet ported.** The zero-Python
+> cutover removed the `tofu_environments` Python package and its test suite.
+> Only the JSON schemas remain here; no `pip install`, module import or
+> `tofu-environments-mcp` launcher is available from the Rust runtime. The
+> deleted tests are recorded as a coverage gap in
+> [`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json).
+
 Optional provider-neutral environment/batch SDK with a separate MCP service. Install from
 this source directory with `python -m pip install .`. No provider is contacted at
 import, and the SDK works without importing Tofu host modules.

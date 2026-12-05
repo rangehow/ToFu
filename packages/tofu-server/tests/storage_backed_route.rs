@@ -64,6 +64,8 @@ mod orchestration_control;
 mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]
 mod project_lead_deliverables;
+#[path = "support/coordinator_report_authority.rs"]
+mod coordinator_report_authority;
 #[path = "support/conversation_wire.rs"]
 mod conversation_wire;
 #[path = "support/database_backend.rs"]
@@ -76,6 +78,8 @@ mod swarm_dispatch;
 mod swarm_dependency;
 #[path = "support/router_reads.rs"]
 mod router_reads;
+#[path = "support/coordinator_report_publication.rs"]
+mod coordinator_report_publication;
 #[path = "support/myday_sqlite.rs"]
 mod myday_sqlite;
 #[path = "support/myday_linked.rs"]
@@ -199,7 +203,15 @@ fn pause_before_command(
 ) -> bool {
     let mut pending = pause.lock().unwrap();
     let current = pending.as_ref().is_some_and(|fault| {
-        operation == fault.operation && fault.kind.is_none_or(|kind| payload["kind"] == kind)
+        operation == fault.operation && fault.kind.is_none_or(|kind| {
+            payload["kind"] == kind || (
+                operation == "turn.event.record_batch"
+                    && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
+                        let event = &entry["task_event"]["event"];
+                        event["type"] == "round_end" && event["reason"] == kind
+                    }))
+            )
+        })
     }).then(|| pending.take()).flatten();
     drop(pending);
     if let Some(fault) = current {

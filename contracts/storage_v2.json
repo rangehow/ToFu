@@ -410,7 +410,8 @@
     "ownerOmittedOperations": [
       "worker_job.active.list",
       "system.schema_version",
-      "worker_job.defer"
+      "worker_job.defer",
+      "project.coordinator.report.publish"
     ],
     "boundedProgressOperations": {
       "turn.cleanup": {

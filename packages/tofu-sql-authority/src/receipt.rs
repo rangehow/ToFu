@@ -73,7 +73,14 @@ pub fn decode_command_receipt_lookup(rows: &[Row]) -> Result<Option<Value>, Stor
     decode_receipt_response(row.get("response_json")).map(Some)
 }
 
-pub fn encode_receipt_response(response: &Value) -> Vec<u8> {
+pub fn encode_receipt_response(operation: &str, response: &Value) -> Vec<u8> {
+    // Coordinator publication emits an immediate conversation hint on the
+    // committing call. Its durable receipt carries just the semantic result.
+    let response = if operation == tofu_contracts::coordinator_report::PUBLISH_OPERATION {
+        response.get("value").unwrap_or(response)
+    } else {
+        response
+    };
     let raw = json::dumps_sorted(response);
     if raw.len() <= RECEIPT_COMPRESSION_THRESHOLD_BYTES || raw.len() > 0xFFFF_FFFF {
         return raw;

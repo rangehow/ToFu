@@ -191,9 +191,9 @@ idle-only.
 
 The native HTTP route schedules an ordinary conversation when the idle
 compaction preflight finds unfinished Turns or an active worker. It writes the
-same owner-scoped marker and returns `protection: null` and
-`appliesAt: next_reply`. Until that marker is cleared, repeated requests
-return its existing identity even if the worker becomes idle.
+same owner-scoped marker and returns `protection: null`. Until that marker is
+cleared, repeated requests return its existing identity even if the worker
+becomes idle.
 
 The storage authorities support a private worker claim on a scheduled marker.
 The claim transaction verifies the exact marker value and version, the
@@ -258,9 +258,13 @@ completion stays on the discarded-stream path. The compaction check keeps
 the current Attempt and excludes injected steering, Tool calls, thinking
 and working-fact input from the discarded exchange. The Worker rechecks the exact
 catalog revision before claiming the marker so an earlier zero quote cannot
-authorize a summary after a pricing update. The scheduling acknowledgment
-still reports `next_reply` because the running stream may finish without a
-retry.
+authorize a summary after a pricing update. When the resident has already
+entered a compatible whole-round retry, its private control can attach the
+pending marker to that exact owned Attempt and report `next_model_call`.
+The resident verifies the marker and quote before acknowledging and rechecks
+authority during the existing claim. While a provider stream is still open,
+or when there is no matching eligible retry, the response reports
+`next_reply`.
 
 The stored terminal working view carries the request ID. Only then can the
 resident retire the same version and value of the marker. If retirement

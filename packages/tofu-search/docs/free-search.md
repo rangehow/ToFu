@@ -10,6 +10,16 @@ candidates with uncertain relevance remain distinguishable from established
 matches. Waiting for every engine can spend the full request timeout and
 hide results that already arrived.
 
+The HTTP timeout covers admission, shared route attempts, redirects and body
+reads as one operation. Additional transport attempts spend the same budget.
+DuckDuckGo's topic answers remain available to unconstrained queries.
+Site-constrained and freshness-constrained queries use its web listing alone.
+[DuckDuckGo Instant Answer API](https://github.com/duckduckgo/duckduckgo-publisher/blob/master/share/site/duckduckgo/api.tx)
+
+Tool receipts put established search matches before unverified follow-up URLs.
+The receipt gives one explanation of source rank, relevance and how to read
+snippets. Each result keeps its own URL, provenance and relevance.
+
 The default native engine set includes the independent Mwmbl public index.
 Its anonymous v2 search response feeds the common URL and relevance checks.
 A Mwmbl result carries a coverage warning when the query requests freshness.
@@ -51,13 +61,24 @@ host uses the normal network and URL policy. Its Core REST endpoints are in a
 published migration period, with replacement URLs being announced by Wikimedia.
 [Wikimedia API migration](https://wikitech.wikimedia.org/wiki/API_Portal/Deprecation)
 
+When the article leads to relevant publisher pages with weak link labels,
+search can read the best matching publisher page and discover links in its
+paragraphs or list items. Destination origin and query scope are checked
+again. The receipt identifies the source URL and the link's surrounding
+statement. The result retains links from passages that cover the most query terms. A single publisher page read can connect a named person,
+project or organization to its official document.
+
 A scoped EUR-Lex query about one numbered act and its legal text
 can use the act-by-act Official Journal record. ToFu checks the document
 identifier and accepts a publisher canonical URL only when it identifies the
 requested original edition. The result carries the publisher's title and
 canonical link, plus the published HTML URL for the article-level read.
-The lookup stops reading the response at the end of its HTML head. A verified
+The EUR-Lex view reads through the end of its HTML head. A verified
 record can finish a single-publisher query while other engines are pending.
+The Publications Office Cellar catalogue can confirm the same original
+record by Official Journal identifier and return its English XHTML item.
+Search can finish with the first confirmed record from either source.
+[Publications Office Cellar](https://op.europa.eu/en/web/cellar/the-official-journal-act-by-act)
 [EUR-Lex permanent links](https://eur-lex.europa.eu/content/help/data-reuse/linking.html)
 
 Offline verification uses the `http_fetch` Rust tests, the MCP exact route

@@ -160,6 +160,7 @@ pub fn format_search_for_tool_response(
     };
 
     let mut quality_lines: Vec<String> = Vec::new();
+    let mut follow_up_lines = Vec::new();
     if let Some(diag) = search_diag {
         let failed: Vec<&str> = diag.engine_errors.keys().map(String::as_str).collect();
         let empty: Vec<&str> = diag.engine_empty.iter().map(String::as_str).collect();
@@ -271,19 +272,19 @@ and this does not mean the circuit is open."
                 diag.unverified_count
             ));
             for cand in &diag.unverified_candidates {
-                quality_lines.push(format!("  Candidate for follow-up: {}", cand.url));
+                follow_up_lines.push(format!("  Candidate for follow-up: {}", cand.url));
                 if !cand.title.is_empty() {
-                    quality_lines.push(format!("    Title: {}", cand.title));
+                    follow_up_lines.push(format!("    Title: {}", cand.title));
                 }
                 if !cand.similar_snippets.is_empty() {
-                    quality_lines.push(SIMILAR_HEADING.to_string());
+                    follow_up_lines.push(SIMILAR_HEADING.to_string());
                     for row in &cand.similar_snippets {
-                        quality_lines.push(similar_identity(row));
+                        follow_up_lines.push(similar_identity(row));
                     }
                 }
                 let omit = similar_omission(cand.similar_snippets_omitted);
                 if !omit.is_empty() {
-                    quality_lines.push(omit);
+                    follow_up_lines.push(omit);
                 }
             }
         }
@@ -298,7 +299,17 @@ and this does not mean the circuit is open."
         format!("{}\n\n", quality_lines.join("\n"))
     };
 
+    let follow_up = if follow_up_lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Unverified follow-up candidates:\n{}\n\n",
+            follow_up_lines.join("\n")
+        )
+    };
+
     if results.is_empty() {
+        let quality = format!("{quality}{follow_up}");
         if let Some(diag) = search_diag {
             let reason = if diag.reason.is_empty() {
                 "unknown"
@@ -356,9 +367,7 @@ or searching in a different language."
             entry.push_str(&format!("\n    Authority: {auth}"));
         }
         if let Some(sr) = r.source_rank {
-            entry.push_str(&format!(
-                "\n    Source rank: {sr} (original listing; not relevance confidence)."
-            ));
+            entry.push_str(&format!("\n    Source rank: {sr}"));
         }
 
         for (val, label) in [
@@ -374,10 +383,7 @@ or searching in a different language."
         }
 
         if !r.relevance.is_empty() {
-            entry.push_str(&format!(
-                "\n    Relevance: {} (not a factual verification).",
-                r.relevance
-            ));
+            entry.push_str(&format!("\n    Relevance: {}.", r.relevance));
             if r.relevance == "weak_match" || r.relevance == "unverified" {
                 entry.push_str(
                     " Query relevance is uncertain; do not treat this as established evidence.",
@@ -463,15 +469,12 @@ or searching in a different language."
                 ));
             }
         } else {
-            entry.push_str(&format!("\n    Summary: {shown}"));
+            entry.push_str(&format!("\n    Summary: {shown}\n    Snippet-only"));
             if shown_len < raw_len {
                 entry.push_str(
                     "\n    [... remaining summary omitted to preserve tool context budget ...]",
                 );
             }
-            entry.push_str(&format!(
-                "\n    (Snippet-only; full content not available — call {fetch_tool} with the URL above to read this page.)"
-            ));
         }
 
         parts.push(entry);
@@ -532,7 +535,28 @@ or searching in a different language."
     } else {
         "Search results:\n\n"
     };
-    format!("{quality}{header}{}", parts.join("\n\n────\n\n"))
+    let mut guidance = String::new();
+    if results
+        .iter()
+        .any(|row| row.source_rank.is_some() || !row.relevance.is_empty())
+    {
+        guidance.push_str("Source rank is provider order. Relevance describes query matching. Verify facts on the source page.\n");
+    }
+    if results.iter().any(|row| row.full_content.is_empty()) {
+        guidance.push_str(&format!("Use {fetch_tool} to read snippet-only results.\n"));
+    }
+    if !guidance.is_empty() {
+        guidance.push('\n');
+    }
+    let tail = if follow_up.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", follow_up.trim_end())
+    };
+    format!(
+        "{quality}{header}{guidance}{}{tail}",
+        parts.join("\n\n────\n\n")
+    )
 }
 
 // ═══════════════════════════════════════════════════════
@@ -1210,6 +1234,45 @@ mod tests {
         assert!(out.contains("Authority: Unverified — reference/documentation host heuristic"));
         assert!(out.contains("Query-Focused Excerpts"));
         assert!(out.contains("remaining page omitted"));
+    }
+
+    #[test]
+    fn prints_search_results_before_unverified_leads_with_one_read_instruction() {
+        let result = SearchCandidate {
+            title: "Public source".into(),
+            url: "https://example.org/report".into(),
+            source: "Bing".into(),
+            relevance: "lexical_match".into(),
+            source_rank: Some(1),
+            snippet: "An official listing lead".into(),
+            ..Default::default()
+        };
+        let diagnostics = SearchDiagnostics {
+            unverified_count: 1,
+            unverified_candidates: vec![UnverifiedCandidate {
+                title: "A weak lead".into(),
+                url: "https://example.org/lead".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let text = format_search_for_tool_response(
+            &[result.clone(), result],
+            Some(&diagnostics),
+            "public report",
+            &FormatOptions {
+                fetch_tool_name: "web_fetch".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(text.matches("Use web_fetch").count(), 1);
+        assert_eq!(text.matches("Snippet-only").count(), 2);
+        assert!(
+            text.find("URL: https://example.org/report").unwrap()
+                < text
+                    .find("Candidate for follow-up: https://example.org/lead")
+                    .unwrap()
+        );
     }
 
     #[test]

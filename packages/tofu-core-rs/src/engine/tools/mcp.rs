@@ -418,6 +418,59 @@ impl McpHostClient {
         tools: &[String],
         budget: Duration,
     ) -> Result<Value, McpCallError> {
+        self.mutate_saved_settings(
+            owner, budget, "replace_saved_tool_filter",
+            json!({"owner_user_id":owner,"name":name,"tools":tools}),
+            |path| {
+                #[cfg(unix)]
+                {
+                    let result = tofu_core_utils::mcp_settings::McpSettingsFile::open(path)
+                        .and_then(|file| file.replace_disabled_tools(name, tools));
+                    Ok(match result {
+                        Ok(_file) => json!({"applied":false,"mcp_tool_summary":{"servers":[],"total":0}}),
+                        Err(error) => json!({"error":error.code()}),
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Err(McpCallError::new("unavailable", "Cold MCP Settings update is unavailable"))
+                }
+            },
+        )
+    }
+
+    pub(crate) fn remove_saved_server(
+        &self, owner: u64, name: &str, budget: Duration,
+    ) -> Result<Value, McpCallError> {
+        self.mutate_saved_settings(
+            owner, budget, "remove_saved_server",
+            json!({"owner_user_id":owner,"name":name}),
+            |path| {
+                #[cfg(unix)]
+                {
+                    Ok(match tofu_core_utils::mcp_settings::McpSettingsFile::remove_offline(path, name) {
+                        Ok(()) => json!({"removed":true}),
+                        Err(error) => json!({"error":error.code()}),
+                    })
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = path;
+                    Err(McpCallError::new("unavailable", "Cold MCP Settings update is unavailable"))
+                }
+            },
+        )
+    }
+
+    fn mutate_saved_settings(
+        &self,
+        owner: u64,
+        budget: Duration,
+        method: &str,
+        params: Value,
+        offline: impl FnOnce(&Path) -> Result<Value, McpCallError>,
+    ) -> Result<Value, McpCallError> {
         let deadline = Instant::now() + budget;
         let launch = self.native_network.as_ref().filter(|launch| launch.owner == owner)
             .ok_or_else(|| McpCallError::new("unavailable", "Owner MCP host is unavailable"))?;
@@ -429,27 +482,10 @@ impl McpHostClient {
         }).cloned();
         if let Some(process) = process {
             drop(slot);
-            return self.request_on_process(
-                &process, "replace_saved_tool_filter",
-                json!({"owner_user_id":owner,"name":name,"tools":tools}), None, Some(deadline),
-            );
+            return self.request_on_process(&process, method, params, None, Some(deadline));
         }
         // Keep startup excluded until the cold saved row has been replaced.
-        #[cfg(unix)]
-        {
-            let path = launch.config_dir.join("mcp_servers").join(format!("{owner}.json"));
-            let result = tofu_core_utils::mcp_settings::McpSettingsFile::open(&path)
-                .and_then(|file| file.replace_disabled_tools(name, tools));
-            Ok(match result {
-                Ok(_file) => json!({"applied":false,"mcp_tool_summary":{"servers":[],"total":0}}),
-                Err(error) => json!({"error":error.code()}),
-            })
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = launch;
-            Err(McpCallError::new("unavailable", "Cold MCP Settings update is unavailable"))
-        }
+        offline(&launch.config_dir.join("mcp_servers").join(format!("{owner}.json")))
     }
 
     pub(crate) fn connect_configured(

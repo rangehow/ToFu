@@ -853,23 +853,26 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     cold_saved["fixture"]["disabled_tools"] = json!(["disabled", "search"]);
     assert_eq!(read_saved(), cold_saved);
     assert_eq!(std::fs::read_to_string(&wire).unwrap(), final_wire);
-    for thread in std::fs::read_dir("/proc/self/task")
-        .unwrap()
-        .filter_map(Result::ok)
-    {
-        for child in std::fs::read_to_string(thread.path().join("children"))
-            .unwrap_or_default()
-            .split_whitespace()
+    let assert_mcp_host_absent = || {
+        for thread in std::fs::read_dir("/proc/self/task")
+            .unwrap()
+            .filter_map(Result::ok)
         {
-            assert_ne!(
-                std::fs::read_link(format!("/proc/{child}/exe"))
-                    .ok()
-                    .as_ref(),
-                Some(&binary),
-                "saving a cold filter started the MCP host",
-            );
+            for child in std::fs::read_to_string(thread.path().join("children"))
+                .unwrap_or_default()
+                .split_whitespace()
+            {
+                assert_ne!(
+                    std::fs::read_link(format!("/proc/{child}/exe"))
+                        .ok()
+                        .as_ref(),
+                    Some(&binary),
+                    "saving offline MCP Settings started the MCP host",
+                );
+            }
         }
-    }
+    };
+    assert_mcp_host_absent();
     let cold_reconnect = json_response(&connect("owner-scope", "fixture"), 200);
     assert_eq!(cold_reconnect["data"]["execution"]["reused"], false);
     assert_eq!(
@@ -882,6 +885,83 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert!(restarted_tools.iter().all(|row| row["enabled"] == false));
     assert_eq!(read_saved(), cold_saved);
     let final_wire = std::fs::read_to_string(&wire).unwrap();
+
+    let remove = |key: &str, name: &str| {
+        let token = format!("tofu_live_research_mcp_{key}");
+        request_with_body(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/mcp/servers/{name}"),
+            Some(&token),
+            "",
+        )
+    };
+    json_response(&remove("different-owner", "fixture"), 401);
+    assert_eq!(
+        json_response(&remove("different-tenant", "fixture"), 503)["code"],
+        "mcp_runtime_unavailable"
+    );
+    let old_pid = std::fs::read_to_string(peer_state.with_extension("pids"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    let before_remove = std::fs::read(&saved_path).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(saved_path.with_extension("json.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&locked).unwrap();
+    assert_eq!(
+        json_response(&remove("owner-scope", "fixture"), 503)["code"],
+        "mcp_config_unavailable",
+    );
+    assert_eq!(std::fs::read(&saved_path).unwrap(), before_remove);
+    assert!(Path::new(&format!("/proc/{old_pid}")).exists());
+    assert_eq!(
+        json_response(&tools(TOOLS), 200)["data"]["servers_connected"],
+        1
+    );
+    drop(locked);
+    let removed = json_response(&remove("owner-scope", "fixture"), 200);
+    assert_eq!(removed["data"]["execution"]["state"], "removed");
+    cold_saved.as_object_mut().unwrap().remove("fixture");
+    assert_eq!(read_saved(), cold_saved);
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    while Path::new(&format!("/proc/{old_pid}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "removed MCP peer still owns a process"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        json_response(&tools(TOOLS), 200)["data"]["servers_connected"],
+        0
+    );
+    let after_remove = json_response(&tools("/api/v4/mcp/catalog"), 200);
+    assert!(after_remove["data"]["catalog"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["id"] != "fixture"));
+    assert_eq!(
+        json_response(&connect("owner-scope", "fixture"), 404)["code"],
+        "mcp_server_not_found"
+    );
+    assert_eq!(
+        json_response(&remove("owner-scope", "fixture"), 200)["data"],
+        removed["data"]
+    );
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), final_wire);
+    mcp.close();
+    json_response(&remove("owner-scope", "offline"), 200);
+    cold_saved.as_object_mut().unwrap().remove("offline");
+    assert_eq!(read_saved(), cold_saved);
+    assert_mcp_host_absent();
 
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);

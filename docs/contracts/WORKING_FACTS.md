@@ -259,6 +259,10 @@ is independent: `unknown` or `partial` coverage remains visible.
 
 `read_working_facts(include_tool_sources=true)` exposes bounded newest-first
 metadata pages. A new fact supplies an unchanged descriptor plus an exact quote.
+The native resident issues inline descriptors from acknowledged task-log rows.
+It checks the same row's task, round, tool, call and SHA-256 when admitting a
+quote. The record stores the chosen quote and its private provenance. It does
+not retain a second copy of the result.
 For inline results, the retained existing round must still match the original
 canonical SHA-256. For spilled/composed results, the owner-scoped canonical
 artifact query verifies the quote. Read pages identify immutable segments; a
@@ -398,10 +402,11 @@ checked by `scripts/gen_working_facts_contract.py --check`.
 ## Verification
 
 The native resident case
-`working_facts::resident_file_quotes_round_trip_on_both_authorities` in
+`working_facts::resident_file_and_tool_quotes_round_trip_on_both_authorities` in
 `engine_resident_serve` starts the public Turn route and real execution process
 on both TofuDB and SQLite. It checks exact UTF-8 quoting, refusal of a fabricated
-quote, live file freshness and rejection of a write after the Attempt settles.
+quote, independent historical tool evidence, live file freshness and rejection
+of a write after the Attempt settles.
 The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
 decision CAS, lost acknowledgements and continued Turn requirements.
 

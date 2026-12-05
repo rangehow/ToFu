@@ -1237,12 +1237,16 @@ impl Loop<'_> {
             return true;
         }
         let events = std::mem::take(&mut self.pending_events);
-        if self.retry_transient(|store| store.record_events(&events)).is_err() {
-            return false;
-        }
-        for event in &events {
+        let result = if events.iter().any(|event| event["type"] == "tool_complete") {
+            self.retry_transient(|store| store.record_event_sequences(&events))
+        } else {
+            self.retry_transient(|store| store.record_events(&events)).map(|_| None)
+        };
+        let Ok(sequences) = result else { return false; };
+        for (index, event) in events.iter().enumerate() {
             if event["type"] == "tool_complete" {
-                self.ports.tools.committed_result(event, self.cancel);
+                let sequence = sequences.as_ref().and_then(|rows| rows.get(index)).copied();
+                self.ports.tools.committed_result(event, sequence, self.cancel);
             }
             self.ports.sink.publish(event);
         }

@@ -5,35 +5,7 @@
 
 use serde_json::{json, Map, Value};
 use std::process::Command;
-
-const TOOL_PROBES: &[(&str, &[&str], &[&str])] = &[
-    ("python", &["python3", "python"], &["--version"]),
-    ("uv", &["uv"], &["--version"]),
-    ("node", &["node"], &["--version"]),
-    ("npm", &["npm"], &["--version"]),
-    ("git", &["git"], &["--version"]),
-    ("cargo", &["cargo"], &["--version"]),
-    ("rustc", &["rustc"], &["--version"]),
-    ("java", &["java"], &["-version"]),
-    ("docker", &["docker"], &["--version"]),
-    ("cuda", &["nvcc"], &["--version"]),
-];
-
-fn binary_on_path(program: &str) -> bool {
-    let Some(path) = std::env::var_os("PATH") else {
-        return false;
-    };
-    let suffixes: &[&str] = if cfg!(windows) {
-        &[".exe", ".cmd", ".bat", ""]
-    } else {
-        &[""]
-    };
-    std::env::split_paths(&path).any(|dir| {
-        suffixes
-            .iter()
-            .any(|suffix| dir.join(format!("{program}{suffix}")).is_file())
-    })
-}
+use tofu_resource_fabric::toolchain_discovery::{find_program, TOOLCHAINS};
 
 fn parse_version_token(raw: &str) -> Option<String> {
     for token in raw.split_whitespace() {
@@ -48,7 +20,7 @@ fn parse_version_token(raw: &str) -> Option<String> {
 }
 
 fn probe_toolchain(candidates: &[&str], args: &[&str]) -> Option<Value> {
-    let binary = candidates.iter().copied().find(|bin| binary_on_path(bin))?;
+    let binary = candidates.iter().find_map(|bin| find_program(bin, None))?;
     let version = Command::new(binary)
         .args(args)
         .output()
@@ -69,7 +41,7 @@ fn probe_toolchain(candidates: &[&str], args: &[&str]) -> Option<Value> {
 
 pub fn runtime_facts() -> Value {
     let mut toolchains = Map::new();
-    for (name, candidates, args) in TOOL_PROBES {
+    for (name, candidates, args) in TOOLCHAINS {
         if let Some(fact) = probe_toolchain(candidates, args) {
             toolchains.insert((*name).into(), fact);
         }

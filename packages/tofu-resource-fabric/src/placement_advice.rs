@@ -20,7 +20,7 @@ pub fn schema() -> Value {
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
             "workspace_id":{"type":"string","description":"The registered workspace ID. Use this or workspace."},
             "path":{"type":"string","description":"The workspace-relative logical path when a binding must be selected."},
-            "execute":{"type":"boolean","description":"Check whether run_command can use the selected paired workspace."},
+            "execute":{"type":"boolean","description":"Check whether run_command can use the selected workspace on Home or a paired Linux node."},
             "services":{"type":"object","additionalProperties":{"type":"string"},"description":"With execute, map environment names to approved tofu://service addresses or public HTTP(S) URLs."},
             "runtimes":{"type":"array","items":{"type":"string"},"description":"Toolchains the execution node must already have, e.g. cargo."},
             "model_resource_id":{"type":"string","description":"Optional registered model service resource."},
@@ -159,6 +159,15 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
         ));
     }
     let location = request.locate_workspace(inventory)?;
+    let runtimes = request.runtimes;
+    let mut joint_runtimes = runtimes.clone();
+    if request.execute {
+        if let Some((located, _)) = location.as_ref().filter(|(located, _)| located.node == inventory.home.node_id) {
+            crate::toolchain_discovery::check_home(&runtimes, std::path::Path::new(&located.absolute), None)
+                .map_err(|detail| FabricError::new(crate::error::codes::NO_CANDIDATE, detail))?;
+            joint_runtimes.clear();
+        }
+    }
     if location.is_none()
         && request.model_resource_id.is_none()
         && request.service_id.is_none()
@@ -189,7 +198,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
             .execute
             .then(|| workspace(OperationKind::Execute))
             .flatten(),
-        required_runtimes: request.runtimes,
+        required_runtimes: joint_runtimes,
         model: request
             .model_resource_id
             .map(|id| placement(OperationKind::Infer, None, None, Some(id))),
@@ -248,7 +257,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
         .map(|cwd| CommandAdvice {
             cwd,
             services,
-            runtimes: requested_placement.required_runtimes,
+            runtimes,
         });
     Ok(Advice {
         summary: output,

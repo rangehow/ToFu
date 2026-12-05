@@ -8,6 +8,8 @@ pub const CONSUMERS: &str = "working_fact_consumers_v1";
 pub const CONVERSATION: &str = "working_facts_conversation_id";
 pub const WORKER_ADMISSION: &str = "working_facts_worker_admission";
 
+pub const ATTEMPT_SCOPE: &str = "_workingFactsScope";
+
 const COMMIT_DIGEST: &str = "_commitDigest";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -52,6 +54,24 @@ pub fn worker_admission(
         return Err("Invalid working-fact Worker admission");
     }
     Ok(Some(admission))
+}
+
+/// Carry the authenticated API tenant independently of the selected
+/// authority's internal tenant partition.
+pub fn capture_attempt_scope(owner: u64, tenant: Option<&str>, conversation: &str) -> Value {
+    json!({"owner":owner,"tenant":tenant,"conversationId":conversation})
+}
+
+pub fn attempt_tenant<'a>(
+    config: &'a Map<String, Value>,
+    owner: u64,
+    conversation: &str,
+) -> Option<Option<&'a str>> {
+    let scope = config.get(ATTEMPT_SCOPE)?.as_object()?;
+    if scope.len() != 3 || !scope.contains_key("tenant") {
+        return None;
+    }
+    document_tenant(scope, owner, conversation).ok()
 }
 
 pub struct ScopedRecord<'a> {
@@ -110,15 +130,7 @@ impl<'a> ScopedRecord<'a> {
             return Ok(None);
         }
         let document = row["value"].as_object().ok_or(RecordError::InvalidRecord)?;
-        let tenant = match document.get("tenant") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(tenant)) => Some(tenant.as_str()),
-            _ => return Err(RecordError::ScopeMismatch),
-        };
-        if document.get("owner").and_then(Value::as_u64) != Some(self.owner)
-            || tenant != self.tenant
-            || document.get("conversationId").and_then(Value::as_str) != Some(self.conversation)
-        {
+        if document_tenant(document, self.owner, self.conversation)? != self.tenant {
             return Err(RecordError::ScopeMismatch);
         }
         let revision = row["version"]
@@ -178,6 +190,23 @@ impl<'a> ScopedRecord<'a> {
     }
 }
 
+fn document_tenant<'a>(
+    document: &'a Map<String, Value>,
+    owner: u64,
+    conversation: &str,
+) -> Result<Option<&'a str>, RecordError> {
+    if document.get("owner").and_then(Value::as_u64) != Some(owner)
+        || document.get("conversationId").and_then(Value::as_str) != Some(conversation)
+    {
+        return Err(RecordError::ScopeMismatch);
+    }
+    match document.get("tenant") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(tenant)) => Ok(Some(tenant.as_str())),
+        _ => Err(RecordError::ScopeMismatch),
+    }
+}
+
 impl PreparedWrite {
     pub fn matches_receipt(&self, receipt: &Value) -> bool {
         receipt["version"] == self.version
@@ -208,6 +237,27 @@ mod tests {
 
     fn encoded(bytes: &[u8]) -> String {
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn attempt_scope_distinguishes_the_api_tenant_from_an_absent_scope() {
+        let mut config = Map::new();
+        assert_eq!(attempt_tenant(&config, 7, "conversation"), None);
+        config.insert(
+            ATTEMPT_SCOPE.into(),
+            capture_attempt_scope(7, None, "conversation"),
+        );
+        assert_eq!(attempt_tenant(&config, 7, "conversation"), Some(None));
+        assert_eq!(attempt_tenant(&config, 8, "conversation"), None);
+        config.insert(
+            ATTEMPT_SCOPE.into(),
+            capture_attempt_scope(7, Some("tenant"), "conversation"),
+        );
+        assert_eq!(
+            attempt_tenant(&config, 7, "conversation"),
+            Some(Some("tenant"))
+        );
+        assert_eq!(attempt_tenant(&config, 7, "foreign"), None);
     }
 
     #[test]

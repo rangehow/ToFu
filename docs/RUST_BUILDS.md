@@ -7,6 +7,9 @@ and Chromium available to verify generated HTTP metadata, browser tests and
 the production Vite graph. The Cargo commands use committed lockfiles and
 offline resolution. On a fresh runner, hydrate each owning manifest with
 `cargo fetch --locked --manifest-path <manifest>` first.
+When a shared path dependency changes its dependencies, refresh the lockfiles
+of its standalone consumers as well. A locked Cargo dependency-tree check
+against each consumer manifest detects stale entries before compilation.
 
 The composed server and resident recovery targets (`make test-server` and
 `make test-engine-recovery`) launch several native processes per test. They set

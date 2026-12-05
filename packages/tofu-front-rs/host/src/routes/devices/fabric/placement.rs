@@ -1,6 +1,7 @@
 //! Read-only placement advice from the same live Home that admits resource use.
 
 use super::{build_inventory, load_config, now_millis, NativeRoutes};
+use super::workspace_file::WorkspaceCommandTarget;
 use serde_json::Value;
 use std::io;
 use tofu_resource_fabric::{
@@ -28,7 +29,7 @@ impl NativeRoutes {
         let now = now_millis() as f64 / 1000.0;
         let mut advice = placement_advice::advise(&inventory, request, now)?;
         if let Some(command) = advice.command {
-            let (target, link, http) = self
+            let target = self
                 .workspace_command_target(
                     owner,
                     &inventory,
@@ -36,20 +37,25 @@ impl NativeRoutes {
                     &command.cwd,
                     &command.services,
                     now,
+                    false,
                 )
                 .await
                 .map_err(command_refusal)?;
-            let mut tcp = command.services.service_ids();
-            tcp.retain(|id| !http.contains(id));
-            if !tcp.is_empty() {
-                self.check_tcp_service_placement(
-                    owner,
-                    &link,
-                    &target.node_id,
-                    &config,
-                    &tcp,
-                )
-                .await?;
+            match target {
+                WorkspaceCommandTarget::Local(path) => {
+                    self.open_home_workspace(&inventory, &path).await.map_err(command_refusal)?;
+                    if !command.services.is_empty() {
+                        let network = tofu_resource_fabric::network::relay_socket::CommandNetworkRequest::from_services(&command.services);
+                        self.admit_home_command_network(owner, &network).await.map_err(command_refusal)?;
+                    }
+                }
+                WorkspaceCommandTarget::Paired { path, link, http } => {
+                    let mut tcp = command.services.service_ids();
+                    tcp.retain(|id| !http.contains(id));
+                    if !tcp.is_empty() {
+                        self.check_tcp_service_placement(owner, &link, &path.node_id, &config, &tcp).await?;
+                    }
+                }
             }
             advice.summary["execution"]["run_command"] = command.arguments();
         }

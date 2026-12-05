@@ -38,6 +38,7 @@ async fn run_fixture_workspace(
         selection: None,
         runtimes: Default::default(),
         command: command.into(),
+        home_only: false,
         timeout_seconds: Some(15.0),
     };
     submit_fixture_workspace(data, request).await
@@ -407,6 +408,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
                 selection: Some(WorkspaceSelector { workspace: "Fixture".into(), path: Some("files/tool check".into()) }),
                 runtimes: [runtime.into()].into(),
                 command: command.into(),
+                home_only: false,
                 timeout_seconds: Some(15.0),
             };
             let refused = submit_fixture_workspace(data.clone(), named_request("fixture-toolchain-not-installed", "touch should-not-run")).await;
@@ -435,6 +437,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
                 uri: cwd.into(),
                 selection: None,
                 runtimes: Default::default(),
+                home_only: false,
                 command: r#"sh -c 'printf "%s" $$ > entering.pid; mv entering.pid entering; while test ! -e release; do sleep 0.03; done; touch escaped' & wait"#.into(),
                 timeout_seconds: Some(15.0),
             }).unwrap();

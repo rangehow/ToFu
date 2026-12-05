@@ -3239,6 +3239,16 @@ impl CommandControlClient {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn command_control_method_inventories_match_the_contract() {
+        let contract: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../../contracts/command_control_v1.json"
+        ))
+        .unwrap();
+        assert_eq!(contract["methods"], serde_json::json!(super::METHODS));
+        assert_eq!(contract["ownerMethods"], serde_json::json!(super::OWNER_METHODS));
+    }
+
     use super::*;
     use std::sync::mpsc;
 

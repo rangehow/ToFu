@@ -33,7 +33,7 @@ use super::fs_ops::resolve_confined_path;
 /// so noisy commands cannot deadlock or OOM the execution host.
 pub(super) const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 /// Grace window between `SIGTERM` and `SIGKILL` when reaping a process group.
-const REAP_GRACE_MS: u64 = 200;
+pub(super) const REAP_GRACE_MS: u64 = 200;
 
 /// Exact sensitive variable names withheld from child processes
 /// (`lib/tools/process_environment.py::_SENSITIVE_ENV_EXACT`).
@@ -148,8 +148,10 @@ impl CommandOutcome {
         if !out.ends_with('\n') {
             out.push('\n');
         }
-        let code_display = self.exit_code.unwrap_or(-1);
-        out.push_str(&format!("[exit code: {code_display}]"));
+        match self.exit_code {
+            None if self.cancelled => out.push_str("[exit status unavailable]"),
+            code => out.push_str(&format!("[exit code: {}]", code.unwrap_or(-1))),
+        }
         if self.timed_out || self.cancelled || self.signal.is_some() || self.error_kind.is_some() {
             let meta = json!({
                 "timed_out": self.timed_out,

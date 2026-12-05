@@ -88,6 +88,14 @@ For an empty ordinary conversation, the HTTP route returns `nothing_to_compact`
 from the owned message count, including the flattened count on older storage
 documents. This decision is available to the front-only deployment.
 
+When an owned resident Attempt receives a context budget through trusted
+dispatch, an accepted automatic window summary can become its durable working
+view. The first complete plain-text reply publishes that view with the terminal
+Turn. A restarted resident uses the saved prefix and the uncovered Turns only
+when the storage authority verifies the main-lane history proof and the
+continuation belongs to the same model. The canonical transcript remains
+available for reads. A public Turn cannot set its own context capacity.
+
 ### Coordinator context lifecycle
 
 **Problem:** coordinator (Router) conversations live for months, but manual

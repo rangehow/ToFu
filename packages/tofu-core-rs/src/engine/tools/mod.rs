@@ -101,12 +101,14 @@ pub struct ProductionToolPort {
     pub conversation_id: String,
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
+    pub(super) native_swarm: Option<super::serve::swarm_native::LaunchPort>,
     guidance_turn_id: Option<String>,
     device_wait: Option<device_wait::Binding>,
     timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     command_background_root: Option<PathBuf>,
+    command_stop_allowed: bool,
     #[cfg(target_os = "linux")]
     command_background_wake: Option<(String, Arc<std::sync::atomic::AtomicBool>)>,
     pub file_mutex: Arc<FileEditMutex>,
@@ -151,12 +153,14 @@ impl ProductionToolPort {
             conversation_id: String::new(),
             registry,
             human_gates: None,
+            native_swarm: None,
             guidance_turn_id: None,
             device_wait: None,
             timer_creation: None,
             client_tools: HashMap::new(),
             command_stdin: false,
             command_background_root: None,
+            command_stop_allowed: false,
             #[cfg(target_os = "linux")]
             command_background_wake: None,
             file_mutex: Arc::clone(FileEditMutex::global()),
@@ -767,6 +771,7 @@ impl ProductionToolPort {
                         background,
                     )
                 }
+                "kill" | "kill_background_command" => command_background::kill(self, &args, cancel),
                 "git_status" => self.run_git_readonly(call, "status --short --branch", cancel),
                 "git_diff" => {
                     let staged = args.get("staged").and_then(Value::as_bool).unwrap_or(false);
@@ -876,9 +881,12 @@ impl ProductionToolPort {
                     };
                     self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, &args, cancel))
                 }
-                "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
-                    storage_tools::tool_spawn_agents(ctx, &args, cancel)
-                }),
+                "spawn_agents" | "spawn_subagent" => match &self.native_swarm {
+                    Some(launch) => launch.spawn(call, &args, cancel),
+                    None => ToolRun::RefusedBeforeEntry {
+                        reason: "Native Swarm requires an admitted zero-price local model for this Turn".into(),
+                    },
+                },
                 "get_agent_result" | "list_agents" | "subagent_status" => self
                     .run_storage_tool(call, |ctx| {
                         storage_tools::tool_get_agent_result(ctx, &args, cancel)

@@ -59,6 +59,7 @@ impl ProductionToolPort {
     ) -> Self {
         self.command_background_root =
             Self::permits_owner_conversation_tools(context).then(|| data_root.to_path_buf());
+        self.command_stop_allowed = super::command_background::permits_stop(context);
         #[cfg(target_os = "linux")]
         if self.command_background_root.is_some()
             && context.get("_projectDispatchAdmission").is_none_or(Value::is_null)

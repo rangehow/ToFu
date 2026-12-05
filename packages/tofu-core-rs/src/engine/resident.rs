@@ -376,6 +376,8 @@ pub struct BackgroundCommandHandle {
     reaped: Arc<AtomicBool>,
     exit_code: Arc<Mutex<Option<i32>>>,
     reaper: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(target_os = "linux")]
+    supervisor_identity: Option<Value>,
 }
 
 // BackgroundCommandCompletion.command.maxLength in conversation_sync_v3.yaml.
@@ -443,6 +445,9 @@ impl BackgroundCommandHandle {
         let run_flag = Arc::clone(&running);
         let reaped_flag = Arc::clone(&reaped);
         let code_slot = Arc::clone(&exit_code);
+        #[cfg(target_os = "linux")]
+        let supervisor_identity = completion.as_ref()
+            .map(super::tools::command_background::Completion::supervisor_identity);
         let reaper = thread::spawn(move || {
             let (status, timed_out) = match completion.as_ref() {
                 Some(completion) => completion.wait_for_exit(&mut child),
@@ -474,6 +479,8 @@ impl BackgroundCommandHandle {
             reaped,
             exit_code,
             reaper: Mutex::new(Some(reaper)),
+            #[cfg(target_os = "linux")]
+            supervisor_identity,
         })
     }
 
@@ -891,7 +898,7 @@ impl ActiveTurnRegistry {
     #[cfg(target_os = "linux")]
     pub(super) fn observe_recovered_background_command(
         &self, owner: u64, conversation: &str, command_id: &str, command: &str,
-        pid: u32, started_at_ms: u64,
+        pid: u32, started_at_ms: u64, supervisor_identity: &Value,
     ) -> Option<RecoveredBackgroundObservation> {
         let mut commands = self.background_commands.lock().unwrap_or_else(|e| e.into_inner());
         commands.retain(|_, existing| !existing.reaped.load(Ordering::SeqCst));
@@ -911,9 +918,20 @@ impl ActiveTurnRegistry {
             reaped: Arc::new(AtomicBool::new(false)),
             exit_code: Arc::new(Mutex::new(None)),
             reaper: Mutex::new(None),
+            supervisor_identity: Some(supervisor_identity.clone()),
         });
         entry.insert(Arc::clone(&handle));
         Some(RecoveredBackgroundObservation(handle))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn owned_background_supervisor(
+        &self, owner: u64, conversation: &str, command_id: &str,
+    ) -> Option<Value> {
+        self.background_commands.lock().unwrap_or_else(|e| e.into_inner()).get(command_id)
+            .filter(|handle| handle.owner_user_id == owner && handle.conversation_id == conversation
+                && handle.is_running())
+            .and_then(|handle| handle.supervisor_identity.clone())
     }
 
     pub(super) fn register_direct_background_command(
@@ -1274,6 +1292,16 @@ impl SwarmSessionRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&(owner_user_id, swarm_id.to_owned()))
             .is_some()
+    }
+
+    pub(crate) fn unregister_run(&self, owner_user_id: u64, swarm_id: &str, run: &str) -> bool {
+        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (owner_user_id, swarm_id.to_owned());
+        if sessions.get(&key).is_some_and(|session| session.swarm_run_id == run) {
+            sessions.remove(&key);
+            return true;
+        }
+        false
     }
 
     fn find_owned_mut<'a>(

@@ -175,6 +175,28 @@ impl DirectModelPriceWitness {
         owner: u64,
         protocol: Option<&str>,
     ) -> Option<DirectModelPriceTerms> {
+        let (rates, context) = self.bound_rates(authority, owner, protocol)?;
+        Some(DirectModelPriceTerms {
+            rates,
+            context_tokens: context,
+            held_micro: hold_micro(rates, context, self.output_tokens, self.margin)?,
+        })
+    }
+
+    /// Verify an explicitly zero-price route without entering the paid hold path.
+    pub fn verifies_zero_price(&self, authority: &Value, owner: u64, protocol: &str) -> bool {
+        self.margin == 0.0
+            && self
+                .bound_rates(authority, owner, Some(protocol))
+                .is_some_and(|(rates, _)| rates == [0.0; 4])
+    }
+
+    fn bound_rates(
+        &self,
+        authority: &Value,
+        owner: u64,
+        protocol: Option<&str>,
+    ) -> Option<([f64; 4], u64)> {
         if !self.valid()
             || authority["owner_user_id"] != owner
             || authority["revision"] != self.revision
@@ -223,12 +245,7 @@ impl DirectModelPriceWitness {
         if self.output_tokens > limit {
             return None;
         }
-        let rates = usd_rates(&offer["actual_pricing"])?;
-        Some(DirectModelPriceTerms {
-            rates,
-            context_tokens: context,
-            held_micro: hold_micro(rates, context, self.output_tokens, self.margin)?,
-        })
+        Some((usd_rates(&offer["actual_pricing"])?, context))
     }
 }
 

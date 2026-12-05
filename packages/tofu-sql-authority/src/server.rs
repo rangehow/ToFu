@@ -467,6 +467,7 @@ impl Server {
                         health["ownerScopedOrchestrationRoleExecution"] = json!(1);
                         health[tofu_contracts::headless_completion_sqlite::CAPABILITY] = json!(1);
                         health[tofu_contracts::headless_completion_sqlite::EVENTS_CAPABILITY] = json!(1);
+                        health[tofu_contracts::headless_completion_sqlite::STREAM_CAPABILITY] = json!(1);
                         health["ownerScopedOrchestrationRoleChain"] = json!(1);
                         health["ownerScopedOrchestrationFirstEdgeBranch"] = json!(1);
                         health["ownerScopedOrchestrationChecklistRole"] = json!(1);

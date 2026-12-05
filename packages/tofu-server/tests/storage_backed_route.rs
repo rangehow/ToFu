@@ -88,6 +88,8 @@ mod scheduler_creator_view;
 mod research_workspace_history;
 #[path = "support/research_workspace_save.rs"]
 mod research_workspace_save;
+#[path = "support/research_manuscript_scaffold.rs"]
+mod research_manuscript_scaffold;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

@@ -234,15 +234,22 @@ impl ControlEndpoint {
     /// Extract the authenticated control endpoint from a `tofu.execution-service/v1`
     /// state file (`--state-file`), matching `lib/tasks_pkg/command_control_runtime.py`.
     pub fn from_service_state_file(path: &Path) -> Result<Self, String> {
-        Self::read_service_state(path, false)
+        Self::read_service_state(path, false)?
+            .ok_or_else(|| "execution incarnation is no longer current".into())
     }
 
     /// Select the manager's current incarnation before sending owner input.
     pub fn from_current_service_state(path: &Path) -> Result<Self, String> {
+        Self::probe_current_service_state(path)?
+            .ok_or_else(|| "execution incarnation is no longer current".into())
+    }
+
+    /// Return an absent endpoint only when the published incarnation is proven gone.
+    pub fn probe_current_service_state(path: &Path) -> Result<Option<Self>, String> {
         Self::read_service_state(path, true)
     }
 
-    fn read_service_state(path: &Path, verify_incarnation: bool) -> Result<Self, String> {
+    fn read_service_state(path: &Path, verify_incarnation: bool) -> Result<Option<Self>, String> {
         let raw = std::fs::read_to_string(path)
             .map_err(|err| format!("failed reading state file {}: {err}", path.display()))?;
         let parsed: Value = serde_json::from_str(&raw)
@@ -261,15 +268,6 @@ impl ControlEndpoint {
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "state file missing non-empty serviceId".to_owned())?;
-        if cfg!(target_os = "linux") && verify_incarnation {
-            let pid = obj.get("pid").and_then(Value::as_u64)
-                .and_then(|pid| u32::try_from(pid).ok())
-                .filter(|pid| *pid > 0);
-            let expected = obj.get("processStartTime").and_then(Value::as_u64);
-            if expected.is_none() || pid.and_then(super::serve::read_proc_start_ticks) != expected {
-                return Err("execution incarnation is no longer current".into());
-            }
-        }
         let cc = obj
             .get("commandControl")
             .ok_or_else(|| "state file missing commandControl".to_owned())?;
@@ -277,7 +275,29 @@ impl ControlEndpoint {
         if endpoint.service_id != service_id {
             return Err("commandControl.serviceId does not match state file serviceId".into());
         }
-        Ok(endpoint)
+        #[cfg(target_os = "linux")]
+        if verify_incarnation {
+            let pid = obj.get("pid").and_then(Value::as_u64)
+                .and_then(|pid| u32::try_from(pid).ok())
+                .filter(|&pid| pid > 0)
+                .ok_or_else(|| "state file requires a positive execution PID".to_owned())?;
+            let expected = obj.get("processStartTime").and_then(Value::as_u64)
+                .filter(|ticks| *ticks > 0)
+                .ok_or_else(|| "state file requires an execution start time".to_owned())?;
+            let stat = match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                Ok(stat) => stat,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(format!("execution process identity unavailable: {error}")),
+            };
+            let actual = super::serve::proc_start_ticks(&stat)
+                .ok_or_else(|| "execution process identity is malformed".to_owned())?;
+            if actual != expected {
+                return Ok(None);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = verify_incarnation;
+        Ok(Some(endpoint))
     }
 }
 
@@ -3702,6 +3722,25 @@ mod tests {
         )
         .unwrap();
         assert!(ControlEndpoint::from_service_state_file(&state_path).is_err());
+        #[cfg(target_os = "linux")]
+        {
+            let pid = std::process::id();
+            let started = super::super::serve::read_proc_start_ticks(pid).unwrap();
+            let mut current = json!({
+                "format":"tofu.execution-service/v1","serviceId":ep.service_id,
+                "state":"ready","commandControl":ep.to_json(),"pid":pid,
+                "processStartTime":started,
+            });
+            std::fs::write(&state_path, current.to_string()).unwrap();
+            assert_eq!(ControlEndpoint::probe_current_service_state(&state_path).unwrap(), Some(ep));
+            current["processStartTime"] = json!(started + 1);
+            std::fs::write(&state_path, current.to_string()).unwrap();
+            assert!(ControlEndpoint::probe_current_service_state(&state_path).unwrap().is_none());
+            assert!(ControlEndpoint::from_current_service_state(&state_path).is_err());
+            current["commandControl"]["serviceId"] = json!("wrong-service");
+            std::fs::write(&state_path, current.to_string()).unwrap();
+            assert!(ControlEndpoint::probe_current_service_state(&state_path).is_err());
+        }
         let _ = std::fs::remove_dir_all(&state_dir);
 
         server.close();

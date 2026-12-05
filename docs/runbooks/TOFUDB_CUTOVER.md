@@ -83,10 +83,15 @@ tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
 The resulting `record` is the exact `migration.record.restore` payload. It
 preserves the JSON string, version and timestamp under the same offline source
 lease and fingerprint. Namespaces that require dedicated adapters are refused.
+In particular, `model.continuation.v1` uses the dedicated continuation replay
+operations and its owner-bound record key. The native
+`migration.import.doc.continuation_restore_payload` transform supplies the
+canonical projection expected by that adapter.
 Use the explicit, verified target tenant and owner mapping, then compare the
 whole record with `migration.record.get`. This point check covers one key.
-Namespace catalog, owner mapping, and complete domain verification remain
-separate steps.
+The generic SQLite record table has no owner column. Owner-attributed
+enumeration requires a separately verified source ownership mapping.
+Namespace catalog and complete domain verification remain separate steps.
 
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.

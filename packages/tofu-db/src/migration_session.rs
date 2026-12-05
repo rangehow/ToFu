@@ -71,6 +71,7 @@ struct RecordScan {
 fn generic_namespace(namespace: &str) -> io::Result<()> {
     if namespace.is_empty()
         || namespace.chars().count() > 128
+        || namespace == crate::model_continuation::CONTINUATION_NAMESPACE
         || MIGRATION_SESSION_EXCLUDED_NAMESPACES.contains(&namespace)
         || MIGRATION_SESSION_EXCLUDED_PREFIXES
             .iter()
@@ -971,7 +972,7 @@ mod tests {
     #[test]
     fn offline_uuid_deadline_allowlist_and_domain_boundaries_precede_writes() {
         let (_, mut db) = prepared();
-        for variant in 0..4 {
+        for variant in 0..5 {
             let mut req = request(
                 &db,
                 "migration.record.restore",
@@ -982,7 +983,11 @@ mod tests {
                 0 => req.target_authority_uuid = Uuid::new_v4().to_string(),
                 1 => req.deadline_unix_ms = 1,
                 2 => req.operation = "record.put".into(),
-                _ => req.payload["namespace"] = json!("task_results"),
+                3 => req.payload["namespace"] = json!("task_results"),
+                _ => {
+                    req.payload["namespace"] =
+                        json!(crate::model_continuation::CONTINUATION_NAMESPACE)
+                }
             }
             assert!(process(
                 &mut db,

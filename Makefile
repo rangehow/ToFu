@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -149,6 +149,9 @@ contracts: ## Generate Rust HTTP types and the endpoint index
 
 contracts-check: ## Check generated HTTP contract artifacts
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- contracts --check
+
+retired-tests-check: ## Verify the deleted-Python-test coverage ledger against Git history
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- retired-tests --git
 
 lint: fmt ## Formatting gate
 

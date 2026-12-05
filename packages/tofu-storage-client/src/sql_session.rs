@@ -599,6 +599,34 @@ fn owned_swarm_run_result(owner: u64, payload: &Map<String, Value>) -> bool {
     })
 }
 
+fn paper_build_task_kind(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    if payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+    {
+        return None;
+    }
+    let prefix = format!("{owner}:");
+    let task_id = payload.get("key")?.as_str()?.strip_prefix(&prefix)?;
+    if task_id.is_empty() {
+        return None;
+    }
+    match operation {
+        "record.get" => Some("query"),
+        "record.put" => {
+            let value = payload.get("value")?;
+            (value["task_id"].as_str() == Some(task_id)
+                && value["owner_user_id"].as_u64() == Some(owner)
+                && payload.get("expected_version").and_then(Value::as_u64).is_some())
+                .then_some("command")
+        }
+        _ => None,
+    }
+}
+
 fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     let text = |field| payload.get(field).and_then(Value::as_str);
     let Some(suffix) = text("key").and_then(|key| key.strip_prefix(&format!("{owner}:"))) else {
@@ -1309,6 +1337,16 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
         }
+        let paper_build_task = if matches!(operation, "record.get" | "record.put" | "record.list" | "record.delete")
+            && payload.get("namespace").and_then(Value::as_str) == Some(crate::contract::PAPER_BUILD_TASK_NAMESPACE)
+        {
+            let Some(kind) = paper_build_task_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Paper build task escaped the configured owner or record operation"));
+            };
+            Some(kind)
+        } else {
+            None
+        };
         let resource_storage = crate::contract::resource_fabric_records();
         let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put" | "record.delete")
             && ["config", "native_manifest", "ssh_observation", "workspace_write"].iter()
@@ -1692,6 +1730,8 @@ impl SessionTransport for SqlSession {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
+        } else if paper_build_task.is_some() {
+            paper_build_task
         } else if resource_kind.is_some() {
             resource_kind
         } else if desktop_policy || desktop_replacement || desktop_defaults {
@@ -1853,7 +1893,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !report_read_update && !report_link_create)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1899,6 +1939,7 @@ impl SessionTransport for SqlSession {
                 && mailbox_transport.is_none()
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
+                && paper_build_task.is_none()
                 && !myday_record
                 && desktop_read != Some(true)
                 && !desktop_record

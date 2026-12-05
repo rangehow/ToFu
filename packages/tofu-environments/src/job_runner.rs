@@ -31,7 +31,7 @@ pub struct OutputReceipt {
     pub sha256: String,
 }
 
-const DIRECTORY_FLAGS: OFlags = OFlags::DIRECTORY
+pub(crate) const DIRECTORY_FLAGS: OFlags = OFlags::DIRECTORY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 // The batch runner observes the exact wall deadline at the retained 100 ms watchdog interval.
@@ -131,7 +131,9 @@ pub fn run_job(
     })
 }
 
-fn validate_outputs(names: &[Value]) -> Result<Vec<(&str, Vec<&std::ffi::OsStr>)>, String> {
+pub(crate) fn validate_outputs(
+    names: &[Value],
+) -> Result<Vec<(&str, Vec<&std::ffi::OsStr>)>, String> {
     let mut seen = HashSet::new();
     names
         .iter()

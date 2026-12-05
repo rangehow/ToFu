@@ -25,7 +25,17 @@ plan and admission seals. `MemoryRepository` covers transient embeddings.
 
 The Linux `tofu-job-runner` executes job-runner v1 and v2 contracts. Run
 `make test-environment-runner` for the native SDK, both storage authorities and
-process supervision receipts. The following historical deployment and compute
+process supervision receipts. An owned `jobs::JobProviders` resolver supplies
+`JobService` with provider admission, submission, status, reconciliation,
+cancellation and output streams. Submission and cancellation use exact
+approval and a CAS claim. A renewed admission check immediately precedes
+submission. Read-only reconciliation preserves pending cancellation intent
+and only explicit cancellation progress can obtain a provider write claim.
+Linux collection requires a proven zero exit and seals all declared files
+under the approved aggregate byte limit before publishing the complete
+directory into the actor's project.
+
+The following historical deployment and compute
 sections preserve the behavior contract for adapters still in the migration
 ledger. The Python and pip commands are retired.
 

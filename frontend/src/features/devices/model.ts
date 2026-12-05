@@ -581,7 +581,9 @@ export type DiscoveredResourceReview =
 export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
 
 export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
-  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }> | ServiceAccessReviewRequest;
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }>
+  | ServiceAccessReviewRequest
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page'; paired_nodes: true };
 
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';
@@ -600,7 +602,7 @@ interface CommandAccessPreviewItem {
     node_name?: string;
     intent: Extract<SingleResourceChangeIntent, {
       operation: 'enable_workspace_execution' | 'share_public_page' | 'share_http_service'
-        | 'share_tcp_service' | 'extend_named_service_access';
+        | 'share_tcp_service' | 'extend_named_service_access' | 'set_public_web_audience';
     }>;
   };
   workspace_execution_review?: WorkspaceExecutionReview;

@@ -148,6 +148,17 @@ pub(super) async fn stage(
         ChangeIntent::SharePublicPage { .. } | ChangeIntent::SharePublicSite { .. } => {
             public_page::approve_web_share(routes, owner, tenant, config, intent).await
         }
+        ChangeIntent::SetPublicWebAudience { endpoint, scope, paired_nodes } => {
+            if !cfg!(target_os = "linux") || !tenant.is_empty() {
+                return Ok(Err("Shared page reading requires a personal Home on Linux.".into()));
+            }
+            let home = tofu_resource_fabric::NodeId::parse("home").expect("stable Home identity");
+            Ok(tofu_resource_fabric::changes::parse_public_web_share(endpoint, *scope).and_then(|share| {
+                tofu_resource_fabric::changes::set_public_web_audience(
+                    config, &share, &home, *paired_nodes, now_millis() as f64 / 1000.0,
+                )
+            }))
+        }
         ChangeIntent::EnableWorkspaceExecution { .. } => {
             let Some(review) = workspace_review else {
                 return Ok(Err("The workspace execution review is missing.".into()));

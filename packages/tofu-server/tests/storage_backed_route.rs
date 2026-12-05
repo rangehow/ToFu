@@ -102,6 +102,8 @@ mod paper_shelf_pdfs;
 mod native_resource_manifest;
 #[path = "support/desktop_registry_reads.rs"]
 mod desktop_registry_reads;
+#[path = "support/browser_extension_download.rs"]
+mod browser_extension_download;
 #[path = "support/timer_sqlite.rs"]
 mod timer_sqlite;
 #[path = "support/billing_reads.rs"]

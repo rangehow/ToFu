@@ -1,16 +1,31 @@
 # Tofu — Install Guide
 
-The source installer builds the locked Rust application on the current machine.
-It uses the existing Tofu manager for storage, worker and server lifecycle.
-Install Git, make, a C compiler, Rust, a stable Node 22.12+/24+/26+ release
-and npm before starting. The installer rejects prerelease Node versions in its
-prerequisite check before checking out or building the source.
-The frontend build uses a local Chromium or the supported Playwright cache.
+The installer prefers a SHA-256-verified prebuilt runtime bundle for this
+platform and falls back to building the locked Rust application from source.
+Both paths hand storage, frontend validation and lifecycle management to the
+Rust CLI and manager.
+
+- **Prebuilt install:** needs only `curl` (or `wget`), `tar` and a SHA-256 tool.
+- **Source build:** additionally needs Git, make, a C compiler, Rust, a stable
+  Node 22.12+/24+/26+ release and npm. The installer rejects prerelease Node
+  versions before checking out or building the source.
+- Browser-side rendering needs a local Chromium or the supported Playwright
+  cache; `TOFU_CHROMIUM` points at one outside PATH.
+
+New machine (Linux / macOS):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash
+```
+
+From a checkout:
 
 ```bash
 bash install.sh --no-update
 bash install.sh --no-update --no-launch
 bash install.sh --no-update --result-json "$TMPDIR/tofu-install-result.json"
+bash install.sh --dir "$HOME/tofu" --version v0.19.4   # pinned release
+bash install.sh --dir "$HOME/tofu" --source-only       # force a source build
 ```
 
 The installer uses the current Tofu checkout, the script’s checkout, or
@@ -27,9 +42,11 @@ while the application is running. `--api-key-file` reads a single provider key
 into the private `.env` file. You can add a key later from **Settings → Providers**.
 Set `TOFU_CHROMIUM` to a local executable when Chromium is outside PATH.
 
-`make build-native` builds the CLI, manager, server, worker, storage authorities,
-MCP host and frontend build tool. `tofu install source` validates the frontend
-with the lifecycle preflight and prepares the selected storage layout. A fresh
+In the source path, `make build-native` builds the CLI, manager, server,
+worker, storage authorities, MCP host and frontend build tool. A prebuilt
+bundle carries the same binaries plus the validated Vite graph, so the same
+`tofu install source` step revalidates the frontend and prepares storage
+without a compiler, Node or npm. A fresh
 TofuDB authority is initialized through its own binary. On Linux, the manager
 starts the native SQL Sidecar for selected local SQLite deployments and opens
 the existing database at the configured data root. Deployments supplied with
@@ -38,10 +55,16 @@ reuses `tofu ctl start` and the runtime healthcheck to verify launch.
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 
-`--no-launch` prepares the source, frontend and storage without starting a
-manager or application. A completion receipt reports `installed`, `ready` or
-`failed` for an explicitly provided new path. Its `url` is present only for a
-verified service. The build and runtime log lives under `logs/install-native.*`.
+`--prebuilt-only` fails instead of building when no bundle exists for this
+platform; `--source-only` skips the download. Without `--version`, the latest
+published release is used; a pin selects that tag.
+
+`--no-launch` prepares the source or bundle, frontend and storage without
+starting a manager or application. A completion receipt reports `installed`,
+`ready` or `failed` for an explicitly provided new path, plus `source`
+(`prebuilt` or `source`) and `launched`. Its `url` is present only for a
+verified service. The build and runtime log lives under
+`logs/install-native.*`.
 
 The source installer can run from a terminal, from a shell pipe or unattended.
 See [AGENT_INSTALL.md](AGENT_INSTALL.md) for detached execution and reporting.

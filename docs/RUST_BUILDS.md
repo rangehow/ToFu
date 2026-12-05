@@ -59,6 +59,8 @@ that return a 5xx response. A panic in the fixture record store invalidates
 the response counts. FrontHost mounts the two conversation streams
 outside this fixture. End-to-end coverage comes from authorized HTTP cases
 that exercise the real resident and selected storage authority.
+Checkpoint HTTP fixtures wait for the resident's `execution.ready` event
+and matching process state before timing guidance or continuation.
 
 ## Legacy compatibility and local source-bound post-build oracles
 

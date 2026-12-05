@@ -2,8 +2,9 @@
 
 The payload and bounds are defined in
 [`working_facts_v1.schema.json`](../../contracts/working_facts_v1.schema.json).
-The domain owner is `lib/memory/working_facts/`. Routes, tools and automatic
-context are adapters to that owner, not independent stores or execution loops.
+The Rust domain owner is [tofu-memory](../../packages/tofu-memory/src/working_facts.rs).
+The HTTP route and resident tools use its proposal and graph rules and the
+shared record contract in [tofu-contracts](../../packages/tofu-contracts/src/working_facts_records.rs).
 
 ## Problem, decision and alternatives
 
@@ -162,6 +163,15 @@ them unavailable. Corrections keep the source seals still referenced by other
 facts in the same document.
 
 ## Physical file sources
+
+Ordinary browser Turn admission captures the authenticated API owner, tenant
+and conversation for the resident. The file and fact tools use that scope and
+the task's allocated workspace. The selected authority reads the current
+main-lane Attempt and its live Worker claim inside the same transaction as the
+scoped fact CAS. The native TofuDB transaction reads the tenant-global lease
+through its identity-claim scope and verifies the lease's owner. A settled or
+superseded Attempt cannot publish a proposal. An earlier out-of-transaction
+check would leave a race between proposal verification and storage commit.
 
 Problem: an immutable artifact can remain valid after its originating file has
 changed. Decision: opt-in `read_files(bind_sources=true)` issues `{kind: file,
@@ -387,7 +397,15 @@ checked by `scripts/gen_working_facts_contract.py --check`.
 
 ## Verification
 
-Run `tests/memory/test_working_facts*.py` for SQLite/native reload, lost ACK,
+The native resident case
+`working_facts::resident_file_quotes_round_trip_on_both_authorities` in
+`engine_resident_serve` starts the public Turn route and real execution process
+on both TofuDB and SQLite. It checks exact UTF-8 quoting, refusal of a fabricated
+quote, live file freshness and rejection of a write after the Attempt settles.
+The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
+decision CAS, lost acknowledgements and continued Turn requirements.
+
+Historical Python test inventory included `tests/memory/test_working_facts*.py` for SQLite/native reload, lost ACK,
 source ownership, exact quoting, targeted/transitive invalidation, owner
 protection, actual v4 requests, context budgets/cancellation, native prompt
 admission and common gateway settlement. Neighboring gates cover tool inventory,

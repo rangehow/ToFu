@@ -2778,12 +2778,18 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     let resource_tools_allowed = !restricted_project && conversation_input_allowed && !conversation_id.is_empty();
     #[cfg(unix)]
-    let working_fact_tools_allowed = !restricted_project
-        && !attended_checkpoint
-        && !conversation_id.is_empty()
-        && ProductionToolPort::permits_working_facts(&attempt_config);
+    let working_fact_scope = tofu_contracts::working_facts_records::attempt_tenant(
+        &attempt_config, ctx.owner_user_id, conversation_id,
+    )
+    .filter(|_| {
+        !restricted_project
+            && !attended_checkpoint
+            && !conversation_id.is_empty()
+            && ProductionToolPort::permits_working_facts(&attempt_config)
+    })
+    .map(|tenant| tenant.map(str::to_owned));
     #[cfg(unix)]
-    if working_fact_tools_allowed {
+    if working_fact_scope.is_some() {
         if let Some(specs) = attempt_config.entry("tools").or_insert_with(|| json!([])).as_array_mut() {
             super::tools::working_facts::project_specifications(specs);
         }
@@ -2989,9 +2995,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
     #[cfg(unix)]
-    if working_fact_tools_allowed {
-        let tenant = payload.get("principal").and_then(|principal| principal["tenantId"].as_str())
-            .filter(|id| !id.is_empty()).map(str::to_owned);
+    if let Some(tenant) = working_fact_scope {
         tools = tools.with_working_file_sources(tenant, turn_id, attempt_id, claim.clone());
     }
     if let Some(scratch) = ctx.scratch.clone() {

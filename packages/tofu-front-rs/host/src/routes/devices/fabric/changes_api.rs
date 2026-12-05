@@ -154,6 +154,48 @@ async fn named_service_move(
         .map(|plan| ChangeIntent::MoveNamedService { plan }))
 }
 
+async fn check_named_service_consumer(
+    _routes: &NativeRoutes, _owner: i64, tenant: &str, _consumer: &tofu_resource_fabric::NodeId,
+) -> Result<(), String> {
+    if !cfg!(target_os = "linux") || !tenant.is_empty() {
+        return Err("Extending named command service access requires a personal Linux Home.".into());
+    }
+    #[cfg(target_os = "linux")]
+    if crate::routes::devices::registered_resource_node_link(_routes, _owner, tenant, _consumer.as_str())
+        .await.map_err(|_| "The paired node could not be verified.")?.is_some()
+    {
+        return Ok(());
+    }
+    Err("The recipient must still have an active pairing with this Home.".into())
+}
+
+async fn extend_named_service_access(
+    _routes: &NativeRoutes, _owner: i64, tenant: &str,
+    existing: serde_json::Map<String, Value>,
+    plan: &tofu_resource_fabric::changes::NamedServiceAccess,
+) -> Result<Result<serde_json::Map<String, Value>, String>, RouteStorageError> {
+    if !cfg!(target_os = "linux") || !tenant.is_empty() {
+        return Ok(Err("Extending named command service access requires a personal Linux Home.".into()));
+    }
+    let now = crate::routes::now_millis() as f64 / 1000.0;
+    let candidate = match plan.apply(existing, now) {
+        Ok(candidate) => candidate,
+        Err(message) => return Ok(Err(message)),
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let Some(link) = crate::routes::devices::registered_resource_node_link(
+            _routes, _owner, tenant, plan.request.consumer.as_str(),
+        ).await? else {
+            return Ok(Err("The recipient must still have an active pairing with this Home.".into()));
+        };
+        if !_routes.named_access_extension_ready(_owner, &link, plan, &candidate).await? {
+            return Ok(Err("No currently eligible route to the approved endpoint for this paired node.".into()));
+        }
+    }
+    Ok(Ok(candidate))
+}
+
 pub(in crate::routes::devices) async fn create(
     routes: &NativeRoutes,
     method: &Method,
@@ -206,6 +248,16 @@ pub(in crate::routes::devices) async fn create(
             let now = crate::routes::now_millis() as f64 / 1000.0;
             match request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now) {
                 Ok(intent) => (intent, None, None, Some(request)),
+                Err(message) => return v4_bad_request(method, &message, path, request_id),
+            }
+        }
+        DraftRequest::ExtendNamedServiceAccess(request) => {
+            if let Err(message) = check_named_service_consumer(routes, user, &tenant_id_str(principal), &request.consumer).await {
+                return v4_bad_request(method, &message, path, request_id);
+            }
+            let now = crate::routes::now_millis() as f64 / 1000.0;
+            match request.resolve(&config, now) {
+                Ok(plan) => (ChangeIntent::ExtendNamedServiceAccess { plan }, None, None, None),
                 Err(message) => return v4_bad_request(method, &message, path, request_id),
             }
         }
@@ -534,6 +586,11 @@ pub(in crate::routes::devices) async fn confirm(
                 )).await {
                     Ok(Ok(now)) => plan.apply(existing, now),
                     Ok(Err(message)) => Err(message),
+                    Err(error) => return storage(error),
+                }
+            } else if let ChangeIntent::ExtendNamedServiceAccess { plan } = &record.intent {
+                match extend_named_service_access(routes, owner, &tenant_id_str(Some(principal)), existing, plan).await {
+                    Ok(candidate) => candidate,
                     Err(error) => return storage(error),
                 }
             } else if let Some(candidate) = tcp_candidate {

@@ -25,6 +25,7 @@ use sha2::{Digest, Sha256};
 
 mod draft;
 mod named_service;
+mod named_service_access;
 mod named_service_move;
 mod paired_workspace;
 mod workspace_execution;
@@ -33,6 +34,7 @@ pub use draft::DraftRequest;
 pub use named_service::{
     named_service_offers, named_service_protocols, NamedServiceOfferSelector, NamedServiceRequest,
 };
+pub use named_service_access::{NamedServiceAccess, NamedServiceAccessRequest};
 pub use named_service_move::{NamedServiceMove, NamedServiceMoveRequest};
 pub use paired_workspace::{select_paired_node, PairedWorkspaceRequest, PairedWorkspaceReview};
 pub use workspace_execution::WorkspaceExecutionReview;
@@ -104,6 +106,7 @@ pub enum ChangeIntent {
         health_endpoint: Option<String>,
     },
     MoveNamedService { plan: NamedServiceMove },
+    ExtendNamedServiceAccess { plan: NamedServiceAccess },
     RollbackService {
         change_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -506,7 +509,8 @@ impl ChangeIntent {
             | Self::ShareHttpService { .. }
             | Self::RevokeHttpService { .. }
             | Self::ShareTcpService { .. }
-            | Self::RevokeTcpService { .. } => {
+            | Self::RevokeTcpService { .. }
+            | Self::ExtendNamedServiceAccess { .. } => {
                 Err("Web sharing uses the paired-node export authority.".into())
             }
             Self::RegisterService { name, endpoint } => {
@@ -530,6 +534,9 @@ impl ChangeIntent {
     /// The browser displays the returned intent so approval can cover the exact request.
     pub fn preview(&self) -> Result<Value, String> {
         if let Self::MoveNamedService { plan } = self {
+            return Ok(plan.preview());
+        }
+        if let Self::ExtendNamedServiceAccess { plan } = self {
             return Ok(plan.preview());
         }
         // Only represent the default trust file here. The Home resolves its
@@ -725,7 +732,8 @@ impl ChangeIntent {
             | Self::ShareHttpService { .. }
             | Self::RevokeHttpService { .. }
             | Self::ShareTcpService { .. }
-            | Self::RevokeTcpService { .. } => unreachable!("handled before registration"),
+            | Self::RevokeTcpService { .. }
+            | Self::ExtendNamedServiceAccess { .. } => unreachable!("handled before registration"),
             Self::RegisterService { .. } => json!({
                 "operation": "register_service", "name": registration.value["name"],
                 "endpoint": registration.value["services"][0]["endpoint_ref"],

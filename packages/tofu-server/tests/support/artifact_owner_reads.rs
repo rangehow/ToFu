@@ -355,6 +355,8 @@ fn verify_working_fact_citation(address: SocketAddr) {
     assert_eq!(fact["sources"], citation["sources"]);
     let current = json_response(&get(address, endpoint), 200);
     assert_eq!(&current["data"]["facts"][0], fact);
+    let consumers = json_response(&get(address, &format!("{endpoint}/consumers")), 200);
+    assert_eq!(consumers["data"]["consumers"], json!([]));
 }
 
 fn verify_reads(root: PathBuf, owner: Value, foreign: Value, browser: Option<&Path>) {

@@ -3250,6 +3250,10 @@ async fn handle_router_projects(
                     project_execution_health(routes, owner_id, &binding.conversation_id)
                         .await
                         .unwrap_or_else(|| json!({"state":"unknown"}));
+                match super::projects::coordinator_report_summary(routes, owner_id, &binding).await {
+                    Ok(report) => project["lastReport"] = report,
+                    Err(_) => project["activityError"] = json!("The Coordinator report could not be read"),
+                }
             }
             match follow_up {
                 Ok(state) => project["followUpState"] = state,

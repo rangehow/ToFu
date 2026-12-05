@@ -145,6 +145,7 @@ impl SessionLauncher for CoreSessionLauncher {
         };
         let runtime = RuntimeOptions {
             context_budget: None,
+            scheduled_summary: None,
             artifact_offloader: None,
             enable_tool_input_repair: true,
             tool_schemas: None,

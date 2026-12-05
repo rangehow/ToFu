@@ -3,6 +3,7 @@ import { toolEffectOutcome } from './tool-effect-presentation';
 import type { CommandAccessPrerequisiteRequest, CommandAccessReviewRequest } from '../../features/devices/model';
 
 export type ToolResourceReviewRequest = CommandAccessPrerequisiteRequest | CommandAccessReviewRequest;
+export type { ResourceReviewOrigin } from '../../features/devices/model';
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'

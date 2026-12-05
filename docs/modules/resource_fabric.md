@@ -1193,7 +1193,30 @@ reports that reconciliation is needed.
 One change adds one owner-scoped control record. A pending apply stores
 one versioned configuration copy. Terminal states discard that copy and
 retain the intent, approval identity and final status. Status reads make
-no durable writes. External-service registration starts with unknown
+no durable writes.
+
+**Problem.** Reopening the approval in a tool result could create another
+draft after the owner already reviewed or confirmed the same access.
+
+**Decision.** A conversation review includes `review_origin` with
+`conversation_id`, `turn_id` and `round` as an idempotency key.
+The draft route keys the change record by owner, tenant and exact request
+as well. It reopens the saved preview or receipt across repeated clicks
+and restarts. The key conveys no authority over the resources or the Turn.
+When a configuration revision makes a draft stale, retry sends the same
+request with its outdated ID in `replace_review`. The replacement has
+a new ID and a new preview. The earlier confirmation stays
+bound to the earlier ID. Later opens follow the saved review chain,
+including a replacement that has already applied. Command admission still
+checks the current grants when the task runs.
+
+**Alternatives considered.** A browser-only record would lose the receipt
+on a different client. Updating the old draft in place could redirect a
+late confirmation to a preview the owner had never seen. The regression
+fixture uses one record for concurrent opens and one further record for
+an explicit replacement. No index row or field is added to the record.
+
+External-service registration starts with unknown
 health and no invocation grant. An SSH workspace starts read-only unless
 the owner explicitly approves write access to its registered root.
 

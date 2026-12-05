@@ -120,16 +120,21 @@ async fn plan(
             workspace_id,
             alias,
             target_resource_id,
-        } => WorkspaceMove::plan(
-            inventory,
-            workspace_id,
-            alias.as_deref(),
-            target_resource_id,
-            true,
-            now(),
-        )
-        .map(|placement| (placement, None))
-        .map_err(Failure::Refused),
+        } => {
+            let placement = WorkspaceMove::plan(
+                inventory,
+                workspace_id,
+                alias.as_deref(),
+                target_resource_id,
+                true,
+                now(),
+            )
+            .map_err(Failure::Refused)?;
+            if record.workspace_move_review.as_ref().is_some_and(|review| !review.matches(&placement)) {
+                return Err(Failure::Refused("The registered source or destination changed. Open a new workspace move review.".into()));
+            }
+            Ok((placement, None))
+        }
         ChangeIntent::RollbackWorkspace { change_id } => {
             let Some((original, _)) = read_change(routes, record.owner, change_id).await? else {
                 return Err(Failure::Refused(

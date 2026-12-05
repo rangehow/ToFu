@@ -19,8 +19,9 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Value};
-use tofu_resource_fabric::changes::{
-    change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE,
+use tofu_resource_fabric::{
+    changes::{change_key, ChangeIntent, ChangeRecord, Settlement, NAMESPACE},
+    migration::selection::WorkspaceMoveSelection,
 };
 
 struct ReviewRequest<'a> {
@@ -114,20 +115,44 @@ pub(in crate::routes::devices) async fn create(
         Ok(map) => Value::Object(map),
         Err(detail) => return v4_bad_request(method, &detail, path, request_id),
     };
-    let Ok(intent) = serde_json::from_value::<ChangeIntent>(value) else {
-        return v4_bad_request(method, "Invalid resource change request.", path, request_id);
-    };
-    if let Err(message) = intent.preview() {
-        return v4_bad_request(method, &message, path, request_id);
-    }
-    let base_revision =
-        if matches!(&intent, ChangeIntent::PrepareColab { .. }) || intent.uses_model_routing() {
-            0
-        } else {
-            match load_config(routes, user).await {
-                Ok((_, revision)) => revision,
-                Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    let (intent, base_revision, workspace_move_review) =
+        match WorkspaceMoveSelection::from_change_request(&value) {
+            Ok(Some(selection)) => {
+                let (config, revision) = match load_config(routes, user).await {
+                    Ok(pair) => pair,
+                    Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+                };
+                let inventory = match build_inventory(routes, user, &config).await {
+                    Ok(Ok(inventory)) => inventory,
+                    Ok(Err(detail)) => return v4_bad_request(method, &detail, path, request_id),
+                    Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+                };
+                let now = crate::routes::now_millis() as f64 / 1000.0;
+                match selection.resolve(&inventory, now) {
+                    Ok((intent, review)) => (intent, revision, Some(review)),
+                    Err(error) => return v4_bad_request(method, &error.to_string(), path, request_id),
+                }
             }
+            Ok(None) => {
+                let Ok(intent) = serde_json::from_value::<ChangeIntent>(value) else {
+                    return v4_bad_request(method, "Invalid resource change request.", path, request_id);
+                };
+                if let Err(message) = intent.preview() {
+                    return v4_bad_request(method, &message, path, request_id);
+                }
+                let revision = if matches!(&intent, ChangeIntent::PrepareColab { .. })
+                    || intent.uses_model_routing()
+                {
+                    0
+                } else {
+                    match load_config(routes, user).await {
+                        Ok((_, revision)) => revision,
+                        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+                    }
+                };
+                (intent, revision, None)
+            }
+            Err(message) => return v4_bad_request(method, &message, path, request_id),
         };
     let suffix = match random_hex(16) {
         Ok(suffix) => suffix,
@@ -141,6 +166,7 @@ pub(in crate::routes::devices) async fn create(
         base_revision,
         conversation_id: None,
         intent,
+        workspace_move_review,
         settlement: Settlement::AwaitingConfirmation,
     };
     match write_change(routes, &record, 0).await {

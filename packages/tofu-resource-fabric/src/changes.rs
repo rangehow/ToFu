@@ -5,7 +5,7 @@ use crate::{
     access::{default_connect_timeout_s, SshAccess},
     capability::{WORKSPACE_READ, WORKSPACE_SEARCH, WORKSPACE_WRITE},
     colab::{Runtime, RuntimeRequirement, RuntimeSpec},
-    migration::{TreeVersion, WorkspaceMove},
+    migration::{selection::WorkspaceMoveReview, TreeVersion, WorkspaceMove},
     model_cutover::ModelCutover,
     network::{
         http_service::{self, HttpService},
@@ -158,6 +158,8 @@ pub struct ChangeRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conversation_id: Option<String>,
     pub intent: ChangeIntent,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_move_review: Option<WorkspaceMoveReview>,
     pub settlement: Settlement,
 }
 
@@ -1235,6 +1237,9 @@ impl ChangeRecord {
             "revision": revision, "conversation_id": self.conversation_id,
             "preview": self.intent.preview()?, "can_confirm": can_confirm,
         });
+        if let Some(review) = &self.workspace_move_review {
+            response["workspace_move_review"] = review.view();
+        }
         if let Settlement::Colab { allocation } = &self.settlement {
             response["colab"] = match allocation {
                 ColabAllocation::Offered { spec, .. } | ColabAllocation::Creating { spec, .. } => {

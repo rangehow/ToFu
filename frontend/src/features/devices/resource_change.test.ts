@@ -175,6 +175,11 @@ it('reviews the workspace destination and displays the verified move receipt', a
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: { operation: 'move_workspace', workspace_id: 'project', target_resource_id: 'backup-root' } },
+    workspace_move_review: {
+      workspace_name: 'Sample Project', address: 'tofu://workspace/project/files/',
+      source: { node: 'home', name: 'Tofu Home', path: '/srv/project' },
+      destination: { node: 'backup', name: 'Backup server', path: '/archive/project' },
+    },
   };
   const confirm = vi.fn().mockResolvedValue({
     ...draft, state: 'applied', revision: 5,
@@ -187,11 +192,13 @@ it('reviews the workspace destination and displays the verified move receipt', a
   const client = { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm };
   const close = openResourceChange({ client, refresh } as unknown as DevicesStore, draft.id, vi.fn());
   try {
-    await vi.waitFor(() => expect(document.body.textContent).toContain('backup-root'));
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Backup server · /archive/project'));
+    expect(document.body.textContent).toContain('Tofu Home · /srv/project');
+    expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
     Array.from(document.querySelectorAll('button'))
       .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
-    await vi.waitFor(() => expect(document.body.textContent).toContain('home-root'));
+    await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes')));
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
     expect(confirm).toHaveBeenCalledWith(draft.id);
     expect(refresh).toHaveBeenCalledOnce();

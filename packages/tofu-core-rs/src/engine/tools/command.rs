@@ -36,6 +36,12 @@ pub(super) const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 pub(in crate::engine) const REAP_GRACE_MS: u64 = 200;
 /// Cadence for observing exit while handling interactive command control.
 pub(in crate::engine) const COMMAND_POLL_MS: u64 = 10;
+/// Fixed elapsed-process threshold in docs/modules/task_engine.md.
+const AUTO_BACKGROUND_AFTER: Duration = Duration::from_secs(120);
+
+fn automatic_handoff_due(spawned_at: Option<Instant>, now: Instant) -> bool {
+    spawned_at.is_some_and(|spawned_at| now.saturating_duration_since(spawned_at) >= AUTO_BACKGROUND_AFTER)
+}
 
 /// Exact sensitive variable names withheld from child processes
 /// (`lib/tools/process_environment.py::_SENSITIVE_ENV_EXACT`).
@@ -692,6 +698,7 @@ fn execute_prepared_command_with_background(
         }
     };
 
+    let spawned_at = Instant::now();
     let pid = child.id();
     let stdout_preview = stdout_prompt.clone();
     let stderr_preview = stderr_prompt.clone();
@@ -733,7 +740,13 @@ fn execute_prepared_command_with_background(
         })
     };
 
-    let deadline = spec.timeout.map(|d| Instant::now() + d);
+    let deadline = spec.timeout.map(|duration| spawned_at + duration);
+    #[cfg(target_os = "linux")]
+    let mut auto_handoff_from = spec.registry.as_ref()
+        .filter(|registry| registry.active_handoff_delivery(spec.owner_user_id, &spec.task_id).is_some())
+        .map(|_| spawned_at);
+    #[cfg(not(target_os = "linux"))]
+    let mut auto_handoff_from = None;
     let mut timed_out = false;
     let mut cancelled = false;
     let final_status: Option<std::process::ExitStatus>;
@@ -849,12 +862,17 @@ fn execute_prepared_command_with_background(
 
         if let (Some(registry), Some(handoff)) = (&spec.registry, &handoff) {
             let state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.is_pending_at(Instant::now()) {
+            let now = Instant::now();
+            let automatic = automatic_handoff_due(auto_handoff_from, now);
+            if automatic || state.is_pending_at(now) {
+                if automatic {
+                    auto_handoff_from = None;
+                }
                 // The foreground process and abort hook remain active during staging.
                 drop(state);
                 #[cfg(target_os = "linux")]
                 let prepared = registry.active_handoff_delivery(spec.owner_user_id, &spec.task_id)
-                    .map(|delivery| delivery.prepare_handoff(&spec.command, pid))
+                    .map(|delivery| delivery.prepare_handoff(&spec.command, pid, deadline))
                     .transpose();
                 #[cfg(not(target_os = "linux"))]
                 let prepared: std::io::Result<Option<super::command_background::Completion>> = Ok(None);
@@ -868,14 +886,21 @@ fn execute_prepared_command_with_background(
                         continue;
                     }
                 };
-                if !state.is_pending_at(Instant::now()) || !child.try_wait().is_ok_and(|status| status.is_none()) {
+                let automatic = automatic && completion.is_some();
+                if (!automatic && !state.is_pending_at(Instant::now()))
+                    || !child.try_wait().is_ok_and(|status| status.is_none())
+                {
                     continue;
                 }
                 // Serialize detachment with the Turn's process-group signal hook.
                 #[cfg(unix)]
                 let mut foreground = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
-                let requested_until = state.requested_until.expect("pending handoff deadline");
-                let transfer_deadline = deadline.map_or(requested_until, |limit| limit.min(requested_until));
+                let transfer_deadline = if automatic {
+                    deadline
+                } else {
+                    let requested_until = state.requested_until.expect("pending handoff deadline");
+                    Some(deadline.map_or(requested_until, |limit| limit.min(requested_until)))
+                };
                 if let Some((claimed_at, conversation_id, stop_scope)) = registry.claim_background_command(
                     spec.owner_user_id, &spec.task_id, pid, transfer_deadline,
                 ) {
@@ -1169,6 +1194,15 @@ mod tests {
         let refusal: Value = serde_json::from_str(&reason).unwrap();
         assert_eq!(refusal["error"], "no_saved_conversation");
         assert!(refusal["nextAction"].is_string());
+    }
+
+    #[test]
+    fn automatic_handoff_counts_120_seconds_from_the_actual_spawn() {
+        let spawned_at = Instant::now();
+        assert!(!automatic_handoff_due(Some(spawned_at), spawned_at));
+        assert!(!automatic_handoff_due(None, spawned_at + Duration::from_secs(121)));
+        assert!(!automatic_handoff_due(Some(spawned_at), spawned_at + Duration::from_millis(119_999)));
+        assert!(automatic_handoff_due(Some(spawned_at), spawned_at + Duration::from_secs(120)));
     }
 
     #[test]

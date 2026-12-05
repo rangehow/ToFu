@@ -388,7 +388,7 @@ impl BackgroundStopScope {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub(super) struct HandoffStop {
-    scope: BackgroundStopScope,
+    scope: Option<BackgroundStopScope>,
     requests: mpsc::Sender<mpsc::Sender<bool>>,
 }
 
@@ -412,26 +412,32 @@ fn wait_for_handoff_stop(
     identity: Value,
     requests: mpsc::Receiver<mpsc::Sender<bool>>,
     streams_finished: impl Fn() -> bool,
-) -> io::Result<(std::process::ExitStatus, bool)> {
+    deadline: Option<Instant>,
+) -> io::Result<(std::process::ExitStatus, bool, bool)> {
     use super::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
     use tofu_process_identity::checkpoint_writer::capture_pid;
 
     let pid = child.id();
     let group = pid as libc::pid_t;
     loop {
-        let reply = match requests.recv_timeout(Duration::from_millis(COMMAND_POLL_MS)) {
+        let poll = Duration::from_millis(COMMAND_POLL_MS);
+        let remaining = deadline.map_or(poll, |at| at.saturating_duration_since(Instant::now()).min(poll));
+        let reply = match requests.recv_timeout(remaining) {
             Ok(reply) => Some(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(|status| (status, false)),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(|status| (status, false, false)),
         };
         // Descendants may still own the pipes after the leader exits. Retain
         // the unreaped Child until those streams close or the group is stopped.
         if streams_finished() {
             if let Some(status) = child.try_wait()? {
-                return Ok((status, false));
+                return Ok((status, false, false));
             }
         }
-        let Some(reply) = reply else { continue };
+        let timed_out = deadline.is_some_and(|at| Instant::now() >= at);
+        if reply.is_none() && !timed_out {
+            continue;
+        }
         // SAFETY: verify the held Child still owns this isolated process group.
         let signalled = capture_pid(pid).as_ref() == Some(&identity)
             && unsafe {
@@ -439,14 +445,19 @@ fn wait_for_handoff_stop(
                     && libc::getpgid(group) == group
                     && libc::kill(-group, libc::SIGTERM) == 0
             };
-        let _ = reply.send(signalled);
+        if let Some(reply) = reply {
+            let _ = reply.send(signalled && !timed_out);
+        }
         if signalled {
             drop(requests);
             thread::sleep(Duration::from_millis(REAP_GRACE_MS));
             // SAFETY: the same direct Child remains unreaped and reserves the
             // process group identity, even if the leader exited on TERM.
             unsafe { libc::kill(-group, libc::SIGKILL) };
-            return child.wait().map(|status| (status, true));
+            return child.wait().map(|status| (status, timed_out, !timed_out));
+        }
+        if timed_out {
+            return child.wait().map(|status| (status, false, false));
         }
     }
 }
@@ -543,12 +554,14 @@ impl BackgroundCommandHandle {
         let supervisor_identity = completion.as_ref()
             .and_then(super::tools::command_background::Completion::supervisor_identity);
         #[cfg(target_os = "linux")]
-        let (handoff_stop, handoff_receiver) = handoff_scope
-            .and_then(|scope| {
+        let (handoff_stop, handoff_receiver) = (handoff_scope.is_some()
+            || completion.as_ref().is_some_and(super::tools::command_background::Completion::captures_handoff))
+            .then(|| {
                 let identity = tofu_process_identity::checkpoint_writer::capture_pid(child.id())?;
                 let (requests, receiver) = mpsc::channel();
-                Some((HandoffStop { scope, requests }, (identity, receiver)))
+                Some((HandoffStop { scope: handoff_scope, requests }, (identity, receiver)))
             })
+            .flatten()
             .unzip();
         #[cfg(not(target_os = "linux"))]
         let _ = handoff_scope;
@@ -562,11 +575,11 @@ impl BackgroundCommandHandle {
             };
             #[cfg(target_os = "linux")]
             let (status, timed_out, interrupted) = if let Some((identity, receiver)) = handoff_receiver {
-                match wait_for_handoff_stop(&mut child, identity, receiver, || {
-                    stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                        && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                }) {
-                    Ok((status, interrupted)) => (Some(status), false, interrupted),
+                let deadline = completion.as_ref().and_then(super::tools::command_background::Completion::deadline);
+                let streams_finished = || stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                    && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished);
+                match wait_for_handoff_stop(&mut child, identity, receiver, streams_finished, deadline) {
+                    Ok((status, timed_out, interrupted)) => (Some(status), timed_out, interrupted),
                     Err(_) => (None, false, false),
                 }
             } else {
@@ -1026,13 +1039,13 @@ impl ActiveTurnRegistry {
         owner_user_id: u64,
         task_id: &str,
         pid: u32,
-        deadline: Instant,
+        deadline: Option<Instant>,
     ) -> Option<(Instant, String, Option<BackgroundStopScope>)> {
         let mut active = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         let turn = active.get_mut(task_id).filter(|turn| turn.owner_user_id == owner_user_id)?;
         let index = turn.foreground_commands.iter().position(|slot| slot.pid == pid)?;
         let now = Instant::now();
-        if now >= deadline || turn.cancel.is_cancelled()
+        if deadline.is_some_and(|deadline| now >= deadline) || turn.cancel.is_cancelled()
             || turn.foreground_commands[index].interrupt.is_cancelled()
         {
             return None;
@@ -1092,7 +1105,7 @@ impl ActiveTurnRegistry {
             handle.owner_user_id == owner && handle.conversation_id == conversation && handle.is_running()
         })?;
         if let Some(handoff) = &handle.handoff_stop {
-            return (handoff.scope == scope).then(|| BackgroundStopTarget::Handoff(handoff.clone()));
+            return (handoff.scope == Some(scope)).then(|| BackgroundStopTarget::Handoff(handoff.clone()));
         }
         handle.supervisor_identity.clone().map(BackgroundStopTarget::Recorded)
     }
@@ -3292,6 +3305,37 @@ mod tests {
             })
             .unwrap();
         (cancel, guard)
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn handed_off_child_keeps_its_original_execution_deadline() {
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
+        use std::process::Command;
+        use tofu_process_identity::checkpoint_writer::capture_pid;
+
+        let mut command = Command::new("/bin/sleep");
+        command.arg("60");
+        // SAFETY: only the async-signal-safe setsid syscall runs before exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().unwrap();
+        let identity = capture_pid(child.id()).unwrap();
+        let (_stop_sender, stop_receiver) = mpsc::channel();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let (status, timed_out, interrupted) = wait_for_handoff_stop(
+            &mut child, identity, stop_receiver, || true, Some(deadline),
+        ).unwrap();
+        assert!(Instant::now() >= deadline);
+        assert!(matches!(status.signal(), Some(libc::SIGTERM | libc::SIGKILL)));
+        assert!(timed_out);
+        assert!(!interrupted);
     }
 
     #[test]

@@ -257,20 +257,20 @@ fn verify_cache(root: PathBuf, connection: Value) {
             .join("cache-fixture-scope.json");
         std::fs::write(&file, connection.to_string()).unwrap();
         let client = StorageV2Client::new(read_connection_file(&file).unwrap()).unwrap();
+        let payload = json!({"paper_hash":HASH,"preferred_lang":"en"});
+        let bound = client
+            .query("paper.report.reopen", payload.as_object(), None, None)
+            .unwrap();
+        assert_eq!(bound["report"]["user_id"], 1);
         for claims in [
             json!({"user_id":2}),
             json!({"user_id":1,"tenant_id":"other"}),
-            json!({}),
+            json!({"user_id":null}),
         ] {
-            let mut payload = claims.as_object().unwrap().clone();
-            payload.extend(
-                json!({"paper_hash":HASH,"preferred_lang":"en"})
-                    .as_object()
-                    .unwrap()
-                    .clone(),
-            );
+            let mut payload = payload.as_object().unwrap().clone();
+            payload.extend(claims.as_object().unwrap().clone());
             let refusal = client.query("paper.report.reopen", Some(&payload), None, None);
-            assert_eq!(refusal.unwrap_err().code, "database_forbidden");
+            assert_eq!(refusal.unwrap_err().code, "database_forbidden", "{claims}");
         }
     }
 }

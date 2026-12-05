@@ -137,3 +137,41 @@ impl AdminUserKeyMint {
         serde_json::to_vec(&("tofu.sqlite.admin-user-key-mint/v1", command_id, self))
     }
 }
+
+pub const ADMIN_USER_CREATE: &str = "tenant.user.create";
+pub const ADMIN_USER_CREATE_HEALTH_FIELD: &str = "ownerScopedAdminUserCreate";
+pub const ADMIN_USER_CREATE_PROOF_FIELD: &str = "_nativeAdminUserCreateProof";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminUserCreate {
+    pub actor: AccountPatchActor,
+    pub user_id: String,
+    pub email: String,
+    pub password_hash: String,
+    pub display_name: String,
+    pub role: String,
+    pub created_at: i64,
+}
+
+impl AdminUserCreate {
+    pub fn sqlite_actor_owner(&self) -> Option<u64> {
+        let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = &self.actor else {
+            return None;
+        };
+        (positive_owner(*owner_user_id)
+            && tenant_id.is_empty()
+            && nonempty_text(credential_id, 128)
+            && nonempty_text(&self.user_id, 256)
+            && nonempty_text(&self.email, 320)
+            && self.password_hash.chars().count() <= 512
+            && self.display_name.chars().count() <= 256
+            && USER_ROLES.contains(&self.role.as_str())
+            && self.created_at >= 0)
+            .then_some(*owner_user_id)
+    }
+
+    pub fn sqlite_proof_message(&self, command_id: &str) -> serde_json::Result<Vec<u8>> {
+        serde_json::to_vec(&("tofu.sqlite.admin-user-create/v1", command_id, self))
+    }
+}

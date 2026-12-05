@@ -4814,6 +4814,12 @@ present Turn with mismatched identity still fail visibly. Treating a missing
 Turn as an internal error was rejected because a legitimate history deletion
 would break every subsequent report poll.
 
+The native report acknowledgement compares the owner, binding revision and
+latest Turn before advancing the persisted read ordinal. SQLite also checks
+the proposed update against the current report head in the same transaction.
+The expected report version fences concurrent publication and only the read
+ordinal changes.
+
 Model view. Problem: a report Turn is ingested after the still-running reply
 that published it. Replaying it as one more assistant message after that reply
 makes every later request carry assistant/assistant adjacency, which

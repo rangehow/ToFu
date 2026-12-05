@@ -157,7 +157,7 @@ pub(crate) async fn handle(
     if let Some(user_id) = match_user_id_path(path) {
         return match *method {
             Method::GET | Method::HEAD => {
-                Some(handle_get_user(routes, method, path, &user_id, headers, request_id).await)
+                Some(handle_get_user(routes, method, path, &user_id, headers, principal, request_id).await)
             }
             Method::PATCH => Some(
                 handle_patch_user(routes, method, path, &user_id, headers, body, request_id).await,
@@ -703,11 +703,25 @@ async fn handle_get_user(
     path: &str,
     user_id: &str,
     headers: &HeaderMap,
+    principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
+    use tofu_contracts::account_read::{AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_SCOPE_FIELD};
+    let Some(owner) = require_owner_id(principal) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if principal.is_none_or(|actor| !actor.has_scope("admin")) {
+        return v4_forbidden(method, "Missing required scope: admin", path, request_id);
+    }
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::String(user_id.to_owned()));
-    match routes.query("tenant.user.get", payload).await {
+    if routes.store.bound_sqlite_owner().is_some() {
+        payload.insert(ADMIN_USER_SCOPE_FIELD.into(), json!(AccountReadScope {
+            owner_user_id: owner as u64,
+            access: AccountReadAccess::Admin,
+        }));
+    }
+    match routes.query(ADMIN_USER_GET, payload).await {
         Ok(Value::Null) => v4_not_found(method, "user not found", path, request_id),
         Ok(row) => match user_payload(&row) {
             Ok(data) => v4_conditional_read_response(method, headers, &data, request_id),

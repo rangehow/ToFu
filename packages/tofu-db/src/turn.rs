@@ -619,6 +619,7 @@ pub struct PerceptionRecordRequest {
 #[derive(Clone, Debug)]
 pub struct EventRecordRequest {
     pub worker_claim: Option<crate::worker_job::PublicationClaim>,
+    pub steer_delivery: Option<tofu_contracts::turn_steer::Delivery>,
     pub model_continuation: Value,
     pub attempt_id: String,
     pub task_id: String,
@@ -8490,6 +8491,7 @@ pub(crate) fn visible_sync(
                         transaction,
                         &EventRecordRequest {
                             worker_claim: request.worker_claim.clone(),
+                            steer_delivery: None,
                             model_continuation: Value::Null,
                             attempt_id: child_attempt_id.clone(),
                             task_id: String::new(),
@@ -15758,6 +15760,22 @@ fn load_event_record_state_with_projection(
         return Ok(None);
     }
 
+    if request.steer_delivery.is_some() && (
+        request.worker_claim.is_none()
+        || request.terminal
+        || request.slim
+        || request.status != "running"
+        || attempt_status != "running"
+        || loaded_turn.document.get("status").and_then(Value::as_str) != Some("running")
+        || loaded_turn.document.get("laneId").and_then(Value::as_str) != Some("main")
+        || !attempt_flow_root.is_empty()
+        || stored_task_id != format!("conversation-attempt:{}", request.attempt_id)
+        || stored_task_id != request.task_id
+        || request.event_type != "projection_updated"
+        || request.task_event.as_ref().is_none_or(|event| event.event_type != "round_end")
+    ) {
+        return Err(conflict("Steer delivery requires its live main-lane Worker"));
+    }
     if attempt_flow_root.is_empty() {
         crate::worker_job::require_conversation_publication_claim(
             database,
@@ -15766,7 +15784,7 @@ fn load_event_record_state_with_projection(
             stored_task_id,
             request.worker_claim.as_ref(),
             request.terminal && !starts_effect,
-            !starts_effect,
+            !starts_effect && request.steer_delivery.is_none(),
         )?;
     }
 
@@ -15814,9 +15832,15 @@ fn event_record_with_projection(
             "Slim Turn events cannot carry a projection patch",
         ));
     }
-    let text_append = text_tail::classify(request);
-    let frame_candidate =
-        allow_frame_witness && text_append.is_none() && execution_frame::classify_patch(request);
+    let text_append = if request.steer_delivery.is_some() {
+        None
+    } else {
+        text_tail::classify(request)
+    };
+    let frame_candidate = allow_frame_witness
+        && request.steer_delivery.is_none()
+        && text_append.is_none()
+        && execution_frame::classify_patch(request);
     let _load_stage =
         crate::fsync_stats::StageTimer::new(crate::fsync_stats::STAGE_TURN_EVENT_LOAD);
     let Some((loaded_attempt, mut loaded_turn)) = load_event_record_state_with_projection(
@@ -16086,7 +16110,11 @@ fn event_record_with_projection(
         &previous_projection,
         &mut next_projection,
     );
-    if preserved_guidance || preserved_steers {
+    if let Some(delivery) = &request.steer_delivery {
+        tofu_contracts::turn_steer::confirm_records(&previous_projection, &mut next_projection, delivery)
+            .map_err(conflict)?;
+    }
+    if preserved_guidance || preserved_steers || request.steer_delivery.is_some() {
         patched_projection_bytes = None;
         replay_patch = crate::turn_projection_patch::build_projection_patch(
             &previous_projection,
@@ -16717,14 +16745,18 @@ fn publish_event_record(
                 .map_err(|_| invalid_data("carried task event response is malformed"))
         })
         .transpose()?;
-    encode_response(&json!({
+    let mut response = json!({
         "applied": true,
         "status": request.status,
         "projection_revision": next_revision,
         "task_event": task_event,
         "task_event_count": request.preceding_task_events.len() + usize::from(request.task_event.is_some()),
         "model_continuation_status": continuation_status
-    }))
+    });
+    if let Some(delivery) = &request.steer_delivery {
+        response["steer_delivery"] = json!(delivery);
+    }
+    encode_response(&response)
 }
 
 fn recovery_round_is_superseded(round: &Value) -> bool {

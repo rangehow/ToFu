@@ -316,6 +316,8 @@ pub(super) fn verified_result_scope(
     Ok(super::verification::ResultScope {
         conversation: binding.conversation_id,
         task: format!("conversation-attempt:{}", ids.attempt),
+        attempt: ids.attempt,
+        mcp_servers: binding.target_mcp_ids,
     })
 }
 

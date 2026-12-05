@@ -181,6 +181,14 @@ and idea artifacts on SQLite and TofuDB. Empty lookup means the selected
 authority found no artifacts for that owner, direction and language. Storage
 errors surface through the route instead of appearing as an empty workspace.
 
+Owner-scoped Research record reads include historical completed runs and
+interrupted runs from before the Rust executor. The detail route recovers
+papers and valid citation edges from retained harvest evidence and keeps
+internal checkpoints and request fields private. The list uses the compact
+owner index. Retained legacy pending and running statuses appear as interrupted
+after retirement of their execution owner. Resumability still requires the
+separate checked execution path.
+
 The Rust workspace read returns the acknowledged revision and normalized
 readiness on SQLite and TofuDB. It verifies the observation head and scoped
 receipt-page heads before returning them. A live receipt-progress pointer

@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "Den Lesezugriff auf den Dienst über diese Adresse entziehen.",
   "devicesPage.change.shareTcpService": "TCP-Dienst freigeben",
   "devicesPage.change.revokeTcpService": "TCP-Freigabe widerrufen",
+  "devicesPage.change.shareTcpHomeReview": "Genehmigte Home-Befehle können diesen Endpunkt über eine temporäre Loopback-Adresse nutzen. Während der Ausführung können andere lokale Programme dieselbe Adresse verwenden.",
   "devicesPage.change.shareTcpServiceReview": "Mit diesem Home gekoppelte Knoten können Anwendungsdaten über genau diesen Endpunkt senden und empfangen.",
   "devicesPage.change.revokeTcpServiceReview": "Aktive Verbindungen schließen und den Zugriff über diese Ressourcenadresse entziehen.",
   "devicesPage.change.sharePublicSite": "Öffentliche Website freigeben",

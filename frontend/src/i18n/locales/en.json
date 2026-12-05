@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "Remove access through this resource address.",
   "devicesPage.change.shareTcpService": "Share TCP service",
   "devicesPage.change.revokeTcpService": "Revoke TCP service",
+  "devicesPage.change.shareTcpHomeReview": "Approved Home commands can use the endpoint through a temporary loopback address. Other local programs can use the same address while the command runs.",
   "devicesPage.change.shareTcpServiceReview": "Nodes paired with this Home can send and receive application data through this exact endpoint.",
   "devicesPage.change.revokeTcpServiceReview": "Close active connections and remove access through this resource address.",
   "devicesPage.change.sharePublicSite": "Share a public site",

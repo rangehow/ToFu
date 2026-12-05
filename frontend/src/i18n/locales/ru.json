@@ -7159,6 +7159,7 @@
   "devicesPage.change.revokeHttpServiceReview": "Отозвать право чтения службы по этому адресу ресурса.",
   "devicesPage.change.shareTcpService": "Открыть доступ к службе TCP",
   "devicesPage.change.revokeTcpService": "Отозвать доступ к службе TCP",
+  "devicesPage.change.shareTcpHomeReview": "Одобренные команды Home могут обращаться к этой точке через временный адрес обратной петли. Пока команда выполняется, другие локальные программы тоже могут подключаться к этому адресу.",
   "devicesPage.change.shareTcpServiceReview": "Узлы, связанные с этим Home, могут передавать и получать данные приложений через указанную точку доступа.",
   "devicesPage.change.revokeTcpServiceReview": "Закрыть активные подключения и отозвать доступ по этому адресу ресурса.",
   "devicesPage.change.sharePublicSite": "Поделиться публичным сайтом",

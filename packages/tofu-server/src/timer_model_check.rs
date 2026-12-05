@@ -181,13 +181,13 @@ pub(crate) fn check(
     let remaining =
         Duration::from_millis(EVALUATION_WORKER_LEASE_MS).saturating_sub(starting.elapsed());
     if remaining.is_zero() {
-        cancel.cancel();
+        cancel.cancel("timer evaluation lease elapsed");
     }
     let timeout = {
         let cancel = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(remaining).await;
-            cancel.cancel();
+            cancel.cancel("timer evaluation lease elapsed");
         })
     };
     let (outcome, attempts) = provider.stream_metered_chat_with_stats(

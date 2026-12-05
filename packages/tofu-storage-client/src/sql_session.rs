@@ -837,6 +837,10 @@ impl SessionTransport for SqlSession {
                 ));
             }
         }
+        let automation_read = crate::automation_records::sqlite_read_scope(self.owner, operation, payload);
+        if automation_read == Some(false) {
+            return Ok(refusal("database_forbidden", "Automation read escaped the configured owner"));
+        }
         let research_index = operation == "record.list"
             && payload.get("namespace") == Some(&crate::contract::research_publication()["index"]);
         if research_index && !research_index_list(self.owner, payload) {
@@ -976,7 +980,7 @@ impl SessionTransport for SqlSession {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if scheduler_kind.is_some() {
             scheduler_kind
-        } else if research_index || coordination_bindings || desktop_read == Some(true) {
+        } else if research_index || coordination_bindings || desktop_read == Some(true) || automation_read == Some(true) {
             Some("query")
         } else if timer_kind.is_some() {
             timer_kind
@@ -1101,6 +1105,7 @@ impl SessionTransport for SqlSession {
                 && !draft_record
                 && !ui_language_record
                 && !(role_record && role_operation.is_some())
+                && automation_read != Some(true)
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload))
         {

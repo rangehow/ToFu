@@ -25,6 +25,7 @@
 //! `tests/storage/test_storage_v2_rust_client_differential.py`, driven
 //! through the `tofu-storage-client-diff` binary.
 
+pub mod automation_records;
 mod cancel;
 mod checkpoint;
 mod client;

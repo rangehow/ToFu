@@ -10,6 +10,7 @@ const OWNER_TOKEN: &str = "tofu_live_diagnostic_fixture_owner";
 const TENANT_TOKEN: &str = "tofu_live_diagnostic_fixture_tenant";
 const CONVERSATION: &str = "bounded-diagnostic-conversation";
 const FOREIGN: &str = "bounded-diagnostic-other-conversation";
+const EMPTY: &str = "bounded-diagnostic-empty-conversation";
 const TURN: &str = "bounded-diagnostic-turn";
 const CONTENT: &str = "The stored diagnostics show this revision’s text.";
 
@@ -128,6 +129,11 @@ fn seed_owner(mut seed: impl FnMut(&str, Value, &str) -> Value) {
         json!({"conv_id":CONVERSATION,"user_id":1,"title":"Bounded diagnostic fixture"}),
         CONVERSATION,
     );
+    seed(
+        "conversation.create",
+        json!({"conv_id":EMPTY,"user_id":1,"title":"Empty title fixture"}),
+        EMPTY,
+    );
     let appended = seed(
         "turn.append_settled",
         json!({
@@ -222,4 +228,24 @@ fn verify(server: &RunningServer) {
         "diagnostic_conversation_not_found"
     );
     assert!(!foreign.contains("Foreign private title"));
+
+    let generate = |conversation, body, status| {
+        json_response(
+            &request_with_body(
+                server.address,
+                "POST",
+                &format!("/api/v4/conversations/{conversation}/generate-title"),
+                Some(OWNER_TOKEN),
+                body,
+            ),
+            status,
+        )
+    };
+    let title = generate(CONVERSATION, r#"{"lang":"en"}"#, 200);
+    assert_eq!(title["data"]["title"], CONTENT);
+    let header = json_response(&get(&path), 200);
+    assert_eq!(header["data"]["document"]["metadata"]["title"], CONTENT);
+    generate(CONVERSATION, r#"{"title":"injected title"}"#, 400);
+    generate(EMPTY, "{}", 400);
+    generate(FOREIGN, "{}", 404);
 }

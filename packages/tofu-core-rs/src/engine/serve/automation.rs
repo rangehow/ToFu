@@ -7,6 +7,8 @@ mod clock;
 mod event;
 mod flow;
 mod responsibility;
+#[cfg(target_os = "linux")]
+mod skill_snapshots;
 mod verification;
 pub(super) use agent::AgentProvider;
 pub(super) use clock::execute as execute_clock;
@@ -128,6 +130,12 @@ fn run(
         if controller.complete_if_terminal(actual) {
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        if let Some(step) = skill_snapshots::pending_activation(actual) {
+            let settled = controller.perform(actual, step)?;
+            row = controller.advance(&row, settled)?;
+            continue;
+        }
         let progress = if responsibility::has_effect(actual) {
             Some(responsibility::progress(&controller, actual, cancel)?)
         } else if let Some(step) = agent::active_step(actual) {
@@ -165,12 +173,13 @@ fn run(
                 .and_then(|steps| steps.iter().find(|step| step["id"] == step_id))
                 .and_then(|step| step["action"].as_str())
                 .ok_or("Automation step is absent from the frozen definition")?;
-            if !matches!(
+            let supported = matches!(
                 action,
                 "task.show_time" | responsibility::ACTION | flow::ACTION | verification::ACTION
-            )
-                && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
-            {
+            ) || tofu_contracts::automation_agent::ConversationAction::from_name(action).is_some();
+            #[cfg(target_os = "linux")]
+            let supported = supported || action == skill_snapshots::ACTIVATE;
+            if !supported {
                 return controller.defer(actual);
             }
         }
@@ -238,6 +247,8 @@ impl Run<'_> {
             }))
             .map_err(|error| error.message),
             verification::ACTION => verification::execute(self, run, step_id),
+            #[cfg(target_os = "linux")]
+            skill_snapshots::ACTIVATE => skill_snapshots::activate(self, run, step_id),
             _ => Err(format!(
                 "The resident cannot dispatch automation action {action}"
             )),

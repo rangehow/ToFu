@@ -295,6 +295,17 @@ async fn podcast_stop_requires_the_original_owner_tenant_and_task_kind() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{denied}");
+    let (_, still_running) = request(
+        &routes,
+        &owner,
+        Method::GET,
+        "/api/v4/paper/podcast/poll",
+        Some(&format!("task_id={id}")),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(still_running["data"]["status"], "running");
+    assert!(!provider.exit.is_finished());
     let (status, confirmed) = request(&routes, &owner, Method::POST, &abort, None, json!({})).await;
     assert_eq!(status, StatusCode::OK, "{confirmed}");
     assert_eq!(confirmed["data"]["task_id"], id);

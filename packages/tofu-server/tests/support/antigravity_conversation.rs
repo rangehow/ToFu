@@ -51,6 +51,13 @@ while IFS= read -r line; do
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"fixture-session","models":{"currentModelId":"fixture-acp-model","availableModels":[{"modelId":"fixture-acp-model","name":"Fixture ACP Model"}]}}}\n' "$id"
       ;;
+    *'"method":"session/prompt"'*'Wait for my Stop request via ACP.'*)
+      printf '%s\n' "$$" > "$0.waiting"
+      printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Waiting for Stop."}}}}'
+      ;;
+    *'"method":"session/cancel"'*)
+      printf '%s\n' cancelled >> "$0.calls"
+      ;;
     *'"method":"session/prompt"'*'Return the fixture answer via ACP.'*)
       printf '%s\n' prompt >> "$0.calls"
       printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fixture-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ACP answered through the resident."}}}}'
@@ -73,7 +80,8 @@ done
     let api = start_server_at_connection(root.clone(), connection, |_, command| {
         command
             .env("PATH", &executable_path)
-            .env("TOFU_AUTH_MODE", "open")
+            .env("TOFU_AUTH_MODE", "private")
+            .env_remove("TOFU_PROJECT_PATH")
             .env("TOFU_PROCESS_ROLE", "api");
     });
     let account = json!({
@@ -102,7 +110,8 @@ done
         .unwrap();
     let endpoint = format!("/api/v4/conversations/{CONVERSATION}/turns");
     let input = json!({"commandId":"submit-personal-acp","message":PROMPT,
-        "config":{"model":MODEL,"externalRuntime":{"runtime":"acp","subscription":"antigravity"}}});
+        "config":{"model":MODEL,"_antigravityAccountId":"client-forged",
+            "externalRuntime":{"runtime":"acp","subscription":"antigravity"}}});
     let state = root.join("data/execution-service.json");
     let log = root.join("resident-antigravity.stderr");
     let mut resident = RunningServer {
@@ -115,7 +124,8 @@ done
             ])
             .env("TOFU_CHECKPOINT_FIXTURE", &root)
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .env("TOFU_AUTH_MODE", "open")
+            .env("TOFU_AUTH_MODE", "private")
+            .env("HOME", &root)
             .env("PATH", executable_path)
             .env_remove("TOFU_CHECKPOINT_MOCK")
             .stdout(Stdio::piped())
@@ -127,21 +137,22 @@ done
         stderr: Arc::new(Mutex::new(String::new())),
     };
     wait_for_resident_ready(&mut resident, &state, &log);
-    let token = "tofu_chat_personal_acp_fixture";
-    let key = json!({"credential_id":"acp-chat-fixture","owner_user_id":1,"name":"Chat only",
-        "prefix":"tofu_chat_","secret_hash":format!("{:x}", Sha256::digest(token)),
-        "scopes":["chat"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0});
-    if let Some(sql) = &sql {
-        sql.seed("credential.create", key, "acp-chat-fixture");
-    } else {
-        client
-            .command(
-                "credential.create",
-                key.as_object(),
-                Some("acp-chat-fixture"),
-                None,
-            )
-            .unwrap();
+    let token = "tofu_live_personal_acp_fixture_chat_only";
+    let admin = "tofu_admin_personal_acp_fixture";
+    for (id, bearer, prefix, scope) in [
+        ("acp-chat-fixture", token, "tofu_live_", "chat"),
+        ("acp-admin-fixture", admin, "tofu_admin_", "admin"),
+    ] {
+        let key = json!({"credential_id":id,"owner_user_id":1,"name":id,
+            "prefix":prefix,"secret_hash":format!("{:x}", Sha256::digest(bearer)),
+            "scopes":[scope],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0});
+        if let Some(sql) = &sql {
+            sql.seed("credential.create", key, id);
+        } else {
+            client
+                .command("credential.create", key.as_object(), Some(id), None)
+                .unwrap();
+        }
     }
     let denied = request_with_body(
         api.address,
@@ -153,19 +164,36 @@ done
     assert!(denied.starts_with("HTTP/1.1 403 "), "{denied}");
     let mut scheduled = input.clone();
     scheduled["config"]["_scheduledJob"] = json!({"jobId":"not-an-interactive-request"});
-    let denied = request_with_body(api.address, "POST", &endpoint, None, &scheduled.to_string());
+    let denied = request_with_body(
+        api.address,
+        "POST",
+        &endpoint,
+        Some(admin),
+        &scheduled.to_string(),
+    );
     assert!(denied.starts_with("HTTP/1.1 501 "), "{denied}");
     let calls = executable_dir.join("agy.calls");
     assert!(!calls.exists());
 
     let response = json_response(
-        &request_with_body(api.address, "POST", &endpoint, None, &input.to_string()),
+        &request_with_body(
+            api.address,
+            "POST",
+            &endpoint,
+            Some(admin),
+            &input.to_string(),
+        ),
         200,
     );
     let attempt = response["data"]["attempt"]["attemptId"].as_str().unwrap();
     let turn = response["data"]["turn"]["turnId"].as_str().unwrap();
     let observed =
         tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, true).unwrap();
+    assert_eq!(
+        observed["config"]["_antigravityAccountId"],
+        format!("oa_{}", "1".repeat(32)),
+        "{observed}"
+    );
     assert_eq!(
         observed["config"]["_conversationExecutionIdentity"]["capabilities"],
         json!(["external_runtime.local_cli.antigravity"]),
@@ -181,4 +209,56 @@ done
         tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, CONVERSATION, turn).unwrap();
     assert!(stored.to_string().contains(REPLY), "{stored}");
     assert_eq!(std::fs::read_to_string(calls).unwrap(), "prompt\n");
+
+    let mut slow = input.clone();
+    slow["commandId"] = json!("stop-personal-acp");
+    slow["message"] = json!("Wait for my Stop request via ACP.");
+    let submitted = json_response(
+        &request_with_body(
+            api.address,
+            "POST",
+            &endpoint,
+            Some(admin),
+            &slow.to_string(),
+        ),
+        200,
+    );
+    let attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap();
+    let witness_path = executable_dir.join("agy.waiting");
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    let child_pid = loop {
+        if let Ok(raw) = std::fs::read_to_string(&witness_path) {
+            if let Ok(pid) = raw.trim().parse::<u32>() {
+                break pid;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no visible ACP child\n{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    };
+    let stopped = request_with_body(
+        api.address,
+        "POST",
+        &format!("/api/v4/attempts/{attempt}/abort"),
+        Some(admin),
+        "{}",
+    );
+    assert!(stopped.starts_with("HTTP/1.1 200 "), "{stopped}");
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let saved =
+            tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, attempt, false).unwrap();
+        if saved["status"] == "interrupted" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline && saved["status"] != "failed",
+            "{saved}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(!Path::new(&format!("/proc/{child_pid}")).exists());
 }

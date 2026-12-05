@@ -120,12 +120,16 @@ impl ApiStoragePort for Wave7MockStore {
                 .cloned().unwrap_or(Value::Null)),
             "model_routing.secret.get" | "tenant_user.get" => Ok(Value::Null),
             "tenant_user.list" => Ok(json!({ "users": [] })),
-            "billing.wallet.get" => {
-                Ok(json!({ "wallet": { "balance_cents": 5000, "currency": "USD" } }))
+            "billing.wallet.get" => Ok(json!({
+                "user_id": payload["user_id"],
+                "balance_micro": 5_000,
+                "currency": "CREDIT",
+                "low_balance_alert_micro": 0,
+                "updated_at": 0,
+            })),
+            "billing.ledger.list" | "billing.payment.list" | "billing.redeem_codes.list" => {
+                Ok(json!([]))
             }
-            "billing.ledger.list" => Ok(json!({ "entries": [], "total": 0 })),
-            "billing.payments.list" => Ok(json!({ "payments": [] })),
-            "billing.redeem_codes.list" => Ok(json!({ "codes": [] })),
             "conversation.list" => {
                 let guard = self.conversations.lock().unwrap();
                 let rows: Vec<Value> = guard
@@ -644,6 +648,32 @@ async fn audit_mock_lists_coordination_bindings_in_the_native_array_shape() {
             )
             .await
             .expect("native Router read");
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn audit_mock_uses_native_billing_account_response_shapes() {
+    let routes = NativeRoutes::with_store(Wave7MockStore::new());
+    let admin = make_principal(1, "audit-key", &["admin"], false);
+    for path in [
+        "/api/v4/billing/wallet",
+        "/api/v4/billing/ledger",
+        "/api/v4/billing/payments",
+        "/api/v4/billing/redeem-codes",
+    ] {
+        let response = routes
+            .handle(
+                &Method::GET,
+                path,
+                None,
+                &HeaderMap::new(),
+                bytes::Bytes::new(),
+                Some(&admin),
+                "billing-shape-audit",
+            )
+            .await
+            .expect("native billing read");
         assert_eq!(response.status(), StatusCode::OK, "{path}");
     }
 }

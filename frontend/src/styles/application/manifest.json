@@ -626,6 +626,11 @@
   ],
   "deferredSections": [
     {
+      "path": "42-trading-replays.css",
+      "responsibility": "Owner-scoped historical trading replay page",
+      "featureEntry": "frontend/src/trading-replays.ts"
+    },
+    {
       "path": "38-devices.css",
       "responsibility": "Devices workspace: fleet page, device drawer, add-device wizard and topology",
       "featureEntry": "frontend/src/features/devices.ts"

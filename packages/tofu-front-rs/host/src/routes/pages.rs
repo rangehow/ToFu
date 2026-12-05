@@ -21,6 +21,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 const APP_ASSET_MARKER: &str = "<!-- TOFU_APP_ASSETS -->";
 const ADMIN_ASSET_MARKER: &str = "<!-- TOFU_ADMIN_ASSETS -->";
+const TRADING_ASSET_MARKER: &str = "<!-- TOFU_TRADING_ASSETS -->";
 const UPGRADE_URL: &str = "/api/v4/meta";
 const SESSION_COOKIE_MAX_AGE: u64 = 86_400 * 30;
 const PUSH_SESSION_COOKIE: &str = "tofu_push_session";
@@ -306,6 +307,7 @@ fn resolve_vite_entry_key(project_root: &Path, entry_name: &str) -> String {
     match entry_name {
         "admin" => "frontend/src/admin.ts".to_owned(),
         "plugin" => "frontend/src/plugin.ts".to_owned(),
+        "tradingReplay" => "frontend/src/trading-replays.ts".to_owned(),
         _ => "frontend/src/main.ts".to_owned(),
     }
 }
@@ -620,6 +622,18 @@ fn render_admin_html_sync(
     Ok(html)
 }
 
+fn render_trading_html_sync(
+    project_root: &Path,
+    ui_lang: &str,
+    push_proof: &str,
+) -> Result<String, String> {
+    let tags = build_vite_asset_tags(project_root, "tradingReplay")?;
+    let styles = css_link_tag(project_root, "styles");
+    let template = include_str!("../../../../../frontend/src/application-shell/trading-replays.html");
+    let boot = boot_config_tag("tradingReplay", push_proof, ui_lang);
+    Ok(template.replacen(TRADING_ASSET_MARKER, &format!("{boot}\n{styles}\n{tags}\n"), 1))
+}
+
 fn html_page_response(
     method: &Method,
     html: String,
@@ -728,6 +742,18 @@ pub(crate) async fn handle(
                 _ => Some(frontend_unavailable_response(method)),
             }
         }
+        "/trading.html" => {
+            let cookies = parse_cookies(headers);
+            let ui_lang = resolve_ui_lang(&root, &cookies);
+            let (push_proof, minted_nonce) = compute_push_session(headers);
+            let rendered = tokio::task::spawn_blocking(move || {
+                render_trading_html_sync(&root, &ui_lang, &push_proof)
+            }).await;
+            match rendered {
+                Ok(Ok(html)) => Some(html_page_response(method, html, minted_nonce, false)),
+                _ => Some(frontend_unavailable_response(method)),
+            }
+        }
         "/login" | "/login/" | "/signup" | "/signup/" => {
             let file = root.join("static").join("login.html");
             if file.is_file() {
@@ -823,5 +849,31 @@ pub(crate) async fn handle(
             Some(resp)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod trading_replay_page_tests {
+    use super::render_trading_html_sync;
+    use serde_json::json;
+
+    #[test]
+    fn trading_shell_loads_its_published_entry_relative_to_the_app_mount() {
+        let root = tempfile::tempdir().unwrap();
+        let assets = root.path().join("static/vite/assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        std::fs::write(assets.join("trading-replays.js"), "export {};").unwrap();
+        let manifest = json!({
+            "frontend/src/trading-replays.ts":{
+                "file":"assets/trading-replays.js", "isEntry":true,
+            },
+        });
+        std::fs::write(root.path().join("static/vite/manifest.json"), manifest.to_string())
+            .unwrap();
+        let html = render_trading_html_sync(root.path(), "en", "fixture-proof").unwrap();
+        assert!(html.contains("id=\"tradingReplayQuery\""));
+        assert!(html.contains("src=\"static/vite/assets/trading-replays.js\""));
+        assert!(html.contains("\"pushOriginProof\":\"fixture-proof\""));
+        assert!(!html.contains("TOFU_TRADING_ASSETS"));
     }
 }

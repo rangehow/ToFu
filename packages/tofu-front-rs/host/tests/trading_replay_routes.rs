@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -11,8 +11,8 @@ use serde_json::{json, Map, Value};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
 use tofu_storage_client::contract::{
-    trading_list_limit, trading_owner_prefix, trading_row_key, TRADING_GET, TRADING_LIST,
-    TRADING_MANIFEST_GET, TRADING_PUT,
+    trading_list_limit, trading_owner_prefix, trading_row_key, TRADING_BATCH, TRADING_GET,
+    TRADING_LIST, TRADING_MANIFEST_GET, TRADING_PUT,
 };
 
 const RUN: &str = "00000000-0000-0000-0000-000000000007";
@@ -536,4 +536,167 @@ async fn trading_transactions_preserve_the_latest_window_and_owner_scope() {
     let (status, response) = read(&forged, Method::GET, path, Some(&actor)).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert!(!String::from_utf8_lossy(&response).contains("recorded"));
+}
+
+#[derive(Default)]
+struct HoldingWrites {
+    rows: Mutex<BTreeMap<String, Value>>,
+    batches: AtomicUsize,
+}
+
+impl ApiStoragePort for HoldingWrites {
+    fn bound_sqlite_owner(&self) -> Option<u64> {
+        Some(7)
+    }
+
+    fn query(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+    ) -> Result<Value, RouteStorageError> {
+        assert_eq!(payload["user_id"], 7);
+        let rows = self.rows.lock().unwrap();
+        if operation == TRADING_GET {
+            return Ok(rows
+                .get(payload["key"].as_str().unwrap())
+                .map(|document| {
+                    json!({
+                        "document":document,"version":1,
+                    })
+                })
+                .unwrap_or(Value::Null));
+        }
+        assert_eq!(operation, TRADING_LIST);
+        let prefix = payload["key_prefix"].as_str().unwrap();
+        Ok(Value::Array(
+            rows.iter()
+                .filter(|(key, _)| key.starts_with(prefix))
+                .map(|(_, document)| json!({"document":document,"version":1}))
+                .collect(),
+        ))
+    }
+
+    fn command(
+        &self,
+        operation: &str,
+        payload: &Map<String, Value>,
+        key: Option<&str>,
+    ) -> Result<Value, RouteStorageError> {
+        assert_eq!(operation, TRADING_BATCH);
+        assert_eq!(payload["user_id"], 7);
+        assert!(key.is_some_and(|key| key.starts_with("http:")));
+        let mutations = payload["mutations"].as_array().unwrap();
+        assert_eq!(mutations.len(), 3);
+        assert_eq!(
+            mutations
+                .iter()
+                .map(|mutation| mutation["document"]["logical_table"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            [
+                "trading_holdings",
+                "trading_transactions",
+                "trading_holding_add_receipts"
+            ]
+        );
+        let mut rows = self.rows.lock().unwrap();
+        for mutation in mutations {
+            let document = &mutation["document"];
+            assert_eq!(mutation["expected_version"], 0);
+            assert_eq!(document["owner_user_id"], 7);
+            assert!(rows
+                .insert(document["key"].as_str().unwrap().into(), document.clone())
+                .is_none());
+        }
+        self.batches.fetch_add(1, Ordering::Relaxed);
+        // The write was applied. Recover the result through the owned receipt.
+        Err(RouteStorageError::new(
+            "database_unavailable",
+            "Fixture lost the response",
+            true,
+            None,
+            None,
+        ))
+    }
+}
+
+async fn add_holding_fixture(
+    routes: &NativeRoutes,
+    actor: &AuthContext,
+    body: &Value,
+) -> (StatusCode, Value) {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    headers.insert(
+        "idempotency-key",
+        http::HeaderValue::from_static("holding-fixture"),
+    );
+    let response = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/trading/holdings",
+            None,
+            &headers,
+            Bytes::from(body.to_string()),
+            Some(actor),
+            "trading-holding-fixture",
+        )
+        .await
+        .expect("native holding insertion");
+    let status = response.status();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+#[tokio::test]
+async fn trading_holding_add_recovers_a_committed_receipt_and_records_one_purchase() {
+    let store = Arc::new(HoldingWrites::default());
+    let routes = NativeRoutes::with_store(store.clone());
+    assert!(routes.claims_mutation(&Method::POST, "/api/v4/trading/holdings"));
+    let actor = principal(7, true);
+    let input = json!({"symbol":" 600519 ","asset_name":"Own asset","shares":1,"buy_price":2.675,"buy_date":"2024-01-09","note":"purchase"});
+    let (status, accepted) = add_holding_fixture(&routes, &actor, &input).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, retry) = add_holding_fixture(&routes, &actor, &input).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(retry["data"], accepted["data"]);
+    let changed = json!({"symbol":"600519","buy_price":50});
+    assert_eq!(
+        add_holding_fixture(&routes, &actor, &changed).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        add_holding_fixture(&routes, &principal(8, true), &input)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(store.batches.load(Ordering::Relaxed), 1);
+
+    let (_, holdings) = read(
+        &routes,
+        Method::GET,
+        "/api/v4/trading/holdings",
+        Some(&actor),
+    )
+    .await;
+    let holdings: Value = serde_json::from_slice(&holdings).unwrap();
+    assert_eq!(
+        holdings["data"]["holdings"][0]["id"],
+        accepted["data"]["holding_id"]
+    );
+    assert_eq!(holdings["data"]["holdings"][0]["symbol"], "600519");
+    let (_, journal) = read(
+        &routes,
+        Method::GET,
+        "/api/v4/trading/transactions",
+        Some(&actor),
+    )
+    .await;
+    let journal: Value = serde_json::from_slice(&journal).unwrap();
+    assert_eq!(journal["data"]["transactions"].as_array().unwrap().len(), 1);
+    assert_eq!(journal["data"]["transactions"][0]["amount"], 2.67);
+    assert_eq!(journal["data"]["transactions"][0]["type"], "buy");
 }

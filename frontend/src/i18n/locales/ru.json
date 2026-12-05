@@ -7481,5 +7481,7 @@
   "trading.transactionDate": "Дата операции",
   "trading.buy": "Покупка",
   "trading.sell": "Продажа",
-  "trading.transactionsEmpty": "Нет операций"
+  "trading.transactionsEmpty": "Нет операций",
+  "trading.addHolding": "Добавить позицию",
+  "trading.assetName": "Название актива"
 }

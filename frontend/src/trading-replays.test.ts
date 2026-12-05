@@ -126,3 +126,49 @@ it('reads the owned transaction history when its disclosure opens', async () => 
   ]);
   expect(rows?.querySelector('img')).toBeNull();
 });
+
+it('retries a new holding with the same idempotency key and reloads the book', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  let created = false;
+  let pendingKey = '';
+  let writes = 0;
+  const holding = {symbol:'600519', asset_name:'Owned', shares:2, buy_price:13, buy_date:'2024-01-09', note:''};
+  const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(path)).toBe('/proxy/15000/api/v4/trading/holdings');
+    let data: object;
+    if (init?.method === 'POST') {
+      expect(JSON.parse(String(init.body))).toEqual(holding);
+      const key = new Headers(init.headers).get('Idempotency-Key')!;
+      expect(key).toBeTruthy();
+      writes++;
+      if (writes === 1) {
+        pendingKey = key;
+        throw new Error('fixture lost acknowledgement');
+      }
+      expect(key).toBe(pendingKey);
+      created = true;
+      data = { holding_id: '7' };
+    } else {
+      data = { holdings: created ? [{id:'7', ...holding}] : [], available_cash: 0, cash_version: '0' };
+    }
+    return new Response(JSON.stringify({ data, meta: { requestId: 'holding-add-test' } }), {
+      headers: { 'Content-Type': 'application/json' },
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
+  await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
+
+  const form = document.querySelector<HTMLFormElement>('#tradingAddHolding')!;
+  for (const [name, value] of Object.entries(holding)) form.querySelector<HTMLInputElement>(`[name="${name}"]`)!.value = String(value);
+  const submit = () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  submit();
+  await vi.waitFor(() => expect(document.getElementById('tradingPortfolioStatus')?.textContent).toContain('fixture lost'));
+  submit();
+  await vi.waitFor(() => expect(document.getElementById('tradingPortfolioRows')?.textContent).toContain('600519 Owned'));
+  expect(writes).toBe(2);
+  expect(form.querySelector<HTMLInputElement>('[name="symbol"]')?.value).toBe('');
+});

@@ -1807,9 +1807,13 @@ fn cmd_restart(config: &CtlConfig, args: &[String], passthrough: &[String]) -> i
         }
     }
 
-    let timeout = config
-        .timeout_override
-        .unwrap_or(DEFAULT_LIFECYCLE_TIMEOUT_SECS);
+    let timeout = config.timeout_override.unwrap_or_else(|| {
+        if deferred {
+            DEFAULT_LIFECYCLE_TIMEOUT_SECS
+        } else {
+            DEFAULT_LIFECYCLE_TIMEOUT_SECS + 2.0 * tofu_manager::preparation::ARTIFACT_PREPARATION_SECONDS
+        }
+    });
 
     let (endpoint, body) = if deferred {
         (

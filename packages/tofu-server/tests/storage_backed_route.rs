@@ -1530,7 +1530,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
             .unwrap_or_else(|error| panic!("{operation}: {error:?}"));
         serde_json::from_slice::<Value>(&bytes).unwrap()
     };
-    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two"] {
+    for id in ["lead", "worker", "supported", "stopped", "unsupported", "invalid-one", "invalid-two", "browser-worker"] {
         call(1, "conversation.create", json!({"conv_id":id,"user_id":1,"settings":{"projectPath":project}}), Some(id));
     }
     let source = call(1, "turn.append_settled", json!({
@@ -1588,7 +1588,7 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     changes.extend(children);
     changes.extend(invalid_children);
     call(1, "project.dispatch.commit", json!({
-        "user_id":1,"project_path":project,"head":{},"expected_revision":0,"changes":changes,
+        "user_id":1,"project_path":project,"head":{"dagPump":{"owned":true}},"expected_revision":0,"changes":changes,
     }), Some("grants"));
     let mut foreign = assignment("foreign", request("worker"));
     foreign["value"]["grant"]["owner"] = json!(2);
@@ -1640,6 +1640,46 @@ fn public_project_consultation_queues_exact_association_and_isolates_batch_failu
     assert!(read(&ids[1])["execution"].is_null());
     let replay = post("batches", "batchId", batch_id, 200)["data"].clone();
     assert_eq!(partial, replay);
+
+    let endpoint = "/api/v4/project/coordination/assignments";
+    let address = server.address;
+    let authorize = |input: &Value, status| {
+        let body = input.to_string();
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        write!(stream,
+            "POST {endpoint} HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: browser-assignment\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len(),
+        ).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status} ")), "{response}");
+        serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+    };
+    let requested = request("browser-worker");
+    let (created, retry) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| authorize(&requested, 200));
+        let second = authorize(&requested, 200);
+        (first.join().unwrap(), second)
+    });
+    let id = created["data"]["assignmentId"].as_str().unwrap();
+    assert_eq!(created["data"]["dispatch"], "accepted");
+    assert_eq!(retry["data"], created["data"]);
+    let mut changed = requested;
+    changed["model"] = json!("changed-model");
+    authorize(&changed, 409);
+    let head = call(1, "project.dispatch.get", json!({
+        "user_id":1,"project_path":project,"collection":"head","id":"root",
+    }), None);
+    assert_eq!(head["value"]["state"]["dagPump"]["owned"], true);
+    assert_eq!(head["value"]["state"]["counts"]["assignments"], 1);
+    let index = call(1, "project.dispatch.get", json!({
+        "user_id":1,"project_path":project,"collection":"indexes","id":"assignments:order:00000000000000000001",
+    }), None);
+    assert_eq!(index["value"]["id"], id);
+    assert_eq!(read(id)["grant"]["bindingRevision"], 8);
+    assert_eq!(read(id)["grant"]["revision"], 1);
+    assert_eq!(read(id)["execution"]["attemptId"], created["data"]["execution"]["attemptId"]);
 }
 
 #[test]

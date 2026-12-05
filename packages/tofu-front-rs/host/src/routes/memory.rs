@@ -683,7 +683,12 @@ async fn handle_update_working_facts(
                 continue;
             }
             if matches!(skind, Some("file" | "tool_result")) {
-                return None;
+                return Some(v4_conflict(
+                    method,
+                    "A source changed or is unavailable; acquire its current version",
+                    path,
+                    request_id,
+                ));
             }
             if skind != Some("fact") || sobj.len() != 3 {
                 return Some(v4_bad_request(

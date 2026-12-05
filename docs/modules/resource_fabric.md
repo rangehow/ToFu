@@ -276,6 +276,19 @@ confirms its read. Connection and stalled I/O deadlines still apply.
 Clients that need a bounded response with status, location, and truncation
 state can use `--json`.
 
+Programs that accept an HTTP URL can use `tofu node forward https://A/path`
+on a paired Unix node. It prints a temporary `http://127.0.0.1:<port>/path`
+address. Run the program against that address while the command is running.
+The listener is bound to the requested public origin and reads via the
+selected Home. Each path requires an active share for the exact page or its
+origin and the paired-node audience. Opening the listener creates no grant.
+The same local address uses current route placement on each request and
+returns HTTP 404 for an unshared or revoked path. Only credential-free
+GET requests go to the serving node. The local listener discards incoming
+headers and supports same-origin redirects, subject to a new route check.
+It streams the body and signals HTTP completion after the paired transport
+confirms it. The listener is available to local processes until stopped.
+
 The Home accepts the request only from the active pairing's credential.
 The placement check uses the requesting node as consumer and applies current
 reachability denials and the owner grant. The serving node performs one
@@ -286,6 +299,11 @@ leaves other approved exits unused when a probe becomes stale. Racing or
 replaying complete requests can send duplicate reads and switch away from a
 site's response. A typed connection failure keeps retries before the HTTP
 response and the first bytes of a stream.
+
+Requiring every program to implement the paired fetch command would duplicate
+client integration. A general HTTP proxy would give applications authority
+over the outbound origin or method. One local origin keeps the shared
+authorization and byte stream usable by standard HTTP clients.
 
 Treating a generic egress switch as standing consent would expand existing
 pairings' access. Recording remotely created per-site entries on the node

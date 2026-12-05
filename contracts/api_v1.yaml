@@ -39670,6 +39670,7 @@ paths:
                   operation: {const: share_tcp_service}
                   service_id: {type: string}
                   endpoint: {type: string, format: uri}
+                  audience: {enum: [paired_nodes, home_commands, home_and_paired_nodes], default: paired_nodes}
               - type: object
                 required: [operation, service_id]
                 additionalProperties: false

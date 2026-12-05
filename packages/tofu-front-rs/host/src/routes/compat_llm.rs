@@ -12,7 +12,9 @@ use crate::auth::AuthContext;
 use crate::routes::http_client::{
     request_bytes, resolve_owner_provider_target, sse_channel_response, stream_post_lines,
 };
-use crate::routes::llm_live::{build_upstream_chat_request, extract_completion_parts};
+use crate::routes::llm_live::{
+    build_upstream_chat_request, extract_completion_parts, parse_blocking_completion,
+};
 use crate::routes::{
     now_millis, now_seconds, parse_json_body, random_hex, raw_json_response, require_owner_id,
     tenant_id_str, NativeRoutes,
@@ -313,7 +315,14 @@ pub(crate) async fn handle(
             .await
             {
                 Ok(r) if (200..300).contains(&r.status) => {
-                    let raw: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
+                    let raw = match parse_blocking_completion(&target.protocol, &r.body) {
+                        Ok(completion) => completion,
+                        Err(detail) => {
+                            return Some(openai_error(
+                                method, StatusCode::BAD_GATEWAY, "upstream_error", detail,
+                            ));
+                        }
+                    };
                     if target.protocol != "anthropic" && raw.get("choices").is_some() {
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }
@@ -693,7 +702,14 @@ pub(crate) async fn handle(
             .await
             {
                 Ok(r) if (200..300).contains(&r.status) => {
-                    let raw: Value = serde_json::from_slice(&r.body).unwrap_or_else(|_| json!({}));
+                    let raw = match parse_blocking_completion(&target.protocol, &r.body) {
+                        Ok(completion) => completion,
+                        Err(detail) => {
+                            return Some(anthropic_error(
+                                method, StatusCode::BAD_GATEWAY, "api_error", detail,
+                            ));
+                        }
+                    };
                     if target.protocol == "anthropic" && raw.get("content").is_some() {
                         return Some(raw_json_response(method, StatusCode::OK, &raw));
                     }

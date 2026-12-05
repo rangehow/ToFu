@@ -9,13 +9,14 @@ use std::time::Duration;
 use tofu_resource_fabric::network::http_service;
 use tofu_resource_fabric::network::public_page::{PublicPage, MAX_TARGET_BYTES};
 use tofu_resource_fabric::network::relay_socket::{
-    socket_address, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
+    socket_address, HOME_COMMAND_TCP_FRAME, PUBLIC_STREAM_FRAME, WORKSPACE_EXEC_FRAME, WORKSPACE_EXEC_STOP,
     WORKSPACE_UPLOAD_FRAME,
 };
 use tofu_resource_fabric::workspace_file::WorkspaceReadRequest;
 use tofu_resource_fabric::workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest};
 use tofu_resource_fabric::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use http_body_util::BodyExt;
+mod command_tcp;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::{JoinHandle, JoinSet};
 
@@ -62,6 +63,7 @@ enum Request {
     PublicPage(PublicPage),
     PublicStream(PublicPage),
     HttpService(tofu_resource_fabric::ServiceId),
+    CommandTcp(Vec<tofu_resource_fabric::ServiceId>),
     Workspace(WorkspaceReadRequest),
     Mutation(WorkspaceMutationRequest),
     Upload(WorkspaceUploadRequest),
@@ -88,6 +90,11 @@ async fn receive(stream: &mut tokio::net::UnixStream, owner: i64) -> io::Result<
         return PublicPage::parse(url).map(Request::PublicStream)
             .or_else(|| http_service::parse_address(url).map(Request::HttpService))
             .ok_or_else(|| io::ErrorKind::InvalidInput.into());
+    }
+    if bytes.first() == Some(&HOME_COMMAND_TCP_FRAME) {
+        let ids: Vec<_> = serde_json::from_slice(&bytes[1..]).map_err(io::Error::other)?;
+        tofu_resource_fabric::network::relay_socket::validate_command_tcp_ids(&ids)?;
+        return Ok(Request::CommandTcp(ids));
     }
     if bytes.first() == Some(&WORKSPACE_UPLOAD_FRAME) {
         return serde_json::from_slice(&bytes[1..]).map(Request::Upload).map_err(io::Error::other);
@@ -132,6 +139,9 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
         }
         Request::HttpService(id) => {
             send_web_stream(stream, routes.open_shared_http_service(owner, &id)).await;
+        }
+        Request::CommandTcp(ids) => {
+            command_tcp::serve(stream, owner, routes, ids).await;
         }
         Request::Workspace(request) => {
             let read = routes.read_workspace(owner, "", request);

@@ -4494,6 +4494,17 @@ impl ComposedHttp {
         body: Option<Value>,
         statuses: &[u16],
     ) -> Value {
+        self.request_receipt(method, path, auth_header, body, statuses).1
+    }
+
+    fn request_receipt(
+        &self,
+        method: &str,
+        path: &str,
+        auth_header: &str,
+        body: Option<Value>,
+        statuses: &[u16],
+    ) -> (u16, Value) {
         let body = body.map(|json| json.to_string()).unwrap_or_default();
         let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
         let mut socket = TcpStream::connect(self.address).unwrap();
@@ -4504,13 +4515,11 @@ impl ComposedHttp {
         ).unwrap();
         let mut response = String::new();
         socket.read_to_string(&mut response).unwrap();
-        assert!(
-            statuses
-                .iter()
-                .any(|status| response.starts_with(&format!("HTTP/1.1 {status} "))),
-            "{method} {path}: expected {statuses:?}, received {response}"
-        );
-        serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+        let status = statuses.iter().copied()
+            .find(|status| response.starts_with(&format!("HTTP/1.1 {status} ")))
+            .unwrap_or_else(|| panic!("{method} {path}: expected {statuses:?}, received {response}"));
+        let value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+        (status, value)
     }
 }
 
@@ -7536,6 +7545,21 @@ fn exercise_fenced_project_consultation(
         let intent = read_intent(&authority, id);
         assert_eq!(intent["value"]["modelAttempts"][0]["phase"], "dispatch_intent");
         assert_eq!(intent["value"]["modelAttempts"][0]["reserved_tokens"], reserved);
+        if id == "consult" || id == browser_grant_id {
+            let row = &intent["value"];
+            let reservation = &row["modelAttempts"][0];
+            let refusal = authority.command("project.dispatch.commit", json!({
+                "user_id":OWNER_ID,"project_path":project,"project_model_settlement":{
+                    "assignment_id":id,"conversation_id":row["request"]["recipientId"],
+                    "turn_id":row["execution"]["turnId"],"attempt_id":row["execution"]["attemptId"],
+                    "task_id":reservation["root_task_id"],"worker_claim":{
+                        "worker_id":"fixture-stale-worker","fencing_token":1,
+                    },"intent":reservation,"used_tokens":0,
+                },
+            }).as_object(), Some(&format!("fixture-refused-settlement:{id}")), None).unwrap_err();
+            assert_eq!(refusal.code, "database_conflict");
+            assert_eq!(read_intent(&authority, id), intent);
+        }
         if id == provider_rejected_assignment {
             socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             return;

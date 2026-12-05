@@ -8359,6 +8359,12 @@ Retries reuse the Attempt and its deterministic worker job. The execution host
 reserves the frozen budget and rechecks authorization before the model request.
 The HTTP `accepted` status records durable queue admission.
 
+The active storage authority settles each native consultation by comparing the
+stored model intent, current Turn and Attempt, and live resident claim in one
+transaction. An identical settlement is replayable. An unknown provider usage
+result remains unknown, and cancellation before calling the provider records
+zero usage while the worker still holds the claim.
+
 Both storage authorities verify the prerequisite graph in the same transaction
 as Turn birth. They recheck withdrawal at enqueue and paid entry. Review or
 result changes can defer an unborn assignment without revoking evidence a

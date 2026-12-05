@@ -502,6 +502,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "properties": {
                 "command": {"type": "string"},
                 "cwd": {"type": "string", "description": "Project-relative directory or a directory address (tofu://workspace/) with execution approved on its paired Linux node."},
+                "services": {"type": "object", "description": "For a command on Home, map shell environment names to approved tofu://service addresses. Use the resulting host:port variables in the command.", "additionalProperties": {"type": "string"}},
                 "timeout_seconds": {"type": "number"}
             },
             "required": ["command"]

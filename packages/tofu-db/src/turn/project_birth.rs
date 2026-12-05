@@ -15,6 +15,10 @@ const STOP_RECORDS: [&str; 2] = ["project.dispatch.stop.v1", "conversation.pendi
 const ADMISSION: &str = "_projectDispatchAdmission";
 pub(crate) const CONSULTATION: &str = "_projectConsultationV1";
 
+#[path = "project_birth/model_settlement.rs"]
+mod model_settlement;
+pub(crate) use model_settlement::settle_model_request;
+
 fn put(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,
@@ -602,7 +606,8 @@ pub(super) fn reserve_model(
         database, transaction, format!("{project_key}:assignments:{}", document.storage_id),
         document.version, document.stored_value(), now_ms,
     )?;
-    Ok(json!({"event":event,"brief":request_brief(document.record())?,"deadline":deadline,"tokens":tokens}))
+    Ok(json!({"event":event,"brief":request_brief(document.record())?,"deadline":deadline,"tokens":tokens,
+        "transactionalSettlement":true}))
 }
 
 fn request_brief(row: &Value) -> io::Result<&str> {

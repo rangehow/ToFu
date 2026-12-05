@@ -17,6 +17,7 @@ pub const WORKSPACE_EXEC_FRAME: u8 = 0;
 pub const WORKSPACE_EXEC_STOP: u8 = 1;
 pub const PUBLIC_STREAM_FRAME: u8 = 2;
 pub const WORKSPACE_UPLOAD_FRAME: u8 = 3;
+pub const HOME_COMMAND_TCP_FRAME: u8 = 4;
 
 pub fn socket_address(data_dir: &Path) -> io::Result<SocketAddr> {
     let directory = data_dir.canonicalize()?;
@@ -114,6 +115,48 @@ impl Read for PublicStream {
         self.remaining -= count as u32;
         Ok(count)
     }
+}
+
+/// Bind ephemeral loopback addresses for the exact service IDs. Keep the
+/// private control stream open until the command has physically exited.
+pub fn request_command_tcp_ports(
+    control: &mut UnixStream,
+    owner: u64,
+    service_ids: &[crate::ServiceId],
+) -> io::Result<Vec<u16>> {
+    validate_command_tcp_ids(service_ids)?;
+    let mut payload = vec![HOME_COMMAND_TCP_FRAME];
+    serde_json::to_writer(&mut payload, service_ids).map_err(io::Error::other)?;
+    send(control, owner, &payload)?;
+    let mut status = [0];
+    control.read_exact(&mut status)?;
+    match status[0] {
+        0 => service_ids.iter().map(|_| {
+            let mut port = [0; 2];
+            control.read_exact(&mut port)?;
+            let port = u16::from_be_bytes(port);
+            if port == 0 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok(port)
+        }).collect(),
+        1 => {
+            let mut message = String::new();
+            control.take(u16::MAX.into()).read_to_string(&mut message)?;
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, message))
+        }
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
+}
+
+pub fn validate_command_tcp_ids(service_ids: &[crate::ServiceId]) -> io::Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    if service_ids.is_empty() || service_ids.iter().any(|id| {
+        crate::ids::validate_alias(id.as_str()).is_err() || !seen.insert(id)
+    }) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Expected distinct TCP service IDs."));
+    }
+    Ok(())
 }
 
 pub fn request_workspace_file(

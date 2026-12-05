@@ -18,7 +18,9 @@ JSON scenario with a UUID `run_id`, replay `config`, dated `bars`, and optional
 `decisions` keyed by decision date and a fee policy. The runner emits one JSON
 line per newly settled day after the checkpoint and receipt commit together,
 followed by a run status line. The status and day commands read the accepted
-records without reopening the scenario.
+records without reopening the scenario. Pass `-` in place of `SCENARIO.json` to
+read the same scenario document from standard input. Both entry points use
+the shared scenario runner and receipt publisher.
 
 A scenario can select retained prices with `"archive_symbols": ["600519"]`.
 Provide exactly one market source, `bars` or `archive_symbols`. The archive
@@ -44,6 +46,14 @@ Open **持仓** on the same page to read saved positions and available cash.
 `GET /api/v4/trading/holdings` projects the owner’s book records in purchase
 date order. The row IDs are decimal strings, and purchase prices are the
 recorded book amounts. The page loads the portfolio on demand.
+
+Use **新增持仓** to record a position and its purchase journal entry.
+`POST /api/v4/trading/holdings` commits both rows with a durable receipt and
+returns the holding ID as a decimal string. Reuse the same `Idempotency-Key`
+to recover that ID. Reusing the key with different inputs returns a conflict.
+Each accepted addition retains one receipt for the life of the book so a later
+retry can recover the original command. Its compact JSON payload is at most
+203 bytes, excluding the storage key and document envelope.
 
 Use **保存** beside available cash to update its retained book amount.
 `GET /api/v4/trading/cash` returns the current amount and row version.

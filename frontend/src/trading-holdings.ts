@@ -1,5 +1,6 @@
 /** Owner-scoped book positions loaded when the portfolio is opened. */
 
+import { newIdempotencyKey } from './api/transport';
 import { t } from './i18n';
 import type { PluginHostV1 } from './plugins/ports';
 
@@ -11,10 +12,13 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1): voi
   const cash = cashForm?.querySelector<HTMLInputElement>('#tradingPortfolioCash');
   const save = cashForm?.querySelector<HTMLButtonElement>('button');
   const rows = root.querySelector<HTMLTableSectionElement>('#tradingPortfolioRows');
-  if (!details || !status || !content || !cashForm || !cash || !save || !rows) return;
+  const addForm = root.querySelector<HTMLFormElement>('#tradingAddHolding');
+  const addButton = addForm?.querySelector<HTMLButtonElement>('button');
+  if (!details || !status || !content || !cashForm || !cash || !save || !rows || !addForm || !addButton) return;
 
   let pending: AbortController | null = null;
   let cashVersion: string | null = null;
+  let pendingHolding: { input: string; key: string } | null = null;
   const load = async (): Promise<void> => {
     pending?.abort();
     if (!details.open) return;
@@ -78,6 +82,42 @@ export function mountTradingHoldings(root: HTMLElement, host: PluginHostV1): voi
         save.disabled = false;
       }
     });
+  });
+  const addHolding = async (): Promise<void> => {
+    if (pending) return;
+    const fields = new FormData(addForm);
+    const text = (name: string) => String(fields.get(name) ?? '');
+    const payload = {
+      symbol: text('symbol').trim(), asset_name: text('asset_name'),
+      shares: Number(text('shares')), buy_price: Number(text('buy_price')),
+      buy_date: text('buy_date'), note: text('note'),
+    };
+    const input = JSON.stringify(payload);
+    if (pendingHolding?.input !== input) pendingHolding = { input, key: newIdempotencyKey() };
+    const controller = new AbortController();
+    pending = controller;
+    addButton.disabled = true;
+    status.textContent = '';
+    let accepted = false;
+    try {
+      await host.api.trading.addHolding(payload, pendingHolding.key, controller.signal);
+      if (controller.signal.aborted) return;
+      pendingHolding = null;
+      addForm.reset();
+      accepted = true;
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        status.textContent = error instanceof Error ? error.message : t('context.saveFailed');
+      }
+    } finally {
+      addButton.disabled = false;
+      if (pending === controller) pending = null;
+    }
+    if (accepted) await load();
+  };
+  addForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    void addHolding();
   });
   details.addEventListener('toggle', () => void load());
   window.addEventListener('pagehide', () => pending?.abort());

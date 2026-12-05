@@ -7481,5 +7481,7 @@
   "trading.transactionDate": "Handelsdatum",
   "trading.buy": "Kauf",
   "trading.sell": "Verkauf",
-  "trading.transactionsEmpty": "Keine Transaktionen"
+  "trading.transactionsEmpty": "Keine Transaktionen",
+  "trading.addHolding": "Bestand hinzufügen",
+  "trading.assetName": "Name der Anlage"
 }

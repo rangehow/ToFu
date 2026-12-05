@@ -956,6 +956,11 @@
   ],
   "ownedRuntimeTables": [
     {
+      "table": "trading_holding_add_receipts",
+      "columns": ["request_id", "input_digest", "holding_id"],
+      "primaryKey": ["request_id"]
+    },
+    {
       "table": "trading_replay_runs",
       "columns": [
         "run_id",

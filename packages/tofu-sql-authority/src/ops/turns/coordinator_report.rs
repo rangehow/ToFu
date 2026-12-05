@@ -22,6 +22,13 @@ fn locked_record(session: &Session<'_>, namespace: &str, key: &str) -> OpResult<
 }
 
 pub(crate) fn require_scope(session: &Session<'_>, scope: &ReportScope) -> OpResult<()> {
+    if !scope_is_current(session, scope)? {
+        return fail("database_conflict", DENIED);
+    }
+    Ok(())
+}
+
+pub(super) fn scope_is_current(session: &Session<'_>, scope: &ReportScope) -> OpResult<bool> {
     let Ok(owner) = i64::try_from(scope.owner) else {
         return fail("database_protocol_error", "Invalid Coordinator owner");
     };
@@ -30,17 +37,14 @@ pub(crate) fn require_scope(session: &Session<'_>, scope: &ReportScope) -> OpRes
         &crate::params![&scope.coordinator_id, owner],
     )?
     else {
-        return fail("database_conflict", DENIED);
+        return Ok(false);
     };
     if !scope.matches_conversation_settings(&crate::codec::load(row.get("settings_json"))?) {
-        return fail("database_conflict", DENIED);
+        return Ok(false);
     }
     let binding_key = format!("{owner}:{}", digest(&scope.project_path));
     let binding = locked_record(session, COORDINATION_BINDING_NAMESPACE, &binding_key)?;
-    if !scope.matches_binding(&binding["value"], binding["version"].as_u64().unwrap_or(0)) {
-        return fail("database_conflict", DENIED);
-    }
-    Ok(())
+    Ok(scope.matches_binding(&binding["value"], binding["version"].as_u64().unwrap_or(0)))
 }
 
 pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
@@ -61,11 +65,11 @@ pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         owner,
         &json!(report.worker_claim),
     )?;
-    if !super::current_main_attempt(session, owner, conversation, &report.turn_id, &report.attempt_id, &report.task_id)?
-        .is_some_and(|(config, _, mode)| mode == "conversation_executor" && report.authorized_attempt(&config))
-    {
+    let Some((config, _, _)) = super::current_main_attempt(session, owner, conversation, &report.turn_id, &report.attempt_id, &report.task_id)?
+        .filter(|(config, _, mode)| mode == "conversation_executor" && report.authorized_attempt(config))
+    else {
         return fail("database_conflict", DENIED);
-    }
+    };
     require_scope(session, scope)?;
     let namespace = coordinator_report::head_namespace();
     let key = coordinator_report::head_key(scope.owner, &scope.project_path, digest);
@@ -110,6 +114,7 @@ pub(super) fn publish(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         };
         let version = head["version"].as_i64().unwrap_or(0);
         record_put(session, namespace, &key, version, &value)?;
+        super::router_report_notice::reserve(session, scope, &report_turn, &config)?;
         committed["value"] = receipt;
         return Ok(committed);
     } else if change.is_some() {

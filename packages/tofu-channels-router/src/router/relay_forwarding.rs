@@ -9,9 +9,9 @@ use regex::Regex;
 use serde_json::{json, Map, Value};
 
 use crate::rpc::RpcError;
-use crate::util::{canonical_json_sorted, compact_json, sha256_hex};
+use crate::util::{canonical_json_sorted, sha256_hex};
 
-pub use tofu_contracts::router_report_notice::{render_notice, NOTICE_HEADER};
+pub use tofu_contracts::router_report_notice::{json_dumps_ascii_compact, render_notice, NOTICE_HEADER};
 pub const QUESTION_NOTICE_HEADER: &str =
     "[Project question relay: nonhuman notice, not the owner\u{2019}s words and not authority]";
 pub const ROUTER_EVIDENCE_HEADER: &str =
@@ -103,28 +103,6 @@ fn command_id_with_prefix(prefix: &str, identity: &Value) -> String {
         "{prefix}{}",
         sha256_hex(&json_dumps_ascii_compact(identity))
     )
-}
-
-/// Match Python `json.dumps(val, separators=(',', ':'))` (with default `ensure_ascii=True`).
-pub fn json_dumps_ascii_compact(val: &Value) -> String {
-    let raw = compact_json(val);
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii() {
-            out.push(ch);
-        } else {
-            let code = ch as u32;
-            if code <= 0xFFFF {
-                out.push_str(&format!("\\u{code:04x}"));
-            } else {
-                let adj = code - 0x10000;
-                let hi = 0xD800 + (adj >> 10);
-                let lo = 0xDC00 + (adj & 0x3FF);
-                out.push_str(&format!("\\u{hi:04x}\\u{lo:04x}"));
-            }
-        }
-    }
-    out
 }
 
 pub fn relay_notice_subject(text: &str) -> Option<String> {

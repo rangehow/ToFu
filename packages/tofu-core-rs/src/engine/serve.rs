@@ -2391,6 +2391,32 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         assignment_delivery::execute(ctx, &job, task_id, &claim);
         return;
     }
+    if job["taskKind"] == tofu_contracts::router_report_notice::JOB_KIND {
+        let quiet_until_ms = match tofu_channels_router::router::owner_ops::report_quiet_end_ms(now_unix_ms()) {
+            Ok(value) => value,
+            Err(_) => {
+                eprintln!("tofu-engine serve: could not establish local Router quiet hours");
+                return;
+            }
+        };
+        let delivery = tofu_contracts::router_report_notice::Delivery {
+            user_id: ctx.owner_user_id,
+            task_id: task_id.to_owned(),
+            worker_claim: tofu_contracts::coordinator_report::WorkerClaim {
+                worker_id: claim.worker_id.clone(),
+                fencing_token: claim.fencing_token,
+            },
+            quiet_until_ms,
+        };
+        let payload = serde_json::to_value(&delivery).expect("serialize Router report delivery");
+        let command_id = format!("{task_id}:delivery:{}", claim.fencing_token);
+        if let Err(error) = ctx.client.command(
+            tofu_contracts::router_report_notice::DELIVER_OPERATION, payload.as_object(), Some(&command_id), None,
+        ) {
+            eprintln!("tofu-engine serve: Router report delivery failed: {}", error.code);
+        }
+        return;
+    }
     if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
     {
         orchestration_text_role::execute(ctx, &job, task_id, &claim);
@@ -3934,6 +3960,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     }
     if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedAssignmentPublication"] == 1 {
         kinds.push(tofu_contracts::assignment_publication::JOB_KIND);
+    }
+    if storage_health[tofu_contracts::router_report_notice::CAPABILITY] == 1 {
+        kinds.push(tofu_contracts::router_report_notice::JOB_KIND);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {

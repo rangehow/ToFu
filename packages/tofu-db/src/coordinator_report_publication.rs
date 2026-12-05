@@ -28,16 +28,28 @@ pub(crate) fn require_scope(
     tx: &mut AuthorityTransaction,
     scope: &ReportScope,
 ) -> io::Result<()> {
+    if !scope_is_current(database, tx, scope)? {
+        return Err(conflict_fence(DENIED));
+    }
+    Ok(())
+}
+
+pub(crate) fn scope_is_current(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    scope: &ReportScope,
+) -> io::Result<bool> {
     let owner = tx.owner_user_id();
     let tenant = tx.tenant_id();
     let conversation = &scope.coordinator_id;
     if scope.owner != owner {
-        return Err(conflict_fence(DENIED));
+        return Ok(false);
     }
-    let (_, settings) = crate::conversation_header::sync_header(database, tx, conversation)?
-        .ok_or_else(|| conflict_fence(DENIED))?;
+    let Some((_, settings)) = crate::conversation_header::sync_header(database, tx, conversation)? else {
+        return Ok(false);
+    };
     if !scope.matches_conversation_settings(&Value::Object(settings)) {
-        return Err(conflict_fence(DENIED));
+        return Ok(false);
     }
     let binding_key = format!("{owner}:{}", digest(&scope.project_path));
     let binding_entity = versioned_document::record_key(
@@ -46,20 +58,16 @@ pub(crate) fn require_scope(
         COORDINATION_BINDING_NAMESPACE,
         &binding_key,
     )?;
-    let (binding, binding_version) = versioned_document::get_value_with_version(
+    let Some((binding, binding_version)) = versioned_document::get_value_with_version(
         database,
         tx,
         &binding_entity,
         COORDINATION_BINDING_NAMESPACE,
         &binding_key,
-    )?
-    .ok_or_else(|| conflict_fence(DENIED))?;
+    )? else { return Ok(false); };
     let binding: Value =
         serde_json::from_slice(&binding).map_err(|_| integrity("Invalid Coordinator binding"))?;
-    if !scope.matches_binding(&binding, binding_version) {
-        return Err(conflict_fence(DENIED));
-    }
-    Ok(())
+    Ok(scope.matches_binding(&binding, binding_version))
 }
 
 pub(crate) fn publish(
@@ -82,7 +90,7 @@ pub(crate) fn publish(
         false,
         false,
     )?;
-    if !crate::turn::current_main_attempt_config(
+    let config = crate::turn::current_main_attempt_config(
         database,
         tx,
         conversation,
@@ -90,11 +98,7 @@ pub(crate) fn publish(
         &report.attempt_id,
         &report.task_id,
         Some("conversation_executor"),
-    )?
-    .is_some_and(|config| report.authorized_attempt(&config))
-    {
-        return Err(conflict_fence(DENIED));
-    }
+    )?.filter(|config| report.authorized_attempt(config)).ok_or_else(|| conflict_fence(DENIED))?;
     require_scope(database, tx, scope)?;
     let namespace = coordinator_report::head_namespace();
     let logical_key = coordinator_report::head_key(owner, &scope.project_path, digest);
@@ -173,6 +177,7 @@ pub(crate) fn publish(
                 updated_at_ms: now_ms,
             },
         )?;
+        crate::router_report_delivery::reserve(database, tx, scope, &report_turn, &config, now_ms)?;
     } else if change.is_some() {
         return Err(integrity(coordinator_report::INVALID_HEAD));
     }

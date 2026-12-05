@@ -9,12 +9,22 @@ use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report::{
     Publication, ReportRequest, ReportScope, WorkerClaim, ATTEMPT_SCOPE, PUBLISH_OPERATION,
 };
+use tofu_db::router_report_notice::{
+    Delivery, Reservation, ATTEMPT_DESTINATION, DELIVER_OPERATION, JOB_KIND,
+};
 
 const SOURCE: &str = "relay-project-coordinator";
 const ROUTER: &str = "relay-global-router";
 
 fn digest(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
 }
 
 #[test]
@@ -81,6 +91,12 @@ fn verify(sqlite: bool) {
         coordinator_id: SOURCE.into(),
         binding_revision: 1,
     };
+    let router_scope = ReportScope {
+        owner: 1,
+        project_path: router_path.to_str().unwrap().into(),
+        coordinator_id: ROUTER.into(),
+        binding_revision: 1,
+    };
     let principal = json!({"kind":"user","subject_id":"report-relay-owner","owner_user_id":1,
         "tenant_id":if sqlite { Value::Null } else { json!("1") }, "scopes":[]});
     let pair = seed(
@@ -89,20 +105,17 @@ fn verify(sqlite: bool) {
             "user_id":1,"conversation_id":SOURCE,"command_id":"report-relay-pair",
             "input_projection":{"content":"Post the fixture report."},"dispatch_mode":"conversation_executor","dispatch_worker":true,
             "dispatch_principal":principal,"config":{"model":"fixture",
-                ATTEMPT_SCOPE:scope,"_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+                ATTEMPT_SCOPE:scope, ATTEMPT_DESTINATION:router_scope,
+                "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
         }),
         "report-relay-pair",
     );
     let attempt = &pair["attempt"];
     let task = attempt["taskId"].as_str().unwrap();
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as u64;
     let job = seed(
         "worker_job.claim_next",
         json!({
-            "user_id":1,"task_kinds":["conversation-attempt"],"worker_id":"relay-fixture-worker","now_ms":now_ms,"lease_ms":60000,
+            "user_id":1,"task_kinds":["conversation-attempt"],"worker_id":"relay-fixture-worker","now_ms":now_ms(),"lease_ms":60000,
         }),
         "relay-fixture-claim",
     );
@@ -130,14 +143,69 @@ fn verify(sqlite: bool) {
         }),
         "relay-fixture-start",
     );
-    let receipt = client
-        .command(
-            PUBLISH_OPERATION,
-            serde_json::to_value(&report).unwrap().as_object(),
-            Some(&report.command_id(digest)),
-            None,
+    let publish = |report: &Publication| {
+        client
+            .command(
+                PUBLISH_OPERATION,
+                serde_json::to_value(&report).unwrap().as_object(),
+                Some(&report.command_id(digest)),
+                None,
+            )
+            .unwrap()
+    };
+    let mut held_report = report.clone();
+    held_report.request.idempotency_key = "quiet-report".into();
+    let held = publish(&held_report);
+    let reservation = |turn: &Value| {
+        Reservation::from_attempt(
+            &report.scope,
+            turn.as_str().unwrap(),
+            &json!({ATTEMPT_DESTINATION:router_scope}),
         )
-        .unwrap();
+        .unwrap()
+    };
+    let held_task = reservation(&held["turnId"]).task_id(digest);
+    let held_job = seed(
+        "worker_job.claim_next",
+        json!({
+            "user_id":1,"task_kinds":[JOB_KIND],"worker_id":"quiet-relay-fixture-worker","now_ms":now_ms(),"lease_ms":60000,
+        }),
+        "quiet-report-claim",
+    );
+    assert_eq!(held_job["taskId"], held_task);
+    let quiet_end = now_ms() + 60 * 60 * 1_000;
+    let quiet_delivery = Delivery {
+        user_id: 1,
+        task_id: held_task.clone(),
+        worker_claim: WorkerClaim {
+            worker_id: "quiet-relay-fixture-worker".into(),
+            fencing_token: held_job["fencingToken"].as_u64().unwrap(),
+        },
+        quiet_until_ms: Some(quiet_end),
+    };
+    assert_eq!(
+        client
+            .command(
+                DELIVER_OPERATION,
+                serde_json::to_value(&quiet_delivery).unwrap().as_object(),
+                Some("quiet-report-delivery"),
+                None,
+            )
+            .unwrap(),
+        json!({"outcome":"held","availableAtMs":quiet_end})
+    );
+    let read_job = |task: &str| {
+        client
+            .query(
+                "worker_job.get",
+                json!({"user_id":1,"task_id":task}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(read_job(&held_task)["status"], "suspended");
+    let receipt = publish(&report);
     let report_id = receipt["turnId"].as_str().unwrap();
     assert_eq!(receipt, report.receipt(report_id));
     let source = client
@@ -155,6 +223,45 @@ fn verify(sqlite: bool) {
         source["projection"]["content"],
         "Project relay fixture\n\nVerified internal notice body"
     );
+    let active_task = reservation(&receipt["turnId"]).task_id(digest);
+    assert_eq!(read_job(&active_task)["status"], "queued");
+    // A child-local timezone makes noon independent of the host's quiet hours.
+    let utc_hour = (now_ms() / 3_600_000) % 24;
+    let timezone = format!("Etc/GMT{:+}", utc_hour as i64 - 12);
+    let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    provider.set_nonblocking(true).unwrap();
+    client
+        .command(
+            "model_routing.commit",
+            super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1)
+                .as_object(),
+            Some("relay-fixture-local-model"),
+            None,
+        )
+        .unwrap();
+    drop(server);
+    let _resident = start_server_at_connection(root.clone(), connection, |_, command| {
+        command.env_remove("TOFU_PROCESS_ROLE").env("TZ", timezone);
+    });
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    loop {
+        let job = read_job(&active_task);
+        if job["status"] == "completed" {
+            assert_eq!(job["resultRef"], active_task);
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Router report stayed unserved: {job}"
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert_eq!(publish(&report), receipt);
+    assert_eq!(read_job(&held_task)["status"], "suspended");
+    assert_eq!(
+        provider.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
     let destination = client
         .query(
             "turn.sync.snapshot",
@@ -166,32 +273,18 @@ fn verify(sqlite: bool) {
             None,
         )
         .unwrap();
-    // The legacy command hashes compact ASCII JSON. These fixture identities
-    // contain only ASCII, so no separate production renderer is needed here.
-    let command_id = format!(
-        "router-relay:{}",
-        digest(&json!([1, SOURCE, report_id]).to_string())
+    let turns = destination["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 1, "{destination}");
+    assert_eq!(turns[0]["turnId"], active_task);
+    assert_eq!(turns[0]["projection"]["origin"]["initiator"], "peer");
+    assert_eq!(
+        turns[0]["projection"]["origin"]["sourceConversationId"],
+        SOURCE
     );
-    let held = json!({
-        "namespace":"router.proactive.held.v1","key":format!("1:{}", &digest(&format!("report:{command_id}"))[..32]),"user_id":1,
-    });
-    let held = match &sqlite_authority {
-        Some(sql) => sql.query_fixture("record.get", held),
-        None => client
-            .query("record.get", held.as_object(), None, None)
-            .unwrap(),
-    };
-    let submitted = destination["turns"]
-        .as_array()
-        .expect("owned Router snapshot")
-        .iter()
-        .any(|turn| {
-            turn["projection"]["origin"]["initiator"] == "peer"
-                && turn["projection"]["origin"]["sourceConversationId"] == SOURCE
-                && turn["projection"]["content"]
-                    .as_str()
-                    .is_some_and(|content| content.contains(report_id))
-        });
-    assert!(submitted || held["value"]["payload"]["turnId"] == report_id,
-        "available Global Router lost published report {report_id}: transcript={destination}, quiet_hold={held}");
+    let content = turns[0]["projection"]["content"].as_str().unwrap();
+    assert!(content.contains(report_id) && content.contains("Verified internal notice body"));
+    assert!(
+        destination["attempts"].as_array().unwrap().is_empty(),
+        "{destination}"
+    );
 }

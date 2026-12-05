@@ -5026,6 +5026,12 @@
       "receiptRequired": true
     },
     {
+      "name": "project.coordinator.report.relay",
+      "kind": "command",
+      "table": "storage_records",
+      "receiptRequired": true
+    },
+    {
       "name": "project.dispatch.commit",
       "kind": "command",
       "table": "storage_records",

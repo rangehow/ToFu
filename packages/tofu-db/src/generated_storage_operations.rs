@@ -2,9 +2,9 @@
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 71;
 pub const STORAGE_REGISTRY_VERSION: u32 = 60;
-pub const STORAGE_OPERATION_COUNT: usize = 395;
+pub const STORAGE_OPERATION_COUNT: usize = 396;
 pub const STORAGE_OPERATIONS_SHA256: &str =
-    "9cfc480646d75e215c5ea317c20f5dcc9588215f6d7bb44cf8007cf879dd0579";
+    "f7f8cb6dcca904fbd0a42684bef44107189512605f50c4de228a585a52f33547";
 
 pub const EVENT_READ_GUARD_CONTRACT: &str = "event-read-guard/v1";
 pub const EVENT_READ_GUARD_SCOPED_CONTRACT: &str = "event-read-guard/v2";
@@ -1950,6 +1950,15 @@ pub static STORAGE_OPERATIONS: &[StorageOperationMetadata] = &[
     },
     StorageOperationMetadata {
         name: "project.coordinator.report.publish",
+        domain: "turns",
+        kind: StorageOperationKind::Command,
+        receipt_required: true,
+        receipt_when_true: None,
+        transaction_timeout_millis: None,
+        owner_scope: StorageOwnerScope::HandlerEnforced,
+    },
+    StorageOperationMetadata {
+        name: "project.coordinator.report.relay",
         domain: "turns",
         kind: StorageOperationKind::Command,
         receipt_required: true,

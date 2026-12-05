@@ -11,6 +11,7 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report;
+use tofu_db::router_report_notice;
 
 use crate::client::{unix_ms_after, ClientConfig, SessionConnector};
 
@@ -95,6 +96,7 @@ impl SessionConnector for SqlConnector {
             project_integration: false,
             assignment_publication: false,
             coordinator_report_publication: false,
+            router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
@@ -164,6 +166,8 @@ impl SessionConnector for SqlConnector {
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.coordinator_report_publication = self.backend == "sqlite" && session.worker_owner_scope
             && health[coordinator_report::PUBLICATION_CAPABILITY] == 1;
+        session.router_report_notice = self.backend == "sqlite" && session.worker_owner_scope
+            && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
@@ -240,6 +244,7 @@ struct SqlSession {
     project_integration: bool,
     assignment_publication: bool,
     coordinator_report_publication: bool,
+    router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
@@ -1584,6 +1589,16 @@ impl SessionTransport for SqlSession {
                 return Ok(refusal("database_forbidden", "Coordinator report request escaped the configured owner"));
             }
         }
+        let router_report_delivery = operation == router_report_notice::DELIVER_OPERATION;
+        if router_report_delivery {
+            if !self.router_report_notice {
+                return Ok(refusal("database_unsupported", "Router report delivery requires the scoped Worker authority"));
+            }
+            let delivery = serde_json::from_value::<router_report_notice::Delivery>(Value::Object(payload.clone()));
+            if !delivery.is_ok_and(|delivery| delivery.user_id == self.owner && delivery.valid()) {
+                return Ok(refusal("database_forbidden", "Router report delivery escaped the configured owner"));
+            }
+        }
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
             && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
         {
@@ -1621,7 +1636,7 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if integration_command || assignment_publication || coordinator_report_publication
+        } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
             || account_patch.is_some() || report_read_update || report_link_create {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list

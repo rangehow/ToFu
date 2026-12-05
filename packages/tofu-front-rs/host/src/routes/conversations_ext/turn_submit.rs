@@ -588,7 +588,12 @@ pub(super) async fn submit(
         ATTEMPT_DISPATCH_REQUEST_STARTED_AT_MS_CONFIG_KEY.into(),
         json!(request_started_at_ms),
     );
+    let relay_destination = tofu_contracts::router_report_notice::ATTEMPT_DESTINATION;
+    config.remove(relay_destination);
     if let Some(scope) = coordinator {
+        if let Some(destination) = crate::routes::router::coordinator_report_destination(routes, owner, &scope).await {
+            config.insert(relay_destination.into(), json!(destination));
+        }
         config.insert(COORDINATOR_REPORT_SCOPE.into(), scope);
     }
     let mut input_projection = json!({

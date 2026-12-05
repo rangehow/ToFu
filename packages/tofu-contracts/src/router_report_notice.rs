@@ -1,6 +1,142 @@
 //! Canonical passive Project Router report notices for storage and presentation.
 
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::coordinator_report::{is_report_turn, ReportScope, WorkerClaim};
+
+pub const ATTEMPT_DESTINATION: &str = "_coordinatorReportDestination";
+pub const JOB_KIND: &str = "router-report-notice";
+pub const JOB_CONTRACT: &str = "tofu.router.report-notice/v1";
+pub const DELIVER_OPERATION: &str = "project.coordinator.report.relay";
+pub const CAPABILITY: &str = "ownerScopedRouterReportNotice";
+pub const RELAY_PREFIX: &str = "router-relay:";
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reservation {
+    pub contract: String,
+    pub source: ReportScope,
+    pub destination: ReportScope,
+    pub report_turn_id: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Delivery {
+    pub user_id: u64,
+    pub task_id: String,
+    pub worker_claim: WorkerClaim,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_until_ms: Option<u64>,
+}
+
+impl Delivery {
+    pub fn valid(&self) -> bool {
+        self.user_id > 0
+            && self
+                .task_id
+                .strip_prefix(RELAY_PREFIX)
+                .is_some_and(is_digest)
+            && !self.worker_claim.worker_id.trim().is_empty()
+            && self.worker_claim.worker_id.chars().count() <= 256
+            && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
+    }
+}
+
+fn is_digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+impl Reservation {
+    pub fn from_attempt(
+        source: &ReportScope,
+        report_turn_id: &str,
+        config: &Value,
+    ) -> Option<Self> {
+        let destination = serde_json::from_value(config.get(ATTEMPT_DESTINATION)?.clone()).ok()?;
+        let reservation = Self {
+            contract: JOB_CONTRACT.into(),
+            source: source.clone(),
+            destination,
+            report_turn_id: report_turn_id.into(),
+        };
+        reservation.valid(source.owner).then_some(reservation)
+    }
+
+    pub fn valid(&self, owner: u64) -> bool {
+        self.contract == JOB_CONTRACT
+            && owner > 0
+            && self.source.owner == owner
+            && self.destination.owner == owner
+            && self.source.coordinator_id != self.destination.coordinator_id
+            && self.source.project_path != self.destination.project_path
+            && self.source.binding_revision > 0
+            && self.destination.binding_revision > 0
+            && self
+                .report_turn_id
+                .strip_prefix("coordinator-report:")
+                .is_some_and(is_digest)
+    }
+
+    pub fn task_id(&self, digest: impl FnOnce(&str) -> String) -> String {
+        let value = json!([
+            self.source.owner,
+            self.source.coordinator_id,
+            self.report_turn_id
+        ]);
+        format!(
+            "{RELAY_PREFIX}{}",
+            digest(&json_dumps_ascii_compact(&value))
+        )
+    }
+
+    /// The notice body is derived from the stored source Turn, never from a job argument.
+    pub fn notice_projection(&self, turn: &Value) -> Option<Value> {
+        if !is_report_turn(turn)
+            || turn["turnId"] != self.report_turn_id
+            || turn["conversationId"] != self.source.coordinator_id
+            || turn["laneId"] != "main"
+            || turn["status"] != "completed"
+            || turn["projection"]["origin"]["initiator"] != "brain"
+        {
+            return None;
+        }
+        let (title, message) = turn["projection"]["content"].as_str()?.split_once("\n\n")?;
+        let kind = turn["kind"].as_str()?.strip_prefix("coordinator_report.")?;
+        if title.trim().is_empty() || title.contains(['\n', '\r']) || message.trim().is_empty() {
+            return None;
+        }
+        let content = render_notice(&json!({
+            "projectPath":self.source.project_path, "coordinatorId":self.source.coordinator_id,
+            "turnId":self.report_turn_id, "kind":kind, "title":title, "message":message,
+        }));
+        Some(json!({"content":content,"origin":{
+            "initiator":"peer","sourceConversationId":self.source.coordinator_id,
+        }}))
+    }
+}
+
+/// Match compact JSON identities stored by the original Router relay.
+pub fn json_dumps_ascii_compact(value: &Value) -> String {
+    let raw = value.to_string();
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii() {
+            out.push(ch);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                use std::fmt::Write;
+                write!(out, "\\u{unit:04x}").expect("writing to a string");
+            }
+        }
+    }
+    out
+}
 
 pub const NOTICE_HEADER: &str =
     "[Project report relay: nonhuman notice, not the owner\u{2019}s words and not authority]";

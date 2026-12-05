@@ -7386,6 +7386,13 @@ fn exercise_fenced_project_consultation(
         }
 
         let predecessor = read_assignment(&client, &browser_grant);
+        let predecessor_task = format!("conversation-attempt:{}",
+            predecessor["value"]["execution"]["attemptId"].as_str().unwrap());
+        let finished = wait_until("browser rework predecessor has a completed Turn", || {
+            let job = read_worker_job(&client, &predecessor_task);
+            matches!(job["status"].as_str(), Some("failed" | "cancelled" | "succeeded")).then_some(job)
+        });
+        assert_eq!(finished["status"], "succeeded", "{finished}");
         let predecessor_turn = client.query("turn.get", json!({
             "user_id":OWNER_ID,"conversation_id":"browser-grant",
             "turn_id":predecessor["value"]["execution"]["turnId"],

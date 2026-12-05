@@ -168,7 +168,7 @@ fn verify(root: PathBuf, connection: Value) {
     assert_eq!(first["data"]["users"].as_array().unwrap().len(), 1);
     assert_eq!(second["data"]["users"].as_array().unwrap().len(), 1);
     let records = [&first["data"]["users"][0], &second["data"]["users"][0]];
-    for (record, (account, owner)) in records.into_iter().zip([(NEIGHBOR, OWNER + 1), (ACCOUNT, OWNER)]) {
+    for (record, (account, owner)) in records.into_iter().zip([(ACCOUNT, OWNER), (NEIGHBOR, OWNER + 1)]) {
         assert_eq!(record["id"], account);
         assert_eq!(record["owner_id"], owner);
         assert!(record.get("password_hash").is_none());

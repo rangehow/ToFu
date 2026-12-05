@@ -31,6 +31,52 @@ the Rust manager manifest as its checkout sentinel. Manager reload compares
 the executable on disk with the running image and re-executes the recorded
 launch path when a new image has been installed.
 
+## Published server releases and application readiness
+
+A checkout build output is a development artifact: any concurrent build or
+manual copy can replace it, so it is not a serving authority. The manager
+therefore resolves a published release first:
+
+1. explicit `TOFU_SERVER_BINARY`;
+2. `<project>/data/releases/current/tofu-server`;
+3. the retained ready build at `target/tofu-managed-server/current`;
+4. checkout release/debug outputs;
+5. `PATH`.
+
+`supervisor.sh` pins the same published path for every manager child when the
+variable is unset, so a supervisor restart cannot silently fall back to a
+mutable output.
+
+`scripts/release_server.sh` publishes one immutable directory per executable
+digest under `data/releases/<sha256>/`, records `manifest.json` (source
+revision, dirty flag, build and publication times), switches `current`
+atomically, restarts the managed worker, waits until `/api/health` reports the
+published digest, and runs `scripts/smoke_server.sh`. A digest mismatch or a
+smoke failure switches `current` back to the previous release and restarts it.
+`--require-clean` refuses a publication from a modified checkout;
+`--source-revision` records the committed revision a clean build was made from.
+`--manager <binary>` also publishes the lifecycle manager under
+`data/releases/manager/<sha256>/` and points `manager-current` at it;
+`supervisor.sh` prefers that published manager over `target/release` so a
+concurrent workspace build cannot replace the lifecycle owner either.
+
+Application readiness is deeper than process liveness. `/api/ready` (and
+`/health/ready`, `/health/startup`) returns `200` only when the SPA shell is
+renderable and the Settings-critical native routes are wired by this binary:
+`index.html` carries exactly one asset marker, the Vite manifest resolves the
+main entry, the referenced JavaScript file exists, `GET`/`POST`
+`/api/v4/server-config` and `GET /api/v4/model-routing` are owned by their
+native modules, and `/api/v4/auth/mode` is a published operation. Otherwise it
+returns `503` with a `checks` object naming the failed surface. `/api/health`
+remains a pure liveness/identity endpoint.
+
+The manager repeats the check over HTTP after `/api/ready` reports ready: `/`
+must return the application shell (not the sign-in or frontend-unavailable
+page), `/api/v4/server-config` and `/api/v4/model-routing` must not answer
+`404`/`405`/`5xx`, and `/api/v4/auth/mode` must answer `2xx`. A live worker
+that fails any check is reported unready with the failing surface instead of
+being marked running.
+
 ## Entry points and owners
 
 | Concern | Sole owner | Public entry point |

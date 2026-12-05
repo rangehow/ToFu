@@ -738,7 +738,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let private_request = json!({"node_id":"file-consumer", "url":service.endpoint()});
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, private_request.to_string().as_bytes()).await.0, 400);
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
-        json!({"operation":"share_http_service","service_id":id,"endpoint":service.endpoint(),"paired_nodes":true})
+        json!({"operation":"share_named_service","service_id":url,"paired_nodes":true})
     } else {
         json!({"operation":"share_public_site","endpoint":site,"paired_nodes":true})
     };
@@ -751,7 +751,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
         assert_eq!(heads.load(Ordering::SeqCst), 0);
     }
-    if named { assert_eq!(draft["data"]["preview"]["address"], url); }
+    if named {
+        let preview = &draft["data"]["preview"];
+        assert_eq!(preview["address"], url);
+        assert_eq!(preview["intent"]["operation"], "share_http_service");
+        assert_eq!(preview["intent"]["endpoint"], service.endpoint());
+        assert_eq!(preview["intent"]["paired_nodes"], true);
+    }
     let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
     let approval = if follows_delegation {
         assert_eq!(draft["data"]["preview"]["intent"]["follow_delegated_providers"], true);

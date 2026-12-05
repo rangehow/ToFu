@@ -8,6 +8,7 @@
 //! - `tofu-sql-authority unported`
 //! - `tofu-sql-authority status [--root <project_root>] [--json]`
 //! - `tofu-sql-authority preflight [--root <project_root>] [--json]`
+//! - `tofu-sql-authority preflight-import-source --db <offline_snapshot> [--json]`
 //! - `tofu-sql-authority backup [--root <project_root>] [--json]`
 //! - `tofu-sql-authority baseline [--root <project_root>] [--json]`
 //! - `tofu-sql-authority integrity-check [--root <project_root>] [--json]`
@@ -67,6 +68,10 @@ enum Command {
         json_output: bool,
     },
     InitSqlite {
+        db: PathBuf,
+        json_output: bool,
+    },
+    PreflightImportSource {
         db: PathBuf,
         json_output: bool,
     },
@@ -305,7 +310,7 @@ where
             };
             return Ok(Command::PgMaintenance { action, dsn, dsn_file, json_output });
         }
-        "init-sqlite" => {
+        operation @ ("init-sqlite" | "preflight-import-source") => {
             let mut db = None;
             let mut json_output = false;
             let mut index = 1usize;
@@ -320,9 +325,13 @@ where
                 }
             }
             let Some(db) = db else {
-                return Err("init-sqlite requires --db".into());
+                return Err(format!("{operation} requires --db"));
             };
-            return Ok(Command::InitSqlite { db, json_output });
+            return Ok(if operation == "init-sqlite" {
+                Command::InitSqlite { db, json_output }
+            } else {
+                Command::PreflightImportSource { db, json_output }
+            });
         }
         "settle-source" => {
             let mut db = None;
@@ -876,7 +885,7 @@ where
                 || other == "--allow-schema-migration" => {}
         other => {
             return Err(format!(
-                "unknown command {other:?}; expected serve, unported, pg-migrate, pg-integrity-check, resolve-sqlite-authority, \
+                "unknown command {other:?}; expected serve, unported, pg-migrate, pg-integrity-check, preflight-import-source, resolve-sqlite-authority, \
                  sqlite-cutover, status, preflight, backup, baseline, integrity-check, restore, \
                  retire-fastpath, cutover-check, handoff, integration-status, inspect, or deep-clean"
             ));
@@ -1287,6 +1296,9 @@ fn main() {
             emit_maintenance_result(outcome, json_output)
         }
         Command::InitSqlite { db, json_output } => emit_maintenance_result(maintenance::init_sqlite(&db), json_output),
+        Command::PreflightImportSource { db, json_output } => {
+            emit_maintenance_result(maintenance::preflight_import_source(&db), json_output)
+        }
         Command::SettleSource { db, execute, max_rows, json_output } => {
             emit_maintenance_result(maintenance::settle_source(&db, execute, max_rows), json_output)
         }

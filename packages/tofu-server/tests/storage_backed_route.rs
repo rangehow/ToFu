@@ -3066,12 +3066,13 @@ fn native_dag_runs_a_dependency_and_opens_one_coordinator_turn() {
         {"nodeId":"second","title":"Synthesize","promptSpec":"Synthesize fixture","model":"fixture","dependsOn":["first"]}
     ]}).to_string();
     let mut stream = TcpStream::connect(server.address).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    // Admission waits for the worker launch before writing the HTTP response.
+    stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
     stream.write_all(format!(
         "POST /api/v4/projects/dags?project_path=%2Ffixture%2Fdag HTTP/1.1\r\nHost: test\r\nContent-Type: application/json\r\nIdempotency-Key: fixture-dag\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len(),
     ).as_bytes()).unwrap();
     let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
+    stream.read_to_string(&mut response).expect("read DAG admission response");
     assert!(response.starts_with("HTTP/1.1 200"), "{response}");
     for call in ["first worker", "dependent worker", "coordinator wake"] {
         model_calls.recv_timeout(FIXTURE_STARTUP_TIMEOUT)

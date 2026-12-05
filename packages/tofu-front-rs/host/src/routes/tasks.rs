@@ -3730,7 +3730,7 @@ async fn handle_task_request_payload(
         Ok(None) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let conversation = record["conv_id"].as_str().unwrap_or_default();
+    let conversation = record.get("conv_id").and_then(Value::as_str).unwrap_or_default();
     if parent != task_id {
         let lookup = Map::from_iter([
             ("task_ids".into(), json!([parent])),

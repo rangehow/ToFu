@@ -9,6 +9,7 @@ pub mod build_ops;
 pub mod error;
 pub mod harvest_pipeline;
 pub mod insight_recommend;
+pub mod overleaf_build;
 pub mod overleaf_ops;
 pub mod paper_tools;
 pub mod pdf_fidelity;

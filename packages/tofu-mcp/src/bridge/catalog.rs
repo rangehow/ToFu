@@ -102,6 +102,15 @@ impl Bridge {
             .collect()
     }
 
+    /// Existing discovery output, including catalog-preserving idle parking.
+    pub(crate) fn live_tool_catalog_snapshot(&self) -> Option<Vec<Value>> {
+        let state = self.lock();
+        if !state.started || state.servers.is_empty() {
+            return None;
+        }
+        Some(catalog_rows(&state).iter().map(catalog_snapshot_row).collect())
+    }
+
     /// `get_tool_catalog_projection`: the internal rows and their fingerprint.
     pub fn get_tool_catalog_projection(&self) -> (String, Vec<Value>) {
         let rows = catalog_rows(&self.lock());

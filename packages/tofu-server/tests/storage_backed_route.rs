@@ -107,6 +107,9 @@ mod attended_deadline;
 #[cfg(target_os = "linux")]
 #[path = "support/attended_tool_budget.rs"]
 mod attended_tool_budget;
+#[cfg(target_os = "linux")]
+#[path = "support/attended_token_budget.rs"]
+mod attended_token_budget;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]

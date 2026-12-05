@@ -1,0 +1,241 @@
+//! An attended token cap must constrain the model before transport entry.
+use super::swarm_dispatch::{MODEL, connect_authority, read_request, send, start_swarm_resident};
+use super::*;
+use tofu_core_rs::engine::storage_v2::{
+    WorkerClaim, claim_next_worker_job, read_attempt, read_turn_record, start_attempt,
+};
+
+#[test]
+fn sqlite_attended_token_budget_refuses_before_model_transport() {
+    let root = scratch("sqlite-attended-token-budget");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    verify(
+        root,
+        json!({
+            "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+            "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+        }),
+        None,
+    );
+}
+
+#[test]
+#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_attended_token_budget_refuses_before_model_transport() {
+    let root = scratch("tofudb-attended-token-budget");
+    let authority = start_native_authority(&root, false);
+    verify(
+        root,
+        json!({
+            "host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
+        }),
+        Some("1"),
+    );
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+fn verify(root: PathBuf, connection: Value, tenant: Option<&str>) {
+    let client = connect_authority(&root, &connection);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
+    catalog["document"]["models"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+    catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+        "input":0,"output":0,"cache_read":0,"cache_write":0,"currency":"USD","unit":"per_million_tokens",
+    });
+    client
+        .command(
+            "model_routing.commit",
+            catalog.as_object(),
+            Some("token-budget-catalog"),
+            None,
+        )
+        .unwrap();
+    let principal = json!({"kind":"user","subject_id":"token-budget-owner",
+        "owner_user_id":1,"tenant_id":tenant,"scopes":[]});
+    let cases = [
+        ("legacy-running", Some(1024_u64), None, None),
+        ("zero-cap", Some(0), None, None),
+        ("finite-cap", Some(1024), None, None),
+        ("max-cap", Some(9_007_199_254_740_991), None, None),
+        (
+            "combined-cap",
+            Some(1024),
+            Some(1),
+            Some(now_ms() / 1000 + 3600),
+        ),
+        ("no-tools", None, Some(0), None),
+        ("unbounded", None, None, None),
+    ];
+    let mut attempts = Vec::new();
+    let mut old_fence = None;
+    for (name, tokens, tools, deadline) in cases {
+        let create = json!({"conv_id":name,"user_id":1});
+        client
+            .command(
+                "conversation.create",
+                create.as_object(),
+                Some(&format!("{name}-conversation")),
+                None,
+            )
+            .unwrap();
+        let command = format!("{name}-pair");
+        let limits = json!({"max_tokens":tokens,"max_tool_calls":tools,"deadline":deadline});
+        let body = json!({"conversation_id":name,"user_id":1,"command_id":command,
+            "input_projection":{"content":format!("Token preflight case {name}.")},
+            "dispatch_mode":"conversation_executor","dispatch_worker":true,"dispatch_principal":principal,
+            "config":{"model":MODEL,"executionLimits":limits,
+                "_conversationExecutionIdentity":{"version":1,"attended":true,"principal":principal}},
+        });
+        let pair = client
+            .command("turn.create_pair", body.as_object(), Some(&command), None)
+            .unwrap();
+        let attempt = pair["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        let task = pair["attempt"]["taskId"].as_str().unwrap().to_owned();
+        assert_eq!(
+            read_attempt(&client, 1, &attempt, true).unwrap()["config"]["executionLimits"],
+            limits
+        );
+        if name == "legacy-running" {
+            let prior = claim_next_worker_job(
+                &client,
+                "expired-token-budget-worker",
+                &["conversation-attempt"],
+                now_ms(),
+                10_000,
+                "claim-expiring-token-budget",
+            )
+            .unwrap();
+            assert_eq!(prior["taskId"], task, "{prior}");
+            let claim =
+                WorkerClaim::from_job_document(&prior, "expired-token-budget-worker").unwrap();
+            let started = start_attempt(
+                &client,
+                1,
+                &attempt,
+                &task,
+                &claim,
+                None,
+                "old-token-budget-start",
+            )
+            .unwrap();
+            assert_eq!(started["status"], "running", "{started}");
+            old_fence = Some(claim.fencing_token);
+        }
+        attempts.push((
+            name,
+            pair["turn"]["turnId"].as_str().unwrap().to_owned(),
+            attempt,
+            task,
+        ));
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let finished = Arc::new(AtomicBool::new(false));
+    let provider = {
+        let seen = Arc::clone(&seen);
+        let finished = Arc::clone(&finished);
+        thread::spawn(move || serve_provider(listener, seen, finished))
+    };
+    let log = root.join("resident.stderr");
+    let mut resident = start_swarm_resident(&root, &log, address, "token-budget-fixture-resident");
+    let mut terminal = Vec::new();
+    for (name, turn, attempt, task) in attempts {
+        let horizon = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+        loop {
+            let saved = read_attempt(&client, 1, &attempt, false).unwrap();
+            let job = json!({"task_id":task,"user_id":1});
+            let job = client
+                .query("worker_job.get", job.as_object(), None, None)
+                .unwrap();
+            if matches!(
+                job["status"].as_str(),
+                Some("cancelled" | "failed" | "succeeded")
+            ) {
+                let row = read_turn_record(&client, 1, name, &turn).unwrap();
+                terminal.push((name, attempt, job, row));
+                break;
+            }
+            assert!(
+                Instant::now() < horizon && resident.child.try_wait().unwrap().is_none(),
+                "worker did not settle {name}: {saved}; {job}\n{}",
+                std::fs::read_to_string(&log).unwrap()
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+    }
+    finished.store(true, Ordering::Release);
+    provider.join().unwrap();
+    let mut observed = seen.lock().unwrap().clone();
+    observed.sort_unstable();
+    assert_eq!(observed, ["no-tools", "unbounded"], "{terminal:?}");
+    for (name, attempt, job, row) in terminal {
+        assert_eq!(job["leaseDeadlineMs"], 0, "{job}");
+        if name == "unbounded" || name == "no-tools" {
+            assert_eq!(job["status"], "succeeded", "{job}");
+            assert_eq!(row["projection"]["usage"]["totalTokens"], 15, "{row}");
+        } else if name == "legacy-running" {
+            assert_eq!(row["status"], "interrupted", "{row}");
+            assert_eq!(row["currentAttemptId"], attempt, "{row}");
+            assert_eq!(job["status"], "cancelled", "{job}");
+            assert!(
+                job["fencingToken"].as_u64().unwrap() > old_fence.unwrap(),
+                "{job}"
+            );
+        } else {
+            let expected = if name == "zero-cap" {
+                "execution_token_budget_exhausted"
+            } else {
+                "execution_token_budget_unavailable"
+            };
+            assert_eq!(job["status"], "failed", "{job}");
+            assert_eq!(row["status"], "failed", "{row}");
+            assert_eq!(row["settlement"]["error"]["detail"], expected, "{row}");
+            assert_eq!(row["settlement"]["resumeOptions"], json!([]), "{row}");
+            assert!(row["projection"].get("usage").is_none(), "{row}");
+        }
+    }
+}
+
+fn serve_provider(listener: TcpListener, seen: Arc<Mutex<Vec<String>>>, finished: Arc<AtomicBool>) {
+    listener.set_nonblocking(true).unwrap();
+    while !finished.load(Ordering::Acquire) {
+        let (socket, _) = match listener.accept() {
+            Ok(stream) => stream,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("fixture provider failed: {error}"),
+        };
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        let mut wire = BufReader::new(socket);
+        let request = read_request(&mut wire);
+        let case = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find_map(|msg| {
+                msg["content"]
+                    .as_str()?
+                    .strip_prefix("Token preflight case ")?
+                    .strip_suffix('.')
+            })
+            .unwrap_or_else(|| panic!("unexpected request {request}"));
+        seen.lock().unwrap().push(case.into());
+        send(
+            &mut wire,
+            json!({"content":"Local provider answer.\n[END_TURN: done]"}),
+            "stop",
+        );
+    }
+}

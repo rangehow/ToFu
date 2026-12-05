@@ -1058,6 +1058,11 @@ side-effect-free reconciliation behavior used by background/status callers.
 
 ### 2.15 Conversation resolver fusion and settings commit
 
+`PATCH /api/v4/conversations/{id}/settings` merges the caller's public
+settings through an owner-scoped transaction on the selected authority. The
+write preserves the conversation's activity timestamp. Both SQLite and
+TofuDB use the same native request.
+
 `lib/conv_config/` remains the only merge-policy authority. A send that needs
 both runtime config and the settings snapshot persisted with its accepted Turn
 uses one additive form of the existing resolver:

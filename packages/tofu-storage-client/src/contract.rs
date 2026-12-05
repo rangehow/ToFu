@@ -472,12 +472,29 @@ pub fn trading_storage_manifest() -> &'static serde_json::Value {
 }
 
 /// The original ordered columns and primary key for one owner-scoped table.
-pub fn trading_owned_table(table: &str) -> Option<&'static serde_json::Value> {
+pub struct TradingTable {
+    pub columns: &'static [serde_json::Value],
+    pub primary_key: &'static [serde_json::Value],
+}
+
+pub fn trading_owned_table(table: &str) -> Option<TradingTable> {
+    for declaration in trading_storage_contract()["ownedRuntimeTables"].as_array()? {
+        if declaration["table"] == table {
+            return Some(TradingTable {
+                columns: declaration["columns"].as_array()?,
+                primary_key: declaration["primaryKey"].as_array()?,
+            });
+        }
+    }
     if !trading_storage_contract()["ownerScopedTables"].as_array()?.iter().any(|name| name == table) {
         return None;
     }
-    trading_storage_manifest()["operations"].as_array()?.iter()
-        .find(|operation| operation["legacy_table"] == table)
+    let operation = trading_storage_manifest()["operations"].as_array()?.iter()
+        .find(|operation| operation["legacy_table"] == table)?;
+    Some(TradingTable {
+        columns: operation["legacy_columns"].as_array()?,
+        primary_key: operation["legacy_order_by"].as_array()?,
+    })
 }
 
 pub fn trading_owner_prefix(owner: u64, table: &str) -> Option<String> {

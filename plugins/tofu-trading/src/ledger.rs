@@ -2,7 +2,7 @@
 
 use crate::fees::{FeeBook, Side};
 use crate::SimulationError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Position {
@@ -11,7 +11,8 @@ pub struct Position {
     pub current_price: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct SimulationLedger {
     cash: f64,
     total_fees: f64,
@@ -46,6 +47,14 @@ impl SimulationLedger {
 
     pub fn winning_trades(&self) -> u64 {
         self.winning_trades
+    }
+
+    pub(crate) fn valid_checkpoint(&self) -> bool {
+        self.cash.is_finite()
+            && self.cash >= 0.0
+            && self.total_fees.is_finite()
+            && self.total_fees >= 0.0
+            && self.winning_trades <= self.total_trades
     }
 
     pub fn buy(

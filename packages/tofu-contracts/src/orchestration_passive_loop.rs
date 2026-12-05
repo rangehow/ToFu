@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{json, Map, Value};
 
 use crate::orchestration_parallel_control::start_context;
+use crate::orchestration_role_chain::first_edge_branch_event;
 
 pub const DEFAULT_MAX_ITERATIONS: i64 = 10;
 pub const DEFAULT_EXECUTOR_MAX_ITERATIONS: i64 = 12;
@@ -17,8 +18,21 @@ pub struct PassiveLoop<'a> {
     pub exit_id: &'a str,
     pub stop_id: &'a str,
     pub iterations: i64,
+    pub branch: Option<PassiveBranch<'a>>,
     start: &'a Value,
     node_count: usize,
+}
+
+pub struct PassiveBranch<'a> {
+    pub node_id: &'a str,
+    pub chosen: &'a str,
+    pub options: usize,
+}
+
+impl PassiveBranch<'_> {
+    pub fn event(&self) -> Value {
+        first_edge_branch_event(self.node_id, self.chosen, self.options)
+    }
 }
 
 impl PassiveLoop<'_> {
@@ -55,11 +69,12 @@ impl PassiveLoop<'_> {
                 == &json!({"type":"loop_start","node_id":self.loop_id,
                 "max_iterations":self.iterations,"planner":null})
             && (1..=self.iterations)
-                .map(|iteration| {
-                    json!({
+                .flat_map(|iteration| {
+                    let start = json!({
                         "type":"loop_iteration","node_id":self.loop_id,
                         "iteration":iteration,"max":self.iterations
-                    })
+                    });
+                    std::iter::once(start).chain(self.branch.as_ref().map(PassiveBranch::event))
                 })
                 .eq(iterations.iter().cloned())
     }
@@ -68,7 +83,7 @@ impl PassiveLoop<'_> {
 pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     let nodes = definition.get("nodes")?.as_array()?;
     let mut by_id = HashMap::new();
-    let (mut start, mut cycle, mut stop) = (None, None, None);
+    let (mut start, mut cycle, mut stop, mut branch) = (None, None, None, None);
     for node in nodes {
         let id = node["id"].as_str().filter(|id| !id.is_empty())?;
         if node["type"] != "control" || by_id.insert(id, node).is_some() {
@@ -79,6 +94,10 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
             "loop" if cycle.replace(id).is_none() => {}
             "stop" if stop.replace(id).is_none() => {}
             "barrier" => {}
+            "branch"
+                if branch.replace(id).is_none()
+                    && (node["params"]["classifier"].is_null()
+                        || node["params"]["classifier"] == "") => {}
             _ => return None,
         }
     }
@@ -97,9 +116,14 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
     }
     .min(DEFAULT_EXECUTOR_MAX_ITERATIONS);
     let mut forward: HashMap<_, Vec<_>> = HashMap::new();
+    let mut edges = HashSet::new();
     for edge in definition.get("edges")?.as_array()? {
         let (from, to) = (edge["from"].as_str()?, edge["to"].as_str()?);
-        if !by_id.contains_key(from) || !by_id.contains_key(to) || from == to {
+        if !by_id.contains_key(from)
+            || !by_id.contains_key(to)
+            || from == to
+            || !edges.insert((from, to))
+        {
             return None;
         }
         forward.entry(from).or_default().push(to);
@@ -111,25 +135,49 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         return None;
     }
     let mut visit = HashSet::new();
-    let mut walk = |mut id, ends: &[&str]| {
+    let mut walk = |mut id, ends: &[&str], choose_first: bool| {
+        let mut path = Vec::new();
         while !ends.contains(&id) {
             if !visit.insert(id) {
                 return None;
             }
-            let [next] = forward.get(id)?.as_slice() else {
-                return None;
+            path.push(id);
+            id = match forward.get(id)?.as_slice() {
+                [next] => next,
+                [next, ..] if choose_first && branch == Some(id) => next,
+                _ => return None,
             };
-            id = next;
         }
-        Some(id)
+        Some((id, path))
     };
-    walk(start, &[cycle])?;
-    let first_end = walk(first, &[cycle, stop])?;
-    let second_end = walk(second, &[cycle, stop])?;
-    let (body_id, exit_id) = match (first_end == cycle, second_end == cycle) {
-        (true, false) => (*first, *second),
-        (false, true) => (*second, *first),
+    walk(start, &[cycle], false)?;
+    let (first_end, first_path) = walk(first, &[cycle, stop], true)?;
+    let (second_end, second_path) = walk(second, &[cycle, stop], true)?;
+    let (body_id, exit_id, body_path) = match (first_end == cycle, second_end == cycle) {
+        (true, false) => (*first, *second, first_path),
+        (false, true) => (*second, *first, second_path),
         _ => return None,
+    };
+    let branch = if let Some(node_id) = branch {
+        let selected = body_path.iter().position(|id| *id == node_id)?;
+        let [chosen, alternatives @ ..] = forward.get(node_id)?.as_slice() else {
+            return None;
+        };
+        // Alternatives must join the verified body after the branch or return
+        // directly to the loop. Reaching an earlier node would add a cycle.
+        let mut joins = body_path[selected + 1..].to_vec();
+        joins.push(cycle);
+        for alternate in alternatives {
+            let (_, path) = walk(alternate, &joins, false)?;
+            joins.extend(path);
+        }
+        Some(PassiveBranch {
+            node_id,
+            chosen,
+            options: 1 + alternatives.len(),
+        })
+    } else {
+        None
     };
     if visit.len() + 2 != nodes.len() {
         return None;
@@ -141,6 +189,7 @@ pub fn plan(definition: &Map<String, Value>) -> Option<PassiveLoop<'_>> {
         exit_id,
         stop_id: stop,
         iterations,
+        branch,
         start: by_id[start],
         node_count: nodes.len(),
     })

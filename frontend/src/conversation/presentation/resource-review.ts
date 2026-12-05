@@ -7,6 +7,7 @@ export type ToolResourceReviewRequest = Extract<ResourceChangeIntent,
 
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired';
+type ToolResourceReview = { request: ToolResourceReviewRequest; label: ReviewLabel };
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -45,33 +46,49 @@ export function parseToolResourceReviewRequest(encoded: string | undefined): Too
   try { return reviewRequest(JSON.parse(encoded)); } catch { return null; }
 }
 
-export function toolResourceReview(
+function publicWebReview(value: unknown): ToolResourceReview | null {
+  if (!value || typeof value !== 'object') return null;
+  const network = value as Record<string, unknown>;
+  if (network.state !== 'approval_required' || 'provider' in network) return null;
+  const request = reviewRequest(network.review_request);
+  if (request?.operation !== 'share_public_page' || request.endpoint !== network.target) return null;
+  if (network.reason === 'share_missing') return { request, label: 'tool.publicWebShareApprovalRequired' };
+  if (network.reason === 'paired_audience_missing' && request.paired_nodes === true) {
+    return { request, label: 'tool.publicWebAudienceApprovalRequired' };
+  }
+  return null;
+}
+
+export function toolResourceReviews(
   toolName: unknown, status: string, executionEffect: unknown, content: unknown,
-): { request: ToolResourceReviewRequest; label: ReviewLabel } | null {
+): ToolResourceReview[] {
   const placement = toolName === 'resource_query' && (status === 'done' || status === 'completed');
   const refused = toolName === 'run_command' && toolEffectOutcome(executionEffect, status) === 'not_started';
-  if ((!placement && !refused) || typeof content !== 'string' || !content.includes('review_request')) return null;
+  if ((!placement && !refused) || typeof content !== 'string' || !content.includes('review_request')) return [];
   try {
     const result = JSON.parse(content);
-    if (placement && result?.evidence !== 'authorized_resource_placement') return null;
+    if (placement && result?.evidence !== 'authorized_resource_placement') return [];
     const execution = placement ? result.execution : result;
+    if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return [];
+    const reviews = new Map<string, ToolResourceReview>();
+    const add = (review: ToolResourceReview | null) => {
+      if (review) reviews.set(JSON.stringify(review.request), review);
+    };
     if (execution?.code === 'workspace_execution_approval_required'
-        && (!placement || (execution.state === 'approval_required' && !('run_command' in execution)))) {
+        && (!placement || execution.state === 'approval_required')) {
       const request = reviewRequest(execution.review_request);
       if (request?.operation === 'enable_workspace_execution') {
-        return { request, label: 'tool.workspaceExecutionApprovalRequired' };
+        add({ request, label: 'tool.workspaceExecutionApprovalRequired' });
       }
     }
-    const network = placement ? result.network : null;
-    if (network?.state !== 'approval_required' || 'provider' in network) return null;
-    const request = reviewRequest(network.review_request);
-    if (request?.operation !== 'share_public_page' || request.endpoint !== network.target) return null;
-    if (network.reason === 'share_missing') return { request, label: 'tool.publicWebShareApprovalRequired' };
-    if (network.reason === 'paired_audience_missing' && request.paired_nodes === true) {
-      return { request, label: 'tool.publicWebAudienceApprovalRequired' };
+    if (placement) {
+      add(publicWebReview(result.network));
+      if (execution?.state === 'approval_required' && Array.isArray(execution.service_reviews)) {
+        for (const item of execution.service_reviews) add(publicWebReview(item));
+      }
     }
-    return null;
+    return [...reviews.values()];
   } catch {
-    return null;
+    return [];
   }
 }

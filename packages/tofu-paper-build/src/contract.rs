@@ -11,7 +11,7 @@ use regex::Regex;
 use serde_json::{Map, Value};
 use std::sync::OnceLock;
 
-pub const SCHEMA: &str = include_str!("../../../../../contracts/paper_build_v1.schema.json");
+pub const SCHEMA: &str = include_str!("../../../contracts/paper_build_v1.schema.json");
 
 pub fn schema() -> &'static Value {
     static CELL: OnceLock<Value> = OnceLock::new();

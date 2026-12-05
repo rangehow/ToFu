@@ -5957,6 +5957,7 @@
   "tool.hallucinatedTip": "Le modèle a appelé un outil qui n’existe pas pour ce tour — l’appel a été refusé et n’a jamais été exécuté.",
   "tool.noContent": "Aucun contenu renvoyé.",
   "tool.notStarted": "Non démarré",
+  "tool.resourcesRequireApproval": "Des ressources nécessitent une approbation.",
   "tool.publicWebShareApprovalRequired": "Le partage de cette page publique nécessite une approbation.",
   "tool.publicWebAudienceApprovalRequired": "Le réseau associé doit être autorisé à utiliser cette page publique.",
   "tool.workspaceExecutionApprovalRequired": "L’exécution de commandes dans cet espace de travail nécessite une approbation.",

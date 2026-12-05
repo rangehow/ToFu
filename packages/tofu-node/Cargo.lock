@@ -1836,6 +1836,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "tofu-paper-build",
  "tofu-resource-fabric",
  "tofu-runtime-ops",
  "toml",
@@ -1845,6 +1846,19 @@ dependencies = [
  "webpki-roots 0.26.11",
  "windows-sys 0.61.2",
  "x11rb",
+]
+
+[[package]]
+name = "tofu-paper-build"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "libc",
+ "regex",
+ "serde_json",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

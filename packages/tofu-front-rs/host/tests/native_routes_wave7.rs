@@ -1852,10 +1852,17 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
             "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
         })).await.unwrap_err();
         assert!(no_runtime.message.contains("absent-fixture-toolchain"));
-        let no_outlet = tcp_forward::workspace_placement(&data, json!({
-            "workspace":"Project", "execute":true, "services":{"FILE_URL":"https://example.com/file"},
-        })).await.unwrap_err();
-        assert!(no_outlet.message.contains("No authorized webpage route"));
+        let page = "https://example.com/file";
+        let plan = tcp_forward::workspace_placement(&data, json!({
+            "workspace":"Project", "execute":true, "services":{"FILE_URL":page, "COPY_URL":page},
+        })).await.unwrap();
+        let execution = &plan["execution"];
+        assert_eq!(execution["state"], "approval_required");
+        assert_eq!(execution["review_request"], json!({"operation":"enable_workspace_execution","workspace":preview["address"]}));
+        assert!(execution.get("run_command").is_none());
+        let routes = execution["service_reviews"].as_array().unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["review_request"], json!({"operation":"share_public_page","endpoint":page,"follow_delegated_providers":true}));
         let plan = tcp_forward::workspace_placement(&data, json!({
             "workspace":format!("{}subdirectory", preview["address"].as_str().unwrap()), "execute":true,
         })).await.unwrap();

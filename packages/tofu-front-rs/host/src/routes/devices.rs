@@ -297,9 +297,13 @@ pub(crate) async fn handle(
             }
             Some(fabric::tcp::open(routes, method, body, principal, request_id).await)
         }
-        DevicesRoute::FabricChangeCreate if method == Method::POST => Some(
-            fabric::changes_api::create(routes, method, path, headers, body, principal, request_id).await
-        ),
+        DevicesRoute::FabricChangeCreate if method == Method::POST => {
+            // A draft can collect the complete resource inventory. Keep its
+            // pending state out of the shared device router's stack frame.
+            Some(Box::pin(fabric::changes_api::create(
+                routes, method, path, headers, body, principal, request_id,
+            )).await)
+        }
         DevicesRoute::FabricChange(id) if matches!(method, &Method::GET | &Method::HEAD) => Some(
             fabric::changes_api::view(routes, method, path, &id, principal, request_id).await
         ),

@@ -134,6 +134,50 @@ fn verify_attempt(sqlite: bool, operation: &str) {
     let source = read_attempt(&client, 1, &identity.attempt_id, true).unwrap();
     assert_eq!(source["config"]["_coordinatorReportScope"], scope);
     let revision = interrupt_with_checkpoint(&client, &identity);
+    let metadata = client
+        .query(
+            "conversation.get",
+            json!({
+                "user_id":1,"conv_id":CONVERSATION,"derive_messages":false,
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    for (reason, config) in [
+        ("missing-scope", {
+            let mut config = source["config"].clone();
+            config
+                .as_object_mut()
+                .unwrap()
+                .remove("_coordinatorReportScope");
+            config
+        }),
+        ("different-tenant", {
+            let mut config = source["config"].clone();
+            config["_conversationExecutionIdentity"]["principal"]["tenant_id"] = json!("99");
+            config
+        }),
+    ] {
+        let command = format!("coordinator-source-{reason}");
+        let payload = json!({
+            "conversation_id":CONVERSATION,"turn_id":identity.turn_id,"user_id":1,"command_id":command,
+            "expected_conversation_revision":metadata["metadata"]["rev"],
+            "expected_projection_revision":revision,"operation":"regenerate",
+            "dispatch_mode":"conversation_executor","target_actor":"assistant","target_kind":"reply",
+            "dispatch_principal":config["_conversationExecutionIdentity"]["principal"],"config":config,
+        });
+        let failure = client
+            .command(
+                "turn.attempt.create",
+                payload.as_object(),
+                Some(&command),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(failure.code, "database_conflict", "{reason}: {failure:?}");
+    }
     let route = format!("{turns}/{}/attempts", identity.turn_id);
     let mut body = json!({
         "commandId":format!("coordinator-{operation}"),"operation":operation,

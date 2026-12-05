@@ -13835,10 +13835,7 @@ fn attempt_source(
                     && attempt.get("turnId") == public.get("turnId")
             }),
     };
-    let coordinator_scope = current_attempt.as_ref()
-        .and_then(|attempt| attempt.get("_config"))
-        .and_then(|config| config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE))
-        .cloned();
+    let source_config = current_attempt.as_ref().and_then(|attempt| attempt.get("_config")).cloned();
     let current_attempt = current_attempt.as_ref().map(public_attempt).transpose()?;
     if current_attempt.as_ref().is_some_and(|attempt| {
         matches!(
@@ -13848,7 +13845,7 @@ fn attempt_source(
     }) {
         return Err(conflict("this turn already has a live attempt"));
     }
-    Ok((current_attempt_id, current_attempt, coordinator_scope))
+    Ok((current_attempt_id, current_attempt, source_config))
 }
 
 fn attempt_resume_anchor(
@@ -14262,11 +14259,11 @@ pub(crate) fn attempt_create(
         }
     }
     let current_revision = request.expected_projection_revision;
-    let (current_attempt_id, current_attempt, coordinator_scope) =
+    let (current_attempt_id, current_attempt, source_config) =
         attempt_source(database, transaction, &public, current_revision)?;
     if let Some(scope) = tofu_contracts::coordinator_report::successor_scope(
-        coordinator_scope.as_ref(),
-        request.config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE),
+        source_config.as_ref(),
+        &request.config,
         transaction.owner_user_id(),
         &request.conversation_id,
         public["laneId"].as_str().unwrap_or(""),

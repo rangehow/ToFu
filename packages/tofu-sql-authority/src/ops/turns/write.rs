@@ -1880,10 +1880,9 @@ pub fn turn_attempt_create(session: &Session<'_>, payload: &Payload) -> OpResult
     let (current_id, current) = attempt_source(session, &turn, &public, expected_revision)?;
     let source_config = current.as_ref()
         .map(|attempt| load(attempt.get("config_json"))).transpose()?;
-    let scope_key = tofu_contracts::coordinator_report::ATTEMPT_SCOPE;
     let scope = tofu_contracts::coordinator_report::successor_scope(
-        source_config.as_ref().and_then(|config| config.get(scope_key)),
-        raw_config.get(scope_key),
+        source_config.as_ref(),
+        raw_config,
         user_id as u64,
         &conv_id,
         public["laneId"].as_str().unwrap_or(""),

@@ -2922,6 +2922,11 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
                 assert!(!denied.contains("kill signalled"), "{denied}");
                 assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
             }
+            let mut legacy = source.clone();
+            legacy.as_object_mut().unwrap().remove("stop_protocol");
+            fs::write(&source_path, legacy.to_string()).unwrap();
+            assert!(!stop_from(conversation, "legacy-stop-record").contains("kill signalled"));
+            assert_eq!(tofu_process_identity::checkpoint_writer::quiescent(&source["child"]), Ok(false));
             fs::write(source_path, bytes).unwrap();
             let stop_ready = record_dir.join("stop_ready");
             fs::remove_file(&stop_ready).unwrap();

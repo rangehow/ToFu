@@ -59,6 +59,8 @@ pub(super) struct Source {
     started_at_ms: u64,
     launcher: Value,
     child: Value,
+    #[serde(default)]
+    stop_protocol: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     wake_attempt: Option<String>,
 }
@@ -106,6 +108,7 @@ impl Record {
                 started_at_ms: crate::engine::resident::now_unix_ms(),
                 launcher,
                 child: Value::Null,
+                stop_protocol: true,
                 wake_attempt: wake_attempt.map(str::to_owned),
             },
         })
@@ -225,7 +228,8 @@ impl Record {
         }
         let code = self.logged_exit();
         let signal = observed.and_then(|status| status.signal());
-        let interrupted = code.is_none() && self.path.join(STOP_REQUESTED).is_file();
+        let interrupted =
+            code.is_none() && self.source.stop_protocol && self.path.join(STOP_REQUESTED).is_file();
         // The wrapper returns the status of writing its sentinel. Only the
         // sentinel records the command's exit code. A locally reaped signal
         // is also evidence; an absent sentinel after restart is not.
@@ -325,6 +329,7 @@ pub(super) fn request_stop(
         Err(error) => return Err(error),
     };
     if source.format != FORMAT
+        || !source.stop_protocol
         || source.backend != backend_label(storage)
         || source.owner_user_id != storage.owner_id()
         || source.tenant_id != storage.tenant_id()

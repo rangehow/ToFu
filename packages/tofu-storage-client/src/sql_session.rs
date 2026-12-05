@@ -410,6 +410,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
                 | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
+                | tofu_db::RESPONSIBILITIES_NAMESPACE
         )
     ) && suffix.len() == 64
         && suffix
@@ -537,7 +538,7 @@ fn router_read_scope(owner: u64, operation: &str, payload: &Map<String, Value>) 
     Some(in_partition && payload.get("tenant_id").is_none_or(|tenant| tenant == ""))
 }
 
-fn resource_observation_kind(
+fn resource_record_kind(
     owner: u64,
     operation: &str,
     payload: &Map<String, Value>,
@@ -558,6 +559,23 @@ fn resource_observation_kind(
     let key = payload.get("key").and_then(Value::as_str);
     if namespace == &storage["config"] {
         return (operation == "record.get" && key == Some(owner_key.as_str())).then_some("query");
+    }
+    if namespace == &storage["workspace_write"] {
+        let (workspace, alias) = key?.strip_prefix(&prefix)?.split_once(':')?;
+        if !node_id(workspace) || !node_id(alias) || matches!(alias, "." | "..") {
+            return None;
+        }
+        if operation == "record.get" {
+            return Some("query");
+        }
+        let value = payload.get("value")?.as_object()?;
+        let stream = value.get("stream")?.as_str()?;
+        return (operation == "record.put"
+            && tofu_db::desktop_pairing_contract::lower_hex(stream, 32)
+            && value.get("sequence").and_then(Value::as_u64).is_some_and(|n| n > 0)
+            && value.get("pending").is_some_and(|pending| pending.is_null() || pending.is_object())
+            && payload.get("expected_version").and_then(Value::as_u64).is_some())
+            .then_some("command");
     }
     if namespace == &storage["ssh_observation"] {
         return (operation == "record.list"
@@ -877,12 +895,12 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "Timer request escaped the configured owner"));
         }
         let resource_storage = crate::contract::resource_fabric_records();
-        let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put")
-            && ["config", "native_manifest", "ssh_observation"].iter()
+        let resource_kind = if matches!(operation, "record.get" | "record.list" | "record.put" | "record.delete")
+            && ["config", "native_manifest", "ssh_observation", "workspace_write"].iter()
                 .any(|field| payload.get("namespace") == Some(&resource_storage[*field]))
         {
-            let Some(kind) = resource_observation_kind(self.owner, operation, payload) else {
-                return Ok(refusal("database_forbidden", "Resource observation escaped the configured owner or record operation"));
+            let Some(kind) = resource_record_kind(self.owner, operation, payload) else {
+                return Ok(refusal("database_forbidden", "Resource record escaped the configured owner or record operation"));
             };
             Some(kind)
         } else {

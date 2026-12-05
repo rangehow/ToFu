@@ -116,13 +116,13 @@ pub fn try_handle(op: &str, payload: &Value) -> Option<ProjectResult<Value>> {
             Ok(dre::resp_build_definition(view, project))
         })()),
         "pd_resp_reserve_plan" => Some((|| {
-            Ok(dre::resp_reserve_plan(
+            dre::resp_reserve_plan(
                 payload.get("view").unwrap_or(&Value::Null),
                 req_str(payload, "identity")?,
                 req_str(payload, "occurrence_id")?,
                 opt_bool(payload, "stopped", false),
                 opt_f64(payload, "now", 0.0),
-            ))
+            )
         })()),
 
         // ── shared_files.py ─────────────────────────────────────────────

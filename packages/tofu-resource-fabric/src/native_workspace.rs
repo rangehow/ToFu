@@ -2,6 +2,7 @@
 //! version travels in the command result. File bytes use the paired link.
 use crate::{
     migration::TreeVersion, workspace_directory::DirectoryRead, workspace_file::FileRead,
+    workspace_mutation::RemoteMutation,
     ResourceId,
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,9 @@ pub const READ_FEATURE: &str = "workspace_read";
 pub const READ: &str = "resource_workspace_read";
 pub const LIST_FEATURE: &str = "workspace_list";
 pub const LIST: &str = "resource_workspace_list";
+pub const MUTATION_FEATURE: &str = "workspace_mutation";
+pub const MUTATE: &str = "resource_workspace_mutate";
+pub const SEAL_MUTATION: &str = "resource_workspace_seal_mutation";
 pub const STREAM_PREFIX: &str = "/api/desktop/workspace-stream/";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,11 +45,20 @@ pub struct NativeWorkspaceList {
     pub directory: DirectoryRead,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWorkspaceMutation {
+    pub root_id: ResourceId,
+    pub root_path: String,
+    pub mutation: RemoteMutation,
+}
+
 pub fn feature_for_command(name: &str) -> Option<&'static str> {
     match name {
         VERSION | EXPORT | IMPORT => Some(FEATURE),
         READ => Some(READ_FEATURE),
         LIST => Some(LIST_FEATURE),
+        MUTATE | SEAL_MUTATION => Some(MUTATION_FEATURE),
         _ => None,
     }
 }

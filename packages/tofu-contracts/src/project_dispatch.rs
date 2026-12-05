@@ -10,6 +10,7 @@ pub const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
 pub const SEGMENTED_GRANTS_CAPABILITY: &str = "projectConsultationSegmentedGrants";
 pub const SCOPE_WRITES_CAPABILITY: &str = "projectScopeChangesWrite";
 pub const COORDINATION_BINDING_NAMESPACE: &str = "project.coordination.binding.v1";
+pub const RESPONSIBILITIES_NAMESPACE: &str = "project.responsibilities.v1";
 pub const LINKED_REWORK_CAPABILITY: &str = "projectConsultationLinkedRework";
 pub const LINKED_REWORK_CONFIG: &str = "_projectLinkedRework";
 pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";

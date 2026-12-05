@@ -7,6 +7,7 @@
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use crate::dispatch_core::{canonical_compact_json, scope_relative};
 use crate::error::{ProjectError, ProjectResult};
@@ -134,6 +135,14 @@ pub fn resp_check_record(
             ));
         }
         let tenant = view.get("tenant").cloned().unwrap_or(Value::Null);
+        let principal = &row["principal"];
+        if (!tenant.is_null() && !tenant.is_string())
+            || principal["kind"] != "user"
+            || principal["owner_user_id"] != owner
+            || principal["tenant_id"] != tenant
+        {
+            return Err(ProjectError::ProjectDispatch("Responsibility principal changed".into()));
+        }
         let cmd_id = ro.get("commandId").cloned().unwrap_or(Value::Null);
         let identity = format!(
             "pr_{}",
@@ -147,86 +156,21 @@ pub fn resp_check_record(
                 "Responsibility command binding changed".into(),
             ));
         }
-        let occs = view
-            .get("occurrences")
-            .and_then(Value::as_array)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        let request = view.get("request").unwrap_or(&Value::Null);
-        let allowance = request.get("allowance").unwrap_or(&Value::Null);
-        let max_runs = allowance
-            .get("maxRuns")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let max_total = allowance
-            .get("maxTotalTokens")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let allow_deadline = allowance
-            .get("deadline")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        let assign_budget = request
-            .get("assignment")
-            .and_then(|a| a.get("budget"))
-            .unwrap_or(&Value::Null);
-        let assign_max_tokens = assign_budget
-            .get("maxTokens")
-            .and_then(Value::as_i64)
-            .unwrap_or(0);
-        let assign_deadline = assign_budget
-            .get("deadline")
-            .and_then(Value::as_f64)
-            .unwrap_or(-1.0);
-
-        let occ_ids: HashSet<&str> = occs
-            .iter()
-            .filter_map(|o| o.get("occurrenceId").and_then(Value::as_str))
-            .collect();
-        let runs_res = view
-            .get("runsReserved")
-            .and_then(Value::as_i64)
-            .unwrap_or(-1);
-        let toks_res = view
-            .get("tokensReserved")
-            .and_then(Value::as_i64)
-            .unwrap_or(-1);
-        let sum_toks: i64 = occs
-            .iter()
-            .filter_map(|o| o.get("reservedTokens").and_then(Value::as_i64))
-            .sum();
-        let bad_occ = occs.iter().any(|o| {
-            let rt = o
-                .get("reservedTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(-1);
-            let dl = o
-                .get("deadline")
-                .and_then(Value::as_f64)
-                .unwrap_or(f64::INFINITY);
-            let oid = o.get("occurrenceId").cloned().unwrap_or(Value::Null);
-            let expected_cmd = format!(
-                "responsibility-child:{}",
-                resp_digest(&json!([identity, oid]))
-            );
-            rt != assign_max_tokens
-                || dl > allow_deadline
-                || o.get("commandId").and_then(Value::as_str) != Some(expected_cmd.as_str())
-        });
-        if occ_ids.len() != occs.len()
-            || runs_res != occs.len() as i64
-            || toks_res != sum_toks
-            || runs_res > max_runs
-            || toks_res > max_total
-            || assign_deadline != allow_deadline
-            || bad_occ
-        {
-            return Err(ProjectError::ProjectDispatch(
-                "Responsibility allowance evidence changed".into(),
-            ));
-        }
+        let allowance = responsibility_allowance(&view["request"])?;
+        responsibility_reservations(view, &identity, &allowance)?;
     }
     Ok(())
+}
+
+pub fn resp_check_project_record(value: &Value, owner: i64, project: &str) -> ProjectResult<()> {
+    let limits = &responsibility_schema()["limits"];
+    resp_check_record(
+        value,
+        owner,
+        project,
+        limits["responsibilitiesPerProject"].as_u64().expect("responsibility count limit") as usize,
+        limits["maxRecordBytes"].as_u64().expect("responsibility record limit") as usize,
+    )
 }
 
 pub fn resp_validate_create(
@@ -238,22 +182,11 @@ pub fn resp_validate_create(
 ) -> ProjectResult<String> {
     let cid = check_bounded_id(command_id)?;
     let assignment = request.get("assignment").unwrap_or(&Value::Null);
-    let allowance = request.get("allowance").unwrap_or(&Value::Null);
-    let assign_budget = assignment.get("budget").unwrap_or(&Value::Null);
+    responsibility_allowance(request)?;
     if request.get("projectPath").and_then(Value::as_str) != Some(project)
         || assignment.get("projectPath").and_then(Value::as_str) != Some(project)
-        || assign_budget.get("deadline") != allowance.get("deadline")
-        || assign_budget
-            .get("maxTokens")
-            .and_then(Value::as_i64)
-            .unwrap_or(i64::MAX)
-            > allowance
-                .get("maxTotalTokens")
-                .and_then(Value::as_i64)
-                .unwrap_or(i64::MIN)
-        || assignment
-            .as_object()
-            .is_none_or(|m| !m.contains_key("profile") || m.contains_key("reworkOf"))
+        || !assignment["profile"].is_object()
+        || assignment.get("reworkOf").is_some()
     {
         return Err(ProjectError::ProjectDispatch(
             "Explicit canonical scope and finite consistent budgets required".into(),
@@ -263,6 +196,47 @@ pub fn resp_validate_create(
         "pr_{}",
         resp_digest(&json!([owner, tenant, project, cid]))
     ))
+}
+
+struct ResponsibilityAllowance {
+    deadline: f64,
+    max_runs: u64,
+    total_tokens: u64,
+    per_run_tokens: u64,
+    per_run_seconds: u64,
+}
+
+fn responsibility_schema() -> &'static Value {
+    static SCHEMA: OnceLock<Value> = OnceLock::new();
+    SCHEMA.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../contracts/project_responsibility_v1.schema.json"))
+            .expect("project responsibility schema")
+    })
+}
+
+fn responsibility_allowance(request: &Value) -> ProjectResult<ResponsibilityAllowance> {
+    let schema = responsibility_schema();
+    let allowance = &request["allowance"];
+    let budget = &request["assignment"]["budget"];
+    let invalid = || ProjectError::ProjectDispatch("A finite consistent responsibility allowance is required".into());
+    let bounded = |value: &Value, schema: &Value| {
+        let max = schema["maximum"].as_u64().expect("responsibility maximum");
+        value.as_u64().filter(|value| (1..=max).contains(value)).ok_or_else(invalid)
+    };
+    let fields = &schema["$defs"]["allowance"]["properties"];
+    let create = &schema["$defs"]["create"]["properties"];
+    let token_schema = &create["assignment"]["allOf"][1]["properties"]["budget"]["properties"]["maxTokens"];
+    let limits = ResponsibilityAllowance {
+        deadline: allowance["deadline"].as_f64().filter(|value| value.is_finite() && *value > 0.0).ok_or_else(invalid)?,
+        max_runs: bounded(&allowance["maxRuns"], &fields["maxRuns"])?,
+        total_tokens: bounded(&allowance["maxTotalTokens"], &fields["maxTotalTokens"])?,
+        per_run_tokens: bounded(&budget["maxTokens"], token_schema)?,
+        per_run_seconds: bounded(&request["perRunSeconds"], &create["perRunSeconds"])?,
+    };
+    if budget["deadline"].as_f64() != Some(limits.deadline) || limits.per_run_tokens > limits.total_tokens {
+        return Err(invalid());
+    }
+    Ok(limits)
 }
 
 pub fn resp_project_stopped(row: &Value, scope_changes: &[Value]) -> bool {
@@ -370,81 +344,86 @@ pub fn resp_build_definition(view: &Value, project: &str) -> Value {
     })
 }
 
+fn responsibility_child_command(identity: &str, occurrence: &str) -> String {
+    format!("responsibility-child:{}", resp_digest(&json!([identity, occurrence])))
+}
+
+fn responsibility_reservations<'a>(
+    view: &'a Value,
+    identity: &str,
+    allowance: &ResponsibilityAllowance,
+) -> ProjectResult<(&'a [Value], u64)> {
+    let invalid = || ProjectError::ProjectDispatch("Invalid responsibility reservation evidence".into());
+    let occurrences = view["occurrences"].as_array().ok_or_else(invalid)?;
+    let runs = occurrences.len() as u64;
+    let tokens = allowance.per_run_tokens;
+    let reserved = runs.checked_mul(tokens).ok_or_else(invalid)?;
+    if runs > allowance.max_runs || reserved > allowance.total_tokens
+        || view["runsReserved"] != runs || view["tokensReserved"] != reserved
+    {
+        return Err(invalid());
+    }
+
+    let mut seen = HashSet::new();
+    for occurrence in occurrences {
+        let id = check_bounded_id(&occurrence["occurrenceId"])?;
+        if !seen.insert(id) || occurrence["reservedTokens"] != tokens
+            || occurrence["commandId"] != responsibility_child_command(identity, id)
+            || !occurrence["deadline"].as_f64().is_some_and(|deadline| deadline > 0.0 && deadline <= allowance.deadline)
+        {
+            return Err(invalid());
+        }
+    }
+    Ok((occurrences, reserved))
+}
+
 pub fn resp_reserve_plan(
     view: &Value,
     identity: &str,
     occurrence_id: &str,
     stopped: bool,
     now: f64,
-) -> Value {
-    let occs = view
-        .get("occurrences")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    if let Some(old) = occs
-        .iter()
-        .find(|o| o.get("occurrenceId").and_then(Value::as_str) == Some(occurrence_id))
-    {
-        return json!({"action": "existing", "occurrence": old});
+) -> ProjectResult<Value> {
+    let invalid = || ProjectError::ProjectDispatch("Invalid responsibility reservation evidence".into());
+    check_bounded_id(&json!(occurrence_id))?;
+    if view["responsibilityId"] != identity || !now.is_finite() || now <= 0.0 {
+        return Err(invalid());
     }
-    if view.get("state").and_then(Value::as_str) != Some("active") {
-        return json!({"action": "inactive"});
+    let allowance = responsibility_allowance(&view["request"])?;
+    let (occurrences, reserved) = responsibility_reservations(view, identity, &allowance)?;
+    if let Some(old) = occurrences.iter().find(|row| row["occurrenceId"] == occurrence_id) {
+        return Ok(json!({"action": "existing", "occurrence": old}));
     }
-    let req = view.get("request").unwrap_or(&Value::Null);
-    let allowance = req.get("allowance").unwrap_or(&Value::Null);
-    let tokens = req
-        .get("assignment")
-        .and_then(|a| a.get("budget"))
-        .and_then(|b| b.get("maxTokens"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let allow_deadline = allowance
-        .get("deadline")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let max_runs = allowance
-        .get("maxRuns")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let max_total = allowance
-        .get("maxTotalTokens")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let runs_res = view
-        .get("runsReserved")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let toks_res = view
-        .get("tokensReserved")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
+    match view["state"].as_str() {
+        Some("active") => {},
+        Some("publishing" | "paused" | "cancelled" | "expired" | "exhausted") => {
+            return Ok(json!({"action": "inactive"}));
+        }
+        _ => return Err(invalid()),
+    }
+    let tokens = allowance.per_run_tokens;
     let terminal_state = if stopped {
         Some("cancelled")
-    } else if now >= allow_deadline {
+    } else if now >= allowance.deadline {
         Some("expired")
-    } else if runs_res >= max_runs || toks_res + tokens > max_total {
+    } else if occurrences.len() as u64 >= allowance.max_runs || tokens > allowance.total_tokens - reserved {
         Some("exhausted")
     } else {
         None
     };
     if let Some(st) = terminal_state {
-        return json!({"action": "terminate", "state": st});
+        return Ok(json!({"action": "terminate", "state": st}));
     }
-    let per_run = req
-        .get("perRunSeconds")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let deadline = allow_deadline.min(now + per_run);
+    let deadline = allowance.deadline.min(now + allowance.per_run_seconds as f64);
     let occ = json!({
         "occurrenceId": occurrence_id,
-        "commandId": format!("responsibility-child:{}", resp_digest(&json!([identity, occurrence_id]))),
+        "commandId": responsibility_child_command(identity, occurrence_id),
         "reservedTokens": tokens,
         "deadline": deadline,
         "status": "reserved",
         "assignmentId": Value::Null,
     });
-    json!({"action": "reserve", "occurrence": occ, "tokens": tokens})
+    Ok(json!({"action": "reserve", "occurrence": occ, "tokens": tokens}))
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -1019,6 +998,47 @@ pub fn seg_plan_commit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn standing_view() -> Value {
+        json!({
+            "responsibilityId":"pr_fixture","state":"active","runsReserved":0,"tokensReserved":0,"occurrences":[],
+            "request":{
+                "assignment":{"budget":{"maxTokens":40,"deadline":500.0}},
+                "allowance":{"maxRuns":2,"maxTotalTokens":70,"deadline":500.0},"perRunSeconds":20,
+            },
+        })
+    }
+
+    #[test]
+    fn responsibility_reservations_are_permanent_and_keyed_by_occurrence() {
+        let mut view = standing_view();
+        let plan = resp_reserve_plan(&view, "pr_fixture", "first", false, 481.0).unwrap();
+        assert_eq!(plan["action"], "reserve");
+        assert_eq!(plan["tokens"], 40);
+        assert_eq!(plan["occurrence"]["deadline"], 500.0);
+        view["runsReserved"] = json!(1);
+        view["tokensReserved"] = json!(40);
+        view["occurrences"] = json!([plan["occurrence"]]);
+        let replay = resp_reserve_plan(&view, "pr_fixture", "first", true, 501.0).unwrap();
+        assert_eq!(replay, json!({"action":"existing","occurrence":plan["occurrence"]}));
+        let next = resp_reserve_plan(&view, "pr_fixture", "second", false, 482.0).unwrap();
+        assert_eq!(next, json!({"action":"terminate","state":"exhausted"}));
+        let stopped = resp_reserve_plan(&view, "pr_fixture", "second", true, 482.0).unwrap();
+        assert_eq!(stopped, json!({"action":"terminate","state":"cancelled"}));
+    }
+
+    #[test]
+    fn responsibility_reservation_refuses_invalid_allowance_and_unbalanced_records() {
+        let mut corrupt = standing_view();
+        corrupt["tokensReserved"] = json!(u64::MAX);
+        assert!(resp_reserve_plan(&corrupt, "pr_fixture", "first", false, 100.0).is_err());
+        let mut invalid = standing_view();
+        invalid["request"]["assignment"]["budget"]["maxTokens"] = json!(0);
+        assert!(resp_reserve_plan(&invalid, "pr_fixture", "first", false, 100.0).is_err());
+        let view = standing_view();
+        assert!(resp_reserve_plan(&view, "different", "first", false, 100.0).is_err());
+        assert!(resp_reserve_plan(&view, "pr_fixture", "first", false, f64::NAN).is_err());
+    }
 
     #[test]
     fn test_rec_affected_and_settlement() {

@@ -1739,3 +1739,66 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         assert_eq!(suffix[3]["type"], "flow_complete");
     }
 }
+
+#[test]
+fn owned_orchestration_definitions_round_trip_through_both_authorities() {
+    for sqlite in [true, false] {
+        let root = scratch("orchestration-definitions");
+        let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
+        let native = (!sqlite).then(|| {
+            let db = AuthorityDatabase::initialize(&root.join("authority")).unwrap();
+            authority_with_database(Some(Arc::new(Mutex::new(db))))
+        });
+        let connection = if let Some(sql) = &sql {
+            json!({"host":"127.0.0.1","port":sql.authority.port,"token":TOKEN,
+                "backend":"sqlite","protocol":"storage.v1","ownerId":1})
+        } else {
+            json!({"host":"127.0.0.1","port":native.as_ref().unwrap().port,
+                "token":TOKEN,"tenantId":1,"ownerId":1})
+        };
+        let server = start_server_at_connection(root, connection, |_, cmd| {
+            cmd.env("TOFU_PROCESS_ROLE", "api");
+        });
+        let address = server.address;
+        const COLLECTION: &str = "/api/v4/orchestrations";
+        let mut graph = json!({
+            "schema":"tofu.orchestration/v1","name":"Definition fixture",
+            "nodes":[{"id":"start","type":"control","kind":"start"},
+                     {"id":"stop","type":"control","kind":"stop"}],
+            "edges":[{"from":"start","to":"stop"}],
+        });
+        let created = json_response(&request_with_body(address, "POST", COLLECTION, None,
+            &json!({"id":"native-definition-roundtrip","definition":graph}).to_string()), 201);
+        let id = created["data"]["id"].as_str().unwrap();
+        let endpoint = format!("{COLLECTION}/{id}");
+        let original = created["data"]["updatedAt"].as_i64().unwrap();
+        let listed = json_response(&get(address, COLLECTION), 200);
+        assert!(listed["data"]["items"].as_array().unwrap().iter().any(|item| item["id"] == id));
+        assert_eq!(json_response(&get(address, &endpoint), 200)["data"]["definition"], graph);
+
+        let conditional = |method, version, body: &str| {
+            let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+            stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+            write!(stream, "{method} {endpoint} HTTP/1.1\r\nHost: test\r\nIf-Match: \"{version}\"\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        graph["name"] = json!("Updated definition fixture");
+        let body = json!({"definition":graph}).to_string();
+        let updated = json_response(&conditional("PUT", original, &body), 200);
+        let current = updated["data"]["updatedAt"].as_i64().unwrap();
+        assert!(current > original);
+        json_response(&conditional("PUT", original, &body), 409);
+        json_response(&conditional("DELETE", original, ""), 409);
+
+        let run = json_response(&request_with_body(address, "POST", DURABLE, None,
+            &json!({"id":id,"input":"stored definition input"}).to_string()), 201);
+        let run_id = run["data"]["start"]["id"].as_str().unwrap();
+        let settled = json_response(&get(address, &format!("{DURABLE}/{run_id}")), 200);
+        assert_eq!(settled["data"]["run"]["final"], "stored definition input");
+        assert_eq!(settled["data"]["run"]["name"], "Updated definition fixture");
+        json_response(&conditional("DELETE", current, ""), 200);
+        json_response(&get(address, &endpoint), 404);
+    }
+}

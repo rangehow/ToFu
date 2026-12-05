@@ -74,6 +74,15 @@ fn exercise(
     paused["ownerPaused"] = json!(true);
     assert_eq!(task("project", 1)["enabled"], 0);
     assert_eq!(config(&task("project", 1)), paused);
+    let mut current = paused;
+    current["providerHint"] = json!("newer value");
+    seed(
+        "scheduler.task.update",
+        json!({"task_id":"project","user_id":1,"tools_config":current,"updated_at":now}),
+        "project-config-refresh",
+    );
+    let mut tools = tools;
+    tools["providerHint"] = json!("newer value");
     control("project", "resume", 200);
     assert_eq!(task("project", 1)["enabled"], 1);
     assert_eq!(config(&task("project", 1)), tools);

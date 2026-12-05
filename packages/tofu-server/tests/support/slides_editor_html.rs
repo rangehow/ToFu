@@ -7,9 +7,9 @@ use sha2::{Digest, Sha256};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
 const PAGE: &str = "/api/v4/slides/fixture-deck/pages/2.html";
-const OWNER_KEY: &str = "tofu_live_slides_editor_owner_fixture";
+pub(super) const OWNER_KEY: &str = "tofu_live_slides_editor_owner_fixture";
 
-fn owner_credential() -> Value {
+pub(super) fn owner_credential() -> Value {
     json!({
         "owner_user_id":1,"tenant_id":"","credential_id":"slides-editor-key",
         "name":"Slides editor fixture","prefix":"tofu_live_","scopes":["conversations"],
@@ -18,7 +18,7 @@ fn owner_credential() -> Value {
     })
 }
 
-fn save_media(root: &Path) -> String {
+pub(super) fn save_media(root: &Path) -> String {
     let media = root.join("data/slides/jobs/fixture-deck/deck/media");
     std::fs::create_dir_all(&media).unwrap();
     let png = tofu_core_lib::vault_api_utils::qr_matrix_to_png_data_uri(&[vec![1]], 16, 0);

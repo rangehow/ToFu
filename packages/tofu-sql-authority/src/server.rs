@@ -495,6 +495,7 @@ impl Server {
                     if !self.read_only_preview {
                         health[tofu_contracts::account_patch::ADMIN_USER_PATCH_HEALTH_FIELD] = json!(1);
                         health[tofu_contracts::account_patch::ADMIN_USER_KEY_MINT_HEALTH_FIELD] = json!(1);
+                        health[tofu_contracts::password_session::HEALTH_FIELD] = json!(1);
                         health["ownerScopedAutomationExecution"] = json!(1);
                         health["ownerScopedDesktopPairing"] = json!(1);
                         health["ownerScopedDesktopDeviceWaits"] = json!(1);
@@ -582,16 +583,20 @@ impl Server {
             AccountPatch, AdminUserKeyMint, ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
             ADMIN_USER_PATCH, ADMIN_USER_PATCH_PROOF_FIELD,
         };
+        use tofu_contracts::password_session::{self, PasswordSessionMint};
         let account_proof_field = match operation.as_str() {
             ADMIN_USER_PATCH => Some(ADMIN_USER_PATCH_PROOF_FIELD),
             ADMIN_USER_KEY_MINT if payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD) => {
                 Some(ADMIN_USER_KEY_MINT_PROOF_FIELD)
             }
+            "credential.create" if payload.contains_key(password_session::PROOF_FIELD) => {
+                Some(password_session::PROOF_FIELD)
+            }
             _ => None,
         };
-        let admin_account_body = if let Some(proof_field) = account_proof_field {
+        let account_body = if let Some(proof_field) = account_proof_field {
             use hmac::{Hmac, Mac};
-            let refused = || StorageError::new("database_forbidden", "Invalid administrator account command proof");
+            let refused = || StorageError::new("database_forbidden", "Invalid scoped account command proof");
             if kind != "command" || self.backend.backend_name() != "sqlite" {
                 return Err(refused());
             }
@@ -604,8 +609,11 @@ impl Server {
             let message = if operation == ADMIN_USER_PATCH {
                 let patch: AccountPatch = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 patch.sqlite_proof_message(command_id)
-            } else {
+            } else if proof_field == ADMIN_USER_KEY_MINT_PROOF_FIELD {
                 let mint: AdminUserKeyMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
+                mint.sqlite_proof_message(command_id)
+            } else {
+                let mint: PasswordSessionMint = serde_json::from_value(signed_body.clone()).map_err(|_| refused())?;
                 mint.sqlite_proof_message(command_id)
             }.map_err(|_| refused())?;
             let mut mac = Hmac::<Sha256>::new_from_slice(self.token.as_bytes()).map_err(|_| refused())?;
@@ -613,13 +621,26 @@ impl Server {
             mac.verify_slice(&signature).map_err(|_| refused())?;
             Some(signed_body)
         } else {
-            if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD) || payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD) {
-                return Err(StorageError::new("database_forbidden", "Unexpected administrator account command proof"));
+            if payload.contains_key(ADMIN_USER_PATCH_PROOF_FIELD)
+                || payload.contains_key(ADMIN_USER_KEY_MINT_PROOF_FIELD)
+                || payload.contains_key(password_session::PROOF_FIELD)
+            {
+                return Err(StorageError::new("database_forbidden", "Unexpected scoped account command proof"));
             }
             None
         };
-        let payload_value = admin_account_body.as_ref().unwrap_or(&payload_value);
+        let payload_value = account_body.as_ref().unwrap_or(&payload_value);
         let payload = payload_value.as_object().expect("authority payload is an object");
+        if payload.contains_key(password_session::LOOKUP_SCOPE_FIELD)
+            && (operation != password_session::AUTHENTICATION
+                || kind != "query" || self.backend.backend_name() != "sqlite"
+                || payload.get(password_session::LOOKUP_SCOPE_FIELD) != Some(&Value::Bool(true))
+                || payload.len() != 3
+                || !payload.get("user_id").and_then(Value::as_i64).is_some_and(|owner| owner > 0)
+                || !payload.get("email").is_some_and(Value::is_string))
+        {
+            return Err(StorageError::new("database_forbidden", "Invalid scoped password lookup"));
+        }
         use tofu_contracts::account_read::{
             AccountReadAccess, AccountReadScope, ADMIN_USER_GET, ADMIN_USER_LIST, ADMIN_USER_SCOPE_FIELD,
             BILLING_SCOPE_FIELD, LEDGER_LIST, PAYMENT_LIST, WALLET_GET,
@@ -713,6 +734,8 @@ impl Server {
                 crate::ops::desktop_device_waits::execute(session, &operation, payload)?
             } else if account_proof_field == Some(ADMIN_USER_KEY_MINT_PROOF_FIELD) {
                 crate::ops::identity::tenant_user_key_mint(session, payload)?
+            } else if account_proof_field == Some(password_session::PROOF_FIELD) {
+                crate::ops::identity::mint_password_session(session, payload)?
             } else {
                 (spec.handler)(session, payload)?
             };

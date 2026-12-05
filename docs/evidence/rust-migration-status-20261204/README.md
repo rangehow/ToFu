@@ -139,9 +139,11 @@ Verified live on 2026-12-04:
 - The Python test tree was not converted test-for-test: 5,904 test files and
   47,482 `def test…` definitions were deleted at this boundary. Every file is
   now mapped by
-  [`retired-test-coverage.json`](retired-test-coverage.json): 5,716 files across
-  178 owners name retained Rust/JavaScript suites, and 188 files across 24
-  owners have an explicit retirement reason. No owner is left unclassified.
+  [`retired-test-coverage.json`](retired-test-coverage.json). The ledger records
+  replacement suites for 176 owners (5,674 files), retirement reasons for 24
+  owners (188 files), and remaining gaps for the environment and trading owners
+  (42 files). Those two entries describe the native paths already exercised and
+  the historical behavior that still needs a composed specification.
   `make retired-tests-check` recomputes the owner inventory from the boundary
   commit and fails on stale counts, missing suites or unclassified owners. The
   earlier 47,590 figure was not reproducible from the tracked tree; 47,482

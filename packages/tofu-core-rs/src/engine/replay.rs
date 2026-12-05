@@ -437,6 +437,7 @@ fn resume_messages(store: &MemoryStore) -> Option<Vec<Message>> {
                     .get("tool_call_id")
                     .and_then(Value::as_str)
                     .map(str::to_string),
+                steer_blocks: Vec::new(),
             })
         })
         .collect()

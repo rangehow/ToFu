@@ -453,3 +453,43 @@ pub fn environment_operations_manifest() -> &'static serde_json::Value {
             .expect("environment operation storage manifest")
     })
 }
+
+pub const TRADING_GET: &str = "plugin.tofu.trading.get_row";
+pub const TRADING_LIST: &str = "plugin.tofu.trading.list_rows";
+pub const TRADING_PUT: &str = "plugin.tofu.trading.put_row";
+pub const TRADING_BATCH: &str = "plugin.tofu.trading.mutate_rows";
+
+fn trading_storage_contract() -> &'static serde_json::Value {
+    static CONTRACT: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
+    CONTRACT.get_or_init(|| {
+        serde_json::from_str(include_str!("../../../contracts/trading_storage_v1.json"))
+            .expect("trading storage manifest")
+    })
+}
+
+pub fn trading_storage_manifest() -> &'static serde_json::Value {
+    &trading_storage_contract()["manifest"]
+}
+
+/// The original ordered columns and primary key for one owner-scoped table.
+pub fn trading_owned_table(table: &str) -> Option<&'static serde_json::Value> {
+    if !trading_storage_contract()["ownerScopedTables"].as_array()?.iter().any(|name| name == table) {
+        return None;
+    }
+    trading_storage_manifest()["operations"].as_array()?.iter()
+        .find(|operation| operation["legacy_table"] == table)
+}
+
+pub fn trading_owner_prefix(owner: u64, table: &str) -> Option<String> {
+    trading_owned_table(table)?;
+    (owner > 0).then(|| format!("row|{table}|{owner:020}|"))
+}
+
+pub fn trading_key_in_owner_scope(owner: u64, key: &str) -> bool {
+    let Some((table, _)) = key.strip_prefix("row|").and_then(|rest| rest.split_once('|')) else {
+        return false;
+    };
+    trading_owner_prefix(owner, table).and_then(|prefix| key.strip_prefix(&prefix)).is_some_and(|encoded| {
+        !encoded.is_empty() && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
+}

@@ -65,6 +65,7 @@ pub mod daemon;
 mod desktop_pairing;
 mod desktop_wait_registration;
 pub use tofu_contracts::{acceptance_records, account_patch, account_read};
+pub use tofu_contracts::password_session;
 pub use tofu_contracts::conversation_task_read;
 pub use tofu_contracts::coordinator_report;
 pub use tofu_contracts::live_guidance;

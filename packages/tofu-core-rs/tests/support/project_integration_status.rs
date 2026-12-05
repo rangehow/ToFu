@@ -78,14 +78,23 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
                 "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
             }),
         );
-        seed(
-            "integration.workspace.register",
-            "register-writer",
-            json!({
-                "user_id":OWNER_ID,"project_root":checkout,"task_id":"work-one","title":"First workspace",
-                "workspace_path":writer,"base_sha":head,"origin_json":"{}","managed":true,"now":now,
-            }),
+        let http = ComposedHttp::start(&root, &storage);
+        let register = "POST";
+        let register_path = "/api/v4/project/integration/register";
+        let writer_body = json!({"path":checkout,"workId":"work-one","workspacePath":writer,"title":"First workspace"});
+        let accepted = http.request(
+            register,
+            register_path,
+            token,
+            Some(writer_body.clone()),
+            200,
         );
+        assert_eq!(accepted["data"]["baseSha"], head);
+        assert_eq!(accepted["data"]["state"], "running");
+        let mut canonical = writer_body.clone();
+        canonical["workId"] = json!("canonical");
+        canonical["workspacePath"] = json!(checkout);
+        http.request(register, register_path, token, Some(canonical), 400);
         seed(
             "integration.workspace.save_checkpoint",
             "record-frozen-checkpoint",
@@ -106,7 +115,14 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             )
             .unwrap_err();
         assert_eq!(forbidden.code, "database_forbidden");
-        let http = ComposedHttp::start(&root, &storage);
+        let replay = http.request(
+            register,
+            register_path,
+            token,
+            Some(writer_body.clone()),
+            200,
+        );
+        assert_eq!(replay["data"]["state"], "checkpointed");
         let response = http.request(
             "GET",
             &format!(
@@ -128,6 +144,19 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
         assert_eq!(view["workspaces"][0]["workId"], "work-one");
         assert_eq!(view["workspaces"][0]["dirty"]["untracked"], 1);
         assert_eq!(view["workspaces"][0]["diffstat"]["totalFiles"], 1);
+        let discard_path = "/api/v4/project/integration/discard";
+        let retire = json!({"path":checkout,"workId":"work-one"});
+        let discarded = http.request("POST", discard_path, token, Some(retire.clone()), 200);
+        assert_eq!(discarded["data"]["state"], "discarded");
+        assert_eq!(
+            http.request("POST", discard_path, token, Some(retire), 200)["data"],
+            discarded["data"]
+        );
+        http.request(register, register_path, token, Some(writer_body), 409);
+        assert_eq!(
+            fs::read_to_string(writer.join("writer-note.txt")).unwrap(),
+            "untracked writer work"
+        );
         drop(http);
         drop(client);
         drop(sidecar);

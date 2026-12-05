@@ -382,6 +382,14 @@ fn register_workspace(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
         return Err(conflict("Workspace already belongs to another work item"));
     }
     let existing = workspace_row(session, user_id, &project_root, &task_id)?;
+    if let Some(require_absent) = payload.get("require_absent") {
+        if require_absent != true {
+            return Err(protocol("Invalid integration registration precondition"));
+        }
+        if existing.is_some() {
+            return Err(conflict("Workspace registration already exists"));
+        }
+    }
     if let Some(existing) = &existing {
         if delivery_denied(&origin_document(existing.get("origin_json"))) {
             return Err(conflict("Task delivery has been revoked"));

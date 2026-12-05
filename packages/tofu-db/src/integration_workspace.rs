@@ -1007,6 +1007,14 @@ fn register(
     // atomically below, with constant-cost ownership checks after bootstrap.
     ensure_checkout_claims(database, tx)?;
     let existing = read_workspace(database, tx, owner, project_root, task_id)?;
+    if let Some(require_absent) = request.payload.get("require_absent") {
+        if require_absent != true {
+            return Err(invalid_input("invalid integration registration precondition"));
+        }
+        if existing.is_some() {
+            return Err(conflict("Workspace registration already exists"));
+        }
+    }
     if existing
         .as_ref()
         .is_some_and(|workspace| delivery_denied(&origin_document(&workspace.origin_raw)))

@@ -1149,6 +1149,41 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn stopping_a_registered_command_waits_for_the_nodes_receipt() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::network::relay_socket::{socket_address, WORKSPACE_EXEC_STOP};
+
+        let root = temp_workspace("stop-registered-command");
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
+        port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
+        let call = ToolCall {
+            id: "work".into(), name: "run_command".into(),
+            arguments: json!({"cwd":"tofu://workspace/project/files","command":"pwd"}).to_string(),
+        };
+        let stop = CancelToken::new();
+        let peer_stop = stop.clone();
+        let peer = thread::spawn(move || {
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut header = [0; 10];
+            stream.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            stream.read_exact(&mut payload).unwrap();
+            peer_stop.cancel("user_stop");
+            let mut signal = [0];
+            stream.read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [WORKSPACE_EXEC_STOP]);
+            stream.write_all(br#"{"state":"stopped","entered":true}"#).unwrap();
+        });
+        assert!(matches!(port.run(&call, &stop), ToolRun::Cancelled { entered: true }));
+        peer.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn ordinary_mutations_use_registered_addresses_and_preserve_unknown_effects() {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;

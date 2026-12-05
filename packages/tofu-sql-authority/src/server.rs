@@ -449,6 +449,7 @@ impl Server {
                     health["ownerScopedConversationAttemptRoundReceipts"] = json!(1);
                     health["ownerScopedConversationAttemptTimingList"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
+                    health[tofu_contracts::billing_read::HEALTH_FIELD] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {
                         health["ownerScopedAutomationExecution"] = json!(1);
@@ -525,6 +526,22 @@ impl Server {
         let Value::Object(payload) = &payload_value else {
             return Err(StorageError::protocol("Storage payload must be an object"));
         };
+        use tofu_contracts::billing_read::{BillingReadAccess, BillingReadScope, PAYMENT_LIST, SCOPE_FIELD};
+        let billing_read = payload.get(SCOPE_FIELD)
+            .map(|scope| serde_json::from_value::<BillingReadScope>(scope.clone()))
+            .transpose()
+            .map_err(|_| StorageError::new("database_forbidden", "Invalid native billing read scope"))?;
+        if billing_read.is_some_and(|scope| {
+            self.backend.backend_name() != "sqlite" || kind != "query" || !scope.permits(&operation)
+        }) {
+            return Err(StorageError::new("database_forbidden", "Invalid native billing read scope"));
+        }
+        let billing_payment_account = if billing_read.is_some() && operation == PAYMENT_LIST {
+            Some(payload.get("user_id").and_then(Value::as_str).filter(|id| !id.trim().is_empty())
+                .ok_or_else(|| StorageError::new("database_forbidden", "Billing payment requires an account"))?)
+        } else {
+            None
+        };
         let compaction = payload.get("_nativeManualCompaction") == Some(&Value::Bool(true));
         let private_compaction_record = payload.get("namespace").and_then(Value::as_str)
             == Some(crate::native_manual_compaction::RECORD_NAMESPACE);
@@ -556,6 +573,11 @@ impl Server {
         let execute = |session: &crate::session::Session<'_>| {
             if compaction {
                 crate::native_manual_compaction::authorize(session, &operation, payload)?;
+            }
+            if let (Some(scope), Some(account)) = (billing_read, billing_payment_account) {
+                if matches!(scope.access, BillingReadAccess::OwnAccount) {
+                    crate::ops::identity::require_wallet_owner(session, account, scope.owner_user_id as i64)?;
+                }
             }
             if matches!(operation.as_str(), "record.get" | "record.list" | "record.put" | "record.delete") {
                 crate::ops::desktop_pairing::authorize(session, &operation, payload)?;

@@ -510,6 +510,58 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     assert_eq!(after_stale["data"]["tools"], inventory["tools"]);
     assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
 
+    let disconnect = |key: &str| {
+        let token = format!("tofu_live_research_mcp_{key}");
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/mcp/disconnect",
+            Some(&token),
+            r#"{"server":"fixture"}"#,
+        )
+    };
+    json_response(&disconnect("different-owner"), 401);
+    assert_eq!(
+        json_response(&disconnect("different-tenant"), 503)["code"],
+        "mcp_runtime_unavailable",
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+    let closed_peer = std::fs::read_to_string(root.join("peer-state.pids")).unwrap();
+    let closed_peer = closed_peer.lines().last().unwrap().parse::<u32>().unwrap();
+    for _ in 0..2 {
+        let response = json_response(&disconnect("owner-scope"), 200);
+        assert_eq!(response["data"]["execution"]["state"], "disconnected");
+        assert_eq!(read_saved(), saved);
+        assert_eq!(
+            json_response(&read(), 200)["data"]["catalog"]["tools"],
+            json!([])
+        );
+        let inventory = json_response(&tools(TOOLS), 200);
+        assert_eq!(inventory["data"]["servers_connected"], 2);
+        assert_eq!(inventory["data"]["tools"], json!([]));
+        assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
+    }
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    while Path::new(&format!("/proc/{closed_peer}")).exists() {
+        assert!(
+            Instant::now() < deadline,
+            "disconnected MCP peer still owns a process"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        json_response(&connect("owner-scope", "fixture"), 200)["data"]["execution"]["reused"],
+        false,
+    );
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+    let reconnected_wire = std::fs::read_to_string(&wire).unwrap();
+    assert_eq!(
+        reconnected_wire
+            .matches("\"method\":\"initialize\"")
+            .count(),
+        3
+    );
+
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);
     std::fs::write(&state, incarnation.to_string()).unwrap();
@@ -529,6 +581,6 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         std::fs::read_to_string(&failed_wire).unwrap(),
         "started\nstarted\n"
     );
-    assert_eq!(std::fs::read_to_string(&wire).unwrap(), recovered_wire);
+    assert_eq!(std::fs::read_to_string(&wire).unwrap(), reconnected_wire);
     mcp.close();
 }

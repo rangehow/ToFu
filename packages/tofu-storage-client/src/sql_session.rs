@@ -96,6 +96,7 @@ impl SessionConnector for SqlConnector {
             conversation_attempt_timing_list: false,
             consultation_dispatch: false,
             manual_compaction: false,
+            billing_read: false,
             desktop_pairing: false,
             desktop_device_waits: false,
             desktop_device_wait_registration: false,
@@ -156,6 +157,7 @@ impl SessionConnector for SqlConnector {
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
+        session.billing_read = self.backend == "sqlite" && health[tofu_db::billing_read::HEALTH_FIELD] == 1;
         session.manual_compaction =
             self.backend == "sqlite" && health["ownerScopedManualCompaction"] == 1;
         session.desktop_pairing = self.backend == "sqlite" && health["ownerScopedDesktopPairing"] == 1;
@@ -204,6 +206,7 @@ struct SqlSession {
     conversation_attempt_timing_list: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
+    billing_read: bool,
     desktop_pairing: bool,
     desktop_device_waits: bool,
     desktop_device_wait_registration: bool,
@@ -645,6 +648,32 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        use tofu_db::billing_read::{BillingReadScope, PAYMENT_LIST, REDEEM_CODE_LIST, SCOPE_FIELD};
+        let billing_read = matches!(operation, PAYMENT_LIST | REDEEM_CODE_LIST);
+        let billing_payment_read = operation == PAYMENT_LIST;
+        if billing_read {
+            if !self.billing_read {
+                return Ok(refusal("database_unsupported", "SQL Sidecar billing reads are unavailable"));
+            }
+            let scope = payload.get(SCOPE_FIELD)
+                .and_then(|value| serde_json::from_value::<BillingReadScope>(value.clone()).ok());
+            let valid_scope = scope.is_some_and(|scope| {
+                scope.owner_user_id == self.owner && scope.permits(operation)
+            });
+            let valid_payload = if billing_payment_read {
+                payload.get("user_id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty())
+                    && payload.keys().all(|key| matches!(key.as_str(),
+                        "user_id" | "provider" | "status" | "limit" | "offset" | SCOPE_FIELD))
+            } else {
+                // StorageV2Client adds the configured numeric owner to this query.
+                payload.get("user_id").and_then(Value::as_u64) == Some(self.owner)
+                    && payload.keys().all(|key| matches!(key.as_str(),
+                        "user_id" | "batch" | "status" | "limit" | "offset" | SCOPE_FIELD))
+            };
+            if !valid_scope || !valid_payload {
+                return Ok(refusal("database_forbidden", "Billing read escaped the configured SQLite scope"));
+            }
+        }
         let timer_watch = self.worker_owner_scope
             && operation == crate::contract::contract().worker_watch_operation
             && command_id.is_none()
@@ -981,7 +1010,7 @@ impl SessionTransport for SqlSession {
             automation_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
-        } else if timer_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
+        } else if billing_read || timer_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -1097,7 +1126,7 @@ impl SessionTransport for SqlSession {
         if payload
             .get("owner_user_id")
             .is_some_and(|id| id.as_u64() != Some(self.owner))
-            || (!wallet
+            || (!wallet && !billing_payment_read
                 && payload
                     .get("user_id")
                     .is_some_and(|id| id.as_u64() != Some(self.owner)))
@@ -1191,7 +1220,7 @@ impl SessionTransport for SqlSession {
         if model_routing || matches!(operation, "credential.exists" | "credential.touch") {
             body.insert("owner_user_id".into(), json!(self.owner));
         }
-        if !timer_watch && !wallet
+        if !timer_watch && !wallet && !billing_read
             && !matches!(
                 operation,
                 "system.health" | "system.metrics" | "system.schema_version"

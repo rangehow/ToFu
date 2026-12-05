@@ -405,6 +405,11 @@ by `[DONE]`; neither mode fabricates `finish_reason: "stop"`. OpenAI- and
 Anthropic-compatible endpoints follow the same verdict, using their respective
 error channels instead of `stop` / `end_turn`.
 
+The native OpenAI-compatible provider relay requires an upstream `finish_reason`
+before marking its task complete. It commits the terminal checkpoint before
+forwarding the finish chunk. An HTTP success followed by EOF without that
+evidence settles as a task error.
+
 Problem: terminal compatibility projection drifted between the normal event path
 and a connection made after completion; late streams omitted finish metadata,
 usage and tool handoff. Decision: each compatibility adapter owns one terminal

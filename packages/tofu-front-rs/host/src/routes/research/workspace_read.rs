@@ -1,0 +1,174 @@
+//! Selected-authority Research workspace and immutable observation history reads.
+
+use super::{NativeRoutes, RouteStorageError};
+use serde_json::{json, Value};
+use tofu_research::json_util::{canonical_digest, is_hex64};
+use tofu_research::research::{
+    program::{empty_history, readiness, validate_observation_page, validate_receipt_page},
+    records_action::{direction_read_candidates, empty_workspace, normalize_workspace},
+    science_reduction::bound_receipt_evidence,
+};
+
+const OBSERVATIONS: &str = "research.observations.v1";
+
+pub(super) enum Error {
+    BadCursor,
+    UnavailableEvidence,
+    InvalidWorkspace,
+    Storage(RouteStorageError),
+}
+
+pub(super) async fn snapshot(
+    routes: &NativeRoutes,
+    owner: i64,
+    direction: &str,
+    lang: &str,
+    cursor: Option<u64>,
+) -> Result<Value, Error> {
+    let lang = if lang == "zh" { "zh" } else { "en" };
+    for (paper_hash, candidate) in direction_read_candidates(direction) {
+        let payload = json!({"user_id":owner,"paper_hash":paper_hash,"lang":lang});
+        let row = routes
+            .query(
+                "research.workspace.get",
+                payload.as_object().unwrap().clone(),
+            )
+            .await
+            .map_err(Error::Storage)?;
+        if row.is_null() {
+            continue;
+        }
+        let revision = row["revision"]
+            .as_i64()
+            .filter(|value| *value > 0)
+            .ok_or(Error::InvalidWorkspace)?;
+        let raw = row["workspace"]
+            .as_object()
+            .ok_or(Error::InvalidWorkspace)?;
+        let workspace =
+            normalize_workspace(&candidate, lang, &Value::Object(raw.clone()), revision)
+                .map_err(|_| Error::InvalidWorkspace)?;
+        let prefix = format!("{owner}:{paper_hash}:{lang}");
+        return project(routes, &prefix, workspace, cursor).await;
+    }
+    project(routes, "", empty_workspace(direction, lang), cursor).await
+}
+
+async fn project(
+    routes: &NativeRoutes,
+    prefix: &str,
+    workspace: Value,
+    cursor: Option<u64>,
+) -> Result<Value, Error> {
+    for run in workspace["runs"]
+        .as_array()
+        .ok_or(Error::InvalidWorkspace)?
+    {
+        // Preserve the original storage-read integrity gate for receipt evidence.
+        if run
+            .get("receipt_evidence")
+            .is_some_and(|value| !value.is_null())
+            && bound_receipt_evidence(run, None).is_none()
+        {
+            return Err(Error::InvalidWorkspace);
+        }
+        if run
+            .get("receipt_progress")
+            .is_some_and(|value| !value.is_null())
+        {
+            return Err(Error::UnavailableEvidence);
+        }
+        if let Some(head) = run["receipt_history"]["head"]
+            .as_str()
+            .filter(|head| !head.is_empty())
+        {
+            let run_id = run["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or(Error::InvalidWorkspace)?;
+            let hypothesis =
+                receipt_digest(&run["hypothesis_digest"]).ok_or(Error::InvalidWorkspace)?;
+            let protocol =
+                receipt_digest(&run["protocol_digest"]).ok_or(Error::InvalidWorkspace)?;
+            let scope = canonical_digest(&json!({
+                "run_id":run_id,"hypothesis_digest":hypothesis,"protocol_digest":protocol,
+            }));
+            let payload = json!({
+                "namespace":"research.receipt_pages.v1","key":format!("{prefix}:{scope}:{head}"),
+            });
+            let row = routes
+                .query("record.get", payload.as_object().unwrap().clone())
+                .await
+                .map_err(Error::Storage)?;
+            validate_receipt_page(&row, &run["receipt_history"])
+                .map_err(|_| Error::InvalidWorkspace)?;
+        }
+    }
+    let history = match workspace.get("history") {
+        Some(value) => value.clone(),
+        None => empty_history(&workspace).map_err(|_| Error::InvalidWorkspace)?,
+    };
+    let page = history_page(routes, prefix, &history, cursor).await?;
+    let ready = readiness(&workspace).map_err(|_| Error::InvalidWorkspace)?;
+    let mut response = json!({"workspace":workspace,"readiness":ready});
+    if let Some(mut page) = page {
+        page["revision"] = response["workspace"]["revision"].clone();
+        response["history_page"] = page;
+    }
+    Ok(response)
+}
+
+fn receipt_digest(value: &Value) -> Option<&str> {
+    value.as_str().filter(|value| is_hex64(value))
+}
+
+async fn history_page(
+    routes: &NativeRoutes,
+    prefix: &str,
+    history: &Value,
+    cursor: Option<u64>,
+) -> Result<Option<Value>, Error> {
+    let head = history["head"].as_str().ok_or(Error::InvalidWorkspace)?;
+    let total = history["count"].as_u64().ok_or(Error::InvalidWorkspace)?;
+    let target = cursor.filter(|value| *value != 0).unwrap_or(total);
+    if target > total {
+        return Err(Error::BadCursor);
+    }
+    if head.is_empty() {
+        return Ok(
+            cursor.map(|_| json!({"head":"","page":"","total":0,"runs":[],"next_cursor":null}))
+        );
+    }
+    let mut hash = head.to_owned();
+    let mut count = total;
+    loop {
+        let payload = json!({"namespace":OBSERVATIONS,"key":format!("{prefix}:{hash}")});
+        let row = routes
+            .query("record.get", payload.as_object().unwrap().clone())
+            .await
+            .map_err(Error::Storage)?;
+        let page =
+            validate_observation_page(&row, &hash, count).map_err(|_| Error::InvalidWorkspace)?;
+        // Even a workspace-only read verifies the head before exposing readiness.
+        if cursor.is_none() {
+            return Ok(None);
+        }
+        let previous_count = page["previous_count"]
+            .as_u64()
+            .ok_or(Error::InvalidWorkspace)?;
+        if count == target {
+            return Ok(Some(json!({
+                "head":head,"page":hash,"total":total,"runs":page["runs"],
+                "next_cursor": (previous_count > 0).then_some(previous_count),
+            })));
+        }
+        if previous_count < target {
+            return Err(Error::BadCursor);
+        }
+        hash = page["previous"]
+            .as_str()
+            .ok_or(Error::InvalidWorkspace)?
+            .to_owned();
+        count = previous_count;
+    }
+}

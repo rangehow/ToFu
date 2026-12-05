@@ -7275,7 +7275,7 @@ fn timer_create_document(
     Ok(document)
 }
 
-fn timer_poll_document(
+pub(crate) fn timer_poll_document(
     payload: &Map<String, Value>,
 ) -> Result<Map<String, Value>, SemanticExecutionError> {
     let defaulted = |field: &str, default: &str, maximum: usize| {
@@ -7806,6 +7806,17 @@ fn compile_timer(
             },
             updated_at_ms: now_unix_ms.max(1),
         },
+        "timer.update" if payload.contains_key("literal_check") => {
+            if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "literal_check")) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
+            let request: tofu_contracts::timer_management::LiteralCheck =
+                serde_json::from_value(payload["literal_check"].clone())
+                    .map_err(|_| SemanticExecutionError::InvalidPayload)?;
+            crate::timer::Request::LiteralCheck {
+                timer_id: timer_id(&payload)?, request, updated_at_ms: now_unix_ms.max(1),
+            }
+        }
         "timer.update" if payload.contains_key("evaluation") => {
             if payload.keys().any(|key| !matches!(key.as_str(), "timer_id" | "user_id" | "evaluation")) {
                 return Err(SemanticExecutionError::InvalidPayload);
@@ -9954,7 +9965,7 @@ fn worker_job_now(
     Ok(now_ms)
 }
 
-fn worker_job_request_digest(
+pub(crate) fn worker_job_request_digest(
     tenant_label: &str,
     task_kind: &str,
     payload: &Value,

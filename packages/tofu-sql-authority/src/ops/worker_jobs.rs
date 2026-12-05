@@ -526,19 +526,23 @@ fn worker_job_claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let owner = optional_job_owner(payload)?;
     let row = claim_candidate(session, authority.lease_now_ms, authority.utc_now_ms, &authority.epoch, &kinds, owner)?;
     let Some(row) = row else { return Ok(Value::Null) };
+    claim_job(session, &row, &worker_id, lease_ms)
+}
+
+fn claim_job(session: &Session<'_>, row: &Row, worker_id: &str, lease_ms: i64) -> OpResult<Value> {
     // Candidate acquisition may block behind another transaction. Read
     // authority again after the row is owned, so the new lease starts here.
     let authority = lease_authority(session)?;
     let now_ms = authority.lease_now_ms;
-    let task_id = col_str(&row, "task_id")?;
-    let old_fence = col_int(&row, "fencing_token")?;
+    let task_id = col_str(row, "task_id")?;
+    let old_fence = col_int(row, "fencing_token")?;
     let new_fence = old_fence + 1;
     let changed = session.execute(
         "UPDATE storage_worker_jobs SET status='running', claim_owner=?, \
          lease_deadline_ms=?, lease_authority_epoch=?, fencing_token=?, \
          attempt_no=attempt_no+1, heartbeat_at_ms=?, updated_at_ms=? \
          WHERE task_id=? AND fencing_token=?",
-        &params![&worker_id, now_ms + lease_ms, &authority.epoch, new_fence, now_ms, now_ms, &task_id, old_fence],
+        &params![worker_id, now_ms + lease_ms, &authority.epoch, new_fence, now_ms, now_ms, &task_id, old_fence],
     )?;
     if changed != 1 {
         return fail("database_conflict", "Worker job claim lost its fence");
@@ -546,6 +550,43 @@ fn worker_job_claim_next(session: &Session<'_>, payload: &Payload) -> OpResult<V
     let claimed = job_row(session, &task_id)?;
     let Some(claimed) = claimed else { return fail("database_internal", "Claimed worker job disappeared") };
     job_document(&claimed)
+}
+
+pub(crate) fn start_literal_timer_check(
+    session: &Session<'_>,
+    owner: i64,
+    timer: &str,
+    request: &tofu_contracts::timer_management::LiteralCheck,
+) -> OpResult<tofu_contracts::timer_management::EvaluationAdmission> {
+    use tofu_contracts::timer_management::{
+        evaluation_job_id, EvaluationAdmission, EvaluationClaim, EVALUATION_JOB_KIND,
+        EVALUATION_WORKER_LEASE_MS,
+    };
+    let task_id = evaluation_job_id(owner as u64, timer, request.poll_count);
+    let body = json!({
+        "task_id":task_id, "user_id":owner, "task_kind":EVALUATION_JOB_KIND,
+        "idempotency_key":task_id, "now_ms":wall_ms(),
+        "payload":{"timerId":timer,"pollCount":request.poll_count},
+    });
+    if worker_job_enqueue_owned(session, body.as_object().unwrap())?["created"] != true {
+        return fail("database_conflict", "Timer evaluation Worker already exists");
+    }
+    session.lock_key("worker_job", &task_id);
+    let Some(row) = scoped_job_row(session, &task_id, Some(owner), true)? else {
+        return fail("database_internal", "Timer evaluation Worker disappeared");
+    };
+    let job = claim_job(session, &row, &request.worker_id, EVALUATION_WORKER_LEASE_MS as i64)?;
+    let Some(fencing_token) = job["fencingToken"].as_u64() else {
+        return fail("database_internal", "Timer evaluation Worker lost its fence");
+    };
+    let admission = EvaluationAdmission {
+        poll_count: request.poll_count,
+        worker_claim: EvaluationClaim { worker_id: request.worker_id.clone(), fencing_token },
+    };
+    if !admit_timer_evaluation(session, owner, timer, &admission)? {
+        return fail("database_conflict", "Timer evaluation was already admitted");
+    }
+    Ok(admission)
 }
 
 /// Read-only answer to: when can `worker_job.claim_next` claim these kinds?

@@ -294,7 +294,10 @@ same manager, storage operations, tick and claims; no second scheduler.
 - *Outlives its creator.* A row keeps running when its creator's work ends;
   `creator_state` shows `ended` with the reason (`grant_revoked`,
   `reviewed_accept`/`reviewed_reject`, `binding_changed`) or `unknown` when the
-  lookup fails. Wakes keep their premise checks above, since a wake whose
+  lookup fails. The Rust list and detail read the exact owner and project
+  assignment or live Coordinator binding before evaluating this state. The
+  regular tasks in the same list remain visible. Wakes keep their premise
+  checks above, since a wake whose
   Coordinator moved has no one to wake.
 - *Audit.* `scheduled_task_created` (with `created_by_role`,
   `created_by_conversation`, `created_by_assignment`, `purpose`) and

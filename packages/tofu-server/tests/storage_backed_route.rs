@@ -81,6 +81,8 @@ mod desktop_registry_reads;
 mod timer_sqlite;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
+#[path = "support/scheduler_creator_view.rs"]
+mod scheduler_creator_view;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]

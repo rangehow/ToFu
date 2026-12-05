@@ -1755,6 +1755,78 @@ async fn working_facts_bind_exact_owned_artifact_quotes_and_revalidate_dependent
     assert_eq!(artifact_fact["reasons"], json!(["source_version_changed"]));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn working_facts_revalidate_sealed_files_and_keep_historical_tool_quotes() {
+    use std::os::unix::fs::MetadataExt;
+    use tofu_memory::working_facts::canonical_digest;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let root = workspace.path().canonicalize().unwrap().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("input.txt");
+    let original = "original quoted input";
+    std::fs::write(&file, original).unwrap();
+    let root_meta = std::fs::metadata(&root).unwrap();
+    let file_source = json!({
+        "kind":"file","id":"file-source","path":file,
+        "version":sha256_hex(original.as_bytes()),"quote":original,
+    });
+    let tool_source = json!({
+        "kind":"tool_result","id":"tool-source","version":"a".repeat(64),
+        "toolName":"read_document","toolCallId":"original-call","observedAt":1000,
+        "sourceCoverage":"partial","temporality":"historical_execution","quote":"historical result",
+    });
+    let fact = |id, source: &Value| json!({
+        "id":id,"revision":1,"text":source["quote"],"kind":"observation",
+        "sources":[source],"active":true,"actor":"agent","subject":"former-task",
+        "producerTaskId":"former-task","note":"","createdAt":1000,"updatedAt":1000,
+    });
+    let store = Wave3MockStore::new();
+    store.conversations.lock().unwrap().insert(
+        (1, "sealed-facts".to_owned()), json!({"metadata":{"id":"sealed-facts"}}),
+    );
+    let key = sha256_hex(br#"[1,null,"sealed-facts"]"#);
+    store.seed_record("working_facts_v1", &key, json!({
+        "owner":1,"tenant":null,"conversationId":"sealed-facts",
+        "facts":{"file_fact":fact("file_fact", &file_source),"tool_fact":fact("tool_fact", &tool_source)},
+        "_fileSources":{(canonical_digest(&file_source)):{
+            "root":root,"rootIdentity":[root_meta.dev(),root_meta.ino()],
+            "path":file,"taskId":"former-task","callId":"historical-file-read",
+        }},
+        "_toolSources":{(canonical_digest(&tool_source)):{"taskId":"former-task","resultId":"retired-result"}},
+    }), 1);
+    let (server, _, _) = start_wave3_server(Arc::clone(&store), None).await;
+    let endpoint = "/api/v4/conversations/sealed-facts/working-facts";
+    let auth = &[("Authorization", "Bearer tofu_live_owner1"), ("Content-Type", "application/json")];
+    let read = || send_req(server.addr, "GET", endpoint, auth, b"");
+    let first = read().await.json();
+    let find_fact = |view: &Value, id| {
+        view["data"]["facts"].as_array().unwrap().iter().find(|fact| fact["id"] == id).unwrap().clone()
+    };
+    assert_eq!(find_fact(&first, "file_fact")["status"], "observed");
+    assert_eq!(find_fact(&first, "tool_fact")["reasons"], json!(["historical_tool_observation"]));
+
+    let record = |source: &Value| serde_json::to_vec(&json!({
+        "action":"record","revision":1,"kind":"observation","text":source["quote"],"sources":[source],
+    })).unwrap();
+    let mut forged = file_source.clone();
+    forged["quote"] = json!("quoted input");
+    assert_eq!(send_req(server.addr, "POST", endpoint, auth, &record(&forged)).await.status, 409);
+    assert_eq!(send_req(server.addr, "POST", endpoint, auth, &record(&tool_source)).await.status, 200);
+
+    std::fs::write(&file, "updated input").unwrap();
+    let changed = read().await.json();
+    assert_eq!(find_fact(&changed, "file_fact")["reasons"], json!(["source_version_changed"]));
+    assert_eq!(find_fact(&changed, "file_fact")["status"], "stale");
+    assert_eq!(find_fact(&changed, "tool_fact")["status"], "observed");
+    std::fs::rename(&root, root.with_file_name("old-project")).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(&file, original).unwrap();
+    assert_eq!(find_fact(&read().await.json(), "file_fact")["status"], "unavailable");
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn working_facts_mutations_consumers_and_admin_user_key_minting() {
     let store = Wave3MockStore::new();

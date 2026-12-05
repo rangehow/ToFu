@@ -1,7 +1,7 @@
 //! Ask the existing Resource Fabric planners for compact, read-only advice.
 use crate::{
     command_services::CommandServices,
-    error::{codes, FabricError, Result},
+    error::{FabricError, Result},
     joint_placement::{place_joint, JointPlacementRequest},
     network::{place_network, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
@@ -259,7 +259,7 @@ pub fn advise(inventory: &Inventory, request: AdviceRequest, now: f64) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::registered;
+    use crate::{error::codes, registered};
 
     #[test]
     fn chat_placement_uses_the_registered_binding_and_refuses_undelegated_execution() {

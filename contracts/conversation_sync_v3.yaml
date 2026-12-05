@@ -2574,9 +2574,11 @@ components:
           oneOf: [{type: string}, {type: 'null'}]
         finishReason:
           description: Engine terminal finish reason recorded with the settlement (legacy readers).
+          x-tofu-fixture-skip: true
           oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
         usage:
           description: Token accounting captured with the terminal settlement.
+          x-tofu-fixture-skip: true
           $ref: '#/components/schemas/JsonObject'
         error:
           oneOf:
@@ -2616,9 +2618,11 @@ components:
           oneOf: [{type: string}, {type: 'null'}]
         finishReason:
           description: Engine terminal finish reason recorded with the settlement (legacy readers).
+          x-tofu-fixture-skip: true
           oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
         usage:
           description: Token accounting captured with the terminal settlement.
+          x-tofu-fixture-skip: true
           $ref: '#/components/schemas/JsonObject'
         error:
           oneOf:

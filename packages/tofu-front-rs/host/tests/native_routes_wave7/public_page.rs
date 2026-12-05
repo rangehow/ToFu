@@ -59,7 +59,9 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
             }), 1),
         ),
     ]);
-    let routes = NativeRoutes::with_store(store.clone());
+    let routes = NativeRoutes::with_store(super::desktop_presence::with_bridge_credentials(
+        store.clone(), 1, "", &["bridge-1", "standby-key"],
+    ));
     let _listener = resource_egress::Listener::bind(&directory.0, 1, Arc::clone(&routes), |pid| {
         pid == std::process::id()
     })
@@ -127,7 +129,8 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
     let read = |owner, page| {
         let path = directory.0.clone();
         tokio::task::spawn_blocking(move || {
-            let socket = relay_socket::connect(&path, Duration::from_secs(10))?;
+            let liveness = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+            let socket = relay_socket::connect(&path, liveness + Duration::from_secs(10))?;
             relay_socket::request(socket, owner, &page)
         })
     };
@@ -461,6 +464,61 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
         poll(&standby, standby_agent.clone(), json!([{"id":backup["id"],"error":null,"result":{"complete":true}}])).await;
         let received = streaming.await.unwrap().collect().await.unwrap().to_bytes();
         assert_eq!(received.as_ref(), encoded.as_slice());
+
+        let buffered = read(1, page.clone());
+        let claimed = next_command().await;
+        poll(&attached, agent.clone(), json!([{
+            "id":claimed["id"],"error":"result unavailable","result":null
+        }])).await;
+        assert!(buffered.await.unwrap().unwrap().is_none());
+        assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
+
+        let buffered = read(1, page.clone());
+        let streaming = tokio::spawn(request_stream(address, target));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let reply = routes.handle(
+                    &Method::GET, "/api/v4/desktop/status", None, &HeaderMap::new(), Bytes::new(),
+                    Some(&admin), "queued-web-reads",
+                ).await.unwrap();
+                let status: Value = serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+                if status["data"]["pending_commands"] == 2 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("Both webpage reads reached the command queue.");
+        assert_eq!(poll(&standby, standby_agent.clone(), json!([])).await["commands"], json!([]));
+
+        // The preferred provider stops polling without claiming either request.
+        let wait = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
+        let handed_off = tokio::time::timeout(wait + Duration::from_secs(5), async {
+            let mut commands = std::collections::BTreeMap::new();
+            while commands.len() < 2 {
+                let batch = poll(&standby, standby_agent.clone(), json!([])).await;
+                for command in batch["commands"].as_array().unwrap() {
+                    commands.insert(command["id"].as_str().unwrap().to_owned(), command.clone());
+                }
+                if commands.len() < 2 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            commands.into_values()
+        }).await.expect("The current standby gets both reads after the preferred provider becomes offline.");
+        assert_eq!(poll(&attached, agent.clone(), json!([])).await["commands"], json!([]));
+
+        for command in handed_off {
+            if command["type"] == STREAM_COMMAND {
+                let upload_path = format!("/api/desktop/workspace-stream/{}", command["id"].as_str().unwrap());
+                assert_eq!(send_raw(address, "PUT", &upload_path, &[("X-Bridge-Secret", "wire-standby")], &encoded).await.0, 204);
+                poll(&standby, standby_agent.clone(), json!([{"id":command["id"],"error":null,"result":{"complete":true}}])).await;
+            } else {
+                assert_eq!(command["type"], "egress_http");
+                poll(&standby, standby_agent.clone(), json!([{"id":command["id"],"error":null,"result":denial}])).await;
+            }
+        }
+        assert_eq!(buffered.await.unwrap().unwrap().unwrap().status, 403);
+        assert_eq!(streaming.await.unwrap().collect().await.unwrap().to_bytes().as_ref(), encoded.as_slice());
 
         let buffered = read(1, page.clone());
         let failed = next_command().await;

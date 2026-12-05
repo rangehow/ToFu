@@ -6,8 +6,11 @@ use super::{
 };
 use crate::routes::RouteStore;
 use serde_json::{json, Value};
-use std::time::Duration;
-use tofu_desktop::{state::NewCommand, DesktopEngine};
+use std::{fmt, io, time::Duration};
+use tofu_desktop::{
+    state::{NewCommand, PendingPickup},
+    DesktopEngine,
+};
 use tokio::sync::Notify;
 use tokio::time::{timeout_at, Instant};
 
@@ -44,6 +47,20 @@ pub(in crate::routes) struct DesktopCommands {
     pub(super) completed: Notify,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::routes) enum CommandFailure {
+    Undelivered,
+    Unavailable,
+}
+
+impl fmt::Display for CommandFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("The paired workspace node could not complete the request.")
+    }
+}
+
+impl std::error::Error for CommandFailure {}
+
 struct PendingCommand<'a> {
     engine: &'a DesktopEngine,
     id: String,
@@ -51,7 +68,9 @@ struct PendingCommand<'a> {
 
 impl Drop for PendingCommand<'_> {
     fn drop(&mut self) {
-        self.engine.retire_command(&self.id);
+        if !self.id.is_empty() {
+            self.engine.retire_command(&self.id);
+        }
     }
 }
 
@@ -227,13 +246,13 @@ impl DesktopCommands {
         command: &'static str,
         id: String,
         params: Value,
-    ) -> Option<Value> {
+    ) -> Result<Value, CommandFailure> {
         let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
         if !self.workspace_feature_available(&binding, command) {
-            return None;
+            return Err(CommandFailure::Undelivered);
         }
         let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());
-        self.run_command(
+        self.dispatch_command(
             NewCommand {
                 cmd_type: command.into(),
                 params,
@@ -282,12 +301,10 @@ impl DesktopCommands {
         page: &tofu_resource_fabric::network::public_page::PublicPage,
         scope: tofu_resource_fabric::network::public_page::PublicWebScope,
         delegated: bool,
-    ) -> Option<Result<
-        tofu_resource_fabric::network::public_page::PublicPageReply,
-        tofu_resource_fabric::network::public_page::WebRouteFailure,
-    >> {
+    ) -> io::Result<Option<tofu_resource_fabric::network::public_page::PublicPageReply>> {
+        use tofu_resource_fabric::network::public_page::WebRouteFailure;
         if !self.public_web_scope_available(&binding, scope) {
-            return None;
+            return Ok(None);
         }
         let feature = scope.feature();
         let ttl = tofu_desktop::config::command_ttl_s();
@@ -295,14 +312,15 @@ impl DesktopCommands {
         if delegated {
             params["delegated"] = true.into();
         }
+        let nonce = random_hex(16).map_err(|_| io::Error::other("Could not identify the paired webpage request."))?;
         let result = self
-            .run_command(
+            .dispatch_command(
                 NewCommand {
                     cmd_type: "egress_http".into(),
                     params,
                     target_agent_id: Some(binding.agent_key),
                     user_id: binding.owner_scope,
-                    cmd_id: format!("{feature}:{}", random_hex(16).ok()?),
+                    cmd_id: format!("{feature}:{nonce}"),
                     ttl: Some(ttl),
                     stream_limits: None,
                     fire_and_forget: false,
@@ -310,11 +328,18 @@ impl DesktopCommands {
                 },
                 Duration::from_secs_f64(ttl),
             )
-            .await?;
-        if result.get("failure").is_some() {
-            return serde_json::from_value(result).ok().map(Err);
+            .await;
+        let reply = match result {
+            Ok(reply) => reply,
+            Err(CommandFailure::Undelivered) => return Ok(None),
+            Err(error) => return Err(io::Error::other(error)),
+        };
+        if reply.get("failure").is_some() {
+            return match serde_json::from_value::<WebRouteFailure>(reply).map_err(io::Error::other)? {
+                WebRouteFailure::ConnectionUnavailable => Ok(None),
+            };
         }
-        serde_json::from_value(result).ok().map(Ok)
+        serde_json::from_value(reply).map(Some).map_err(io::Error::other)
     }
 
     pub(super) async fn probe_delegated_public_web(
@@ -346,6 +371,13 @@ impl DesktopCommands {
     }
 
     async fn run_command(&self, command: NewCommand, ttl: Duration) -> Option<Value> {
+        self.dispatch_command(command, ttl).await.ok()
+    }
+
+    async fn dispatch_command(&self, command: NewCommand, ttl: Duration) -> Result<Value, CommandFailure> {
+        let web_read = matches!(command.cmd_type.as_str(),
+            "egress_http" | tofu_resource_fabric::network::public_page::STREAM_COMMAND
+        );
         let completion_owned = matches!(command.cmd_type.as_str(),
             tofu_resource_fabric::native_workspace::EXECUTE
                 | tofu_resource_fabric::native_workspace::UPLOAD_FILE
@@ -353,8 +385,8 @@ impl DesktopCommands {
         );
         let deadline = Instant::now() + ttl;
         let id = command.cmd_id.clone();
-        self.engine.enqueue_command(command).ok()?;
-        let pending = PendingCommand {
+        self.engine.enqueue_command(command).map_err(|_| CommandFailure::Unavailable)?;
+        let mut pending = PendingCommand {
             engine: &self.engine,
             id,
         };
@@ -364,13 +396,33 @@ impl DesktopCommands {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let mut command = self.engine.command_snapshot(&pending.id, false);
-            if command.is_null() || (!completion_owned && Instant::now() >= deadline) {
-                return None;
-            }
-            if command["settled"] == true {
-                return command["error"].is_null().then(|| command["result"].take());
+            if command.is_null() {
+                return Err(CommandFailure::Unavailable);
             }
             let now = Instant::now();
+            let pickup_deadline = if web_read && command["claimed_agent_id"].is_null() {
+                let wall_now = now_seconds();
+                match self.engine.pending_pickup(&pending.id, wall_now, now >= deadline) {
+                    PendingPickup::Withdrawn => {
+                        pending.id.clear();
+                        return Err(CommandFailure::Undelivered);
+                    }
+                    PendingPickup::WaitUntil(expiry) => {
+                        let remaining = (expiry - wall_now).min(tofu_desktop::config::connected_window_s());
+                        Some(now + Duration::from_secs_f64(remaining))
+                    }
+                    PendingPickup::ObserveCompletion => None,
+                }
+            } else {
+                None
+            };
+            if !completion_owned && now >= deadline {
+                return Err(CommandFailure::Unavailable);
+            }
+            if command["settled"] == true {
+                return command["error"].is_null().then(|| command["result"].take())
+                    .ok_or(CommandFailure::Unavailable);
+            }
             let wait_until = if completion_owned && command["delivery_acknowledged"] == true {
                 let window = Duration::from_secs_f64(tofu_desktop::config::connected_window_s());
                 if self.engine.command_active_by_id(&pending.id, now_seconds()) {
@@ -385,9 +437,10 @@ impl DesktopCommands {
                 deadline
             };
             if now >= wait_until {
-                return None;
+                return Err(CommandFailure::Unavailable);
             }
-            let _ = timeout_at(wait_until, notified).await;
+            let wake_at = pickup_deadline.map_or(wait_until, |pickup| pickup.min(wait_until));
+            let _ = timeout_at(wake_at, notified).await;
         }
     }
 }

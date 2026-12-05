@@ -13,6 +13,7 @@ use tofu_db::coordinator_report::{
 use tofu_db::router_report_notice::{
     Delivery, Reservation, ATTEMPT_DESTINATION, DELIVER_OPERATION, JOB_KIND,
 };
+use tofu_storage_client::StorageV2Client;
 
 const SOURCE: &str = "relay-project-coordinator";
 const ROUTER: &str = "relay-global-router";
@@ -145,6 +146,7 @@ fn verify(sqlite: bool) {
         }),
         "relay-fixture-start",
     );
+    verify_worker_preserves_committed_steer(&client, &seed, &report, task);
     let publish = |report: &Publication| {
         client
             .command(
@@ -377,5 +379,55 @@ fn verify(sqlite: bool) {
             )
             .unwrap(),
         Value::Null
+    );
+}
+
+fn verify_worker_preserves_committed_steer(
+    client: &StorageV2Client,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    report: &Publication,
+    task: &str,
+) {
+    let id = "fixture-peer-steer";
+    let command = seed(
+        "turn.steer.commit",
+        json!({"user_id":1,"conversation_id":SOURCE,
+            "attempt_id":report.attempt_id,"command_id":id,"text":"A peer notice already committed in storage."}),
+        id,
+    );
+    assert_eq!(command["steered"], true, "{command}");
+    let projection = || {
+        client
+            .query(
+                "turn.get",
+                json!({"user_id":1,"conversation_id":SOURCE,"turn_id":command["turnId"]})
+                    .as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    let before = projection();
+    let records = &before["projection"]["_userSteerInjects"];
+    assert_eq!(records[0]["blockId"], command["blockId"]);
+    assert_eq!(records[0]["deliveryState"], "pending");
+    assert!(records[0]["author"].is_null());
+    let revision = before["projectionRevision"].as_u64().unwrap();
+    let event = seed(
+        "turn.event.record",
+        json!({
+            "user_id":1,"attempt_id":report.attempt_id,"task_id":task,
+            "worker_claim":report.worker_claim,"status":"running","event_type":"projection_updated",
+            "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision+1,
+                "operations":[{"op":"set","path":[],"value":{"content":"Coordinator still writing"}}]},
+        }),
+        "relay-worker-overwrites-live-projection",
+    );
+    assert_eq!(event["applied"], true, "{event}");
+    let after = projection();
+    assert_eq!(after["projection"]["content"], "Coordinator still writing");
+    assert_eq!(
+        after["projection"]["_userSteerInjects"], *records,
+        "An ordinary Worker event discarded the committed peer steer: {after}"
     );
 }

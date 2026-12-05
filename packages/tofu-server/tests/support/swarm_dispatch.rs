@@ -9,11 +9,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use tofu_core_rs::engine::storage_v2::read_attempt;
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
-const CONVERSATION: &str = "native-swarm-dispatch-proof";
-const SWARM: &str = "swarm:1:native-swarm-dispatch-proof";
+pub(super) const CONVERSATION: &str = "native-swarm-dispatch-proof";
+pub(super) const SWARM: &str = "swarm:1:native-swarm-dispatch-proof";
 const OBJECTIVE: &str = "Return the exact marker ORIOLE_37 from this child.";
 const CHILD_RESULT: &str = "Child verified ORIOLE_37.";
-const MODEL: &str = "fixture-voice";
+pub(super) const MODEL: &str = "fixture-voice";
 
 #[test]
 fn sqlite_swarm_isolates_sibling_failure_and_preserves_both_archives() {
@@ -299,7 +299,7 @@ fn assert_archived_tool_scope(root: &Path, connection: &Value, first: &str, seco
     assert!(batch["results"][1]["final_answer"].is_null());
 }
 
-fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
+pub(super) fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
     let connection = json!({
         "host":"127.0.0.1","port":db.address.port(),"token":TOKEN,"ownerId":1,"tenantId":1,
     });
@@ -307,7 +307,7 @@ fn connect(root: &Path, db: &RunningServer) -> (Value, StorageV2Client) {
     (connection, client)
 }
 
-fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
+pub(super) fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
     let config = root.join("resident-storage.json");
     std::fs::write(&config, connection.to_string()).unwrap();
     let client = StorageV2Client::new(read_connection_file(&config).unwrap()).unwrap();
@@ -315,7 +315,7 @@ fn connect_authority(root: &Path, connection: &Value) -> StorageV2Client {
     client
 }
 
-fn launch_server(root: &Path, connection: &Value, split: bool) -> RunningServer {
+pub(super) fn launch_server(root: &Path, connection: &Value, split: bool) -> RunningServer {
     start_server_at_connection(root.to_path_buf(), connection.clone(), |_, command| {
         command.env_remove("TOFU_PROJECT_PATH");
         if split {
@@ -703,7 +703,7 @@ fn run_roster_with_poll(
     run.to_owned()
 }
 
-fn member_status<'a>(status: &'a Value, id: &str) -> Option<&'a str> {
+pub(super) fn member_status<'a>(status: &'a Value, id: &str) -> Option<&'a str> {
     status["agents"].as_array()?.iter().find(|entry| entry["id"] == id)?["status"].as_str()
 }
 
@@ -711,7 +711,7 @@ fn read_archive(client: &StorageV2Client, run: &str) -> (String, Value) {
     read_member_archive(client, run, "native-agent")
 }
 
-fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (String, Value) {
+pub(super) fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (String, Value) {
     let digest = |bytes: &[u8]| -> String {
         Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
     };
@@ -727,7 +727,7 @@ fn read_member_archive(client: &StorageV2Client, run: &str, agent_id: &str) -> (
     (archive_key, archive)
 }
 
-fn read_request(wire: &mut BufReader<TcpStream>) -> Value {
+pub(super) fn read_request(wire: &mut BufReader<TcpStream>) -> Value {
     let mut size = 0;
     for line in wire.by_ref().lines() {
         let line = line.unwrap();
@@ -743,7 +743,7 @@ fn read_request(wire: &mut BufReader<TcpStream>) -> Value {
     serde_json::from_slice(&body).unwrap()
 }
 
-fn send(wire: &mut BufReader<TcpStream>, delta: Value, finish: &str) {
+pub(super) fn send(wire: &mut BufReader<TcpStream>, delta: Value, finish: &str) {
     let data = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}],
         "usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}});
     let stream = format!("data: {data}\n\ndata: [DONE]\n\n");

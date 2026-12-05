@@ -416,7 +416,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string"},
+                "path": {"type": "string", "description": "Project-relative path or a tofu://workspace/ address from resource_query with the relative file path appended."},
                 "start_line": {"type": "integer"},
                 "end_line": {"type": "integer"},
                 "limit": {"type": "integer"},

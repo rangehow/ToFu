@@ -6,6 +6,8 @@
 
 pub(super) mod changes_api;
 mod public_page;
+#[cfg(target_os = "linux")]
+mod workspace_file;
 
 use super::{
     ceiling_tiers, integrity_err, list_node_records, read_device_policy, read_node_row,

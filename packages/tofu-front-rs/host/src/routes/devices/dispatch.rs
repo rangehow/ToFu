@@ -182,6 +182,18 @@ impl DesktopCommands {
         .await
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn workspace_read_available(
+        &self,
+        link: &super::super::desktop_workspace::Link,
+    ) -> bool {
+        let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
+        let feature = tofu_resource_fabric::native_workspace::READ_FEATURE;
+        self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
+            .as_u64()
+            .is_some_and(|version| version >= 1)
+    }
+
     #[cfg(unix)]
     pub(in crate::routes) async fn workspace_command(
         &self,
@@ -191,7 +203,9 @@ impl DesktopCommands {
         params: Value,
     ) -> Option<Value> {
         let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
-        let feature = tofu_resource_fabric::native_workspace::FEATURE;
+        use tofu_resource_fabric::native_workspace::{FEATURE, READ, READ_FEATURE};
+
+        let feature = if command == READ { READ_FEATURE } else { FEATURE };
         if !self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
             .as_u64()
             .is_some_and(|version| version >= 1)

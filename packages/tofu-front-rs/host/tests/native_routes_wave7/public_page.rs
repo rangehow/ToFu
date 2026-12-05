@@ -593,8 +593,10 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     let url = if named { address(&id) } else { public_file.to_owned() };
     let proxy_bytes = bytes.clone();
     let heads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     use std::sync::atomic::Ordering;
     let origin_heads = heads.clone();
+    let origin_gets = gets.clone();
     let origin = tokio::spawn(async move {
         let mut downloads = 0;
         loop {
@@ -623,6 +625,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             } else {
                 let get_target = if named { "/replacement.bin" } else { public_file };
                 assert_eq!(first, format!("GET {get_target} HTTP/1.1\r\n"));
+                origin_gets.fetch_add(1, Ordering::SeqCst);
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     proxy_bytes.len(),
@@ -814,8 +817,15 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(shared["follows_delegation"], true);
         assert!(shared.get("providers").is_none());
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
+        let network = json!({"network":public_file});
+        assert_eq!(workspace_placement(&directory.0, network.clone()).await.unwrap_err().code, "network_unavailable");
         provider = Some(start_provider());
         wait_for_provider().await;
+        let advice = workspace_placement(&directory.0, network).await.unwrap();
+        assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"home",
+            "provider":"file-provider", "target":public_file, "protocol":"http"}));
+        assert_eq!(heads.load(Ordering::SeqCst), 0);
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
     }
 
     let mut replacement = None;
@@ -869,6 +879,13 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let plan = workspace_placement(&directory.0, plan_input).await.unwrap();
         assert_eq!(plan["execution"]["node"], "file-replacement");
         assert_eq!(plan["execution"]["run_command"]["services"], named_inputs["services"]);
+        let advice = workspace_placement(&directory.0, json!({
+            "workspace":"Replacement downloads", "network":url,
+        })).await.unwrap();
+        assert_eq!(advice["network"], json!({"mode":"service_relay", "consumer":"file-replacement",
+            "provider":"file-replacement", "target":url, "protocol":"http"}));
+        assert!(!advice.to_string().contains(&proxy_url));
+        assert_eq!(gets.load(Ordering::SeqCst), 0);
         let result = workspace_command(&directory.0, &named_inputs, r#"
             if curl --noproxy '*' --fail --silent -o ignored.bin "${DOWNLOAD_URL}/other"; then exit 2; fi
             curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" &&
@@ -1008,6 +1025,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(status, 200, "{receipt}");
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert!(snapshot["data"]["resource_center"].get("delegated_public_web").is_none());
+        let refusal = workspace_placement(&directory.0, json!({"network":public_file})).await.unwrap_err();
+        assert_eq!(refusal.code, "network_unavailable");
         let refused = workspace_command(&directory.0, &inputs, "touch unexpected-execution").await;
         assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
             if detail.contains("No authorized webpage route")));

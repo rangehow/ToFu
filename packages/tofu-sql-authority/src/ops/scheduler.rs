@@ -406,6 +406,10 @@ fn scheduler_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value>
 }
 
 fn scheduler_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::scheduler_owner_control::{valid_owner_delete, OWNER_DELETE};
+    if payload.contains_key(OWNER_DELETE) && !valid_owner_delete(payload) {
+        return fail("database_protocol_error", "Invalid scheduled owner deletion");
+    }
     let task_id = task_id(payload)?;
     let user_id = owner(payload)?;
     session.lock_key("scheduler_task", &task_id);

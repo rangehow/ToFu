@@ -8,8 +8,9 @@ fn exercise(
     connection: Value,
     seed: impl Fn(&str, Value, &str),
     query: impl Fn(&str, Value) -> Value,
-    foreign: bool,
+    sqlite: Option<&manual_compaction_sql::Sidecar>,
 ) {
+    let foreign = sqlite.is_some();
     let grant = json!({
         "version":1, "scope":"project", "projectPath":"/project",
         "coordinatorId":"coordinator", "reason":"Plan review",
@@ -111,6 +112,58 @@ fn exercise(
     assert_eq!(task("project", 1)["enabled"], 1);
     assert_eq!(config(&task("project", 1)), tools);
 
+    seed(
+        "scheduler.poll.append",
+        json!({"task_id":"ordinary","user_id":1,"poll_time":now,"decision":"wait","reason":"Owned poll"}),
+        "owned-poll",
+    );
+    let logs = || {
+        query(
+            "scheduler.poll.log",
+            json!({"task_id":"ordinary","user_id":1}),
+        )
+    };
+    let before = logs();
+    assert_eq!(before[0]["reason"], "Owned poll");
+    let delete = |id| {
+        request(
+            server.address,
+            "DELETE",
+            &format!("/api/v4/scheduler/tasks/{id}"),
+        )
+    };
+    json_response(&delete("foreign"), 404);
+    if let Some(sidecar) = sqlite {
+        let unmarked = json!({"task_id":"ordinary","user_id":1});
+        let error = storage
+            .command(
+                "scheduler.task.delete",
+                unmarked.as_object(),
+                Some("raw-schedule-delete"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_unsupported");
+        sidecar.execute_fixture_sql(
+            "CREATE TRIGGER abort_fixture_scheduler_delete BEFORE DELETE ON storage_scheduled_tasks
+             WHEN OLD.id='ordinary'
+             BEGIN SELECT RAISE(ABORT, 'scheduled deletion fixture fault'); END",
+        );
+        let failure = delete("ordinary");
+        assert!(
+            failure.starts_with("HTTP/1.1 4") || failure.starts_with("HTTP/1.1 5"),
+            "{failure}"
+        );
+        assert_eq!(task("ordinary", 1)["enabled"], 1);
+        assert_eq!(logs(), before);
+        sidecar.execute_fixture_sql("DROP TRIGGER abort_fixture_scheduler_delete");
+    }
+    json_response(&delete("ordinary"), 200);
+    assert!(task("ordinary", 1).is_null());
+    assert_eq!(logs(), json!([]));
+    json_response(&delete("ordinary"), 404);
+    assert_eq!(config(&task("project", 1)), tools);
+
     control("foreign", "pause", 404);
     if foreign {
         assert_eq!(task("foreign", 2)["enabled"], 1);
@@ -118,7 +171,7 @@ fn exercise(
 }
 
 #[test]
-fn sqlite_scheduler_owner_pause_and_resume_preserve_project_grant() {
+fn sqlite_scheduler_owner_controls_preserve_project_grant_and_poll_history() {
     let root = scratch("sqlite-scheduler-owner-control");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     exercise(
@@ -131,14 +184,14 @@ fn sqlite_scheduler_owner_pause_and_resume_preserve_project_grant() {
             sidecar.seed(op, payload, id);
         },
         |op, payload| sidecar.query_fixture(op, payload),
-        true,
+        Some(&sidecar),
     );
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires locally-built native tofu-db binary in TOFUDB_CERTIFICATION_BIN"]
-fn tofudb_scheduler_owner_pause_and_resume_preserve_project_grant() {
+fn tofudb_scheduler_owner_controls_preserve_project_grant_and_poll_history() {
     let root = scratch("tofudb-scheduler-owner-control");
     let authority = start_native_authority(&root, false);
     let connection = json!({
@@ -157,6 +210,6 @@ fn tofudb_scheduler_owner_pause_and_resume_preserve_project_grant() {
                 .unwrap();
         },
         |op, payload| storage.query(op, payload.as_object(), None, None).unwrap(),
-        false,
+        None,
     );
 }

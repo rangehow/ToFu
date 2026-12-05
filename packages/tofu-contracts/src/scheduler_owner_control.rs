@@ -4,6 +4,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 pub const OWNER_CONTROL: &str = "owner_control";
+pub const OWNER_DELETE: &str = "owner_delete";
+
+pub fn valid_owner_delete(payload: &Map<String, Value>) -> bool {
+    payload.len() == 3
+        && payload.contains_key("task_id")
+        && payload.contains_key("user_id")
+        && payload.get(OWNER_DELETE).and_then(Value::as_bool) == Some(true)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

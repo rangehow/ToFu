@@ -7151,6 +7151,12 @@ fn compile_scheduler(
                 })
                 .ok_or(SemanticExecutionError::InvalidPayload)?,
         },
+        "scheduler.task.delete"
+            if payload.contains_key(tofu_contracts::scheduler_owner_control::OWNER_DELETE)
+                && !tofu_contracts::scheduler_owner_control::valid_owner_delete(&payload) =>
+        {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
         "scheduler.task.delete" => crate::scheduler::Request::Delete {
             task_id: scheduler_task_id(&payload)?,
         },

@@ -7150,6 +7150,7 @@
   "devicesPage.change.workspaceTarget": "Ressource cible",
   "devicesPage.change.workspaceBytes": "Volume de données vérifié",
   "devicesPage.change.workspaceMoveId": "Reçu du déplacement",
+  "devicesPage.change.workspaceMoveRegisterDestination": "Lors du changement de liaison, le dossier de destination sera enregistré avec des droits de lecture et d’écriture.",
   "devicesPage.change.workspaceMoveReview": "La liaison change après vérification de la copie. Les fichiers source sont conservés.",
   "devicesPage.change.workspaceRollbackReview": "La liaison d’origine est rétablie si les deux copies correspondent encore au reçu.",
   "devicesPage.change.shareHttpService": "Partager le service HTTP",

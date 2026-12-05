@@ -14213,6 +14213,13 @@ pub struct ResourceChangeDataWorkspaceMoveReview {
     pub source: WorkspaceMoveReviewRoot,
     #[serde(rename = "destination")]
     pub destination: WorkspaceMoveReviewRoot,
+    /// Approval also registers this destination with read and write access at cutover.
+    #[serde(
+        rename = "register_destination",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub register_destination: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

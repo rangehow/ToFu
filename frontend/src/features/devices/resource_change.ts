@@ -181,7 +181,10 @@ export function openResourceChange(
     }
     renderFacts(rows);
     if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
-    renderApproval(change, t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview'));
+    const description = t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview');
+    renderApproval(change, review?.register_destination
+      ? `${description} ${t('devicesPage.change.workspaceMoveRegisterDestination')}`
+      : description);
   }
 
   function renderServiceEndpoint(change: ResourceChange): void {

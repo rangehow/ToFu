@@ -10,6 +10,7 @@ pub const PROTOCOL_VERSION: i64 = 2;
 pub const ALL_CAPABILITIES: &[&str] = &[
     "click",
     "cookie_match",
+    "cookie_presence",
     "deep_collect",
     "devtools_console",
     "downloads",

@@ -2387,6 +2387,7 @@ dependencies = [
  "base64 0.22.1",
  "flate2",
  "libc",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

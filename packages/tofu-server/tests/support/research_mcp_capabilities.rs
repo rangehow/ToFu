@@ -37,20 +37,21 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
     let root = scratch("research-mcp-live");
     let authority = manual_compaction_sql::Sidecar::start(&root);
     for (key, owner, tenant) in [
-        ("owner-scope", 1, "1"),
-        ("different-owner", 2, "1"),
+        ("owner-scope", 1, ""),
+        ("different-owner", 2, ""),
         ("different-tenant", 1, "2"),
         ("noncanonical-tenant", 1, "01"),
     ] {
+        let token = format!("tofu_live_research_mcp_{key}");
         authority.seed("credential.create", json!({
             "credential_id":key, "owner_user_id":owner, "tenant_id":tenant,
-            "name":key, "prefix":key, "secret_hash":format!("{:x}", Sha256::digest(key.as_bytes())),
+            "name":key, "prefix":key, "secret_hash":format!("{:x}", Sha256::digest(token.as_bytes())),
             "scopes":["usage"], "rate_limit_rpm":0, "rate_limit_tpd":0, "created_at":1,
         }), key);
     }
     let connection = json!({
         "host":"127.0.0.1","port":authority.authority.port,"token":TOKEN,
-        "backend":"sqlite","protocol":"storage.v1","ownerId":1,"tenantId":1,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
     let config = root.join("fixture-connection.json");
     std::fs::write(&config, connection.to_string()).unwrap();
@@ -112,7 +113,14 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
             .env_remove("TOFU_PROJECT_PATH")
             .env("TOFU_AUTH_MODE", "multi-user");
     });
-    let read = || request_with_token(server.address, "GET", CAPABILITIES, Some("owner-scope"));
+    let read = || {
+        request_with_token(
+            server.address,
+            "GET",
+            CAPABILITIES,
+            Some("tofu_live_research_mcp_owner-scope"),
+        )
+    };
 
     // A GET may never start a child to obtain a catalog.
     assert_eq!(
@@ -154,18 +162,23 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
             ["fingerprint"]
     );
     assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
-    let foreign_owner =
-        request_with_token(server.address, "GET", CAPABILITIES, Some("different-owner"));
+    let foreign_owner = request_with_token(
+        server.address,
+        "GET",
+        CAPABILITIES,
+        Some("tofu_live_research_mcp_different-owner"),
+    );
     json_response(&foreign_owner, 401);
     for key in ["different-tenant", "noncanonical-tenant"] {
-        let foreign_tenant = request_with_token(server.address, "GET", CAPABILITIES, Some(key));
+        let token = format!("tofu_live_research_mcp_{key}");
+        let foreign_tenant = request_with_token(server.address, "GET", CAPABILITIES, Some(&token));
         assert_eq!(
             json_response(&foreign_tenant, 503)["code"],
             "mcp_runtime_unavailable"
         );
     }
     json_response(&get(server.address, CAPABILITIES), 401);
-    for (owner, tenant) in [(2, json!(1)), (1, json!(2)), (1, json!(null))] {
+    for (owner, tenant) in [(2, json!(null)), (1, json!(1)), (1, json!(2))] {
         assert_eq!(
             CommandControlClient::call(
                 endpoint,

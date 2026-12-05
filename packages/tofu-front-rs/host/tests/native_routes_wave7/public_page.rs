@@ -910,6 +910,8 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     assert_eq!(from_home, bytes);
     let inputs = json!({"workspace":"Resource downloads", "services":{"DOWNLOAD_URL":public_file}});
     if follows_delegation {
+        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
+        assert_eq!(snapshot["data"]["rev"], receipt["data"]["revision"]);
         fixture_change(address, &admin, json!({
             "operation":"register_workspace","name":"Resource downloads","workspace_root":provider_root,
             "workspace_write":true,"workspace_exec":true,
@@ -930,7 +932,6 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(std::fs::read(provider_root.join("shared.bin")).unwrap(), bytes);
         let port = output.stdout.strip_prefix("http://").unwrap().split('/').next().unwrap();
         assert!(tokio::net::TcpStream::connect(port).await.is_err());
-        let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
         let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
         let candidates = shared["providers"].as_array().unwrap();

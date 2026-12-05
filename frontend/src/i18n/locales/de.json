@@ -7155,6 +7155,7 @@
   "devicesPage.change.sharePublicSite": "Öffentliche Website freigeben",
   "devicesPage.change.revokePublicSite": "Zugriff auf öffentliche Website über gekoppelte Knoten widerrufen",
   "devicesPage.change.publicSiteUrl": "Website-Ursprung",
+  "devicesPage.change.shareWithPairedNodes": "Damit dürfen aktuelle und künftig mit diesem Home gekoppelte Knoten die freigegebene Route nutzen.",
   "devicesPage.change.sharePublicSiteReview": "Home kann öffentliche Seiten mit demselben Schema, Host und Port über verbundene gekoppelte Knoten abrufen, die diese Website freigeben.",
   "devicesPage.change.revokePublicSiteReview": "Die Freigabe dieses Website-Ursprungs über gekoppelte Knoten widerrufen.",
   "devicesPage.change.sharePublicPage": "Öffentliche Seite freigeben",

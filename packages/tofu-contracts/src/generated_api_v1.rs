@@ -298,6 +298,22 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "desktop_poll",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/desktop/public-page"),
+        rule: "/api/desktop/public-page",
+        operation_id: Some("desktop_borrow_public_page"),
+        transport: Transport::Http,
+        response_contract: None,
+        raw_success: true,
+        scope: None,
+        public: Some(false),
+        required_scopes: Some(&["agents:bridge"]),
+        bridge: true,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric/public_page.rs",
+        handler: "peer_public_page",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/desktop/workspace-stream/{transfer_id}"),
         rule: "/api/desktop/workspace-stream/<transfer_id>",
@@ -20402,6 +20418,32 @@ pub type DesktopDesktopPollPostResponseN429 = ErrorEnvelope;
 
 /// `500` JSON response of `POST /api/desktop/poll`.
 pub type DesktopDesktopPollPostResponseN500 = ErrorEnvelope;
+
+/// JSON request body of `POST /api/desktop/public-page`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopBorrowPublicPageRequest {
+    #[serde(rename = "node_id")]
+    pub node_id: String,
+    #[serde(rename = "url")]
+    pub url: String,
+}
+
+/// `200` JSON response of `POST /api/desktop/public-page`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopBorrowPublicPageResponseN200 {
+    #[serde(rename = "status")]
+    pub status: i64,
+    #[serde(rename = "content_type")]
+    pub content_type: String,
+    #[serde(rename = "location")]
+    pub location: String,
+    #[serde(rename = "body_b64")]
+    pub body_b64: String,
+    #[serde(rename = "truncated")]
+    pub truncated: bool,
+}
 
 /// Path and query parameters of `GET /api/desktop/workspace-stream/{transfer_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

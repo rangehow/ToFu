@@ -7,7 +7,10 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_project::error::ProjectError;
-use tofu_project::git_lanes_engine::{managed_references, prepare_managed_folder, ManagedFolderOptions};
+use tofu_project::git_lanes_engine::{
+    managed_references, prepare_managed_folder, ManagedFolderOptions,
+};
+use tofu_project::git_ops_w14e::lv_check_revision_prep_rust;
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -65,6 +68,44 @@ fn checked(output: Output) -> Value {
         String::from_utf8_lossy(&output.stderr)
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn revision_preflight_accepts_native_checkout_and_refuses_dirty_bytes() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    git(root, &["init", "--quiet"]);
+    fs::write(root.join("Cargo.toml"), b"[workspace]\n").unwrap();
+    git(root, &["add", "Cargo.toml"]);
+    git(
+        root,
+        &[
+            "-c",
+            "user.email=native-fixture@example.invalid",
+            "-c",
+            "user.name=Native Fixture",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-qm",
+            "Rust-only checkout",
+        ],
+    );
+    let head = git(root, &["rev-parse", "HEAD"]);
+    let tree = git(root, &["rev-parse", "HEAD^{tree}"]);
+    let top = root.to_str().unwrap();
+    let env = Default::default();
+    let review = lv_check_revision_prep_rust(top, "HEAD", Some(head.trim()), &env).unwrap();
+    assert_eq!(
+        review,
+        serde_json::json!({"head": head.trim(), "ancestor": head.trim(), "tree": tree.trim()})
+    );
+
+    assert!(lv_check_revision_prep_rust(top, "nonexistent-base", Some(head.trim()), &env).is_err());
+    assert!(lv_check_revision_prep_rust(top, "HEAD", Some("another-revision"), &env).is_err());
+    fs::write(root.join("Cargo.toml"), b"[workspace]\nmembers = []\n").unwrap();
+    let dirty = lv_check_revision_prep_rust(top, "HEAD", Some(head.trim()), &env).unwrap_err();
+    assert!(dirty.to_string().contains("clean committed checkout"));
 }
 
 #[test]

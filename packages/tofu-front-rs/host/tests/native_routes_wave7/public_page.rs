@@ -927,7 +927,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let (head, mut body) = if named {
             let id = ServiceId::parse("files").unwrap();
             let services = tofu_resource_fabric::command_services::CommandServices::from_tool(
-                Some(&json!({"FILE_URL":address(&id)})),
+                Some(&json!({"FILE_URL":tofu_resource_fabric::network::http_service::address(&id)})),
             ).unwrap();
             let mut control = relay_socket::connect(&home_data, Duration::from_secs(20)).unwrap();
             let ports = relay_socket::request_command_network(&mut control, 1, &services).unwrap();

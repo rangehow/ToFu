@@ -20,18 +20,19 @@ enum Predecessor {
     ConfirmedFailure,
     AgentStop,
     LostStream,
+    LostResident,
 }
 
 impl Predecessor {
     fn final_status(self) -> &'static str {
         match self {
             Self::AgentStop => "cancelled",
-            Self::ConfirmedFailure | Self::LostStream => "failed",
+            Self::ConfirmedFailure | Self::LostStream | Self::LostResident => "failed",
         }
     }
 
     fn releases(self) -> bool {
-        !matches!(self, Self::LostStream)
+        !matches!(self, Self::LostStream | Self::LostResident)
     }
 }
 
@@ -58,10 +59,21 @@ fn tofudb_swarm_releases_only_confirmed_prerequisites() {
     }
 }
 
+#[test]
+fn sqlite_swarm_restart_does_not_replay_an_unconfirmed_prerequisite() {
+    exercise(true, Predecessor::LostResident);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_restart_does_not_replay_an_unconfirmed_prerequisite() {
+    exercise(false, Predecessor::LostResident);
+}
+
 fn exercise(sqlite: bool, predecessor: Predecessor) {
     let root = scratch("swarm-native-dependency");
-    let sql = sqlite.then(|| Sidecar::start(&root));
-    let native = (!sqlite).then(|| start_native_authority(&root, false));
+    let mut sql = sqlite.then(|| Sidecar::start(&root));
+    let mut native = (!sqlite).then(|| start_native_authority(&root, false));
     let connection = |sql: Option<&Sidecar>, native: Option<&RunningServer>| {
         if let Some(sql) = sql {
             let connection = json!({
@@ -74,7 +86,7 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
             connect(&root, native.unwrap())
         }
     };
-    let (config, client) = connection(sql.as_ref(), native.as_ref());
+    let (mut config, mut client) = connection(sql.as_ref(), native.as_ref());
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let address = provider.local_addr().unwrap();
     let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
@@ -103,27 +115,31 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
     drop(initial);
     let state = root.join("data/execution-service.json");
     let log_path = root.join("resident-dependency.stderr");
-    let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "checkpoint_continue::resident_child",
-                "--nocapture",
-            ])
-            .env("TOFU_CHECKPOINT_FIXTURE", &root)
-            .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .env_remove("TOFU_CHECKPOINT_MOCK")
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root.clone(),
-        stderr: Arc::new(Mutex::new(String::new())),
+    let make_resident = || {
+        let mut resident = RunningServer {
+            child: Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "checkpoint_continue::resident_child",
+                    "--nocapture",
+                ])
+                .env("TOFU_CHECKPOINT_FIXTURE", &root)
+                .env("TOFU_TEST_GUIDANCE_STATE", &state)
+                .env_remove("TOFU_CHECKPOINT_MOCK")
+                .stdout(Stdio::piped())
+                .stderr(std::fs::File::create(&log_path).unwrap())
+                .spawn()
+                .unwrap(),
+            address,
+            data_dir: root.clone(),
+            stderr: Arc::new(Mutex::new(String::new())),
+        };
+        wait_for_resident_ready(&mut resident, &state, &log_path);
+        resident
     };
-    wait_for_resident_ready(&mut resident, &state, &log_path);
-    let api = launch_server(&root, &config, true);
+    let mut resident = make_resident();
+    let mut api = launch_server(&root, &config, true);
 
     let (published, observed) = mpsc::channel();
     let (release, proceed) = mpsc::channel();
@@ -168,7 +184,7 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
                                 ),
                             }
                         }
-                        Predecessor::LostStream => {}
+                        Predecessor::LostStream | Predecessor::LostResident => {}
                     }
                 }));
             } else if let Some(content) = child {
@@ -226,6 +242,7 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
         for handler in handlers {
             handler.join().unwrap();
         }
+        provider
     });
 
     let observe = || {
@@ -285,13 +302,26 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
         );
         assert_eq!(stop["data"]["stopped"], true);
     }
+    let lost_resident = matches!(predecessor, Predecessor::LostResident);
+    if lost_resident {
+        wait_for_resident_attempt(&client, attempt, &mut resident, &log_path);
+        drop(resident);
+        drop(api);
+        drop(client);
+        drop(sql.take());
+        drop(native.take());
+        sql = sqlite.then(|| Sidecar::start(&root));
+        native = (!sqlite).then(|| serve_native_authority_for_owner(&root, 1, false));
+        (config, client) = connection(sql.as_ref(), native.as_ref());
+        resident = make_resident();
+        api = launch_server(&root, &config, true);
+    }
     release.send(()).unwrap();
     if predecessor.releases() {
         assert_eq!(observe().0, "dependent");
     }
-    responder.join().unwrap();
+    let provider = responder.join().unwrap();
     wait_for_resident_attempt(&client, attempt, &mut resident, &log_path);
-
     let until = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
     loop {
         let status = json_response(&get(api.address, &status_path), 200);
@@ -323,8 +353,14 @@ fn exercise(sqlite: bool, predecessor: Predecessor) {
     let (_, client) = connection(sql.as_ref(), native.as_ref());
     let first = worker(&client, "first");
     let second = worker(&client, "second");
-    assert_eq!(first["attempt"], 1);
+    assert_eq!(first["attempt"], if lost_resident { 2 } else { 1 });
     assert_eq!(first["resultRef"], run);
+    provider.set_nonblocking(true).unwrap();
+    assert!(
+        matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "The resident made a model call beyond the observed workers"
+    );
+
     assert_eq!(
         second["attempt"],
         if predecessor.releases() { 1 } else { 0 }

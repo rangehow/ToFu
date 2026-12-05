@@ -306,8 +306,10 @@ The native v4 direct relay requires a completed upstream transport, a successful
 HTTP status and a provider terminal event. A refusal or truncated stream emits a JSON error event before
 the final `[DONE]` delimiter.
 
-A structured `model` selection on `/api/v4/chat/stream-direct` uses the
-owner's canonical routing catalog and sends the deployment's wire model ID.
+With a canonical routing catalog, `/api/v4/chat/stream-direct` resolves a
+structured selection, a model name or a catalog default and sends the
+deployment's wire model ID. Existing flat catalogs still accept names and
+defaults.
 Free requests require an eligible loopback provider with local identity and
 explicit zero USD input, output, cache-read and cache-write rates.
 When billing is enabled, a wallet-backed caller can also use a priced
@@ -1209,6 +1211,12 @@ print(resp.choices[0].message.content)
   upstream response. An invalid JSON body, an upstream error object, or a
   missing completion reason returns HTTP 502 in the endpoint's native error
   format. Complete same-protocol replies retain the provider's response body.
+* Streaming compatibility waits for both the provider's protocol completion
+  frame and a successful upstream transport before releasing success. On
+  refusal or truncation, OpenAI clients receive an error object followed by
+  the `[DONE]` delimiter. Anthropic clients receive `event: error` and the
+  stream closes without `message_stop`. Same-protocol tool events keep their
+  original payloads and event names.
 * Streaming returns standard `chat.completion.chunk` SSE frames.
 * Task-backed responses (no `tools`) report in `model` the model that
   answered, as OpenAI defines it, not the requested one. The source is the

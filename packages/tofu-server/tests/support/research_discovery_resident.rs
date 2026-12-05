@@ -138,6 +138,14 @@ pub(super) fn verify(
     std::fs::copy(config, root.join("resident-storage.json")).unwrap();
     let state = root.join("data/execution-service.json");
     let log = root.join("review-resident.stderr");
+    let path = format!("/api/v4/research/records/{task}/resume");
+    let resume = || request_with_body(server.address, "POST", &path, None, "{}");
+    let unavailable = resume();
+    assert!(
+        unavailable.starts_with("HTTP/1.1 503")
+            && unavailable.contains("research_review_runtime_unavailable"),
+        "{unavailable}"
+    );
     let mut worker = RunningServer {
         child: Command::new(std::env::current_exe().unwrap())
             .args([
@@ -149,7 +157,7 @@ pub(super) fn verify(
             .env("TOFU_CHECKPOINT_FIXTURE", root)
             .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
             .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(std::fs::File::create(&log).unwrap())
             .spawn()
             .unwrap(),
@@ -157,18 +165,18 @@ pub(super) fn verify(
         data_dir: root.to_owned(),
         stderr: Arc::new(Mutex::new(String::new())),
     };
+    checkpoint_continue::wait_for_resident_ready(&mut worker, &state, &log);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !state.exists() {
-        assert!(
-            Instant::now() < deadline && worker.child.try_wait().unwrap().is_none(),
-            "{}",
-            std::fs::read_to_string(&log).unwrap()
-        );
+    let queued = loop {
+        let response = resume();
+        if !response.starts_with("HTTP/1.1 503")
+            || !response.contains("research_review_runtime_unavailable")
+            || Instant::now() >= deadline
+        {
+            break response;
+        }
         thread::sleep(Duration::from_millis(20));
-    }
-    let path = format!("/api/v4/research/records/{task}/resume");
-    let resume = || request_with_body(server.address, "POST", &path, None, "{}");
-    let queued = resume();
+    };
     assert!(queued.starts_with("HTTP/1.1 202"), "{queued}");
     let request = received
         .recv_timeout(Duration::from_secs(15))

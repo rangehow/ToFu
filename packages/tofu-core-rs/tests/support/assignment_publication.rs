@@ -364,3 +364,131 @@ fn owner_publication_delivers_an_exact_reviewed_file_checkpoint() {
         fs::remove_dir_all(root).unwrap();
     }
 }
+
+#[test]
+fn owner_revokes_unstarted_file_grant_tofudb() {
+    owner_revokes_unstarted_file_grant(false);
+}
+
+#[test]
+fn owner_revokes_unstarted_file_grant_sqlite() {
+    owner_revokes_unstarted_file_grant(true);
+}
+
+fn owner_revokes_unstarted_file_grant(sqlite: bool) {
+    const OWNER_TOKEN: &str = "tofu_live_unstarted_file_grant_owner";
+    const TENANT_TOKEN: &str = "tofu_live_unstarted_file_grant_other_tenant";
+    const REVOKE: &str = "/api/v4/project/coordination/assignments/revoke";
+    let root = unique_test_dir("unstarted-file-grant-revoke");
+    let project = root.join("project");
+    fs::create_dir(&project).unwrap();
+    let storage = root.join("storage.json");
+    let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+    let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+    let client = if let Some(db) = &db {
+        db.write_storage_config(&storage);
+        db.client()
+    } else {
+        sidecar.as_ref().unwrap().client(&storage)
+    };
+    let now = now_unix_ms() as f64 / 1000.0;
+    for (name, tenant, token) in [
+        ("unstarted-file-grant-owner", "", OWNER_TOKEN),
+        ("unstarted-file-grant-tenant", "other-tenant", TENANT_TOKEN),
+    ] {
+        let payload = json!({
+            "owner_user_id": OWNER_ID, "tenant_id": tenant, "credential_id": name,
+            "name": name, "scopes": ["chat"], "prefix": "tofu_live_",
+            "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now,
+            "secret_hash": format!("{:x}", sha2::Sha256::digest(token)),
+        });
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(&sidecar.backend, "credential.create", name, payload);
+        } else {
+            client
+                .command("credential.create", payload.as_object(), Some(name), None)
+                .unwrap();
+        }
+    }
+    let id = "unstarted-file-grant";
+    let assignment = json!({
+        "id": id, "execution": null, "review": null, "publication": null,
+        "modelAttempts": [], "toolAttempts": [],
+        "grant": {
+            "owner": OWNER_ID, "tenant": null, "subject": format!("user:{OWNER_ID}"),
+            "revoked": false, "revision": 1, "bindingRevision": 1, "createdAt": now,
+            "lifecycleVersion": 1,
+        },
+        "request": {
+            "projectPath": project, "coordinatorId": "file-lead", "recipientId": "file-writer",
+            "brief": "Deliver the approved, scoped file.", "model": "gpt-4.1",
+            "profile": {
+                "mode": "files", "tools": ["write_file"], "readPaths": ["deliver.txt"],
+                "writePaths": ["deliver.txt"], "maxToolCalls": 1, "mcpServers": [],
+            },
+        },
+    });
+    let linked_effect_id = "file-grant-with-effect";
+    let mut linked_effect = assignment.clone();
+    linked_effect["id"] = json!(linked_effect_id);
+    linked_effect["toolAttempts"] = json!([{"phase": "intent"}]);
+    let seed = json!({
+        "user_id": OWNER_ID, "project_path": project, "head": {}, "expected_revision": 0,
+        "changes": [
+            {"collection": "assignments", "id": id, "expected_version": 0, "value": assignment},
+            {"collection": "assignments", "id": linked_effect_id, "expected_version": 0, "value": linked_effect},
+        ],
+    });
+    client
+        .command("project.dispatch.commit", seed.as_object(), Some("seed-file-grant"), None)
+        .unwrap();
+    let key = json!({
+        "user_id": OWNER_ID, "project_path": project, "collection": "assignments", "id": id,
+    });
+    let read = || client.query("project.dispatch.get", key.as_object(), None, None).unwrap();
+    assert_eq!(read()["version"], 1);
+
+    let app = ComposedHttp::start(&root, &storage);
+    let request = json!({"projectPath": project, "assignmentId": id, "expectedRevision": 1});
+    app.request("POST", REVOKE, TENANT_TOKEN, Some(request.clone()), 403);
+    assert_eq!(read()["value"]["grant"]["revoked"], false);
+
+    let existing_effect = json!({
+        "projectPath": project, "assignmentId": linked_effect_id, "expectedRevision": 1,
+    });
+    app.request("POST", REVOKE, OWNER_TOKEN, Some(existing_effect), 501);
+    let confirm_revoked = |response: Value| {
+        assert_eq!(response["data"]["grantRevision"], 2);
+        assert_eq!(response["data"]["revoked"], true);
+        assert!(response["data"]["execution"].is_null());
+    };
+    thread::scope(|scope| {
+        let concurrent = scope.spawn(|| {
+            app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200)
+        });
+        confirm_revoked(app.request("POST", REVOKE, OWNER_TOKEN, Some(request.clone()), 200));
+        confirm_revoked(concurrent.join().unwrap());
+    });
+    let revoked = read();
+    assert_eq!(revoked["version"], 2);
+    assert_eq!(revoked["value"]["grant"]["revoked"], true);
+    assert_eq!(revoked["value"]["grant"]["revision"], 2);
+    assert!(revoked["value"]["execution"].is_null());
+    assert!(revoked["value"]["publication"].is_null());
+    assert_eq!(revoked["value"]["request"], assignment["request"]);
+
+    let wrong_revision = json!({"projectPath": project, "assignmentId": id, "expectedRevision": 2});
+    app.request("POST", REVOKE, OWNER_TOKEN, Some(wrong_revision), 409);
+    drop(app);
+    let reopened = ComposedHttp::start(&root, &storage);
+    confirm_revoked(reopened.request("POST", REVOKE, OWNER_TOKEN, Some(request), 200));
+    assert_eq!(read(), revoked);
+
+    drop(reopened);
+    drop(client);
+    drop(sidecar);
+    if let Some(db) = db {
+        db.shutdown();
+    }
+    fs::remove_dir_all(root).unwrap();
+}

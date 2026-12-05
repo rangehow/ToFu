@@ -2,7 +2,7 @@
 //! registered, authorized one-hop provider when Home cannot connect.
 
 use super::placement::{
-    place_network_with_exports, NetworkPlacementDecision, NetworkPlacementRequest,
+    place_network_with_exports, PlacementPaths, NetworkPlacementDecision, NetworkPlacementRequest,
 };
 use super::service_exports::{BridgeKind, DataClassification, NetworkServiceExport};
 use crate::discovery::NodeManifest;
@@ -246,7 +246,7 @@ pub fn place_public_page_for(
         excluded_provider_nodes: [consumer.clone()].into(),
     };
     let shares: Vec<_> = public_web_shares(page).collect();
-    let decision = place_network_with_exports(inventory, &request, now, |export| {
+    let decision = place_network_with_exports(inventory, &request, now, PlacementPaths::Ordinary, |export| {
         export.data_policy.allowed_environments.is_empty()
             && shares.iter().any(|share| {
                 share.matches_export(export)

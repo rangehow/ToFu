@@ -13,6 +13,39 @@ use tofu_core_rs::engine::storage_v2::{
 use tofu_core_rs::engine::types::{Message as ModelMessage, Role, ToolCall};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
+pub(super) fn wait_for_resident_ready(
+    resident: &mut RunningServer,
+    state_path: &Path,
+    log_path: &Path,
+) {
+    let stdout = resident.child.stdout.take().expect("piped resident stdout");
+    let (ready, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut ready = Some(ready);
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            if ready.is_none() {
+                continue;
+            }
+            let Ok(event) = serde_json::from_str::<Value>(&line) else {
+                continue;
+            };
+            if event["event"] == "execution.ready" {
+                let _ = ready.take().unwrap().send(event);
+            }
+        }
+    });
+    let event = receiver.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap_or_else(|error| {
+        let status = resident.child.try_wait().unwrap();
+        let stderr = std::fs::read_to_string(log_path).unwrap_or_default();
+        panic!("resident readiness {error}; child status {status:?}\n{stderr}");
+    });
+    let state: Value = serde_json::from_slice(&std::fs::read(state_path).unwrap()).unwrap();
+    assert_eq!(event["pid"], resident.child.id());
+    assert_eq!(state["pid"], event["pid"]);
+    assert_eq!(state["state"], "ready");
+    assert!(resident.child.try_wait().unwrap().is_none());
+}
+
 pub(super) fn wait_for_resident_attempt(
     client: &StorageV2Client,
     attempt_id: &str,

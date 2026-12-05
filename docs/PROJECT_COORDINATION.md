@@ -8389,6 +8389,10 @@ the exact completed result. It commits the assignment version and the Turn
 witness together, and an exact retry reads back the existing review.
 The revoke endpoint advances the grant revision once and can retry cancellation
 of its bound worker after the durable revocation completes.
+The same endpoint can withdraw a stored file-profile grant before execution
+starts. The assignment document compare-and-set advances the grant revision
+only while the row has no execution association, effects, review, or
+publication evidence. Exact retries return the same revoked revision.
 
 The assignment history endpoint reads the selected authority's admission-order
 index and checks each selected document's immutable sequence. Legacy projects

@@ -21,9 +21,19 @@ both cases. The server, standalone TofuDB, MCP host and both test runners had
 matching hashes before and after verification. These results describe that
 revision's local build and the exercised workflows.
 
-The SQLite authority suite passed 183 tests on source revision
-`0ee5aba22`. The Rust contract check and offline Linux dependency resolution
-for all 64 supported Cargo manifests passed on source revision `a5c420249`.
+On source revision `50d35e70a`, the release suite passed 191 of 192 HTTP
+cases and both execution audit cases. Its five binary hashes matched before
+and after execution. The remaining HTTP case stopped in the resident fixture's
+startup wait before the request. The case passed in isolation and in a
+parallel rerun with the readiness-event fixture, using the same server, TofuDB
+and MCP binaries. Both neighboring resident review cases also passed.
+
+The SQLite authority suite passed all 184 tests on source revision
+`abdbbcf8c`. The TofuDB library run on `50d35e70a` recorded 2802 passes,
+three failures and 56 ignored tests. All three failures occurred in timed
+fixture waits and passed when run in isolation with the same test binary.
+The Rust contract check and offline Linux dependency resolution for all 64
+supported Cargo manifests passed on source revision `a5c420249`.
 
 Status: the owner decided on 2026-11-18 to rewrite Tofu fully in Rust, reached
 incrementally behind the contracts (A2 below), each phase shippable and

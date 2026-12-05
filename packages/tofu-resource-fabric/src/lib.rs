@@ -24,6 +24,7 @@ pub mod access;
 pub mod adapters;
 pub mod capability;
 pub mod changes;
+pub mod command_services;
 pub mod colab;
 pub mod colab_execution;
 pub mod discovery;

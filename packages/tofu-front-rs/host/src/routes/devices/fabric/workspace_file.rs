@@ -101,6 +101,16 @@ impl NativeRoutes {
             .map_err(|_| unavailable())?
             .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
             .ok_or_else(unavailable_node)?;
+        if !request.services.is_empty() {
+            if !self.desktop_commands.workspace_command_services_available(&link) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "The paired workspace node needs the command TCP service feature.",
+                ));
+            }
+            let services = request.services.service_ids();
+            super::tcp::authorize_command_services(&config, &node, &services)?;
+        }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
         let binding = Binding { owner, workspace: &workspace, alias: &alias };

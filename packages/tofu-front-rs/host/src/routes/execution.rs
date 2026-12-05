@@ -297,8 +297,8 @@ pub trait TaskExecutionPort: Send + Sync {
             "The native Research protocol model owner is unavailable"))
     }
 
-    fn supports_durable_research_review(&self, _owner: i64) -> bool {
-        false
+    fn research_review_worker_availability(&self, _owner: i64) -> DurableJobAvailability {
+        DurableJobAvailability::Unsupported
     }
 
     fn survey_worker_availability(&self, _owner: i64, _job_kind: &str) -> DurableJobAvailability {

@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { renderResourceCatalog } from './resource_catalog';
+import { t } from '../../i18n';
 import type { DevicesStore } from './live';
 import type { FabricSnapshot } from './model';
 
@@ -199,6 +200,23 @@ describe('Resource Center 2.0 panel', () => {
       () => {},
     );
     expect(panel).toBeNull();
+  });
+
+  it('keeps the shared URL visible while waiting for a delegated provider', () => {
+    const fabric = sampleFabric();
+    const center = fabric.resource_center!;
+    center.delegated_public_web = [{ target: 'public-site:https://later.example/', paired_nodes: true }];
+    const state = { ...createFabricPanelState(), tab: 'network' as const };
+    const store = { client: {}, refresh: vi.fn() } as unknown as DevicesStore;
+    const view = () => renderFabricPanel(fabric, store, state, () => {})!.textContent;
+    expect(view()).toContain('https://later.example/');
+    expect(view()).toContain(t('devicesPage.fabric.waitingForDelegatedProvider'));
+    center.network_exports!.push({
+      export_id: 'delegated-later', provider_node_id: 'gpu-01', target: center.delegated_public_web[0].target,
+      bridge_kind: 'service_relay', authorized: true,
+    });
+    expect(view()).toContain('https://later.example/ ← GPU Server');
+    expect(view()).not.toContain(t('devicesPage.fabric.waitingForDelegatedProvider'));
   });
 });
 

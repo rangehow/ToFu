@@ -445,6 +445,7 @@ impl Server {
                 if self.backend.backend_name() == "sqlite" {
                     health["ownerScopedTurnEvents"] = json!(1);
                     health["ownerScopedConversationAttemptBounds"] = json!(1);
+                    health["ownerScopedConversationAttemptEvents"] = json!(1);
                     health["ownerScopedManualCompaction"] = json!(1);
                     health["ownerScopedProjectConsultationDispatch"] = json!(1);
                     if !self.read_only_preview {

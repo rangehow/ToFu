@@ -16,7 +16,8 @@ fn native_image_turn_retains_owned_knowledge_source_in_tofu_db() {
     let connection = json!({
         "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
     });
-    assert_owned_image_turn(&start_server_at_connection(root, connection, |_, _| {}));
+    let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
+    assert_owned_image_turn(&server, &root, &connection);
 }
 
 #[test]
@@ -27,10 +28,11 @@ fn native_image_turn_retains_owned_knowledge_source_in_sqlite() {
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    assert_owned_image_turn(&start_server_at_connection(root, connection, |_, _| {}));
+    let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
+    assert_owned_image_turn(&server, &root, &connection);
 }
 
-fn assert_owned_image_turn(server: &RunningServer) {
+fn assert_owned_image_turn(server: &RunningServer, root: &Path, connection: &Value) {
     let upload = |bytes: &[u8], expected_status: u16| {
         let mut body = b"--image-draft\r\nContent-Disposition: form-data; name=\"file\"; filename=\"example.png\"\r\nContent-Type: image/png\r\n\r\n".to_vec();
         body.extend_from_slice(bytes);
@@ -89,11 +91,15 @@ fn assert_owned_image_turn(server: &RunningServer) {
         serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
     };
     send("missing-source", json!([{"kind":"image","attachmentId":"missing-image"}]), 409);
-    let input = json!([{
-        "kind":"image","attachmentId":id,"sourceUrl":"file:///forged.png","imageDigest":"forged",
-    }]);
+    let input = json!([
+        {"kind":"image","attachmentId":id,"sourceUrl":"file:///forged.png","imageDigest":"forged"},
+        {"kind":"image","attachmentId":id},
+    ]);
     let admitted = send("owned-image", input.clone(), 200);
-    let stored = &admitted["data"]["submittedTurn"]["projection"]["images"][0];
+    let images = admitted["data"]["submittedTurn"]["projection"]["images"].as_array().unwrap();
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0], images[1]);
+    let stored = &images[0];
     assert_eq!(stored["attachmentId"], id);
     assert_eq!(stored["sourceUrl"], attachment["sourceUrl"]);
     assert_eq!(
@@ -105,6 +111,102 @@ fn assert_owned_image_turn(server: &RunningServer) {
     assert_eq!(retry["data"]["attempt"], admitted["data"]["attempt"]);
     let delete = format!("/api/v4/media/attachments/{id}?draft=1");
     assert!(request(server.address, "DELETE", &delete).starts_with("HTTP/1.1 409 "));
+    assert_resident_image_requests(server, root, connection, &admitted["data"]);
+}
+
+fn assert_resident_image_requests(
+    server: &RunningServer,
+    root: &Path,
+    connection: &Value,
+    admitted: &Value,
+) {
+    let storage_config = root.join("resident-storage.json");
+    std::fs::write(&storage_config, connection.to_string()).unwrap();
+    let client = StorageV2Client::new(tofu_storage_client::read_connection_file(&storage_config).unwrap()).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (sent, received) = mpsc::channel();
+    let provider = thread::spawn(move || {
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+            let mut wire = BufReader::new(socket);
+            let mut length = None;
+            loop {
+                let mut line = String::new();
+                wire.read_line(&mut line).unwrap();
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+                if line.is_empty() || line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            wire.read_exact(&mut body).unwrap();
+            sent.send(serde_json::from_slice::<Value>(&body).unwrap()).unwrap();
+            let delta = json!({
+                "choices":[{"index":0,"delta":{"content":"Image received"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":20,"completion_tokens":2},
+            });
+            let stream = format!("data: {delta}\n\ndata: [DONE]\n\n");
+            write!(wire.get_mut(),
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream}",
+                stream.len(),
+            ).unwrap();
+        }
+    });
+    let log_path = root.join("resident-image.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "checkpoint_continue::resident_child", "--nocapture"])
+            .env("TOFU_CHECKPOINT_FIXTURE", root)
+            .env("TOFU_CHECKPOINT_MOCK", format!("http://{address}"))
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.to_owned(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    let turn = admitted["turn"]["turnId"].as_str().unwrap();
+    let mut attempt = admitted["attempt"]["attemptId"].as_str().unwrap().to_owned();
+    for index in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let state = tofu_core_rs::engine::storage_v2::read_attempt(&client, 1, &attempt, false).unwrap();
+            if state["status"] == "completed" {
+                break;
+            }
+            assert!(
+                state["status"] != "failed" && Instant::now() < deadline
+                    && resident.child.try_wait().unwrap().is_none(),
+                "attempt={state}\n{}", std::fs::read_to_string(&log_path).unwrap(),
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        let request = received.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+        let user = request["messages"].as_array().unwrap().iter()
+            .find(|entry| entry["role"] == "user").unwrap();
+        let image = json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{PNG_BASE64}")}});
+        assert_eq!(user["content"], json!([image, image]));
+        assert!(!request.to_string().contains("file:///forged.png"));
+        if index == 0 {
+            let previous = tofu_core_rs::engine::storage_v2::read_turn_record(&client, 1, "owned-image", turn).unwrap();
+            let reply = request_with_body(server.address, "POST",
+                &format!("/api/v4/conversations/owned-image/turns/{turn}/attempts"), None,
+                &json!({
+                    "commandId":"image-regenerate","operation":"regenerate","config":{"model":"gpt-4.1"},
+                    "expectedProjectionRevision":previous["projectionRevision"],
+                }).to_string(),
+            );
+            assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+            let body: Value = serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+            attempt = body["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        }
+    }
+    provider.join().unwrap();
 }
 
 #[test]

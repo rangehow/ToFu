@@ -406,6 +406,7 @@ impl Loop<'_> {
                             );
                         } else {
                             self.trace.messages.push(Message {
+                                images: Vec::new(),
                                 role: Role::Assistant,
                                 content: text.trim_end().to_string(),
                                 tool_calls: Vec::new(),
@@ -419,6 +420,7 @@ impl Loop<'_> {
                         continue;
                     }
                     self.trace.messages.push(Message {
+                        images: Vec::new(),
                         role: Role::Assistant,
                         content: text.trim_end().to_string(),
                         tool_calls: tool_calls.clone(),

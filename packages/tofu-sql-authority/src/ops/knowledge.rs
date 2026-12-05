@@ -1007,6 +1007,7 @@ pub(super) fn retain_turn_attachments(
     let ids = kind.submitted_ids(attachments).map_err(protocol_error)?;
     let mut lock_order = ids.clone();
     lock_order.sort_unstable();
+    lock_order.dedup();
     for id in lock_order {
         session.lock_key("knowledge.document", &format!("{user_id}:{id}"));
     }

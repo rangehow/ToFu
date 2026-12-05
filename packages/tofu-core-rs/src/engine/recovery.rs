@@ -435,7 +435,24 @@ pub fn parse_checkpoint_messages(raw: &Value) -> Result<Vec<Message>, RecoveryEr
                 format!("checkpoint postMessages[{idx}] tool message missing tool_call_id"),
             ));
         }
+        let images = match obj.get("_ownedImageRefs") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(references) => {
+                use super::types::MessageImage;
+                use tofu_contracts::image_attachments::ImageReference;
+                let invalid = || RecoveryError::new(
+                    RecoveryRefusalCode::CheckpointBoundaryInvalid,
+                    format!("checkpoint postMessages[{idx}] has invalid owned image references"),
+                );
+                references.as_array().filter(|_| role == Role::User).ok_or_else(invalid)?
+                    .iter()
+                    .map(|reference| ImageReference::from_projection(reference)
+                        .map(MessageImage::Reference).ok_or_else(invalid))
+                    .collect::<Result<Vec<_>, _>>()?
+            }
+        };
         messages.push(Message {
+            images,
             role,
             content,
             tool_calls,
@@ -1616,6 +1633,7 @@ pub fn verify_and_adopt_checkpoint(
         }).to_string();
         let result = Message::tool_result(&witness.tool_call_id, tool_result);
         let assistant = Message {
+            images: Vec::new(),
             role: Role::Assistant,
             content: witness.assistant_content,
             tool_calls: vec![ToolCall {

@@ -14140,14 +14140,18 @@ pub(crate) fn attempt_create(
             .ok_or_else(|| typed_conflict(TurnConflictKind::ParentInvalid))?;
         let parent: Value = serde_json::from_slice(&parent)
             .map_err(|_| invalid_data("Submitted regenerate Turn cannot be decoded"))?;
+        let images = &parent["projection"]["images"];
+        let retained_images = tofu_contracts::image_attachments::valid_retained_images(images);
         if public["actor"] != "assistant" || public["kind"] != "reply" || parent["actor"] != "human"
             || json_truthy(&public["runId"]) || json_truthy(&parent["runId"])
             || !parent["projection"]["content"].as_str().is_some_and(|text| {
                 !text.trim().is_empty() || has_conversation_references(&parent["projection"]["convRefs"])
                     || (&parent["projection"]["attachments"]).as_array().is_some_and(|entries| !entries.is_empty())
+                    || retained_images
             })
-            || ["images", "videos", "pdfTexts"].iter()
+            || ["videos", "pdfTexts"].iter()
                 .any(|key| json_truthy(&parent["projection"][*key]))
+            || (json_truthy(images) && (request.operation != "regenerate" || !retained_images))
             || (json_truthy(&parent["projection"]["attachments"])
                 && (request.operation != "regenerate"
                     || !tofu_contracts::document_attachments::valid_retained_documents(&parent["projection"]["attachments"])))

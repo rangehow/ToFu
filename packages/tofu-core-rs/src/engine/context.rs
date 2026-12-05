@@ -525,6 +525,7 @@ mod tests {
             Message::text(Role::System, "system instructions"),
             Message::text(Role::User, "first question"),
             Message {
+                images: Vec::new(),
                 role: Role::Assistant,
                 content: String::new(),
                 tool_calls: vec![ToolCall {

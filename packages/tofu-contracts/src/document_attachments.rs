@@ -4,46 +4,29 @@ use serde_json::{json, Value};
 /// Extract checked opaque identities from the browser's attachment entries.
 /// Every other browser-supplied field is discarded by admission.
 pub fn submitted_document_ids(attachments: &Value) -> Result<Vec<&str>, &'static str> {
-    submitted_ids(
-        attachments,
-        "document",
-        "attachments must be an array",
-        "Invalid document attachment identity",
-        "Only distinct indexed document attachments are supported",
-    )
-}
-
-pub(crate) fn submitted_ids<'a>(
-    attachments: &'a Value,
-    kind: &str,
-    invalid_list: &'static str,
-    invalid_id: &'static str,
-    invalid_kind: &'static str,
-) -> Result<Vec<&'a str>, &'static str> {
     if attachments.is_null() {
         return Ok(Vec::new());
     }
-    let entries = attachments.as_array().ok_or(invalid_list)?;
+    let entries = attachments.as_array().ok_or("attachments must be an array")?;
     let mut seen = std::collections::BTreeSet::new();
     entries
         .iter()
         .map(|entry| {
-            let id = entry["attachmentId"]
-                .as_str()
-                .filter(|id| {
-                    !id.is_empty()
-                        && id.len() <= 128
-                        && id
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-                })
-                .ok_or(invalid_id)?;
-            if entry["kind"] != kind || !seen.insert(id) {
-                return Err(invalid_kind);
+            let id = attachment_identity(entry).ok_or("Invalid document attachment identity")?;
+            if entry["kind"] != "document" || !seen.insert(id) {
+                return Err("Only distinct indexed document attachments are supported");
             }
             Ok(id)
         })
         .collect()
+}
+
+pub(crate) fn attachment_identity(entry: &Value) -> Option<&str> {
+    entry["attachmentId"].as_str().filter(|id| {
+        !id.is_empty()
+            && id.len() <= 128
+            && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    })
 }
 
 pub fn retained_document_digest(entry: &Value) -> Option<&str> {

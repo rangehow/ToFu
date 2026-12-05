@@ -2013,6 +2013,11 @@ async fn handle_coordination_dispatch_post(
     if path == "/api/v4/project/coordination/assignments/review" {
         return Some(consultation::review(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
     }
+    if path == "/api/v4/project/coordination/assignments/publish" {
+        return Some(consultation::publication::publish(
+            routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id,
+        ).await);
+    }
     if path == "/api/v4/project/coordination/assignments/revoke" {
         return Some(consultation::revoke(routes, method, path, principal.expect("authenticated chat principal"), &parsed, request_id).await);
     }

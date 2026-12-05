@@ -21,6 +21,7 @@ pub mod legacy_json;
 pub mod live_guidance;
 pub mod headless_completion_sqlite;
 pub mod integration_execution;
+pub mod assignment_publication;
 pub mod orchestration_control_recovery;
 pub mod orchestration_human_gate;
 pub mod orchestration_role_chain;

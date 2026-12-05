@@ -6,6 +6,7 @@
 //! exact project claim replace table scans and anti-joins on the hot path.
 
 pub(crate) mod migration;
+mod assignment;
 
 use std::io;
 
@@ -940,10 +941,16 @@ pub(crate) fn execute(
         "integration.workspace.register" => register(database, tx, request),
         "integration.workspace.get" => get(database, tx, request),
         "integration.workspace.save_checkpoint" => checkpoint(database, tx, request),
+        "integration.workspace.submit" if request.payload.contains_key(tofu_contracts::assignment_publication::SUBMISSION_FIELD) => {
+            assignment::submit(database, tx, request)
+        }
         "integration.workspace.submit" => submit(database, tx, request),
         "integration.workspace.retry" => retry(database, tx, request),
         "integration.workspace.discard" => discard(database, tx, request),
         "integration.workspace.set_meta" => set_meta(database, tx, request),
+        "integration.workspace.claim_next" if request.payload.contains_key(tofu_contracts::assignment_publication::PROGRESS_FIELD) => {
+            assignment::advance(database, tx, request)
+        }
         "integration.workspace.claim_next" => match request.payload.get("native_advance") {
             Some(advance) => advance_owned(database, tx, request, advance),
             None => claim_next(database, tx, request),
@@ -1001,7 +1008,10 @@ fn register(
     let workspace_path = text(&request.payload, "workspace_path", 4096, true)?.to_owned();
     let base_sha = text(&request.payload, "base_sha", 200, true)?.to_owned();
     let origin_raw = optional_text(&request.payload, "origin_json", 4000)?;
-    if origin_document(&origin_raw).get(EXECUTION_FIELD).is_some() {
+    let origin = origin_document(&origin_raw);
+    if origin.get(EXECUTION_FIELD).is_some()
+        || origin.get(tofu_contracts::assignment_publication::WORKSPACE_PUBLICATION_FIELD).is_some()
+    {
         return Err(invalid_input("Integration execution metadata is reserved"));
     }
     let managed = request
@@ -1022,11 +1032,14 @@ fn register(
             return Err(conflict("Workspace registration already exists"));
         }
     }
-    if existing
-        .as_ref()
-        .is_some_and(|workspace| delivery_denied(&origin_document(&workspace.origin_raw)))
-    {
-        return Err(conflict("Task delivery has been revoked"));
+    if let Some(workspace) = &existing {
+        let origin = origin_document(&workspace.origin_raw);
+        if delivery_denied(&origin) {
+            return Err(conflict("Task delivery has been revoked"));
+        }
+        if tofu_contracts::assignment_publication::workspace_is_pinned(&origin) {
+            return Err(conflict("The workspace checkpoint is pinned by assignment publication"));
+        }
     }
     if existing.as_ref().is_some_and(|workspace| {
         matches!(
@@ -1128,6 +1141,9 @@ fn transition_public(
     let now = number(&request.payload, "now")?;
     let mut workspace = required_workspace(database, tx, owner, project_root, task_id)?;
     let old = workspace.clone();
+    if tofu_contracts::assignment_publication::workspace_is_pinned(&origin_document(&old.origin_raw)) {
+        return Err(conflict("The workspace checkpoint is pinned by assignment publication"));
+    }
     if let Some(witness) = request.payload.get("workspace_witness") {
         if !matches!(action, "checkpoint" | "discard" | "submit" | "retry") {
             return Err(invalid_input("unexpected integration workspace witness"));
@@ -1361,11 +1377,15 @@ fn set_meta(
     {
         return Err(invalid_input("delivery must be a JSON object"));
     }
-    if patch.contains_key(EXECUTION_FIELD) {
+    let publication = tofu_contracts::assignment_publication::WORKSPACE_PUBLICATION_FIELD;
+    if patch.contains_key(EXECUTION_FIELD) || patch.contains_key(publication) {
         return Err(invalid_input("Integration execution metadata is reserved"));
     }
     let mut workspace = required_workspace(database, tx, owner, project_root, task_id)?;
     let old = workspace.clone();
+    if patch.contains_key("delivery") && origin_document(&old.origin_raw)[publication]["phase"] == "applying" {
+        return Err(conflict("An authorized worktree publication is applying"));
+    }
     let mut origin = origin_document(&workspace.origin_raw)
         .as_object()
         .cloned()

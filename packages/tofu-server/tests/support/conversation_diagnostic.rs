@@ -289,4 +289,19 @@ fn verify(server: &RunningServer) {
     assert_eq!(conversation["settings"]["temperature"], 0.7);
     assert_eq!(conversation["settings"]["schedulerEnabled"], false);
     assert_eq!(conversation["updatedAt"], previous_update);
+
+    json_response(
+        &request_with_body(
+            server.address,
+            "PATCH",
+            &format!("/api/v4/conversations/{CONVERSATION}/settings/resolve"),
+            Some(OWNER_TOKEN),
+            r#"{"conv_settings":{"model":"fixture-model"},"overrides":{"model":"other-model"}}"#,
+        ),
+        200,
+    );
+    assert_eq!(
+        read_conversation()["data"]["settings"]["model"],
+        "fixture-model"
+    );
 }

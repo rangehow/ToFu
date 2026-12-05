@@ -2995,11 +2995,17 @@ fn compile_turn(
                         .ok_or(SemanticExecutionError::InvalidPayload)?,
                 ),
             };
+            let include_request_counts = match payload.get("include_request_counts") {
+                None => false,
+                Some(Value::Bool(flag)) => *flag,
+                _ => return Err(SemanticExecutionError::InvalidPayload),
+            };
             (
                 vec![TransactionIrStep::TurnTimingTraceList {
                     conversation_id,
                     before_created_at,
                     limit,
+                    include_request_counts,
                     slot: 0,
                 }],
                 TransactionIrResult::SlotOrLiteral {

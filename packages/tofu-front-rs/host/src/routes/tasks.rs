@@ -1306,13 +1306,6 @@ async fn handle_by_conv(
         },
     };
 
-    // On first page (no `before` cursor), if an active worker job is running
-    // for this conversation, fall through to Python so live in-memory rows
-    // (`live: true`, `userPreview`) are included.
-    if before.is_none() && has_active_worker_for_conv(routes, owner, conv_id).await {
-        return None;
-    }
-
     let mut rows: HashMap<String, Map<String, Value>> = HashMap::new();
     let mut persisted_ids: HashSet<String> = HashSet::new();
     let mut read_error = false;
@@ -1325,6 +1318,7 @@ async fn handle_by_conv(
     );
     trace_payload.insert("user_id".to_owned(), Value::from(owner));
     trace_payload.insert("limit".to_owned(), Value::from(limit));
+    trace_payload.insert("include_request_counts".to_owned(), Value::Bool(true));
     if let Some(cursor_ms) = before {
         trace_payload.insert("before_created_at".to_owned(), Value::from(cursor_ms));
     }
@@ -1374,7 +1368,13 @@ async fn handle_by_conv(
                                     .to_owned(),
                             ),
                         );
-                        item.insert("live".to_owned(), Value::Bool(false));
+                        item.insert(
+                            "live".to_owned(),
+                            Value::Bool(rec_obj.get("status").and_then(Value::as_str) == Some("running")),
+                        );
+                        if let Some(count) = rec_obj.get("request_count").and_then(Value::as_u64) {
+                            item.insert("requestCount".to_owned(), Value::from(count));
+                        }
                         rows.insert(tid.to_owned(), item);
                         persisted_ids.insert(tid.to_owned());
                     }
@@ -1539,10 +1539,8 @@ async fn handle_by_conv(
                 for task in &mut tasks {
                     if let Some(tid) = task.get("taskId").and_then(Value::as_str) {
                         if let Some(rec) = summary_by_id.get(tid) {
-                            task.insert(
-                                "requestCount".to_owned(),
-                                Value::from(json_i64(rec.get("request_count"))),
-                            );
+                            task.entry("requestCount".to_owned())
+                                .or_insert_with(|| Value::from(json_i64(rec.get("request_count"))));
                             task.insert(
                                 "stateCount".to_owned(),
                                 Value::from(json_i64(rec.get("state_count"))),

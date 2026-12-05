@@ -90,6 +90,7 @@ impl SessionConnector for SqlConnector {
             conversation_attempt_bounds: false,
             conversation_attempt_events: false,
             conversation_attempt_round_receipts: false,
+            conversation_attempt_timing_list: false,
             consultation_dispatch: false,
             manual_compaction: false,
             desktop_pairing: false,
@@ -145,6 +146,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedConversationAttemptEvents"] == 1;
         session.conversation_attempt_round_receipts = self.backend == "sqlite"
             && health["ownerScopedConversationAttemptRoundReceipts"] == 1;
+        session.conversation_attempt_timing_list = self.backend == "sqlite"
+            && health["ownerScopedConversationAttemptTimingList"] == 1;
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
@@ -192,6 +195,7 @@ struct SqlSession {
     conversation_attempt_bounds: bool,
     conversation_attempt_events: bool,
     conversation_attempt_round_receipts: bool,
+    conversation_attempt_timing_list: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
     desktop_pairing: bool,
@@ -895,7 +899,14 @@ impl SessionTransport for SqlSession {
             _ => None,
         }
         .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
-        let kind = if timer_watch || conversation_attempt_scope.is_some() {
+        let conversation_attempt_timing_list = self.conversation_attempt_timing_list
+            && operation == "turn.timing_trace.list"
+            && payload.get("include_request_counts") == Some(&Value::Bool(true))
+            && payload.keys().all(|key| matches!(
+                key.as_str(),
+                "conversation_id" | "user_id" | "limit" | "before_created_at" | "include_request_counts"
+            ));
+        let kind = if timer_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind

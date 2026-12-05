@@ -1,7 +1,7 @@
 //! Input boundary for resource reviews. Selectors are resolved before storing
 //! the canonical, approval-ready intent.
 
-use super::{ChangeIntent, NamedServiceMoveRequest, NamedServiceRequest, PairedWorkspaceRequest};
+use super::{ChangeIntent, NamedServiceAccessRequest, NamedServiceMoveRequest, NamedServiceRequest, PairedWorkspaceRequest};
 use crate::migration::selection::WorkspaceMoveSelection;
 use serde_json::{Map, Value};
 
@@ -11,6 +11,7 @@ pub enum DraftRequest {
     RegisterPairedWorkspace(PairedWorkspaceRequest),
     ShareNamedService(NamedServiceRequest),
     MoveNamedService(NamedServiceMoveRequest),
+    ExtendNamedServiceAccess(NamedServiceAccessRequest),
 }
 
 impl DraftRequest {
@@ -24,6 +25,13 @@ impl DraftRequest {
             return serde_json::from_value(Value::Object(fields))
                 .map(Self::MoveNamedService)
                 .map_err(|_| "Specify the service ID and destination paired node, with its endpoint when needed.".into());
+        }
+        if input["operation"] == "extend_named_service_access" {
+            let mut fields = input.as_object().ok_or(invalid_exact)?.clone();
+            fields.remove("operation");
+            return serde_json::from_value(Value::Object(fields))
+                .map(Self::ExtendNamedServiceAccess)
+                .map_err(|_| "Use the service, paired node and grant returned by placement.".into());
         }
         if input["operation"] == "share_named_service" {
             let mut fields = input.as_object().ok_or(invalid_exact)?.clone();

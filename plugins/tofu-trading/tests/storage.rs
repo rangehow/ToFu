@@ -340,6 +340,115 @@ fn sqlite_reads_legacy_rows_and_reopens_cas_writes() {
 }
 
 #[test]
+fn trading_cli_runs_and_replays_an_owned_scenario_without_emitting_twice() {
+    let root = tempfile::tempdir().unwrap();
+    sqlite(root.path(), |port| {
+        let config_path = root.path().join("storage.json");
+        std::fs::write(
+            &config_path,
+            json!({
+                "backend": "sqlite", "protocol": "storage.v1", "host": "127.0.0.1",
+                "port": port, "owner_user_id": OWNER, "token": TOKEN,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run_id = Uuid::from_u128(20).to_string();
+        let spec_path = root.path().join("historical replay.json");
+        let (_, config) = replay_input();
+        let mut scenario = json!({
+            "run_id": run_id,
+            "config": config,
+            "zero_cost": true,
+            "bars": [
+                {"symbol":"600519","date":"2024-01-05","open":10.0,"close":10.0},
+                {"symbol":"600519","date":"2024-01-08","open":15.0,"close":17.0},
+                {"symbol":"600519","date":"2024-01-09","open":12.0,"close":21.0},
+            ],
+            "decisions": {
+                "2024-01-05": [decision(Intent::Buy { amount:300.0 })],
+                "2024-01-08": [decision(Intent::Sell)],
+            },
+        });
+        let write = |scenario: &Value| std::fs::write(&spec_path, scenario.to_string()).unwrap();
+        write(&scenario);
+        let command = |action: &str| {
+            let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_tofu-trading"));
+            command.arg(action).arg(&config_path);
+            command
+        };
+        let result = command("run").arg(&spec_path).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let output = String::from_utf8(result.stdout).unwrap();
+        let events: Vec<Value> = output
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[3]["status"], "complete");
+        assert_eq!(events[2]["receipt"]["report"]["cash"], 940.0);
+
+        let replay = command("run").arg(&spec_path).output().unwrap();
+        assert!(
+            replay.status.success(),
+            "{}",
+            String::from_utf8_lossy(&replay.stderr)
+        );
+        assert_eq!(String::from_utf8(replay.stdout).unwrap().lines().count(), 1);
+        let day = command("day")
+            .args([&run_id, "2024-01-09"])
+            .output()
+            .unwrap();
+        assert!(
+            day.status.success(),
+            "{}",
+            String::from_utf8_lossy(&day.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&day.stdout).unwrap(),
+            events[2]["receipt"]
+        );
+        let status = command("status").arg(&run_id).output().unwrap();
+        assert!(
+            status.status.success(),
+            "{}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&status.stdout).unwrap()["status"],
+            "complete"
+        );
+
+        scenario["decisions"]["2024-01-05"][0]["confidence"] = json!(100);
+        write(&scenario);
+        let changed = command("run").arg(&spec_path).output().unwrap();
+        assert!(!changed.status.success());
+        assert!(changed.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&changed.stderr).contains("inputs changed"));
+
+        let rejected_id = Uuid::from_u128(21).to_string();
+        scenario["run_id"] = json!(rejected_id);
+        scenario["decisions"]["2024-01-05"][0]["reason"] = json!(TOKEN);
+        write(&scenario);
+        let secret = command("run").arg(&spec_path).output().unwrap();
+        assert!(!secret.status.success());
+        assert!(secret.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&secret.stderr).contains(TOKEN));
+        let repository =
+            TradingRepository::register(client(StorageBackend::Sqlite, port, OWNER, None)).unwrap();
+        assert!(
+            tofu_trading::session::read_replay_day(&repository, Uuid::from_u128(21), date(5))
+                .unwrap()
+                .is_none()
+        );
+    });
+}
+
+#[test]
 fn tofudb_reads_legacy_rows_and_reopens_cas_writes() {
     let root = tempfile::tempdir().unwrap();
     drop(AuthorityDatabase::initialize(root.path()).unwrap());

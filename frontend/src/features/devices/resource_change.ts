@@ -101,6 +101,17 @@ export function openResourceChange(
       renderApproval(current, sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary);
       return;
     }
+    if (intent.operation === 'extend_named_service_access') {
+      body.append(el('h3', '', t('devicesPage.change.extendNamedServiceAccess')));
+      renderFacts([
+        [t('devicesPage.change.httpServiceAddress'), current.preview.address ?? intent.service_id],
+        [t('devicesPage.change.serviceUrl'), intent.endpoint],
+        [t('devicesPage.change.serviceRecipient'), intent.consumer],
+        [t('devicesPage.change.serviceProviders'), intent.providers.join(', ')],
+      ]);
+      renderApproval(current, t('devicesPage.change.extendNamedServiceAccessReview'));
+      return;
+    }
     if (intent.operation === 'share_http_service' || intent.operation === 'revoke_http_service') {
       const sharing = intent.operation === 'share_http_service';
       body.append(el('h3', '', t(sharing ? 'devicesPage.change.shareHttpService' : 'devicesPage.change.revokeHttpService')));

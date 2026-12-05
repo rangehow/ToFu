@@ -908,7 +908,7 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         let job = client.query("worker_job.get", query.as_object(), None, None).unwrap();
         let claim = WorkerClaim::from_job_document(&job, "checkpoint-fixture-resident").unwrap();
         if automatic {
-            worker = spawn_worker(true);
+            worker = spawn_worker(false);
             wait_for_resident_ready(&mut worker, &state, &log_path);
             let deadline = Instant::now() + Duration::from_millis(WORKER_LEASE_MS) + FIXTURE_STARTUP_TIMEOUT;
             loop {
@@ -917,8 +917,10 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
                     assert_eq!(recovered["status"], "cancelled", "{recovered}\n{}",
                         std::fs::read_to_string(&log_path).unwrap());
                     assert_eq!(recovered["error"]["code"], "server_restart_retired", "{recovered}");
-                    assert_eq!(recovered["claimOwner"], "checkpoint-takeover-resident");
+                    assert_eq!(recovered["claimOwner"], "checkpoint-fixture-resident");
                     assert!(recovered["fencingToken"].as_u64().unwrap() > claim.fencing_token, "{recovered}");
+                    let stderr = std::fs::read_to_string(&log_path).unwrap();
+                    assert!(!stderr.contains("command_id was reused for a different request"), "{stderr}");
                     assert!(received.try_recv().is_err(), "takeover answered the human question");
                     break;
                 }

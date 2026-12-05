@@ -856,16 +856,27 @@ fn verify_parallel_control(sqlite: bool) {
 
 #[test]
 fn sqlite_orchestration_passive_loop_keeps_incomplete_outcome() {
-    verify_passive_loop(true);
+    verify_passive_loop(true, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn native_orchestration_passive_loop_keeps_incomplete_outcome() {
-    verify_passive_loop(false);
+    verify_passive_loop(false, false);
 }
 
-fn verify_passive_loop(sqlite: bool) {
+#[test]
+fn sqlite_orchestration_passive_loop_selects_first_inner_branch() {
+    verify_passive_loop(true, true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_passive_loop_selects_first_inner_branch() {
+    verify_passive_loop(false, true);
+}
+
+fn verify_passive_loop(sqlite: bool, inner_branch: bool) {
     let root = scratch("orchestration-passive-loop");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -884,7 +895,7 @@ fn verify_passive_loop(sqlite: bool) {
         })
     };
     let server = start(root.clone(), connection.clone());
-    let definition = json!({
+    let mut definition = json!({
         "schema":"tofu.orchestration/v1","name":"Bounded passive loop",
         "nodes":[
             {"id":"start","type":"control","kind":"start"},
@@ -899,6 +910,19 @@ fn verify_passive_loop(sqlite: bool) {
             {"from":"cycle","to":"body"},{"from":"body","to":"cycle","kind":"loop"}
         ]
     });
+    if inner_branch {
+        definition["nodes"][2]["kind"] = json!("branch");
+        definition["nodes"].as_array_mut().unwrap().extend([
+            json!({"id":"z-first","type":"control","kind":"barrier"}),
+            json!({"id":"a-second","type":"control","kind":"barrier"}),
+        ]);
+        definition["edges"][3] = json!({"from":"body","to":"z-first"});
+        definition["edges"].as_array_mut().unwrap().extend([
+            json!({"from":"body","to":"a-second"}),
+            json!({"from":"z-first","to":"cycle","kind":"loop"}),
+            json!({"from":"a-second","to":"cycle","kind":"loop"}),
+        ]);
+    }
     let input = "preserve the passive loop context";
     let post = |path, payload: &Value| {
         request_with_body(server.address, "POST", path, None, &payload.to_string())
@@ -953,20 +977,48 @@ fn verify_passive_loop(sqlite: bool) {
             .filter(|kind| {
                 matches!(
                     *kind,
-                    "flow_start" | "loop_start" | "loop_iteration" | "flow_complete" | "step_start"
+                    "flow_start"
+                        | "loop_start"
+                        | "loop_iteration"
+                        | "branch_pick"
+                        | "flow_complete"
+                        | "step_start"
                 )
             })
             .collect();
-        assert_eq!(
-            timeline,
-            [
+        let expected = if inner_branch {
+            vec![
+                "flow_start",
+                "loop_start",
+                "loop_iteration",
+                "branch_pick",
+                "loop_iteration",
+                "branch_pick",
+                "flow_complete",
+            ]
+        } else {
+            vec![
                 "flow_start",
                 "loop_start",
                 "loop_iteration",
                 "loop_iteration",
-                "flow_complete"
+                "flow_complete",
             ]
-        );
+        };
+        assert_eq!(timeline, expected);
+        if inner_branch {
+            for pick in page["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| event["type"] == "branch_pick")
+            {
+                assert_eq!(pick["node_id"], "body");
+                assert_eq!(pick["chosen"], "z-first");
+                assert_eq!(pick["options"], 2);
+                assert_eq!(pick["how"], "first-edge");
+            }
+        }
         let iterations: Vec<Value> = page["events"]
             .as_array()
             .unwrap()
@@ -987,12 +1039,57 @@ fn verify_passive_loop(sqlite: bool) {
         );
     }
 
-    let evidence = json!({
+    if inner_branch {
+        let mut alternate_effect = definition.clone();
+        alternate_effect["nodes"][5] = json!({"id":"a-second","type":"role","role":"worker"});
+        let mut classifier = definition.clone();
+        classifier["nodes"][2]["params"] = json!({"classifier":"critic"});
+        let mut escaping = definition.clone();
+        escaping["edges"][6] = json!({"from":"a-second","to":"stop"});
+        for graph in [alternate_effect, classifier, escaping] {
+            for path in [LIVE, DURABLE] {
+                let response = post(path, &json!({"definition":graph,"input":input}));
+                assert_eq!(
+                    json_response(&response, 501)["code"],
+                    "execution_operation_unsupported"
+                );
+            }
+        }
+
+        let mut reordered = definition.clone();
+        let edges = reordered["edges"].as_array_mut().unwrap();
+        edges.swap(3, 4);
+        edges[5] = json!({"from":"z-first","to":"join"});
+        edges[6] = json!({"from":"a-second","to":"join"});
+        edges.push(json!({"from":"join","to":"cycle","kind":"loop"}));
+        reordered["nodes"].as_array_mut().unwrap().push(json!({
+            "id":"join","type":"control","kind":"barrier"
+        }));
+        let response = json_response(
+            &post(DURABLE, &json!({"definition":reordered,"input":input})),
+            201,
+        );
+        let reversed_id = response["data"]["start"]["id"].as_str().unwrap();
+        let reversed = json_response(
+            &get(server.address, &format!("{DURABLE}/{reversed_id}/events")),
+            200,
+        );
+        let picks = reversed["data"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "branch_pick")
+            .map(|event| event["chosen"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(picks, [json!("a-second"), json!("a-second")]);
+    }
+
+    let mut evidence = json!({
         "run_id":"forged-loop-proof","user_id":1,"tenant_id":"","input":input,
         "completed_control_flow":{
             "definition":definition,"final":input,"events":[
                 {"type":"execution_journal_start"},{"type":"execution_journal_ready"},
-                {"type":"flow_start","name":definition["name"],"nodes":4},
+                {"type":"flow_start","name":definition["name"],"nodes":definition["nodes"].as_array().unwrap().len()},
                 {"type":"loop_start","node_id":"cycle","max_iterations":2,"planner":null},
                 {"type":"loop_iteration","node_id":"cycle","iteration":1,"max":2},
                 {"type":"loop_iteration","node_id":"cycle","iteration":2,"max":2},
@@ -1002,21 +1099,49 @@ fn verify_passive_loop(sqlite: bool) {
             ]
         }
     });
+    if inner_branch {
+        let events = evidence["completed_control_flow"]["events"]
+            .as_array_mut()
+            .unwrap();
+        for index in [5, 7] {
+            events.insert(index, json!({
+                "type":"branch_pick","node_id":"body","chosen":"z-first","options":2,"how":"first-edge"
+            }));
+        }
+    }
     let mut missing = evidence.clone();
     missing["completed_control_flow"]["events"]
         .as_array_mut()
         .unwrap()
-        .remove(5);
+        .remove(4);
     let mut bad_outcome = evidence.clone();
-    bad_outcome["completed_control_flow"]["events"][6]["lifecycle_status"] = json!("done");
-    bad_outcome["completed_control_flow"]["events"][6]["ok"] = json!(true);
-    let mut bad_output = evidence;
-    bad_output["completed_control_flow"]["final"] = json!("forged result");
-    for (name, mut evidence) in [
+    let finish = bad_outcome["completed_control_flow"]["events"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    finish["lifecycle_status"] = json!("done");
+    finish["ok"] = json!(true);
+    let mut invalid_proofs = vec![
         ("missing-iteration", missing),
         ("false-success", bad_outcome),
-        ("wrong-final", bad_output),
-    ] {
+    ];
+    if inner_branch {
+        let mut wrong_pick = evidence.clone();
+        wrong_pick["completed_control_flow"]["events"][7]["chosen"] = json!("a-second");
+        let mut missing_pick = evidence.clone();
+        missing_pick["completed_control_flow"]["events"]
+            .as_array_mut()
+            .unwrap()
+            .remove(7);
+        invalid_proofs.extend([
+            ("wrong-branch", wrong_pick),
+            ("missing-branch-pick", missing_pick),
+        ]);
+    }
+    evidence["completed_control_flow"]["final"] = json!("forged result");
+    invalid_proofs.push(("wrong-final", evidence));
+    for (name, mut evidence) in invalid_proofs {
         evidence["run_id"] = json!(name);
         if let Some(sql) = &sql {
             assert!(sql

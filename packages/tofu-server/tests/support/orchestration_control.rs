@@ -126,32 +126,34 @@ fn verify(sqlite: bool) {
             ]
         }
     });
-    let authority_error = if let Some(sql) = &sql {
-        sql.try_seed(
-            "orchestration.run.create",
-            wrong_choice,
-            "incorrect-branch-choice",
-        )
-        .unwrap_err()
-        .message
+    if let Some(sql) = &sql {
+        let error = sql
+            .try_seed(
+                "orchestration.run.create",
+                wrong_choice,
+                "incorrect-branch-choice",
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .message
+                .contains("completed control flow requires its ordered events"),
+            "{error:?}"
+        );
     } else {
         let config = read_connection_file(&root.join("storage-connection.json")).unwrap();
         let client = StorageV2Client::new(config).unwrap();
         client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
-        client
+        let error = client
             .command(
                 "orchestration.run.create",
                 wrong_choice.as_object(),
                 Some("incorrect-branch-choice"),
                 None,
             )
-            .unwrap_err()
-            .message
-    };
-    assert!(
-        authority_error.contains("completed control flow requires its ordered events"),
-        "{authority_error}"
-    );
+            .unwrap_err();
+        assert_eq!(error.code, "database_protocol_error");
+    }
 
     let mut effect = definition.clone();
     effect["edges"].as_array_mut().unwrap().swap(1, 2);

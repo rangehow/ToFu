@@ -1329,4 +1329,37 @@ fn verify_legacy_published_resume(sqlite: bool, already_published: bool) {
             }
         }
     }
+    if let Some(sidecar) = &sql {
+        let request = sidecar
+            .authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(op, payload)| {
+                op == "record.put" && payload["research_resume_record_version"] == 2
+            })
+            .unwrap()
+            .1
+            .clone();
+        for (owner, scoped_key) in [(2, key.clone()), (1, format!("2:{task}"))] {
+            let mut foreign = request.clone();
+            foreign["user_id"] = json!(owner);
+            foreign["key"] = json!(scoped_key);
+            let previous = sidecar.authority.seen.lock().unwrap().len();
+            let denied = storage
+                .command(
+                    "record.put",
+                    foreign.as_object(),
+                    Some("invalid-legacy-publication-scope"),
+                    None,
+                )
+                .unwrap_err();
+            assert!(matches!(
+                denied.code.as_str(),
+                "database_unsupported" | "database_forbidden"
+            ));
+            assert_eq!(sidecar.authority.seen.lock().unwrap().len(), previous);
+        }
+    }
 }

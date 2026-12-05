@@ -58,6 +58,9 @@ pub(super) async fn check_paid_model(
     let Some(instruction) = tofu_contracts::timer_management::model_check_instruction(timer) else {
         return Ok(None);
     };
+    if let Some(result) = recover_paid_model(routes, principal, owner, timer_id, timer).await? {
+        return Ok(Some(result));
+    }
     if principal.via_open_mode
         || principal.account_user_id.is_empty()
         || !crate::routes::billing::billing_enabled(&routes.data_dir())
@@ -136,6 +139,71 @@ pub(super) async fn check_paid_model(
         .await
         .map_err(|_| unavailable())?
         .map(Some)
+}
+
+/// Recover an admitted billable evaluation without selecting a new route.
+pub(super) async fn recover_paid_model(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: u64,
+    timer_id: &str,
+    timer: &Value,
+) -> Result<Option<Value>, TaskExecutionFailure> {
+    use tofu_contracts::timer_management::{evaluation_job_id, model_check_instruction};
+    if principal.via_open_mode
+        || principal.account_user_id.is_empty()
+        || model_check_instruction(timer).is_none()
+    {
+        return Ok(None);
+    }
+    let Some(poll_count) = timer["poll_count"].as_i64() else {
+        return Ok(None);
+    };
+    let worker = routes
+        .query(
+            "worker_job.get",
+            Map::from_iter([
+                ("user_id".into(), json!(owner)),
+                (
+                    "task_id".into(),
+                    json!(evaluation_job_id(owner, timer_id, poll_count)),
+                ),
+            ]),
+        )
+        .await
+        .map_err(|_| unavailable())?;
+    if worker["replayCursor"].as_u64().unwrap_or(0) == 0
+        || !worker["payload"]["payer"]["price"].is_object()
+    {
+        return Ok(None);
+    }
+    let nonce = random_hex(16).map_err(|_| unavailable())?;
+    let mut payload = timer_identity(owner, timer_id);
+    payload.insert(
+        "paid_recover".into(),
+        json!({"wallet":principal.account_user_id,"poll_count":poll_count}),
+    );
+    let result = routes
+        .command(
+            "timer.update",
+            payload,
+            Some(format!("timer.recover:{nonce}")),
+        )
+        .await
+        .map_err(|_| pending())?;
+    if result["outcome"] == "no_observation" {
+        return Err(pending());
+    }
+    Ok(Some(result))
+}
+
+fn pending() -> TaskExecutionFailure {
+    TaskExecutionFailure::new(
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        "timer_usage_pending",
+        "Timer usage pending",
+        "The exact provider result or its usage is not yet confirmed.",
+    )
 }
 
 fn unavailable() -> TaskExecutionFailure {

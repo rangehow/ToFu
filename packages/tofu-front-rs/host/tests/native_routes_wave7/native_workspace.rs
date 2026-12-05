@@ -1,6 +1,29 @@
 //! Tests the real native process, paired poll, raw HTTP stream, storage CAS,
 //! and rollback against isolated directories.
 use super::*;
+#[cfg(target_os = "linux")]
+use tofu_resource_fabric::{
+    network::relay_socket,
+    workspace_file::{WorkspaceFileRequest, HARD_READ_MAX_BYTES},
+};
+
+fn personal_principal(owner: i64, id: &str, scopes: &[&str]) -> AuthContext {
+    let mut principal = make_principal(owner, id, scopes, false);
+    principal.tenant_id = None;
+    principal
+}
+
+#[cfg(target_os = "linux")]
+async fn read_fixture_workspace(data: &std::path::Path, owner: u64) -> std::io::Result<tofu_resource_fabric::workspace_file::FilePrefix> {
+    let data = data.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let socket = relay_socket::connect(&data, Duration::from_secs(20))?;
+        relay_socket::request_workspace_file(socket, owner, &WorkspaceFileRequest {
+            uri: "tofu://workspace/fixture-project/files/payload.bin".into(),
+            max_bytes: HARD_READ_MAX_BYTES,
+        })
+    }).await.unwrap()
+}
 use std::{
     process::{Child, Command, Stdio},
     time::Duration,
@@ -82,15 +105,15 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
             tokens: HashMap::from([
                 (
                     "fixture-admin-token".into(),
-                    make_principal(1, "fixture-admin", &["admin"], false),
+                    personal_principal(1, "fixture-admin", &["admin"]),
                 ),
                 (
                     "fixture-bridge-token".into(),
-                    make_principal(1, "fixture-bridge", &["agents:bridge"], false),
+                    personal_principal(1, "fixture-bridge", &["agents:bridge"]),
                 ),
                 (
                     "other-bridge-token".into(),
-                    make_principal(1, "other-bridge", &["agents:bridge"], false),
+                    personal_principal(1, "other-bridge", &["agents:bridge"]),
                 ),
             ]),
         }),
@@ -98,6 +121,10 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         false,
     ));
     let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data);
+    #[cfg(target_os = "linux")]
+    let _relay = tofu_front_host::resource_egress::Listener::bind(
+        &data, 1, Arc::clone(&routes), |pid| pid == std::process::id(),
+    ).unwrap();
     let host = FrontHost::new(Config {
         listen: address,
         upstream: "http://127.0.0.1:1".parse().unwrap(),
@@ -232,6 +259,14 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     assert_eq!(status, 201, "{draft}");
     let first = draft["data"]["id"].as_str().unwrap();
     assert!(!target.join("payload.bin").exists());
+    #[cfg(target_os = "linux")]
+    let original = {
+        let prefix = read_fixture_workspace(&data, 1).await.unwrap();
+        assert_eq!(prefix.total_bytes, payload.len() as u64);
+        assert_eq!(prefix.bytes, payload[..HARD_READ_MAX_BYTES]);
+        assert!(read_fixture_workspace(&data, 2).await.is_err());
+        prefix
+    };
     let confirm = format!("{collection}/{first}/confirm");
     let (status, _, receipt) = tokio::time::timeout(
         Duration::from_secs(25),
@@ -257,6 +292,17 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     );
     assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), payload);
     assert_eq!(std::fs::read(source.join("payload.bin")).unwrap(), payload);
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::remove_file(source.join("payload.bin")).unwrap();
+        assert_eq!(
+            read_fixture_workspace(&data, 1).await.unwrap_or_else(|error| {
+                panic!("{error}\n{}", std::fs::read_to_string(&log_path).unwrap())
+            }),
+            original,
+        );
+        std::fs::write(source.join("payload.bin"), &payload).unwrap();
+    }
 
     let (status, _, draft) = send_raw(
         address,

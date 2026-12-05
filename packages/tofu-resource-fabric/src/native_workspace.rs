@@ -1,12 +1,14 @@
 //! Control frames for the native workspace data plane. Only the content
 //! version travels in the command result. File bytes use the paired link.
-use crate::{migration::TreeVersion, ResourceId};
+use crate::{migration::TreeVersion, workspace_file::FileRead, ResourceId};
 use serde::{Deserialize, Serialize};
 
 pub const FEATURE: &str = "workspace_transfer";
 pub const VERSION: &str = "resource_workspace_version";
 pub const EXPORT: &str = "resource_workspace_export";
 pub const IMPORT: &str = "resource_workspace_import";
+pub const READ_FEATURE: &str = "workspace_read";
+pub const READ: &str = "resource_workspace_read";
 pub const STREAM_PREFIX: &str = "/api/desktop/workspace-stream/";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,8 +20,16 @@ pub struct NativeWorkspaceCommand {
     pub expected: Option<TreeVersion>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NativeWorkspaceRead {
+    pub root_id: ResourceId,
+    pub root_path: String,
+    pub file: FileRead,
+}
+
 pub fn is_command(name: &str) -> bool {
-    matches!(name, VERSION | EXPORT | IMPORT)
+    matches!(name, VERSION | EXPORT | IMPORT | READ)
 }
 
 pub fn valid_transfer_id(id: &str) -> bool {

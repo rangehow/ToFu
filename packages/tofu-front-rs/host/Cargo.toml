@@ -45,7 +45,7 @@ tofu-knowledge-studio = { path = "../../tofu-knowledge-studio" }
 tempfile = "3"
 rustix = { version = "1", features = ["fs", "process"] }
 tofu-tasks-handlers = { path = "../../tofu-tasks-handlers" }
-tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal"] }
+tokio = { version = "1.51", features = ["rt-multi-thread", "net", "macros", "time", "sync", "io-util", "fs", "signal", "process"] }
 hyper = { version = "1.12", features = ["server", "http1", "client"] }
 hyper-util = { version = "0.1.21", features = ["tokio", "server-auto", "client-legacy", "http1"] }
 http-body-util = "0.1.5"

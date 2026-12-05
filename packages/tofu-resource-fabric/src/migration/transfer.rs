@@ -1,7 +1,8 @@
 //! Remote workspace transfers over the exact owner-registered SSH connection.
 //! Only the installed tofu-fabric helper and approved root are invoked remotely.
 use super::{
-    copy_verified, export_tree, import_tree, transport_tree_version, tree_version, TreeVersion,
+    copy_verified, export_tree, import_tree, read_file_prefix, transport_tree_version, tree_version,
+    TreeVersion,
 };
 use crate::{
     access::SshAccess,
@@ -9,6 +10,7 @@ use crate::{
         ssh::{fixed_command, pin_host, PinnedHost},
         TransportError,
     },
+    workspace_file::{validate_limit, FileRead},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
@@ -25,6 +27,7 @@ enum Operation {
     Version,
     Send,
     Receive,
+    Read,
 }
 
 impl Operation {
@@ -33,6 +36,7 @@ impl Operation {
             Self::Version => "version",
             Self::Send => "send",
             Self::Receive => "receive",
+            Self::Read => "read",
         }
     }
 }
@@ -47,6 +51,27 @@ pub fn endpoint_version(root: &Path, access: Option<&SshAccess>) -> io::Result<T
         .output()?;
     check_status(reply.status)?;
     parse_version(&reply.stdout)
+}
+
+/// Holds the exact registered host key for the life of a file read process.
+pub struct SshWorkspaceFileReader(PinnedHost);
+
+impl SshWorkspaceFileReader {
+    pub fn prepare(access: &SshAccess) -> io::Result<Self> {
+        pin(access).map(Self)
+    }
+
+    pub fn command(&self, root: &Path, request: &FileRead) -> io::Result<Command> {
+        validate_limit(request.max_bytes)?;
+        let operand = serde_json::to_vec(request).map_err(io::Error::other)?;
+        let mut command = remote_with_operand(&self.0, Operation::Read, root, Some(operand))?;
+        command.stdin(Stdio::null()).stdout(Stdio::piped());
+        Ok(command)
+    }
+
+    pub fn check_status(&self, status: ExitStatus) -> io::Result<()> {
+        check_status(status)
+    }
 }
 
 pub fn transfer_verified(
@@ -219,10 +244,19 @@ fn remote(
     root: &Path,
     expected: Option<&TreeVersion>,
 ) -> io::Result<Command> {
+    let operand = expected.map(serde_json::to_vec).transpose().map_err(io::Error::other)?;
+    remote_with_operand(pinned, op, root, operand)
+}
+
+fn remote_with_operand(
+    pinned: &PinnedHost,
+    op: Operation,
+    root: &Path,
+    operand: Option<Vec<u8>>,
+) -> io::Result<Command> {
     let path = root.to_str().ok_or_else(bad_request)?;
     let mut operands = vec![STANDARD.encode(op.as_str()), STANDARD.encode(path)];
-    if let Some(expected) = expected {
-        let data = serde_json::to_vec(expected).map_err(io::Error::other)?;
+    if let Some(data) = operand {
         operands.push(STANDARD.encode(data));
     }
     let args = fixed_command(&pinned.access, HELPER, &operands)
@@ -261,6 +295,11 @@ fn run_helper(arguments: Vec<String>) -> io::Result<()> {
     let mut output = BufWriter::new(io::stdout().lock());
     let version = match (op.as_slice(), remaining) {
         (b"version", []) => transport_tree_version(root)?,
+        (b"read", [request]) => {
+            let request = serde_json::from_slice(&decode(request)?).map_err(|_| bad_request())?;
+            io::copy(&mut read_file_prefix(root, &request)?.into_reader(), &mut output)?;
+            return output.flush();
+        }
         (b"send", [version]) => {
             let expected = parse_version(&decode(version)?)?;
             return export_tree(root, &expected, output);

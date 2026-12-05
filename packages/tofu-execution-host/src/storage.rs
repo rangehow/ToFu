@@ -516,8 +516,8 @@ impl EnginePortsFactory for NativeEnginePortsFactory {
             .flatten();
         tools = tools.with_managed_web_search(search_enabled, search_host);
         if task.context.as_object().is_some_and(ProductionToolPort::permits_resource_execution) {
-            tools.web_config.public_page_egress = self.public_page_data_dir.clone().map(|data_dir| {
-                web::PublicPageEgress { data_dir, owner: task.identity.owner_user_id }
+            tools.web_config.home_resources = self.public_page_data_dir.clone().map(|data_dir| {
+                web::HomeResourceEndpoint { data_dir, owner: task.identity.owner_user_id }
             });
         }
         tools.browser = self.browser_tools(task);

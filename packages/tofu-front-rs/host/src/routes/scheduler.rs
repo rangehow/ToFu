@@ -20,7 +20,6 @@
 //! Dynamic fallthroughs to Python:
 //! - `POST /scheduler/tasks/{id}/trigger` when task is an eligible agent task (starts live turn)
 //! - `POST /timer/{id}/check` when timer is `active` (runs the readiness check)
-//! - Scheduled task reads whose row carries a project creator grant.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -36,9 +35,10 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tofu_contracts::scheduler_owner_control::{
-    has_project_grant, OwnerControl, OWNER_CONTROL, OWNER_DELETE,
+    OwnerControl, OWNER_CONTROL, OWNER_DELETE,
 };
 
+mod creator_view;
 mod manual_trigger;
 
 const TIMER_LIST_PAGE_SIZE: usize = 50;
@@ -502,11 +502,7 @@ async fn handle_list_tasks(
             continue;
         };
         let mut row = wire_task(obj.clone());
-        if has_project_grant(&row) {
-            // Project-attributed rows resolve live `creator_state` via
-            // ProjectDispatchRepository / ProjectCoordinationRepository.
-            return None;
-        }
+        creator_view::add_attribution(routes, owner_id, &mut row).await;
         let schedule = row
             .get("schedule")
             .and_then(Value::as_str)
@@ -551,15 +547,13 @@ async fn handle_get_task(
     let mut payload = Map::new();
     payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     payload.insert("user_id".to_owned(), Value::from(owner_id));
-    let row = match routes.query("scheduler.task.get", payload).await {
+    let mut row = match routes.query("scheduler.task.get", payload).await {
         Ok(Value::Null) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Ok(Value::Object(map)) => wire_task(map),
         Ok(_) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    if has_project_grant(&row) {
-        return None;
-    }
+    creator_view::add_attribution(routes, owner_id, &mut row).await;
     Some(v4_conditional_read_response(
         method,
         headers,

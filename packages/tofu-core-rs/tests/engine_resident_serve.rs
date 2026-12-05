@@ -7892,8 +7892,11 @@ fn exercise_automation_task_start(sqlite: bool) {
         let job = read_worker_job(&client, &job_id);
         (job["status"] == "suspended").then(|| (run.clone(), job))
     });
-    assert_eq!(pending.0["revision"], 1);
-    assert_eq!(pending.0["status"], "queued");
+    // Binding the current worker is one durable revision. The unavailable
+    // step itself has no dispatch intent or attempted effect.
+    assert_eq!(pending.0["revision"], 2);
+    assert_eq!(pending.0["status"], "running");
+    assert_eq!(pending.0["steps"]["check"]["status"], "pending");
     assert_eq!(pending.0["steps"]["check"]["attempts"], 0);
     assert_eq!(pending.1["availableAtMs"].as_u64(), pending.0["deadlineAt"]
         .as_f64().map(|deadline| (deadline * 1000.0).ceil() as u64));

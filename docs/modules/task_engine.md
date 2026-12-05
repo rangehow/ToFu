@@ -1,4 +1,8 @@
 # Task engine
+
+The resident Swarm launch tools verify the storage owner before inspecting the
+Turn's model admission. Existing storage-only Swarm records remain readable
+and manageable through the owned tool context.
 `lib/tasks_pkg/` executes one model/tool attempt. It is an executor, not a conversation repository or browser transport. Explicit application tool delivery uses `lib/tasks_pkg/tool_delivery.py`: one verified successful sole-call round binds an application-owned durable verifier and exact model-supplied reply, closes the existing checkpoint, and reaches the ordinary terminal sink without another model request. It preserves the physical provider finish and usage; the port owns no durable store, acceptance, replay or model loop. Handler exceptions settle the tool round as an error and preserve the exception type and cause. Problem: unconditional schema correction advice misclassified environment failures. Decision: admission owns schema errors; the executor preserves the cause and uses the effect-recovery owner for typed runtime guidance (see contracts/TOOL_EFFECT_RECOVERY.md). Alternative: treating every ValueError as bad arguments also misclassifies authority failures. Verify with tests/tasks_pkg/test_handler_runtime_failure.py.
 
 Live file-change stamps in `commit_round/_derive.py` are best-effort presentation; settlement rebuilds from the authoritative journal. Unexpected registry misses and stamp failures emit WARNING with a short task identifier and bounded state/exception-type metadata, never file entries or exception text. A miss probes state afterward (not an atomic witness); terminal/aborted late callbacks stay DEBUG. Problem: DEBUG-only failures hid missing live cards. Decision: use the existing incident/coalescing pipeline without new per-task log state; warning on every late callback was rejected as routine lifecycle noise. Specs: `tests/tasks_pkg/test_commit_round_derive.py`.
@@ -492,11 +496,14 @@ and `all`. The same reaper and recovery watcher notify waiters after
 publishing their observations. Stop settles the waiting Turn and the
 background command continues under its original ownership. Conversation-
 latched callers can use `check_background_command`. `poll` also reads
-immediate snapshots of the current Swarm in the originating conversation.
-The same storage authority supplies member status, the exact current run ID
-and available terminal results. Swarm waits, earlier run archives through
-`poll`, other handle families and cross-process project-mailbox interruption
-remain migration work.
+snapshots of the current Swarm in the originating conversation. The same
+storage authority supplies member status, the exact current run ID and
+terminal results. Positive waits bind to that run when its pending members
+are registered with the current resident. The existing Worker emits the
+wake after its outcome commits. Other-resident members and members awaiting
+local registration return an immediate snapshot. Earlier run archives
+through `poll`, other handle families and cross-process project-mailbox
+interruption remain migration work.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

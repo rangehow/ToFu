@@ -37,6 +37,14 @@ mod write;
 use self::core::turn_change_capture as capture;
 pub(crate) use self::core::{append_conversation_change, stored_object, turn_status_and_settlement};
 
+pub(crate) fn append_settled_with_change(
+    session: &crate::session::Session<'_>,
+    payload: &crate::payload::Payload,
+) -> crate::error::OpResult<serde_json::Value> {
+    let result = write::turn_append_settled(session, payload)?;
+    capture(session, "turn.append_settled", payload, result)
+}
+
 const HEADER_PAGE_ROWS: i64 = 1000;
 
 pub fn register(registry: &mut Registry) {

@@ -207,8 +207,13 @@ action. A skipped action needs no executor.
 
 The resident resolves the flow.run action against the owned stored orchestration
 definition. The existing deterministic graph planner receives the frozen input
-object as canonical JSON. Its completed run journal and conversation are written
-in one storage transaction. That transaction verifies the automation effect,
+object as canonical JSON. Its completed run journal, conversation, and settled
+result Turn are written in one storage transaction. The Turn contains the
+verified final result and the existing run identity, so the normal conversation
+sync path can display it immediately. It uses the existing Turn indexes and
+creates one settled presentation per run. The integration fixture's 30-byte
+result produces a 48-byte serialized assistant projection before Turn metadata
+and sync indexes. That transaction verifies the automation effect,
 current worker lease, cancellation state and source definition digest. Both IDs
 derive from the frozen effect. A restarted worker can reconcile the same result
 and its digest through an owned read. Deterministic graphs spend no model tokens.

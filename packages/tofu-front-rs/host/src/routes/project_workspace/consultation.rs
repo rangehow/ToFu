@@ -7,7 +7,7 @@ pub(super) mod publication;
 pub(super) mod responsibility;
 pub(super) mod scope_change;
 pub(super) use admission::authorize;
-pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt};
+pub(in crate::routes) use history::{read_assignment_history, read_batch_receipt, read_router_worker_summary};
 
 use super::*;
 use crate::routes::{now_millis, RouteStorageError};
@@ -133,6 +133,12 @@ struct Dispatch<'a> {
     segmented_grants: bool,
     file_grants: bool,
     file_dependencies: bool,
+}
+
+enum ExecutionProjection {
+    Full,
+    Preview(usize),
+    Metadata,
 }
 
 fn object(value: Value) -> Map<String, Value> {
@@ -502,14 +508,14 @@ impl Dispatch<'_> {
     }
 
     async fn execution(&self, row: &Value, include_config: bool) -> Result<Option<(Value, Value)>, Error> {
-        self.read_execution(row, include_config, None).await
+        self.read_execution(row, include_config, ExecutionProjection::Full).await
     }
 
     async fn read_execution(
         &self,
         row: &Value,
         include_config: bool,
-        preview_chars: Option<usize>,
+        projection: ExecutionProjection,
     ) -> Result<Option<(Value, Value)>, Error> {
         let association = &row["execution"];
         if association.is_null() {
@@ -525,8 +531,10 @@ impl Dispatch<'_> {
         let mut turn_query = object(json!({
             "user_id":self.principal.owner,"conversation_id":recipient,"turn_id":association["turnId"],
         }));
-        if let Some(chars) = preview_chars {
+        if !matches!(projection, ExecutionProjection::Full) {
             turn_query.insert("include_projection".into(), false.into());
+        }
+        if let ExecutionProjection::Preview(chars) = projection {
             turn_query.insert("content_preview_chars".into(), chars.into());
         }
         let (attempt, turn) = tokio::try_join!(

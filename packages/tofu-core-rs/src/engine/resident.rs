@@ -1507,7 +1507,14 @@ pub struct SwarmSessionState {
 /// `swarm_abort`, `swarm_agent_stop`, and `background_activity`.
 #[derive(Default)]
 pub struct SwarmSessionRegistry {
-    sessions: Mutex<HashMap<(u64, String), SwarmSessionState>>,
+    active: Mutex<LiveSwarmSessions>,
+}
+
+#[derive(Default)]
+struct LiveSwarmSessions {
+    sessions: HashMap<(u64, String), SwarmSessionState>,
+    // The local worker registrations that can emit settlement wakeups.
+    native_members: HashMap<(u64, String), std::collections::BTreeSet<String>>,
 }
 
 impl SwarmSessionRegistry {
@@ -1516,17 +1523,21 @@ impl SwarmSessionRegistry {
     }
 
     pub fn register(&self, session: SwarmSessionState) {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert((session.owner_user_id, session.swarm_id.clone()), session);
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (session.owner_user_id, session.swarm_id.clone());
+        active.native_members.remove(&key);
+        active.sessions.insert(key, session);
     }
 
     pub(crate) fn register_native_member(&self, mut session: SwarmSessionState, agent_id: &str) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) else {
+            return;
+        };
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
         let key = (session.owner_user_id, session.swarm_id.clone());
-        let Some(current) = sessions.get_mut(&key).filter(|entry| entry.swarm_run_id == session.swarm_run_id) else {
-            sessions.insert(key, session);
+        let Some(current) = active.sessions.get_mut(&key).filter(|entry| entry.swarm_run_id == session.swarm_run_id) else {
+            active.sessions.insert(key.clone(), session);
+            active.native_members.insert(key, [agent_id.to_owned()].into());
             return;
         };
         for alias in session.task_aliases {
@@ -1534,12 +1545,9 @@ impl SwarmSessionRegistry {
                 current.task_aliases.push(alias);
             }
         }
-        let Some(index) = session.agents.iter().position(|agent| agent.agent_id == agent_id) else {
-            return;
-        };
         let mut member = session.agents.remove(index);
         if current.terminated {
-            drop(sessions);
+            drop(active);
             member.cancel.cancel("swarm_abort");
             return;
         }
@@ -1553,7 +1561,8 @@ impl SwarmSessionRegistry {
             member.cancel.clone()
         });
         *previous = member;
-        drop(sessions);
+        active.native_members.entry(key).or_default().insert(agent_id.to_owned());
+        drop(active);
         if let Some(cancel) = accepted_stop {
             cancel.cancel("swarm_agent_stop");
         }
@@ -1562,28 +1571,32 @@ impl SwarmSessionRegistry {
     pub(crate) fn settle_native_member(
         &self, owner_user_id: u64, swarm_id: &str, run: &str, agent_id: &str, status: &str,
     ) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(agent) = sessions.get_mut(&(owner_user_id, swarm_id.to_owned()))
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (owner_user_id, swarm_id.to_owned());
+        if let Some(agent) = active.sessions.get_mut(&key)
             .filter(|session| session.swarm_run_id == run)
             .and_then(|session| session.agents.iter_mut().find(|agent| agent.agent_id == agent_id))
         {
             agent.status = status.to_owned();
+            if let Some(members) = active.native_members.get_mut(&key) {
+                members.remove(agent_id);
+            }
         }
     }
 
     pub fn unregister(&self, owner_user_id: u64, swarm_id: &str) -> bool {
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(owner_user_id, swarm_id.to_owned()))
-            .is_some()
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (owner_user_id, swarm_id.to_owned());
+        active.native_members.remove(&key);
+        active.sessions.remove(&key).is_some()
     }
 
     pub(crate) fn unregister_run(&self, owner_user_id: u64, swarm_id: &str, run: &str) -> bool {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|error| error.into_inner());
+        let mut active = self.active.lock().unwrap_or_else(|error| error.into_inner());
         let key = (owner_user_id, swarm_id.to_owned());
-        if sessions.get(&key).is_some_and(|session| session.swarm_run_id == run) {
-            sessions.remove(&key);
+        if active.sessions.get(&key).is_some_and(|session| session.swarm_run_id == run) {
+            active.native_members.remove(&key);
+            active.sessions.remove(&key);
             return true;
         }
         false
@@ -1630,16 +1643,30 @@ impl SwarmSessionRegistry {
         })
     }
 
+    #[cfg(target_os = "linux")]
+    pub(super) fn observes_native_members(
+        &self, owner: u64, key: &str, run: &str, agents: &[&str],
+    ) -> bool {
+        let active = self.active.lock().unwrap_or_else(|error| error.into_inner());
+        let key = (owner, key.to_owned());
+        active.sessions.get(&key).is_some_and(|session| {
+            session.swarm_run_id == run && session.active && !session.terminated
+                && active.native_members.get(&key).is_some_and(|members| {
+                    agents.iter().all(|id| members.contains(*id))
+                })
+        })
+    }
+
     pub fn status_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
-        let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let session = Self::find_owned_mut(&mut map, owner_user_id, key)?;
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let session = Self::find_owned_mut(&mut active.sessions, owner_user_id, key)?;
         Some(Self::project_status(session))
     }
 
     pub fn abort_owned(&self, owner_user_id: u64, key: &str) -> Option<Value> {
         let tokens: Vec<CancelToken> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let session = Self::find_owned_mut(&mut map, owner_user_id, key)?;
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let session = Self::find_owned_mut(&mut active.sessions, owner_user_id, key)?;
             session.active = false;
             session.terminated = true;
             let mut list = vec![session.cancel.clone()];
@@ -1664,8 +1691,8 @@ impl SwarmSessionRegistry {
         agent_id: &str,
     ) -> Option<Value> {
         let action: Result<CancelToken, String> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            let mut owned = map.values_mut().filter(|session| {
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            let mut owned = active.sessions.values_mut().filter(|session| {
                 session.owner_user_id == owner_user_id
                     && session.swarm_run_id == swarm_run_id
                     && session.active
@@ -1697,8 +1724,8 @@ impl SwarmSessionRegistry {
     }
 
     pub fn list_active_owned(&self, owner_user_id: u64) -> Vec<Value> {
-        let map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        let mut rows: Vec<Value> = map
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut rows: Vec<Value> = active.sessions
             .values()
             .filter(|s| s.owner_user_id == owner_user_id && s.active && !s.terminated)
             .map(|session| {
@@ -1714,9 +1741,9 @@ impl SwarmSessionRegistry {
 
     pub fn cancel_all(&self, reason: &str) {
         let tokens: Vec<CancelToken> = {
-            let mut map = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
             let mut out = Vec::new();
-            for session in map.values_mut() {
+            for session in active.sessions.values_mut() {
                 session.active = false;
                 session.terminated = true;
                 out.push(session.cancel.clone());

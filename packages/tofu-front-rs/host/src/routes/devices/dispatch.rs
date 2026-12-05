@@ -183,15 +183,23 @@ impl DesktopCommands {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn workspace_read_available(
+    pub(super) fn workspace_operation_available(
         &self,
         link: &super::super::desktop_workspace::Link,
+        command: &str,
     ) -> bool {
         let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
-        let feature = tofu_resource_fabric::native_workspace::READ_FEATURE;
-        self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
-            .as_u64()
-            .is_some_and(|version| version >= 1)
+        self.workspace_feature_available(&binding, command)
+    }
+
+    #[cfg(unix)]
+    fn workspace_feature_available(&self, binding: &CommandBinding, command: &str) -> bool {
+        tofu_resource_fabric::native_workspace::feature_for_command(command)
+            .is_some_and(|feature| {
+                self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
+                    .as_u64()
+                    .is_some_and(|version| version >= 1)
+            })
     }
 
     #[cfg(unix)]
@@ -203,13 +211,7 @@ impl DesktopCommands {
         params: Value,
     ) -> Option<Value> {
         let binding = CommandBinding::new(link.owner, &link.tenant, &link.node, &link.credential);
-        use tofu_resource_fabric::native_workspace::{FEATURE, READ, READ_FEATURE};
-
-        let feature = if command == READ { READ_FEATURE } else { FEATURE };
-        if !self.engine.agent_snapshot(&binding.agent_key)["protocol_features"][feature]
-            .as_u64()
-            .is_some_and(|version| version >= 1)
-        {
+        if !self.workspace_feature_available(&binding, command) {
             return None;
         }
         let ttl = Duration::from_secs_f64(tofu_desktop::config::command_ttl_s());

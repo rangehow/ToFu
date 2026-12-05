@@ -10,21 +10,22 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{json, Value};
+use tofu_resource_fabric::{
+    workspace::{encode_path, WORKSPACE_URI_PREFIX},
+    workspace_directory::{
+        ignored_directory, DirectoryListing, DirectoryOptions, DEFAULT_DIRECTORY_ENTRIES,
+        MAX_DIRECTORY_ENTRIES,
+    },
+};
 
 use super::fs_ops::{looks_binary, resolve_confined_path, workspace_relative_display};
 
-const DEFAULT_IGNORED_DIRS: [&str; 5] = [".git", "target", "node_modules", ".venv", "__pycache__"];
-const DEFAULT_MAX_ENTRIES: usize = 500;
 const DEFAULT_MAX_GREP_RESULTS: usize = 200;
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
-fn is_ignored_dir_name(name: &str) -> bool {
-    DEFAULT_IGNORED_DIRS.contains(&name)
-}
-
 fn should_skip_dir(name: &str, include_ignored: bool, pattern_hint: Option<&str>) -> bool {
-    if include_ignored || !is_ignored_dir_name(name) {
+    if include_ignored || !ignored_directory(name) {
         return false;
     }
     if let Some(pat) = pattern_hint {
@@ -105,8 +106,36 @@ fn collect_walk_paths(
     Ok(truncated)
 }
 
+pub(super) fn list_files_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Project path, or a directory address returned by resource_query or list_files."
+            },
+            "recursive": {"type": "boolean"},
+            "include_ignored": {"type": "boolean"},
+            "max_entries": {
+                "type": "integer", "minimum": 1, "maximum": MAX_DIRECTORY_ENTRIES,
+                "default": DEFAULT_DIRECTORY_ENTRIES
+            }
+        }
+    })
+}
+
 /// Execute `list_dir` / `list_files`.
 pub fn tool_list_dir(workspace: &Path, args: &Value) -> (String, bool) {
+    tool_list_dir_with(workspace, args, |_, _| {
+        Err("This conversation cannot read registered workspaces.".into())
+    })
+}
+
+pub(super) fn tool_list_dir_with(
+    workspace: &Path,
+    args: &Value,
+    list_workspace: impl FnOnce(&str, DirectoryOptions) -> Result<DirectoryListing, String>,
+) -> (String, bool) {
     let raw_path = args
         .get("path")
         .or_else(|| args.get("directory"))
@@ -127,8 +156,16 @@ pub fn tool_list_dir(workspace: &Path, args: &Value) -> (String, bool) {
         .or_else(|| args.get("maxEntries"))
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_ENTRIES)
-        .clamp(1, 5000);
+        .unwrap_or(DEFAULT_DIRECTORY_ENTRIES)
+        .clamp(1, MAX_DIRECTORY_ENTRIES);
+
+    if raw_path.starts_with(WORKSPACE_URI_PREFIX) {
+        let options = DirectoryOptions { recursive, include_ignored, max_entries };
+        return match list_workspace(raw_path, options) {
+            Ok(listing) => (format_workspace_directory(raw_path, listing), false),
+            Err(error) => (format!("Error listing {raw_path}: {error}"), true),
+        };
+    }
 
     let canonical_root = match fs::canonicalize(workspace) {
         Ok(r) => r,
@@ -172,6 +209,26 @@ pub fn tool_list_dir(workspace: &Path, args: &Value) -> (String, bool) {
         return ("(empty directory)".into(), false);
     }
     (lines.join("\n"), false)
+}
+
+fn format_workspace_directory(uri: &str, listing: DirectoryListing) -> String {
+    let parent = uri.trim_end_matches('/');
+    let mut lines = Vec::with_capacity(listing.entries.len() + 1);
+    for entry in listing.entries {
+        let path = format!("{parent}/{}", encode_path(&entry.path));
+        lines.push(match entry.size {
+            Some(size) => format!("{path}\t({size} bytes)"),
+            None => format!("{path}/"),
+        });
+    }
+    if listing.truncated {
+        lines.push("[truncated directory listing. List a subdirectory or use recursive=false.]".into());
+    }
+    if lines.is_empty() {
+        "(empty directory)".into()
+    } else {
+        lines.join("\n")
+    }
 }
 
 // ── Pure-Rust glob matcher ───────────────────────────────────────────────────
@@ -319,7 +376,7 @@ pub fn tool_glob(workspace: &Path, args: &Value) -> (String, bool) {
         .or_else(|| args.get("maxResults"))
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(DEFAULT_MAX_ENTRIES)
+        .unwrap_or(DEFAULT_DIRECTORY_ENTRIES)
         .clamp(1, 5000);
 
     let canonical_root = match fs::canonicalize(workspace) {

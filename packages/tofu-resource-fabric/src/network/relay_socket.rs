@@ -1,7 +1,7 @@
 //! Framing for the private Home resource connection.
 
 use super::public_page::{PublicPage, PublicPageReply, MAX_REPLY_BYTES};
-use crate::workspace_file::{FilePrefix, WorkspaceFileRequest};
+use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::os::linux::net::SocketAddrExt;
@@ -45,16 +45,25 @@ pub fn request(
 }
 
 pub fn request_workspace_file(
-    mut stream: UnixStream,
+    stream: UnixStream,
     owner: u64,
     request: &WorkspaceFileRequest,
 ) -> io::Result<FilePrefix> {
+    request_workspace_read(stream, owner, &WorkspaceReadRequest::File(request.clone()))
+}
+
+pub fn request_workspace_read(
+    mut stream: UnixStream,
+    owner: u64,
+    request: &WorkspaceReadRequest,
+) -> io::Result<FilePrefix> {
+    request.validate()?;
     let payload = serde_json::to_vec(request).map_err(io::Error::other)?;
     send(&mut stream, owner, &payload)?;
     let mut status = [0];
     stream.read_exact(&mut status)?;
     match status[0] {
-        0 => FilePrefix::read(stream, request.max_bytes),
+        0 => FilePrefix::read(stream, request.response_limit()),
         1 => {
             let mut message = String::new();
             stream.take(u16::MAX.into()).read_to_string(&mut message)?;

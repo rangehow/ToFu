@@ -425,6 +425,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
             "required": ["path"]
         }),
     );
+    map.insert("list_files".into(), super::search::list_files_schema());
     map.insert(
         "write_file".into(),
         json!({

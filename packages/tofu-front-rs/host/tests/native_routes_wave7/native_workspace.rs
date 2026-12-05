@@ -90,7 +90,7 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
         records.insert(("resource_fabric_config".into(), "1".into()), (json!({
             "home_roots":[{"resource_id":"home-workspace", "name":"Home", "path":source,"filesystem_id":"home-volume"}],
             "grants":[
-                {"id":"home-access","node_id":"home","resource_id":"home-workspace","capabilities":["workspace.read","workspace.write"]}
+                {"id":"home-access","node_id":"home","resource_id":"home-workspace","capabilities":["workspace.read","workspace.search","workspace.write"]}
             ],
             "workspaces":[{"id":"fixture-project","name":"Fixture","bindings":[
                 {"alias":"files","node_id":"home","resource_id":"home-workspace","mode":"read_write","primary":true}
@@ -261,6 +261,10 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     assert!(!target.join("payload.bin").exists());
     #[cfg(target_os = "linux")]
     let original = {
+        assert_eq!(
+            list_workspace_paths(&data, 1, "tofu://workspace/fixture-project/files/").await.unwrap(),
+            ["payload.bin"],
+        );
         let prefix = read_fixture_workspace(&data, 1).await.unwrap();
         assert_eq!(prefix.total_bytes, payload.len() as u64);
         assert_eq!(prefix.bytes, payload[..HARD_READ_MAX_BYTES]);
@@ -295,6 +299,10 @@ async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
     #[cfg(target_os = "linux")]
     {
         std::fs::remove_file(source.join("payload.bin")).unwrap();
+        assert_eq!(
+            list_workspace_paths(&data, 1, "tofu://workspace/fixture-project/files/").await.unwrap(),
+            ["payload.bin"],
+        );
         assert_eq!(
             read_fixture_workspace(&data, 1).await.unwrap_or_else(|error| {
                 panic!("{error}\n{}", std::fs::read_to_string(&log_path).unwrap())

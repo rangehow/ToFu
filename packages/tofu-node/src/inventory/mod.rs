@@ -24,6 +24,7 @@ pub fn protocol_features() -> Value {
     #[cfg(unix)]
     {
         features[tofu_resource_fabric::native_workspace::READ_FEATURE] = json!(1);
+        features[tofu_resource_fabric::native_workspace::LIST_FEATURE] = json!(1);
     }
     features
 }

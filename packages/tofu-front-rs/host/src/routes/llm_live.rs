@@ -506,7 +506,7 @@ fn sse_task_error(message: &str) -> Bytes {
     Bytes::from(format!("data: {}\n\n", json!({"error": {"message": message}})))
 }
 
-fn provider_stream_failure(
+pub(super) fn provider_stream_failure(
     result: Result<Result<u16, OutboundError>, tokio::task::JoinError>,
     completed: bool,
 ) -> Option<String> {

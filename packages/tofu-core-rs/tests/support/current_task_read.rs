@@ -1063,11 +1063,20 @@ fn open_chat_completion_stream(
     app: &ComposedHttp,
     request: Value,
 ) -> (String, BufReader<TcpStream>) {
+    let (task_id, reader) = open_completion_stream(app, "/api/v4/chat/completions", request);
+    (task_id.expect("stream exposes its durable task ID"), reader)
+}
+
+fn open_completion_stream(
+    app: &ComposedHttp,
+    path: &str,
+    request: Value,
+) -> (Option<String>, BufReader<TcpStream>) {
     let request = request.to_string();
     let mut socket = TcpStream::connect(app.address).unwrap();
     socket.set_read_timeout(Some(WATCHDOG)).unwrap();
     write!(socket,
-        "POST /api/v4/chat/completions HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}",
+        "POST {path} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{request}",
         app.address, request.len(),
     ).unwrap();
     let mut reader = BufReader::new(socket);
@@ -1087,7 +1096,7 @@ fn open_chat_completion_stream(
             }
         }
     }
-    (task_id.expect("stream exposes its durable task ID"), reader)
+    (task_id, reader)
 }
 
 #[test]
@@ -2079,6 +2088,183 @@ fn public_compat_blocking_requires_provider_terminal_evidence() {
 
     assert_eq!(calls.load(Ordering::SeqCst), 16);
     assert!(invalid_responses.is_empty(), "Incorrect compatibility responses: {invalid_responses:?}");
+    drop(app);
+    drop(client);
+    backend.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn public_compat_sse_requires_provider_terminal_evidence() {
+    const PRIVATE: &str = "private provider diagnostic";
+    const PARTIAL: &str = "relay before disconnect";
+    const OPENAI_PARTIAL: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"relay before disconnect\"},\"finish_reason\":null}]}\n\n",
+    );
+    const OPENAI_TOOLS: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_preserved\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{}\"}}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+    const ANTHROPIC_PARTIAL: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"actual-anthropic\"}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"relay before disconnect\"}}\n\n",
+    );
+    const ANTHROPIC_TOOLS: &str = concat!(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"actual-anthropic\"}}\n\n",
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_preserved\",\"name\":\"lookup\",\"input\":{}}}\n\n",
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n",
+        "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let root = unique_test_dir("compat-sse-terminal");
+    let storage = root.join("storage.json");
+    let backend = IsolatedTofuDb::open_or_init(root.join("db"));
+    backend.write_storage_config(&storage);
+    let client = backend.client();
+    let credential = json!({
+        "owner_user_id": OWNER_ID, "tenant_id": "", "credential_id": "compat-sse-terminal",
+        "name": "Compatibility streaming terminal evidence", "prefix": "tofu_live_", "scopes": ["chat"],
+        "secret_hash": format!("{:x}", sha2::Sha256::digest(TOKEN)),
+        "rate_limit_rpm": 0, "rate_limit_tpd": 0, "created_at": now_unix_ms() as f64 / 1000.0,
+    });
+    client.command(
+        "credential.create", credential.as_object(), Some("compat-sse-owner"), None,
+    ).unwrap();
+
+    let disconnects = Arc::new(AtomicU64::new(0));
+    let provider_disconnects = Arc::clone(&disconnects);
+    let calls = Arc::new(AtomicU64::new(0));
+    let provider_calls = Arc::clone(&calls);
+    let provider = MockHttpServer::start(move |mut socket| {
+        let request = read_http_post_json(&mut socket);
+        assert_eq!(request["stream"], true);
+        provider_calls.fetch_add(1, Ordering::SeqCst);
+        let (dialect, mode) = request["messages"][0]["content"].as_str().unwrap().split_once(' ').unwrap();
+        let (partial, terminal) = if dialect == "anthropic" {
+            (ANTHROPIC_PARTIAL, ANTHROPIC_TOOLS)
+        } else {
+            (OPENAI_PARTIAL, OPENAI_TOOLS)
+        };
+        let failed_body = json!({"error": {"message": PRIVATE}}).to_string();
+        let failed_event = if dialect == "anthropic" {
+            format!("event: error\ndata: {{\"type\":\"error\",\"error\":{{\"message\":\"{PRIVATE}\"}}}}\n\n")
+        } else {
+            format!("data: {failed_body}\n\n")
+        };
+        let (status, body, extra) = match mode {
+            "reject" => ("503 Service Unavailable", failed_body.as_str(), 0),
+            "cut" => ("200 OK", partial, 0),
+            "broken-transport" => ("200 OK", terminal, 512),
+            "error-event" => ("200 OK", failed_event.as_str(), 0),
+            "tool" => ("200 OK", terminal, 0),
+            "disconnect" => ("200 OK", partial, 512),
+            other => panic!("Unexpected compatibility streaming request {other:?}"),
+        };
+        write!(
+            socket,
+            "HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len() + extra
+        )
+        .unwrap();
+        if mode == "disconnect" {
+            socket.set_read_timeout(Some(WATCHDOG)).unwrap();
+            let mut unexpected = [0];
+            let result = socket.read(&mut unexpected);
+            if matches!(result, Ok(0))
+                || result.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
+            {
+                provider_disconnects.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    });
+    seed_orchestration_role_model_route(&client, &root.join("data/config"), &provider.base_url());
+    let app = ComposedHttp::start(&root, &storage);
+    let owner = json!({"owner_user_id": OWNER_ID, "tenant_id": ""});
+    let mut incorrect = Vec::new();
+    let assert_response = |wrong: &mut Vec<String>, check: bool, label: String, body: &str| {
+        if !check {
+            wrong.push(format!("{label}: {body}"));
+        }
+    };
+    for (dialect, path) in [("openai", "/v1/chat/completions"), ("anthropic", "/v1/messages")] {
+        if dialect == "anthropic" {
+            let current = client.query("model_routing.get", owner.as_object(), None, None).unwrap();
+            let expected = current["revision"].as_u64().unwrap();
+            let mut catalog = current["document"].clone();
+            catalog["revision"] = json!(expected + 1);
+            catalog["connections"][0]["protocol"] = json!("anthropic");
+            let change = json!({
+                "owner_user_id": OWNER_ID, "tenant_id": "", "expected_revision": expected,
+                "document": catalog, "updated_at": 12.0,
+            });
+            client.command(
+                "model_routing.commit", change.as_object(), Some("compat-sse-anthropic"), None,
+            ).unwrap();
+        }
+        for mode in ["reject", "cut", "broken-transport", "error-event", "tool"] {
+            let request = json!({
+                "model": "off-1", "max_tokens": 64, "stream": true,
+                "messages": [{"role": "user", "content": format!("{dialect} {mode}")}],
+            });
+            let (task_id, mut stream) = open_completion_stream(&app, path, request);
+            assert!(task_id.is_none());
+            let mut body = String::new();
+            stream.read_to_string(&mut body).unwrap();
+            let ok = if dialect == "openai" && mode == "tool" {
+                body.matches("data: [DONE]").count() == 1
+                    && body.contains("call_preserved")
+                    && body.contains(r#""finish_reason":"tool_calls""#)
+                    && !body.contains(r#""error":"#)
+            } else if dialect == "openai" {
+                let error = body.find(r#""type":"upstream_error""#);
+                let done = body.find("data: [DONE]");
+                matches!((error, done), (Some(error), Some(done)) if error < done)
+                    && !body.contains(r#""finish_reason":"tool_calls""#)
+                    && !body.contains(PRIVATE)
+            } else if mode == "tool" {
+                body.matches("event: message_start").count() == 1
+                    && body.matches("event: message_stop").count() == 1
+                    && body.contains("actual-anthropic")
+                    && body.contains("event: content_block_start")
+                    && body.contains("call_preserved")
+                    && body.contains("event: content_block_delta")
+                    && body.contains("event: content_block_stop")
+                    && body.contains("event: message_delta")
+                    && body.contains(r#""stop_reason":"tool_use""#)
+                    && !body.contains("event: error")
+            } else {
+                body.contains("event: error")
+                    && body.contains(r#""type":"api_error""#)
+                    && !body.contains("event: message_stop")
+                    && !body.contains(r#""stop_reason":"tool_use""#)
+                    && !body.contains(PRIVATE)
+            };
+            assert_response(&mut incorrect, ok, format!("{dialect} {mode}"), &body);
+        }
+    }
+    assert!(incorrect.is_empty(), "Incorrect compatibility SSE frames: {incorrect:?}");
+
+    let request = json!({
+        "model": "off-1", "max_tokens": 64, "stream": true,
+        "messages": [{"role": "user", "content": "anthropic disconnect"}],
+    });
+    let (_, mut stream) = open_completion_stream(&app, "/v1/messages", request);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        assert!(stream.read_line(&mut line).unwrap() > 0);
+        if line.contains(PARTIAL) {
+            break;
+        }
+    }
+    drop(stream);
+    wait_until("provider connection dropped after SSE disconnect", || {
+        (disconnects.load(Ordering::SeqCst) == 1).then_some(())
+    });
+    assert_eq!(calls.load(Ordering::SeqCst), 11);
+
     drop(app);
     drop(client);
     backend.shutdown();

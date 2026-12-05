@@ -383,6 +383,15 @@ fn sqlite_scheduled_agent_manually_delivers_one_owned_turn() {
     assert_eq!(running["last_execution_status"], "running");
     assert_eq!(running["execution_count"], 1);
     assert_eq!(running["poll_count"], 0);
+    let history = json_response(
+        &request(server.address, "GET", "/api/v4/scheduler/tasks/owned-agent/history"),
+        200,
+    );
+    assert_eq!(history["data"]["history"], json!([{
+        "task_id":"owned-agent","user_id":1,"task_name":"owned-agent",
+        "time":running["last_execution_at"],"status":"running",
+        "execution_task_id":execution,
+    }]));
     let duplicate = json_response(&trigger("owned-agent"), 409);
     assert_eq!(duplicate["code"], "scheduled_delivery_busy");
     assert_eq!(task(), running);

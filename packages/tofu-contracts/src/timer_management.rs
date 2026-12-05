@@ -5,6 +5,46 @@ use serde_json::{json, Value};
 
 pub const EVALUATION_JOB_KIND: &str = "timer-poll";
 pub const EVALUATION_JOB_PREFIX: &str = "timer-poll:";
+pub const EVALUATION_WORKER_LEASE_MS: u64 = 60_000;
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiteralCheck {
+    pub poll_count: i64,
+    pub now: String,
+    pub worker_id: String,
+}
+
+impl LiteralCheck {
+    pub fn valid(&self) -> bool {
+        (0..i64::MAX).contains(&self.poll_count)
+            && !self.now.is_empty()
+            && self.now.chars().count() <= 64
+            && self.worker_id.starts_with("timer-check:")
+            && self.worker_id.len() <= 256
+    }
+}
+
+pub fn literal_condition(timer: &Value) -> Option<bool> {
+    if timer["condition_kind"] != "code"
+        || !(timer["condition_regex"].is_null() || timer["condition_regex"] == "")
+    {
+        return None;
+    }
+    match timer["condition_command"].as_str() {
+        Some("true") => Some(true),
+        Some("false") => Some(false),
+        _ => None,
+    }
+}
+
+pub fn literal_result(ready: bool) -> (&'static str, &'static str) {
+    if ready {
+        ("ready", "Predicate exited with status 0")
+    } else {
+        ("wait", "Predicate exited with status 1")
+    }
+}
 
 /// The live Worker must own this exact timer and committed poll frontier.
 #[derive(Clone, Debug, Deserialize)]

@@ -650,7 +650,13 @@ fn background_moves_only_the_matching_live_round_and_reports_activity() {
     assert!(!finished.is_file(), "the Turn continued while the command was still running");
     let activity = get(server.address, "/api/v4/activity/background");
     assert!(activity.starts_with("HTTP/1.1 200"), "{activity}");
-    assert!(activity.contains(command_id), "{activity}");
+    let activity: serde_json::Value = serde_json::from_str(activity.split_once("\r\n\r\n").unwrap().1)
+        .expect("activity JSON");
+    let commands = activity["data"]["backgroundCommands"].as_array().unwrap();
+    let command = commands.iter().find(|item| item["command_id"] == command_id).unwrap();
+    assert_eq!(command["conv_id"], "handoff-conversation");
+    assert_eq!(command["status"], "running");
+    assert!(command["elapsed_s"].is_u64());
     std::fs::write(&release, "").unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     while !finished.is_file() {

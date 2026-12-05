@@ -468,6 +468,22 @@ pub fn write_exclude(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(ProjectError::os(format!("read exclude: {e}"))),
     };
+    let bytes = managed_exclude_bytes(
+        &current, shared, skipped, artifact_prefix, gitignore_pattern,
+        forbidden_parts, forbidden_roots,
+    );
+    atomic_write_bytes(&path, &bytes)
+}
+
+pub(crate) fn managed_exclude_bytes(
+    current: &[u8],
+    shared: &[String],
+    skipped: &[String],
+    artifact_prefix: &str,
+    gitignore_pattern: &str,
+    forbidden_parts: &[String],
+    forbidden_roots: &[String],
+) -> Vec<u8> {
     let begin_b = SECTION_BEGIN.as_bytes();
     let end_b = SECTION_END.as_bytes();
     let mut kept: Vec<u8> = Vec::new();
@@ -526,7 +542,7 @@ pub fn write_exclude(
         kept.extend_from_slice(line.as_bytes());
         kept.push(b'\n');
     }
-    atomic_write_bytes(&path, &kept)
+    kept
 }
 
 pub fn validate_manifest(data: &Value) -> bool {

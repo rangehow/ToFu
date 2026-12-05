@@ -132,6 +132,22 @@ fn read(path: &Path) -> ProjectResult<Vec<u8>> {
     fs::read(path).map_err(|error| landing_err(format!("reading {}: {error}", path.display())))
 }
 
+fn read_record(path: &Path) -> ProjectResult<PendingLanding> {
+    use rustix::fs::{open, Mode, OFlags};
+    let fd = open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(std::io::Error::from)?;
+    let file = File::from(fd);
+    if !file.metadata()?.is_file() {
+        return Err(landing_err("Publication receipt must be an ordinary file"));
+    }
+    serde_json::from_reader(file)
+        .map_err(|error| landing_err(format!("Invalid publication receipt: {error}")))
+}
+
 fn hash(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
@@ -712,7 +728,10 @@ fn publish(
     }
     let (top, index) = checkout(start, env)?;
     let record_path = pending_path(&index);
-    if record_path.exists() || managed_adoption::pending(Path::new(&top)) {
+    if record_path.exists()
+        || managed_adoption::pending(Path::new(&top))
+        || input_snapshot::policy_journal_path(&index).exists()
+    {
         return Ok(refused_json(
             "an interrupted landing is pending",
             Vec::new(),
@@ -982,7 +1001,10 @@ fn publish(
         ));
     }
     let _lock = IndexLock::acquire(&index)?;
-    if record_path.exists() || managed_adoption::pending(Path::new(&top)) {
+    if record_path.exists()
+        || managed_adoption::pending(Path::new(&top))
+        || input_snapshot::policy_journal_path(&index).exists()
+    {
         return Ok(refused_json(
             "an interrupted landing is pending",
             Vec::new(),
@@ -1037,16 +1059,29 @@ pub fn recover(start: &Path, env: &HashMap<String, String>) -> ProjectResult<Val
             },
         );
     }
-    let record_path = pending_path(&index);
-    if !record_path.exists() {
+    let landing_path = pending_path(&index);
+    let policy_path = input_snapshot::policy_journal_path(&index);
+    if !landing_path.exists() && !policy_path.exists() {
         return Ok(json!({"status": "no_pending_landing"}));
     }
     let _lock = IndexLock::acquire(&index)?;
+    if landing_path.exists() && policy_path.exists() {
+        return Err(ProjectError::workspace_busy(
+            "Two publications need recovery",
+        ));
+    }
+    let record_path = if policy_path.exists() {
+        policy_path
+    } else {
+        landing_path
+    };
     if !record_path.exists() {
         return Ok(json!({"status": "no_pending_landing"}));
     }
-    let record: PendingLanding = serde_json::from_slice(&read(&record_path)?)
-        .map_err(|error| landing_err(format!("invalid landing recovery record: {error}")))?;
+    let record = read_record(&record_path)?;
+    if record_path == input_snapshot::policy_journal_path(&index) {
+        input_snapshot::validate_policy_record(&record)?;
+    }
     finish(&top, &index, &record_path, &record, env)
 }
 
@@ -1070,7 +1105,9 @@ mod tests {
         let (top, index) = checkout(root, &env).unwrap();
         let head = cl_rev(root, "HEAD", &env).unwrap();
         fs::write(root.join("one.txt"), b"current managed input\n").unwrap();
-        let snapshot = crate::git_lanes_engine::capture_managed_input(&top, &env).unwrap();
+        let mut manifest = json!({"shared":[],"skipped":[]});
+        let snapshot =
+            crate::git_lanes_engine::capture_managed_input(&top, &env, &mut manifest).unwrap();
         let tree = snapshot["tree"].as_str().unwrap();
         let commit = git(
             root,

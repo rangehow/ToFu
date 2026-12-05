@@ -3183,7 +3183,11 @@ target execution authority. See
   grant only from the owner's UI session, revoke from any owner request);
   `GET /api/v4/router/projects` (`get_router_projects` in camelCase through
   `projects.router_projects_wire`; `cursor` is the previous `nextCursor`);
-  DTOs in `frontend/src/api/router.generated.ts`.
+  DTOs in `frontend/src/api/router.generated.ts`. The Rust front host reads
+  standing instructions, their applications, and portfolio projections from the
+  selected authority. SQLite binds instruction lookups and portfolio pages to
+  the authenticated owner's record partition. An applications page also binds
+  to its instruction, including when it resumes from a cursor.
   A binding can be `available` while the lead's last observed execution failed.
   For available bindings the directory separately reports `execution_health`
   (`executionHealth` on HTTP): the Turn ID, status and dispatch-authority

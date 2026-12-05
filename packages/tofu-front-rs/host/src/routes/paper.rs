@@ -1255,7 +1255,7 @@ fn paper_dir(routes: &NativeRoutes) -> PathBuf {
         .join("papers")
 }
 
-fn is_valid_paper_id(id: &str) -> bool {
+pub(super) fn is_valid_paper_id(id: &str) -> bool {
     !id.is_empty()
         && id.chars().count() <= 128
         && id

@@ -10,6 +10,7 @@ pub mod conversation_task_read;
 pub mod desktop_device_waits;
 pub mod desktop_pairing;
 pub mod document_attachments;
+pub mod paper_library;
 pub mod image_attachments;
 pub mod ui_language;
 pub mod turn_attachments;

@@ -63,8 +63,26 @@ pub(super) fn paper_library_put(session: &Session<'_>, payload: &Payload) -> OpR
 pub(super) fn paper_library_delete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let paper_id = required_text(payload, "id", 256)?;
     let user_id = integer(payload, "user_id", None, Some(1), None)?;
+    let expected = if let Some(reference) = payload.get("expected_reference") {
+        let Ok(reference) = serde_json::from_value::<tofu_contracts::paper_library::PaperReference>(reference.clone()) else {
+            return fail("database_protocol_error", "Invalid paper library reference");
+        };
+        let Ok(updated_at) = i64::try_from(reference.updated_at) else {
+            return fail("database_protocol_error", "Invalid paper library revision");
+        };
+        Some((reference, updated_at))
+    } else {
+        None
+    };
     session.lock_key("paper.library", &format!("{user_id}:{paper_id}"));
-    let deleted = session.execute("DELETE FROM paper_library WHERE id=? AND user_id=?", &params![paper_id, user_id])?;
+    let deleted = if let Some((reference, updated_at)) = expected {
+        session.execute(
+            "DELETE FROM paper_library WHERE id=? AND user_id=? AND pdf_filename=? AND paper_hash=? AND updated_at=?",
+            &params![paper_id, user_id, reference.pdf_filename, reference.paper_hash, updated_at],
+        )?
+    } else {
+        session.execute("DELETE FROM paper_library WHERE id=? AND user_id=?", &params![paper_id, user_id])?
+    };
     Ok(json!({"deleted": deleted != 0}))
 }
 

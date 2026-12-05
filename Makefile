@@ -53,7 +53,7 @@ test-api-core: ## Run the standalone front-host suite
 	$(RUST_TEST) --manifest-path packages/tofu-front-rs/host/Cargo.toml
 
 test-server: ## Run the composed server suite
-	$(RUST_TEST) --manifest-path packages/tofu-server/Cargo.toml
+	RUST_TEST_THREADS=8 $(RUST_TEST) --manifest-path packages/tofu-server/Cargo.toml
 
 test-execution-host: ## Run the native task owner suite
 	$(RUST_TEST) --manifest-path packages/tofu-execution-host/Cargo.toml

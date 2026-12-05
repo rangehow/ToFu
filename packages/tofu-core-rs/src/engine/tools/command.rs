@@ -33,7 +33,9 @@ use super::fs_ops::resolve_confined_path;
 /// so noisy commands cannot deadlock or OOM the execution host.
 pub(super) const MAX_CAPTURE_BYTES: usize = 512 * 1024;
 /// Grace window between `SIGTERM` and `SIGKILL` when reaping a process group.
-pub(super) const REAP_GRACE_MS: u64 = 200;
+pub(in crate::engine) const REAP_GRACE_MS: u64 = 200;
+/// Cadence for observing exit while handling interactive command control.
+pub(in crate::engine) const COMMAND_POLL_MS: u64 = 10;
 
 /// Exact sensitive variable names withheld from child processes
 /// (`lib/tools/process_environment.py::_SENSITIVE_ENV_EXACT`).
@@ -320,7 +322,7 @@ pub(super) fn reap_process_group(
         if Instant::now() >= grace_deadline {
             break;
         }
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
     }
     if pgid > 0 {
         // SAFETY: force-kill the entire isolated process group after grace expiry.
@@ -841,7 +843,7 @@ fn execute_prepared_command_with_background(
         }
         #[cfg(target_os = "linux")]
         if input.as_ref().is_some_and(|cmd| cmd.is_waiting()) {
-            thread::sleep(Duration::from_millis(10));
+            thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
             continue;
         }
 
@@ -853,7 +855,7 @@ fn execute_prepared_command_with_background(
                 let mut foreground = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
                 let requested_until = state.requested_until.expect("pending handoff deadline");
                 let transfer_deadline = deadline.map_or(requested_until, |limit| limit.min(requested_until));
-                if let Some((claimed_at, conversation_id)) = registry.claim_background_command(
+                if let Some((claimed_at, conversation_id, stop_scope)) = registry.claim_background_command(
                     spec.owner_user_id, &spec.task_id, pid, transfer_deadline,
                 ) {
                     #[cfg(unix)]
@@ -872,6 +874,7 @@ fn execute_prepared_command_with_background(
                         stdout_handle,
                         stderr_handle,
                         services.take(),
+                        stop_scope,
                     ));
                     state.completed = Some((claimed_at, bg_id.clone()));
                     state.closed = true;
@@ -885,7 +888,7 @@ fn execute_prepared_command_with_background(
             }
         }
 
-        thread::sleep(Duration::from_millis(10));
+        thread::sleep(Duration::from_millis(COMMAND_POLL_MS));
     }
 
     #[cfg(target_os = "linux")]

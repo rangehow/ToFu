@@ -20484,7 +20484,7 @@ pub struct DesktopBorrowPublicPageRequest {
     pub node_id: String,
     #[serde(rename = "url")]
     pub url: String,
-    /// Use an authorized public export for an explicit command binding. The requesting node can also serve the request when covered by the approved paired-node audience.
+    /// Use an authorized public or named HTTP export for an explicit command binding. The requesting node can also serve the request when covered by the approved paired-node audience.
     #[serde(
         rename = "shared_export",
         default,

@@ -25,6 +25,7 @@ pub const SEAL_MUTATION: &str = "resource_workspace_seal_mutation";
 pub const EXEC_FEATURE: &str = "workspace_exec";
 pub const EXEC_SERVICES_FEATURE: &str = "workspace_exec_services";
 pub const EXEC_SERVICES_WEB_VERSION: u64 = 2;
+pub const EXEC_SERVICES_NAMED_HTTP_VERSION: u64 = 3;
 pub const EXECUTE: &str = "resource_workspace_execute";
 pub const EXEC_CANCEL_FEATURE: &str = "workspace_exec_cancel";
 pub const CANCEL_EXECUTION: &str = "resource_workspace_cancel_execution";

@@ -35,9 +35,12 @@ async fn shared_public_page_traverses_the_owner_local_port_and_paired_queue() {
         pid == std::process::id()
     })
     .unwrap();
-    let admin = make_principal(1, "owner", &["admin"], false);
-    let attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
-    let unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
+    let mut admin = make_principal(1, "owner", &["admin"], false);
+    let mut attached = make_principal(1, "bridge-1", &["agents:bridge"], false);
+    let mut unrelated = make_principal(1, "bridge-2", &["agents:bridge"], false);
+    for principal in [&mut admin, &mut attached, &mut unrelated] {
+        principal.tenant_id = None;
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()

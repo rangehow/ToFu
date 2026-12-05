@@ -2830,12 +2830,15 @@ healthy native deployment should alert on `ready` flipping false, growth in
 listener rejected/failed connections, failed maintenance or packer rounds,
 and checkpoint counters stalling while commits advance.
 
-The native client uses a dedicated, single-attempt health lane. Problem: a
-frame-boundary peer close escaped classification and retained a dead session.
-Decision: classify it as unavailable and retire the session; the next probe
-opens a new one. Unhealthy transport probes retain sanitized `probe_error`
-codes without raw error text. Alternatives rejected: reusing the closed lane
-or hiding a failure through immediate probe retries. Readiness remains false.
+The native client uses a dedicated, single-attempt health lane. SQLite retires
+idle connections between probes. Before reusing its cached socket the health
+lane performs the same local liveness check as the command pool. It replaces
+a stale socket before dispatch, using the original probe deadline. A peer
+close after dispatch still returns unavailable and retires that socket. In
+that case the next probe opens a fresh one. Unhealthy transport probes retain
+sanitized `probe_error` codes. A loopback fixture closes a previously healthy
+socket and separately closes a socket with a request in flight to verify both
+cases.
 
 ## Shared-host verification
 
@@ -3390,7 +3393,7 @@ Decision: session establishment and the RPC share the existing classification
 boundary. Availability, protocol and frame-budget failures remain false health
 results with sanitized probe_error; malformed live sessions retire before the
 next probe. Wire constructors keep ownership of partial-socket cleanup. The
-current probe makes no reconnect/replay attempt and its deadline is unchanged.
+current probe makes no second attempt after those failures.
 Healthy sessions and application error responses retain their existing rules.
 
 Alternatives considered: retrying inside a probe multiplies the supervisor

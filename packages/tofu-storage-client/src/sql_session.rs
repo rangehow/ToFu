@@ -1400,16 +1400,17 @@ impl SessionTransport for SqlSession {
         if research_index && !research_index_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Research index request escaped the configured owner"));
         }
+        let publication_contract = crate::contract::research_publication();
         let publication_pair = payload.get("publication_pair");
         let discovery_publication = operation == "record.put"
-            && payload.get("namespace") == Some(&crate::contract::research_publication()["runs"])
-            && match payload.get("expected_version").and_then(Value::as_str) {
-                Some(tofu_contracts::research_discovery::ACKNOWLEDGED_PUBLICATION_PROTOCOL) => {
+            && payload.get("namespace") == Some(&publication_contract["runs"])
+            && match payload.get("expected_version") {
+                Some(protocol) if protocol == &publication_contract["acknowledged_protocol"] => {
                     publication_pair.is_none()
                 }
                 Some(protocol)
-                    if protocol == tofu_contracts::research_discovery::LEGACY_PUBLICATION_PROTOCOL
-                        || protocol == tofu_contracts::research_discovery::publication_protocol() =>
+                    if protocol == &publication_contract["legacy_protocol"]
+                        || protocol == &publication_contract["protocol"] =>
                 {
                     publication_pair.is_some_and(Value::is_array)
                 }

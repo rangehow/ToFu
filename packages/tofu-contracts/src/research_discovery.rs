@@ -10,20 +10,33 @@ pub const RUNS: &str = "research.runs.v1";
 pub const BUDGETS: &str = "research.model_budget_bindings.v1";
 pub const OWNERS: &str = "research.discovery_execution_owners.v1";
 pub const JOURNAL: &str = "research.physical_model_attempts.v1";
-pub const ACKNOWLEDGED_PUBLICATION_PROTOCOL: &str = "research-published-resume/v1";
-pub const LEGACY_PUBLICATION_PROTOCOL: &str = "research-published-resume/v2";
-pub fn publication_protocol() -> &'static str {
-    static PROTOCOL: OnceLock<String> = OnceLock::new();
-    PROTOCOL.get_or_init(|| {
-        let contract: Value = serde_json::from_str(include_str!(
+
+fn publication_contract() -> &'static Value {
+    static CONTRACT: OnceLock<Value> = OnceLock::new();
+    &CONTRACT.get_or_init(|| {
+        serde_json::from_str(include_str!(
             "../../../contracts/research_model_budget_v1.schema.json"
         ))
-        .expect("Research budget contract");
-        contract["x-tofu-publication"]["protocol"]
-            .as_str()
-            .expect("Research publication protocol")
-            .to_owned()
-    })
+        .expect("Research budget contract")
+    })["x-tofu-publication"]
+}
+
+pub fn publication_protocol() -> &'static str {
+    publication_contract()["protocol"]
+        .as_str()
+        .expect("Research publication protocol")
+}
+
+pub fn acknowledged_publication_protocol() -> &'static str {
+    publication_contract()["acknowledged_protocol"]
+        .as_str()
+        .expect("Acknowledged Research publication protocol")
+}
+
+pub fn legacy_publication_protocol() -> &'static str {
+    publication_contract()["legacy_protocol"]
+        .as_str()
+        .expect("Legacy Research publication protocol")
 }
 pub const EVIDENCE_PAGE_ROWS: usize = 64;
 

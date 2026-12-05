@@ -1,0 +1,206 @@
+//! Dispatch an owner-scoped proposal grounded in one completed Research run.
+
+use super::{valid_task_id, RUNS_NAMESPACE};
+use crate::auth::AuthContext;
+use crate::routes::{
+    execution::{CompactionBilling, ResearchDraftRequest},
+    tenant_id_str, v4_bad_request, v4_json_response, v4_not_found, v4_problem,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes,
+};
+use crate::BoxBody;
+use http::{HeaderMap, Method, Response, StatusCode};
+use serde_json::{json, Map, Value};
+use tofu_research::{json_util::canonical_digest, research::protocol_draft::ProtocolSource};
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn draft(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    headers: &HeaderMap,
+    request_id: &str,
+    owner: i64,
+    principal: Option<&AuthContext>,
+    parsed: &Map<String, Value>,
+) -> Response<BoxBody> {
+    let direction = parsed
+        .get("direction")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let idea_id = parsed
+        .get("idea_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if direction.is_empty()
+        || direction.chars().count() > 2000
+        || idea_id.is_empty()
+        || idea_id.chars().count() > 160
+    {
+        return v4_bad_request(
+            method,
+            "direction and idea_id are required within the Research limits",
+            path,
+            request_id,
+        );
+    }
+    let lang = if parsed.get("lang").and_then(Value::as_str) == Some("zh") {
+        "zh"
+    } else {
+        "en"
+    };
+    let source_task_id = match parsed.get("source_task_id") {
+        Some(Value::String(task)) if valid_task_id(task) => task,
+        Some(_) => {
+            return v4_bad_request(
+                method,
+                "source_task_id must identify a saved research task",
+                path,
+                request_id,
+            )
+        }
+        None => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::NOT_IMPLEMENTED,
+                "research_draft_source_required",
+                "An exact saved Research source is required for native protocol drafting",
+                path,
+                request_id,
+            )
+        }
+    };
+    let lookup = json!({"namespace":RUNS_NAMESPACE,"key":format!("{owner}:{source_task_id}")});
+    let row = match routes
+        .query("record.get", lookup.as_object().unwrap().clone())
+        .await
+    {
+        Ok(row) if row.is_null() => {
+            return v4_not_found(method, "Saved Research source not found", path, request_id)
+        }
+        Ok(row) => row,
+        Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
+    };
+    let source = match ProtocolSource::from_record(
+        &row["value"],
+        direction,
+        lang,
+        idea_id,
+        source_task_id,
+    ) {
+        Ok(source) => source,
+        Err(_) => {
+            return v4_bad_request(
+                method,
+                "Selected idea is unavailable in the requested completed Research source",
+                path,
+                request_id,
+            )
+        }
+    };
+    let Some(source_version) = row["version"].as_u64().filter(|version| *version > 0) else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::CONFLICT,
+            "research_draft_source_changed",
+            "The Research source has no verified revision",
+            path,
+            request_id,
+        );
+    };
+    let model = match parsed.get("model") {
+        Some(Value::String(model)) if !model.trim().is_empty() => model.trim().to_owned(),
+        Some(Value::String(_)) | None => {
+            return v4_problem_with_code(
+                method,
+                StatusCode::NOT_IMPLEMENTED,
+                "research_draft_model_required",
+                "Select an explicit model for native protocol drafting",
+                path,
+                request_id,
+            )
+        }
+        Some(_) => return v4_bad_request(method, "model must be a string", path, request_id),
+    };
+    let retry_key = match headers.get("idempotency-key") {
+        Some(key) => match key.to_str() {
+            Ok(key)
+                if !key.is_empty()
+                    && key.len() <= crate::routes::execution::MAX_HUMAN_GATE_REQUEST_ID_LENGTH =>
+            {
+                key
+            }
+            _ => return v4_bad_request(method, "Invalid Idempotency-Key", path, request_id),
+        },
+        None => "",
+    };
+    let Some(execution) = routes.task_execution().cloned() else {
+        return v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "research_draft_worker_unavailable",
+            "The native Research protocol model owner is unavailable",
+            path,
+            request_id,
+        );
+    };
+    let tenant = tenant_id_str(principal);
+    let messages = source.messages();
+    let billing = principal
+        .filter(|principal| !principal.via_open_mode && !principal.account_user_id.is_empty())
+        .filter(|_| super::super::billing::billing_enabled(&routes.data_dir()))
+        .map(|principal| CompactionBilling {
+            wallet: principal.account_user_id.clone(),
+            margin: super::super::billing::read_default_margin(&routes.data_dir()),
+        });
+    let attempt = canonical_digest(&json!({
+        "owner":owner,"tenant":tenant,"wallet":billing.as_ref().map(|account| account.wallet.as_str()),
+        "retry_key":retry_key,"source_task_id":source_task_id,"source_version":source_version,
+        "idea_id":idea_id,"model":model,"messages":messages,
+    }));
+    let request = ResearchDraftRequest {
+        tenant,
+        model,
+        messages,
+        attempt,
+        billing,
+    };
+    match tokio::task::spawn_blocking(move || execution.draft_research_protocol(owner, request))
+        .await
+    {
+        Ok(Ok(text)) => match source.finalize(&text) {
+            Ok(proposal) => v4_json_response(
+                method,
+                StatusCode::OK,
+                &json!({"draft":proposal}),
+                request_id,
+            ),
+            Err(_) => v4_problem_with_code(
+                method,
+                StatusCode::BAD_GATEWAY,
+                "research_draft_invalid_proposal",
+                "The provider returned no valid protocol proposal",
+                path,
+                request_id,
+            ),
+        },
+        Ok(Err(error)) => v4_problem(
+            method,
+            error.status,
+            &error.code,
+            &error.title,
+            &error.detail,
+            path,
+            request_id,
+        ),
+        Err(_) => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "research_draft_worker_unavailable",
+            "The native Research protocol model owner is unavailable",
+            path,
+            request_id,
+        ),
+    }
+}

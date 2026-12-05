@@ -1,0 +1,329 @@
+//! Real storage, scoped proposal sources and exact paid protocol draft recovery.
+
+use super::knowledge_batch_upload::json_response;
+use super::*;
+use sha2::{Digest, Sha256};
+use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
+
+#[test]
+fn sqlite_paid_research_protocol_draft_is_grounded_and_replayed_once() {
+    verify(true);
+}
+
+#[test]
+fn tofudb_paid_research_protocol_draft_is_grounded_and_replayed_once() {
+    verify(false);
+}
+
+fn verify(sqlite: bool) {
+    let directory = scratch(if sqlite {
+        "sqlite-paid-protocol-draft"
+    } else {
+        "tofudb-paid-protocol-draft"
+    });
+    let owner = 2;
+    let wallet = "research-protocol-wallet";
+    let token = "tofu_live_paid_research_protocol_fixture";
+    let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&directory));
+    let native = (!sqlite).then(|| {
+        authority_with_owner(
+            Some(Arc::new(Mutex::new(
+                AuthorityDatabase::initialize(&directory.join("authority")).unwrap(),
+            ))),
+            owner,
+        )
+    });
+    let authority = sidecar
+        .as_ref()
+        .map(|sql| &sql.authority)
+        .or(native.as_ref())
+        .unwrap();
+    let connection = if sqlite {
+        json!({"backend":"sqlite","protocol":"storage.v1","host":"127.0.0.1",
+            "port":authority.port,"token":TOKEN,"ownerId":owner})
+    } else {
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"tenantId":1})
+    };
+    let config = if sqlite {
+        let path = directory.join("protocol-storage.json");
+        std::fs::write(&path, connection.to_string()).unwrap();
+        tofu_storage_client::read_connection_file(&path).unwrap()
+    } else {
+        ClientConfig::new(
+            "127.0.0.1",
+            authority.port,
+            TOKEN.as_bytes(),
+            owner,
+            Some(1),
+        )
+    };
+    let client = StorageV2Client::new(config).unwrap();
+    client.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+    let seed = |operation: &str, payload: Value, command: &str| {
+        if let Some(sidecar) = &sidecar {
+            sidecar.seed(operation, payload, command)
+        } else {
+            client
+                .command(operation, payload.as_object(), Some(command), None)
+                .unwrap()
+        }
+    };
+    let account = seed(
+        "tenant.user.create",
+        json!({
+            "user_id":wallet,"email":"protocol-wallet@example.test","password_hash":"fixture",
+            "display_name":"Protocol Test","role":"user","created_at":100,
+        }),
+        "protocol-account",
+    );
+    assert_eq!(account["owner_user_id"], owner);
+    seed(
+        "credential.create",
+        json!({
+            "owner_user_id":owner,"tenant_id":"","credential_id":"protocol-test-key","account_user_id":wallet,
+            "name":"Protocol fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(token)),
+            "scopes":["research"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+        }),
+        "protocol-credential",
+    );
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!(
+        "http://localhost:{}/v1",
+        provider.local_addr().unwrap().port()
+    );
+    let routing = json!({
+        "contract_version":"tofu.model-routing/v2","revision":1,
+        "creators":[{"creator_id":"local","name":"Local"}],
+        "models":[{"creator_id":"local","model_id":"protocol","display_name":"Protocol","capabilities":["text"],"context_window":16384}],
+        "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
+        "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
+        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,"protocol":"local_serve","priority":1,"enabled":true}],
+        "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"protocol"}]},"quota_policy":{}}],
+        "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"protocol"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
+            "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,"output":0,"cache_read":0,"cache_write":0}}],
+        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"protocol-wire","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history":[]
+    });
+    seed(
+        "model_routing.commit",
+        json!({"owner_user_id":owner,"tenant_id":"","expected_revision":0,
+        "document":routing,"updated_at":11.0}),
+        "protocol-provider",
+    );
+    let record = |task, status, survey| {
+        json!({
+            "schema_version":1,"task_id":task,"status":status,"direction":"Exact direction","lang":"en",
+            "result":{"survey_md":survey,"open_gaps":{"open_gaps":[{"id":"gap-1","statement":"Owner linked gap"}]},
+                "accepted":[{"id":"same","title":"Owner selected idea","linked_gap_id":"gap-1"}]},
+        })
+    };
+    for (record_owner, task, status, survey) in [
+        (
+            owner,
+            "history",
+            "done",
+            "Historical source with claimed evidence",
+        ),
+        (owner, "latest", "done", "Do not mix newer literature"),
+        (
+            owner,
+            "incomplete",
+            "running",
+            "Do not use incomplete evidence",
+        ),
+        (7, "foreign", "done", "Do not expose foreign evidence"),
+    ] {
+        seed(
+            "record.put",
+            json!({"namespace":"research.runs.v1","key":format!("{record_owner}:{task}"),
+            "value":record(task,status,survey),"expected_version":0}),
+            task,
+        );
+    }
+    let configure = |command: &mut Command, root: &Path| {
+        let config = root.join("data/config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(config.join("server_config.json"), "{}").unwrap();
+        std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
+        command
+            .env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFUDB_OWNER_ID", owner.to_string())
+            .env("TOFU_RELAY_BILLING", "true");
+    };
+    let mut server = start_server_at_connection(directory.clone(), connection.clone(), configure);
+    let draft = |address, task, direction, idempotency| {
+        let path = "/api/v4/research/workspace/draft-protocol";
+        let body = json!({"source_task_id":task,"direction":direction,"idea_id":"same",
+            "lang":"en","model":"local/protocol"})
+        .to_string();
+        let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        write!(socket, "POST {path} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {idempotency}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut res = String::new();
+        socket.read_to_string(&mut res).unwrap();
+        res
+    };
+    provider.set_nonblocking(true).unwrap();
+    json_response(
+        &draft(
+            server.address,
+            "incomplete",
+            "Exact direction",
+            "incomplete",
+        ),
+        400,
+    );
+    json_response(
+        &draft(server.address, "history", "Other direction", "mismatch"),
+        400,
+    );
+    json_response(
+        &draft(server.address, "foreign", "Exact direction", "foreign"),
+        404,
+    );
+    let denied = json_response(
+        &draft(server.address, "history", "Exact direction", "success"),
+        402,
+    );
+    assert_eq!(denied["code"], "insufficient_funds");
+    assert!(
+        matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    seed(
+        "billing.wallet.apply",
+        json!({
+            "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
+            "ref_id":"protocol-funds","ledger_id":"protocol-funds",
+        }),
+        "protocol-funds",
+    );
+
+    let (seen, requests) = mpsc::channel();
+    let provider_thread = thread::spawn(move || {
+        provider.set_nonblocking(false).unwrap();
+        for usage in [
+            json!({"prompt_tokens":800,"completion_tokens":49,"total_tokens":849}),
+            json!({"prompt_tokens":800}),
+        ] {
+            let (socket, _) = provider.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.starts_with("POST /v1/chat/completions "));
+            let mut length = 0;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    if name.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+            }
+            let mut request = vec![0; length];
+            reader.read_exact(&mut request).unwrap();
+            seen.send(serde_json::from_slice::<Value>(&request).unwrap())
+                .unwrap();
+            let proposal = json!({"hypothesis":"A grounded test improves accuracy","primary_metric":"accuracy",
+                "baseline":"Owned benchmark","source_task_id":"forged"});
+            let chunk = json!({"choices":[{"index":0,"delta":{"content":proposal.to_string()},
+                "finish_reason":"stop"}],"usage":usage});
+            let data = format!("data: {chunk}\n\ndata: [DONE]\n\n");
+            write!(reader.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+        }
+        provider
+    });
+    let workspace = || {
+        json_response(
+            &request_with_token(
+                server.address,
+                "GET",
+                "/api/v4/research/workspace?direction=Exact%20direction",
+                Some(token),
+            ),
+            200,
+        )
+    };
+    let proposal = json_response(
+        &draft(server.address, "history", "Exact direction", "success"),
+        200,
+    );
+    assert_eq!(proposal["data"]["draft"]["source_task_id"], "history");
+    assert_eq!(
+        proposal["data"]["draft"]["protocol"]["primary_metric"],
+        "accuracy"
+    );
+    assert_eq!(workspace()["data"]["workspace"]["revision"], 0);
+    let wire = requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(wire["model"], "protocol-wire");
+    assert_eq!(wire["stream_options"]["include_usage"], true);
+    let grounding: Value =
+        serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        grounding["survey_excerpt"],
+        "Historical source with claimed evidence"
+    );
+    assert_eq!(grounding["linked_gap"]["statement"], "Owner linked gap");
+
+    let pending = json_response(
+        &draft(
+            server.address,
+            "history",
+            "Exact direction",
+            "unknown-usage",
+        ),
+        503,
+    );
+    assert_eq!(pending["code"], "billing_pending_usage");
+    requests.recv_timeout(Duration::from_secs(5)).unwrap();
+    let provider = provider_thread.join().unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let wallet_balance = || {
+        client
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()["balance_micro"]
+            .clone()
+    };
+    assert_eq!(wallet_balance(), 50000 - 960 - 19661);
+    drop(server);
+    server = start_server_at_connection(directory, connection, configure);
+    let replay = json_response(
+        &draft(server.address, "history", "Exact direction", "success"),
+        200,
+    );
+    assert_eq!(replay["data"], proposal["data"]);
+    let unresolved = json_response(
+        &draft(
+            server.address,
+            "history",
+            "Exact direction",
+            "unknown-usage",
+        ),
+        503,
+    );
+    assert_eq!(unresolved["code"], "billing_pending_usage");
+    assert_eq!(wallet_balance(), 50000 - 960 - 19661);
+    assert!(
+        matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    );
+    let seen = authority.seen.lock().unwrap();
+    let settlements: std::collections::HashSet<_> = seen
+        .iter()
+        .filter(|(operation, _)| operation == "billing.wallet.settle")
+        .map(|(_, payload)| payload["ref_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(settlements.len(), 1);
+}

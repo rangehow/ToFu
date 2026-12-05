@@ -19,6 +19,7 @@ pub mod pending_guidance;
 pub mod project_dispatch;
 pub mod research_discovery;
 pub mod research_discovery_birth;
+pub mod research_protocol_draft;
 pub mod research_review_dispatch;
 pub mod research_survey_map;
 pub mod scheduler_owner_control;

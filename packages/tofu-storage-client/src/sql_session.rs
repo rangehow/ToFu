@@ -909,6 +909,14 @@ impl SessionTransport for SqlSession {
                 | "billing.wallet.apply"
                 | "billing.wallet.settle"
         );
+        let draft_record = matches!(operation, "record.get" | "record.put")
+            && payload.get("namespace").and_then(Value::as_str) == Some(tofu_db::research_protocol_draft::NAMESPACE);
+        if draft_record && (!payload.get("key").and_then(Value::as_str)
+            .is_some_and(|key| tofu_db::research_protocol_draft::owned_key(self.owner, key))
+            || (operation == "record.put" && payload.get("value").and_then(|value| value["owner"].as_u64()) != Some(self.owner)))
+        {
+            return Ok(refusal("database_forbidden", "Research protocol draft escaped the configured owner"));
+        }
         let manual_record = matches!(operation, "record.get" | "record.put")
             && payload.get("namespace").and_then(Value::as_str)
                 == Some(COMPACTION_RESPONSE_NAMESPACE);
@@ -927,7 +935,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -958,6 +966,7 @@ impl SessionTransport for SqlSession {
                 && desktop_read != Some(true)
                 && !desktop_record
                 && !manual_record
+                && !draft_record
                 && !(role_record && role_operation.is_some())
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload))

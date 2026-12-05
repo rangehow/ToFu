@@ -1926,7 +1926,16 @@ impl<T: StreamingTransportPort> ResilientStreamingProvider<T> {
         request: &ProviderRequest,
         cancel: &CancelToken,
     ) -> ProviderOutcome {
-        self.stream_with_policy(request, &mut |_| {}, cancel, true).0
+        self.stream_metered_chat_with_stats(request, cancel).0
+    }
+
+    /// Execute one metered chat request and report whether transport was entered.
+    pub fn stream_metered_chat_with_stats(
+        &self,
+        request: &ProviderRequest,
+        cancel: &CancelToken,
+    ) -> (ProviderOutcome, u32) {
+        self.stream_with_policy(request, &mut |_| {}, cancel, true)
     }
 
     fn stream_with_policy(

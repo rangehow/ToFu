@@ -47,6 +47,7 @@ pub mod storage;
 mod browser_bridge;
 mod motion_subtitles;
 mod resource_network;
+mod research_protocol_draft;
 mod oci_runtime;
 
 pub use composition::{compose, BootReport, Composition};

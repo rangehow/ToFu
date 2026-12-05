@@ -62,6 +62,7 @@
     "resource_workspace_seal_mutation": "read",
     "resource_workspace_execute": "exec",
     "resource_public_page_stream": "egress",
+    "resource_tcp_open": "egress",
     "resource_workspace_cancel_execution": "control",
     "project_list_dir": "read",
     "project_read_files": "read",

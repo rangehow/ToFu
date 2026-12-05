@@ -20,8 +20,9 @@ const USAGE: &str = "usage: tofu node [--join PAIRING_LINK] [--server URL --brid
                  [--allow-codex-login] [--allow-all] [--poll-interval SECONDS]
                  [--root NAME=PATH]... [--tray] [--local-server URL]
        tofu node autostart [--enable | --disable | --status] [--app-path PATH] [--arg ARG]... [--cwd PATH] [--json]
-       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL>] [--json]
+       tofu node config [show | identity | attachments | save-attachment | update-attachment <ID> | set-permissions | computer-control | merge-roots | save | remove-service <ID> | list-services | share-page <URL> | unshare-page <URL> | share-site <URL> | unshare-site <URL> | share-http <ID> <URL> | unshare-http <ID> <URL> | share-tcp <ID> <URL> | unshare-tcp <ID> <URL>] [--json]
        tofu node fetch <URL> [--home <attachment ID or name>] [--json]
+       tofu node forward <service address or ID> [--port <port>] [--home <attachment ID or name>]
        tofu node host-identity [--json]
        tofu node attach <PAIR_CODE_OR_LINK> [--server URL] [--json]
        tofu node links [parse <INPUT> | parse-status --stdin | status-rows --stdin] [--json]
@@ -129,6 +130,8 @@ fn node_main(argv: &[String]) -> ExitCode {
         Some("autostart") => return autostart_main(&argv[1..]),
         Some("config") => return config_main(&argv[1..]),
         Some("fetch") => return crate::peer_page::run(&argv[1..]),
+        #[cfg(unix)]
+        Some("forward") => return crate::tcp_forward::run(&argv[1..]),
         Some("host-identity") => return host_identity_main(&argv[1..]),
         Some("attach") => return attach_main(&argv[1..]),
         Some("links") => return links_main(&argv[1..]),
@@ -462,7 +465,7 @@ enum ConfigAction {
     ListServices,
     RemoveService(String),
     ShareWeb { url: String, scope: PublicWebScope, shared: bool },
-    ShareHttp { id: String, url: String, shared: bool },
+    ShareEndpoint { id: String, url: String, tcp: bool, shared: bool },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -494,7 +497,9 @@ const CONFIG_USAGE: &str = "usage: tofu node config [show | identity | attachmen
   share-site <URL>                   offer public pages on the same scheme, host and port
   unshare-site <URL>                 withdraw that site
   share-http <ID> <URL>              offer an exact HTTP endpoint as tofu://service/<ID>
-  unshare-http <ID> <URL>            withdraw that endpoint";
+  unshare-http <ID> <URL>            withdraw that endpoint
+  share-tcp <ID> <URL>               offer an exact tcp://host:port endpoint
+  unshare-tcp <ID> <URL>             withdraw that endpoint";
 
 fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
     let mut json = false;
@@ -654,12 +659,13 @@ fn parse_config_args(argv: &[String]) -> Result<ConfigArgs, String> {
                 shared: action.starts_with("share-"),
             }
         }
-        action @ ("share-http" | "unshare-http") => {
+        action @ ("share-http" | "unshare-http" | "share-tcp" | "unshare-tcp") => {
             if has_perm_flags || positional.len() != 3 {
-                return Err(format!("config {action} requires a service ID and exact HTTP(S) endpoint"));
+                return Err(format!("config {action} requires a service ID and exact endpoint"));
             }
-            ConfigAction::ShareHttp {
-                id: positional[1].clone(), url: positional[2].clone(), shared: action == "share-http",
+            ConfigAction::ShareEndpoint {
+                id: positional[1].clone(), url: positional[2].clone(),
+                tcp: action.ends_with("-tcp"), shared: action.starts_with("share-"),
             }
         }
         other => return Err(format!("unknown config action: {other:?}")),
@@ -1053,21 +1059,38 @@ fn config_main(argv: &[String]) -> ExitCode {
                 Err(error) => config_error(args.json, action, "config_failed", &error),
             }
         }
-        ConfigAction::ShareHttp { id, url, shared } => {
-            use tofu_resource_fabric::{changes::parse_http_service, network::http_service::address, ServiceId};
-            let action = if shared { "share-http" } else { "unshare-http" };
-            let service = ServiceId::parse(&id)
-                .map_err(|error| error.message)
-                .and_then(|id| parse_http_service(&id, &url));
-            let service = match service {
-                Ok(service) => service,
-                Err(error) => return config_error(args.json, action, "invalid_service", &error),
+        ConfigAction::ShareEndpoint { id, url, tcp, shared } => {
+            use tofu_resource_fabric::{changes, network::{http_service::address, tcp_service}, ServiceId};
+            let action = match (tcp, shared) {
+                (true, true) => "share-tcp",
+                (true, false) => "unshare-tcp",
+                (false, true) => "share-http",
+                (false, false) => "unshare-http",
             };
-            let address = address(service.id());
-            match config::set_http_service_shared(&service, shared) {
+            let id = match ServiceId::parse(id) {
+                Ok(id) => id,
+                Err(error) => return config_error(args.json, action, "invalid_service", &error.message),
+            };
+            let (endpoint, result) = if tcp {
+                let service = match changes::parse_tcp_service(&id, &url) {
+                    Ok(service) => service,
+                    Err(error) => return config_error(args.json, action, "invalid_service", &error),
+                };
+                (service.endpoint().to_owned(), config::set_network_export(
+                    id.as_str(), service.target(), tcp_service::PROTOCOL, shared,
+                ))
+            } else {
+                let service = match changes::parse_http_service(&id, &url) {
+                    Ok(service) => service,
+                    Err(error) => return config_error(args.json, action, "invalid_service", &error),
+                };
+                (service.endpoint().to_owned(), config::set_http_service_shared(&service, shared))
+            };
+            let address = address(&id);
+            match result {
                 Ok(changed) => {
                     if args.json {
-                        println!("{}", json!({"address": address, "endpoint": service.endpoint(), "offered": shared, "changed": changed}));
+                        println!("{}", json!({"address": address, "endpoint": endpoint, "offered": shared, "changed": changed}));
                     } else {
                         println!("{} {address}", if shared { "Offered" } else { "Withdrew" });
                     }

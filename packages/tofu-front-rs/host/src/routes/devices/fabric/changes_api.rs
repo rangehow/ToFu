@@ -397,7 +397,21 @@ pub(in crate::routes::devices) async fn confirm(
             } else {
                 String::new()
             };
-            let candidate = if let ChangeIntent::ShareHttpService { service_id, endpoint, paired_nodes } = &record.intent {
+            #[cfg(unix)]
+            let tcp_candidate = if let ChangeIntent::ShareTcpService { service_id, endpoint } = &record.intent {
+                match super::tcp::approve(routes, owner, &tenant_id_str(Some(principal)), &existing, service_id, endpoint).await {
+                    Ok(candidate) => Some(candidate),
+                    Err(error) => return storage(error),
+                }
+            } else {
+                None
+            };
+            #[cfg(not(unix))]
+            let tcp_candidate = matches!(record.intent, ChangeIntent::ShareTcpService { .. })
+                .then(|| Err("TCP forwarding requires a POSIX Home.".into()));
+            let candidate = if let Some(candidate) = tcp_candidate {
+                candidate
+            } else if let ChangeIntent::ShareHttpService { service_id, endpoint, paired_nodes } = &record.intent {
                 match super::public_page::approve_http_service(
                     routes, owner, &tenant_id_str(Some(principal)), existing, service_id, endpoint, *paired_nodes,
                 ).await {

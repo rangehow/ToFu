@@ -108,6 +108,9 @@ Named reads use the same paired transfer, restrict the request to GET without
 caller credentials, and leave redirects unfollowed.
 See [public webpage reads](modules/resource_fabric.md#shared-public-webpage-reads)
 and [named HTTP services](modules/resource_fabric.md#named-http-services).
+Explicitly declared TCP destinations use the provider's native TCP route.
+The paired byte plane offers two credential-bound directions per node for
+each approved connection. See [named TCP services](modules/resource_fabric.md#named-tcp-services).
 The opt-in `provider-streaming` adapter exposes the same exact client through
 the Rust provider streaming port. A blocking provider worker receives headers
 and reads SSE incrementally from the owning async runtime. Cancellation drops

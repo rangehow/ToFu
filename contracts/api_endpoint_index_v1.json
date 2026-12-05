@@ -261,6 +261,21 @@
       "handler": "peer_public_page"
     },
     {
+      "method": "POST",
+      "path": "/api/desktop/tcp-forward",
+      "transport": "http",
+      "responseContract": null,
+      "rawSuccess": true,
+      "public": false,
+      "bridge": true,
+      "requiredScopes": [
+        "agents:bridge"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric/tcp.rs",
+      "handler": "open"
+    },
+    {
       "method": "GET",
       "path": "/api/desktop/workspace-stream/<transfer_id>",
       "transport": "http",

@@ -1,20 +1,16 @@
 //! Owner-bound access to the existing trading manifest and row identities.
 //! All operations go through the host's selected storage authority.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde_json::{json, Map, Value};
 use std::fmt;
 use std::sync::Arc;
 use tofu_storage_client::contract::{
-    trading_key_in_owner_scope, trading_owned_table, trading_owner_prefix,
+    trading_key_in_owner_scope, trading_owned_table, trading_owner_prefix, trading_row_key,
     trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_LIST, TRADING_PUT,
 };
 use tofu_storage_client::{StorageError, StorageV2Client};
 
 const ROW_SCHEMA_VERSION: u64 = 1;
-// The retained manifest uses the v1 plugin primary-key limit.
-const MAX_KEY_BYTES: usize = 512;
 
 #[derive(Debug)]
 pub enum RepositoryError {
@@ -291,22 +287,10 @@ fn check_write_receipt(row: &StoredRow, receipt: &Value) -> Result<(), Repositor
 
 /// Encode the retired repository's Python/SQLite primary-key format exactly.
 pub fn row_key(owner: u64, table: &str, primary: &[Value]) -> Result<String, RepositoryError> {
-    let prefix = trading_owner_prefix(owner, table).ok_or(RepositoryError::InvalidScope)?;
-    let spec = trading_owned_table(table).ok_or(RepositoryError::InvalidScope)?;
-    let width = spec.primary_key.len();
-    if primary.len() != width
-        || primary
-            .iter()
-            .any(|value| !value.is_string() && !value.is_i64())
-    {
-        return Err(RepositoryError::InvalidIdentity);
+    if owner == 0 || trading_owned_table(table).is_none() {
+        return Err(RepositoryError::InvalidScope);
     }
-    let packed = serde_json::to_vec(primary).map_err(|_| RepositoryError::InvalidIdentity)?;
-    let key = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(packed));
-    if key.len() > MAX_KEY_BYTES {
-        return Err(RepositoryError::InvalidIdentity);
-    }
-    Ok(key)
+    trading_row_key(owner, table, primary).ok_or(RepositoryError::InvalidIdentity)
 }
 
 fn primary_values(

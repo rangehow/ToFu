@@ -510,3 +510,22 @@ pub fn trading_key_in_owner_scope(owner: u64, key: &str) -> bool {
         !encoded.is_empty() && encoded.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     })
 }
+
+pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
+    uuid::Uuid::parse_str(raw).ok().map(|id| id.to_string())
+}
+
+/// Encode the original versioned trading row identity.
+pub fn trading_row_key(owner: u64, table: &str, primary: &[serde_json::Value]) -> Option<String> {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let prefix = trading_owner_prefix(owner, table)?;
+    let fields = trading_owned_table(table)?.primary_key;
+    if primary.len() != fields.len() || primary.iter().any(|value| !value.is_string() && !value.is_i64()) {
+        return None;
+    }
+    let packed = serde_json::to_vec(primary).ok()?;
+    let key = format!("{prefix}{}", URL_SAFE_NO_PAD.encode(packed));
+    // Retained plugin manifest primary key limit.
+    (key.len() <= 512).then_some(key)
+}

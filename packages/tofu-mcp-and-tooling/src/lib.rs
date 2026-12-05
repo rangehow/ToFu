@@ -233,6 +233,19 @@ mod tests {
                 "overleaf-mcp"
             ])
         );
+        let batch = cat
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["id"] == "github-batch")
+            .unwrap();
+        assert_eq!(batch["args"][1], json!("/tmp/gh-batch"));
+        let without_path = call(&mut state, "mcp_builtin_catalog", json!({}));
+        assert!(without_path
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|server| server["id"] != "github-batch"));
 
         let mig = call(
             &mut state,
@@ -361,5 +374,34 @@ mod tests {
             ),
             json!("://::")
         );
+    }
+
+    #[test]
+    fn builtin_catalogs_have_no_host_local_launch_paths() {
+        const FRONT: &str =
+            include_str!("../../../packages/tofu-front-rs/host/src/routes/mcp_catalog.json");
+        const EMBEDDED: &str = include_str!("mcp/catalog_data.json");
+        for (label, text) in [("front", FRONT), ("embedded", EMBEDDED)] {
+            let doc: Value = serde_json::from_str(text).unwrap();
+            let servers = doc
+                .get("catalog")
+                .and_then(Value::as_array)
+                .or_else(|| doc.as_array())
+                .unwrap();
+            for server in servers {
+                let id = server["id"].as_str().unwrap_or("");
+                let command = server["command"].as_str().unwrap_or("");
+                assert!(!command.starts_with('/'), "{label} {id}: {command}");
+                for arg in server["args"].as_array().into_iter().flatten() {
+                    let arg = arg.as_str().unwrap_or("");
+                    assert!(
+                        !(arg.starts_with("/mnt/")
+                            || arg.starts_with("/home/")
+                            || arg.contains("/.tofu/")),
+                        "{label} {id}: host-local launch path {arg}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -414,6 +414,10 @@ fn stream_headless_task(
             ) else { continue };
             if let Some(delta) = &chunk.delta {
                 if let Err(error) = journal.append_delta(delta).await {
+                    if matches!(journal.adopt_durable_stop().await, Ok(true)) {
+                        aborted = true;
+                        break;
+                    }
                     drop(lines);
                     clear_task_abort_requested(owner, &task_id);
                     let _ = sender.send(sse_task_error(&error.message)).await;
@@ -431,8 +435,15 @@ fn stream_headless_task(
         drop(lines);
         let result = provider.await;
         aborted |= is_task_abort_requested(owner, &task_id);
-        clear_task_abort_requested(owner, &task_id);
-        let (status, error) = if aborted {
+        match journal.adopt_durable_stop().await {
+            Ok(requested) => aborted |= requested,
+            Err(error) => {
+                clear_task_abort_requested(owner, &task_id);
+                let _ = sender.send(sse_task_error(&error.message)).await;
+                return;
+            }
+        }
+        let (mut status, mut error) = if aborted {
             ("aborted", Some("Aborted by user".to_owned()))
         } else {
             match result {
@@ -454,7 +465,15 @@ fn stream_headless_task(
                 details["finishReason"] = json!(chunk.finish_reason);
             }
         }
-        match journal.checkpoint(status, details).await {
+        let mut settled = journal.checkpoint(status, details).await;
+        if settled.is_err() && !aborted && matches!(journal.adopt_durable_stop().await, Ok(true)) {
+            aborted = true;
+            status = "aborted";
+            error = None;
+            settled = journal.checkpoint(status, json!({"content":content,"error":"Aborted by user"})).await;
+        }
+        clear_task_abort_requested(owner, &task_id);
+        match settled {
             Ok(()) => {
                 if let Some(chunk) = terminal_chunk.filter(|_| status == "done") {
                     let _ = sender.send(Bytes::from(chunk.frame)).await;

@@ -2,7 +2,9 @@
 
 > The `install.sh` bootstrap depends on retired Python files and cannot install
 > the current Rust checkout. Use the [Docker Compose setup](#docker) for a
-> source checkout. The shell installer instructions describe older releases.
+> source checkout. The shell installer refuses an existing Rust checkout before
+> creating logs, acquiring an install lock, or writing a result receipt. The
+> shell installer instructions below describe older releases.
 
 `bash Install.sh` forwards to the canonical `install.sh`, including all flags.
 The same installer supports manual terminals, piped one-command installs, and

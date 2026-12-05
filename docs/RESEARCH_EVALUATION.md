@@ -52,8 +52,11 @@ conflicts; deep depth also follows one strongest source link per page
 The holdout's URL and host measures remain discovery evidence. Acquisition and
 grounding must grade the delivered passages separately: a reference URL hit is
 not a readable source, an exact quote is not semantic entailment, and a missing
-facet is unknown coverage rather than a negative fact. No aggregate or
-leaderboard score is inferred from these measures.
+facet is unknown coverage rather than a negative fact. Cached, browser-read,
+Internet Archive and Wikidata-routed official-site passages must retain their
+provenance labels; a stale cache body, a snapshot timestamp or an official URL
+does not by itself establish currency, correctness or independence. No aggregate
+or leaderboard score is inferred from these measures.
 
 ## Quality before throughput
 

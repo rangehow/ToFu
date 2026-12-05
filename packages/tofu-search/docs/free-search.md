@@ -743,3 +743,70 @@ standard, deep and scan against a local fixture, plus the managed-host
 structured-result path. No live comparison is claimed by these tests. The
 existing paired holdout remains the discovery measure; an answer-level
 comparison must additionally grade the exact passages in the delivered dossier.
+
+## Compounding archive, archival fallback and official-source routing (2026-12-05)
+
+**Problem:** every research question started from an empty cache. A page read
+for one question was downloaded again for the next; a blocked official source
+was simply unavailable; and a named entity's own website often ranked below
+aggregators even though the answer lived on the publisher's page. These are
+separate losses of cost, acquisition and depth.
+
+**Decision: owner-scoped evidence archive.** Successful candidate reads are
+written through `packages/tofu-core-rs/src/engine/tools/web_archive.rs` under
+`<data-root>/cache/search-evidence/<owner>/`. Each entry keeps the canonical URL,
+final URL, title, published date, extraction time, ETag/Last-Modified, extracted
+text hash and term counts. Reads use `If-None-Match`/`If-Modified-Since`; a
+`304` reuses the stored body, and a network failure or unreadable source can
+fall back to the stored body with an explicit `Source: cache (...)` label. A
+new query first searches the owner's archive with local BM25 over stored term
+counts and adds prior evidence to the dossier; bodies are loaded only for the
+selected matches. The archive is reconstructible cache data, not a second
+durable user-state authority; it is owner-scoped and never returned across
+owners. Its evict-only retention budget is 512 MiB per owner: oldest entries
+are removed first, so the cache cannot grow without bound and losing an entry
+only means the page will be fetched again.
+
+**Decision: acquisition fallbacks.** When the public HTTP reader gets a block,
+login wall, JavaScript shell or timeout, the same owner tries the paired
+browser extension (`BrowserPageReader`) and then the keyless Internet Archive
+availability endpoint. The browser owns read grants, tab cleanup and redaction;
+the archive snapshot is labeled `Source: Internet Archive` with its timestamp.
+Both `web_search` candidate reads and a direct `web_fetch` use this order.
+A typed `Refused` URL (SSRF/blocklist) never enters either fallback. A source
+that remains unreadable can still use the stored archive body, clearly labeled
+as stale cache.
+
+**Decision: official-source routing in deep mode.** Deep search resolves the
+query's likely named entity through Wikidata (`wbsearchentities` then
+`Special:EntityData`), requires the returned label to overlap the candidate, and
+reads only that entity's declared official website (`P856`). It discovers one
+relevant page from the site's `llms.txt`, then `sitemap.xml`, then the strongest
+query-relevant outbound link from the site root, and labels the evidence
+`Source: official site (Wikidata Q...)`. This route is deep-only so routine
+standard searches do not pay its extra requests or latency. A Wikidata claim is
+a routing hint, never a factual verdict; the dossier still requires a passage
+that supports a query facet.
+
+**Alternatives rejected:** a global cross-owner page cache would leak private
+sources and create an unbounded shared state authority. Re-downloading every
+page preserves freshness but spends the same bytes and turns forever. Using the
+search-provider transport for candidate pages violates the network split in
+`docs/NETWORK.md`. A model-generated summary of a blocked page invents a second
+evidence owner. Treating Wikidata P856 as the answer would confuse an official
+URL with a supported fact. A fixed cache TTL or top-k fallback count would add
+tuning knobs; revalidation is driven by the origin's validators and the archive
+search is bounded by the caller's existing result count.
+
+**Limits:** the archive is a cache, not a trained semantic index; BM25 can miss
+a paraphrase. A stale cache body is still stale even when labeled. Browser
+fallback depends on a connected, authorized extension and may be refused by the
+same read grants. Internet Archive may lack the page, return a blocked snapshot
+or a non-200 capture. Wikidata may be ambiguous or lack P856, and `llms.txt` /
+sitemaps may be absent; the route then falls back to the site root or skips.
+Archive and official-source reads remain subject to the existing body, output,
+cancellation and SSRF bounds. No live availability or answer-quality claim is
+made here. Tests cover archive round-trip, owner isolation, BM25 selection,
+conditional revalidation, stale-cache fallback, offline archive answers,
+Wayback recovery, paired-browser recovery, Wikidata/official-site routing and
+the existing standard/deep/scan paths.

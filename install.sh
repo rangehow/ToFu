@@ -165,8 +165,8 @@ usage() {
     cat <<'EOF'
 Usage: install.sh [OPTIONS]
 
-Install Tofu into a self-contained uv environment (with automatic conda
-fallback on older systems), configure it, start it, and verify it is usable.
+Install a Tofu release that ships the Python application files. For the
+current Rust workspace, see the Docker Compose setup in docs/INSTALL.md.
 
 Common options:
   --dir PATH              Install directory (default: ~/tofu)
@@ -194,8 +194,7 @@ Advanced options:
   --api-key KEY           Legacy compatibility only; leaks into argv/history
 
 Examples:
-  curl -fsSL https://raw.githubusercontent.com/rangehow/ToFu/main/install.sh | bash
-  curl -fsSL .../install.sh | bash -s -- --port 8080 --no-launch
+  bash install.sh --dir /path/to/older-tofu --no-update --no-launch
 
 Troubleshooting: docs/INSTALL.md
 EOF
@@ -319,14 +318,27 @@ fi
 _is_tofu_checkout() {
     [[ -f "$1/server.py" && -f "$1/requirements.txt" && -f "$1/lib/tasks_pkg/__init__.py" ]]
 }
+
+_is_tofu_rust_checkout() {
+    [[ -f "$1/packages/tofu-server/Cargo.toml" && -f "$1/packages/tofu-manager/Cargo.toml" ]] \
+        && ! _is_tofu_checkout "$1"
+}
+
+_require_python_installer_target() {
+    if _is_tofu_rust_checkout "$1"; then
+        printf 'install.sh: %s is a Rust Tofu checkout. See docs/INSTALL.md#docker for the Docker Compose setup.\n' "$1" >&2
+        exit 1
+    fi
+}
+
 # Resolve the caller's checkout BEFORE logs, disk probes or source updates.
 # An explicit --dir always wins; otherwise a local invocation wins over ~/tofu.
 if [[ "$DIR_EXPLICIT" -eq 0 ]]; then
-    if _is_tofu_checkout "$PWD"; then
+    if _is_tofu_checkout "$PWD" || _is_tofu_rust_checkout "$PWD"; then
         INSTALL_DIR="$(pwd -P)"
     elif [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
         _SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-        if _is_tofu_checkout "$_SCRIPT_DIR"; then
+        if _is_tofu_checkout "$_SCRIPT_DIR" || _is_tofu_rust_checkout "$_SCRIPT_DIR"; then
             INSTALL_DIR="$_SCRIPT_DIR"
         fi
     fi
@@ -334,6 +346,7 @@ fi
 [[ "$INSTALL_DIR" != *$'\n'* && "$INSTALL_DIR" != *$'\r'* && "$INSTALL_DIR" != / ]] \
     || usage_error "--dir must be a non-root path without newline characters"
 [[ "$INSTALL_DIR" == /* ]] || INSTALL_DIR="$(pwd)/$INSTALL_DIR"
+_require_python_installer_target "$INSTALL_DIR"
 if [[ -n "$RESULT_JSON" ]]; then
     [[ "$RESULT_JSON" == /* ]] || RESULT_JSON="$(pwd)/$RESULT_JSON"
     [[ ! -e "$RESULT_JSON" && ! -L "$RESULT_JSON" ]] \
@@ -685,6 +698,7 @@ _prepare_source_checkout() {
 
     INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)" \
         || fail "Could not resolve install directory: ${INSTALL_DIR}"
+    _require_python_installer_target "$INSTALL_DIR"
     REQ_FILE="${INSTALL_DIR}/requirements.txt"
     [[ -f "$REQ_FILE" ]] || fail "requirements.txt not found at $REQ_FILE"
     _finalize_install_log_location

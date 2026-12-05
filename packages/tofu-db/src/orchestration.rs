@@ -1550,7 +1550,7 @@ fn settle_human_gate(
     .ok_or_else(|| invalid_data("durable human decision returned no source events"))?;
     let page: Value = decode(&raw, "durable human decision source events")?;
     let status = proof
-        .terminal_status(&page, now_ms as f64 / 1000.0)
+        .terminal_status(&core.definition, &page, now_ms as f64 / 1000.0)
         .ok_or_else(|| conflict("durable human decision no longer matches the pause"))?;
     if !proof.legacy_expiry && !proof.owner_cancel {
         state.final_text = proof.final_text().unwrap_or_default().to_owned();

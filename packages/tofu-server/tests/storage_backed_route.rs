@@ -101,6 +101,9 @@ mod myday_linked;
 mod document_attachments;
 #[path = "support/usage_recovery_read.rs"]
 mod usage_recovery_read;
+#[cfg(target_os = "linux")]
+#[path = "support/attended_deadline.rs"]
+mod attended_deadline;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]
@@ -171,6 +174,8 @@ mod password_session;
 #[cfg(unix)]
 #[path = "support/antigravity_status.rs"]
 mod antigravity_status;
+#[path = "support/antigravity_conversation.rs"]
+mod antigravity_conversation;
 #[cfg(unix)]
 #[path = "support/antigravity_verify.rs"]
 mod antigravity_verify;

@@ -1909,6 +1909,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
+ "tofu-contracts",
  "url",
  "walkdir",
 ]

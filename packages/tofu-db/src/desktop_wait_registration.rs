@@ -47,12 +47,10 @@ pub(crate) fn register(
             "Desktop wait requires a conversation with its own desktop capability",
         )));
     }
-    let agent_id = request.known_agent().map_err(rejection)?;
-    let digest = format!("{:x}", Sha256::digest(format!("id:{agent_id}")));
     let result = request.apply(
         owner,
         &config,
-        &digest[..32],
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
         now_ms,
         || {
             let nonce = uuid::Uuid::new_v4().simple().to_string();
@@ -61,6 +59,7 @@ pub(crate) fn register(
         |operation| {
             let bytes = match operation {
                 Online(node) => {
+                    let agent_id = node["nodeId"].as_str().expect("verified active node");
                     let owner_key = format!("{owner}:{agent_id}");
                     let row = read_record(database, transaction, OBSERVATIONS, &owner_key)?;
                     let observation =
@@ -168,11 +167,17 @@ pub(crate) fn deliver(
     if !request.permits_credential(&credential, now_ms) {
         return Err(forbidden());
     }
-    let mut pending =
-        match request.read_pending(owner, |namespace, key| get(tx, namespace, key), rejection)? {
-            WakeCandidate::Pending(pending) => pending,
-            WakeCandidate::Unchanged(response) => return encode(response),
-        };
+    let mut pending = match request.read_pending(
+        owner,
+        &node["value"],
+        now_ms,
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
+        |namespace, key| get(tx, namespace, key),
+        rejection,
+    )? {
+        WakeCandidate::Pending(pending) => pending,
+        WakeCandidate::Unchanged(response) => return encode(response),
+    };
     let conversation = &pending.conversation;
     let integrity = || {
         rejection(Integrity(
@@ -368,6 +373,15 @@ pub(crate) fn observe(
             updated_at_ms: now_ms,
         },
     )?;
-    serde_json::to_vec(&json!({"observed":true,"newConnection":new_connection,"previousObservedAt":previous_observed_at}))
+    let keys = tofu_contracts::desktop_device_waits::connection_lookup_keys(
+        &observation.agent_id,
+        node["value"]["name"].as_str().unwrap_or(""),
+        |bytes| format!("{:x}", Sha256::digest(bytes)),
+    );
+    serde_json::to_vec(&json!({
+        "observed":true,"newConnection":new_connection,"previousObservedAt":previous_observed_at,
+        "lookupKeys":keys,"connectionEpoch":next["observation"]["connectionEpoch"],
+        "connectedAt":next["observation"]["connectedAt"],
+    }))
         .map_err(io::Error::other)
 }

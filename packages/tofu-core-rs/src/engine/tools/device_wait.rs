@@ -24,7 +24,7 @@ pub(in crate::engine) fn specification() -> &'static Value {
             "type":"function",
             "function":{
                 "name":NAME,
-                "description":"Wait for one of your registered desktop devices. If it is already online, no wait is registered. Otherwise register the wait, tell the user and end your turn. A later device connection can continue this conversation with its existing tools and approvals.",
+                "description":"Wait for your desktop device by ID or name. If it is already online, no wait is registered. Otherwise register the wait, tell the user and end your turn. A later device connection can continue this conversation with its existing tools and approvals.",
                 "parameters":contract["$defs"]["awaitDeviceArguments"],
             },
         })
@@ -35,6 +35,7 @@ pub(in crate::engine) struct Binding {
     pub attempt: String,
     pub turn: String,
     pub worker_claim: Value,
+    pub allow_selector: bool,
 }
 
 pub(in crate::engine) fn enabled(
@@ -104,7 +105,7 @@ pub(super) fn execute(
         ));
     }
     let device = &resolved["device"];
-    if device["agentId"].as_str().is_none() {
+    if !binding.allow_selector && device["agentId"].as_str().is_none() {
         return refused("No active registered device matches that name or ID.".into());
     }
     if cancel.is_cancelled() {

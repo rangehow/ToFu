@@ -11,11 +11,11 @@ use tofu_resource_fabric::{
     command_services::CommandServices,
     joint_placement::check_runtime_requirements,
     migration::{mutate_file, upload_file, SshWorkspaceConnection},
-    network::relay_socket::{HomeWorkspaceCommand, WorkspaceDispatch},
+    network::relay_socket::{CommandNetworkRequest, HomeWorkspaceCommand, WorkspaceDispatch},
     native_workspace::{NativeWorkspaceList, NativeWorkspaceRead, EXECUTE, LIST, READ},
     registered::config_list,
     workspace::{logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, DistributedWorkspace, ResolvedPath, WorkspaceSelector},
-    workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest, WorkspaceExecutionApproval},
+    workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest, WorkspaceExecutionApproval},
     workspace_file::{FilePrefix, WorkspaceReadOperation, WorkspaceReadRequest},
     workspace_mutation::{FileMutation, MutationReceipt, WorkspaceMutationRequest, WorkspaceUploadRequest},
     AccessKind, Inventory, WorkspaceId,
@@ -197,11 +197,17 @@ impl NativeRoutes {
         let (path, link, http) = match target {
             WorkspaceCommandTarget::Local(path) => {
                 let directory = self.open_home_workspace(&inventory, &path).await?;
-                if let Some(approval) = approval {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
-                }
                 if *stop.borrow() {
                     return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false }));
+                }
+                if let Some(approval) = approval {
+                    let network = CommandNetworkRequest::from_services(&request.services);
+                    let reviews = match self.admit_home_command_network(owner, &network).await {
+                        Ok(_) => Vec::new(),
+                        Err(error) => error.get_ref().and_then(|source| source.downcast_ref::<CommandServiceReviews>())
+                            .map(|reviews| reviews.0.clone()).ok_or(error)?,
+                    };
+                    return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::refused_for_reviews(Some(approval), reviews)));
                 }
                 return Ok(WorkspaceDispatch::Local(HomeWorkspaceCommand::new(directory, lease)));
             }
@@ -210,17 +216,20 @@ impl NativeRoutes {
         let node = path.node_id.clone();
         let consumer = Some((&node, link.credential.as_str()));
         let pages = request.services.web().map(|(_, page)| page.clone()).collect();
-        self.check_command_web(owner, consumer, pages).await?;
         request.services.resolve_http(&http)?;
         self.check_command_http(owner, consumer, http).await?;
         check_runtime_requirements(&inventory, &node, &request.runtimes, now).map_err(io::Error::other)?;
+        let service_reviews = self.command_web_reviews(owner, consumer, pages, &config, Some(&inventory)).await?;
         let tcp = request.services.service_ids();
-        if selection.is_some() && !tcp.is_empty() {
+        if !tcp.is_empty() && (selection.is_some() || approval.is_some() || !service_reviews.is_empty()) {
             self.check_tcp_service_placement(owner, Some(&link), &node, &config, &tcp)
                 .await.map_err(io::Error::other)?;
         }
-        if let Some(approval) = approval {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, approval));
+        if *stop.borrow() {
+            return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::Stopped { entered: false }));
+        }
+        if approval.is_some() || !service_reviews.is_empty() {
+            return Ok(WorkspaceDispatch::Remote(WorkspaceExecReply::refused_for_reviews(approval, service_reviews)));
         }
         let (_, resource) = inventory.resource(&path.resource_id).ok_or_else(unavailable)?;
         let root = resource.workspace_root().ok_or_else(unavailable)?.root.path.clone();
@@ -235,7 +244,7 @@ impl NativeRoutes {
             (MutationReceipt::CommandFinished { cancelled: true }, None) => {
                 WorkspaceExecReply::Stopped { entered: true }
             }
-            (MutationReceipt::Refused { detail }, _) => WorkspaceExecReply::Refused { detail, approval: None },
+            (MutationReceipt::Refused { detail }, _) => WorkspaceExecReply::Refused { detail, approval: None, service_reviews: Vec::new() },
             (MutationReceipt::NotStarted, _) => WorkspaceExecReply::Stopped { entered: false },
             _ => WorkspaceExecReply::Unknown {
                 detail: format!("The command on {node} has no confirmed output. Inspect the workspace before retrying."),

@@ -113,7 +113,7 @@ export function openResourceChange(
       renderModelEndpoint(current);
       return;
     }
-    if (intent.operation === 'move_service' || intent.operation === 'rollback_service') {
+    if (intent.operation === 'move_named_service' || intent.operation === 'move_service' || intent.operation === 'rollback_service') {
       renderServiceEndpoint(current);
       return;
     }
@@ -186,6 +186,18 @@ export function openResourceChange(
 
   function renderServiceEndpoint(change: ResourceChange): void {
     const intent = change.preview.intent;
+    if (intent.operation === 'move_named_service') {
+      body.append(el('h3', '', t('devicesPage.change.moveService')));
+      renderFacts([
+        [t('devicesPage.change.httpServiceAddress'), change.preview.address ?? intent.service_id],
+        ...intent.sources.map(([node, endpoint]): [string, string] => [
+          t('devicesPage.change.workspaceSource'), `${node} · ${endpoint}`,
+        ]),
+        [t('devicesPage.change.workspaceTarget'), `${intent.destination} · ${intent.endpoint}`],
+      ]);
+      renderApproval(change, t('devicesPage.change.serviceMoveReview'));
+      return;
+    }
     if (intent.operation !== 'move_service' && intent.operation !== 'rollback_service') return;
     const movement = change.service_endpoint;
     const moving = intent.operation === 'move_service';

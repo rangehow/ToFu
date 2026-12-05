@@ -46,6 +46,8 @@ mod manual_compaction_sql;
 mod orchestration_control;
 #[path = "support/automation_reads.rs"]
 mod automation_reads;
+#[path = "support/project_lead_deliverables.rs"]
+mod project_lead_deliverables;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/router_reads.rs"]

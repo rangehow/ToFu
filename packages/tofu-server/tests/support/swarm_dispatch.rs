@@ -6,6 +6,7 @@ use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use tofu_core_rs::engine::storage_v2::read_attempt;
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const CONVERSATION: &str = "native-swarm-dispatch-proof";
@@ -279,6 +280,11 @@ fn run_roster(
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
     let mut catalog = super::paper_podcast_reads::routing(address, false, revision);
+    // This text fixture carries the full ordinary tool catalog and its tool
+    // receipts through a second parent model round.
+    let text_context_window = 32_768;
+    catalog["document"]["models"][0]["context_window"] = json!(text_context_window);
+    catalog["document"]["offerings"][0]["context_window"] = json!(text_context_window);
     catalog["document"]["offerings"][0]["actual_pricing"] = json!({
         "input":0,"output":0,"cache_read":0,"cache_write":0,
         "currency":"USD","unit":"per_million_tokens"
@@ -414,8 +420,9 @@ fn run_roster(
         let (event, value) = received
             .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
             .unwrap_or_else(|error| {
+                let attempt_state = read_attempt(client, client.owner_id(), attempt, false);
                 panic!(
-                    "missing Swarm provider work: {error}\n{}",
+                    "missing Swarm provider work: {error}; parent={attempt_state:?}; observed={children:?}\n{}",
                     std::fs::read_to_string(&log_path).unwrap()
                 )
             });

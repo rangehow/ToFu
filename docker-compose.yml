@@ -124,7 +124,7 @@ services:
       # ── Trading (disabled by default) ──
       - TRADING_ENABLED=${TRADING_ENABLED:-0}
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:15000/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:15000/api/ready"]
       interval: 30s
       timeout: 5s
       start_period: 30s

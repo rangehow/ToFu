@@ -354,6 +354,20 @@ impl Server {
         self.shutdown.store(true, Ordering::SeqCst);
     }
 
+    /// A foreground deployment owns this source project through final process exit.
+    pub fn stop_source_on_exit(&self) -> Result<(), String> {
+        let root = self.config.source_root.to_string_lossy();
+        let manager = self
+            .manager(&root)
+            .ok_or_else(|| format!("Source project is not managed: {root}"))?;
+        let result = manager.stop("foreground-manager-exit");
+        if result.truthy("ok") {
+            Ok(())
+        } else {
+            Err(result.str_of("message").to_owned())
+        }
+    }
+
     pub fn reload_request(&self) -> Option<Object> {
         self.reload_request.lock().unwrap().as_ref().map(|reload| reload.request.clone())
     }

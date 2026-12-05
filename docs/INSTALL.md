@@ -241,6 +241,12 @@ Wait until `docker compose ps` reports the `tofu` service healthy, then open
 <http://localhost:15000>. If it does not become healthy, run
 `docker compose logs --tail=200 tofu` for the startup cause.
 
+The personal Compose image builds the application with `make build-native`.
+Its entrypoint prepares the mounted data layout, then starts TofuDB or the
+configured storage authority, the resident and HTTP through the Rust manager.
+Compose checks application readiness with `/api/ready`. On container shutdown,
+the manager drains and reaps the processes for that project.
+
 Compose publishes port 15000 on host loopback (`127.0.0.1`) by default. Docker
 bridge NAT makes a request from the host browser look non-loopback inside the
 container, so the Compose profile explicitly admits those bridge peers in

@@ -137,9 +137,17 @@ Verified live on 2026-12-04:
   and bytecode-cache inspection are Rust implementations; the earlier Python
   heredoc follow-up is closed.
 - The Python test tree was not converted test-for-test: 5,904 test files and
-  47,590 test functions were deleted. Rust behavioral suites cover the owners
-  they exercised, but no coverage ledger yet maps each retired test to a Rust
-  replacement or an explicit retirement decision.
+  47,482 `def test…` definitions were deleted at this boundary. Every file is
+  now mapped by
+  [`retired-test-coverage.json`](retired-test-coverage.json): 5,674 files across
+  176 owners name retained Rust/JavaScript suites, 188 files across 24 owners
+  have an explicit retirement reason, and 42 files across 2 owners are recorded
+  as gaps (the Python trading plugin and environment SDK, whose Python
+  backends were deleted without a Rust replacement). `make retired-tests-check`
+  recomputes the owner inventory from the boundary commit and fails on stale
+  counts, missing suites or unclassified owners. The earlier 47,590 figure was
+  not reproducible from the tracked tree; 47,482 counts `\bdef\s+test`
+  occurrences in the matched files.
 - Contract generation is restored as a Rust/TypeScript-only `tofu-xtask`:
   `make contracts` regenerates `generated_api_v1.rs`, the endpoint index,
   `generated_events_v1.rs`, the event TypeScript contract and the 87 golden

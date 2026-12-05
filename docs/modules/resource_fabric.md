@@ -830,6 +830,29 @@ provide a workspace name, ID, or binding URI. A request without a path uses
 the registered primary binding. If there are several bindings with no
 primary, include the intended binding in the path or URI.
 Runtime requirements need fresh toolchain evidence before ranking.
+
+**Problem.** The exact observation key is internal to a network share. A
+caller with a public URL or named service address could not use it to find
+the currently authorized outlet.
+
+**Decision.** In ordinary chat, ask which node can provide a URL or named
+service, optionally from a named workspace. Pass the address directly as
+`placement.network`. Home checks its own access by default. With `workspace`,
+it checks the current binding node's access. The result identifies the
+canonical target, requesting node, eligible provider, and protocol using
+the same placement checks as a public GET, named HTTP read, or named TCP
+connection. Existing report evidence and current grants determine whether
+a shared route is eligible. The query creates no grants, sends no request
+to the destination, and opens no listener. A later request performs its
+own route check. The structured `{target, protocol}` form still looks up an
+exact observation key.
+
+**Alternatives considered.** Asking the caller to construct probe keys or
+choose the source node makes its answer depend on internal identities and
+on where the workspace used to be. Opening a connection during advice
+would consume application traffic and exceed the read-only placement
+contract.
+
 For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named TCP service has an eligible route for the selected command node. The

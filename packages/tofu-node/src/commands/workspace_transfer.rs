@@ -59,22 +59,38 @@ fn execute(
         path::Path,
     };
     use tofu_resource_fabric::{
-        migration::{export_tree, import_tree, read_file_prefix, transport_tree_version},
+        migration::{export_tree, import_tree, transport_tree_version},
         native_workspace::{
-            valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceRead, EXPORT, IMPORT, READ,
-            STREAM_PREFIX, VERSION,
+            valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceList, NativeWorkspaceRead,
+            EXPORT, IMPORT, LIST, READ, STREAM_PREFIX, VERSION,
         },
+        workspace_file::WorkspaceReadOperation,
     };
 
     let shares = crate::config::share_roots();
-    if kind == READ {
-        let command: NativeWorkspaceRead =
-            serde_json::from_value(params).map_err(|_| "Invalid workspace file read.")?;
-        approved_root(node, &command.root_id, &command.root_path, &shares, false)?;
+    if matches!(kind, READ | LIST) {
+        let (root_id, root_path, operation) = if kind == READ {
+            let command: NativeWorkspaceRead =
+                serde_json::from_value(params).map_err(|_| "Invalid workspace file read.")?;
+            (
+                command.root_id,
+                command.root_path,
+                WorkspaceReadOperation::File(command.file),
+            )
+        } else {
+            let command: NativeWorkspaceList =
+                serde_json::from_value(params).map_err(|_| "Invalid workspace directory query.")?;
+            (
+                command.root_id,
+                command.root_path,
+                WorkspaceReadOperation::Directory(command.directory),
+            )
+        };
+        approved_root(node, &root_id, &root_path, &shares, false)?;
         if !valid_transfer_id(id) || credential.is_empty() {
             return Err("The paired link could not authorize the workspace stream.".into());
         }
-        let prefix = match read_file_prefix(Path::new(&command.root_path), &command.file) {
+        let prefix = match operation.read_from(Path::new(&root_path)) {
             Ok(prefix) => prefix,
             Err(error) => return Ok(json!({"file_error": error.to_string()})),
         };

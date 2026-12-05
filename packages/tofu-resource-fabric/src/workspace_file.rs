@@ -1,6 +1,10 @@
-//! Bounded file-prefix reads for a registered workspace. The private Home
-//! socket, paired stream and SSH helper use the same binary prefix frame.
+//! Workspace read requests and bounded replies for the private Home socket,
+//! paired stream and SSH helper.
 
+use crate::{
+    capability::{WORKSPACE_READ, WORKSPACE_SEARCH},
+    workspace_directory::{DirectoryOptions, DirectoryRead},
+};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
 
@@ -20,6 +24,85 @@ pub struct WorkspaceFileRequest {
 pub struct FileRead {
     pub relative: String,
     pub max_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceDirectoryRequest {
+    pub uri: String,
+    pub directory: DirectoryOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WorkspaceReadRequest {
+    File(WorkspaceFileRequest),
+    Directory(WorkspaceDirectoryRequest),
+}
+
+impl WorkspaceReadRequest {
+    pub fn uri(&self) -> &str {
+        match self {
+            Self::File(request) => &request.uri,
+            Self::Directory(request) => &request.uri,
+        }
+    }
+
+    pub fn capability(&self) -> &'static str {
+        match self {
+            Self::File(_) => WORKSPACE_READ,
+            Self::Directory(_) => WORKSPACE_SEARCH,
+        }
+    }
+
+    pub fn validate(&self) -> io::Result<()> {
+        match self {
+            Self::File(request) => validate_limit(request.max_bytes),
+            Self::Directory(request) => request.directory.validate(),
+        }
+    }
+
+    pub fn response_limit(&self) -> usize {
+        match self {
+            Self::File(request) => request.max_bytes,
+            Self::Directory(_) => HARD_READ_MAX_BYTES,
+        }
+    }
+
+    pub fn at(self, relative: String) -> WorkspaceReadOperation {
+        match self {
+            Self::File(request) => WorkspaceReadOperation::File(FileRead {
+                relative,
+                max_bytes: request.max_bytes,
+            }),
+            Self::Directory(request) => WorkspaceReadOperation::Directory(DirectoryRead {
+                relative,
+                options: request.directory,
+            }),
+        }
+    }
+}
+
+pub enum WorkspaceReadOperation {
+    File(FileRead),
+    Directory(DirectoryRead),
+}
+
+impl WorkspaceReadOperation {
+    pub fn max_bytes(&self) -> usize {
+        match self {
+            Self::File(request) => request.max_bytes,
+            Self::Directory(_) => HARD_READ_MAX_BYTES,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn read_from(&self, root: &std::path::Path) -> io::Result<FilePrefix> {
+        match self {
+            Self::File(request) => crate::migration::read_file_prefix(root, request),
+            Self::Directory(request) => crate::migration::list_directory(root, request),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

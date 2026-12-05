@@ -42,6 +42,24 @@ its original posting URL and location fields. Focused posting excerpts retain th
 record identity and choose description passages within the request budget.
 [Ashby public posting API](https://developers.ashbyhq.com/docs/public-job-posting-api)
 
+For publisher-scoped queries, Wikimedia's public search index can locate a
+related article and discover its outbound links to the requested site. ToFu
+ranks the actual link labels, applies the scope again to each destination,
+and includes article provenance. Web fetch reads the publication itself.
+Unscoped queries and reserved hosts skip this route. The shared Wikimedia
+host uses the normal network and URL policy. Its Core REST endpoints are in a
+published migration period, with replacement URLs being announced by Wikimedia.
+[Wikimedia API migration](https://wikitech.wikimedia.org/wiki/API_Portal/Deprecation)
+
+A scoped EUR-Lex query about one numbered act and its legal text
+can use the act-by-act Official Journal record. ToFu checks the document
+identifier and accepts a publisher canonical URL only when it identifies the
+requested original edition. The result carries the publisher's title and
+canonical link, plus the published HTML URL for the article-level read.
+The lookup stops reading the response at the end of its HTML head. A verified
+record can finish a single-publisher query while other engines are pending.
+[EUR-Lex permanent links](https://eur-lex.europa.eu/content/help/data-reuse/linking.html)
+
 Offline verification uses the `http_fetch` Rust tests, the MCP exact route
 and owner-isolation tests, and the resident streaming and tools suite.
 

@@ -573,6 +573,12 @@ fn update_progress(
     Ok(true)
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum ModelPollAuthority {
+    Live,
+    Recovered,
+}
+
 #[derive(Clone, Debug)]
 pub enum Request {
     Create {
@@ -620,6 +626,11 @@ pub enum Request {
         request: tofu_contracts::timer_management::PaidTimerCheck,
         updated_at_ms: u64,
     },
+    RecoverPaidCheck {
+        timer_id: String,
+        request: tofu_contracts::timer_management::PaidTimerRecovery,
+        updated_at_ms: u64,
+    },
     History,
     ActiveListAll {
         limit: usize,
@@ -652,7 +663,7 @@ pub enum Request {
         timer_id: String,
         poll: Map<String, Value>,
         evaluation: Option<tofu_contracts::timer_management::EvaluationAdmission>,
-        settled_model: bool,
+        settled_model: Option<ModelPollAuthority>,
         updated_at_ms: u64,
     },
     Progress {
@@ -681,6 +692,7 @@ impl Request {
                 | Self::ModelTransport { .. }
                 | Self::LiteralCheck { .. }
                 | Self::PaidCheck { .. }
+                | Self::RecoverPaidCheck { .. }
                 | Self::PollAppend { .. }
                 | Self::PollCommit { .. }
                 | Self::Progress { .. }
@@ -733,6 +745,11 @@ impl Request {
                 if request.valid(owner, timer_id) && *updated_at_ms != 0 =>
             {
                 timer_id.len() + request.instruction.len() + request.worker_id.len()
+            }
+            Self::RecoverPaidCheck { timer_id, request, updated_at_ms }
+                if request.valid() && *updated_at_ms != 0 =>
+            {
+                timer_id.len() + request.wallet.len()
             }
             Self::Cancel {
                 timer_id,
@@ -829,6 +846,7 @@ impl Request {
             | Self::ReadModelObservation { timer_id, .. }
             | Self::LiteralCheck { timer_id, .. }
             | Self::PaidCheck { timer_id, .. }
+            | Self::RecoverPaidCheck { timer_id, .. }
             | Self::PollAppend { timer_id, .. }
             | Self::PollCommit { timer_id, .. }
             | Self::Progress { timer_id, .. }
@@ -1095,6 +1113,8 @@ pub(crate) fn execute(
             model_transport::execute(database, tx, timer_id, request, *updated_at_ms),
         Request::PaidCheck { timer_id, request, updated_at_ms } =>
             start_paid_check(database, tx, timer_id, request, *updated_at_ms),
+        Request::RecoverPaidCheck { timer_id, request, updated_at_ms } =>
+            model_transport::recover_paid_check(database, tx, timer_id, request, *updated_at_ms),
         Request::LiteralCheck { timer_id, request, updated_at_ms } => {
             use tofu_contracts::timer_management::{
                 evaluation_poll_id, evaluation_refusal, literal_condition, literal_due_at, literal_result,
@@ -1134,7 +1154,7 @@ pub(crate) fn execute(
                 .map_err(|_| invalid_input("Invalid literal timer poll"))?;
             execute(database, tx, &Request::PollCommit {
                 timer_id: timer_id.clone(), poll, evaluation: Some(evaluation),
-                settled_model: false, updated_at_ms: *updated_at_ms,
+                settled_model: None, updated_at_ms: *updated_at_ms,
             })?;
             Ok(Some(serde_json::to_vec(&json!({
                 "outcome":decision,"reason":reason,"poll_count":request.poll_count + 1,
@@ -1250,7 +1270,7 @@ pub(crate) fn execute(
             let timer = read_document(database, tx, timer_id)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "timer not found"))?;
             if let Some(admission) = evaluation {
-                if admission.payer.is_some() && !settled_model {
+                if admission.payer.is_some() && settled_model.is_none() {
                     return Err(invalid_input("Paid timer results require a settled provider receipt"));
                 }
                 if tofu_contracts::timer_management::evaluation_refusal(
@@ -1291,10 +1311,16 @@ pub(crate) fn execute(
                 if response["advanced"] != true {
                     return Err(conflict("Timer evaluation did not publish a new poll"));
                 }
-                crate::worker_job::settle_timer_evaluation(
-                    database, tx, timer_id, admission, text_field(poll, "poll_id")?,
-                    *updated_at_ms,
-                )?;
+                let poll_id = text_field(poll, "poll_id")?;
+                if matches!(settled_model, Some(ModelPollAuthority::Recovered)) {
+                    crate::worker_job::retire_recovered_timer(
+                        database, tx, timer_id, admission, Some(poll_id), *updated_at_ms,
+                    )?;
+                } else {
+                    crate::worker_job::settle_timer_evaluation(
+                        database, tx, timer_id, admission, poll_id, *updated_at_ms,
+                    )?;
+                }
             }
             Ok(Some(serde_json::to_vec(&response).unwrap()))
         }

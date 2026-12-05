@@ -323,6 +323,56 @@ fn supported_kind(
     }
 }
 
+const PROJECT_MAILBOX_NAMESPACE: &str = "project.conversation_messages.v1";
+
+fn project_mailbox_transport(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+) -> Option<&'static str> {
+    let raw = payload.get("project_mailbox_binding")?.as_str()?;
+    let binding: Value = serde_json::from_str(raw).ok()?;
+    if !binding.as_object().is_some_and(|fields| fields.len() == 3)
+        || binding["owner"].as_u64() != Some(owner)
+        || payload.get("user_id").and_then(Value::as_u64) != Some(owner)
+        || payload.get("tenant_id").is_some_and(|tenant| tenant != "")
+        || payload.get("namespace").and_then(Value::as_str) != Some(PROJECT_MAILBOX_NAMESPACE)
+        || !binding["project"].as_str().is_some_and(|project| !project.is_empty() && project.chars().count() <= 4096)
+        || !binding["recipient"].as_str().is_some_and(|recipient| !recipient.is_empty() && recipient.chars().count() <= 256)
+    {
+        return None;
+    }
+    let digest = format!("{:x}", Sha256::digest(raw.as_bytes()));
+    let key = payload.get("key")?.as_str()?;
+    let suffix = key.strip_prefix(&digest)?;
+    let message_id = |id: &str| id.len() == 36 && id.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 8 | 13 | 18 | 23) { byte == b'-' }
+        else { byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) }
+    });
+    let number = |raw: &str| raw.parse::<u64>().ok().filter(|number| number.to_string() == raw);
+    let message_slot = suffix.strip_prefix(":message:").is_some_and(message_id);
+    let arrival_slot = suffix.strip_prefix(":arrival:").and_then(number).is_some_and(|ticket| ticket > 0);
+    let segment_slot = suffix.strip_prefix(":segment:").and_then(number).is_some();
+    let ticket_counter = suffix == ":tickets";
+    match operation {
+        "record.get" if suffix.is_empty() || message_slot || arrival_slot || segment_slot || ticket_counter => Some("query"),
+        "record.put" => {
+            let value = payload.get("value")?.as_object()?;
+            let expected = payload.get("expected_version").and_then(Value::as_u64);
+            let valid = (ticket_counter && !payload.contains_key("expected_version") && value.len() == 1
+                    && value.get("messageId").and_then(Value::as_str).is_some_and(message_id))
+                || (message_slot && expected.is_some() && value.len() == 1
+                    && value.get("ticket").and_then(Value::as_u64).is_some_and(|ticket| ticket > 0))
+                || (arrival_slot && expected == Some(0)
+                    && ((value.len() == 1 && value.get("void") == Some(&Value::Bool(true)))
+                        || (value.get("id").and_then(Value::as_str).is_some_and(message_id)
+                            && value.get("state").and_then(Value::as_str) == Some("submitted"))));
+            valid.then_some("command")
+        }
+        _ => None,
+    }
+}
+
 fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     let text = |field| payload.get(field).and_then(Value::as_str);
     let Some(suffix) = text("key").and_then(|key| key.strip_prefix(&format!("{owner}:"))) else {
@@ -701,7 +751,7 @@ impl SessionTransport for SqlSession {
             "timer.poll.commit" if self.worker_owner_scope
                 && payload.get("evaluation").is_some_and(Value::is_object) => Some("command"),
             "timer.update" if self.worker_owner_scope
-                && ["evaluation", "literal_check", "model_transport", "paid_check"].iter()
+                && ["evaluation", "literal_check", "model_transport", "paid_check", "paid_recover"].iter()
                     .any(|key| payload.get(*key).is_some_and(Value::is_object)) => Some("command"),
             "timer.update" if payload.get("delivery").is_some_and(Value::is_object) => Some("command"),
             "timer.update" => {
@@ -895,7 +945,13 @@ impl SessionTransport for SqlSession {
             _ => None,
         }
         .filter(|_| payload.get("task_id").and_then(Value::as_str).and_then(attempt_id).is_some());
-        let kind = if timer_watch || conversation_attempt_scope.is_some() {
+        let mailbox_transport = project_mailbox_transport(self.owner, operation, payload);
+        if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
+            return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
+        }
+        let kind = if mailbox_transport.is_some() {
+            mailbox_transport
+        } else if timer_watch || conversation_attempt_scope.is_some() {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind
@@ -999,7 +1055,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
+            || (operation == "record.put" && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && !discovery_publication && !discovery_review && !cached_discovery && !survey_map)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -1024,6 +1080,7 @@ impl SessionTransport for SqlSession {
             || ((paper_library_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
+                && mailbox_transport.is_none()
                 && device_wait_kind.is_none()
                 && resource_kind.is_none()
                 && !myday_record
@@ -1060,6 +1117,9 @@ impl SessionTransport for SqlSession {
             ));
         }
         let mut body = payload.clone();
+        if mailbox_transport.is_some() {
+            body.remove("project_mailbox_binding");
+        }
         if timer_watch {
             body.remove("timer_schedule");
         }
@@ -1170,6 +1230,7 @@ impl SessionTransport for SqlSession {
                                 schema.remove("projectConsultationTextDependencies");
                                 schema.remove("projectConsultationLinkedRework");
                                 schema.remove("projectConsultationSegmentedGrants");
+                                schema.remove("projectScopeChangesWrite");
                                 schema.remove("projectDispatchLegacyCutover");
                             }
                         }
@@ -1239,6 +1300,36 @@ impl SessionTransport for SqlSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_mailbox_transport_admits_only_the_bound_owner_and_append_slots() {
+        let binding = r#"{"owner": 7, "project": "/owned", "recipient": "worker"}"#;
+        let mailbox = format!("{:x}", Sha256::digest(binding.as_bytes()));
+        let id = "ee7c35cf-31de-4ebc-8657-a52f61195072";
+        let payload = json!({
+            "user_id":7,"namespace":PROJECT_MAILBOX_NAMESPACE,"project_mailbox_binding":binding,
+            "key":format!("{mailbox}:arrival:1"),"value":{"id":id,"state":"submitted"},"expected_version":0,
+        });
+        let transport = |owner, operation, payload: &Value| {
+            project_mailbox_transport(owner, operation, payload.as_object().unwrap())
+        };
+        assert_eq!(transport(7, "record.put", &payload), Some("command"));
+        assert_eq!(transport(8, "record.put", &payload), None);
+        let mut altered = payload.clone();
+        altered["key"] = json!(format!("{}:arrival:1", "0".repeat(64)));
+        assert_eq!(transport(7, "record.get", &altered), None);
+        altered["key"] = json!(mailbox);
+        assert_eq!(transport(7, "record.get", &altered), Some("query"));
+        assert_eq!(transport(7, "record.put", &altered), None);
+        altered = payload.clone();
+        altered["expected_version"] = json!(1);
+        assert_eq!(transport(7, "record.put", &altered), None);
+        altered["key"] = json!(format!("{mailbox}:message:{id}"));
+        altered["value"] = json!({"segment":0});
+        assert_eq!(transport(7, "record.put", &altered), None);
+        altered["value"] = json!({"ticket":2});
+        assert_eq!(transport(7, "record.put", &altered), Some("command"));
+    }
 
     #[test]
     fn staging_marker_alone_does_not_enable_sql_consultation_dispatch() {

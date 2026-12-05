@@ -453,6 +453,17 @@ fn commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     if verify_linked_rework && linked_rework_rows == 0 {
         return Err(invalid_message("Missing linked rework witness").into());
     }
+    if payload.contains_key("coordination_binding_version") {
+        use tofu_contracts::project_dispatch::COORDINATION_BINDING_NAMESPACE as namespace;
+        let version = revision(payload, "coordination_binding_version")?;
+        if headless || version == 0 {
+            return Err(invalid_message("Missing coordination binding witness").into());
+        }
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        if record_get(session, namespace, &key)?["version"].as_i64() != Some(version) {
+            return fail("database_conflict", "Dispatch coordination binding changed");
+        }
+    }
     let empty_witnesses = Value::Array(Vec::new());
     require_turn_witnesses(session, owner, payload.get("turn_witnesses").unwrap_or(&empty_witnesses))?;
 

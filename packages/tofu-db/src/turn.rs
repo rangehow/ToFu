@@ -541,6 +541,7 @@ fn apply_attended_input_edit(
 pub struct AttemptDispatchWorkerRequest {
     pub attempt_id: String,
     pub project_assignment: Option<String>,
+    pub project_scope_change_id: Option<String>,
     pub user_id: u64,
     pub principal: Value,
     pub tenant_label: String,
@@ -6003,6 +6004,7 @@ pub(crate) fn create_pair(
                 attempt_id: request.output_attempt_id.clone(),
                 user_id: owner,
                 project_assignment: None,
+                project_scope_change_id: None,
                 principal,
                 tenant_label,
                 priority: 100,
@@ -12217,6 +12219,12 @@ pub(crate) fn attempt_dispatch_worker(
             assignment_id, &request.principal["tenant_id"],
         )?;
     }
+    if let Some(change_id) = &request.project_scope_change_id {
+        project_birth::check_scope_cancellation(
+            database, transaction, &loaded.document, &loaded.conversation_id,
+            &request.principal["tenant_id"], change_id,
+        )?;
+    }
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
     let job_payload = json!({
         "contract": "tofu.conversation-attempt-job/v1",
@@ -12252,6 +12260,9 @@ pub(crate) fn attempt_dispatch_worker(
         .get("taskId")
         .and_then(Value::as_str)
         .ok_or_else(|| invalid_data("attempt task identity is malformed"))?;
+    if request.project_scope_change_id.is_some() && !existing_task_id.is_empty() {
+        return Err(conflict("Use the existing worker job for scope cancellation"));
+    }
     let replay = if existing_task_id.is_empty() {
         if loaded.document.get("status").and_then(Value::as_str) != Some("pending")
             || turn.document.get("status").and_then(Value::as_str) != Some("pending")
@@ -12291,7 +12302,7 @@ pub(crate) fn attempt_dispatch_worker(
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_data("worker enqueue response is malformed"))?;
-    let job = enqueued
+    let mut job = enqueued
         .get("job")
         .cloned()
         .ok_or_else(|| invalid_data("worker enqueue job is missing"))?;
@@ -12315,6 +12326,17 @@ pub(crate) fn attempt_dispatch_worker(
         }
         bound
     };
+    if request.project_scope_change_id.is_some() {
+        let receipt = crate::worker_job::request_cancel(
+            database, transaction, &task_id, request.user_id, request.now_ms, "project_scope_change",
+        )?.ok_or_else(|| conflict("Scope cancellation lost its worker job"))?;
+        let receipt: Value = serde_json::from_slice(&receipt)
+            .map_err(|_| invalid_data("Invalid scope cancellation receipt"))?;
+        if receipt["accepted"] != true || receipt["job"]["taskId"] != task_id {
+            return Err(conflict("Cancellation-only job was not signaled"));
+        }
+        job = receipt["job"].clone();
+    }
     let mut response = Map::from_iter([
         (
             "created".to_owned(),
@@ -14782,6 +14804,7 @@ pub(crate) fn attempt_create(
                 attempt_id: request.attempt_id.clone(),
                 user_id: owner,
                 project_assignment: None,
+                project_scope_change_id: None,
                 principal: dispatch.principal.clone(),
                 tenant_label: dispatch.tenant_label.clone(),
                 priority: 100,

@@ -292,20 +292,26 @@ tofu://home/workspace/<resource>/<relative>
 - **Problem.** A chat tool can retain a physical path after the workspace has
   moved, and it may have no filesystem access to the new host.
 - **Decision.** In ordinary owner chat on a Linux Home, `resource_query`
-  returns the logical address of each binding. Append the relative file path
-  and use the ordinary `read_file` or `read_files` tool. Home resolves the
-  current binding and read grant on each request, including after migration or
-  rollback. Reads preserve the existing tool's byte and line range behavior.
+  returns the logical address of each binding. Browse it with the ordinary
+  `list_files` tool and pass any returned file address directly to
+  `read_files`. Home resolves the current binding on each request, including
+  after migration or rollback. Listing requires `workspace.search` at the
+  requested directory and covers entries in that subtree. Reading a file
+  requires `workspace.read` and preserves the existing byte and line ranges.
   File bytes travel directly from Home storage, over the authenticated paired
   stream on POSIX nodes advertising `workspace_read`, or through the pinned
   SSH connection with the installed `tofu-fabric workspace-transport-v1`
-  helper supporting `read`. The transport accepts regular files and confines
-  every opened path component to the registered root without following symlinks.
+  helper supporting `read`. Browsing uses the same bounded workspace reply
+  on Home, on paired nodes advertising `workspace_list`, and through the SSH
+  helper's `list` operation. Listings honor the ordinary directory options and
+  report when the existing workspace reply size bounds the result. Every opened
+  path component stays under the registered root. Listings emit usable addresses
+  for regular files and directories and skip symlinks and special files.
 - **Alternatives considered.** Physical addresses expose placement and become
   stale after cutover. Mounting all roots makes the file namespace and access
   lifecycle depend on operating system mounts. The logical address gives the
-  existing chat tools a portable read target. Directory listing, edits and
-  commands still use their current project execution paths.
+  existing chat tools a portable directory and file target. Edits and commands
+  still use their current project execution paths.
 
 ## SSH adapter & agentless discovery
 

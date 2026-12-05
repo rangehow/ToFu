@@ -17,8 +17,7 @@ use std::{
 use tofu_resource_fabric::{
     migration::TreeVersion,
     native_workspace::{
-        valid_transfer_id, NativeWorkspaceCommand, NativeWorkspaceRead, EXPORT, IMPORT, READ,
-        VERSION,
+        valid_transfer_id, NativeWorkspaceCommand, EXPORT, IMPORT, LIST, READ, VERSION,
     },
     workspace_file::{FilePrefix, PREFIX_HEADER_BYTES},
 };
@@ -80,15 +79,17 @@ impl WorkspaceBridge {
         &self,
         routes: &NativeRoutes,
         link: &Link,
-        params: NativeWorkspaceRead,
+        operation: &'static str,
+        params: Value,
+        max_bytes: usize,
     ) -> io::Result<FilePrefix> {
-        let max_bytes = params.file.max_bytes;
-        let params = serde_json::to_value(params).map_err(io::Error::other)?;
         let (reader, writer) = LocalStream::pair()?;
         reader.set_nonblocking(true)?;
         let mut reader = UnixStream::from_std(reader)?;
         let command = async {
-            let receipt = self.offer(routes, link, READ, params, Some(writer)).await?;
+            let receipt = self
+                .offer(routes, link, operation, params, Some(writer))
+                .await?;
             if receipt["read"] == true {
                 Ok(())
             } else if let Some(detail) = receipt["file_error"].as_str() {
@@ -120,7 +121,7 @@ impl WorkspaceBridge {
         };
         if let Some(stream) = stream {
             let method = match command {
-                EXPORT | READ => Method::PUT,
+                EXPORT | READ | LIST => Method::PUT,
                 IMPORT => Method::GET,
                 _ => return Err(unavailable()),
             };

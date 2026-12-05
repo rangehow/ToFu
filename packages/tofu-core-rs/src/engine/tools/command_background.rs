@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tofu_storage_client::{StorageBackend, StorageV2Client};
 use tofu_tasks_handlers::handlers::gateway_project::build_background_completion_envelope;
 
@@ -25,6 +25,119 @@ pub(super) fn missing_destination() -> ToolRun {
             "message":"Background command completion requires a Turn in its own saved conversation.",
             "nextAction":"Run the command without background:true."
         }).to_string(),
+    }
+}
+
+pub(in crate::engine) fn kill_specification() -> Value {
+    json!({"type":"function","function":{
+        "name":"kill",
+        "description":"Stop an explicit local background command by its handle in this conversation.",
+        "parameters":{"type":"object","properties":{
+            "id":{"type":"string"},
+            "ids":{"type":"array","items":{"type":"string"}},
+            "command_id":{"type":"string","description":"Legacy spelling for id."}
+        }}
+    }})
+}
+
+pub(in crate::engine) fn permits_stop(context: &Map<String, Value>) -> bool {
+    cfg!(target_os = "linux")
+        && ProductionToolPort::permits_owner_conversation_tools(context)
+        && !context
+            .get("disabledTools")
+            .or_else(|| context.get("disabled_tools"))
+            .and_then(Value::as_array)
+            .is_some_and(|names| {
+                names
+                    .iter()
+                    .any(|name| name == "kill" || name == "kill_background_command")
+            })
+}
+
+pub(super) fn kill(port: &ProductionToolPort, args: &Value, cancel: &CancelToken) -> ToolRun {
+    #[cfg(target_os = "linux")]
+    if port.command_stop_allowed && !port.conversation_id.is_empty() && !cancel.is_cancelled() {
+        if let (Some(root), Some(storage), Some(registry)) = (
+            &port.command_background_root,
+            &port.storage_client,
+            &port.registry,
+        ) {
+            if storage.owner_id() == port.owner_user_id
+                && registry.owns_active_conversation(
+                    port.owner_user_id,
+                    &port.task_id,
+                    &port.conversation_id,
+                )
+            {
+                return kill_owned(port, args, root, storage, registry);
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (port, args, cancel);
+    ToolRun::RefusedBeforeEntry {
+        reason: "Background command stop requires the owning saved conversation.".into(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn kill_owned(
+    port: &ProductionToolPort,
+    args: &Value,
+    root: &std::path::Path,
+    storage: &StorageV2Client,
+    registry: &crate::engine::resident::ActiveTurnRegistry,
+) -> ToolRun {
+    let list = args["ids"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let single = args["id"].as_str().or_else(|| args["command_id"].as_str());
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = single
+        .into_iter()
+        .chain(list.iter().filter_map(Value::as_str))
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && seen.insert(*id))
+        .collect();
+    if ids.is_empty() || list.iter().any(|value| !value.is_string()) {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "A background command handle is required.".into(),
+        };
+    }
+    let targets: Option<Vec<_>> = ids
+        .into_iter()
+        .map(|id| {
+            registry
+                .owned_background_supervisor(port.owner_user_id, &port.conversation_id, id)
+                .map(|identity| (id, identity))
+        })
+        .collect();
+    let Some(targets) = targets else {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "A background command is unavailable in this conversation.".into(),
+        };
+    };
+    let mut results = Vec::new();
+    let mut accepted = false;
+    for (id, identity) in targets {
+        let signalled = super::command_background_records::request_stop(
+            root,
+            storage,
+            &port.conversation_id,
+            id,
+            &identity,
+        )
+        .unwrap_or(false);
+        accepted |= signalled;
+        let outcome = tofu_tasks_handlers::handlers::gateway_project::format_kill_handle_outcome(
+            id, "command", "running", signalled, false,
+        );
+        results.push(outcome["line"].as_str().unwrap_or_default().to_owned());
+    }
+    ToolRun::Finished {
+        output: results.join("\n"),
+        is_error: !accepted,
     }
 }
 
@@ -251,6 +364,11 @@ pub(in crate::engine) struct Completion {
 }
 
 impl Completion {
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn supervisor_identity(&self) -> Value {
+        self.record.supervisor_identity().clone()
+    }
+
     pub(in crate::engine) fn started_at_ms(&self) -> Option<u64> {
         #[cfg(target_os = "linux")]
         {
@@ -376,6 +494,9 @@ pub(super) fn receipt_payload(
     timestamp: u64,
 ) -> Value {
     let mut status_fields = json!({"timedOut":outcome.timed_out});
+    if outcome.cancelled {
+        status_fields["interrupted"] = json!(true);
+    }
     if let Some(code) = outcome.exit_code {
         status_fields["exitCode"] = json!(code);
     }

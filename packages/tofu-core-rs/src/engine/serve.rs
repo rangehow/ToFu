@@ -2762,6 +2762,19 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
+    let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
+        && super::tools::command_background::permits_stop(&attempt_config);
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != "kill"
+            && spec["function"]["name"] != "kill_background_command");
+    }
+    if background_stop_allowed {
+        let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
+        if let Some(specs) = specs.as_array_mut() {
+            specs.push(super::tools::command_background::kill_specification());
+        }
+    }
+
     let timer_management_allowed = !restricted_project
         && !attended_checkpoint
         && !conversation_id.is_empty()

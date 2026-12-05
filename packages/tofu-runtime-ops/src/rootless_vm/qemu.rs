@@ -17,7 +17,7 @@ fn version_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"QEMU emulator version\s+(\d+)\.(\d+)(?:\.(\d+))?").unwrap())
 }
 
-fn qemu_unavailable(msg: impl Into<String>) -> OpsError {
+pub(super) fn qemu_unavailable(msg: impl Into<String>) -> OpsError {
     OpsError::new("QemuUnavailableError", msg)
 }
 
@@ -169,21 +169,49 @@ pub fn op_qemu_probe_plan(payload: &Value) -> OpsResult<Value> {
             let probe_dir = req_str(payload, "probe_dir")?;
             let qemu = req_str(payload, "qemu")?;
             let qmp_path = req_str(payload, "qmp_path")?;
-            Ok(json!({
-                "argv": [
-                    python, launcher, "--no-jail", "--host-tmpdir", probe_dir,
-                    qemu, "-machine", "none", "-accel", "tcg,thread=multi",
-                    "-nodefaults", "-display", "none", "-nic", "none", "-S",
-                    "-qmp", format!("unix:{qmp_path},server=on,wait=off"),
-                    "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
-                ],
-                "stdin": Value::Null,
-            }))
+            let mut argv = vec![
+                python,
+                launcher,
+                "--no-jail",
+                "--host-tmpdir",
+                probe_dir,
+                qemu,
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+            argv.extend(diskless_preflight_arguments(qmp_path));
+            Ok(json!({"argv": argv, "stdin": Value::Null}))
         }
         _ => Err(OpsError::value_error(format!(
             "unknown QEMU probe kind: {kind}"
         ))),
     }
+}
+
+pub(super) fn diskless_preflight_arguments(qmp_path: &str) -> Vec<String> {
+    let mut args = [
+        "-machine",
+        "none",
+        "-accel",
+        "tcg,thread=multi",
+        "-nodefaults",
+        "-display",
+        "none",
+        "-nic",
+        "none",
+        "-S",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect::<Vec<_>>();
+    args.extend([
+        "-qmp".to_owned(),
+        format!("unix:{qmp_path},server=on,wait=off"),
+        "-sandbox".to_owned(),
+        "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny".to_owned(),
+    ]);
+    args
 }
 
 pub fn op_qemu_parse_probe(payload: &Value) -> OpsResult<Value> {

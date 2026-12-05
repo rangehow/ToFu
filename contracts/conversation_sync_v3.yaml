@@ -2572,6 +2572,12 @@ components:
             - {type: 'null'}
         providerFinishReason:
           oneOf: [{type: string}, {type: 'null'}]
+        finishReason:
+          description: Engine terminal finish reason recorded with the settlement (legacy readers).
+          oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
+        usage:
+          description: Token accounting captured with the terminal settlement.
+          $ref: '#/components/schemas/JsonObject'
         error:
           oneOf:
             - $ref: '#/components/schemas/JsonObject'
@@ -2608,6 +2614,12 @@ components:
             - {type: 'null'}
         providerFinishReason:
           oneOf: [{type: string}, {type: 'null'}]
+        finishReason:
+          description: Engine terminal finish reason recorded with the settlement (legacy readers).
+          oneOf: [{type: string, maxLength: 64}, {type: 'null'}]
+        usage:
+          description: Token accounting captured with the terminal settlement.
+          $ref: '#/components/schemas/JsonObject'
         error:
           oneOf:
             - $ref: '#/components/schemas/JsonObject'

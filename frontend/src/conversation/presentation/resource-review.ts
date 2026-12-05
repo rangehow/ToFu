@@ -57,6 +57,10 @@ function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null 
     return { operation: request.operation, endpoint: request.endpoint, follow_delegated_providers: true,
       ...(request.paired_nodes ? { paired_nodes: true } : {}) };
   }
+  if (request.operation === 'set_public_web_audience' && isPublicPageAddress(request.endpoint)
+      && request.scope === 'page' && request.paired_nodes === true) {
+    return { operation: request.operation, endpoint: request.endpoint, scope: 'page', paired_nodes: true };
+  }
   return null;
 }
 
@@ -91,6 +95,11 @@ function networkReview(value: unknown): ToolResourceReview | null {
         || typeof network.consumer !== 'string' || !network.consumer
         || (network.consumer !== 'home') !== (request.paired_nodes === true)) return null;
     return { request, label: 'tool.namedServiceShareApprovalRequired' };
+  }
+  if (request?.operation === 'set_public_web_audience') {
+    if (network.reason !== 'paired_audience_missing' || network.target !== request.endpoint
+        || typeof network.consumer !== 'string' || !network.consumer || network.consumer === 'home') return null;
+    return { request, label: 'tool.publicWebAudienceApprovalRequired' };
   }
   if (request?.operation !== 'share_public_page' || request.endpoint !== network.target) return null;
   if (network.reason === 'share_missing') return { request, label: 'tool.publicWebShareApprovalRequired' };

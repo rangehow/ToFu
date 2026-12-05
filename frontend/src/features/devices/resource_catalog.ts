@@ -6,8 +6,13 @@ import { reachabilityBadgeClass, reachabilityLabel } from './labels';
 import type { OpenResourceObservations } from './resource_observations';
 import type {
   DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
-  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary,
+  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary, ResourceChangeRequest,
 } from './model';
+
+type WebShareReview = Extract<ResourceChangeRequest, {
+  operation: 'share_public_page' | 'share_public_site';
+}>;
+export type ResourceCatalogReview = DiscoveredResourceReview | WebShareReview;
 
 export interface ResourceCatalogSelection {
   id: string;
@@ -43,6 +48,7 @@ interface ResourceRow extends ResourceCatalogSelection {
   observationNode?: string;
   providers?: readonly (FabricNetworkResourceProvider & { name: string; reviewable?: boolean })[];
   review?: DiscoveredResourceReview;
+  webScope?: 'public_page' | 'public_site';
 }
 
 const networkKindLabels = {
@@ -167,11 +173,23 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       key: 'network/' + asset.kind + '/' + asset.id, id: asset.id, name: asset.name, address: asset.address,
       kind: t(networkKindLabels[asset.kind]), location: '', status,
       capabilities: asset.access.map(access => t(accessLabels[access])), details: [], providers,
+      ...(asset.kind !== 'service' && { webScope: asset.kind }),
       ...(needsReview && { registration: { kind: 'service' } }),
       ...(needsReview && offered?.reviewable && { review: { operation: 'share_named_service', service_id: asset.address } }),
     });
   }
   return result.sort((left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key));
+}
+
+/** Recognize a complete address in search. The review API admits and canonicalizes the target. */
+function webAddress(value: string): URL | undefined {
+  const authority = /^https?:\/\/([^/\\?#\s]+)/i.exec(value)?.[1];
+  if (!authority || authority.includes('@') || /[\s\\?#\p{Cc}]/u.test(value)) return;
+  try {
+    return new URL(value);
+  } catch {
+    return;
+  }
 }
 
 export interface ResourceCatalogState {
@@ -184,7 +202,7 @@ export function renderResourceCatalog(
   center: FabricResourceCenter,
   state: ResourceCatalogState,
   ask: (resource: ResourceCatalogSelection) => void,
-  review?: (request: DiscoveredResourceReview, focusKey: string) => void,
+  review?: (request: ResourceCatalogReview, focusKey: string) => void,
   observe?: OpenResourceObservations,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
@@ -192,16 +210,18 @@ export function renderResourceCatalog(
   const field = createField({ label: t('devicesPage.resources.search'), value: state.query, size: 'sm' });
   const input = field.control as HTMLInputElement;
   input.type = 'search';
+  if (review) input.placeholder = t('devicesPage.resources.searchOrPaste');
   input.dataset.focusKey = 'resource-search';
   const list = el('div', 'resource-catalog__list');
   const all = rows(center);
-  const reviewButton = (request: DiscoveredResourceReview, key: string, subject: string) => {
+  const reviewButton = (request: ResourceCatalogReview, key: string, subject: string,
+    label = t('devicesPage.change.review')) => {
     const button = createButton({
-      label: t('devicesPage.change.review'), variant: 'secondary', size: 'sm',
+      label, variant: 'secondary', size: 'sm',
       onClick: () => { if (!state.reviewing) review?.(request, key); },
     });
     button.dataset.focusKey = key;
-    button.setAttribute('aria-label', `${t('devicesPage.change.review')} · ${subject}`);
+    button.setAttribute('aria-label', `${label} · ${subject}`);
     if (state.reviewing) button.setAttribute('aria-disabled', 'true');
     if (state.reviewing === key) button.setAttribute('aria-busy', 'true');
     return button;
@@ -210,12 +230,19 @@ export function renderResourceCatalog(
   function update(): void {
     const entered = state.query.trim();
     const query = entered.toLocaleLowerCase();
-    const matches = all.filter(row => [
+    const web = webAddress(entered);
+    const site = web && `${web.origin}/`;
+    const coversWebAddress = (row: ResourceRow) => !!web && (
+      (row.webScope === 'public_page' && row.address === web.href)
+      || (row.webScope === 'public_site' && row.address === site)
+    );
+    const matches = all.filter(row => coversWebAddress(row) || [
       row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities, ...row.details,
       ...(row.providers ?? []).flatMap(provider => [provider.name, provider.node_id, provider.protocol]),
     ].some(value => value.toLocaleLowerCase().includes(query)));
-    const items = matches.map(row => {
+    const items: HTMLElement[] = matches.map(row => {
       const address = row.bindings?.find(binding => binding === entered) ?? row.address;
+      const chatAddress = coversWebAddress(row) ? web?.href : address;
       const facts = row.details.filter(value => value !== address);
       const item = el('details', 'resource-catalog__item');
       item.open = state.expanded.has(row.key);
@@ -273,7 +300,7 @@ export function renderResourceCatalog(
           label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
           onClick: () => ask({
             id: row.id, name: row.name,
-            ...(address && { address }),
+            ...(chatAddress && { address: chatAddress }),
             ...(row.registration && { registration: row.registration }),
           }),
         });
@@ -303,6 +330,25 @@ export function renderResourceCatalog(
       item.append(summary, detail);
       return item;
     });
+    if (review && web && site && !matches.some(coversWebAddress)) {
+      const newShares: WebShareReview[] = [
+        { operation: 'share_public_site', endpoint: site, paired_nodes: true, follow_delegated_providers: true },
+      ];
+      if (web.href !== site) {
+        newShares.unshift({
+          operation: 'share_public_page', endpoint: web.href, paired_nodes: true, follow_delegated_providers: true,
+        });
+      }
+      items.unshift(...newShares.map(request => {
+        const row = el('div', 'resource-catalog__item resource-catalog__web-review');
+        const label = t(request.operation === 'share_public_page'
+          ? 'devicesPage.change.sharePublicPage' : 'devicesPage.change.sharePublicSite');
+        const key = `review-resource:${request.operation}:${request.endpoint}`;
+        row.append(el('code', 'resource-catalog__address', request.endpoint),
+          reviewButton(request, key, request.endpoint, label));
+        return row;
+      }));
+    }
     list.replaceChildren(...items);
     if (!items.length) {
       const empty = el('p', 'resource-catalog__empty', t(query ? 'devicesPage.resources.noMatches' : 'devicesPage.resources.empty'));

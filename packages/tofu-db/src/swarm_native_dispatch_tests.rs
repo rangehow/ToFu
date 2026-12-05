@@ -19,7 +19,7 @@ fn catalog(pricing: u64) -> Value {
 
 #[test]
 fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_worker_job() {
-    for price in [0, 1] {
+    for (price, dependent) in [(0, false), (1, false), (0, true)] {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();
         let mut call = |operation, owner, payload, command| {
@@ -47,6 +47,12 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             "price":{"revision":1,"offering":"local","deployment":"local","model":"local-model","provider":"local",
                 "tenant_label":"","output_tokens":50,"margin":0.0},
         });
+        if dependent {
+            launch["additional_agents"] = json!([{
+                "agent_id":"second-agent","role":"analyst","objective":"Consume the exact first outcome.",
+                "depends_on":["one-agent"],
+            }]);
+        }
         let swarm = "swarm:11:owned-swarm-conversation";
         let session = json!({"swarm_key":swarm,"include_agents":true});
         let mut wrong_parent = launch.clone();
@@ -176,6 +182,11 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             .unwrap(),
             accepted,
         );
+        let dependent_task = dependent.then(|| accepted["spawned"].as_array().unwrap().iter()
+            .find(|member| member["agent_id"] == "second-agent").unwrap()["task_id"].as_str().unwrap());
+        if let Some(task) = dependent_task {
+            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+        }
         let stored = call("swarm.session.get", 11, session.clone(), None).unwrap();
         assert_eq!(stored["task_id"], accepted["identity"]["run_id"]);
         assert_eq!(stored["agents"][0]["agent_id"], "one-agent");
@@ -262,11 +273,62 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
         assert_eq!(rolled_back["agents"][0]["status"], "running");
         assert_eq!(call("worker_job.get", 11,
             json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
+        if let Some(task) = dependent_task {
+            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+        }
         call("record.delete", 11, archive.clone(), Some("clear-occupied-native-archive")).unwrap();
+        if let Some(task) = dependent_task {
+            let dependent_key = format!("11:{}:{}", digest(run.as_bytes()), digest(b"second-agent"));
+            let target = json!({"namespace":"swarm.run_results.v1","key":dependent_key,"user_id":11});
+            let mut occupied = target.clone();
+            occupied["value"] = json!({"fixture":"one occupied delayed dependent archive"});
+            call("record.put", 11, occupied, Some("occupy-dependent-archive")).unwrap();
+            let mut unknown = start.clone();
+            unknown["status"] = json!("failed");
+            unknown["result"] = json!({
+                "error_message":"The model outcome is unconfirmed",
+                "recovery_reason":tofu_contracts::swarm_native_dispatch::MODEL_OUTCOME_UNCONFIRMED,
+            });
+            assert!(call("swarm.session.save", 11, unknown, Some("late-dependent-archive-conflict")).is_err());
+            assert!(call("record.get", 11, archive.clone(), None).unwrap().is_null());
+            assert!(call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap().is_null());
+            assert_eq!(call("worker_job.get", 11, json!({"task_id":running["taskId"],"user_id":11}), None).unwrap()["status"], "running");
+            let preserved = call("record.get", 11, target.clone(), None).unwrap();
+            assert_eq!(preserved["value"]["fixture"], "one occupied delayed dependent archive");
+            call("record.delete", 11, target, Some("clear-dependent-archive")).unwrap();
+        }
         assert_eq!(
             call("swarm.session.save", 11, start, Some("settle-native-child")).unwrap()["settled"],
             true
         );
+        if let Some(task) = dependent_task {
+            let admitted = call("worker_job.get", 11, json!({"task_id":task,"user_id":11}), None).unwrap();
+            assert_eq!(admitted["status"], "queued");
+            assert_eq!(admitted["attempt"], 0);
+            drop(call);
+            drop(reopened);
+            let mut cold = AuthorityDatabase::open(directory.path()).unwrap();
+            let mut command = |op, data, id| execute(&mut cold, &request(op, 11, data, Some(id)), 2_200);
+            let claim = command("worker_job.claim_next", json!({
+                "user_id":11,"worker_id":"cold-dependent","task_kinds":[WORKER_JOB_KIND],"now_ms":2200,
+            }), "claim-cold-dependent").unwrap();
+            assert_eq!(claim["taskId"], task);
+            let mut enter = json!({
+                "save_mode":"native_worker_start","worker_task_id":task,
+                "worker_claim":{"worker_id":"cold-dependent","fencing_token":claim["fencingToken"]},
+            });
+            let entered = command("swarm.session.save", enter.clone(), "enter-cold-dependent").unwrap();
+            assert_eq!(entered["entered"], true);
+            assert_eq!(entered["prerequisite"]["swarmRunId"], run);
+            assert_eq!(entered["prerequisite"]["agentId"], "one-agent");
+            assert_eq!(entered["prerequisite"]["result"]["final_answer"], "Exact child result");
+            enter["save_mode"] = json!("native_worker_complete");
+            enter["status"] = json!("completed");
+            enter["result"] = json!({"final_answer":"Exact downstream result","rounds_used":1});
+            let settled = command("swarm.session.save", enter, "settle-cold-dependent").unwrap();
+            assert_eq!(settled["terminated"], true);
+            continue;
+        }
         let actual = call(
             "swarm.session.get",
             11,

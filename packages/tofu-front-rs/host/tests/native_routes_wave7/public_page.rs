@@ -1007,6 +1007,23 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(preview["network"]["review_request"], json!({"operation":"share_public_page",
             "endpoint":home_only, "paired_nodes":true, "follow_delegated_providers":true}));
         assert!(preview["execution"].get("run_command").is_none());
+        let other_page = "https://another-outlet.example/file";
+        let dependencies = json!({"workspace":"Resource downloads", "execute":true,
+            "services":{"FILE_URL":home_only, "COPY_URL":home_only, "OTHER_URL":other_page}});
+        let preview = workspace_placement(&directory.0, dependencies.clone()).await.unwrap();
+        assert_eq!(preview["execution"]["state"], "approval_required");
+        assert!(preview["execution"].get("run_command").is_none());
+        let routes = preview["execution"]["service_reviews"].as_array().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0]["target"], other_page);
+        assert_eq!(routes[0]["reason"], "share_missing");
+        assert_eq!(routes[1]["target"], home_only);
+        assert_eq!(routes[1]["reason"], "paired_audience_missing");
+        assert!(routes.iter().all(|route| route["review_request"]["paired_nodes"] == true));
+        let refused = workspace_command(&directory.0, &dependencies, "touch unexpected-execution").await;
+        assert!(matches!(refused, WorkspaceExecReply::Refused { detail, approval: None }
+            if detail.contains("No authorized webpage route")));
+        assert!(!provider_root.join("unexpected-execution").exists());
         fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":home_only})).await;
         let mut plan_input = inputs.clone();
         plan_input["execute"] = true.into();

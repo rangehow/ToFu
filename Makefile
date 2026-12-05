@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
+.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -42,7 +42,25 @@ build-native: ## Build the native application, storage, execution and frontend b
 test: ## Run the root Cargo workspace tests
 	$(RUST_TEST) --workspace
 
-test-full: test test-native ## Run the root workspace and standalone runtime suites
+check-rust-locks: ## Verify every tracked Rust lockfile for the local host without building
+	@set -eu; \
+	host=$$("$${RUSTC:-rustc}" --version --verbose | sed -n 's/^host: //p'); \
+	test -n "$$host"; \
+	locks=$$(git ls-files -- 'Cargo.lock' 'packages/**/Cargo.lock'); \
+	printf '%s\n' "$$locks" | (checked=0; failed=0; \
+		while IFS= read -r lock; do \
+			manifest="$${lock%Cargo.lock}Cargo.toml"; \
+			if [ ! -f "$$manifest" ]; then continue; fi; \
+			checked=$$((checked + 1)); \
+			if ! $(CARGO) metadata --locked --offline --filter-platform "$$host" --format-version 1 --manifest-path "$$manifest" > /dev/null; then \
+				printf 'Dependency resolution failed for %s\n' "$$manifest" >&2; \
+				failed=$$((failed + 1)); \
+			fi; \
+		done; \
+		printf 'Checked %s Rust lockfiles (%s failed)\n' "$$checked" "$$failed"; \
+		test "$$failed" -eq 0)
+
+test-full: check-rust-locks test test-native ## Run the root workspace and standalone runtime suites
 
 test-native: test-api test-execution-host test-engine test-storage test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index ## Run the standalone native suites
 

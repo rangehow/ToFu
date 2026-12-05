@@ -72,6 +72,8 @@ mod database_backend;
 mod swarm_status;
 #[path = "support/swarm_dispatch.rs"]
 mod swarm_dispatch;
+#[path = "support/swarm_dependency.rs"]
+mod swarm_dependency;
 #[path = "support/router_reads.rs"]
 mod router_reads;
 #[path = "support/myday_sqlite.rs"]

@@ -201,6 +201,7 @@ fn verify_projects(
         })
     );
     assert!(!directory.to_string().contains("private full report body"));
+    verify_report_read_receipt(server, project, &key, &reports_path, path);
 
     let mut board = json!({
         "scope":{"owner":1,"projectPath":project,"coordinatorId":"project-router-conv-1","bindingRevision":2},
@@ -236,10 +237,7 @@ fn verify_projects(
 
     let progress_path = format!("/api/v4/project/coordination/progress?path={encoded_path}");
     let detailed = json_response(&get(server.address, &progress_path), 200);
-    assert_eq!(
-        detailed["data"]["board"]["summary"],
-        "Review the prototype"
-    );
+    assert_eq!(detailed["data"]["board"]["summary"], "Review the prototype");
     let directory = json_response(&get(server.address, path), 200);
     let summary = &directory["data"]["projects"][0];
     assert_eq!(summary["boardSummary"], "Review the prototype");
@@ -247,6 +245,194 @@ fn verify_projects(
     assert_eq!(summary["openCommitments"], 3);
     assert_eq!(summary["overdueCommitments"], 1);
     assert_eq!(summary["overdueTitles"], json!(["Reviewed after wake"]));
+
+    let worker = |id: &str, source: &str| {
+        json!({
+            "id":id,
+            "request":{"projectPath":project,"coordinatorId":"project-router-conv-1",
+                "recipientId":"project-router-conv-1","brief":"private Worker brief",
+                "profile":{"mode":"project"},"authorizationSource":{"turnId":source}},
+            "grant":{"owner":1,"tenant":null,"bindingRevision":1,"revoked":false},
+            "execution":null,
+        })
+    };
+    let mut pending = worker("pending", "request-a");
+    pending["execution"] = json!({"attemptId":attempt,"turnId":turn});
+    let mut completed = worker("completed", "request-c");
+    completed["execution"] = json!({
+        "attemptId":report["attempt"]["attemptId"],"turnId":report["turn"]["turnId"],
+    });
+    let mut revoked = worker("revoked", "request-d");
+    revoked["grant"]["revoked"] = json!(true);
+    let mut stale = worker("stale", "request-e");
+    stale["grant"]["bindingRevision"] = json!(2);
+    let mut coordinator = worker("coordinator-wake", "request-f");
+    coordinator["request"]["profile"]["mode"] = json!("coordinator");
+    let mut foreign = worker("foreign", "request-g");
+    foreign["grant"]["tenant"] = json!("unrelated-tenant");
+    let newest = vec![
+        worker("queued-a", "request-a"),
+        worker("queued-b", "request-b"),
+        pending,
+        completed,
+        revoked,
+        stale,
+        coordinator,
+        foreign,
+    ];
+    let worker_key = tofu_project::dispatch_repo_ext::seg_key(project);
+    seed(
+        "record.put",
+        json!({
+            "namespace":"project.dispatch.v1","user_id":1,
+            "key":format!("1:{worker_key}"),"expected_version":0,
+            "value":{"assignments":newest},
+        }),
+        "router-worker-assignment-page",
+    );
+    let history_path = format!("/api/v4/project/coordination/assignments?path={encoded_path}");
+    let history = json_response(&get(server.address, &history_path), 200);
+    let visible = history["data"]["assignments"].as_array().unwrap();
+    assert_eq!(visible.len(), 7, "{history}");
+    assert_eq!(visible[0]["assignmentId"], "coordinator-wake");
+    assert!(history["data"]["olderCursor"].is_null());
+    let directory = json_response(&get(server.address, path), 200);
+    let summary = &directory["data"]["projects"][0];
+    assert_eq!(summary["activeWorkers"], 3, "{summary}");
+    assert_eq!(summary["activeRequests"], 2, "{summary}");
+    assert_eq!(summary["workersCoverage"], "complete", "{summary}");
+    assert!(!directory.to_string().contains("private Worker brief"));
+
+    let contract: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/project_dispatch_v1.schema.json"
+    ))
+    .unwrap();
+    let page_rows = contract["$defs"]["historyPage"]["properties"]["assignments"]["maxItems"]
+        .as_u64()
+        .unwrap();
+    let mut rows: Vec<_> = (0..page_rows)
+        .map(|index| {
+            let mut archived = worker(&format!("archived-worker-{index}"), "old-request");
+            archived["grant"]["revoked"] = json!(true);
+            archived
+        })
+        .collect();
+    rows.extend(newest);
+    let changes: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .flat_map(|(index, row)| {
+            tofu_project::dispatch_repo_ext::seg_build_changes(
+                "assignments",
+                row,
+                index as i64 + 1,
+                0,
+                true,
+                &Value::Null,
+            )
+        })
+        .collect();
+    seed(
+        "project.dispatch.commit",
+        json!({
+            "user_id":1,"project_path":project,"expected_revision":0,
+            "head":{"format":"tofu.project-dispatch-cutover/v2","phase":"ready","nextSequence":rows.len()+1,
+                "counts":{"assignments":rows.len(),"batches":0,"coordinatorSettlements":0,"requestBudgets":0,"scopeChanges":0}},
+            "changes":changes,
+        }),
+        "router-worker-segmented-page",
+    );
+    let paged = json_response(&get(server.address, path), 200);
+    let summary = &paged["data"]["projects"][0];
+    assert_eq!(summary["activeWorkers"], 3, "{summary}");
+    assert_eq!(summary["activeRequests"], 2, "{summary}");
+    assert_eq!(summary["workersCoverage"], "newest_page", "{summary}");
+    let history = json_response(&get(server.address, &history_path), 200);
+    let older = history["data"]["olderCursor"].as_str().unwrap();
+    let older_path = format!("{history_path}&cursor={older}");
+    let older = json_response(&get(server.address, &older_path), 200);
+    let visible = older["data"]["assignments"].as_array().unwrap();
+    assert_eq!(visible.len(), 8, "{older}");
+    assert!(older["data"]["newerCursor"].is_string());
+}
+
+fn verify_report_read_receipt(
+    server: &RunningServer,
+    project: &str,
+    key: &str,
+    reports_path: &str,
+    directory_path: &str,
+) {
+    let read_path = "/api/v4/project/coordination/reports/read";
+    let address = server.address;
+    let mark_read = |binding_revision, turn: &str, status| {
+        let body = json!({
+            "path":project,"conversationId":"project-router-conv-1",
+            "bindingRevision":binding_revision,"turnId":turn,
+        });
+        json_response(
+            &request_with_body(address, "POST", read_path, None, &body.to_string()),
+            status,
+        )
+    };
+    assert_eq!(mark_read(1, "older-report", 200)["data"]["unread"], true);
+    mark_read(2, "router-report-turn", 403);
+    assert_eq!(
+        json_response(&get(server.address, reports_path), 200)["data"]["unread"],
+        true
+    );
+    let connection = server
+        .data_dir
+        .parent()
+        .unwrap()
+        .join("storage-connection.json");
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    let query = json!({"namespace":"project.coordinator.reports.v1","key":format!("1:{key}")});
+    if storage.backend() == tofu_storage_client::StorageBackend::Sqlite {
+        storage.set_write_redactor(Arc::new(KnownCredentialRedactor::default()));
+        let head = storage
+            .query("record.get", query.as_object(), None, None)
+            .unwrap();
+        let mut altered = head["value"].clone();
+        altered["readOrdinal"] = altered["latest"]["ordinal"].clone();
+        altered["latest"]["title"] = json!("Forged report title");
+        let update = json!({"namespace":query["namespace"],"key":query["key"],
+            "expected_version":head["version"],"value":altered});
+        let error = storage
+            .command(
+                "record.put",
+                update.as_object(),
+                Some("forged-report-read"),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+        let after = storage
+            .query("record.get", query.as_object(), None, None)
+            .unwrap();
+        assert_eq!(after, head);
+    }
+    thread::scope(|scope| {
+        let first = scope.spawn(|| mark_read(1, "router-report-turn", 200));
+        let second = scope.spawn(|| mark_read(1, "router-report-turn", 200));
+        for read in [first.join().unwrap(), second.join().unwrap()] {
+            assert_eq!(read["data"]["unread"], false);
+            assert_eq!(
+                read["data"]["latest"]["content"],
+                "private full report body"
+            );
+        }
+    });
+    let state = json_response(&get(address, directory_path), 200);
+    assert_eq!(state["data"]["projects"][0]["lastReport"]["unread"], false);
+    let head = storage
+        .query("record.get", query.as_object(), None, None)
+        .unwrap();
+    assert_eq!(head["version"], 2, "{head}");
+    assert_eq!(
+        head["value"]["readOrdinal"],
+        head["value"]["latest"]["ordinal"]
+    );
 }
 
 #[test]

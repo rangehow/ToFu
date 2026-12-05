@@ -7,11 +7,11 @@ use super::compiler::{artifact_metadata, CompiledBuild};
 use super::contract::{limit, validate};
 use super::pyjson::dumps;
 use super::{check_cancelled, Cancel, Fault, Outcome};
-use crate::commands::project::base64_encode;
+use crate::base64_encode;
 use serde_json::{json, Value};
 use std::io::Read;
 
-pub(crate) fn iter_bundle(
+pub fn iter_bundle(
     build: &CompiledBuild,
     location: Option<Value>,
     cancel: Cancel,

@@ -110,25 +110,21 @@ impl NativeRoutes {
         source: Option<(&NodeId, &str)>,
         pages: Vec<PublicPage>,
     ) -> std::io::Result<()> {
+        if pages.is_empty() {
+            return Ok(());
+        }
+        let (config, _) = load_config(self, owner).await
+            .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
         let mut checked = BTreeSet::new();
         for page in pages {
             if checked.insert(page.target().to_owned()) {
-                self.command_web_provider(owner, source, &page).await?;
+                self.command_web_provider_in_config(owner, source, &page, &config).await
+                    .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                        format!("No authorized webpage route is available to the command for {}.", page.target())))?;
             }
         }
         Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(super) async fn command_web_provider(
-        &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage,
-    ) -> std::io::Result<NodeId> {
-        let (config, _) = load_config(self, owner).await
-            .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
-        self.command_web_provider_in_config(owner, source, page, &config).await
-            .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?
-            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied,
-                format!("No authorized webpage route is available to the command for {}.", page.target())))
     }
 
     #[cfg(target_os = "linux")]

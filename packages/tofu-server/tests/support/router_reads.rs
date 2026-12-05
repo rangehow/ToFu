@@ -201,6 +201,16 @@ fn verify_projects(
         })
     );
     assert!(!directory.to_string().contains("private full report body"));
+    let office = json_response(&get(server.address, "/api/v4/router/office"), 200);
+    assert_eq!(office["data"]["contract"], "tofu.office-facts/v1");
+    let facts = office["data"]["facts"].as_array().unwrap();
+    assert!(facts.contains(&json!({
+        "fact":"report","key":"report:project-router-conv-1:router-report-turn",
+        "conversationId":"project-router-conv-1","source":"coordinator_report",
+        "projectPath":project,"turnId":"router-report-turn","ordinal":report["turn"]["ordinal"],
+        "reportKind":"decision","unread":true,
+    })), "{office}");
+    assert!(!office.to_string().contains("private full report body"));
     verify_report_read_receipt(server, project, &key, &reports_path, path);
 
     let report_task_key = "a1111111111111111111111111111111";

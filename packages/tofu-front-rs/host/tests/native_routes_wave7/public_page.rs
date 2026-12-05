@@ -389,7 +389,7 @@ async fn exercise_public_web_share(scope: PublicWebScope, paired_nodes: bool) {
 
     confirm_change(revoke_operation).await;
     assert_eq!(
-        peer_call(borrower, "borrower").await.0,
+        peer_call(borrower.clone(), "borrower").await.0,
         StatusCode::NOT_FOUND
     );
     assert!(read(1, page).await.unwrap().unwrap().is_none());

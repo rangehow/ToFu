@@ -115,6 +115,7 @@ pub mod logical_outbox;
 pub mod maintenance;
 pub mod migration;
 pub mod migration_session;
+mod migration_source_binding;
 mod model_continuation;
 mod model_routing;
 mod model_routing_migration;

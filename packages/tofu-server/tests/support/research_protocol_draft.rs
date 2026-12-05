@@ -180,7 +180,8 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         return;
     }
     if endpoint == PaidEndpoint::AgentText {
-        verify_paid_headless_text(directory, connection, provider, owner, wallet, token, &seed, &client);
+        verify_paid_headless_text(directory, connection, provider, owner, wallet, token, &seed, &client,
+            native.as_ref().map(|authority| authority.pause.as_ref()));
         return;
     }
     if direct_chat {
@@ -966,6 +967,7 @@ fn verify_paid_headless_text(
     token: &str,
     seed: &impl Fn(&str, Value, &str) -> Value,
     client: &Arc<StorageV2Client>,
+    replay_pause: Option<&Mutex<Option<PausedStorageCommand>>>,
 ) {
     const TOPUP: i64 = 50000;
     const HOLD: i64 = 16384 + 64 + 1;
@@ -1036,12 +1038,51 @@ fn verify_paid_headless_text(
     );
     assert!(body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty));
     assert!(task.starts_with("agent_client_"), "Paid text was not admitted to the scoped Session: {start_response}");
-    let output = anthropic_tool_round(2, true);
-    write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
-    drop(socket);
-
     let event_route = format!("/api/v4/tasks/{task}/events");
     let read_events = |address| json_response(&request_with_token(address, "GET", &event_route, Some(token)), 200);
+    let deliver_terminal = move || {
+        let output = anthropic_tool_round(2, true);
+        write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{output}", output.len()).unwrap();
+        drop(socket);
+    };
+    if let Some(pause) = replay_pause {
+        let (arrived, reached) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        *pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation: "event.bounds", kind: None, disconnect: false, arrived: arrived.clone(), release: released,
+        });
+        let during = thread::scope(|threads| {
+            let fetch = threads.spawn(|| {
+                let response = read_events(server.address);
+                arrived.send(Some("http returned".to_owned())).unwrap();
+                response
+            });
+            let paused_bounds = reached.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap().is_none();
+            deliver_terminal();
+            if paused_bounds {
+                // The old split read has already read a running task row. Hold its
+                // bounds request until the actual storage authority commits terminal.
+                let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+                loop {
+                    let task_row = client.query("task_results.replay_get", json!({
+                        "key":task,"user_id":owner,
+                    }).as_object(), None, None).unwrap();
+                    if task_row["status"] == "done" { break; }
+                    assert!(Instant::now() < deadline, "Missing stored terminal row: {task_row}");
+                    thread::sleep(Duration::from_millis(25));
+                }
+                release.send(()).unwrap();
+            }
+            fetch.join().unwrap()
+        });
+        pause.lock().unwrap().take();
+        let has_terminal = during["data"]["events"].as_array().unwrap().iter()
+            .any(|event| event["type"] == "done" && event["taskId"] == task);
+        assert_eq!(has_terminal, during["data"]["done"] == true,
+            "Task envelope and terminal event disagree within the same unpaged read\n{during}");
+    } else {
+        deliver_terminal();
+    }
     let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
     let settled = loop {
         let response = read_events(server.address);

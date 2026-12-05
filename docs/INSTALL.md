@@ -28,9 +28,11 @@ Set `TOFU_CHROMIUM` to a local executable when Chromium is outside PATH.
 `make build-native` builds the CLI, manager, server, worker, storage authorities,
 MCP host and frontend build tool. `tofu install source` validates the frontend
 with the lifecycle preflight and prepares the selected storage layout. A fresh
-TofuDB authority is initialized through its own binary. SQLite and externally
-configured storage retain their declared authority. The installer reuses
-`tofu ctl start` and the runtime healthcheck to verify launch.
+TofuDB authority is initialized through its own binary. On Linux, the manager
+starts the native SQL Sidecar for selected local SQLite deployments and opens
+the existing database at the configured data root. Deployments supplied with
+an external connection document attach to that authority. The installer
+reuses `tofu ctl start` and the runtime healthcheck to verify launch.
 The runtime check verifies the public index or the sign-in page for a private
 workspace.
 

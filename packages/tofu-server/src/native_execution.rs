@@ -187,9 +187,12 @@ impl NativeExecution {
         let call_id = params["call_id"].as_str().expect("validated call ID").to_owned();
         let local = self.commands.as_ref()
             .is_some_and(|registry| registry.resolve_client_tool(owner, task, &params));
-        if !local && self.remote_control(
+        // Standalone SQLite headless tasks start in this API host. A missed
+        // callback is a replay or belongs to another task, never the resident.
+        let local_headless = tofu_core_rs::engine::storage_v2::is_sqlite_headless_tool_task_id(task);
+        if !local && (local_headless || self.remote_control(
             "client_tool_result", owner, task, Value::Object(params), "resolved",
-        )?.is_none() {
+        )?.is_none()) {
             return Err(TaskExecutionFailure::new(
                 StatusCode::NOT_FOUND, "task_not_found", "Pending client tool not found",
                 "No live client tool call with this ID belongs to this task.",
@@ -1099,7 +1102,14 @@ impl TaskExecutionPort for NativeExecution {
     fn start_headless_client_task(&self, owner: i64, request: &Value) -> Result<(), TaskExecutionFailure> {
         let owner = u64::try_from(owner).ok().filter(|owner| *owner > 0)
             .ok_or_else(|| Self::failure(HostError::UnauthorizedOwner))?;
-        let mut task = to_start_request(owner, request)?;
+        let mut route = request.clone();
+        let paid_scope = tofu_core_rs::engine::storage_v2::PAID_CONTEXT;
+        let paid = route.as_object_mut().and_then(|fields| fields.remove(paid_scope));
+        let mut task = to_start_request(owner, &route)?;
+        if let Some(paid) = paid {
+            task.context[paid_scope] = paid;
+            task.auto_turn_retry_max = 0;
+        }
         let checkpoint = request.get("checkpoint").filter(|value| value.is_object())
             .ok_or_else(|| invalid("checkpoint", "Expected the accepted headless task checkpoint."))?;
         task.context["headlessCheckpoint"] = checkpoint.clone();
@@ -1352,7 +1362,8 @@ fn to_start_request(
     owner_user_id: u64,
     body: &Value,
 ) -> Result<StartRequest, TaskExecutionFailure> {
-    if body.get("headlessCheckpoint").is_some() {
+    if body.get("headlessCheckpoint").is_some()
+        || body.get(tofu_core_rs::engine::storage_v2::PAID_CONTEXT).is_some() {
         return Err(invalid("headlessCheckpoint", "Only the agent route can admit a headless task."));
     }
     let kind = body

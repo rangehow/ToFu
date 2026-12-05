@@ -232,10 +232,14 @@ pub(super) async fn resolve(
             } else {
                 "/chat/completions"
             };
-            let endpoint = if capability == "tts" || base.ends_with(suffix) {
-                base
+            let endpoint = if capability == "tts" {
+                base.to_owned()
+            } else if matches!(protocol, "openai" | "local") && private["oauth"].is_null() {
+                tofu_core_utils::provider_endpoint::openai_chat(base)
+            } else if base.ends_with(suffix) {
+                base.to_owned()
             } else {
-                private["endpoint"].as_str().ok_or_else(unavailable)?
+                private["endpoint"].as_str().ok_or_else(unavailable)?.to_owned()
             };
             let extra_headers = private["headers"]
                 .as_object()
@@ -260,7 +264,7 @@ pub(super) async fn resolve(
                     .as_str()
                     .ok_or_else(unavailable)?
                     .to_owned(),
-                base_url: endpoint.to_owned(),
+                base_url: endpoint,
                 protocol: protocol.to_owned(),
                 api_key: String::new(),
                 extra_headers,

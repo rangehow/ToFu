@@ -31,7 +31,7 @@ fn public_headless_task_uses_owner_data_config_after_cold_start() {
     let calls = Arc::new(AtomicU64::new(0));
     let observed_calls = Arc::clone(&calls);
     let provider = MockHttpServer::start(move |mut socket| {
-        let request = read_http_post_json(&mut socket);
+        let request = read_http_post_json_with_target(&mut socket, Some("/v1/chat/completions"));
         assert_eq!(request["model"], "gpt-4.1-wire-routed");
         assert_eq!(
             request["messages"].as_array().unwrap().last().unwrap()["content"],

@@ -51,6 +51,22 @@ fn decoded(body: String) -> ProviderReport {
 }
 
 #[test]
+fn openai_round_preserves_the_resolved_chat_endpoint() {
+    for (protocol, base, expected) in [
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/", "http://127.0.0.1:1/v1/chat/completions"),
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/?profile=local", "http://127.0.0.1:1/v1/chat/completions?profile=local"),
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/chat/completions", "http://127.0.0.1:1/v1/chat/completions"),
+        (Protocol::OpenAi, "http://127.0.0.1:1/v1/chat/completions/?profile=local", "http://127.0.0.1:1/v1/chat/completions/?profile=local"),
+        (Protocol::Anthropic, "http://127.0.0.1:1/v1/", "http://127.0.0.1:1/v1/messages"),
+        (Protocol::Anthropic, "http://127.0.0.1:1/v1/messages", "http://127.0.0.1:1/v1/messages"),
+    ] {
+        let mut options = options(protocol);
+        options.route = RouteSpec::plain(base, "scratch-key");
+        assert_eq!(prepare(&request(), &options).unwrap().sealed.url, expected);
+    }
+}
+
+#[test]
 fn seals_canonical_history_and_selected_protocol() {
     let mut req = request();
     req.messages.push(Message::text(Role::User, "world"));
@@ -613,14 +629,31 @@ fn one_metered_model_exchange_reports_entry_and_original_usage() {
             sleep_fn: None,
             circuit_breaker: None,
         };
-        let (_, evidence) = provider.stream_metered_chat_with_evidence(
+        let mut wallet_entries = 0;
+        let port: &dyn ProviderPort = &provider;
+        let (_, evidence) = port.stream_authorized_metered_chat(
             &request(),
             &mut |_| {},
             &CancelToken::new(),
             output_cap,
+            &mut || {
+                assert_eq!(provider.transport.attempts.load(Ordering::SeqCst), 0);
+                wallet_entries += 1;
+                Ok(())
+            },
         );
+        assert_eq!(wallet_entries, usize::from(output_cap > 0), "{case}");
         assert_eq!(evidence.entered_transport, entered, "{case}");
         assert_eq!(evidence.usage, expected, "{case}");
+        let attempts = provider.transport.attempts.load(Ordering::SeqCst);
+        let (refused, evidence) = port.stream_authorized_metered_chat(
+            &request(), &mut |_| {}, &CancelToken::new(), 16,
+            &mut || Err("wallet refused".into()),
+        );
+        assert!(matches!(refused, ProviderOutcome::Internal { detail } if detail == "wallet refused"));
+        assert!(!evidence.entered_transport);
+        assert!(evidence.usage.is_none());
+        assert_eq!(provider.transport.attempts.load(Ordering::SeqCst), attempts);
         assert_eq!(
             provider.transport.attempts.load(Ordering::SeqCst),
             usize::from(entered),

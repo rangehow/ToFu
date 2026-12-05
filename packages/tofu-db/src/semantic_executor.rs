@@ -6997,6 +6997,19 @@ fn compile_scheduler(
                 updated_at_ms: now_unix_ms.max(1),
             }
         }
+        "scheduler.task.get"
+            if payload.contains_key(tofu_contracts::scheduler_run_history::HISTORY_LIMIT) =>
+        {
+            use tofu_contracts::scheduler_run_history::{HISTORY_LIMIT, MAX_HISTORY_LIMIT};
+            let limit = payload[HISTORY_LIMIT]
+                .as_i64()
+                .filter(|limit| (1..=MAX_HISTORY_LIMIT).contains(limit))
+                .ok_or(SemanticExecutionError::InvalidPayload)?;
+            crate::scheduler::Request::RunHistory {
+                task_id: scheduler_task_id(&payload)?,
+                limit: limit as usize,
+            }
+        }
         "scheduler.task.get" => crate::scheduler::Request::Get {
             task_id: scheduler_task_id(&payload)?,
         },

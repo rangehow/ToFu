@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use tofu_sql_authority::{
     backend::{Backend, Config},
+    error::StorageError,
     server::Server,
 };
 
@@ -120,6 +121,15 @@ impl Sidecar {
     }
 
     pub(super) fn seed(&self, operation: &str, payload: Value, command: &str) -> Value {
+        self.try_seed(operation, payload, command).unwrap()
+    }
+
+    pub(super) fn try_seed(
+        &self,
+        operation: &str,
+        payload: Value,
+        command: &str,
+    ) -> Result<Value, StorageError> {
         let spec = &tofu_sql_authority::ops::registry()[operation];
         self.backend
             .command(
@@ -131,7 +141,6 @@ impl Sidecar {
                 spec.receipt_required,
                 spec.transaction_timeout_s,
             )
-            .unwrap()
     }
 }
 

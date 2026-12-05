@@ -56,11 +56,15 @@ fn verify_activity_timeline(sqlite: bool, needs_assembly: bool) {
              "kind":"model","status":"succeeded","severity":"info","count":1}]},
     });
     if needs_assembly {
-        archived["segments"] = json!([{"type":"system_note","noteKind":"system-intervention",
-            "blockId":"historical-note","text":"A preserved note","action":"continue"}]);
+        archived["segments"] = json!([
+            {"type":"system_note","noteKind":"system-intervention",
+             "blockId":"historical-note","text":"A preserved note","action":"continue"},
+            {"type":"system_note","noteKind":"session-context","text":"A note without an ID"},
+        ]);
         archived["toolRounds"] = json!([{"toolName":"read_files","toolCallId":"archived-read",
             "status":"done","llmRound":1,"toolContent":"Saved tool result",
-            "assistantContent":"Before the saved tool"}]);
+            "assistantContent":"Before the saved tool","thinking":"Saved reasoning",
+            "thinkingSignature":"provider-replay-fixture"}]);
     }
     let saved = seed(
         "turn.append_settled",
@@ -81,12 +85,15 @@ fn verify_activity_timeline(sqlite: bool, needs_assembly: bool) {
                 .as_array()
                 .unwrap()
                 .len(),
-            1
+            2
         );
         assert_eq!(
             saved["turn"]["projection"]["segments"][0]["blockId"],
             "historical-note"
         );
+        assert!(saved["turn"]["projection"]["segments"][1]
+            .get("blockId")
+            .is_none());
     }
 
     let server = start_server_at_connection(root, connection, |_, command| {
@@ -113,13 +120,17 @@ fn verify_activity_timeline(sqlite: bool, needs_assembly: bool) {
     assert_eq!(terminal["text"], "Archived answer");
     assert_eq!(terminal["blockId"], "text:terminal");
     if needs_assembly {
-        assert_eq!(segments.len(), 4);
-        assert_eq!(segments[0]["text"], "Before the saved tool");
-        assert_eq!(segments[1]["id"], "archived-read");
-        assert_eq!(segments[1]["result"]["content"], "Saved tool result");
-        assert_eq!(segments[2]["blockId"], "historical-note");
-        assert_eq!(segments[2]["text"], "A preserved note");
-        assert_eq!(segments[2]["action"], "continue");
+        assert_eq!(segments.len(), 6);
+        assert_eq!(segments[0]["text"], "Saved reasoning");
+        assert_eq!(segments[0]["signature"], "provider-replay-fixture");
+        assert_eq!(segments[1]["text"], "Before the saved tool");
+        assert_eq!(segments[2]["id"], "archived-read");
+        assert_eq!(segments[2]["result"]["content"], "Saved tool result");
+        assert_eq!(segments[3]["blockId"], "historical-note");
+        assert_eq!(segments[3]["text"], "A preserved note");
+        assert_eq!(segments[3]["action"], "continue");
+        assert_eq!(segments[4]["text"], "A note without an ID");
+        assert_eq!(segments[4]["noteKind"], "session-context");
         let mut seen = std::collections::BTreeSet::new();
         for segment in segments {
             assert!(segment.get("_sourceRoundIdx").is_none());
@@ -127,5 +138,36 @@ fn verify_activity_timeline(sqlite: bool, needs_assembly: bool) {
             assert_ne!(id, "activity-timeline");
             assert!(seen.insert(id), "repeated stable block ID: {id}");
         }
+        let fetch = |suffix: &str| {
+            json_response(
+                &get(
+                    server.address,
+                    &format!("/api/v4/conversations/archived-source/{suffix}"),
+                ),
+                200,
+            )
+        };
+        let snapshot = fetch("sync");
+        assert_eq!(
+            snapshot["turns"][0]["projection"]["segments"],
+            projection["segments"]
+        );
+        let sequence = snapshot["syncSeq"].as_u64().unwrap();
+        let cursor = snapshot["cursor"].as_str().unwrap();
+        let page = fetch(&format!("turns/history?laneId=main&syncSeq={sequence}&cursor={cursor}&segmentPayload=refs&providerReplayPayload=none"));
+        let page_projection = &page["turns"][0]["projection"];
+        assert_eq!(
+            page_projection["activityTimeline"],
+            projection["activityTimeline"]
+        );
+        assert_eq!(page_projection["segments"][0]["text"], "Saved reasoning");
+        assert_eq!(
+            page_projection["segments"][4]["blockId"],
+            segments[4]["blockId"]
+        );
+        assert!(page_projection["segments"][0].get("signature").is_none());
+        assert!(page_projection["toolRounds"][0]
+            .get("thinkingSignature")
+            .is_none());
     }
 }

@@ -8,6 +8,7 @@ use serde_json::{json, Value};
 use std::{
     fs::{self, File},
     io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -38,15 +39,10 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
     )?);
     FileExt::lock_exclusive(&lock)?;
 
-    let job_path = workdir.join("job.json").canonicalize()?;
-    if job_path.parent() != Some(workdir) {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let job: Value = serde_json::from_slice(&fs::read(job_path)?)?;
-    if job_owner(job.get("user_id")) != request.owner_user_id || job["state"] == "running" {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    if !fs::symlink_metadata(&deck)?.is_dir() {
+    let job_path = workdir.join("job.json");
+    let job_witness = owned_job(&job_path, request.owner_user_id)?;
+    let live_deck = fs::symlink_metadata(&deck)?;
+    if !live_deck.is_dir() {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
 
@@ -166,10 +162,32 @@ pub(crate) fn apply(request: PagePatch) -> io::Result<Value> {
     write_synced(&target, source.as_bytes())?;
     sync_directories(&staged)?;
 
+    let current_deck = fs::symlink_metadata(&deck)?;
+    if owned_job(&job_path, request.owner_user_id)? != job_witness
+        || !current_deck.is_dir()
+        || (current_deck.dev(), current_deck.ino()) != (live_deck.dev(), live_deck.ino())
+    {
+        return Ok(rejected(
+            "slide deck changed while the edit was prepared",
+            &change["changes"],
+        ));
+    }
     renameat_with(CWD, &staged, CWD, &deck, RenameFlags::EXCHANGE)?;
     File::open(transaction.path())?.sync_all()?;
     File::open(workdir)?.sync_all()?;
     Ok(json!({"ok":true,"changes":change["changes"],"errors":[],"layout_checked":false}))
+}
+
+fn owned_job(path: &Path, owner_user_id: i64) -> io::Result<Vec<u8>> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let bytes = fs::read(path)?;
+    let job: Value = serde_json::from_slice(&bytes)?;
+    if job_owner(job.get("user_id")) != owner_user_id || job["state"] == "running" {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(bytes)
 }
 
 fn rejected(message: &str, changes: &Value) -> Value {

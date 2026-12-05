@@ -650,7 +650,7 @@ fn verify_paid_headless_tools(
             "owner_user_id":owner,"tenant_id":"another-tenant","credential_id":"headless-other-tenant",
             "account_user_id":wallet,"name":"Another tenant credential","prefix":"tofu_live_",
             "secret_hash":format!("{:x}",Sha256::digest(OTHER_TENANT)),
-            "scopes":["tasks","agents:run"],"created_at":100.0,
+            "scopes":["tasks","agents:run"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
         }), "headless-other-tenant-credential");
     }
     let topup = 50000;

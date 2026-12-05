@@ -30,7 +30,7 @@ impl DraftRequest {
             fields.remove("operation");
             return serde_json::from_value(Value::Object(fields))
                 .map(Self::ShareNamedService)
-                .map_err(|_| "Use share_named_service with a service ID or address, an optional advertised endpoint, and the requested paired-node access.".into());
+                .map_err(|_| "Use share_named_service with a service ID or address, an optional offer or endpoint, and the requested paired-node access.".into());
         }
         if let Some(selection) = input.get("paired_workspace") {
             if input["operation"] != "register_workspace"

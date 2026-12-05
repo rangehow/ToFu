@@ -291,6 +291,25 @@ fn completed_turn(
     Ok(turn)
 }
 
+pub(super) fn verified_result_scope(
+    controller: &Run<'_>,
+    run: &Value,
+    step: &str,
+    reference: &str,
+) -> Result<super::verification::ResultScope, String> {
+    let binding = AttemptBinding::from_step(&controller.key, run, step, digest)
+        .ok_or("The automation result has no owned Agent binding")?;
+    let ids = binding.attempt_ids(digest);
+    let turn = completed_turn(controller, &binding, &ids)?;
+    if turn_ref(&ids, &turn)? != reference {
+        return Err("The automation output changed before verification".into());
+    }
+    Ok(super::verification::ResultScope {
+        conversation: binding.conversation_id,
+        task: format!("conversation-attempt:{}", ids.attempt),
+    })
+}
+
 fn remaining_budget(controller: &Run<'_>, run: &Value) -> Result<AgentBudget, String> {
     let mut tokens = run["snapshot"]["policy"]["maxModelTokens"]
         .as_u64()

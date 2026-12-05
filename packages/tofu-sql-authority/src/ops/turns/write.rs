@@ -945,6 +945,14 @@ pub fn turn_queue_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<V
 
 /// `_turn_steer_commit`.
 pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    turn_steer_commit_with_report(session, payload, None)
+}
+
+pub(super) fn turn_steer_commit_with_report(
+    session: &Session<'_>,
+    payload: &Payload,
+    report: Option<&tofu_contracts::router_report_notice::SteerWitness>,
+) -> OpResult<Value> {
     let (conv_id, user_id) = turn_identity(payload)?;
     let attempt_id = required_text(payload, "attempt_id", 128)?;
     let command_id = required_text(payload, "command_id", 256)?;
@@ -987,6 +995,9 @@ pub fn turn_steer_commit(session: &Session<'_>, payload: &Payload) -> OpResult<V
         record.insert("deliveryState".into(), json!("pending"));
         if author.is_object() {
             record.insert("author".into(), author.clone());
+        }
+        if let Some(witness) = report {
+            record.insert(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD.into(), json!(witness));
         }
         records.push(Value::Object(record));
     }

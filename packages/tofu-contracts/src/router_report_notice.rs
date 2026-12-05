@@ -11,6 +11,7 @@ pub const JOB_CONTRACT: &str = "tofu.router.report-notice/v1";
 pub const DELIVER_OPERATION: &str = "project.coordinator.report.relay";
 pub const CAPABILITY: &str = "ownerScopedRouterReportNotice";
 pub const RELAY_PREFIX: &str = "router-relay:";
+pub const STEER_WITNESS_FIELD: &str = "_routerReportNotice";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -128,11 +129,52 @@ impl Reservation {
     }
 }
 
-/// A nonhuman steer has no authored full-text fallback. At the preview
-/// boundary the resident must treat such a body as potentially incomplete.
-pub fn exact_steer_text(projection: &Value) -> Option<&str> {
-    let text = projection["content"].as_str()?;
-    (text.chars().nth(crate::turn_steer::PREVIEW_CHARS - 1).is_none()).then_some(text)
+/// A clipped peer preview references the already stored notice, without
+/// storing another body or granting the nonhuman input an author.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct SteerWitness {
+    pub source_conversation_id: String,
+    pub text_sha256: String,
+}
+
+impl SteerWitness {
+    pub fn for_text(source: &ReportScope, text: &str, digest: impl FnOnce(&str) -> String) -> Option<Self> {
+        (text.chars().nth(crate::turn_steer::PREVIEW_CHARS - 1).is_some()).then(|| Self {
+            source_conversation_id: source.coordinator_id.clone(),
+            text_sha256: digest(text),
+        })
+    }
+
+    pub fn resolve<'a>(
+        &self,
+        turn: &'a Value,
+        command: &str,
+        conversation: &str,
+        preview: &str,
+        digest: impl FnOnce(&str) -> String,
+    ) -> Option<&'a str> {
+        if !command.strip_prefix(RELAY_PREFIX).is_some_and(is_digest)
+            || !is_digest(&self.text_sha256)
+            || self.source_conversation_id.is_empty()
+            || self.source_conversation_id == conversation
+            || turn["turnId"] != command
+            || turn["conversationId"] != conversation
+            || turn["laneId"] != "main"
+            || turn["kind"] != "router_report_notice"
+            || turn["status"] != "completed"
+            || turn["projection"]["origin"]["initiator"] != "peer"
+            || turn["projection"]["origin"]["sourceConversationId"] != self.source_conversation_id
+        {
+            return None;
+        }
+        let text = turn["projection"]["content"].as_str()?;
+        let exact_preview = text.chars().take(crate::turn_steer::PREVIEW_CHARS);
+        (text.starts_with(NOTICE_HEADER)
+            && preview.chars().count() == crate::turn_steer::PREVIEW_CHARS
+            && exact_preview.eq(preview.chars())
+            && self.text_sha256 == digest(text)).then_some(text)
+    }
 }
 
 pub fn matches_attempt_job(payload: &Value, conversation: &str, turn: &str, attempt: &str) -> bool {
@@ -230,6 +272,37 @@ fn render_notice_with_guidance(report: &Value, guidance: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_clipped_steer_requires_the_exact_saved_notice_and_body() {
+        let command = format!("{RELAY_PREFIX}{}", "b".repeat(64));
+        let text = format!("{NOTICE_HEADER}\n{}\nVerified suffix", "字".repeat(crate::turn_steer::PREVIEW_CHARS));
+        let preview: String = text.chars().take(crate::turn_steer::PREVIEW_CHARS).collect();
+        let digest = |candidate: &str| if candidate == text { "a".repeat(64) } else { "c".repeat(64) };
+        let scope = ReportScope {
+            owner: 1,
+            project_path: "/project".into(),
+            coordinator_id: "source".into(),
+            binding_revision: 1,
+        };
+        let proof = SteerWitness::for_text(&scope, &text, digest).unwrap();
+        let mut turn = json!({
+            "turnId": command, "conversationId": "router", "laneId": "main",
+            "kind": "router_report_notice", "status": "completed",
+            "projection": {
+                "origin": {"initiator": "peer", "sourceConversationId": "source"},
+                "content": text,
+            },
+        });
+        assert_eq!(proof.resolve(&turn, &command, "router", &preview, digest), Some(text.as_str()));
+        assert!(proof.resolve(&turn, &command, "foreign-router", &preview, digest).is_none());
+        assert!(proof.resolve(&turn, &command, "router", "different preview", digest).is_none());
+        turn["projection"]["content"] = json!(text.replace("Verified suffix", "Changed suffix"));
+        assert!(proof.resolve(&turn, &command, "router", &preview, digest).is_none());
+        turn["projection"]["content"] = json!(text);
+        turn["projection"]["origin"]["sourceConversationId"] = json!("different-source");
+        assert!(proof.resolve(&turn, &command, "router", &preview, digest).is_none());
+    }
 
     #[test]
     fn renders_the_report_source_and_evidence_in_the_existing_wire_format() {

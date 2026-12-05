@@ -278,6 +278,8 @@ pub struct SteerCommitRequest {
     /// The steered input's author record (`TurnSteerAuthor`), stored once with
     /// the record it belongs to; a replayed steer keeps the original.
     pub author: Option<Value>,
+    /// Server-authored receipt for a long nonhuman Router notice.
+    pub router_report_notice: Option<tofu_contracts::router_report_notice::SteerWitness>,
     pub updated_at_ms: u64,
     pub committed_at_ms: u64,
 }
@@ -6801,12 +6803,16 @@ pub(crate) fn steer_commit(
         .iter()
         .any(|record| record.get("blockId").and_then(Value::as_str) == Some(block_id.as_str()))
     {
-        records.push(recovery_index::pending_steer_record(
+        let mut record = recovery_index::pending_steer_record(
             &request.command_id,
             &request.text,
             &request.images,
             request.author.as_ref(),
-        ));
+        );
+        if let Some(witness) = &request.router_report_notice {
+            record[tofu_contracts::router_report_notice::STEER_WITNESS_FIELD] = serde_json::to_value(witness)?;
+        }
+        records.push(record);
     }
     next_projection.insert("_userSteerInjects".to_owned(), Value::Array(records));
     let projection_request = ProjectionUpdateRequest {

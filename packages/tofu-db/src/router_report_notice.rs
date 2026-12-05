@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io;
 use tofu_contracts::coordinator_report::ReportScope;
-use tofu_contracts::router_report_notice::{exact_steer_text, Delivery, Reservation, JOB_KIND};
+use tofu_contracts::router_report_notice::{Delivery, Reservation, SteerWitness, JOB_KIND};
 
 use crate::authority::{AuthorityDatabase, AuthorityTransaction};
 use crate::conversation_header::TurnDefaults;
@@ -49,6 +49,7 @@ fn steer_running_router(
             text: text.to_owned(),
             images: Vec::new(),
             author: None,
+            router_report_notice: SteerWitness::for_text(&reservation.source, text, digest),
             updated_at_ms: now_ms,
             committed_at_ms: now_ms,
         },
@@ -176,9 +177,10 @@ pub(crate) fn deliver(
                         },
                     },
                 )?;
-                if let Some(text) = exact_steer_text(&projection) {
-                    steer_running_router(database, tx, &reservation, &request.task_id, text, now_ms)?;
-                }
+                let text = projection["content"].as_str().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "Router notice content is missing")
+                })?;
+                steer_running_router(database, tx, &reservation, &request.task_id, text, now_ms)?;
                 json!({"outcome":"delivered","turnId":request.task_id})
             }
             None => json!({"outcome":"source_missing"}),

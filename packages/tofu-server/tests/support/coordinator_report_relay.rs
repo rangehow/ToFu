@@ -570,6 +570,10 @@ fn verify_live_consumption(
         preview,
         peer.chars().take(tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS).collect::<String>(),
     );
+    if peer.chars().count() >= tofu_core_rs::engine::steer::INJECTION_PREVIEW_CHARS {
+        assert_eq!(delivered["_routerReportNotice"]["sourceConversationId"], SOURCE);
+        assert_eq!(delivered["_routerReportNotice"]["textSha256"], digest(&peer));
+    }
     if receipt["blockId"].as_str().is_some_and(|id| id.starts_with("injection:user-steer:router-relay:")) {
         eprintln!("Live Router report steer stored {} JSON bytes",
             serde_json::to_vec(&delivered).unwrap().len());

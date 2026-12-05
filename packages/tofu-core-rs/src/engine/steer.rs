@@ -168,6 +168,7 @@ pub struct SteerItem {
     pub author: Option<Value>,
     /// Built from a committed record rather than this process's inbox.
     pub committed: bool,
+    pub(crate) report_witness: Option<tofu_contracts::router_report_notice::SteerWitness>,
 }
 
 /// `_committed_item`: a complete preview is the exact steered text; past the
@@ -186,7 +187,12 @@ pub fn committed_item(record: &Map<String, Value>) -> Option<SteerItem> {
         .unwrap_or("")
         .to_string();
     let author = record.get("author").filter(|a| a.is_object()).cloned();
-    if text.chars().count() >= INJECTION_PREVIEW_CHARS {
+    let report_witness = match record.get(tofu_contracts::router_report_notice::STEER_WITNESS_FIELD) {
+        None => None,
+        Some(witness) if author.is_none() => Some(serde_json::from_value(witness.clone()).ok()?),
+        Some(_) => return None,
+    };
+    if report_witness.is_none() && text.chars().count() >= INJECTION_PREVIEW_CHARS {
         match author
             .as_ref()
             .and_then(|a| a.get("text"))
@@ -207,12 +213,16 @@ pub fn committed_item(record: &Map<String, Value>) -> Option<SteerItem> {
                 .unwrap_or("")
                 .to_string()
         });
+    if report_witness.is_some() && block_id != format!("{STEER_BLOCK_PREFIX}{injection_id}") {
+        return None;
+    }
     Some(SteerItem {
         block_id: block_id.to_string(),
         injection_id,
         value: text,
         author,
         committed: true,
+        report_witness,
     })
 }
 
@@ -428,6 +438,7 @@ mod tests {
             value: text.into(),
             author: None,
             committed: false,
+            report_witness: None,
         }
     }
 

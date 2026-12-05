@@ -17,6 +17,7 @@ use std::{
 pub const PRINT_TIMEOUT: Duration = Duration::from_secs(30);
 const MILLIMETRES_PER_INCH: f64 = 25.4;
 const SLIDE_SCALE: f64 = 1.5;
+const EDITOR_SLIDE_SCALE: f64 = 2.0;
 const SLIDE_MAX_EDGE: u32 = 4096;
 const SLIDE_MAX_DEVICE_PIXELS: u64 = 9_000_000;
 const SLIDE_MAX_PNG_BYTES: usize = 32 * 1024 * 1024;
@@ -157,8 +158,31 @@ impl PdfPrint {
         width: u32,
         height: u32,
     ) -> io::Result<SlideCapture> {
-        let device_width = (u64::from(width) * 3).div_ceil(2);
-        let device_height = (u64::from(height) * 3).div_ceil(2);
+        self.capture_scaled_slide(executable, html, width, height, SLIDE_SCALE, false)
+    }
+
+    /// The editor's retained page preview contract uses twice the CSS size.
+    pub fn capture_editor_slide(
+        self,
+        executable: &Path,
+        html: String,
+        width: u32,
+        height: u32,
+    ) -> io::Result<SlideCapture> {
+        self.capture_scaled_slide(executable, html, width, height, EDITOR_SLIDE_SCALE, true)
+    }
+
+    fn capture_scaled_slide(
+        self,
+        executable: &Path,
+        html: String,
+        width: u32,
+        height: u32,
+        scale: f64,
+        require_decodable_images: bool,
+    ) -> io::Result<SlideCapture> {
+        let device_width = (f64::from(width) * scale).ceil() as u64;
+        let device_height = (f64::from(height) * scale).ceil() as u64;
         if !(1..=SLIDE_MAX_EDGE).contains(&width)
             || !(1..=SLIDE_MAX_EDGE).contains(&height)
             || device_width * device_height > SLIDE_MAX_DEVICE_PIXELS
@@ -172,11 +196,15 @@ impl PdfPrint {
             isolated_command,
             |mut browser| {
                 let session = browser.isolated_page()?;
-                browser.call(Some(&session), "Emulation.setDeviceMetricsOverride", json!({
-                    "width":width,"height":height,"deviceScaleFactor":SLIDE_SCALE,"mobile":false,
-                }))?;
+                browser.call(
+                    Some(&session),
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width":width,"height":height,"deviceScaleFactor":scale,"mobile":false,
+                    }),
+                )?;
                 browser.set_content(&session, html)?;
-                browser.capture_slide(&session)
+                browser.capture_slide(&session, require_decodable_images)
             },
         )
     }
@@ -449,7 +477,11 @@ impl DevTools {
         Ok(pdf)
     }
 
-    fn capture_slide(&mut self, session: &Value) -> io::Result<SlideCapture> {
+    fn capture_slide(
+        &mut self,
+        session: &Value,
+        require_decodable_images: bool,
+    ) -> io::Result<SlideCapture> {
         let session = Some(session);
         // This expression is fixed by the renderer. It contains no input;
         // document scripts remain disabled and all file/network URLs blocked.
@@ -459,19 +491,21 @@ impl DevTools {
             json!({
                 "expression":r#"(async () => {
                 await document.fonts.ready;
-                await Promise.allSettled(Array.from(document.images, image => image.decode()));
+                const images = await Promise.allSettled(Array.from(document.images, image => image.decode()));
                 const width = innerWidth, height = innerHeight;
-                return Array.from(document.querySelectorAll('a[href]')).flatMap(anchor =>
+                const links = Array.from(document.querySelectorAll('a[href]')).flatMap(anchor =>
                     Array.from(anchor.getClientRects(), rect => ({
                         href: anchor.getAttribute('href'), x: rect.x / width, y: rect.y / height,
                         w: rect.width / width, h: rect.height / height
                     })).filter(rect => rect.w > 0 && rect.h > 0));
+                return {links, hasInvalidImages: images.some(image => image.status === 'rejected')};
             })()"#,
                 "awaitPromise":true,"returnByValue":true,
             }),
         )?;
-        let links = layout["result"]["value"].clone();
-        if !links.is_array() {
+        let result = &layout["result"]["value"];
+        let links = result["links"].clone();
+        if !links.is_array() || (require_decodable_images && result["hasInvalidImages"] != false) {
             return Err(protocol_error());
         }
         let capture = self.call(

@@ -81,6 +81,15 @@ HTTP requires the existing `chat` scope; this endpoint is not a model tool or
 an authorization inherited by synthetic users.
 
 `artifact_review_v1` records use the selected backend's `record.get/put`.
+SQLite transport verifies the existing owner-and-target key. The SQLite authority
+checks the owned artifact or ordinary assistant Turn within the record transaction.
+A continuation with a stored review source resolves the original Turn through the
+execution-identity contract. Rust validates the source's owner, tenant, conversation
+and current Attempt before using its requirement or decision records.
+
+An already settled Turn ingested without an execution task has an empty review
+configuration. Executed Attempts still require their recorded configuration.
+
 Requirements and per-version decisions have separate monotonic revisions.
 Commands must present the requirements revision; decisions must also present
 the decision revision and both evidence digests. Stale commands return 409.

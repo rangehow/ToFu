@@ -33,7 +33,7 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
-const ARTIFACT_REVIEW_NAMESPACE: &str = "artifact_review_v1";
+use tofu_contracts::acceptance_records::ARTIFACT as ARTIFACT_REVIEW_NAMESPACE;
 pub type PresentationPageHtml =
     dyn Fn(&[u8], usize) -> std::io::Result<(String, u32, u32)> + Send + Sync;
 const ARTIFACT_REVIEW_COMMAND_FIELDS: &[&str] = &[
@@ -980,6 +980,26 @@ async fn load_owned_artifact_lineage(
         .unwrap_or(artifact_id)
         .to_owned();
     Ok((meta, root_id))
+}
+
+/// Requirement evidence never reads decisions or the artifact body.
+pub(crate) async fn read_artifact_criteria(
+    routes: &NativeRoutes,
+    conversation: &str,
+    artifact: &str,
+    owner: i64,
+    tenant: Option<&str>,
+) -> Result<Value, ReviewError> {
+    let (meta, root) = load_owned_artifact_lineage(routes, artifact, owner).await?;
+    if meta.get("id").and_then(Value::as_str) != Some(artifact)
+        || meta.get("conv_id").and_then(Value::as_str) != Some(conversation)
+    {
+        return Err(ReviewError::NotFound("not_found".to_owned()));
+    }
+    let key = review_record_key(owner, tenant, "requirements", &Value::String(root));
+    let (requirements, revision) =
+        read_review_record(routes, ARTIFACT_REVIEW_NAMESPACE, &key, owner, tenant).await?;
+    Ok(project_criteria(&requirements, revision))
 }
 
 fn build_artifact_review_view(

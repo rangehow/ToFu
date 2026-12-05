@@ -12708,11 +12708,17 @@ pub(crate) fn attempt_get_with_config(
     };
     let mut result = public_attempt(&document)?;
     if include_execution_config {
-        let config = document
-            .get("_config")
-            .and_then(Value::as_object)
-            .ok_or_else(|| invalid_data("attempt execution config is malformed"))?;
-        result["config"] = Value::Object(config.clone());
+        result["config"] = match document.get("_config") {
+            Some(Value::Object(config)) => Value::Object(config.clone()),
+            // An already settled transcript import never admitted an execution configuration.
+            None if document.get("operation").is_some_and(|op| op == "ingest")
+                && document.get("taskId").is_some_and(|task| task == "")
+                && terminal_attempt_settled_at(&document)?.is_some() =>
+            {
+                Value::Object(Map::new())
+            }
+            _ => return Err(invalid_data("attempt execution config is malformed")),
+        };
     }
     encode_response(&result).map(Some)
 }

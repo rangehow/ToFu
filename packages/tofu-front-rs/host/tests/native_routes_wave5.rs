@@ -41,6 +41,7 @@ struct Wave5MockStore {
     records: Mutex<BTreeMap<(String, String), (Value, i64)>>,
     conversations: Mutex<HashMap<(i64, String), Value>>,
     turns: Mutex<HashMap<(i64, String, String), Value>>,
+    attempts: Mutex<HashMap<(i64, String), Value>>,
     turn_images: Mutex<HashMap<(i64, String, String, i64), Value>>,
     active_workers: Mutex<Vec<Value>>,
     message_queues: Mutex<HashMap<(i64, String), Vec<Value>>>,
@@ -212,6 +213,10 @@ impl ApiStoragePort for Wave5MockStore {
                     .get(&(owner, conv_id, turn_id))
                     .cloned()
                     .unwrap_or(Value::Null))
+            }
+            "turn.attempt.get" => {
+                let attempt = payload["attempt_id"].as_str().unwrap_or_default();
+                Ok(self.attempts.lock().unwrap().get(&(owner, attempt.to_owned())).cloned().unwrap_or(Value::Null))
             }
             "turn.image.get" => {
                 let conv_id = payload
@@ -3642,5 +3647,55 @@ async fn project_assignment_history_keeps_legacy_cursors_and_exact_views() {
     assert_eq!(lookup.json()["data"]["assignments"][0]["request"]["budget"]["maxTokens"], 32);
     let foreign = send(server.addr, "GET", &format!("{root}&cursor={older}"), &[AUTH2]).await;
     assert_eq!(foreign.status, 400, "{}", foreign.text());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+
+#[tokio::test]
+async fn turn_review_follows_the_current_owned_continuation_source() {
+    let store = Wave5MockStore::new();
+    let conversation = "review-continuation";
+    let seed_turn = |id, attempt| {
+        store.seed_turn(1, conversation, id, json!({
+            "turnId":id,"conversationId":conversation,"currentAttemptId":attempt,
+            "actor":"assistant","laneId":"main","status":"completed","projectionRevision":1,
+        }));
+    };
+    let seed_attempt = |turn, attempt: &str, task, config| {
+        store.attempts.lock().unwrap().insert((1, attempt.to_owned()), json!({
+            "attemptId":attempt,"turnId":turn,"conversationId":conversation,
+            "taskId":task,"config":config,
+        }));
+    };
+    seed_turn("origin", "origin-attempt");
+    seed_turn("continuation", "continuation-attempt");
+    seed_attempt("origin", "origin-attempt", "origin-task", json!({"_turnPrincipalTenantId":""}));
+    let bound = json!({
+        "version":1,"owner":1,"tenant":"","conversation":conversation,
+        "turn":"origin","attempt":"origin-attempt","task":"origin-task",
+    });
+    let continuation_config = |source: &Value| json!({"_turnPrincipalTenantId":"","_turnReviewSource":source});
+    seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&bound));
+    let (server, _, _) = start_wave5_server(store.clone()).await;
+    let prefix = format!("/api/v4/conversations/{conversation}/turns");
+    let origin = format!("{prefix}/origin/review");
+    let continuation = format!("{prefix}/continuation/review");
+    let saved = send_body(server.addr, "POST", &origin, &[AUTH1, JSON_CT],
+        br#"{"action":"requirements","requirementsRevision":0,"objective":"Shared owner requirements","criteria":[{"id":"c1","text":"Retain the title","kind":"requirement"}],"outputs":[]}"#,
+    ).await;
+    assert_eq!(saved.status, 200, "{}", saved.text());
+    let continued = send(server.addr, "GET", &continuation, &[AUTH1]).await;
+    assert_eq!(continued.status, 200, "{}", continued.text());
+    assert_eq!(continued.json()["data"]["turnId"], "continuation");
+    assert_eq!(continued.json()["data"]["criteria"], saved.json()["data"]["criteria"]);
+
+    let mut forged = bound.clone();
+    forged["owner"] = json!(2);
+    seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&forged));
+    assert_eq!(send(server.addr, "GET", &continuation, &[AUTH1]).await.status, 404);
+
+    seed_attempt("continuation", "continuation-attempt", "continuation-task", continuation_config(&bound));
+    seed_turn("origin", "replacement-attempt");
+    assert_eq!(send(server.addr, "GET", &continuation, &[AUTH1]).await.status, 404);
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }

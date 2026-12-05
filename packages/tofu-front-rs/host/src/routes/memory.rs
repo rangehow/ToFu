@@ -7,9 +7,8 @@
 //! - `POST` `/api/v4/memory/merge`
 //! - `GET` / `HEAD` / `POST` `/api/v4/memory/actions/clear`
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts`
-//! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact and artifact records &
-//!   owner decisions `confirm`/`correct`/`retract`; further witness kinds require their own issuers
-//!   for criterion, file, and tool witnesses)
+//! - `POST` `/api/v4/conversations/{conv_id}/working-facts` (fact, artifact and
+//!   criterion sources, plus owner decisions `confirm`/`correct`/`retract`)
 //! - `GET` / `HEAD` `/api/v4/conversations/{conv_id}/working-facts/consumers`
 //!
 //! Intentionally kept proxied to Python:
@@ -30,14 +29,16 @@ use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-#[path = "memory/working_fact_artifacts.rs"]
-mod working_fact_artifacts;
+#[path = "memory/working_fact_seals.rs"]
+mod working_fact_seals;
+#[path = "memory/working_fact_sources.rs"]
+mod working_fact_sources;
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use working_fact_artifacts::ArtifactSources;
+use working_fact_sources::QuotedSources;
 
 use tofu_contracts::working_facts_records;
 const WORKING_FACTS_SEMANTICS: &str = "source_binding_and_owner_assessment_not_automatic_truth";
@@ -270,7 +271,7 @@ fn working_facts_key(owner: i64, tenant: Option<&str>, conv_id: &str) -> String 
 
 fn project_fact_graph(
     facts_map: &Map<String, Value>,
-    artifacts: &ArtifactSources,
+    quoted: &QuotedSources,
 ) -> Option<Vec<Value>> {
     // Acyclicity check mirroring `lib/memory/working_facts/service.py:_assert_acyclic`.
     let mut visited: HashSet<&str> = HashSet::new();
@@ -317,7 +318,7 @@ fn project_fact_graph(
     fn project_one(
         id: &str,
         facts: &Map<String, Value>,
-        artifacts: &ArtifactSources,
+        quoted: &QuotedSources,
         memo: &mut HashMap<String, Value>,
     ) -> Option<Value> {
         if let Some(cached) = memo.get(id) {
@@ -331,11 +332,7 @@ fn project_fact_graph(
             for source in fact.get("sources")?.as_array()? {
                 let source_kind = source["kind"].as_str()?;
                 if source_kind != "fact" {
-                    let (state, reason) = if source_kind == "artifact" {
-                        artifacts.state(source)
-                    } else {
-                        ("unavailable", "source_unavailable")
-                    };
+                    let (state, reason) = quoted.state(source);
                     states.push(state.to_owned());
                     if !reason.is_empty() {
                         reasons.insert(reason.to_owned());
@@ -353,7 +350,7 @@ fn project_fact_graph(
                     reasons.insert("dependency_version_changed".to_owned());
                     continue;
                 }
-                let dep_view = project_one(dep_id, facts, artifacts, memo)?;
+                let dep_view = project_one(dep_id, facts, quoted, memo)?;
                 let dep_status = dep_view.get("status")?.as_str()?;
                 states.push(dep_status.to_owned());
                 if !matches!(dep_status, "observed" | "owner_asserted") {
@@ -380,7 +377,7 @@ fn project_fact_graph(
 
     let mut out = Vec::with_capacity(facts_map.len());
     for key in facts_map.keys() {
-        out.push(project_one(key, facts_map, artifacts, &mut memo)?);
+        out.push(project_one(key, facts_map, quoted, &mut memo)?);
     }
     Some(out)
 }
@@ -458,11 +455,11 @@ async fn handle_read_working_facts(
         .get("facts")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let artifacts = match ArtifactSources::load(routes, owner_id, conv_id, facts_map, &[]).await {
+    let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await {
         Ok(sources) => sources,
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     };
-    let projected_facts = project_fact_graph(facts_map, &artifacts)?;
+    let projected_facts = project_fact_graph(facts_map, &quoted)?;
     let data = json!({
         "conversationId": conv_id,
         "facts": projected_facts,
@@ -676,24 +673,16 @@ async fn handle_update_working_facts(
                 ));
             };
             let skind = sobj.get("kind").and_then(Value::as_str);
-            if skind == Some("artifact") {
-                if !working_fact_artifacts::valid_source(source) {
+            if matches!(skind, Some("artifact" | "criterion" | "file" | "tool_result")) {
+                if !working_fact_sources::valid_source(source) {
                     return Some(v4_bad_request(
                         method,
-                        "Invalid artifact source",
+                        "Invalid quoted working fact source",
                         path,
                         request_id,
                     ));
                 }
                 continue;
-            }
-            if matches!(skind, Some("criterion" | "file" | "tool_result")) {
-                return Some(v4_conflict(
-                    method,
-                    "A source changed or is unavailable; acquire its current version",
-                    path,
-                    request_id,
-                ));
             }
             if skind != Some("fact") || sobj.len() != 3 {
                 return Some(v4_bad_request(
@@ -868,8 +857,8 @@ async fn handle_update_working_facts(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let artifacts =
-        match ArtifactSources::load(routes, owner_id, conv_id, &facts_map, proposed).await {
+    let quoted =
+        match QuotedSources::load(routes, owner_id, tenant, conv_id, &document, proposed).await {
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
@@ -912,7 +901,7 @@ async fn handle_update_working_facts(
             ));
         }
         // Project existing facts to evaluate fact-source bindings.
-        let projected_existing = project_fact_graph(&facts_map, &artifacts)?;
+        let projected_existing = project_fact_graph(&facts_map, &quoted)?;
         let projected_by_id: HashMap<String, Value> = projected_existing
             .into_iter()
             .filter_map(|v| {
@@ -923,8 +912,8 @@ async fn handle_update_working_facts(
         let sources = parsed.get("sources")?.as_array()?;
         let mut binding_states: Vec<(String, String)> = Vec::with_capacity(sources.len());
         for source in sources {
-            if source["kind"] == "artifact" {
-                let (state, _) = artifacts.state(source);
+            if source["kind"] != "fact" {
+                let (state, _) = quoted.state(source);
                 if state != "observed" {
                     return Some(v4_conflict(
                         method,
@@ -933,10 +922,14 @@ async fn handle_update_working_facts(
                         request_id,
                     ));
                 }
-                let Some(quote) = artifacts.quote(source) else {
+                let Some(quote) = quoted.quote(source) else {
                     return Some(v4_bad_request(
                         method,
-                        "Artifact quote was not found in the exact source version",
+                        if source["kind"] == "criterion" {
+                            "A criterion source must quote its exact current text"
+                        } else {
+                            "Artifact quote was not found in the exact source version"
+                        },
                         path,
                         request_id,
                     ));
@@ -1036,7 +1029,7 @@ async fn handle_update_working_facts(
             return Some(v4_not_found(method, "not_found", path, request_id));
         }
         if action == "confirm" {
-            let projected_before = project_fact_graph(&facts_map, &artifacts)?;
+            let projected_before = project_fact_graph(&facts_map, &quoted)?;
             let status_before = projected_before
                 .iter()
                 .find(|v| v.get("id").and_then(Value::as_str) == Some(identifier.as_str()))
@@ -1154,7 +1147,7 @@ async fn handle_update_working_facts(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
 
-    let projected_after = project_fact_graph(&facts_map, &artifacts)?;
+    let projected_after = project_fact_graph(&facts_map, &quoted)?;
     let selected: Vec<Value> = projected_after
         .into_iter()
         .filter(|v| v.get("id").and_then(Value::as_str) == Some(target_id.as_str()))
@@ -1321,11 +1314,11 @@ async fn handle_read_working_fact_consumers(
             .get("facts")
             .and_then(Value::as_object)
             .unwrap_or(&empty);
-        let artifacts = match ArtifactSources::load(routes, owner_id, conv_id, fmap, &[]).await {
+        let quoted = match QuotedSources::load(routes, owner_id, tenant, conv_id, value_obj, &[]).await {
             Ok(sources) => sources,
             Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
         };
-        let projected = project_fact_graph(fmap, &artifacts)?;
+        let projected = project_fact_graph(fmap, &quoted)?;
         let by_id: HashMap<String, Value> = projected
             .into_iter()
             .filter_map(|v| Some((v.get("id")?.as_str()?.to_owned(), v)))

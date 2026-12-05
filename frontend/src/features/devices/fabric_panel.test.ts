@@ -238,3 +238,48 @@ it('searches resources by node and passes the selected stable resource ID to cha
   expect(state.query).toBe('GPU Server');
   catalog.remove();
 });
+
+it('finds reviewed network assets by address or provider and sends the logical address to chat', () => {
+  const ask = vi.fn();
+  const center = sampleFabric().resource_center!;
+  center.network_resources = [
+    {
+      id: 'public-site:https://later.example/', address: 'https://later.example/', name: 'https://later.example/',
+      kind: 'public_site', follows_delegation: true, access: ['home_web_read', 'paired_web_read'],
+    },
+    {
+      id: 'reports', address: 'tofu://service/reports', name: 'reports', kind: 'service',
+      follows_delegation: false, access: ['home_web_read', 'paired_tcp'],
+      providers: [
+        { node_id: 'gpu-01', protocol: 'http', online: true, reachability: 'reachable', access: ['home_web_read'] },
+        { node_id: 'backend-ssh', protocol: 'tcp', online: false, reachability: 'unavailable', access: ['paired_tcp'] },
+        { node_id: 'gpu-01', protocol: 'tcp', online: true, reachability: 'unknown', access: ['paired_tcp'] },
+      ],
+    },
+  ];
+  const state = { query: 'tofu://service/reports', expanded: new Set<string>() };
+  const catalog = renderResourceCatalog(center, state, ask);
+  expect(catalog.querySelectorAll('details')).toHaveLength(1);
+  expect(catalog.querySelector('code')?.textContent).toBe('tofu://service/reports');
+  expect(catalog.querySelector('summary')?.textContent).toContain(t('devicesPage.resources.onlineProviders', { n: '1' }));
+  const routes = catalog.querySelectorAll('li');
+  expect(routes[0].textContent).toContain(t('devicesPage.fabric.reach.reachable'));
+  expect(routes[0].textContent).toContain(t('devicesPage.resources.homeWebRead'));
+  expect(routes[1].textContent).toContain(t('devicesPage.resources.pairedTcp'));
+  expect(routes[1].textContent).toContain(t('devicesPage.resources.offline'));
+  catalog.querySelector<HTMLButtonElement>('button')!.click();
+  expect(ask).toHaveBeenLastCalledWith({ id: 'reports', name: 'reports', address: 'tofu://service/reports' });
+
+  const input = catalog.querySelector<HTMLInputElement>('input[type=search]')!;
+  input.value = 'GPU Server';
+  input.dispatchEvent(new Event('input'));
+  expect(catalog.querySelector('.resource-catalog__routes')).not.toBeNull();
+
+  input.value = 'later.example';
+  input.dispatchEvent(new Event('input'));
+  expect(catalog.querySelectorAll('details')).toHaveLength(1);
+  expect(catalog.textContent).toContain(t('devicesPage.fabric.waitingForDelegatedProvider'));
+  expect(catalog.textContent).not.toContain('public-site:');
+  catalog.querySelector<HTMLButtonElement>('button')!.click();
+  expect(ask.mock.calls.at(-1)?.[0].address).toBe('https://later.example/');
+});

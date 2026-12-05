@@ -2,18 +2,39 @@
 import { t } from '../../i18n';
 import { createButton, createDisclosureSummary, createField } from '../../ui';
 import { el } from './dom';
-import type { FabricResourceCenter, FabricResourceSummary } from './model';
+import { reachabilityBadgeClass, reachabilityLabel } from './labels';
+import type {
+  FabricNetworkResource, FabricNetworkResourceAccess, FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary,
+} from './model';
 
-interface ResourceRow {
-  key: string;
+export interface ResourceCatalogSelection {
   id: string;
   name: string;
+  address?: string;
+}
+
+interface ResourceRow extends ResourceCatalogSelection {
+  key: string;
   kind: string;
   location: string;
   status: string;
   capabilities: readonly string[];
   details: readonly string[];
+  providers?: readonly (FabricNetworkResourceProvider & { name: string })[];
 }
+
+const networkKindLabels = {
+  public_page: 'devicesPage.resources.publicPage',
+  public_site: 'devicesPage.resources.publicSite',
+  service: 'devicesPage.resources.service',
+} as const satisfies Record<FabricNetworkResource['kind'], string>;
+
+const accessLabels = {
+  home_web_read: 'devicesPage.resources.homeWebRead',
+  paired_web_read: 'devicesPage.resources.pairedWebRead',
+  home_command_tcp: 'devicesPage.resources.homeCommandTcp',
+  paired_tcp: 'devicesPage.resources.pairedTcp',
+} as const satisfies Record<FabricNetworkResourceAccess, string>;
 
 const kindLabels = {
   workspace: 'devicesPage.resources.workspace',
@@ -71,6 +92,23 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       status: t(healthLabels[service.health]), capabilities: [], details: service.dependencies,
     });
   }
+  for (const asset of center.network_resources ?? []) {
+    const providers = (asset.providers ?? []).map(provider => ({
+      ...provider, name: nodeNames.get(provider.node_id) ?? provider.node_id,
+    }));
+    const online = new Set(providers.filter(provider => provider.online).map(provider => provider.node_id)).size;
+    let status = t('devicesPage.resources.offline');
+    if (online) {
+      status = t('devicesPage.resources.onlineProviders', { n: String(online) });
+    } else if (asset.follows_delegation) {
+      status = t('devicesPage.fabric.waitingForDelegatedProvider');
+    }
+    result.push({
+      key: 'network/' + asset.kind + '/' + asset.id, id: asset.id, name: asset.name, address: asset.address,
+      kind: t(networkKindLabels[asset.kind]), location: '', status,
+      capabilities: asset.access.map(access => t(accessLabels[access])), details: [], providers,
+    });
+  }
   return result.sort((left, right) => left.name.localeCompare(right.name) || left.key.localeCompare(right.key));
 }
 
@@ -82,7 +120,7 @@ export interface ResourceCatalogState {
 export function renderResourceCatalog(
   center: FabricResourceCenter,
   state: ResourceCatalogState,
-  ask: (resource: { id: string; name: string }) => void,
+  ask: (resource: ResourceCatalogSelection) => void,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
   section.setAttribute('aria-label', t('devicesPage.resources.inventory'));
@@ -95,8 +133,10 @@ export function renderResourceCatalog(
 
   function update(): void {
     const query = state.query.trim().toLocaleLowerCase();
-    const matches = all.filter(row => [row.name, row.id, row.kind, row.location, ...row.capabilities]
-      .some(value => value.toLocaleLowerCase().includes(query)));
+    const matches = all.filter(row => [
+      row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities,
+      ...(row.providers ?? []).flatMap(provider => [provider.name, provider.node_id, provider.protocol]),
+    ].some(value => value.toLocaleLowerCase().includes(query)));
     const items = matches.map(row => {
       const item = el('details', 'resource-catalog__item');
       item.open = state.expanded.has(row.key);
@@ -105,21 +145,41 @@ export function renderResourceCatalog(
         if (item.open) state.expanded.add(row.key);
         else state.expanded.delete(row.key);
       });
-      const summary = createDisclosureSummary(document, row.name);
+      const summary = createDisclosureSummary(document);
       summary.classList.add('resource-catalog__summary');
       summary.dataset.focusKey = 'resource:' + row.key;
       const meta = el('span', 'resource-catalog__meta', [row.kind, row.location, row.status].filter(Boolean).join(' · '));
-      summary.append(meta);
+      summary.append(el('span', 'resource-catalog__name', row.name), meta);
       const detail = el('div', 'resource-catalog__detail');
+      if (row.address && row.address !== row.name) detail.append(el('code', 'resource-catalog__address', row.address));
       if (row.capabilities.length) detail.append(el('p', '', row.capabilities.join(', ')));
       if (row.details.length) {
         const details = el('ul', 'resource-catalog__facts');
         details.append(...row.details.map(value => el('li', '', value)));
         detail.append(details);
       }
+      if (row.providers?.length) {
+        const routes = el('ul', 'resource-catalog__routes');
+        for (const provider of row.providers) {
+          const route = el('li', 'resource-catalog__route');
+          const state = provider.online
+            ? el('span', reachabilityBadgeClass(provider.reachability), reachabilityLabel(provider.reachability))
+            : el('span', 'ui-badge', t('devicesPage.resources.offline'));
+          route.append(
+            el('strong', '', provider.name),
+            el('span', '', provider.protocol.toUpperCase()),
+            state,
+          );
+          if (provider.access.length !== row.capabilities.length) {
+            route.append(el('span', '', provider.access.map(access => t(accessLabels[access])).join(', ')));
+          }
+          routes.append(route);
+        }
+        detail.append(routes);
+      }
       const action = createButton({
         label: t('devicesPage.resources.openInChat'), variant: 'secondary', size: 'sm',
-        onClick: () => ask(row),
+        onClick: () => ask({ id: row.id, name: row.name, ...(row.address && { address: row.address }) }),
       });
       action.dataset.focusKey = 'ask-resource:' + row.key;
       detail.append(action);

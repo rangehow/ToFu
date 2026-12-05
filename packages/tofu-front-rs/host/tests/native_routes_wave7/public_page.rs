@@ -773,6 +773,12 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
             {"target":format!("public-site:{site}"), "paired_nodes":true}
         ]));
+        let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
+        let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
+        assert_eq!(shared["kind"], "public_site");
+        assert_eq!(shared["access"], json!(["home_web_read", "paired_web_read"]));
+        assert_eq!(shared["follows_delegation"], true);
+        assert!(shared.get("providers").is_none());
         assert_eq!(send_raw(address, "POST", PEER_PAGE_PATH, &peer_headers, peer_request.as_bytes()).await.0, 404);
         provider = Some(start_provider());
         wait_for_provider().await;
@@ -813,6 +819,12 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
     if follows_delegation {
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(snapshot["data"]["rev"], receipt["data"]["revision"]);
+        let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
+        let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
+        let candidates = shared["providers"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0]["node_id"], "file-provider");
+        assert_eq!(candidates[0]["online"], true);
         let routes = snapshot["data"]["resource_center"]["network_exports"].as_array().unwrap();
         assert!(routes.iter().any(|route| {
             route["target"] == format!("public-site:{site}") && route["provider_node_id"] == "file-provider"

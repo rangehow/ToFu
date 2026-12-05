@@ -7432,5 +7432,13 @@
   "convTools.footerAllEnabled": "Все инструменты включены · используйте /tools или /mcp для быстрого открытия",
   "convTools.toastDisabled": "{name} отключён в этом диалоге (префикс сохранён)",
   "convTools.toastEnabled": "{name} восстановлен в этом диалоге",
-  "convTools.toastRestoredAll": "Все инструменты в этом диалоге восстановлены"
+  "convTools.toastRestoredAll": "Все инструменты в этом диалоге восстановлены",
+  "devicesPage.resources.publicPage": "Общая страница",
+  "devicesPage.resources.publicSite": "Общий сайт",
+  "devicesPage.resources.homeWebRead": "Чтение веб-страниц с Home",
+  "devicesPage.resources.pairedWebRead": "Чтение веб-страниц с разрешённых узлов",
+  "devicesPage.resources.homeCommandTcp": "TCP из команд Home",
+  "devicesPage.resources.pairedTcp": "TCP с разрешённых узлов",
+  "devicesPage.resources.onlineProviders": "Узлов в сети · {n}",
+  "devicesPage.resources.chatAboutAddress": "Помоги мне использовать общий сетевой ресурс {address}."
 }

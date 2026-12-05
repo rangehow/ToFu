@@ -902,17 +902,30 @@ fn native_orchestration_passive_fork_before_loop_preserves_merged_input() {
     verify_passive_loop(false, true, ForkPlacement::Entry);
 }
 
+#[test]
+fn sqlite_orchestration_passive_fork_joins_each_loop_iteration() {
+    verify_passive_loop(true, false, ForkPlacement::Body);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn native_orchestration_passive_fork_joins_each_loop_iteration() {
+    verify_passive_loop(false, false, ForkPlacement::Body);
+}
+
 #[derive(PartialEq, Eq)]
 enum ForkPlacement {
     Absent,
     Entry,
+    Body,
     Exit,
 }
 
 fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     let has_fork = fork != ForkPlacement::Absent;
     let entry_fork = fork == ForkPlacement::Entry;
-    let fork_end = if entry_fork { "cycle" } else { "stop" };
+    let body_fork = fork == ForkPlacement::Body;
+    let fork_end = if entry_fork || body_fork { "cycle" } else { "stop" };
     let root = scratch("orchestration-passive-loop");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -969,22 +982,35 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
             json!({"id":"fork-right","type":"control","kind":"barrier"}),
             json!({"id":"fork-join","type":"control","kind":"barrier"}),
         ]);
-        let edge_before_fork = usize::from(!entry_fork);
+        let edge_before_fork = match fork {
+            ForkPlacement::Entry => 0,
+            ForkPlacement::Exit => 1,
+            ForkPlacement::Body => 3,
+            ForkPlacement::Absent => unreachable!("no fork"),
+        };
         definition["edges"][edge_before_fork]["to"] = json!("fork");
+        if body_fork {
+            definition["edges"][edge_before_fork].as_object_mut().unwrap().remove("kind");
+        }
+        let mut join = json!({"from":"fork-join","to":fork_end});
+        if body_fork {
+            join["kind"] = json!("loop");
+        }
         definition["edges"].as_array_mut().unwrap().extend([
             json!({"from":"fork","to":"fork-left"}),
             json!({"from":"fork","to":"fork-right"}),
             json!({"from":"fork-left","to":"fork-join"}),
             json!({"from":"fork-right","to":"fork-join"}),
-            json!({"from":"fork-join","to":fork_end}),
+            join,
         ]);
     }
     let input = "preserve the passive loop context";
-    let expected_final = if has_fork {
-        [input; 3].join("\n\n")
-    } else {
-        input.to_owned()
+    let copies = match fork {
+        ForkPlacement::Absent => 1,
+        ForkPlacement::Entry | ForkPlacement::Exit => 3,
+        ForkPlacement::Body => 9,
     };
+    let expected_final = vec![input; copies].join("\n\n");
     let post = |path, payload: &Value| {
         request_with_body(server.address, "POST", path, None, &payload.to_string())
     };
@@ -1058,19 +1084,23 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
             if inner_branch {
                 expected.push("branch_pick");
             }
+            if body_fork {
+                expected.push("parallel_start");
+            }
         }
         if fork == ForkPlacement::Exit {
             expected.push("parallel_start");
         }
-        if has_fork {
-            let fork = page["events"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|event| event["type"] == "parallel_start")
-                .unwrap();
-            assert_eq!(fork["node_id"], "fork");
-            assert_eq!(fork["branches"], 2);
+        let fork_events: Vec<_> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| event["type"] == "parallel_start")
+            .collect();
+        assert_eq!(fork_events.len(), if body_fork { 2 } else { usize::from(has_fork) });
+        for event in fork_events {
+            assert_eq!(event["node_id"], "fork");
+            assert_eq!(event["branches"], 2);
         }
         expected.push("flow_complete");
         assert_eq!(timeline, expected);
@@ -1169,6 +1199,9 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         edges.retain(|edge| edge["from"] != "fork-join");
         for edge in edges.iter_mut().filter(|edge| edge["to"] == "fork-join") {
             edge["to"] = json!(fork_end);
+            if body_fork {
+                edge["kind"] = json!("loop");
+            }
         }
         for graph in [effect, implicit] {
             for path in [LIVE, DURABLE] {
@@ -1179,28 +1212,14 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
                 );
             }
         }
-        if !inner_branch {
-            let mut inside = definition.clone();
-            inside["edges"][0]["to"] = json!("cycle");
-            inside["edges"][1]["to"] = json!("stop");
-            inside["edges"][2]["to"] = json!("fork");
-            inside["edges"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|edge| edge["from"] != "body");
-            inside["nodes"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|node| node["id"] != "body");
-            let feedback = inside["edges"].as_array_mut().unwrap().last_mut().unwrap();
-            *feedback = json!({"from":"fork-join","to":"cycle","kind":"loop"});
-            for path in [LIVE, DURABLE] {
-                let response = post(path, &json!({"definition":inside,"input":input}));
-                assert_eq!(
-                    json_response(&response, 501)["code"],
-                    "execution_operation_unsupported"
-                );
-            }
+    }
+
+    if body_fork {
+        let mut too_large = definition.clone();
+        too_large["nodes"][1]["params"]["max_iterations"] = json!(12);
+        for path in [LIVE, DURABLE] {
+            let response = post(path, &json!({"definition":too_large,"input":"x".repeat(8000)}));
+            assert_eq!(json_response(&response, 501)["code"], "execution_operation_unsupported");
         }
     }
 
@@ -1233,10 +1252,13 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         let events = evidence["completed_control_flow"]["events"]
             .as_array_mut()
             .unwrap();
-        events.insert(
-            if entry_fork { 3 } else { events.len() - 1 },
-            json!({"type":"parallel_start","node_id":"fork","branches":2}),
-        );
+        let parallel_event = json!({"type":"parallel_start","node_id":"fork","branches":2});
+        if body_fork {
+            events.insert(5, parallel_event.clone());
+            events.insert(7, parallel_event);
+        } else {
+            events.insert(if entry_fork { 3 } else { events.len() - 1 }, parallel_event);
+        }
     }
     let mut missing = evidence.clone();
     missing["completed_control_flow"]["events"]
@@ -1276,7 +1298,7 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
             .unwrap();
         let event = events
             .iter_mut()
-            .find(|event| event["type"] == "parallel_start")
+            .rfind(|event| event["type"] == "parallel_start")
             .unwrap();
         event["branches"] = json!(3);
         invalid_proofs.push(("wrong-fork-branches", wrong_fork));
@@ -1291,6 +1313,15 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
         let adjacent = if entry_fork { fork + 1 } else { fork - 1 };
         events.swap(fork, adjacent);
         invalid_proofs.push(("wrong-fork-order", wrong_order));
+        if body_fork {
+            let mut missing_fork = evidence.clone();
+            missing_fork["completed_control_flow"]["events"]
+                .as_array_mut().unwrap().remove(7);
+            invalid_proofs.push(("missing-second-fork", missing_fork));
+            let mut merged_once = evidence.clone();
+            merged_once["completed_control_flow"]["final"] = json!([input; 3].join("\n\n"));
+            invalid_proofs.push(("wrong-merge-count", merged_once));
+        }
     }
     evidence["completed_control_flow"]["final"] = json!("forged result");
     invalid_proofs.push(("wrong-final", evidence));
@@ -1345,9 +1376,10 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     }
 
     if let Some(sql) = &sql {
-        sql.execute_fixture_sql(concat!(
-            "CREATE TRIGGER fail_control_loop BEFORE INSERT ON orchestration_run_events ",
-            "WHEN NEW.type='loop_iteration' BEGIN SELECT RAISE(ABORT, 'fixture loop failure'); END",
+        let event = if body_fork { "parallel_start" } else { "loop_iteration" };
+        sql.execute_fixture_sql(&format!(
+            "CREATE TRIGGER fail_control_loop BEFORE INSERT ON orchestration_run_events \
+             WHEN NEW.type='{event}' BEGIN SELECT RAISE(ABORT, 'fixture loop failure'); END",
         ));
         let failed = post(DURABLE, &payload);
         sql.execute_fixture_sql("DROP TRIGGER fail_control_loop");
@@ -1390,4 +1422,14 @@ fn verify_passive_loop(sqlite: bool, inner_branch: bool, fork: ForkPlacement) {
     assert_eq!(reopened["data"]["events"], durable["events"]);
     assert_eq!(reopened["data"]["run"]["outcome"], outcome.clone());
     assert_eq!(reopened["data"]["run"]["final"], expected_final);
+    if body_fork {
+        let suffix = json_response(&get(server.address, &format!("{events_path}?cursor=6")), 200);
+        assert_eq!(suffix["data"]["cursor"], json!({"requested":6,"next":10,"reset":false}));
+        let suffix = suffix["data"]["events"].as_array().unwrap();
+        assert_eq!(suffix, &durable["events"].as_array().unwrap()[5..]);
+        assert_eq!(suffix[0]["type"], "parallel_start");
+        assert_eq!(suffix[1]["iteration"], 2);
+        assert_eq!(suffix[2]["type"], "parallel_start");
+        assert_eq!(suffix[3]["type"], "flow_complete");
+    }
 }

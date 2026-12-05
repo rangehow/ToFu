@@ -89,6 +89,7 @@ impl SessionConnector for SqlConnector {
             owner: self.owner,
             reusable: false,
             worker_owner_scope: false,
+            swarm_status_reads: false,
             project_integration: false,
             assignment_publication: false,
             automation_execution: false,
@@ -153,6 +154,7 @@ impl SessionConnector for SqlConnector {
             ));
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
+        session.swarm_status_reads = self.backend == "sqlite" && health["ownerScopedSwarmStatus"] == 1;
         session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
         session.turn_event_owner_scope =
@@ -226,6 +228,7 @@ struct SqlSession {
     owner: u64,
     reusable: bool,
     worker_owner_scope: bool,
+    swarm_status_reads: bool,
     project_integration: bool,
     assignment_publication: bool,
     automation_execution: bool,
@@ -516,6 +519,24 @@ fn scheduled_compaction_kind(owner: u64, operation: &str, payload: &Map<String, 
     } else {
         None
     }
+}
+
+fn owned_swarm_run_result(owner: u64, payload: &Map<String, Value>) -> bool {
+    if payload.get("namespace").and_then(Value::as_str) != Some("swarm.run_results.v1") {
+        return false;
+    }
+    let prefix = format!("{owner}:");
+    let Some((run, agent)) = payload.get("key").and_then(Value::as_str)
+        .and_then(|key| key.strip_prefix(&prefix))
+        .and_then(|suffix| suffix.split_once(':'))
+    else {
+        return false;
+    };
+    [run, agent].into_iter().all(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| {
+            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
+        })
+    })
 }
 
 fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
@@ -1588,6 +1609,21 @@ impl SessionTransport for SqlSession {
                 self.manual_compaction,
             )
         };
+        let swarm_session_read = matches!(operation, "swarm.session.get" | "swarm.agents.page");
+        let swarm_archive_read =
+            operation == "record.get" && owned_swarm_run_result(self.owner, payload);
+        if (swarm_session_read || swarm_archive_read)
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Swarm read escaped the configured owner"));
+        }
+        let swarm_archive_read = self.swarm_status_reads && swarm_archive_read;
+        let kind = if self.swarm_status_reads && swarm_session_read {
+            Some("query")
+        } else {
+            kind
+        };
         let Some(kind) = kind else {
             return Ok(refusal(
                 "database_unsupported",
@@ -1692,6 +1728,7 @@ impl SessionTransport for SqlSession {
                 && !(role_record && role_operation.is_some())
                 && router_read != Some(true)
                 && project_coordination_read != Some(true)
+                && !swarm_archive_read
                 && !owner_keyed_record(self.owner, payload)
                 && !research_keyed_record(self.owner, payload)
                 && !research_action_resume_record(self.owner, payload))

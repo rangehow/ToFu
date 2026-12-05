@@ -19,6 +19,11 @@ tofu node --tray [--join …]                             # system tray (src/tra
 TOFU_DESKTOP_AGENT_TOKEN=… tofu node --local-server URL # packaged app's local link
 ```
 
+For a public site shared with the paired network, Unix nodes can run
+`tofu node forward https://example.com/path` and give a local HTTP client the
+loopback URL it prints. See [shared webpage reads](../../docs/modules/resource_fabric.md#shared-public-webpage-reads)
+for access and route behavior.
+
 The tray (`tofu node --tray`) lists every joined server with its link verdict
 (connected, through the browser, pending + fingerprint, revoked, unreachable,
 proxy), joins a server through a native input dialog (zenity/kdialog,

@@ -31,6 +31,7 @@ pub mod storage_tools;
 mod resource_tools;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
+pub(super) mod device_wait;
 pub mod web;
 
 use std::collections::HashMap;
@@ -79,6 +80,7 @@ pub struct ProductionToolPort {
     pub registry: Option<Arc<ActiveTurnRegistry>>,
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     guidance_turn_id: Option<String>,
+    device_wait: Option<device_wait::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     pub file_mutex: Arc<FileEditMutex>,
@@ -114,6 +116,7 @@ impl ProductionToolPort {
             registry,
             human_gates: None,
             guidance_turn_id: None,
+            device_wait: None,
             client_tools: HashMap::new(),
             command_stdin: false,
             file_mutex: Arc::clone(FileEditMutex::global()),
@@ -217,6 +220,15 @@ impl ProductionToolPort {
                 tofu_contracts::timer_management::specification()["function"]["parameters"].clone(),
             );
         }
+        self
+    }
+
+    pub(super) fn with_device_wait(mut self, binding: device_wait::Binding) -> Self {
+        self.tool_schemas.insert(
+            device_wait::NAME.into(),
+            device_wait::specification()["function"]["parameters"].clone(),
+        );
+        self.device_wait = Some(binding);
         self
     }
 
@@ -626,6 +638,14 @@ impl ToolPort for ProductionToolPort {
                 "schedule_manage" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_schedule_manage(ctx, &args, cancel)
                 }),
+                device_wait::NAME => {
+                    let Some(binding) = &self.device_wait else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason:"await_device requires the current owned conversation and its saved desktop capability".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| device_wait::execute(ctx, binding, &args, cancel))
+                }
                 "timer_manage" => {
                     if !self.tool_schemas.contains_key("timer_manage") {
                         return ToolRun::RefusedBeforeEntry {

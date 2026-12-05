@@ -1391,6 +1391,7 @@ struct ServeContext {
     data_root: PathBuf,
     provider_base_url: Option<String>,
     research_harvest_available: bool,
+    device_wait_available: bool,
     worker_id: String,
     registry: Arc<ActiveTurnRegistry>,
     human_gates: Arc<PendingHumanGateRegistry>,
@@ -2598,6 +2599,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         let mut builtins: HashSet<String> = super::tools::builtin_tool_schemas().into_keys().collect();
         builtins.insert("produce_research".to_owned());
+        builtins.insert(super::tools::device_wait::NAME.to_owned());
         builtins.insert(super::tools::response_documents::NAME.to_owned());
         builtins.extend(ProductionToolPort::resource_specs().into_iter()
             .chain([ProductionToolPort::resource_execute_spec()])
@@ -2628,6 +2630,21 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             "tools".into(),
             json!([tofu_contracts::timer_management::specification()]),
         );
+    }
+
+    let device_wait_allowed = ctx.device_wait_available
+        && !attended_checkpoint
+        && consultation.is_none()
+        && super::tools::device_wait::enabled(&ctx.client, ctx.owner_user_id, conversation_id, &attempt_config)
+        && read_turn_record(&ctx.client, ctx.owner_user_id, conversation_id, turn_id)
+            .is_ok_and(|turn| turn["laneId"] == "main" && turn["currentAttemptId"] == attempt_id);
+    if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
+        specs.retain(|spec| spec["function"]["name"] != super::tools::device_wait::NAME);
+        if device_wait_allowed {
+            specs.push(super::tools::device_wait::specification().clone());
+        }
+    } else if device_wait_allowed {
+        attempt_config.insert("tools".into(), json!([super::tools::device_wait::specification()]));
     }
 
     let resource_tools_allowed = consultation.is_none() && conversation_input_allowed && !conversation_id.is_empty();
@@ -2788,6 +2805,11 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     .with_web(turn_web_cfg, ctx.search_cli.clone())
     .with_domain_cli(Arc::clone(&ctx.domain_cli))
     .with_pyhost(ctx.pyhost.clone());
+    if device_wait_allowed {
+        tools = tools.with_device_wait(super::tools::device_wait::Binding {
+            attempt:attempt_id.to_owned(),turn:turn_id.to_owned(),worker_claim:claim.to_json(),
+        });
+    }
     if timer_management_allowed {
         tools = tools.with_timer_management(Some(&attempt_config));
     }
@@ -3622,6 +3644,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         data_root: config.data_root.clone(),
         provider_base_url: config.provider_base_url.clone(),
         research_harvest_available,
+        device_wait_available: storage_health["ownerScopedDesktopConnectionObservation"] == 1,
         worker_id: worker_id.clone(),
         registry: Arc::clone(&registry),
         human_gates: Arc::clone(&handler.human_gates),

@@ -2360,6 +2360,7 @@ dependencies = [
  "tofu-project",
  "tofu-research",
  "tofu-resource-fabric",
+ "tofu-runtime-ops",
  "tofu-search-native",
  "tofu-server",
  "tofu-sql-authority",

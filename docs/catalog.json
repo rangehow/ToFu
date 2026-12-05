@@ -8,6 +8,10 @@
   },
   "contracts": [
     {
+      "path": "contracts/trading_storage_v1.json",
+      "guard": "plugins/tofu-trading/tests/storage.rs"
+    },
+    {
       "path": "contracts/conversation_portable_import_v1.schema.json",
       "guard": "tests/storage/test_storage_authority_sql_contract.py::test_portable_import_candidate_contract"
     },

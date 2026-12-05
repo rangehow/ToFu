@@ -1,10 +1,10 @@
 //! Exercise a published report and the owned Global Router handoff.
 #![cfg(target_os = "linux")]
 
-use super::checkpoint_continue::wait_for_resident_ready;
+use super::checkpoint_continue::{wait_for_resident_attempt, wait_for_resident_ready};
 use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
-use super::swarm_dispatch::{connect, connect_authority, launch_server};
+use super::swarm_dispatch::{connect, connect_authority, launch_server, read_request, send, MODEL};
 use super::*;
 use sha2::{Digest, Sha256};
 use tofu_db::coordinator_report::{
@@ -31,16 +31,27 @@ fn now_ms() -> u64 {
 
 #[test]
 fn sqlite_public_report_reaches_its_bound_global_router() {
-    verify(true);
+    verify(true, false);
 }
 
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_public_report_reaches_its_bound_global_router() {
-    verify(false);
+    verify(false, false);
 }
 
-fn verify(sqlite: bool) {
+#[test]
+fn sqlite_resident_persists_a_confirmed_peer_steer() {
+    verify(true, true);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_resident_persists_a_confirmed_peer_steer() {
+    verify(false, true);
+}
+
+fn verify(sqlite: bool, confirm_live: bool) {
     let root = scratch("coordinator-router-report-relay");
     let sqlite_authority = sqlite.then(|| Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -83,7 +94,7 @@ fn verify(sqlite: bool) {
             &format!("{conversation}-binding"),
         );
     }
-    let server = launch_server(&root, &connection, true);
+    let server = launch_server(&root, &connection, !confirm_live);
     let router = json_response(&get(server.address, "/api/v4/router"), 200);
     assert_eq!(router["data"]["conversationId"], ROUTER, "{router}");
     assert_eq!(router["data"]["availability"], "available", "{router}");
@@ -234,15 +245,30 @@ fn verify(sqlite: bool) {
     let timezone = format!("Etc/GMT{:+}", utc_hour as i64 - 12);
     let provider = TcpListener::bind(("127.0.0.1", 0)).unwrap();
     provider.set_nonblocking(true).unwrap();
+    let mut catalog = super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1);
+    if confirm_live {
+        catalog["document"]["models"][0]["context_window"] = json!(32768);
+        catalog["document"]["offerings"][0]["context_window"] = json!(32768);
+        catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+            "input":0,"output":0,"cache_read":0,"cache_write":0,"currency":"USD","unit":"per_million_tokens",
+        });
+    }
     client
         .command(
             "model_routing.commit",
-            super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1)
-                .as_object(),
+            catalog.as_object(),
             Some("relay-fixture-local-model"),
             None,
         )
         .unwrap();
+    let live_turn = confirm_live.then(|| {
+        let canonical = router_path.to_str().unwrap();
+        json_response(&request_with_body(
+            server.address, "POST", &format!("/api/v4/conversations/{ROUTER}/turns"), None,
+            &json!({"commandId":"router-live-fixture","message":"Check the local fixture.",
+                "config":{"model":MODEL,"projectPath":canonical,"projectPaths":[canonical],"readOnlyPaths":[]}}).to_string(),
+        ), 200)["data"].clone()
+    });
     drop(server);
     let state = root.join("data/execution-service.json");
     let log = root.join("router-relay-resident.stderr");
@@ -283,6 +309,10 @@ fn verify(sqlite: bool) {
     }
     assert_eq!(publish(&report), receipt);
     assert_eq!(read_job(&held_task)["status"], "suspended");
+    if let Some(turn) = live_turn {
+        verify_live_consumption(&client, &seed, &turn, &provider, &mut resident, &log);
+        return;
+    }
     assert_eq!(
         provider.accept().unwrap_err().kind(),
         std::io::ErrorKind::WouldBlock
@@ -382,6 +412,142 @@ fn verify(sqlite: bool) {
     );
 }
 
+fn verify_live_consumption(
+    client: &StorageV2Client,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    turn: &Value,
+    provider: &TcpListener,
+    resident: &mut RunningServer,
+    log: &Path,
+) {
+    let attempt = turn["attempt"]["attemptId"].as_str().unwrap();
+    let mut first = receive_round(provider, resident, log);
+    let input = read_request(&mut first);
+    assert!(
+        input["messages"].as_array().unwrap().iter().any(|message| {
+            message["role"] == "user" && message["content"] == "Check the local fixture."
+        }),
+        "{input}"
+    );
+    let commit = |command_id: &str, body: &str| {
+        let receipt = seed(
+            "turn.steer.commit",
+            json!({
+                "user_id":1,"conversation_id":ROUTER,"attempt_id":attempt,
+                "command_id":command_id,"text":body,
+            }),
+            command_id,
+        );
+        assert_eq!(receipt["steered"], true, "{receipt}");
+        receipt
+    };
+    let peer = "[Peer notice fixture] This payload came from the owned project.";
+    let receipt = commit("fixture-committed-peer", peer);
+    send(
+        &mut first,
+        json!({"tool_calls":[{"index":0,"id":"fixture-tool","type":"function",
+        "function":{"name":"disabled_fixture_tool","arguments":"{}"}}]}),
+        "tool_calls",
+    );
+    drop(first);
+    let mut second = receive_round(provider, resident, log);
+    let input = read_request(&mut second);
+    let history = input["messages"].as_array().unwrap();
+    assert!(
+        history
+            .iter()
+            .any(|message| message["role"] == "tool" && message["tool_call_id"] == "fixture-tool"),
+        "{history:?}"
+    );
+    assert_eq!(
+        history
+            .iter()
+            .filter(|message| message["role"] == "user" && message["content"] == peer)
+            .count(),
+        1,
+        "{history:?}"
+    );
+    let read_steer = |receipt: &Value| {
+        let turn = client
+            .query(
+                "turn.get",
+                json!({
+                    "user_id":1,"conversation_id":ROUTER,"turn_id":receipt["turnId"],
+                })
+                .as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        turn["projection"]["_userSteerInjects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|record| record["blockId"] == receipt["blockId"])
+            .unwrap()
+            .clone()
+    };
+    let delivered = read_steer(&receipt);
+    assert_eq!(delivered["deliveryState"], "pending", "{delivered}");
+    let late = commit(
+        "fixture-peer-after-send",
+        "This notice missed the provider request.",
+    );
+    send(
+        &mut second,
+        json!({"content":"Checked the fixture.\n[END_TURN: done]"}),
+        "stop",
+    );
+    drop(second);
+    wait_for_resident_attempt(client, attempt, resident, log);
+    let mut expected = delivered;
+    expected["deliveryState"] = json!("delivered");
+    expected["round"] = json!(2);
+    assert_eq!(read_steer(&receipt), expected);
+    assert_eq!(read_steer(&late)["deliveryState"], "pending");
+    let task = turn["attempt"]["taskId"].as_str().unwrap();
+    let events = tofu_core_rs::engine::storage_v2::read_all_task_events(client, task).unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| {
+                let event = &row["event"];
+                event["type"] == "round_end"
+                    && event["roundNum"] == 2
+                    && event["reason"] == "complete"
+            })
+            .count(),
+        1,
+        "{events:?}"
+    );
+}
+
+fn receive_round(
+    provider: &TcpListener,
+    resident: &mut RunningServer,
+    log: &Path,
+) -> BufReader<TcpStream> {
+    let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+    loop {
+        match provider.accept() {
+            Ok((socket, _)) => {
+                socket
+                    .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+                    .unwrap();
+                return BufReader::new(socket);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => panic!("Router provider listener failed: {error}"),
+        }
+        assert!(
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "Router did not reach the next provider round: {}",
+            std::fs::read_to_string(log).unwrap_or_default()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn verify_worker_preserves_committed_steer(
     client: &StorageV2Client,
     seed: &impl Fn(&str, Value, &str) -> Value,
@@ -430,4 +596,29 @@ fn verify_worker_preserves_committed_steer(
         after["projection"]["_userSteerInjects"], *records,
         "An ordinary Worker event discarded the committed peer steer: {after}"
     );
+    let stale = WorkerClaim {
+        worker_id: report.worker_claim.worker_id.clone(),
+        fencing_token: report.worker_claim.fencing_token + 1,
+    };
+    let revision = after["projectionRevision"].as_u64().unwrap();
+    let payload = json!({
+        "user_id":1,"attempt_id":report.attempt_id,"task_id":task,
+        "worker_claim":stale,"status":"running","event_type":"projection_updated",
+        "projection_patch":{"version":1,"baseRevision":revision,"targetRevision":revision+1,
+            "operations":[{"op":"set","path":[],"value":{"content":"Uncommitted stale worker"}}]},
+        "steer_delivery":{"round":2,"blocks":[command["blockId"]]},
+        "task_event":{"user_id":1,"task_id":task,"sequence":1,
+            "event":{"type":"round_end","roundNum":2,"reason":"complete",
+                "taskId":task,"attemptId":report.attempt_id,"conversationId":SOURCE}},
+    });
+    let error = client
+        .command(
+            "turn.event.record",
+            payload.as_object(),
+            Some("stale-peer-consumption"),
+            None,
+        )
+        .unwrap_err();
+    assert_eq!(error.code, "database_conflict", "{error}");
+    assert_eq!(projection(), after);
 }

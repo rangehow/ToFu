@@ -683,6 +683,12 @@ An ordinary Worker event that replaces the Turn projection and omits its
 steer lane preserves the committed records on both authorities. The event
 keeps their existing block identities and delivery states, so a progress
 update cannot discard pending input.
+The resident attaches an internal consumption receipt to the successful
+provider's `round_end` event. Its exact current main-lane Attempt and Worker
+lease guard the same transaction that stores the event and marks the named
+committed blocks delivered. The runtime proves the original carrier was in
+the accepted provider request. An input that arrived after dispatch or never
+reached a successful round retains its pending state.
 
 RPC accepts named operations and JSON-compatible payloads only. SQL, paths,
 connections, and transaction handles have no wire representation.

@@ -11,12 +11,12 @@
   },
   "summary": {
     "owners": 202,
-    "replaced": 178,
+    "replaced": 176,
     "retired": 24,
-    "gap": 0,
-    "filesReplaced": 5716,
+    "gap": 2,
+    "filesReplaced": 5674,
     "filesRetired": 188,
-    "filesGap": 0
+    "filesGap": 42
   },
   "owners": [
     {
@@ -99,11 +99,9 @@
       "owner": "packages/tofu-environments",
       "files": 12,
       "functions": 108,
-      "decision": "replaced",
-      "suites": [
-        "packages/tofu-environments"
-      ],
-      "note": "Native environment SDK, Docker provider, job runner and storage-repository suites replace the Python environment tests."
+      "decision": "gap",
+      "suites": [],
+      "note": "Native SDK, Docker, source/archive, job runner, MCP and durable repository suites cover the implemented paths. The deployed host binding and the configured private platform provider workflows still need native end-to-end specifications."
     },
     {
       "owner": "packages/tofu-harness-py",
@@ -127,11 +125,9 @@
       "owner": "plugins/tofu-trading",
       "files": 30,
       "functions": 298,
-      "decision": "replaced",
-      "suites": [
-        "plugins/tofu-trading"
-      ],
-      "note": "Native replay, risk, fee, equity and simulation suites replace the Python trading corpus; wiring the retained browser UI and trading-sim task runtime remains a separate integration gap."
+      "decision": "gap",
+      "suites": [],
+      "note": "Native replay, risk, fee, equity and owned storage suites cover next-open fills, historical row identities and atomic batches through TofuDB and SQLite. Browser delivery, the trading-sim task runtime, model-driven simulation, market acquisition and full backtest workflows still need executable replacements."
     },
     {
       "owner": "scripts",

@@ -195,6 +195,46 @@ esac
 }
 
 #[test]
+fn retired_cutover_only_reads_existing_status() {
+    let temp = TempDir::new("retired cutover");
+    let project = temp.path();
+    let script = project.join("cutover_tofudb.sh");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../cutover_tofudb.sh");
+    fs::copy(source, &script).unwrap();
+    let data = project.join("data");
+    let logs = project.join("logs");
+    let run = |flag: &str| {
+        Command::new("bash")
+            .arg(&script)
+            .arg(flag)
+            .current_dir(project)
+            .output()
+            .unwrap()
+    };
+
+    assert!(run("--help").status.success());
+    assert!(!data.exists());
+    assert!(!logs.exists());
+    let missing = run("--status");
+    assert!(missing.status.success());
+    assert_eq!(missing.stdout, b"no cutover status yet\n");
+    assert!(!data.exists());
+
+    fs::create_dir(&data).unwrap();
+    let receipt = data.join(".cutover_tofudb_status");
+    let session = b"phase=verify\nstate=completed\n";
+    fs::write(&receipt, session).unwrap();
+    for flag in ["--launch", "--run"] {
+        let result = run(flag);
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("native importer"));
+    }
+    assert_eq!(run("--status").stdout, session);
+    assert_eq!(fs::read(receipt).unwrap(), session);
+    assert!(!logs.exists());
+}
+
+#[test]
 fn source_install_preserves_an_initialized_empty_native_authority() {
     let temp = TempDir::new("source-install");
     let project = temp.path();

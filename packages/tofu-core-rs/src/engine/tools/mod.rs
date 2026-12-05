@@ -51,6 +51,8 @@ mod web_records;
 #[cfg(unix)]
 mod working_fact_files;
 #[cfg(unix)]
+mod working_fact_tool_sources;
+#[cfg(unix)]
 mod working_facts;
 
 use std::collections::HashMap;
@@ -558,7 +560,11 @@ impl ToolPort for ProductionToolPort {
         if call.name == "read_files" {
             if let Ok(args) = serde_json::from_str::<Value>(&call.arguments) {
                 if args["bind_sources"] == true {
-                    return self.run_bound_file_read(round, call, &args, cancel);
+                    let run = self.run_bound_file_read(round, call, &args, cancel);
+                    if let Some(scope) = &self.working_files {
+                        scope.tools.stage(round, call, &run);
+                    }
+                    return run;
                 }
             }
         }
@@ -567,7 +573,12 @@ impl ToolPort for ProductionToolPort {
                 .then(|| registry.bind_command_round(&self.task_id, &call.id, round))
                 .flatten()
         });
-        self.run(call, cancel)
+        let run = self.run(call, cancel);
+        #[cfg(unix)]
+        if let Some(scope) = &self.working_files {
+            scope.tools.stage(round, call, &run);
+        }
+        run
     }
 
     fn requires_live_events(&self, name: &str) -> bool {
@@ -580,10 +591,13 @@ impl ToolPort for ProductionToolPort {
                 .is_ok_and(|args| args["bind_sources"] != true)
     }
 
-    fn committed_result(&self, event: &Value, cancel: &CancelToken) {
+    fn committed_result(&self, event: &Value, sequence: Option<u64>, cancel: &CancelToken) {
         #[cfg(unix)]
         if let Some(scope) = &self.working_files {
             scope.files.publish(event, cancel);
+            if let Some(sequence) = sequence.filter(|_| !cancel.is_cancelled()) {
+                scope.tools.publish(event, sequence);
+            }
         }
     }
 

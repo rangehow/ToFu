@@ -1276,6 +1276,9 @@ reopens. Its SSE stream replays retained events from the supplied cursor and
 closes after the terminal event. A cursor already at the end receives a
 terminal summary without an event ID. An owner Stop keeps the task status
 `interrupted` and exposes only the partial output committed for that Attempt.
+For a native conversation task, `POST /api/v4/tasks/{id}/abort` requests the
+same owned durable cancellation as `POST /api/v4/attempts/{id}/abort`. A
+repeat after settlement returns the existing cancellation acknowledgement.
 
 Every non-`chat` task served by `GET /api/v4/tasks/{id}` carries an additive
 `workUnit` block. The route also serves work units held by the resident

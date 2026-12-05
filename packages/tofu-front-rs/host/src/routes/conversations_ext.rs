@@ -35,6 +35,12 @@ mod turn_attempt;
 mod turn_submit;
 mod turn_references;
 
+#[derive(Clone, Copy)]
+pub(super) enum AttemptAbortView<'a> {
+    Attempt,
+    Task(&'a str),
+}
+
 enum ConvExtRoute {
     PendingResumeGet,
     PendingResumeDismiss,
@@ -560,7 +566,9 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            Some(abort_attempt(routes, owner, &attempt_id, method, path, request_id).await)
+            Some(abort_attempt(
+                routes, owner, &attempt_id, method, path, request_id, AttemptAbortView::Attempt,
+            ).await)
         }
         ConvExtRoute::ChatAbortConv(conv_id) => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
@@ -572,18 +580,37 @@ pub(crate) async fn handle(
     }
 }
 
-async fn abort_attempt(
+pub(super) async fn abort_attempt(
     routes: &NativeRoutes,
     owner: i64,
     attempt_id: &str,
     method: &Method,
     path: &str,
     request_id: &str,
+    view: AttemptAbortView<'_>,
 ) -> Response<BoxBody> {
     let query =
         json!({"attempt_id": attempt_id, "user_id": owner, "include_execution_config": false});
     let query = query.as_object().unwrap();
+    let expected_task = |attempt: &Value| match view {
+        AttemptAbortView::Attempt => true,
+        AttemptAbortView::Task(task_id) => {
+            attempt["attemptId"] == attempt_id && attempt["taskId"] == task_id
+        }
+    };
+    let success = |body: Value, accepted: bool, already_terminal: bool| match view {
+        AttemptAbortView::Attempt => raw_v3_ok(method, &body),
+        AttemptAbortView::Task(task_id) => v4_json_response(
+            method,
+            StatusCode::OK,
+            &json!({"aborted":accepted,"taskId":task_id,"alreadyCancelled":already_terminal}),
+            request_id,
+        ),
+    };
     let not_found = || {
+        if matches!(view, AttemptAbortView::Task(_)) {
+            return v4_not_found(method, "Task not found", path, request_id);
+        }
         crate::routes::json_bytes_response(
             method,
             StatusCode::NOT_FOUND,
@@ -612,15 +639,17 @@ async fn abort_attempt(
             "completed" | "interrupted" | "truncated" | "failed" | "superseded"
         )
         .then(|| {
-            raw_v3_ok(
-                method,
-                &json!({"attemptId": attempt_id, "status": status, "alreadyTerminal": true}),
+            success(
+                json!({"attemptId": attempt_id, "status": status, "alreadyTerminal": true}),
+                false,
+                true,
             )
         })
     };
     let latest_terminal = || async {
         match routes.query("turn.attempt.get", query.clone()).await {
-            Ok(latest) => terminal_response(&latest).unwrap_or_else(conflict),
+            Ok(latest) if expected_task(&latest) => terminal_response(&latest).unwrap_or_else(conflict),
+            Ok(_) => not_found(),
             Err(error) => v4_storage_problem(method, &error, path, request_id, false),
         }
     };
@@ -631,6 +660,9 @@ async fn abort_attempt(
         Err(error) if error.code == "database_not_found" => return not_found(),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
+    if !expected_task(&attempt) {
+        return not_found();
+    }
     if let Some(response) = terminal_response(&attempt) {
         return response;
     }
@@ -660,13 +692,15 @@ async fn abort_attempt(
             }
         };
         routes.notify_conv_changed(owner, conversation_id, None, false);
-        return raw_v3_ok(
-            method,
-            &json!({
+        let cancelled = result["cancelled"] == true;
+        return success(
+            json!({
                 "attemptId": attempt_id, "status": "cancelled", "queueId": queue_id,
-                "cancelled": result["cancelled"] == true,
+                "cancelled": cancelled,
                 "deletedTurnIds": result["deletedTurnIds"].as_array().cloned().unwrap_or_default(),
             }),
+            cancelled,
+            false,
         );
     }
 
@@ -719,9 +753,10 @@ async fn abort_attempt(
         return conflict();
     }
     routes.notify_conv_changed(owner, conversation_id, None, false);
-    raw_v3_ok(
-        method,
-        &json!({"attemptId": attempt_id, "status": "abort_signaled"}),
+    success(
+        json!({"attemptId": attempt_id, "status": "abort_signaled"}),
+        true,
+        false,
     )
 }
 

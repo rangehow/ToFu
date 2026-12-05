@@ -73,6 +73,18 @@ pub struct CompactionBilling {
     pub margin: f64,
 }
 
+pub struct DirectChatAdmission {
+    pub owner: u64,
+    pub wallet: String,
+    pub request_id: String,
+    pub price: direct_model_pricing::DirectModelPriceWitness,
+}
+
+/// An acknowledged wallet hold for one native provider exchange.
+pub trait DirectChatSettlement: Send {
+    fn settle(self: Box<Self>, usage: Value) -> Result<(), TaskExecutionFailure>;
+}
+
 pub struct PaidTimerCheckRequest {
     pub owner: u64,
     pub tenant: String,
@@ -199,6 +211,18 @@ pub struct McpSettingsToolCount {
 
 /// The resident execution owner's route-facing operations.
 pub trait TaskExecutionPort: Send + Sync {
+    fn admit_direct_chat(
+        &self,
+        _request: DirectChatAdmission,
+    ) -> Result<Box<dyn DirectChatSettlement>, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "direct_chat_billing_unavailable",
+            "Direct chat billing unavailable",
+            "The native wallet owner cannot admit this request.",
+        ))
+    }
+
     fn check_paid_timer(&self, _request: PaidTimerCheckRequest) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE, "timer_readiness_unavailable",

@@ -5,21 +5,39 @@ use super::*;
 use sha2::{Digest, Sha256};
 use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PaidEndpoint {
+    ResearchProtocolDraft,
+    DirectChat,
+}
+
 #[test]
 fn sqlite_paid_research_protocol_draft_is_grounded_and_replayed_once() {
-    verify(true);
+    verify(true, PaidEndpoint::ResearchProtocolDraft);
 }
 
 #[test]
 fn tofudb_paid_research_protocol_draft_is_grounded_and_replayed_once() {
-    verify(false);
+    verify(false, PaidEndpoint::ResearchProtocolDraft);
 }
 
-fn verify(sqlite: bool) {
-    let directory = scratch(if sqlite {
-        "sqlite-paid-protocol-draft"
-    } else {
-        "tofudb-paid-protocol-draft"
+#[test]
+fn sqlite_paid_direct_chat_charges_exact_verified_usage() {
+    verify(true, PaidEndpoint::DirectChat);
+}
+
+#[test]
+fn tofudb_paid_direct_chat_charges_exact_verified_usage() {
+    verify(false, PaidEndpoint::DirectChat);
+}
+
+fn verify(sqlite: bool, endpoint: PaidEndpoint) {
+    let direct_chat = endpoint == PaidEndpoint::DirectChat;
+    let directory = scratch(match (sqlite, endpoint) {
+        (true, PaidEndpoint::ResearchProtocolDraft) => "sqlite-paid-protocol-draft",
+        (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
+        (true, PaidEndpoint::DirectChat) => "sqlite-paid-direct-chat",
+        (false, PaidEndpoint::DirectChat) => "tofudb-paid-direct-chat",
     });
     let owner = 2;
     let wallet = "research-protocol-wallet";
@@ -82,7 +100,8 @@ fn verify(sqlite: bool) {
         json!({
             "owner_user_id":owner,"tenant_id":"","credential_id":"protocol-test-key","account_user_id":wallet,
             "name":"Protocol fixture","prefix":"tofu_live_","secret_hash":format!("{:x}",Sha256::digest(token)),
-            "scopes":["research"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+            "scopes":[if direct_chat { "chat" } else { "research" }],
+            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
         }),
         "protocol-credential",
     );
@@ -97,7 +116,8 @@ fn verify(sqlite: bool) {
         "models":[{"creator_id":"local","model_id":"protocol","display_name":"Protocol","capabilities":["text"],"context_window":16384}],
         "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
         "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
-        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,"protocol":"local_serve","priority":1,"enabled":true}],
+        "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,
+            "protocol":if direct_chat { "openai" } else { "local_serve" },"priority":1,"enabled":true}],
         "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"protocol"}]},"quota_policy":{}}],
         "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"protocol"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
             "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,"output":0,"cache_read":0,"cache_write":0}}],
@@ -110,6 +130,10 @@ fn verify(sqlite: bool) {
         "document":routing,"updated_at":11.0}),
         "protocol-provider",
     );
+    if direct_chat {
+        verify_paid_direct_chat(directory, connection, provider, owner, wallet, token, &seed, &client);
+        return;
+    }
     let record = |task, status, survey| {
         json!({
             "schema_version":1,"task_id":task,"status":status,"direction":"Exact direction","lang":"en",
@@ -456,6 +480,110 @@ fn verify(sqlite: bool) {
         .map(|(_, payload)| payload["ref_id"].as_str().unwrap())
         .collect();
     assert_eq!(settlements.len(), 1);
+}
+
+fn verify_paid_direct_chat(
+    directory: PathBuf,
+    connection: Value,
+    provider: TcpListener,
+    owner: u64,
+    wallet: &str,
+    token: &str,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    client: &StorageV2Client,
+) {
+    let server = start_server_at_connection(directory, connection, |_, command| {
+        command
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env("TOFU_AUTH_MODE", "multi-user")
+            .env("TOFUDB_OWNER_ID", owner.to_string())
+            .env("TOFU_RELAY_BILLING", "true");
+    });
+    let send = |idempotency| {
+        let body = json!({
+            "model":{"creator_id":"local","model_id":"protocol"},
+            "messages":[{"role":"user","content":"Describe the verified result."}],
+            "max_tokens":64,
+        }).to_string();
+        let mut socket = TcpStream::connect_timeout(&server.address, Duration::from_secs(5)).unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        write!(socket, "POST /api/v4/chat/stream-direct HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {idempotency}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    assert_eq!(json_response(&send("paid-direct"), 402)["code"], "insufficient_funds");
+    provider.set_nonblocking(true).unwrap();
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    provider.set_nonblocking(false).unwrap();
+    seed("billing.wallet.apply", json!({
+        "user_id":wallet,"kind":"topup","amount_micro":50000,"ref_type":"deposit",
+        "ref_id":"paid-direct-funds","ledger_id":"paid-direct-funds",
+    }), "paid-direct-funds");
+
+    let upstream = |provider: TcpListener, include_usage| thread::spawn(move || {
+        let (socket, _) = provider.accept().unwrap();
+        socket.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "));
+        let mut length = None;
+        loop {
+            line.clear();
+            assert!(socket.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((key, value)) = line.split_once(':') {
+                if key.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut bytes = vec![0; length.expect("provider request body length")];
+        socket.read_exact(&mut bytes).unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["model"], "protocol-wire");
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        let output = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Verified provider output\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        );
+        let usage = if include_usage {
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":49,\"total_tokens\":849}}\n\n"
+        } else {
+            ""
+        };
+        let response = format!("{output}{usage}data: [DONE]\n\n");
+        write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+        provider
+    });
+    let balance = || client.query(
+        "billing.wallet.get", json!({"user_id":wallet}).as_object(), None, None,
+    ).unwrap()["balance_micro"].as_i64().unwrap();
+    let completed = upstream(provider, true);
+    let response = send("paid-direct");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("Verified provider output"), "{response}");
+    assert!(response.contains("data: [DONE]"), "{response}");
+    let provider = completed.join().unwrap();
+    assert_eq!(balance(), 49200);
+    let duplicate = json_response(&send("paid-direct"), 409);
+    assert_eq!(duplicate["code"], "direct_chat_already_admitted");
+    assert_eq!(balance(), 49200);
+    provider.set_nonblocking(true).unwrap();
+    assert!(matches!(provider.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock));
+    provider.set_nonblocking(false).unwrap();
+
+    let incomplete = upstream(provider, false);
+    let response = send("paid-direct-missing-usage");
+    assert!(response.starts_with("HTTP/1.1 200 "), "{response}");
+    assert!(response.contains("billing_pending_usage"), "{response}");
+    assert!(!response.contains("\"finish_reason\":\"stop\""), "{response}");
+    incomplete.join().unwrap();
+    assert_eq!(balance(), 49200 - 16384);
 }
 
 fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value, Value) {

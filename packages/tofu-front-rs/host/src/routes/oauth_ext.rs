@@ -105,10 +105,11 @@ fn antigravity_host_subject() -> Option<String> {
     None
 }
 
-async fn verify_antigravity(
+async fn update_antigravity_binding(
     routes: &NativeRoutes,
     principal: &AuthContext,
     owner: i64,
+    operation: super::oauth::AntigravityCliOperation,
 ) -> Result<Value, super::RouteStorageError> {
     use super::model_routing::{
         empty_model_routing_document, model_routing_boundary, validate_stored_document,
@@ -122,10 +123,13 @@ async fn verify_antigravity(
     };
     let mut boundary = model_routing_boundary(owner, "");
     let stored = routes.query("model_routing.get", boundary.clone()).await?;
-    let mut result = super::oauth::probe_antigravity(routes).await;
+    use super::oauth::AntigravityCliOperation;
+
+    let mut result = super::oauth::run_antigravity_cli(routes, operation).await;
     let ready = match result["state"].as_str() {
         Some("ready") => true,
-        Some("login_required" | "missing_cli") => false,
+        Some("login_required") => false,
+        Some("missing_cli") if matches!(operation, AntigravityCliOperation::Probe) => false,
         _ => return Ok(result),
     };
 
@@ -167,7 +171,7 @@ async fn verify_antigravity(
             .command(
                 "model_routing.commit",
                 boundary,
-                Some(format!("oauth.antigravity.verify:{command_id}")),
+                Some(format!("oauth.antigravity.binding:{command_id}")),
             )
             .await?;
     }
@@ -581,13 +585,15 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if matches!(route, OAuthExtRoute::AntigravityVerify) {
-                return Some(match verify_antigravity(routes, auth_ctx, owner).await {
-                    Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
-                    Err(error) => v4_storage_problem(method, &error, path, request_id, false),
-                });
-            }
-            None
+            let operation = match route {
+                OAuthExtRoute::AntigravityVerify => super::oauth::AntigravityCliOperation::Probe,
+                OAuthExtRoute::AntigravityLogout => super::oauth::AntigravityCliOperation::Logout,
+                _ => return None,
+            };
+            Some(match update_antigravity_binding(routes, auth_ctx, owner, operation).await {
+                Ok(result) => v4_json_response(method, StatusCode::OK, &result, request_id),
+                Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+            })
         }
         OAuthExtRoute::AccountsCommands => {
             if !auth_ctx.has_scope("admin") {

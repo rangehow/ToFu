@@ -128,7 +128,17 @@ pub(super) async fn antigravity_runtime_catalog(
     }))
 }
 
-fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
+#[derive(Clone, Copy)]
+pub(super) enum AntigravityCliOperation {
+    Probe,
+    Logout,
+}
+
+fn run_antigravity_cli_at(
+    executable: &Path,
+    data_dir: &Path,
+    operation: AntigravityCliOperation,
+) -> Value {
     let Some(executable) = executable.to_str() else {
         return json!({"state":"unavailable"});
     };
@@ -149,6 +159,12 @@ fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
     }) else {
         return json!({"state":"unavailable"});
     };
+    if matches!(operation, AntigravityCliOperation::Logout) {
+        return match runtime.logout() {
+            Ok(()) => json!({"state":"login_required"}),
+            Err(_) => json!({"state":"unavailable"}),
+        };
+    }
     let probe = runtime.probe();
     let mut status = json!({"state":probe.state});
     if status["state"] == "ready" {
@@ -166,10 +182,13 @@ fn antigravity_status(executable: &Path, data_dir: &Path) -> Value {
     status
 }
 
-pub(super) async fn probe_antigravity(routes: &NativeRoutes) -> Value {
+pub(super) async fn run_antigravity_cli(
+    routes: &NativeRoutes,
+    operation: AntigravityCliOperation,
+) -> Value {
     let data_dir = routes.data_dir().to_path_buf();
     tokio::task::spawn_blocking(move || match find_antigravity_cli() {
-        Some(executable) => antigravity_status(&executable, &data_dir),
+        Some(executable) => run_antigravity_cli_at(&executable, &data_dir, operation),
         None => json!({"state": "missing_cli"}),
     })
     .await
@@ -233,7 +252,7 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        let status = probe_antigravity(routes).await;
+        let status = run_antigravity_cli(routes, AntigravityCliOperation::Probe).await;
         return Some(v4_conditional_read_response(
             method,
             headers,

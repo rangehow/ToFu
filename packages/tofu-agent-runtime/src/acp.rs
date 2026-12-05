@@ -82,6 +82,7 @@ struct Handshake {
     fork: bool,
     list: bool,
     delete: bool,
+    logout: bool,
     system_prompt: bool,
 }
 
@@ -394,6 +395,7 @@ impl AcpRuntime {
             fork: sessions.get("fork").is_some(),
             list: sessions.get("list").is_some(),
             delete: sessions.get("delete").is_some(),
+            logout: agent.get("auth").and_then(|auth| auth.get("logout")).is_some(),
             system_prompt: agent
                 .get("_meta")
                 .and_then(|meta| meta.get("antigravity"))
@@ -404,6 +406,21 @@ impl AcpRuntime {
         };
         self.initialized = true;
         Ok(())
+    }
+
+    /// End the CLI-owned account session through its advertised ACP capability.
+    pub fn logout(&mut self) -> Result<(), RuntimeError> {
+        let executable = resolve_executable(&self.binding)
+            .ok_or_else(|| RuntimeError::unavailable(self.missing_issue()))?;
+        let environment = self.child_environment();
+        self.ensure_ready(&executable, &environment)?;
+        if !self.handshake.logout {
+            return Err(RuntimeError::unsupported("acp_logout"));
+        }
+        match self.request("logout", json!({})) {
+            Ok(_) | Err(RuntimeError::Rpc { code: AUTH_REQUIRED }) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn list_models(&mut self) -> Result<Vec<RuntimeModel>, RuntimeError> {

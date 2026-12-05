@@ -230,7 +230,7 @@ async fn handle(mut stream: tokio::net::UnixStream, owner: i64, routes: Arc<Nati
         }
         Request::Observations(request) => {
             send_resource_read(stream, ttl, "Home resource observation timed out.",
-                routes.observe_resources(owner, request)).await;
+                routes.observe_resources(owner, request, true)).await;
         }
         Request::Execute(request) => {
             let (stop, signal) = tokio::sync::watch::channel(false);

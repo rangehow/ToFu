@@ -273,6 +273,11 @@ same fallback behind a child process; treating the single-round `EnginePort`
 as a resident host would claim a capability it does not have. All three are
 rejected: the binary either runs the native owner or returns a typed gap.
 
+The server's local OCI adapter invokes the Docker CLI for the explicitly
+configured service lifecycle. Project worker checkpoint and path-scope
+checks run through the Git workspace owner. The server source guard only
+allows the Docker adapter's fixed production executable.
+
 The server composes native task start and abort, client-tool callbacks, human
 guidance and owner-scoped Swarm controls. Manual scheduled-agent and forced
 timer triggers commit to the selected storage authority and return the queued

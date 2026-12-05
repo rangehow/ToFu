@@ -544,15 +544,9 @@ impl DispatchEffectPort for NativeDispatchEffects {
             return Ok(());
         }
         if !command.write_scopes.is_empty() {
-            let output = std::process::Command::new("git")
-                .current_dir(&workspace)
-                .args(["rev-parse", "--verify", "HEAD"])
-                .output()
+            let base = tofu_project::git_lanes_engine::lanes_head_commit(std::path::Path::new(&workspace))
                 .map_err(|error| error.to_string())?;
-            if !output.status.success() {
-                return Err("Could not pin DAG worktree base".into());
-            }
-            context["dagWorktreeBase"] = json!(String::from_utf8_lossy(&output.stdout).trim());
+            context["dagWorktreeBase"] = json!(base);
         }
         self.host
             .start(StartRequest {
@@ -754,47 +748,8 @@ pub(crate) fn scoped_checkpoint(task: &StartRequest) -> Result<String, String> {
     let scopes = task.context["writeScopes"]
         .as_array()
         .ok_or("Missing worker write scopes")?;
-    let checkpoint = tofu_project::git_lanes_engine::lanes_commit_checkpoint(
-        checkout,
-        None,
-        "Checkpoint project DAG worker",
-        &HashMap::new(),
-    )
-    .map_err(|error| error.to_string())?;
-    let checkpoint = checkpoint.as_str().ok_or("Worker checkpoint unavailable")?;
-    let changed = std::process::Command::new("git")
-        .current_dir(checkout)
-        .args([
-            "diff",
-            "--name-only",
-            "--no-renames",
-            "-z",
-            base,
-            checkpoint,
-            "--",
-        ])
-        .output()
-        .map_err(|error| error.to_string())?;
-    if !changed.status.success() {
-        return Err("Unable to check worker publication scope".into());
-    }
-    for raw in changed
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|bytes| !bytes.is_empty())
-    {
-        let path = std::str::from_utf8(raw).map_err(|_| "Non-UTF-8 worker publication path")?;
-        if !scopes.iter().filter_map(Value::as_str).any(|scope| {
-            scope.is_empty()
-                || path == scope
-                || path
-                    .strip_prefix(scope)
-                    .is_some_and(|tail| tail.starts_with('/'))
-        }) {
-            return Err(format!(
-                "Worker changed a path outside its write scope: {path}"
-            ));
-        }
-    }
-    Ok(checkpoint.to_owned())
+    let scopes: Vec<&str> = scopes.iter().map(Value::as_str)
+        .collect::<Option<_>>().ok_or("Invalid worker write scopes")?;
+    tofu_project::git_lanes_engine::lanes_scoped_checkpoint(checkout, base, &scopes)
+        .map_err(|error| error.to_string())
 }

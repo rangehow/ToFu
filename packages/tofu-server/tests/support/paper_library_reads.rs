@@ -190,4 +190,50 @@ fn verify(root: PathBuf, connection: Value, sqlite: bool) {
     );
     let untouched = json_response(&get(server.address, &format!("{LIBRARY}/owner-paper")), 200);
     assert_eq!(untouched["data"]["paper"]["parsedText"], OWNED_TEXT);
+
+    let upload = || {
+        let pdf = include_bytes!(
+            "../../../../tests/fixtures/golden_documents/inputs/synthetic/pdf_bounded_pages.pdf"
+        );
+        json_response(
+            &knowledge_batch_upload::multipart(
+                &server,
+                "/api/paper/upload",
+                &[
+                    ("file", "uploaded-paper.pdf", pdf),
+                    ("paper_id", "id.txt", b"browser-upload-fixture"),
+                ],
+            ),
+            200,
+        )
+    };
+    let uploaded = upload();
+    assert_eq!(uploaded["ok"], true);
+    assert_eq!(uploaded["id"], "browser-upload-fixture");
+    assert!(uploaded["total_pages"]
+        .as_u64()
+        .is_some_and(|pages| pages > 0));
+    let upload_path = format!("{LIBRARY}/browser-upload-fixture");
+    let stored = json_response(&get(server.address, &upload_path), 200);
+    let stored = &stored["data"]["paper"];
+    assert_eq!(stored["pdfFilename"], uploaded["filename"]);
+    assert_eq!(stored["pageCount"], uploaded["total_pages"]);
+    assert_eq!(stored["parsedText"], uploaded["parsed_text"]);
+    let created_at = stored["createdAt"].clone();
+    json_response(
+        &request_with_body(
+            server.address,
+            "PUT",
+            &upload_path,
+            None,
+            r#"{"title":"Reader annotation","qaHistory":[{"question":"Is the upload durable?"}]}"#,
+        ),
+        200,
+    );
+    assert_eq!(upload()["id"], "browser-upload-fixture");
+    let after_retry = json_response(&get(server.address, &upload_path), 200);
+    let paper = &after_retry["data"]["paper"];
+    assert_eq!(paper["createdAt"], created_at);
+    assert_eq!(paper["title"], "Reader annotation");
+    assert_eq!(paper["qaHistory"][0]["question"], "Is the upload durable?");
 }

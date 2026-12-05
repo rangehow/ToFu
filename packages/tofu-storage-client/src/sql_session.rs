@@ -1336,6 +1336,15 @@ impl SessionTransport for SqlSession {
             && payload.keys().all(|field| matches!(
                 field.as_str(), "conv_id" | "user_id" | "limit" | "scan_limit" | "order_by"
             ));
+        let cost_experiment_report = operation == "task_results.cost_experiment_scan";
+        if cost_experiment_report
+            && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || !payload.keys().all(|field| matches!(field.as_str(),
+                    "user_id" | "completed_at_gte" | "experiment_id" | "limit" | "scan_limit" | "after_key"
+                )))
+        {
+            return Ok(refusal("database_forbidden", "Cost experiment scan escaped its configured owner"));
+        }
         let mailbox_transport = project_mailbox_transport(self.owner, operation, payload);
         if payload.contains_key("project_mailbox_binding") && mailbox_transport.is_none() {
             return Ok(refusal("database_forbidden", "Project mailbox request escaped its scoped binding"));
@@ -1387,7 +1396,7 @@ impl SessionTransport for SqlSession {
         } else if integration_command || assignment_publication || account_patch.is_some() {
             Some("command")
         } else if scoped_read || timer_watch || conversation_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
-            || conversation_wire_read || conversation_result_list || owned_task_replay {
+            || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report {
             Some("query")
         } else if device_wait_kind.is_some() {
             device_wait_kind

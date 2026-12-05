@@ -89,7 +89,11 @@ mod headless_owner_config_tests;
 const AUTH_SECRET: &[u8] = b"0123456789abcdef0123456789abcdef";
 const OWNER_ID: u64 = 7;
 const TENANT_ID: u64 = 1;
-const WATCHDOG: Duration = Duration::from_secs(60);
+// Resident fixtures may configure an automation run's own `maxRuntimeSeconds`
+// (120s in `support/automation_agent.rs`). A 60s deadline expired before the
+// product contract the fixture declares, so leave startup and teardown margin
+// above it. This bounds a hung fixture; it is not a product latency budget.
+const WATCHDOG: Duration = Duration::from_secs(180);
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -4531,22 +4535,35 @@ impl ComposedHttp {
         body: Option<Value>,
         statuses: &[u16],
     ) -> (u16, Value) {
-        let body = body.map(|json| json.to_string()).unwrap_or_default();
-        let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
-        let mut socket = TcpStream::connect(self.address).unwrap();
-        socket.set_read_timeout(Some(WATCHDOG)).unwrap();
-        write!(socket,
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            self.address, body.len()
-        ).unwrap();
-        let mut response = String::new();
-        socket.read_to_string(&mut response).unwrap();
-        let status = statuses.iter().copied()
-            .find(|status| response.starts_with(&format!("HTTP/1.1 {status} ")))
-            .unwrap_or_else(|| panic!("{method} {path}: expected {statuses:?}, received {response}"));
-        let value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
-        (status, value)
+        http_request(self.address, method, path, auth_header, body, statuses)
     }
+}
+
+/// One bounded HTTP request against a composed fixture server. Free-standing so
+/// a real client heartbeat can run from another thread.
+fn http_request(
+    address: std::net::SocketAddr,
+    method: &str,
+    path: &str,
+    auth_header: &str,
+    body: Option<Value>,
+    statuses: &[u16],
+) -> (u16, Value) {
+    let body = body.map(|json| json.to_string()).unwrap_or_default();
+    let header = if auth_header.is_empty() { String::new() } else { format!("{auth_header}\r\n") };
+    let mut socket = TcpStream::connect(address).unwrap();
+    socket.set_read_timeout(Some(WATCHDOG)).unwrap();
+    write!(socket,
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    ).unwrap();
+    let mut response = String::new();
+    socket.read_to_string(&mut response).unwrap();
+    let status = statuses.iter().copied()
+        .find(|status| response.starts_with(&format!("HTTP/1.1 {status} ")))
+        .unwrap_or_else(|| panic!("{method} {path}: expected {statuses:?}, received {response}"));
+    let value = serde_json::from_str(response.split_once("\r\n\r\n").unwrap().1).unwrap();
+    (status, value)
 }
 
 impl Drop for ComposedHttp {

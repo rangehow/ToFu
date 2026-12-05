@@ -25,6 +25,9 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
+use tofu_business_domains::automations::definitions_and_events::{
+    validate_action_contract_doc, validate_action_value,
+};
 
 const ACTIONS_CONTRACT_JSON: &str =
     include_str!("../../../../../contracts/automation_actions_v1.json");
@@ -2855,13 +2858,20 @@ async fn handle_run_approve(
         .get("actions")
         .and_then(Value::as_object)
         .and_then(|a| a.get(action_id))
-        .and_then(Value::as_object)
     else {
         return Some(
             AutoErr::integrity("Invalid automation action contract")
                 .into_response(method, path, request_id),
         );
     };
+    if action_doc.get("id").and_then(Value::as_str) != Some(action_id)
+        || validate_action_contract_doc(action_doc).is_err()
+    {
+        return Some(
+            AutoErr::integrity("Invalid automation action contract")
+                .into_response(method, path, request_id),
+        );
+    }
     let mut required_scopes: Vec<String> = vec![
         "automations:read".to_owned(),
         "automations:manage".to_owned(),
@@ -2893,26 +2903,21 @@ async fn handle_run_approve(
         .and_then(|s| s.get(step_id))
         .and_then(Value::as_object)
         .and_then(|st| st.get("arguments"))
-        .and_then(Value::as_object)
+        .filter(|arguments| arguments.is_object())
     else {
         return Some(
             AutoErr::conflict("Approval requires concrete review arguments")
                 .into_response(method, path, request_id),
         );
     };
-    match validate_builtin_action_args(action_id, arguments) {
-        Some(true) => {}
-        Some(false) => {
-            return Some(
-                AutoErr::bad_request(
-                    "invalid_action_arguments",
-                    "Invalid automation action arguments",
-                )
-                .into_response(method, path, request_id),
+    if validate_action_value(&action_doc["input"], arguments, false).is_err() {
+        return Some(
+            AutoErr::bad_request(
+                "invalid_action_arguments",
+                "Invalid automation action arguments",
             )
-        }
-        // Unknown custom action schema -> fall through to Python jsonschema validator.
-        None => return None,
+            .into_response(method, path, request_id),
+        );
     }
 
     let actor = json!({
@@ -2937,11 +2942,11 @@ async fn handle_run_approve(
     payload.insert("actor_principal".to_owned(), actor);
     payload.insert(
         "arguments_json".to_owned(),
-        Value::String(canonical_json_str(&Value::Object(arguments.clone()))),
+        Value::String(canonical_json_str(arguments)),
     );
     payload.insert(
         "action_json".to_owned(),
-        Value::String(canonical_json_str(&Value::Object(action_doc.clone()))),
+        Value::String(canonical_json_str(action_doc)),
     );
 
     let res = match routes

@@ -60,6 +60,8 @@ mod scheduled_compaction;
 mod compaction_working_view;
 #[path = "support/orchestration_control.rs"]
 mod orchestration_control;
+#[path = "support/orchestration_historical_layout.rs"]
+mod orchestration_historical_layout;
 #[path = "support/automation_reads.rs"]
 mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]

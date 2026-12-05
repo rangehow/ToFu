@@ -5177,10 +5177,25 @@ async fn load_committed_history_entries(
     let Some(board) = head.get("board") else {
         return Ok(Some((state.binding, state.head, Vec::new())));
     };
+    let legacy_keys: Vec<Value>;
     let is_legacy = head.get("taskKeys").and_then(Value::as_array).is_none();
-    if is_legacy && conversation_filter.is_none() {
+    let task_keys = if let Some(keys) = head.get("taskKeys").and_then(Value::as_array) {
+        keys
+    } else if conversation_filter.is_some() {
+        legacy_keys = tofu_turn_lifecycle::task_history::plan_transition_in_memory(
+            &Value::Null,
+            &[],
+            board,
+            &Map::new(),
+            false,
+        )
+        .into_iter()
+        .map(Value::String)
+        .collect();
+        &legacy_keys
+    } else {
         return Ok(None);
-    }
+    };
     // If any board task has `due` without precomputed `dueAt` on record, fall through for ISO parser.
     if conversation_filter.is_none()
         && board
@@ -5197,8 +5212,7 @@ async fn load_committed_history_entries(
         &state.binding.conversation_id,
         state.binding.revision,
     );
-    use tofu_turn_lifecycle::task_history::{committed_history_records, HISTORY_RECORD_PAGE_SIZE};
-    let mut shown = std::collections::BTreeMap::new();
+    let mut shown: HashMap<String, Value> = HashMap::new();
     if !is_legacy {
         let mut after = String::new();
         loop {
@@ -5209,7 +5223,7 @@ async fn load_committed_history_entries(
             );
             lp.insert("prefix".to_owned(), Value::String(prefix.clone()));
             lp.insert("user_id".to_owned(), Value::from(owner));
-            lp.insert("limit".to_owned(), Value::from(HISTORY_RECORD_PAGE_SIZE));
+            lp.insert("limit".to_owned(), Value::from(1000));
             if !after.is_empty() {
                 lp.insert("after_key".to_owned(), Value::String(after.clone()));
             }
@@ -5224,7 +5238,7 @@ async fn load_committed_history_entries(
                 let short_key = rkey.strip_prefix(&prefix).unwrap_or(rkey).to_owned();
                 shown.insert(short_key, val.clone());
             }
-            if count < HISTORY_RECORD_PAGE_SIZE {
+            if count < 1000 {
                 break;
             }
             after = arr
@@ -5240,10 +5254,12 @@ async fn load_committed_history_entries(
     }
 
     let now = now_millis();
-    let entries = committed_history_records(head, shown)
-        .into_iter()
-        .map(|(record, task)| build_task_history_entry(&record, Some(board), task, now))
-        .collect();
+    let entries = tofu_turn_lifecycle::task_history::committed_history_records(
+        head, shown.into_iter().collect(), Some(task_keys),
+    )
+    .into_iter()
+    .map(|(record, task)| build_task_history_entry(&record, Some(board), task, now))
+    .collect();
     Ok(Some((state.binding, state.head, entries)))
 }
 

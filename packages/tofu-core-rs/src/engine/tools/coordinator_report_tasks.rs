@@ -146,7 +146,7 @@ fn read_owned_board(
             ));
         }
     }
-    Ok(committed_history_records(head, indexed)
+    Ok(committed_history_records(head, indexed, None)
         .into_iter()
         .filter_map(|(record, task)| {
             let key = record["key"].as_str().filter(|key| {

@@ -791,6 +791,7 @@ pub fn is_indexed(row: Option<&Value>, committed: &Value) -> bool {
 pub fn committed_history_records<'a>(
     head: &'a Map<String, Value>,
     mut indexed: BTreeMap<String, Value>,
+    board_keys: Option<&[Value]>,
 ) -> Vec<(Value, Option<&'a Value>)> {
     let Some(board) = head.get("board") else {
         return Vec::new();
@@ -807,7 +808,7 @@ pub fn committed_history_records<'a>(
         }
     }
     let planned_keys: Vec<Value>;
-    let keys = if let Some(keys) = head.get("taskKeys").and_then(Value::as_array) {
+    let keys = if let Some(keys) = board_keys.or_else(|| head.get("taskKeys").and_then(Value::as_array).map(Vec::as_slice)) {
         keys
     } else {
         planned_keys = plan_transition_in_memory(&Value::Null, &[], board, &Map::new(), false)
@@ -1231,7 +1232,7 @@ mod tests {
             "board":{"revision":1,"updatedAt":17,
                 "tasks":[{"title":"Legacy board title","status":"completed"}]},
         });
-        let records = committed_history_records(head.as_object().unwrap(), BTreeMap::new());
+        let records = committed_history_records(head.as_object().unwrap(), BTreeMap::new(), None);
         let [(record, Some(task))] = records.as_slice() else { panic!("{records:?}") };
         assert_eq!(record["key"], title_key("Legacy board title"));
         assert_eq!(record["title"], task["title"]);

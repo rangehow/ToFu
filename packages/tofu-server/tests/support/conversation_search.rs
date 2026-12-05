@@ -4,6 +4,7 @@ use super::*;
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 
 const SEARCH: &str = "/api/v4/conversations/search";
+const CATALOG: &str = "/api/v4/conversations";
 const QUERY: &str = "saffrontrail";
 
 #[test]
@@ -26,6 +27,7 @@ fn public_conversation_search_from_sqlite() {
         "owned-transcript",
         "saffrontrail appears in this conversation",
     );
+    seed(&root, &owner, 1, "another-owned", "Independent catalog row");
     seed(
         &root,
         &foreign,
@@ -48,6 +50,7 @@ fn public_conversation_search_from_sqlite() {
     let data = json_response(&response, 200)["data"].clone();
     assert_eq!(data["coverage"], "ready");
     assert_eq!(data["items"], json!([]));
+    verify_catalog_cache(server.address);
 }
 
 #[test]
@@ -67,8 +70,56 @@ fn public_conversation_search_from_tofu_db() {
         "owned-transcript",
         "saffrontrail appears in this conversation",
     );
+    seed(&root, &connection, 1, "another-owned", "Independent catalog row");
     let server = start_server_at_connection(root, connection, |_, _| {});
     verify_hit(server.address, None, "owned-transcript", true);
+    verify_catalog_cache(server.address);
+}
+
+fn verify_catalog_cache(address: SocketAddr) {
+    let page_path = format!("{CATALOG}?meta=1&limit=1");
+    let before = get(address, &page_path);
+    let before_data = json_response(&before, 200)["data"].clone();
+    assert_eq!(before_data["page"]["totalCount"], 2);
+    assert_eq!(before_data["page"]["hasMore"], true);
+    assert_eq!(response_header(&before, "x-total-count"), "2");
+    let etag = response_header(&before, "etag");
+    assert!(conditional_get(address, &page_path, etag).starts_with("HTTP/1.1 304 "));
+
+    let full = json_response(&get(address, CATALOG), 200);
+    let hidden = full["data"]["items"]
+        .as_array().unwrap().iter()
+        .find(|item| item["id"] != before_data["items"][0]["id"])
+        .unwrap()["id"].as_str().unwrap();
+    json_response(&request(address, "DELETE", &format!("{CATALOG}/{hidden}")), 200);
+
+    let read = get(address, &page_path);
+    let after = json_response(&read, 200)["data"].clone();
+    assert_eq!(before_data["items"], after["items"]);
+    assert_eq!(after["page"]["totalCount"], 1);
+    assert_eq!(after["page"]["hasMore"], false);
+    assert_eq!(response_header(&read, "x-total-count"), "1");
+    let refreshed = conditional_get(address, &page_path, etag);
+    assert_eq!(json_response(&refreshed, 200)["data"], after);
+    let current_etag = response_header(&refreshed, "etag");
+    assert_ne!(current_etag, etag);
+    assert!(conditional_get(address, &page_path, current_etag).starts_with("HTTP/1.1 304 "));
+}
+
+fn response_header<'a>(response: &'a str, name: &str) -> &'a str {
+    response.split("\r\n\r\n").next().unwrap().lines().find_map(|line| {
+        let (field, value) = line.split_once(':')?;
+        field.eq_ignore_ascii_case(name).then(|| value.trim())
+    }).unwrap()
+}
+
+fn conditional_get(address: SocketAddr, path: &str, etag: &str) -> String {
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+    stream.set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT)).unwrap();
+    write!(stream, "GET {path} HTTP/1.1\r\nHost: test\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n").unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    response
 }
 
 fn seed(root: &Path, connection: &Value, owner: u64, conversation: &str, text: &str) {

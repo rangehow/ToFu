@@ -4,14 +4,9 @@
 use super::*;
 use crate::worker_job::{self, EnqueueRequest};
 use tofu_contracts::swarm_native_dispatch::{
-    NativeSwarmLaunch, LAUNCH_MODE, WORKER_JOB_CONTRACT, WORKER_JOB_KIND, WORKER_TASK_PREFIX,
+    native_run_digest, NativeSwarmLaunch, LAUNCH_MODE, RUN_ID_PREFIX, WORKER_JOB_CONTRACT,
+    WORKER_JOB_KIND, WORKER_TASK_PREFIX,
 };
-
-pub(super) fn run_digest(run: &str) -> Option<&str> {
-    let digest = run.strip_prefix("swarm-run:")?;
-    (digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-        .then_some(digest)
-}
 
 pub(super) fn launch(
     database: &AuthorityDatabase,
@@ -73,7 +68,7 @@ pub(super) fn launch(
         accepted.attempt_id,
         accepted.call_id
     ]))?;
-    let run = format!("swarm-run:{run_digest}");
+    let run = format!("{RUN_ID_PREFIX}{run_digest}");
     let worker_task = format!("{WORKER_TASK_PREFIX}{run_digest}");
     let swarm = format!("swarm:{owner}:{}", accepted.conversation_id);
     let at_ms = request.now_ms;
@@ -179,7 +174,7 @@ fn retire_predecessor(
         return Ok(());
     };
     let old_run = &previous.document.task_id;
-    let Some(digest) = run_digest(old_run) else {
+    let Some(digest) = native_run_digest(old_run) else {
         return Err(conflict("Existing Swarm requires its own teardown"));
     };
     if old_run == next_run || previous.state.status != SESSION_TERMINATED

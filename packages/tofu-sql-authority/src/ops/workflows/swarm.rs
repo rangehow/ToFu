@@ -79,6 +79,12 @@ fn is_valid_user_id(value: Option<&Value>) -> bool {
 }
 
 pub(super) fn session_save(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    match payload.get("save_mode").and_then(Value::as_str) {
+        Some(tofu_contracts::swarm_native_dispatch::LAUNCH_MODE) => return super::swarm_native::launch(session, payload),
+        Some("native_worker_start") => return super::swarm_native::worker_start(session, payload),
+        Some("native_worker_complete") => return super::swarm_native::worker_complete(session, payload),
+        _ => {}
+    }
     if payload.get("save_mode").and_then(Value::as_str) == Some("admit") {
         return admit(session, payload);
     }

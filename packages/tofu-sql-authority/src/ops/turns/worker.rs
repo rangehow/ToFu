@@ -172,6 +172,20 @@ pub(crate) fn require_owner_publication_claim(
     require_publication_claim(session, attempt_id, task_id, user_id, proof, false, false, true)
 }
 
+pub(crate) fn owner_worker_can_settle(
+    session: &Session<'_>,
+    attempt: &str,
+    task: &str,
+    owner: i64,
+    proof: &Value,
+) -> OpResult<bool> {
+    match require_publication_claim(session, attempt, task, owner, proof, true, false, true) {
+        Ok(()) => Ok(true),
+        Err(crate::error::Failure::Storage(error)) if error.code == "database_conflict" => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Current running main-lane attempt, after the invoking Worker claim is verified.
 pub(crate) fn current_main_attempt(
     session: &Session<'_>,

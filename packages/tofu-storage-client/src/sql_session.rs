@@ -89,6 +89,7 @@ impl SessionConnector for SqlConnector {
             owner: self.owner,
             reusable: false,
             worker_owner_scope: false,
+            native_swarm: false,
             swarm_status_reads: false,
             project_integration: false,
             assignment_publication: false,
@@ -154,6 +155,8 @@ impl SessionConnector for SqlConnector {
             ));
         }
         session.worker_owner_scope = health["ownerScopedWorkerClaims"] == 1;
+        session.native_swarm = self.backend == "sqlite" && session.worker_owner_scope
+            && health[tofu_db::swarm_native_dispatch::SQLITE_CAPABILITY] == 1;
         session.swarm_status_reads = self.backend == "sqlite" && health["ownerScopedSwarmStatus"] == 1;
         session.project_integration = session.worker_owner_scope && health["ownerScopedProjectIntegration"] == 1;
         session.assignment_publication = session.worker_owner_scope && health["ownerScopedAssignmentPublication"] == 1;
@@ -228,6 +231,7 @@ struct SqlSession {
     owner: u64,
     reusable: bool,
     worker_owner_scope: bool,
+    native_swarm: bool,
     swarm_status_reads: bool,
     project_integration: bool,
     assignment_publication: bool,
@@ -503,9 +507,20 @@ fn scheduled_compaction_kind(owner: u64, operation: &str, payload: &Map<String, 
     if operation == "record.get" {
         return Some("query");
     }
+    if payload.contains_key(tofu_db::scheduled_compaction::CLAIM) {
+        return (operation == "record.put"
+            && tofu_db::scheduled_compaction::MarkerClaim::parse(payload).is_some())
+            .then_some("command");
+    }
     let version = payload.get("expected_version")?.as_u64()?;
     let marker = match operation {
-        "record.put" if version == 0 => payload.get("value")?.as_object()?,
+        "record.put" if version == 0 => {
+            let value = payload.get("value")?.as_object()?;
+            if value.contains_key("claim") {
+                return None;
+            }
+            value
+        }
         "record.delete" if version > 0 => payload.get("expected_value")?.as_object()?,
         _ => return None,
     };
@@ -1505,6 +1520,11 @@ impl SessionTransport for SqlSession {
         let scheduled_compaction = if matches!(operation, "record.get" | "record.put" | "record.delete")
             && payload.get("namespace").and_then(Value::as_str) == Some(SCHEDULED_COMPACTION_NAMESPACE)
         {
+            if payload.contains_key(tofu_db::scheduled_compaction::CLAIM)
+                && !self.turn_event_owner_scope
+            {
+                return Ok(refusal("database_unsupported", "Scheduled compaction requires the scoped Worker authority"));
+            }
             let Some(kind) = scheduled_compaction_kind(self.owner, operation, payload) else {
                 return Ok(refusal("database_forbidden", "Scheduled compaction record escaped the configured owner"));
             };
@@ -1619,7 +1639,18 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "Swarm read escaped the configured owner"));
         }
         let swarm_archive_read = self.swarm_status_reads && swarm_archive_read;
-        let kind = if self.swarm_status_reads && swarm_session_read {
+        let swarm_dispatch = operation == "swarm.session.save"
+            && matches!(payload.get("save_mode").and_then(Value::as_str),
+                Some(tofu_db::swarm_native_dispatch::LAUNCH_MODE | "native_worker_start" | "native_worker_complete"));
+        if swarm_dispatch
+            && (payload.get("user_id").is_some_and(|owner| owner.as_u64() != Some(self.owner))
+                || payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
+        {
+            return Ok(refusal("database_forbidden", "Swarm dispatch escaped the configured owner"));
+        }
+        let kind = if self.native_swarm && swarm_dispatch {
+            Some("command")
+        } else if self.swarm_status_reads && swarm_session_read {
             Some("query")
         } else {
             kind

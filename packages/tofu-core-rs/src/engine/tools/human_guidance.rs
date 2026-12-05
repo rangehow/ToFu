@@ -61,23 +61,21 @@ impl ProductionToolPort {
             Self::permits_owner_conversation_tools(context).then(|| data_root.to_path_buf());
         self.command_stop_allowed = super::command_background::permits_stop(context);
         #[cfg(target_os = "linux")]
-        if self.command_stop_allowed {
-            if let (Some(registry), Some(scope)) = (
-                &self.registry,
-                self.storage_client.as_ref()
-                    .filter(|storage| storage.owner_id() == self.owner_user_id)
-                    .and_then(|storage| crate::engine::resident::BackgroundStopScope::from_storage(storage)),
-            ) {
-                registry.bind_handoff_stop_scope(
-                    self.owner_user_id, &self.task_id, &self.conversation_id, scope,
-                );
-            }
-        }
-        #[cfg(target_os = "linux")]
         if self.command_background_root.is_some()
             && context.get("_projectDispatchAdmission").is_none_or(Value::is_null)
         {
             self.command_background_wake = Some((attempt_id.to_owned(), shutdown));
+        }
+        #[cfg(target_os = "linux")]
+        if let (Some(registry), Ok(delivery)) = (
+            &self.registry,
+            super::command_background::Delivery::owned(&self),
+        ) {
+            let stop_scope = self.storage_client.as_ref().filter(|_| self.command_stop_allowed)
+                .and_then(|storage| crate::engine::resident::BackgroundStopScope::from_storage(storage));
+            registry.bind_handoff_delivery(
+                self.owner_user_id, &self.task_id, &self.conversation_id, delivery, stop_scope,
+            );
         }
         #[cfg(not(target_os = "linux"))]
         let _ = (attempt_id, shutdown);

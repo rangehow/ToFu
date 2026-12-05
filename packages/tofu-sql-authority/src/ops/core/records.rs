@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
-use tofu_contracts::{headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat};
+use tofu_contracts::{
+    headless_client_sqlite as client_tools, headless_completion_sqlite as blocking_chat,
+    scheduled_compaction,
+};
 
 use super::codecs::{encoded_task_result_document, hydrated_task_result_value, project_usage_container};
 use super::invocations::{
@@ -727,6 +730,15 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 }
 
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(scheduled_compaction::CLAIM) {
+        return claim_scheduled_compaction(session, payload);
+    }
+    if payload.get("namespace").and_then(Value::as_str) == Some(scheduled_compaction::NAMESPACE)
+        && (payload.get("expected_version").and_then(Value::as_u64) != Some(0)
+            || payload.get("value").is_some_and(|value| value.get("claim").is_some()))
+    {
+        return protocol("Only a fenced worker can update a scheduled compaction marker");
+    }
     if payload.get("namespace").and_then(Value::as_str) == Some(tofu_contracts::desktop_pairing::RECORDS)
         && payload.contains_key(tofu_contracts::desktop_pairing::REPLACE)
     {
@@ -786,6 +798,73 @@ pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     record_put_owned(session, payload)
 }
 
+fn claim_scheduled_compaction(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    let Some(claim) = scheduled_compaction::MarkerClaim::parse(payload) else {
+        return protocol("Invalid scheduled compaction claim");
+    };
+    let key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+    if session.sqlite_connection().is_none()
+        || payload.get("key").and_then(Value::as_str) != Some(key.as_str())
+    {
+        return fail("database_forbidden", "Scheduled compaction claim escaped its SQLite authority");
+    }
+    let Ok(owner) = i64::try_from(claim.owner) else {
+        return protocol("Invalid scheduled compaction owner");
+    };
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    crate::ops::turns::require_owner_publication_claim(
+        session, claim.attempt, &task, owner, claim.worker_claim,
+    )?;
+    if crate::ops::turns::current_main_attempt(
+        session, owner, claim.conversation, claim.turn, claim.attempt, &task,
+    )?.is_none() {
+        return fail("database_conflict", "Scheduled compaction needs the current running Turn");
+    }
+    let namespace = scheduled_compaction::NAMESPACE;
+    session.lock_key("record", &format!("{namespace}:{key}"));
+    let current = record_get_owned(session, payload)?;
+    if current["version"].as_u64() != Some(claim.version)
+        || current.get("value") != Some(claim.expected)
+    {
+        return fail("database_conflict", "Scheduled compaction marker changed");
+    }
+    if scheduled_compaction_applying(session, claim.expected, &key)? {
+        return fail("database_conflict", "Scheduled compaction is already applying");
+    }
+    let put = json!({
+        "namespace": namespace, "key": key,
+        "value": claim.claimed_value(), "expected_version": claim.version,
+    });
+    record_put_owned(session, put.as_object().expect("scheduled compaction put"))
+}
+
+fn scheduled_compaction_applying(
+    session: &Session<'_>,
+    marker: &Value,
+    key: &str,
+) -> OpResult<bool> {
+    let claim = match scheduled_compaction::LiveClaim::from_marker(marker) {
+        Ok(Some(claim)) => claim,
+        Ok(None) => return Ok(false),
+        Err(detail) => return protocol(detail),
+    };
+    let expected_key = format!("{}:{:x}", claim.owner, Sha256::digest(claim.conversation.as_bytes()));
+    if key != expected_key {
+        return protocol("Scheduled compaction claim key does not match its conversation");
+    }
+    let Ok(owner) = i64::try_from(claim.owner) else {
+        return protocol("Invalid scheduled compaction owner");
+    };
+    let task = format!("conversation-attempt:{}", claim.attempt);
+    let proof = json!({"worker_id":claim.worker,"fencing_token":claim.token});
+    if !crate::ops::turns::owner_worker_can_settle(session, claim.attempt, &task, owner, &proof)? {
+        return Ok(false);
+    }
+    Ok(crate::ops::turns::current_main_attempt(
+        session, owner, claim.conversation, claim.turn, claim.attempt, &task,
+    )?.is_some())
+}
+
 pub(crate) fn record_put_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let namespace = required_text(payload, "namespace", 128)?;
     if reserved_namespace(&namespace) {
@@ -841,7 +920,10 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         let key = required_text_512(payload, "key")?;
         session.lock_key("record", &format!("{namespace}:{key}"));
         let current = record_get_owned(session, payload)?;
-        if truthy(&current) && attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true) {
+        if truthy(&current) && (attr_get(&current["value"], "sealedByTeardown")? == &Value::Bool(true)
+            || current["value"]["swarmRunId"].as_str()
+                .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some())
+        {
             return fail("database_conflict", "Swarm archive is sealed");
         }
     }
@@ -877,6 +959,11 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         if current.int("version")? != version || load(raw)? != *expected_value {
             return fail("database_conflict", "Storage record witness conflict");
         }
+        if namespace == scheduled_compaction::NAMESPACE
+            && scheduled_compaction_applying(session, expected_value, &key)?
+        {
+            return Ok(json!({"deleted":false,"applying":true}));
+        }
         // Compare the observed storage value in the write itself, including
         // when a delete/recreate has reused the same version.
         if session.execute(
@@ -886,6 +973,13 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
             return fail("database_conflict", "Storage record witness conflict");
         }
         return Ok(json!({"deleted":true}));
+    }
+    if namespace == scheduled_compaction::NAMESPACE {
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let row = record_get_owned(session, payload)?;
+        if row["value"].get("claim").is_some() {
+            return protocol("Claimed scheduled compaction requires an exact cancellation witness");
+        }
     }
     let count = match expected {
         None => session.execute(

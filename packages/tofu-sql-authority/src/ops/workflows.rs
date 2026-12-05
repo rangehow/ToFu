@@ -7,6 +7,7 @@ mod goal;
 pub(crate) mod runs;
 mod swarm;
 mod swarm_admission;
+mod swarm_native;
 pub(crate) mod text_role;
 pub(crate) mod swarm_teardown;
 

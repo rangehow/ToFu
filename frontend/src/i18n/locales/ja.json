@@ -7149,6 +7149,7 @@
   "devicesPage.change.workspaceSource": "移行元リソース",
   "devicesPage.change.workspaceTarget": "移行先リソース",
   "devicesPage.change.workspaceBytes": "検証済みデータサイズ",
+  "devicesPage.change.workspaceExecutionReview": "このディレクトリの既存の書き込み権限の範囲内でコマンドを実行できます。",
   "devicesPage.change.workspaceMoveId": "移行の記録",
   "devicesPage.change.workspaceMoveRegisterDestination": "関連付けの切り替えと同時に、移行先ディレクトリが読み書き可能な状態で登録されます。",
   "devicesPage.change.workspaceMoveReview": "コピーを検証してからワークスペースの関連付けを切り替えます。移行元のファイルは保持されます。",

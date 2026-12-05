@@ -195,6 +195,12 @@ same owner-scoped marker and returns `protection: null` and
 `appliesAt: next_reply`. Until that marker is cleared, repeated requests
 return its existing identity even if the worker becomes idle.
 
+The storage authorities support a private worker claim on a scheduled marker.
+The claim transaction verifies the exact marker value and version, the
+current running main-lane Turn and its live worker fence before adding
+the claim. Cancellation and recreation can reuse a version number, so the
+marker value participates in this check.
+
 - `schedule_busy_compaction` records the same durable marker, and only after
   that commit `hint_scheduled_compaction` sets a volatile wake hint on this
   owner's live tasks of the conversation that can apply it
@@ -230,9 +236,12 @@ The native HTTP handler can withdraw a queued marker while the conversation
 has an active Worker job. Both native stores compare the observed marker value
 and storage version in the delete transaction, so recreating the marker at
 version 1 cannot let an earlier cancellation remove the replacement. A Worker
-job alone supplies no compaction claim. Native queued withdrawal reports
-`applying: false`. Resident claim and wake handling, checkpoint adoption, and
-request-specific retirement remain separate migration requirements.
+job alone supplies no compaction claim. When a marker carries a claim from a
+live worker on the current running Attempt, cancellation returns
+`applying: true` and preserves the marker. Once that worker has finished,
+another cancellation checks the same marker again. Applying the scheduled
+summary in the resident, waking an existing reply and retiring the request
+after checkpoint adoption remain separate migration requirements.
 
 **Alternatives rejected:** keeping the 409 (the owner of a busy Router can
 never compact); stopping or waiting for the running reply (loses or delays work

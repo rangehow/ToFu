@@ -412,7 +412,7 @@ fn wait_for_handoff_stop(
     identity: Value,
     requests: mpsc::Receiver<mpsc::Sender<bool>>,
     streams_finished: impl Fn() -> bool,
-) -> io::Result<std::process::ExitStatus> {
+) -> io::Result<(std::process::ExitStatus, bool)> {
     use super::tools::command::{COMMAND_POLL_MS, REAP_GRACE_MS};
     use tofu_process_identity::checkpoint_writer::capture_pid;
 
@@ -422,13 +422,13 @@ fn wait_for_handoff_stop(
         let reply = match requests.recv_timeout(Duration::from_millis(COMMAND_POLL_MS)) {
             Ok(reply) => Some(reply),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait(),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return child.wait().map(|status| (status, false)),
         };
         // Descendants may still own the pipes after the leader exits. Retain
         // the unreaped Child until those streams close or the group is stopped.
         if streams_finished() {
             if let Some(status) = child.try_wait()? {
-                return Ok(status);
+                return Ok((status, false));
             }
         }
         let Some(reply) = reply else { continue };
@@ -446,7 +446,7 @@ fn wait_for_handoff_stop(
             // SAFETY: the same direct Child remains unreaped and reserves the
             // process group identity, even if the leader exited on TERM.
             unsafe { libc::kill(-group, libc::SIGKILL) };
-            return child.wait();
+            return child.wait().map(|status| (status, true));
         }
     }
 }
@@ -495,6 +495,7 @@ impl BackgroundCommandHandle {
     /// Take ownership of a running `Child` and its stdout/stderr pipe drainers,
     /// tracking its liveness until physical exit.
     #[allow(clippy::too_many_arguments)]
+    #[cfg(test)]
     pub(super) fn spawn_tracker(
         owner_user_id: u64,
         task_id: String,
@@ -540,7 +541,7 @@ impl BackgroundCommandHandle {
         let code_slot = Arc::clone(&exit_code);
         #[cfg(target_os = "linux")]
         let supervisor_identity = completion.as_ref()
-            .map(super::tools::command_background::Completion::supervisor_identity);
+            .and_then(super::tools::command_background::Completion::supervisor_identity);
         #[cfg(target_os = "linux")]
         let (handoff_stop, handoff_receiver) = handoff_scope
             .and_then(|scope| {
@@ -552,23 +553,27 @@ impl BackgroundCommandHandle {
         #[cfg(not(target_os = "linux"))]
         let _ = handoff_scope;
         let reaper = thread::spawn(move || {
-            let (status, timed_out) = match completion.as_ref() {
-                Some(completion) => completion.wait_for_exit(&mut child),
-                None => {
-                    #[cfg(target_os = "linux")]
-                    if let Some((identity, receiver)) = handoff_receiver {
-                        let status = wait_for_handoff_stop(&mut child, identity, receiver, || {
-                            stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                                && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
-                        }).ok();
-                        (status, false)
-                    } else {
-                        (child.wait().ok(), false)
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    (child.wait().ok(), false)
-                }
+            let wait = |child: &mut Child| {
+                let (status, timed_out) = match completion.as_ref() {
+                    Some(completion) => completion.wait_for_exit(child),
+                    None => (child.wait().ok(), false),
+                };
+                (status, timed_out, false)
             };
+            #[cfg(target_os = "linux")]
+            let (status, timed_out, interrupted) = if let Some((identity, receiver)) = handoff_receiver {
+                match wait_for_handoff_stop(&mut child, identity, receiver, || {
+                    stdout_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                        && stderr_handle.as_ref().is_none_or(JoinHandle::is_finished)
+                }) {
+                    Ok((status, interrupted)) => (Some(status), false, interrupted),
+                    Err(_) => (None, false, false),
+                }
+            } else {
+                wait(&mut child)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let (status, timed_out, interrupted) = wait(&mut child);
             drop(services);
             let stdout = stdout_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
             let stderr = stderr_handle.and_then(|reader| reader.join().ok()).unwrap_or_default();
@@ -578,7 +583,7 @@ impl BackgroundCommandHandle {
             };
             run_flag.store(false, Ordering::SeqCst);
             if let Some(completion) = completion {
-                completion.publish(status, timed_out, stdout, stderr);
+                completion.publish(status, timed_out, interrupted, stdout, stderr);
             }
             reaped_flag.store(true, Ordering::SeqCst);
         });
@@ -671,6 +676,8 @@ struct ActiveTurnEntry {
     work_unit: Option<Value>,
     foreground_commands: Vec<ForegroundCommandSlot>,
     handoff_stop_scope: Option<BackgroundStopScope>,
+    #[cfg(target_os = "linux")]
+    handoff_delivery: Option<super::tools::command_background::Delivery>,
     command_rounds: HashMap<String, u32>,
     command_events: HashMap<(String, std::thread::ThreadId), (String, super::ports::ToolEventPublisher)>,
     started_at_ms: u64,
@@ -803,6 +810,8 @@ impl ActiveTurnRegistry {
                 work_unit: None,
                 foreground_commands: Vec::new(),
                 handoff_stop_scope: None,
+                #[cfg(target_os = "linux")]
+                handoff_delivery: None,
                 command_rounds: HashMap::new(),
                 command_events: HashMap::new(),
                 started_at_ms: now_unix_ms(),
@@ -988,17 +997,28 @@ impl ActiveTurnRegistry {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn bind_handoff_stop_scope(
-        &self, owner: u64, task: &str, conversation: &str, scope: BackgroundStopScope,
+    pub(super) fn bind_handoff_delivery(
+        &self, owner: u64, task: &str, conversation: &str,
+        delivery: super::tools::command_background::Delivery, stop_scope: Option<BackgroundStopScope>,
     ) {
         let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(turn) = turns.get_mut(task).filter(|turn| {
             turn.owner_user_id == owner && turn.conversation_id == conversation
                 && !turn.cancel.is_cancelled()
         }) {
-            turn.handoff_stop_scope = Some(scope);
+            turn.handoff_stop_scope = stop_scope;
+            turn.handoff_delivery = Some(delivery);
         }
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn active_handoff_delivery(
+        &self, owner: u64, task: &str,
+    ) -> Option<super::tools::command_background::Delivery> {
+        self.turns.lock().unwrap_or_else(|e| e.into_inner()).get(task)
+            .filter(|turn| turn.owner_user_id == owner && !turn.cancel.is_cancelled())?
+            .handoff_delivery.clone()
+    }
+
     /// Transfer a still-live command occurrence before the handoff deadline.
     /// Removal and the interrupt check share the live Turn lock.
     pub(super) fn claim_background_command(

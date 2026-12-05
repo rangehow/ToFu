@@ -209,6 +209,12 @@ pub(super) fn compile(
                     (true, true) => false,
                     _ => return Err(SemanticExecutionError::InvalidPayload),
                 };
+                let verify_linked_rework = match payload.get("verify_linked_rework") {
+                    None => false,
+                    Some(Value::Bool(true)) if !headless => true,
+                    _ => return Err(SemanticExecutionError::InvalidPayload),
+                };
+                let mut linked_rework_rows = 0;
                 if let Some(witnesses) = payload.get("turn_witnesses") {
                     let witnesses = witnesses
                         .as_array()
@@ -264,6 +270,16 @@ pub(super) fn compile(
                     let collection = collection(change)?;
                     let id = identity(change.get("id"), false)?;
                     let logical_key = format!("{project_key}:{collection}:{id}");
+                    if verify_linked_rework && collection == "assignments" && change.get("expected_version").and_then(Value::as_u64) == Some(0) {
+                        let assignment = &change.get("value").unwrap_or(&Value::Null)["record"];
+                        if !assignment["request"]["reworkOf"].is_null() {
+                            steps.push(TransactionIrStep::VerifyProjectLinkedRework {
+                                project: project.to_owned(),
+                                assignment: assignment.clone(),
+                            });
+                            linked_rework_rows += 1;
+                        }
+                    }
                     if !seen.insert(logical_key.clone()) {
                         return Err(SemanticExecutionError::InvalidPayload);
                     }
@@ -317,6 +333,9 @@ pub(super) fn compile(
                             slot: changes.len() + index + 1,
                         });
                     }
+                }
+                if verify_linked_rework && linked_rework_rows == 0 {
+                    return Err(SemanticExecutionError::InvalidPayload);
                 }
             }
             _ => return Err(SemanticExecutionError::UnsupportedOperation),

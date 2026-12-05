@@ -2433,38 +2433,91 @@ pub fn build_paper_build_request(payload: &Value) -> Value {
             t
         }
     };
-    let doc_path = {
-        let p = s(document.get("path"));
-        if !p.is_empty() {
-            p
+    let source = {
+        let from_document = s(document.get("source"));
+        let from_args = s(fn_args.get("source"));
+        if !from_document.is_empty() {
+            from_document
+        } else if !from_args.is_empty() {
+            from_args
         } else {
-            s(document.get("main_file"))
+            "local".to_string()
         }
     };
+    if !matches!(source.as_str(), "local" | "overleaf") {
+        return json!({
+            "ok": false,
+            "content": format!("{fn_name} does not support this paper source."),
+            "status": "done",
+        });
+    }
+    let first = |key: &str| {
+        let from_document = s(document.get(key));
+        if from_document.is_empty() {
+            s(fn_args.get(key))
+        } else {
+            from_document
+        }
+    };
+    let main_file = first("main_file");
     let engine = {
-        let e = s(fn_args.get("engine"));
-        if e.is_empty() {
+        // The Overleaf binder owns compiler settings and accepts only `auto`.
+        if source == "overleaf" {
             "auto".to_string()
         } else {
-            e
+            let e = s(fn_args.get("engine"));
+            if e.is_empty() {
+                "auto".to_string()
+            } else {
+                e
+            }
         }
     };
     let subscriber_id = truncate_chars(&format!("agent:{task_id}"), 160);
+    let mut request = Map::new();
+    request.insert("source".into(), Value::String(source.clone()));
+    request.insert("conv_id".into(), Value::String(conv_id));
+    request.insert("request_id".into(), Value::String(request_id));
+    request.insert("subscriber_id".into(), Value::String(subscriber_id));
+    request.insert("engine".into(), Value::String(engine));
+    if source == "overleaf" {
+        request.insert("project_id".into(), Value::String(first("project_id")));
+        request.insert("mcp_server".into(), Value::String(first("mcp_server")));
+        if !main_file.is_empty() {
+            request.insert("main_file".into(), Value::String(main_file));
+        }
+        let document_id = first("document_id");
+        if !document_id.is_empty() {
+            request.insert("document_id".into(), Value::String(document_id));
+        }
+    } else {
+        let doc_path = {
+            let p = s(document.get("path"));
+            if !p.is_empty() {
+                p
+            } else {
+                main_file.clone()
+            }
+        };
+        request.insert("path".into(), Value::String(doc_path));
+        request.insert(
+            "project_root".into(),
+            Value::String(s(document.get("project_root"))),
+        );
+        request.insert("main_file".into(), Value::String(main_file));
+    }
+    if let Some(venue_year) = fn_args.get("venue_year").filter(|value| {
+        value
+            .as_i64()
+            .is_some_and(|year| (1..=9999).contains(&year))
+    }) {
+        request.insert("venue_year".into(), venue_year.clone());
+    }
     json!({
         "ok": true,
-        "request": {
-            "source": "local",
-            "conv_id": conv_id,
-            "path": doc_path,
-            "project_root": s(document.get("project_root")),
-            "main_file": s(document.get("main_file")),
-            "engine": engine,
-            "request_id": request_id,
-            "subscriber_id": subscriber_id,
-        },
+        "request": Value::Object(request),
     })
 }
-
 pub fn format_paper_build_outcome(payload: &Value) -> Value {
     let fn_name = s(payload.get("fn_name"));
     let kind = s(payload.get("kind"));
@@ -3682,5 +3735,46 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("Resolved local MCP files:"));
+    }
+
+    #[test]
+    fn paper_build_request_preserves_the_bound_source() {
+        let local = build_paper_build_request(&json!({
+            "fn_name": "paper_build", "conv_id": "conv", "request_id": "req", "task_id": "task",
+            "document": {
+                "source": "local", "path": "main.tex",
+                "project_root": "/project", "main_file": "main.tex",
+            },
+            "fn_args": {"engine": "xelatex"},
+        }));
+        assert_eq!(local["request"]["source"], "local");
+        assert_eq!(local["request"]["path"], "main.tex");
+        assert_eq!(local["request"]["project_root"], "/project");
+        assert_eq!(local["request"]["engine"], "xelatex");
+
+        let overleaf = build_paper_build_request(&json!({
+            "fn_name": "paper_build", "conv_id": "conv", "request_id": "req", "task_id": "task",
+            "document": {
+                "source": "overleaf", "project_id": "0123456789abcdef01234567",
+                "mcp_server": "overleaf", "main_file": "sections/main.tex",
+                "document_id": "d".repeat(64),
+            },
+            "fn_args": {"engine": "xelatex", "source": "overleaf"},
+        }));
+        assert_eq!(overleaf["request"]["source"], "overleaf");
+        assert_eq!(
+            overleaf["request"]["project_id"],
+            "0123456789abcdef01234567"
+        );
+        assert_eq!(overleaf["request"]["mcp_server"], "overleaf");
+        assert_eq!(overleaf["request"]["main_file"], "sections/main.tex");
+        assert_eq!(overleaf["request"]["engine"], "auto");
+        assert!(overleaf["request"].get("path").is_none());
+        assert!(overleaf["request"].get("project_root").is_none());
+
+        let invalid = build_paper_build_request(
+            &json!({"conv_id": "conv", "document": {"source": "desktop"}}),
+        );
+        assert_eq!(invalid["ok"], false);
     }
 }

@@ -431,8 +431,8 @@ pub trait TaskExecutionPort: Send + Sync {
         ))
     }
 
-    fn list_background_commands(&self, _owner: i64) -> Vec<Value> {
-        Vec::new()
+    fn background_activity(&self, _owner: i64) -> Result<Value, TaskExecutionFailure> {
+        Ok(serde_json::json!({"swarms": [], "backgroundCommands": []}))
     }
 
     /// Start one task from the parsed `/api/v4/tasks/start` body. The port

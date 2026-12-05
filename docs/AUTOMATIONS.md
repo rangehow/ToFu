@@ -199,7 +199,21 @@ separately owned run jobs under the same definition lock or native OCC dependenc
 
 The resident registers clock, event and run handlers against the selected
 storage authority. Each supported action enters through the run worker and
-uses the existing worker queue and its action owner's execution boundary.
+uses the existing worker queue and its action owner's execution boundary. The
+resident evaluates dependencies and conditions before checking the selected
+action. A skipped action needs no executor.
+
+## Deterministic orchestration effects
+
+The resident resolves the flow.run action against the owned stored orchestration
+definition. The existing deterministic graph planner receives the frozen input
+object as canonical JSON. Its completed run journal and conversation are written
+in one storage transaction. That transaction verifies the automation effect,
+current worker lease, cancellation state and source definition digest. Both IDs
+derive from the frozen effect. A restarted worker can reconcile the same result
+and its digest through an owned read. Deterministic graphs spend no model tokens.
+Graphs requiring model execution, tools or a human gate need resident graph
+admission under the automation grant.
 
 ## Actual task-start events
 

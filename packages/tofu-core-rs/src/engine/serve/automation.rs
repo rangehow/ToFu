@@ -5,6 +5,7 @@ use super::*;
 mod agent;
 mod clock;
 mod event;
+mod flow;
 mod responsibility;
 pub(super) use agent::AgentProvider;
 pub(super) use clock::execute as execute_clock;
@@ -111,20 +112,8 @@ fn run(
     if controller.complete_if_terminal(actual) {
         return Ok(());
     }
-    let actions = actual["actions"]
-        .as_object()
-        .ok_or("Automation action contracts are missing")?;
-    if actions.keys().any(|action| {
-        !matches!(action.as_str(), "task.show_time" | responsibility::ACTION)
-            && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
-    })
-        && actual["deadlineAt"]
-            .as_f64()
-            .is_some_and(|deadline| deadline > now_secs())
-        && actual["cancelCommand"].is_null()
-        && !worker_cancellation_requested(job)
-    {
-        return controller.defer(actual);
+    if actual["actions"].as_object().is_none() {
+        return Err("Automation action contracts are missing".into());
     }
     let bound = bind_fence_op(&json!({"run":actual,"fence":controller.fence,"now":now_secs()}))
         .map_err(|error| error.message)?;
@@ -142,6 +131,8 @@ fn run(
             Some(responsibility::progress(&controller, actual, cancel)?)
         } else if let Some(step) = agent::active_step(actual) {
             Some(agent::progress(&controller, actual, step, cancel)?)
+        } else if let Some(step) = flow::active_step(actual) {
+            Some(flow::progress(&controller, actual, step, cancel)?)
         } else {
             None
         };
@@ -168,6 +159,17 @@ fn run(
                 .map_err(|error| error.message)?
         };
         let step_id = prepared["step_id"].as_str();
+        if let Some(step_id) = step_id {
+            let action = actual["snapshot"]["steps"].as_array()
+                .and_then(|steps| steps.iter().find(|step| step["id"] == step_id))
+                .and_then(|step| step["action"].as_str())
+                .ok_or("Automation step is absent from the frozen definition")?;
+            if !matches!(action, "task.show_time" | responsibility::ACTION | flow::ACTION)
+                && tofu_contracts::automation_agent::ConversationAction::from_name(action).is_none()
+            {
+                return controller.defer(actual);
+            }
+        }
         let next = prepared["run"].clone();
         if &next != actual {
             row = controller.advance(&row, next)?;
@@ -180,6 +182,7 @@ fn run(
         };
         if (step_id == responsibility::STEP && responsibility::has_effect(&row["value"]))
             || agent::active_step(&row["value"]) == Some(step_id)
+            || flow::active_step(&row["value"]) == Some(step_id)
         {
             continue;
         }

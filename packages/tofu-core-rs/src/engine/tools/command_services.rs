@@ -127,6 +127,7 @@ mod tests {
         let _handle = BackgroundCommandHandle::spawn_tracker(
             7,
             "task".into(),
+            String::new(),
             "background".into(),
             "read".into(),
             child.id(),

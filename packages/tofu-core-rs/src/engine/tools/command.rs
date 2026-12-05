@@ -820,7 +820,7 @@ fn execute_prepared_command(
                 let mut foreground = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
                 let requested_until = state.requested_until.expect("pending handoff deadline");
                 let transfer_deadline = deadline.map_or(requested_until, |limit| limit.min(requested_until));
-                if let Some(claimed_at) = registry.claim_background_command(
+                if let Some((claimed_at, conversation_id)) = registry.claim_background_command(
                     spec.owner_user_id, &spec.task_id, pid, transfer_deadline,
                 ) {
                     #[cfg(unix)]
@@ -831,6 +831,7 @@ fn execute_prepared_command(
                     registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
                         spec.owner_user_id,
                         spec.task_id.clone(),
+                        conversation_id,
                         bg_id.clone(),
                         spec.command.clone(),
                         pid,

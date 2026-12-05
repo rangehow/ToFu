@@ -216,6 +216,36 @@ mod tests {
             json!({"github_batch_path": "/tmp/gh-batch"}),
         );
         assert!(cat.as_array().is_some_and(|a| a.len() >= 45));
+        let overleaf = cat
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["id"] == "overleaf")
+            .unwrap();
+        assert_eq!(overleaf["command"], json!("uvx"));
+        assert_eq!(
+            overleaf["args"],
+            json!([
+                "--exclude-newer-package",
+                "overleaf-mcp-plus=false",
+                "--from",
+                "overleaf-mcp-plus[compile]==0.3.2",
+                "overleaf-mcp"
+            ])
+        );
+        let batch = cat
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|server| server["id"] == "github-batch")
+            .unwrap();
+        assert_eq!(batch["args"][1], json!("/tmp/gh-batch"));
+        let without_path = call(&mut state, "mcp_builtin_catalog", json!({}));
+        assert!(without_path
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|server| server["id"] != "github-batch"));
 
         let mig = call(
             &mut state,
@@ -230,10 +260,34 @@ mod tests {
             }),
         );
         assert_eq!(mig["changed"], json!(true));
+        assert_eq!(mig["config"]["overleaf"]["command"], json!("uvx"));
         assert_eq!(
-            mig["config"]["overleaf"]["command"],
-            json!("tofu-overleaf-mcp")
+            mig["config"]["overleaf"]["args"],
+            json!([
+                "--exclude-newer-package",
+                "overleaf-mcp-plus=false",
+                "--from",
+                "overleaf-mcp-plus[compile]==0.3.2",
+                "overleaf-mcp"
+            ])
         );
+        let repaired = call(
+            &mut state,
+            "mcp_migrate_stale_entries",
+            json!({
+                "config": {
+                    "overleaf": {"command": "tofu-overleaf-mcp", "args": []}
+                }
+            }),
+        );
+        assert_eq!(repaired["changed"], json!(true));
+        assert_eq!(repaired["config"]["overleaf"], mig["config"]["overleaf"]);
+        let again = call(
+            &mut state,
+            "mcp_migrate_stale_entries",
+            json!({"config": mig["config"]}),
+        );
+        assert_eq!(again["changed"], json!(false));
 
         // Version comparison (including Unicode digits & arbitrary-precision integers)
         assert_eq!(
@@ -320,5 +374,34 @@ mod tests {
             ),
             json!("://::")
         );
+    }
+
+    #[test]
+    fn builtin_catalogs_have_no_host_local_launch_paths() {
+        const FRONT: &str =
+            include_str!("../../../packages/tofu-front-rs/host/src/routes/mcp_catalog.json");
+        const EMBEDDED: &str = include_str!("mcp/catalog_data.json");
+        for (label, text) in [("front", FRONT), ("embedded", EMBEDDED)] {
+            let doc: Value = serde_json::from_str(text).unwrap();
+            let servers = doc
+                .get("catalog")
+                .and_then(Value::as_array)
+                .or_else(|| doc.as_array())
+                .unwrap();
+            for server in servers {
+                let id = server["id"].as_str().unwrap_or("");
+                let command = server["command"].as_str().unwrap_or("");
+                assert!(!command.starts_with('/'), "{label} {id}: {command}");
+                for arg in server["args"].as_array().into_iter().flatten() {
+                    let arg = arg.as_str().unwrap_or("");
+                    assert!(
+                        !(arg.starts_with("/mnt/")
+                            || arg.starts_with("/home/")
+                            || arg.contains("/.tofu/")),
+                        "{label} {id}: host-local launch path {arg}"
+                    );
+                }
+            }
+        }
     }
 }

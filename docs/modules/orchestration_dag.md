@@ -153,6 +153,11 @@ before settlement is projected from the committed task replay into the
 step completion event.
 
 The SQL authority also accepts the prepared role command in one Session.
+Saved orchestration definitions use the same owner-bound list, read, create,
+update, and delete operations on TofuDB and SQLite. Updates and deletions check
+the saved revision. Starts by definition ID read the stored graph through that
+same scope before opening the run journal.
+
 The authenticated SQLite Sidecar advertises this owner-only command with
 `ownerScopedOrchestrationRoleAdmission` in its health response. The run, its
 journal opening, the initial task checkpoint and replay event,

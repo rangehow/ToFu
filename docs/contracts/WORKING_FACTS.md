@@ -30,7 +30,9 @@ quote, an artifact or ordinary assistant Turn acceptance criterion's generation 
 host-issued physical project file's SHA-256 and exact quote, a host-issued canonical
 tool result's historical execution and exact quote, or another fact's ID and revision. Bindings form an acyclic graph. Changing a source
 revision makes dependent facts stale transitively; unrelated facts remain
-usable. Missing or inaccessible sources become unavailable. Unreviewed
+usable. The Rust graph owner in tofu-memory projects the same states for
+HTTP reads, task consumers, and acceptance reviews. A surviving fact with a
+missing dependency remains visible as unavailable. Missing or inaccessible sources become unavailable. Unreviewed
 inference propagates `needs_review`. Artifact versions describe historical
 content, not the latest state of a file or the outside world.
 

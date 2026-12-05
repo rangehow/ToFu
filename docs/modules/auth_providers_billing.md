@@ -27,6 +27,10 @@ The HTTP response returns the plaintext token once. A SQLite server accepts
 the key when it is configured for the target owner. Generic owner-scoped key
 creation on the Sidecar uses the existing bridge token contract.
 
+The Rust machine-vault listing reads redacted entries from the encrypted
+vault. Legacy .secrets files stay in place and leave that listing readable.
+Explicit vault writes populate the encrypted store.
+
 ## Ownership
 
 | Concern | Owner |

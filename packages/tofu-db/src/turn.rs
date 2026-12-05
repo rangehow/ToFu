@@ -15074,6 +15074,7 @@ pub(crate) fn attempt_start(
         task_id,
         now_ms,
         None,
+        false,
         None,
         None,
         false,
@@ -15088,6 +15089,7 @@ pub(crate) fn attempt_start_with_automation(
     task_id: &str,
     now_ms: u64,
     automation_context: Option<&crate::automation_events::TaskStartedContext>,
+    native_automation_event: bool,
     worker_claim: Option<&crate::worker_job::PublicationClaim>,
     worker_process: Option<&Value>,
     project_segmented_grants: bool,
@@ -15226,7 +15228,17 @@ pub(crate) fn attempt_start_with_automation(
             publish_conversation_sync: true,
         },
     )?;
-    if let Some(context) = automation_context {
+    let derived_context = if native_automation_event && worker_claim.is_some()
+        && loaded.document["operation"] == "generate" && project_reservation.is_none()
+    {
+        crate::automation_events::owned_human_task_start(
+            database, transaction, task_id, &loaded.conversation_id,
+            turn.document.get("parentTurnId").and_then(Value::as_str),
+        )?
+    } else {
+        None
+    };
+    if let Some(context) = automation_context.or(derived_context.as_ref()) {
         crate::automation_events::enqueue_task_start(
             database,
             transaction,

@@ -2401,6 +2401,11 @@ fn compile_turn(
                         .map_err(|_| SemanticExecutionError::InvalidPayload)?,
                 ),
             };
+        let native_automation_event = match payload.get("native_automation_event") {
+            None => false,
+            Some(Value::Bool(true)) if automation_context.is_none() => true,
+            _ => return Err(SemanticExecutionError::InvalidPayload),
+        };
         if let Some(context) = &automation_context {
             context
                 .validate()
@@ -2415,6 +2420,7 @@ fn compile_turn(
                 attempt_id,
                 task_id,
                 automation_context,
+                native_automation_event,
                 worker_claim: crate::worker_job::PublicationClaim::parse(
                     payload.get("worker_claim"),
                 )

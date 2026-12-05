@@ -6588,6 +6588,124 @@ fn public_role_chain_preserves_one_run_across_stop_and_worker_recovery(sqlite: b
 }
 
 #[test]
+fn task_start_presentation_reaches_the_normal_resident_and_owned_http_projection() {
+    let root = unique_test_dir("native-automation-task-start");
+    let storage = root.join("storage.json");
+    let db = IsolatedTofuDb::open_or_init(root.join("db"));
+    db.write_storage_config(&storage);
+    let client = db.client();
+    let token = "tofu_live_owned_automation_presentation_fixture";
+    client.command("credential.create", json!({
+        "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"event-owner","name":"event-owner",
+        "prefix":"tofu_live_","scopes":["chat","tasks","automations:read","automations:manage","automations:execute","skills:read"],
+        "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":now_unix_ms() as f64 / 1000.0,
+        "secret_hash":format!("{:x}", sha2::Sha256::digest(token)),
+    }).as_object(), Some("event-owner"), None).unwrap();
+    let app = ComposedHttp::start(&root, &storage);
+    let definition = "/api/v4/automations/definitions/show-start";
+    let publication = json!({
+        "requestId":"publish-show-start","expectedRevision":0,"definition":{
+            "schemaVersion":1,"id":"show-start","name":"Show actual start time","enabled":true,
+            "trigger":{"kind":"event","event":"task.started","scope":"human"},
+            "steps":[{"id":"show","action":"task.show_time","after":[],"arguments":{"timezone":"UTC"}}],
+            "policy":{"maxRuntimeSeconds":120,"maxModelTokens":0,"overlap":"serialize",
+                "permissionMode":"auto","maxStepAttempts":1},
+        }
+    });
+    let published = app.request("PUT", definition, token, Some(publication.clone()), 200);
+    assert_eq!(published["data"]["revision"], 1);
+    assert_eq!(app.request("PUT", definition, token, Some(publication.clone()), 200)["data"], published["data"]);
+    let pending_definition = "/api/v4/automations/definitions/waiting-check";
+    app.request("PUT", pending_definition, token, Some(json!({
+        "requestId":"publish-waiting-check","expectedRevision":0,"definition":{
+            "schemaVersion":1,"id":"waiting-check","name":"Existing non-presentation rule","enabled":true,
+            "trigger":{"kind":"event","event":"task.started","scope":"human"},
+            "steps":[{"id":"check","action":"skills.check","after":[],
+                "arguments":{"provider":"mtskills","names":["fixture"],"initialize":"baseline"}}],
+            "policy":{"maxRuntimeSeconds":120,"maxModelTokens":0,"overlap":"serialize",
+                "permissionMode":"auto","maxStepAttempts":1},
+        }
+    })), 200);
+    let conversation = "automation-presentation";
+    let (turn, attempt, task) = enqueue_turn(&client, conversation, "Display this start", json!({}), "automation-source");
+    let worker = "task-start-fixture";
+    let job = claim_next_worker_job(&client, worker, &["conversation-attempt"], now_unix_ms(), 60_000,
+        "claim-automation-source").unwrap();
+    assert_eq!(job["taskId"], task);
+    let claim = WorkerClaim::from_job_document(&job, worker).unwrap();
+    let start = json!({
+        "user_id":OWNER_ID,"attempt_id":attempt,"task_id":task,"worker_claim":claim.to_json(),
+        "automation_context":{"tenantId":"","origin":"human","automationChain":[]},
+    });
+    let started = client.command("turn.attempt.start", start.as_object(), Some("automation-source-start"), None).unwrap();
+    assert_eq!(started["status"], "running");
+    assert_eq!(client.command("turn.attempt.start", start.as_object(), Some("automation-source-start"), None).unwrap(), started);
+
+    wait_until("publication time follows the frozen first event", || {
+        (now_unix_ms() > started["startedAt"].as_u64().unwrap()).then_some(())
+    });
+    let late_definition = "/api/v4/automations/definitions/late-observer";
+    let mut late = publication;
+    late["definition"]["id"] = json!("late-observer");
+    late["requestId"] = json!("late-observer");
+    app.request("PUT", late_definition, token, Some(late), 200);
+
+    let child = ResidentChild::spawn(
+        &storage, &root.join("data"), &root.join("control.json"), "",
+        "native-automation-worker", root.join("engine.stderr"),
+    );
+    let url = format!("/api/v4/automations/conversations/{conversation}/attempts/{attempt}/presentations");
+    let projection = wait_until("owned presentation committed through the worker fence", || {
+        let response = app.request("GET", &url, token, None, 200);
+        response["data"]["items"].as_array().filter(|rows| !rows.is_empty())
+            .map(|rows| rows.clone())
+    });
+    assert_eq!(projection.len(), 1);
+    assert_eq!(projection[0]["output"]["startedAt"].as_f64(), Some(started["startedAt"].as_f64().unwrap() / 1000.0));
+    assert!(projection[0]["output"]["text"].as_str().is_some_and(|text| text.contains("UTC")));
+    let run = wait_until("automation terminal settlement", || {
+        let runs = app.request("GET", &format!("{definition}/runs"), token, None, 200);
+        let runs = runs["data"]["items"].as_array().unwrap();
+        assert_eq!(runs.len(), 1);
+        (runs[0]["status"] == "succeeded").then(|| runs[0].clone())
+    });
+    assert_eq!(run["status"], "succeeded");
+    assert_eq!(run["trigger"]["evidence"]["turnId"], turn);
+    assert_eq!(app.request("GET", &format!("{late_definition}/runs"), token, None, 200)["data"]["items"], json!([]));
+
+    let pending = wait_until("unsupported actions have no dispatch intent", || {
+        let runs = app.request("GET", &format!("{pending_definition}/runs"), token, None, 200);
+        let run = runs["data"]["items"].as_array().and_then(|rows| rows.first())?;
+        let run_id = run["id"].as_str()?;
+        let prefix = format!("{OWNER_ID}:{}:", &format!("{:x}", sha2::Sha256::digest(b""))[..32]);
+        let job_id = format!("automation-run:{:x}", sha2::Sha256::digest(format!("{prefix}{run_id}")));
+        let job = read_worker_job(&client, &job_id);
+        (job["status"] == "suspended").then(|| (run.clone(), job))
+    });
+    assert_eq!(pending.0["revision"], 1);
+    assert_eq!(pending.0["status"], "queued");
+    assert_eq!(pending.0["steps"]["check"]["attempts"], 0);
+    assert_eq!(pending.1["availableAtMs"].as_u64(), pending.0["deadlineAt"]
+        .as_f64().map(|deadline| (deadline * 1000.0).ceil() as u64));
+
+    let ordinary = "ordinary-automation-start";
+    let (_, next_attempt, next_task) = enqueue_turn(&client, ordinary, "Start through the resident", json!({}), ordinary);
+    let url = format!("/api/v4/automations/conversations/{ordinary}/attempts/{next_attempt}/presentations");
+    let projection = wait_until("ordinary resident start emits a canonical event", || {
+        let response = app.request("GET", &url, token, None, 200);
+        response["data"]["items"].as_array().filter(|rows| rows.len() == 2).cloned()
+    });
+    assert!(projection.iter().all(|item| item["attemptId"] == next_attempt));
+    assert_eq!(read_worker_job(&client, &next_task)["taskId"], next_task);
+
+    drop(app);
+    child.terminate_and_expect_clean_exit();
+    db.shutdown();
+    fs::remove_dir_all(root).unwrap();
+}
+
+
+#[test]
 fn public_ephemeral_orchestration_uses_owned_headless_execution_and_replays_usage() {
     let root = unique_test_dir("http-orchestration-role");
     let storage = root.join("storage.json");

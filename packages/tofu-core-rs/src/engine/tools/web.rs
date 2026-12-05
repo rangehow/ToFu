@@ -25,6 +25,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use base64::Engine as _;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
@@ -51,6 +52,10 @@ use super::web_records::{greenhouse_posting, AshbyPosting, PublishedPosting};
 
 /// Matches `lib/tools/search.py::WEB_SEARCH_MAX_QUERY_CHARS`.
 pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
+/// Default result count shared by managed search, candidate reads and the
+/// fallback provider path. This is the caller-visible result allowance, not a
+/// hidden depth cap.
+pub const DEFAULT_WEB_SEARCH_RESULTS: usize = 6;
 /// Default maximum raw HTTP response bytes read per fetch (2 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum extracted characters returned to the model per page/search.
@@ -193,9 +198,15 @@ pub struct WebToolConfig {
     /// Keyless Internet Archive availability endpoint, overridable by the
     /// operator or a test fixture.
     pub wayback_endpoint: String,
+    /// CDX fallback when the closest Wayback capture is not a readable 200.
+    pub wayback_cdx_endpoint: String,
+    /// Wayback snapshot URL base (`.../web`).
+    pub wayback_web_base: String,
     /// Keyless Wikidata entity search and entity-data endpoints.
     pub wikidata_api: String,
     pub wikidata_entity: String,
+    /// Official EUR-Lex ELI base for deterministic EU act routing.
+    pub eurlex_eli_base: String,
     /// Paired-browser reader used only after the public reader refuses or
     /// cannot extract a source. `None` keeps the existing no-browser path.
     pub browser_reader: Option<Arc<dyn BrowserPageReader>>,
@@ -218,8 +229,11 @@ impl Default for WebToolConfig {
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             home_resources: None,
             wayback_endpoint: "https://archive.org/wayback/available".into(),
+            wayback_cdx_endpoint: "https://web.archive.org/cdx/search/cdx".into(),
+            wayback_web_base: "https://web.archive.org/web".into(),
             wikidata_api: "https://www.wikidata.org/w/api.php".into(),
             wikidata_entity: "https://www.wikidata.org/wiki/Special:EntityData".into(),
+            eurlex_eli_base: "https://eur-lex.europa.eu/eli".into(),
             browser_reader: None,
         }
     }
@@ -242,8 +256,11 @@ impl fmt::Debug for WebToolConfig {
             .field("max_body_bytes", &self.max_body_bytes)
             .field("max_output_chars", &self.max_output_chars)
             .field("wayback_endpoint", &self.wayback_endpoint)
+            .field("wayback_cdx_endpoint", &self.wayback_cdx_endpoint)
+            .field("wayback_web_base", &self.wayback_web_base)
             .field("wikidata_api", &self.wikidata_api)
             .field("wikidata_entity", &self.wikidata_entity)
+            .field("eurlex_eli_base", &self.eurlex_eli_base)
             .field("browser_reader", &self.browser_reader.is_some())
             .finish()
     }
@@ -481,6 +498,7 @@ fn resolve_redirect_url(current: &ParsedHttpUrl, location: &str) -> Result<Strin
 fn establish_connect_tunnel(
     stream: &mut TcpStream,
     authority: &str,
+    authorization: Option<&str>,
     cancel: &CancelToken,
 ) -> Result<(), HttpFetchError> {
     if authority.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0)) {
@@ -488,7 +506,12 @@ fn establish_connect_tunnel(
             "invalid proxy CONNECT authority".into(),
         ));
     }
-    let req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n");
+    let authorization = authorization
+        .map(|value| format!("Proxy-Authorization: {value}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n{authorization}\r\n"
+    );
     if let Err(err) = stream
         .write_all(req.as_bytes())
         .and_then(|()| stream.flush())
@@ -738,6 +761,46 @@ fn read_shared_public_page(
 
 /// Execute a pure-Rust HTTP/HTTPS GET or POST request with SSRF protection,
 /// redirect handling, gzip/deflate decoding, and immediate `CancelToken` abort.
+struct ProxyConfig {
+    parsed: ParsedHttpUrl,
+    authorization: Option<String>,
+}
+
+fn parse_proxy(raw: &str) -> Result<ProxyConfig, HttpFetchError> {
+    let url = url::Url::parse(raw)
+        .map_err(|err| HttpFetchError::Refused(format!("invalid proxy URL: {err}")))?;
+    if url.scheme() != "http" {
+        return Err(HttpFetchError::Refused(
+            "HTTP proxy URL must use the http:// scheme".into(),
+        ));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| HttpFetchError::Refused("proxy URL has no host".into()))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| HttpFetchError::Refused("proxy URL has no port".into()))?;
+    let parsed = ParsedHttpUrl::parse(&format!("http://{host}:{port}"))
+        .map_err(|err| HttpFetchError::Refused(format!("invalid proxy URL: {err:?}")))?;
+    let authorization = if url.username().is_empty() && url.password().is_none() {
+        None
+    } else {
+        let credentials = format!(
+            "{}:{}",
+            tofu_search_native::pyurl::unquote(url.username()),
+            tofu_search_native::pyurl::unquote(url.password().unwrap_or_default())
+        );
+        Some(format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(credentials.as_bytes())
+        ))
+    };
+    Ok(ProxyConfig {
+        parsed,
+        authorization,
+    })
+}
+
 pub fn http_fetch(
     config: &WebToolConfig,
     method: &str,
@@ -809,16 +872,7 @@ fn fetch_body<T>(
     }
     let allow_private = config.allow_private_ips || allow_private_override;
     let proxy = match &config.proxy_url {
-        Some(raw) => {
-            let parsed = ParsedHttpUrl::parse(raw)
-                .map_err(|err| HttpFetchError::Refused(format!("invalid proxy URL: {err:?}")))?;
-            if parsed.scheme != HttpScheme::Http {
-                return Err(HttpFetchError::Refused(
-                    "HTTP proxy URL must use the http:// scheme".into(),
-                ));
-            }
-            Some(parsed)
-        }
+        Some(raw) => Some(parse_proxy(raw)?),
         None => None,
     };
     let tls_cfg = match &config.tls_config {
@@ -838,7 +892,12 @@ fn fetch_body<T>(
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
             HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
         })?;
-        let connection = connect_http_hop(&parsed, proxy.as_ref(), allow_private, config.timeout);
+        let connection = connect_http_hop(
+            &parsed,
+            proxy.as_ref().map(|proxy| &proxy.parsed),
+            allow_private,
+            config.timeout,
+        );
         let (headers, response) = match connection {
             Ok(mut tcp) => {
                 let _ = tcp.set_read_timeout(Some(config.timeout));
@@ -883,6 +942,13 @@ fn fetch_body<T>(
                     }
                     let _ = write!(wire, "{k}: {v}\r\n");
                 }
+                if parsed.scheme == HttpScheme::Http {
+                    if let Some(proxy) = proxy.as_ref() {
+                        if let Some(authorization) = proxy.authorization.as_ref() {
+                            let _ = write!(wire, "Proxy-Authorization: {authorization}\r\n");
+                        }
+                    }
+                }
                 if let Some(ref payload) = current_body {
                     let _ = write!(wire, "Content-Length: {}\r\n", payload.len());
                 }
@@ -896,8 +962,13 @@ fn fetch_body<T>(
                         single_http_roundtrip(tcp, &wire, cancel, &mut receive)?
                     }
                     HttpScheme::Https => {
-                        if proxy.is_some() {
-                            establish_connect_tunnel(&mut tcp, &parsed.authority(), cancel)?;
+                        if let Some(proxy) = proxy.as_ref() {
+                            establish_connect_tunnel(
+                                &mut tcp,
+                                &parsed.authority(),
+                                proxy.authorization.as_deref(),
+                                cancel,
+                            )?;
                         }
                         let server_name =
                             ServerName::try_from(parsed.host.clone()).map_err(|err| {
@@ -2356,6 +2427,60 @@ mod evidence_tests {
     }
 
     #[test]
+    fn eu_act_number_routes_to_the_official_eli_address() {
+        let (base, server) = spawn_status_fixture(
+            |path, _base, _| {
+                if path.starts_with("/search") {
+                    (200, "application/json".into(), "{\"results\":[]}".into())
+                } else {
+                    assert_eq!(path, "/eli/reg/2023/2854/oj/eng");
+                    (
+                        200,
+                        "text/html".into(),
+                        "<html><body><article><h1>Regulation (EU) 2023/2854</h1><p>Article 50: it applies from 12 September 2025 and Article 3(1) from 12 September 2026.</p></article></body></html>".into(),
+                    )
+                }
+            },
+            2,
+        );
+        let root = archive_root("eu-eli");
+        let config = WebToolConfig {
+            search_endpoint: Some(format!("{base}/search")),
+            allow_private_ips: true,
+            timeout: Duration::from_secs(5),
+            home_resources: Some(HomeResourceEndpoint {
+                data_dir: root.clone(),
+                owner: 7,
+            }),
+            wayback_endpoint: String::new(),
+            eurlex_eli_base: format!("{base}/eli"),
+            ..WebToolConfig::default()
+        };
+        let run = tool_web_search(
+            &config,
+            None,
+            None,
+            &json!({
+                "query": "Regulation (EU) 2023/2854 Article 50 application date 12 September 2025 2026",
+                "depth": "deep",
+                "max_chars": 8000
+            }),
+            &CancelToken::new(),
+        );
+        server.join().unwrap();
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = run
+        else {
+            panic!("{run:?}");
+        };
+        assert!(output.contains("Source: official ELI"), "{output}");
+        assert!(output.contains("12 September 2025"), "{output}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn paired_browser_recovers_a_blocked_source() {
         let (base, server) = spawn_status_fixture(
             |path, base, _| {
@@ -2463,12 +2588,12 @@ mod evidence_tests {
                             "{{\"results\":[{{\"title\":\"Official fact\",\"url\":\"{base}/doc\",\"snippet\":\"The controlling value is 42 units.\"}}]}}"
                         ),
                     )
-                } else if path.starts_with("/wayback") {
+                } else if path.starts_with("/cdx") {
                     (
                         200,
                         "application/json".into(),
                         format!(
-                            "{{\"archived_snapshots\":{{\"closest\":{{\"available\":true,\"status\":\"200\",\"url\":\"{base}/snapshot\",\"timestamp\":\"20250101000000\"}}}}}}"
+                            "[[\"urlkey\",\"timestamp\",\"original\",\"mimetype\",\"statuscode\"],[\"k\",\"20250101000000\",\"{base}/doc\",\"text/html\",\"200\"]]"
                         ),
                     )
                 } else if path == "/doc" {
@@ -2487,7 +2612,9 @@ mod evidence_tests {
             search_endpoint: Some(format!("{base}/search")),
             allow_private_ips: true,
             timeout: Duration::from_secs(5),
-            wayback_endpoint: format!("{base}/wayback"),
+            wayback_endpoint: String::new(),
+            wayback_cdx_endpoint: format!("{base}/cdx"),
+            wayback_web_base: format!("{base}/web"),
             ..WebToolConfig::default()
         };
         let run = tool_web_search(
@@ -3006,7 +3133,7 @@ fn execute_single_search(
                     "owner_user_id": owner,
                     "query": trimmed,
                     "freshness": spec.freshness,
-                    "max_results": spec.max_results,
+                    "max_results": spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS),
                     "content_budget_chars": max_chars,
                 }),
                 Some(cancel),
@@ -3022,10 +3149,23 @@ fn execute_single_search(
                 if let (Some(output), Some(is_error)) =
                     (result["output"].as_str(), result["is_error"].as_bool())
                 {
-                    let hits: Vec<SearchHit> = result["results"]
+                    let limit = spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS);
+                    let mut hits: Vec<SearchHit> = result["results"]
                         .as_array()
                         .map(|rows| rows.iter().filter_map(SearchHit::from_json).collect())
                         .unwrap_or_default();
+                    hits.truncate(limit);
+                    if hits.len() < limit {
+                        let extra: Vec<SearchHit> = result["unverified"]
+                            .as_array()
+                            .map(|rows| {
+                                rows.iter()
+                                    .filter_map(SearchHit::from_unverified_json)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        hits.extend(extra.into_iter().take(limit - hits.len()));
+                    }
                     if !is_error && spec.depth != "scan" {
                         if let Some(augmented) = augment_search(
                             config,
@@ -3214,9 +3354,7 @@ fn execute_single_search(
                 .ok()
                 .and_then(|v| v.get("results").and_then(Value::as_array).cloned())
                 .unwrap_or(candidates);
-            if let Some(max_results) = spec.max_results {
-                ranked.truncate(max_results);
-            }
+            ranked.truncate(spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS));
 
             if let Ok(Value::String(formatted)) = cli.call(
                 "format-results",
@@ -3262,9 +3400,7 @@ fn execute_single_search(
     }
 
     let mut rows = parse_search_results_json(&body_text, config.search_provider);
-    if let Some(max_results) = spec.max_results {
-        rows.truncate(max_results);
-    }
+    rows.truncate(spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS));
     let output = format_search_results_fallback(trimmed, &rows, max_chars);
     if spec.depth != "scan" {
         let hits: Vec<SearchHit> = rows
@@ -3273,6 +3409,7 @@ fn execute_single_search(
                 title: row.title.clone(),
                 url: row.url.clone(),
                 published: String::new(),
+                verified: false,
             })
             .collect();
         if let Some(augmented) = augment_search(

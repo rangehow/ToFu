@@ -528,7 +528,8 @@ every API serves every paid Go text model and translates the request to the
 model's native family, so one authored face covers the mixed roster (for
 example Claude Haiku, GPT Luna and the open-weight models). The template
 declares `cache_affinity_opencode_session`; the shared lineage key is sent as
-`x-opencode-session`. Go rejects a request without that header (HTTP 400
+`x-opencode-session` by the native Turn request builder as well as the
+provider-facing request paths. Go rejects a request without that header (HTTP 400
 `MissingSessionID`), so the carrier is required for routing, caching and the
 plan to answer at all. Cell probes mint a fresh one-request session instead of
 borrowing a live conversation's key. The roster omits free-tier models because

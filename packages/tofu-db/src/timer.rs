@@ -1012,9 +1012,27 @@ pub(crate) fn execute(
             let outcome = match read_document(database, tx, timer_id)? {
                 None => "missing",
                 Some(timer) => {
+                    let timer = Value::Object(timer);
                     let refusal = tofu_contracts::timer_management::evaluation_refusal(
-                        &Value::Object(timer), admission.poll_count,
+                        &timer, admission.poll_count,
                     );
+                    if refusal.is_none() {
+                        if let Some(payer) = &admission.payer {
+                            use tofu_contracts::timer_management::model_check_instruction;
+                            let owner = tx.owner_user_id();
+                            if model_check_instruction(&timer).is_none()
+                                || !payer.matches(owner, timer_id, admission.poll_count)
+                                || !crate::tenant_user::account_is_active_owner(
+                                    database, tx, &payer.wallet, owner,
+                                )?
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    "Model check requires the exact active owner payer",
+                                ));
+                            }
+                        }
+                    }
                     match refusal {
                         Some(outcome) => outcome,
                         None if crate::worker_job::admit_timer_evaluation(database, tx, timer_id, admission)? => "admitted",
@@ -1178,6 +1196,9 @@ pub(crate) fn execute(
             let timer = read_document(database, tx, timer_id)?
                 .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "timer not found"))?;
             if let Some(admission) = evaluation {
+                if admission.payer.is_some() {
+                    return Err(invalid_input("Paid timer results require a settled provider receipt"));
+                }
                 if tofu_contracts::timer_management::evaluation_refusal(
                     &Value::Object(timer), admission.poll_count,
                 ).is_some() {

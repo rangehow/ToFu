@@ -488,6 +488,15 @@ fn timer_update(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         {
             return Ok(json!({"outcome":outcome}));
         }
+        if let Some(payer) = &admission.payer {
+            use tofu_contracts::timer_management::model_check_instruction;
+            if model_check_instruction(&timer).is_none()
+                || !payer.matches(owner as u64, &timer_id, admission.poll_count)
+            {
+                return fail("database_forbidden", "Model check requires the exact active owner payer");
+            }
+            super::identity::require_active_wallet_owner(session, &payer.wallet, owner)?;
+        }
         let admitted = super::worker_jobs::admit_timer_evaluation(session, owner, &timer_id, &admission)?;
         return Ok(json!({"outcome":if admitted {"admitted"} else {"already_admitted"}}));
     }
@@ -638,6 +647,9 @@ fn timer_poll_commit(session: &Session<'_>, payload: &Payload) -> OpResult<Value
         let Ok(admission) = serde_json::from_value::<EvaluationAdmission>(value.clone()) else {
             return fail("database_protocol_error", "Invalid timer evaluation commitment");
         };
+        if admission.payer.is_some() {
+            return fail("database_protocol_error", "Paid timer results require a settled provider receipt");
+        }
         let poll_id = required_text(payload, "poll_id", 80)?;
         if !admission.valid()
             || evaluation_poll_id(&timer_id, admission.poll_count).as_deref() != Some(poll_id.as_str())

@@ -7402,6 +7402,14 @@ fn compile_integration_workspace(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
+    if let Some(queue) = payload.get("queue_request_id") {
+        if !matches!(admitted.operation.name, "integration.workspace.submit" | "integration.workspace.retry")
+            || queue.as_str() != admitted.request.command_id.as_deref()
+            || !queue.is_string()
+        {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+    }
     let internal = matches!(
         admitted.operation.name,
         "integration.workspace.claim_next"
@@ -10432,6 +10440,7 @@ fn compile_worker_job(
             let task_kind = required_text(&payload, "task_kind", 128)?.to_owned();
             if crate::generated_tofudb_ir::AUTOMATION_RESERVED_WORKER_TASK_KINDS
                 .contains(&task_kind.as_str())
+                || task_kind == tofu_contracts::integration_execution::JOB_KIND
             {
                 return Err(SemanticExecutionError::InvalidPayload);
             }

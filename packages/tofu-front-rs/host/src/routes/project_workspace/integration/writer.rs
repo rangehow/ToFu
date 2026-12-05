@@ -1,10 +1,12 @@
 //! Browser registration and retirement of owner-scoped integration writers.
 
 use super::*;
+use sha2::{Digest, Sha256};
 use std::path::Path;
+use tofu_contracts::integration_execution::{IntegrationExecution, SubmissionCheckpoint};
 use tofu_project::git_lanes_engine::{
     create_integration_writer, integration_project_root, integration_writer,
-    prepare_integration_checkpoint,
+    prepare_integration_checkpoint, CheckpointPin,
 };
 
 pub(in crate::routes::project_workspace) async fn mutate(
@@ -23,6 +25,11 @@ pub(in crate::routes::project_workspace) async fn mutate(
     let register = path == "/api/v4/project/integration/register";
     let create = path == "/api/v4/project/integration/create";
     let checkpoint = path == "/api/v4/project/integration/checkpoint";
+    let queue = match path {
+        "/api/v4/project/integration/submit" => Some("integration.workspace.submit"),
+        "/api/v4/project/integration/retry" => Some("integration.workspace.retry"),
+        _ => None,
+    };
     let fields: &[&str] = if register {
         &["path", "title", "workId", "workspacePath"]
     } else if create {
@@ -87,6 +94,112 @@ pub(in crate::routes::project_workspace) async fn mutate(
                 path,
                 request_id,
             );
+        }
+        if let Some(operation) = queue {
+            let key = match headers.get("idempotency-key") {
+                None => receipt.as_str(),
+                Some(value) => match value
+                    .to_str()
+                    .ok()
+                    .filter(|key| !key.trim().is_empty() && key.len() <= 128)
+                {
+                    Some(key) => key,
+                    None => {
+                        return v4_bad_request(method, "Invalid Idempotency-Key", path, request_id)
+                    }
+                },
+            };
+            let scope = json!([owner, operation, context, work, key]);
+            let command = format!("integration-writer:{:x}", Sha256::digest(scope.to_string()));
+            let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+            if let Some(replay) = IntegrationExecution::from_workspace(&existing, &command, digest)
+            {
+                if replay.matches_workspace(&existing, owner as u64) {
+                    return queued_reply(method, &existing, &replay, request_id);
+                }
+            }
+            let mut proposed = existing.clone();
+            let mut payload = identity();
+            let pin = if operation == "integration.workspace.submit" {
+                match capture_checkpoint(context.clone(), &existing, method, path, request_id).await
+                {
+                    Ok(pin) => {
+                        let checkpoint = SubmissionCheckpoint {
+                            base_sha: pin.base.clone(),
+                            checkpoint_sha: pin.checkpoint.clone(),
+                        };
+                        if checkpoint.apply(&mut proposed).is_err() {
+                            return v4_internal_error(
+                                method,
+                                "integration_state_invalid",
+                                path,
+                                request_id,
+                            );
+                        }
+                        payload.insert("submission_checkpoint".into(), json!(checkpoint));
+                        Some(pin)
+                    }
+                    Err(response) => return *response,
+                }
+            } else {
+                None
+            };
+            let Some(execution) = IntegrationExecution::from_workspace(&proposed, &command, digest)
+            else {
+                return v4_problem_with_code(
+                    method,
+                    StatusCode::CONFLICT,
+                    "integration_checkpoint_required",
+                    "Capture a checkpoint before retrying it",
+                    path,
+                    request_id,
+                );
+            };
+            payload.insert("now".into(), json!(now_seconds()));
+            payload.insert("queue_request_id".into(), json!(command));
+            payload.insert("workspace_witness".into(), existing);
+            match routes.command(operation, payload, Some(command)).await {
+                Ok(value) if value["ok"] == true && value["jobId"] == execution.job_id => {
+                    return queued_reply(method, &json!({"state":"ready"}), &execution, request_id);
+                }
+                Ok(_) => {
+                    return v4_internal_error(method, "integration_state_invalid", path, request_id)
+                }
+                Err(error) => {
+                    // Concurrent identical submissions or a lost command ACK
+                    // are acknowledged by the exact durable generation.
+                    if let Ok(row) = routes.query("integration.workspace.get", identity()).await {
+                        if execution.matches_workspace(&row, owner as u64) {
+                            return queued_reply(method, &row, &execution, request_id);
+                        }
+                        if let Some(pin) = pin.filter(|_| {
+                            error.code == "database_conflict"
+                                && !error.retryable
+                                && row["user_id"] == owner
+                                && row["project_root"] == json!(context)
+                                && row["task_id"] == work
+                                && row["workspace_path"] == proposed["workspace_path"]
+                        }) {
+                            let accepted = row["checkpoint_sha"]
+                                .as_str()
+                                .unwrap_or_default()
+                                .to_owned();
+                            if !tokio::task::spawn_blocking(move || pin.reconcile(&accepted))
+                                .await
+                                .is_ok_and(|result| result.is_ok())
+                            {
+                                return v4_internal_error(
+                                    method,
+                                    "integration_checkpoint_reconcile_failed",
+                                    path,
+                                    request_id,
+                                );
+                            }
+                        }
+                    }
+                    return v4_storage_problem(method, &error, path, request_id, false);
+                }
+            }
         }
         if checkpoint {
             return save_checkpoint(routes, context, existing, method, path, command, request_id)
@@ -227,6 +340,21 @@ pub(in crate::routes::project_workspace) async fn mutate(
     v4_json_response(method, StatusCode::OK, &registration(&row), request_id)
 }
 
+fn queued_reply(
+    method: &Method,
+    row: &Value,
+    execution: &IntegrationExecution,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_json_response(
+        method,
+        StatusCode::OK,
+        &json!({"ok":true,"workId":execution.work_id,"state":row["state"],"jobId":execution.job_id,
+            "baseSha":execution.base_sha,"checkpointSha":execution.checkpoint_sha}),
+        request_id,
+    )
+}
+
 fn existing_workspace_conflict(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
     v4_problem_with_code(
         method,
@@ -252,34 +380,10 @@ async fn save_checkpoint(
     command: Option<String>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, ic_safe_task};
-    use tofu_project::error::ProjectError;
-
     let work = row["task_id"].as_str().expect("owned work identity");
-    let safe_work = ic_safe_task(work);
-    let evidence = row.clone();
-    let capture = tokio::task::spawn_blocking(move || {
-        let scoped = evidence["origin"]
-            .get("_projectDispatchAdmission")
-            .is_some();
-        prepare_integration_checkpoint(&project, &evidence, &safe_work, |paths| {
-            if gcp_forbidden_checkpoint_paths(paths, scoped).is_empty() {
-                Ok(())
-            } else {
-                Err(ProjectError::value(
-                    "Checkpoint contains paths excluded by the integration policy",
-                ))
-            }
-        })
-    })
-    .await;
-    let pin = match capture {
-        Ok(Ok(pin)) => pin,
-        Ok(Err(ProjectError::WorkspaceBusy(detail))) => {
-            return crate::routes::v4_conflict(method, &detail, path, request_id)
-        }
-        Ok(Err(error)) => return v4_bad_request(method, &error.to_string(), path, request_id),
-        Err(_) => return v4_internal_error(method, "internal_error", path, request_id),
+    let pin = match capture_checkpoint(project, &row, method, path, request_id).await {
+        Ok(pin) => pin,
+        Err(response) => return *response,
     };
     let checkpoint = pin.checkpoint.clone();
     let base = pin.base.clone();
@@ -356,5 +460,52 @@ async fn save_checkpoint(
             path,
             request_id,
         ),
+    }
+}
+
+async fn capture_checkpoint(
+    project: PathBuf,
+    row: &Value,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<CheckpointPin, Box<Response<BoxBody>>> {
+    use tofu_core_lib::git_benchmark::{gcp_forbidden_checkpoint_paths, ic_safe_task};
+    use tofu_project::error::ProjectError;
+
+    let safe_work = ic_safe_task(row["task_id"].as_str().expect("owned work identity"));
+    let evidence = row.clone();
+    let capture = tokio::task::spawn_blocking(move || {
+        let scoped = evidence["origin"]
+            .get("_projectDispatchAdmission")
+            .is_some();
+        prepare_integration_checkpoint(&project, &evidence, &safe_work, |paths| {
+            if gcp_forbidden_checkpoint_paths(paths, scoped).is_empty() {
+                Ok(())
+            } else {
+                Err(ProjectError::value(
+                    "Checkpoint contains paths excluded by the integration policy",
+                ))
+            }
+        })
+    })
+    .await;
+    match capture {
+        Ok(Ok(pin)) => Ok(pin),
+        Ok(Err(ProjectError::WorkspaceBusy(detail))) => Err(Box::new(crate::routes::v4_conflict(
+            method, &detail, path, request_id,
+        ))),
+        Ok(Err(error)) => Err(Box::new(v4_bad_request(
+            method,
+            &error.to_string(),
+            path,
+            request_id,
+        ))),
+        Err(_) => Err(Box::new(v4_internal_error(
+            method,
+            "internal_error",
+            path,
+            request_id,
+        ))),
     }
 }

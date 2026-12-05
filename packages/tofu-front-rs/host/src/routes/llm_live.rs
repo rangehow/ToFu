@@ -1088,26 +1088,47 @@ async fn handle_agent_run(
         .or(preferred_provider);
     let tenant = tenant_id_str(Some(ctx));
     let store = routes.route_store();
-    let sqlite_client_tools = client_tools.is_some() && store.bound_sqlite_owner().is_some();
     let conversation_bound = ["conversation_id", "conv_id"].iter().any(|field| {
         obj.get(*field).is_some_and(|value| !value.is_null() && value != "")
     });
-    let tofudb_tenant = if client_tools.is_some() && direct_chat_billing::has_wallet(ctx)
-        && super::billing::billing_enabled(&routes.data_dir())
-    {
-        store.bound_tofudb_tenant()
-    } else { None };
-    let scoped_client_tools = sqlite_client_tools || tofudb_tenant.is_some();
-    let prefix = if scoped_client_tools {
+    let standalone_text = obj.get("model").is_some_and(Value::is_object)
+        && trajectory == "none" && !conversation_bound
+        && obj.get("tools").is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
+        && obj.keys().all(|key| matches!(
+            key.as_str(),
+            "model" | "routing" | "messages" | "temperature" | "max_tokens" | "system" | "system_prompt"
+                | "async" | "stream" | "trajectory" | "conversation_id" | "conv_id" | "tools"
+        ))
+        && messages.iter().all(|message| {
+            matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
+                && message["content"].is_string()
+        });
+    let async_text = standalone_text && is_async
+        && obj.get("stream").is_none_or(|value| value == false)
+        && obj.get("async").is_none_or(Value::is_boolean);
+    let wallet_enabled = (client_tools.is_some() || async_text) && direct_chat_billing::has_wallet(ctx)
+        && super::billing::billing_enabled(&routes.data_dir());
+    let bound_sqlite = store.bound_sqlite_owner().is_some();
+    let wallet_tenant = wallet_enabled.then(|| store.bound_tofudb_tenant()).flatten();
+    let wallet_async_text = wallet_enabled && async_text
+        && (bound_sqlite || wallet_tenant.is_some());
+    let empty_tools = Value::Array(Vec::new());
+    let session_tools = client_tools.or(wallet_async_text.then_some(&empty_tools));
+    let sqlite_session = session_tools.is_some() && bound_sqlite;
+    let tofudb_tenant = wallet_tenant.filter(|_| session_tools.is_some());
+    let scoped_session = sqlite_session || tofudb_tenant.is_some();
+    let prefix = if scoped_session {
         tofu_contracts::headless_client_sqlite::TASK_PREFIX
     } else {
         "agent_"
     };
     let mut task_id = format!("{prefix}{}", random_hex(12).unwrap_or_else(|_| format!("{}", now_millis())));
-    if let Some(tools) = client_tools {
-        let target = if scoped_client_tools {
+    if let Some(tools) = session_tools {
+        let target = if scoped_session {
             if !tenant.is_empty() || conversation_bound {
-                let detail = if sqlite_client_tools {
+                let detail = if wallet_async_text {
+                    "Wallet-backed text sessions require a standalone request under the configured owner."
+                } else if sqlite_session {
                     "SQLite client tools require a standalone owner request."
                 } else {
                     "Wallet-backed client tools require a standalone request under the configured owner."
@@ -1181,22 +1202,8 @@ async fn handle_agent_run(
             target, temperature, max_tokens, is_async, method, path, request_id,
         ).await;
     }
-    let free_standalone_agent = obj.get("model").is_some_and(Value::is_object)
-        && !is_async && !stream && trajectory == "none"
-        && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false))
-        && ["conversation_id", "conv_id"].iter().all(|key| {
-            obj.get(*key).is_none_or(|value| value.is_null() || value == "")
-        })
-        && obj.get("tools").is_none_or(|tools| tools.is_null() || tools.as_array().is_some_and(Vec::is_empty))
-        && obj.keys().all(|key| matches!(
-            key.as_str(),
-            "model" | "routing" | "messages" | "temperature" | "max_tokens" | "system" | "system_prompt"
-                | "async" | "stream" | "trajectory" | "conversation_id" | "conv_id" | "tools"
-        ))
-        && messages.iter().all(|message| {
-            matches!(message["role"].as_str(), Some("system" | "user" | "assistant"))
-                && message["content"].is_string()
-        });
+    let free_standalone_agent = standalone_text && !is_async && !stream
+        && ["async", "stream"].iter().all(|key| obj.get(*key).is_none_or(|value| value == false));
     let target_res = if free_standalone_agent {
         let selection = match structured_chat_selection(&obj) {
             Ok(Some(selection)) => selection,
@@ -1220,7 +1227,7 @@ async fn handle_agent_run(
     }
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None,
-        (free_standalone_agent && routes.route_store().bound_sqlite_owner().is_some())
+        (free_standalone_agent && bound_sqlite)
             .then_some(TaskJournalMode::FreeAgent),
     ).await {
         Ok(journal) => journal,

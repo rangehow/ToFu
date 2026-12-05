@@ -22,7 +22,7 @@ the search/fetch, paper and Artifact batch suites.
 | Durable response publication | `lib/tools/rich_response.py`, `lib/response_assets.py`, `lib/artifacts/response_files.py`; [render/delivery contract](../RENDER_CONTRACT.md#native-rich-responses-and-published-assets) |
 | Compiled tool contract and result envelope | `lib/tools/contracts.py`, `lib/tools/result_envelope.py` |
 | Typed errors that declare the user must act | `lib/tools/user_action.py`; [policy](../contracts/TOOL_EXECUTION_POLICY.md#errors-that-need-the-user) |
-| Canonical capture, composition and result-surface inspection | `lib/tools/result_value.py`, `lib/tools/result_surfaces.py`, `contracts/tool_result_surfaces_v1.json`; inspect via `debug/inspect_conversation.py --tool-results` |
+| Canonical capture, composition and result-surface inspection | `lib/tools/result_value.py`, `lib/tools/result_surfaces.py`, `contracts/tool_result_surfaces_v1.json`; inspect via `tofu ctl inspect-conversation` |
 | Canonical read/search/select and lifecycle | `contracts/tool_result_query_v1.json`, `lib/tool_results/tool_result_artifacts.py`, Sidecar artifact operations |
 | Registry construction and collision policy | `lib/tools/registry/` |
 | Per-request visibility and environment | `lib/tools/tool_env.py`; child-process profiles: `lib/tools/process_environment.py` (`inherited_child_environment`, every child's starting point; [policy](../contracts/TOOL_EXECUTION_POLICY.md#child-process-environment)), `lib/mcp/stdio_environment.py`; tool-cache retention (prune after installs, commands' own uv cache): `lib/tools/tool_cache_retention.py` ([RESOURCE_CONTROL](../RESOURCE_CONTROL.md#tool-caches-are-pruned-by-their-tools-after-installs)) |

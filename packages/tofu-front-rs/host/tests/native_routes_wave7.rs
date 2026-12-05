@@ -1069,6 +1069,9 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
         "tok-limited".to_owned(),
         make_principal(2, "key_limited", &["conversations"], false),
     );
+    let mut owner_principal = make_principal(1, "key_owner", &["admin"], false);
+    owner_principal.tenant_id = None;
+    tokens.insert("tok-owner".to_owned(), owner_principal);
     tokens.insert(
         "tok-bridge".to_owned(),
         make_principal(1, "bridge-1", &["agents:bridge"], false),
@@ -1101,6 +1104,10 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
 
     let admin_hdr = [
         ("Authorization", "Bearer tok-admin"),
+        ("Content-Type", "application/json"),
+    ];
+    let owner_hdr = [
+        ("Authorization", "Bearer tok-owner"),
         ("Content-Type", "application/json"),
     ];
     let limited_hdr = [
@@ -1186,6 +1193,16 @@ async fn wave7_end_to_end_front_host_zero_upstream_and_scope_isolation() {
     )
     .await;
     assert_eq!(st, 403);
+    // With the owner scope and no active project or `?path=`, the request is invalid.
+    let (st, _, _) = send_raw(
+        front_addr,
+        "GET",
+        "/api/v4/project/integration/status",
+        &owner_hdr,
+        b"",
+    )
+    .await;
+    assert_eq!(st, 400);
 
     // 4. Conversation export format=text + pending-resume dismiss + chat/abort-conv
     let (st, _, body) = send_raw(

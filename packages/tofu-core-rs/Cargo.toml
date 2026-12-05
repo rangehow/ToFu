@@ -33,6 +33,7 @@ tofu-project = { path = "../tofu-project" }
 tofu-process-identity = { path = "../tofu-process-identity" }
 tofu-conversation-sync = { path = "../tofu-conversation-sync" }
 tofu-core-utils = { path = "../tofu-core-utils" }
+tofu-core-lib = { path = "../tofu-core-lib" }
 tofu-orchestration = { path = "../tofu-orchestration" }
 tofu-research = { path = "../tofu-research" }
 tofu-paper = { path = "../tofu-paper" }

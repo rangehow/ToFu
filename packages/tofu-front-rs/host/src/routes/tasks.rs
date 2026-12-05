@@ -4444,7 +4444,11 @@ async fn handle_task_abort(
         return Some(v4_unauthorized(method, path, request_id));
     };
     match owned_task_replay_record(routes, task_id, owner, false, false).await {
-        Ok(Some((record, _))) if matches!(record.get("status").and_then(Value::as_str), Some("running" | "pending")) => {}
+        Ok(Some((record, _)))
+            if matches!(
+                record.get("status").and_then(Value::as_str),
+                Some("running" | "pending")
+            ) => {}
         Ok(_) => return Some(v4_not_found(method, "Task not found", path, request_id)),
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }

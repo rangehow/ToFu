@@ -11,8 +11,11 @@ therefore cannot guarantee bounded reads.
 `GET /api/v4/conversations/<conv_id>/diagnostic`. SQL Sidecar and native TofuDB
 implement the same `header` / `turn` / `chunk` contract. The application validates
 cursors and authenticated ownership; storage independently enforces both.
-`debug/inspect_conversation.py` reconstructs the public projection from bounded
-source bytes, not from a fully hydrated conversation response.
+The native `tofu ctl inspect-conversation` reads the SQLite authority through
+`tofu-sql-authority inspect`, or the running application through its authenticated
+API, and scans bounded log tails for the same ID. The retired Python
+`debug/inspect_conversation.py` was the historical reader of the bounded
+diagnostic protocol below.
 
 Alternatives rejected: raising every response limit still permits unbounded
 allocations; fetching then slicing merely moves that allocation; truncating
@@ -387,8 +390,9 @@ is reported on stderr instead of in the discarded report, and so is partial
 evidence: exit 3 writes the report's coverage, `INCOMPLETE`, resume, `BEST-EFFORT`
 and `LIVE` lines to stderr (a lead whose Turns exceed the 32 MiB default exited 3
 with no word that its newest Turns were unread). `--json` excludes
-`--raw`. `serverctl.py inspect-conversation` forwards only its own fixed flag
-subset; run the script directly for these flags.
+`--raw`. The native `tofu ctl inspect-conversation` exposes the authority/API
+read and `--json`/`--raw`/`--lines`/`--no-logs`; the finer-grained anomaly,
+context and log-match flags shown above belong to the retired Python reader.
 
 ## Executable specifications
 

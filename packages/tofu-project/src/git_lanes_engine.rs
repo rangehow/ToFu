@@ -17,7 +17,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 mod integration;
-pub use integration::{create_integration_writer, integration_checkpoint_diff, integration_porcelain, integration_project_root, integration_status_facts, integration_writer, prepare_integration_checkpoint};
+pub use integration::{
+    create_integration_writer, integration_checkpoint_diff, integration_porcelain,
+    integration_project_root, integration_status_facts, integration_writer,
+    prepare_integration_checkpoint, prune_integration_worktrees, CandidatePreparation,
+    CandidateTransaction, CheckpointPin,
+};
 
 use crate::deep_retire_core::{ln_cleanup_dry_run_entry, ln_cleanup_wip_ref_entry};
 use crate::deep_retire_part3::ln_format_lane_row;

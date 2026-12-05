@@ -252,9 +252,7 @@ impl Dispatch<'_> {
                 return Ok(());
             }
             let (version, mut head) = self.grant_head().await?;
-            let binding = self
-                .record("project.coordination.binding.v1", &self.project)
-                .await?;
+            let (binding_version, binding) = self.coordination_binding(&self.project).await?;
             let mut rows = proposal.rows.clone();
             let mut source_witness = Value::Null;
             let mut verify_linked_rework = false;
@@ -295,11 +293,7 @@ impl Dispatch<'_> {
                     "status":evidence.source_turn["status"],
                 });
             }
-            if self
-                .record("project.coordination.binding.v1", &self.project)
-                .await?
-                != binding
-            {
+            if self.coordination_binding(&self.project).await? != (binding_version, binding) {
                 return Err(Error::Refused(RetryRefusal::BindingChanged));
             }
             let mut changes = Vec::new();
@@ -312,7 +306,7 @@ impl Dispatch<'_> {
             let mut payload = json!({
                 "user_id":self.principal.owner,"project_path":self.project,"expected_revision":version,
                 "head":head,"turn_witnesses":[source_witness],"changes":changes,
-                "coordination_binding_version":binding["revision"],
+                "coordination_binding_version":binding_version,
             });
             if verify_linked_rework {
                 payload["verify_linked_rework"] = Value::Bool(true);

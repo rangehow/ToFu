@@ -10,6 +10,7 @@ use tofu_project::git_lanes_engine::{
 use tofu_project::workspace_meta::da_project_acceptance;
 
 pub(super) mod writer;
+pub(super) mod repository;
 
 fn integration_owner(
     principal: Option<&AuthContext>,
@@ -64,7 +65,11 @@ pub(super) async fn status(
         Ok(state) => state,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
-    match tokio::task::spawn_blocking(move || project_status(&git, &state, owner)).await {
+    let execution = routes.task_execution().cloned();
+    match tokio::task::spawn_blocking(move || {
+        let autorun = execution.is_some_and(|port| port.integration_worker_available(owner));
+        project_status(&git, &state, owner, autorun)
+    }).await {
         Ok(Some(status)) => v4_json_response(method, StatusCode::OK, &status, request_id),
         Ok(None) => v4_problem_with_code(
             method,
@@ -78,7 +83,7 @@ pub(super) async fn status(
     }
 }
 
-fn project_status(git: &Value, state: &Value, owner: i64) -> Option<Value> {
+fn project_status(git: &Value, state: &Value, owner: i64, autorun: bool) -> Option<Value> {
     let root = git["root"].as_str()?;
     let inventory = ic_parse_worktree_inventory(git["worktrees"].as_str()?);
     let inventory_paths: HashSet<_> = inventory
@@ -180,7 +185,7 @@ fn project_status(git: &Value, state: &Value, owner: i64) -> Option<Value> {
         ));
     }
     Some(json!({
-        "ok":true,"enabled":true,"autorun":false,
+        "ok":true,"enabled":true,"autorun":autorun,
         "repo":{"root":root,"head":git["head"],"branch":git["branch"],"dirty":dirty,"canonicalClean":clean,
             "worktreesTotal":inventory.len(),"prunableWorktrees":prunable,"unregisteredWorktreesCount":unregistered.len(),
             "unregisteredWorktrees":unregistered.iter().take(20).collect::<Vec<_>>()},

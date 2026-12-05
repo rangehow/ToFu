@@ -94,6 +94,7 @@ const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
 mod automation;
+mod integration;
 #[path = "serve/orchestration_text_role.rs"]
 mod orchestration_text_role;
 mod research_review;
@@ -1314,6 +1315,16 @@ impl HeartbeatGuard {
         claim: WorkerClaim,
         cancel: CancelToken,
     ) -> Self {
+        Self::start_with_shutdown(client, task_id, claim, cancel, None)
+    }
+
+    fn start_with_shutdown(
+        client: Arc<StorageV2Client>,
+        task_id: String,
+        claim: WorkerClaim,
+        cancel: CancelToken,
+        shutdown: Option<Arc<AtomicBool>>,
+    ) -> Self {
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let done_clone = Arc::clone(&done);
         let thread = thread::spawn(move || {
@@ -1332,6 +1343,10 @@ impl HeartbeatGuard {
                     break;
                 }
                 drop(guard);
+                if shutdown.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst)) {
+                    cancel.cancel("server_shutdown");
+                    break;
+                }
                 let cmd_id = format!("hb:{}:{}:{seq}", task_id, claim.fencing_token);
                 seq += 1;
                 match heartbeat_worker_job(
@@ -2269,6 +2284,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
     if job["taskKind"] == automation::RUN_KIND {
         automation::execute_run(ctx, &job, task_id, &claim);
+        return;
+    }
+    if job["taskKind"] == tofu_contracts::integration_execution::JOB_KIND {
+        integration::execute(ctx, &job, task_id, &claim);
         return;
     }
     if job["taskKind"].as_str().is_some_and(orchestration_text_role::handles_job)
@@ -3508,6 +3527,9 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         kinds.push(tofu_contracts::research_survey_map::REDUCE_GROUP_JOB);
         kinds.push(tofu_contracts::research_survey_map::SYNTHESIS_JOB);
         kinds.push(tofu_contracts::research_survey_map::MULTI_SYNTHESIS_JOB);
+    }
+    if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedProjectIntegration"] == 1 {
+        kinds.push(tofu_contracts::integration_execution::JOB_KIND);
     }
     if can_execute_roles { kinds.push(orchestration_text_role::KIND); }
     if can_execute_chains {

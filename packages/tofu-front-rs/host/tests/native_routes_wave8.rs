@@ -29,6 +29,7 @@ struct Wave8MockStore {
     model_routing_doc: Mutex<Option<Value>>,
     artifacts: Mutex<HashMap<(i64, String), Value>>,
     oauth_tokens: Mutex<HashMap<(i64, String), Value>>,
+    paper_library: Mutex<HashMap<(i64, String), Value>>,
 }
 
 impl Wave8MockStore {
@@ -259,6 +260,16 @@ impl ApiStoragePort for Wave8MockStore {
             "optimizer.proposal.list" | "worker_job.active.list" | "daily_report.list" => {
                 Ok(json!([]))
             }
+            "paper.library.get" => {
+                let id = payload.get("id").and_then(Value::as_str).unwrap_or("");
+                Ok(self
+                    .paper_library
+                    .lock()
+                    .unwrap()
+                    .get(&(owner, id.to_owned()))
+                    .cloned()
+                    .unwrap_or(Value::Null))
+            }
             "tenant_user.list" => Ok(json!({ "users": [] })),
             "conversation.list" => Ok(json!({ "conversations": [] })),
             "billing.wallet.get" => {
@@ -398,6 +409,18 @@ impl ApiStoragePort for Wave8MockStore {
                     .unwrap()
                     .insert((owner, doc_id), doc.clone());
                 Ok(json!({ "inserted": true, "document": doc }))
+            }
+            "paper.library.put" => {
+                let id = payload
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.paper_library
+                    .lock()
+                    .unwrap()
+                    .insert((owner, id), Value::Object(payload.clone()));
+                Ok(json!({ "saved": true }))
             }
             "oauth_token.put" => {
                 let prov = payload

@@ -47,6 +47,9 @@ same Git repository. The selected authority reserves the work ID and checkout
 ownership together. A repeat of the same registration returns its current
 state, including any later checkpoint. Discard parks the existing work item
 in storage and preserves its Git and workspace evidence.
+The explicit Prune action delegates stale worktree metadata cleanup to Git.
+Existing and locked checkouts retain their registrations, and stored workspace
+receipts stay available.
 Managed creation places the writer under the server's data directory and
 records the exact checkout and starting commit before Git materializes it.
 A retry can adopt an already materialized checkout with the same intent.
@@ -60,6 +63,33 @@ pin and ref history keep the Git objects reachable for recovery.
 A local SHA-1 fixture measured one 141-byte reflog entry for the initial pin.
 Repeating the identical pin added zero bytes. Git's configured reflog expiry
 governs retention of the prior pins.
+
+Submit captures the writer's latest content. Submit and Retry enter the exact
+checkpoint and a resident `project-integration` job in one storage transaction.
+An idempotency key names a submission. A fresh Retry can create a new
+generation for a quarantined checkpoint. The worker proves the job's owner,
+checkpoint, workspace generation and live lease on every storage transition.
+Each project has one active candidate update and the Git repository lease
+surrounds preparation, verification and the ref update.
+
+The worker applies the registered base-to-checkpoint changes to the candidate
+with Git's three-way merge. A merge conflict, failed project command or absent
+required project command quarantines the checkpoint. The project command runs
+as a single executable with literal arguments in a private Git checkout. Its
+arguments can reference the exact `{base}`, `{target}` and `{workspace}`.
+The integration gate has a ten-minute liveness deadline. A passing command that changes tracked candidate
+sources also quarantines the checkpoint. Built-in checks include protected
+paths and Git's whitespace and conflict-marker checks. A semantic
+code or configuration delta requires the configured project command.
+
+The worker pins the verified Git object and records the exact candidate intent
+before updating the ref. An interrupted worker can finish the same intent or
+settle the already-applied target from Git ancestry. A changed repository that
+cannot prove either condition keeps its pending evidence. After confirmed
+settlement, the worker removes the temporary ref. The workspace keeps the
+single accepted receipt, with the original checkpoint and verified target.
+The same worker transport and lifecycle serve both database authorities.
+
 Delivered or merged rows without records remain visibly unverified. Acceptance
 is scoped to the recorded candidate; it does not turn working-tree delivery
 into a gated operation. Artifact/research/creative acceptance remains with its

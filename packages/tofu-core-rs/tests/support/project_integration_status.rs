@@ -194,6 +194,37 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             discarded["data"]
         );
         http.request(register, register_path, token, Some(writer_body), 409);
+        let missing = root.join("missing");
+        let locked = root.join("locked");
+        for directory in [&missing, &locked] {
+            git(&[
+                "worktree",
+                "add",
+                "--detach",
+                directory.to_str().unwrap(),
+                &head,
+            ]);
+        }
+        git(&["worktree", "lock", locked.to_str().unwrap()]);
+        for directory in [&missing, &locked] {
+            fs::remove_dir_all(directory).unwrap();
+        }
+        let inventory = git(&["worktree", "list", "--porcelain"]);
+        assert!(inventory.contains(missing.to_str().unwrap()));
+        assert!(inventory.contains(locked.to_str().unwrap()));
+        for _ in 0..2 {
+            http.request(
+                "POST",
+                "/api/v4/project/integration/prune",
+                token,
+                Some(json!({"path":checkout})),
+                200,
+            );
+        }
+        let inventory = git(&["worktree", "list", "--porcelain"]);
+        assert!(!inventory.contains(missing.to_str().unwrap()));
+        assert!(inventory.contains(locked.to_str().unwrap()));
+        assert_eq!(git(&["rev-parse", "HEAD"]), candidate);
         assert_eq!(
             fs::read_to_string(writer.join("writer-note.txt")).unwrap(),
             "untracked writer work"
@@ -244,6 +275,185 @@ fn project_integration_status_reads_owned_rows_and_git_facts() {
             fs::read_to_string(recovered_path.join("preserved.txt")).unwrap(),
             "working bytes before registration"
         );
+        drop(http);
+        drop(client);
+        drop(sidecar);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn project_integration_submits_and_retries_real_verified_candidates() {
+    for sqlite in [false, true] {
+        let root = unique_test_dir("project-integration-queue");
+        let source = root.join("project");
+        let writer = root.join("writer");
+        fs::create_dir(&source).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&source)
+                .args([
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "-b", "main"]);
+        git(&["commit", "--allow-empty", "-m", "Initial"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        git(&[
+            "worktree",
+            "add",
+            "--detach",
+            writer.to_str().unwrap(),
+            &head,
+        ]);
+        git(&["config", "--local", "tofu.integrationTestCommand", "false"]);
+        fs::write(writer.join("candidate.rs"), "pub const VALUE: i32 = 42;\n").unwrap();
+
+        let storage = root.join("storage.json");
+        let db = (!sqlite).then(|| IsolatedTofuDb::open_or_init(root.join("db")));
+        let sidecar = sqlite.then(|| SqlSidecar::start(&root, &storage));
+        let client = if let Some(db) = &db {
+            db.write_storage_config(&storage);
+            db.client()
+        } else {
+            sidecar.as_ref().unwrap().client(&storage)
+        };
+        let token = "tofu_live_integration_queue_fixture";
+        let credential = json!({
+            "owner_user_id":OWNER_ID,"tenant_id":"","credential_id":"integration-queue","name":"integration",
+            "scopes":["chat"],"prefix":"tofu_live_","rate_limit_rpm":0,"rate_limit_tpd":0,
+            "created_at":now_unix_ms() as f64 / 1000.0,
+            "secret_hash":format!("{:x}",sha2::Sha256::digest(token)),
+        });
+        if let Some(sidecar) = &sidecar {
+            sqlite_fixture_command(
+                &sidecar.backend,
+                "credential.create",
+                "integration-queue-credential",
+                credential,
+            );
+        } else {
+            client
+                .command(
+                    "credential.create",
+                    credential.as_object(),
+                    Some("integration-queue-credential"),
+                    None,
+                )
+                .unwrap();
+        }
+        let state = root.join("resident.json");
+        let http = ComposedHttp::start_with_resident(&root, &storage, Some(&state));
+        http.request(
+            "POST",
+            "/api/v4/project/integration/register",
+            token,
+            Some(json!({"path":source,"workId":"writer-1","workspacePath":writer})),
+            200,
+        );
+        let workspace = json!({"path":source,"workId":"writer-1"});
+        let scope = json!({"user_id":OWNER_ID,"project_root":source,"task_id":"writer-1"});
+        let send = |action: &str, key: &str| {
+            http.request_with_auth(
+                "POST",
+                &format!("/api/v4/project/integration/{action}"),
+                &format!("Authorization: Bearer {token}\r\nIdempotency-Key: {key}"),
+                Some(workspace.clone()),
+                &[200],
+            )["data"]
+                .clone()
+        };
+        let queued = send("submit", "fixture-submit");
+        let checkpoint = queued["checkpointSha"].clone();
+        assert_ne!(checkpoint, head);
+        assert_eq!(queued["state"], "ready");
+        assert_eq!(send("submit", "fixture-submit"), queued);
+        assert_eq!(git(&["for-each-ref", "refs/tofu/candidate"]), "");
+        let resident_log = root.join("resident.log");
+        let resident = ResidentChild::spawn_with_state(
+            &storage,
+            &root.join("data"),
+            &root.join("control.json"),
+            "",
+            "integration-queue",
+            resident_log.clone(),
+            Some(&state),
+        );
+        let row_at = |expected| {
+            wait_until(expected, || {
+                let row = client
+                    .query("integration.workspace.get", scope.as_object(), None, None)
+                    .unwrap();
+                (row["state"] == expected).then_some(row)
+            })
+        };
+        let refused = row_at("quarantined");
+        assert!(
+            refused["error"].as_str().unwrap().contains("did not pass"),
+            "{refused}"
+        );
+        assert_eq!(git(&["for-each-ref", "refs/tofu/candidate"]), "");
+        assert_eq!(send("submit", "fixture-submit")["state"], "quarantined");
+        git(&[
+            "config",
+            "--local",
+            "tofu.integrationTestCommand",
+            "grep -qx 'pub const VALUE: i32 = 42;' '{workspace}/candidate.rs'",
+        ]);
+        let retried = send("retry", "fixture-retry");
+        assert_ne!(retried["jobId"], queued["jobId"]);
+        assert_eq!(send("retry", "fixture-retry")["jobId"], retried["jobId"]);
+        let integrated = row_at("merged");
+        let target = git(&["rev-parse", "refs/tofu/candidate"]);
+        assert_eq!(integrated["candidate_sha"], target);
+        assert_eq!(
+            git(&["show", "refs/tofu/candidate:candidate.rs"]),
+            "pub const VALUE: i32 = 42;"
+        );
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["rev-parse", "refs/tofu/stable"]), head);
+        assert!(!source.join("candidate.rs").exists());
+        let receipt = &integrated["origin"]["acceptanceRecord"];
+        assert_eq!(receipt["checkpointRevision"], checkpoint);
+        assert_eq!(receipt["targetRevision"], target);
+        assert_eq!(receipt["outcome"], "passed");
+        assert_eq!(receipt["checks"][1]["outcome"], "passed");
+        let status = http.request(
+            "GET",
+            &format!(
+                "/api/v4/project/integration/status?path={}",
+                source.display()
+            ),
+            token,
+            None,
+            200,
+        );
+        assert_eq!(
+            status["data"]["workspaces"][0]["acceptance"]["status"], "verified",
+            "{status}"
+        );
+        assert_eq!(
+            status["data"]["autorun"],
+            true,
+            "{}",
+            fs::read_to_string(resident_log).unwrap()
+        );
+        assert_eq!(send("retry", "fixture-retry")["state"], "merged");
+        resident.terminate_and_expect_clean_exit();
+        assert_eq!(git(&["for-each-ref", "refs/tofu/integration-intents/"]), "");
         drop(http);
         drop(client);
         drop(sidecar);

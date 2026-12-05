@@ -10,9 +10,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod candidate;
 mod checkpoint;
 mod create;
-pub use checkpoint::prepare_integration_checkpoint;
+pub use candidate::{CandidatePreparation, CandidateTransaction};
+pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
 pub use create::create_integration_writer;
 
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
@@ -40,6 +42,15 @@ fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
 
 pub fn integration_project_root(path: &Path) -> ProjectResult<PathBuf> {
     project_identity(path).map(|(root, _)| root)
+}
+
+/// Let Git retire stale administrative entries without touching any checkout.
+pub fn prune_integration_worktrees(path: &Path) -> ProjectResult<()> {
+    let root = integration_project_root(path)?;
+    lanes_git(
+        &root, &["worktree", "prune", "--expire=now"], &HashMap::new(), &[], "", None, true,
+    )?;
+    Ok(())
 }
 
 pub struct IntegrationWriter {
@@ -101,7 +112,7 @@ pub fn integration_status_facts(path: &Path) -> ProjectResult<Value> {
     let candidate_ref = revision("refs/tofu/candidate")?;
     let stable_ref = revision("refs/tofu/stable")?;
     let candidate = candidate_ref.as_ref().or(head.as_ref());
-    let stable = stable_ref.as_ref().or(candidate);
+    let stable = stable_ref.as_ref().or(head.as_ref());
     let distance = |left: Option<&String>, right: Option<&String>| -> ProjectResult<(u64, u64)> {
         let Some((left, right)) = left.zip(right).filter(|(left, right)| left != right) else {
             return Ok((0, 0));

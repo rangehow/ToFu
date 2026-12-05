@@ -1,9 +1,9 @@
 //! Manager lifecycle port.
 //!
-//! `tofu-manager` remains the external supervisor for the retained Python
-//! application: it owns the restart commit point, storage-lease deferral,
-//! known-good retention/rollback, `serverctl.py` preparation children and the
-//! resident execution host. A single-process Rust-only server must not pretend
+//! `tofu-manager` remains the external supervisor for the application: it owns
+//! the restart commit point, storage-lease deferral, known-good
+//! retention/rollback, `tofu ctl prepare-frontend` preparation children and
+//! the resident execution host. A single-process Rust-only server must not pretend
 //! to own those duties, and it must not spawn a supervisor child to acquire
 //! them implicitly.
 //!

@@ -1596,8 +1596,13 @@ pub fn pending_certification(root: &Path) -> Result<Option<PendingCertification>
     }))
 }
 
-/// Exact port of `engine_precertify.start_background`; never panics or raises.
-pub fn start_background_precertify(root: &Path, python: &str) -> Object {
+/// `engine_precertify.start_background`: never panics or raises.
+///
+/// The Python engine gate was retired with the Python tree, so no background
+/// certification writer exists. Restart preparation compiles, identity-checks
+/// and smoke-probes a changed engine natively; report the pending identity and
+/// the audited uncertified-deploy path instead of spawning a missing module.
+pub fn start_background_precertify(root: &Path, _python: &str) -> Object {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let result = (|| -> Result<Object, String> {
         let lock = try_gate_lock_nonblocking(&root)?;
@@ -1626,46 +1631,18 @@ pub fn start_background_precertify(root: &Path, python: &str) -> Object {
             );
             return Ok(out);
         };
-        let log = root.join(PRECERTIFY_LOG_FILE);
-        if let Some(parent) = log.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let log_out = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log)
-            .map_err(|e| e.to_string())?;
-        let log_err = log_out.try_clone().map_err(|e| e.to_string())?;
-        let mut command = Command::new(python);
-        command
-            .args([
-                "-m",
-                "serverctl_pkg.engine_precertify",
-                "--run",
-                "--project",
-                &root.to_string_lossy(),
-            ])
-            .current_dir(&root)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log_out))
-            .stderr(Stdio::from(log_err));
-        // SAFETY: setsid is async-signal-safe in pre_exec.
-        unsafe {
-            command.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-        let child = command.spawn().map_err(|e| e.to_string())?;
         let short_source: String = pending.source_sha256.chars().take(12).collect();
-        let mut out = Object::new();
-        out.insert("started".into(), json!(true));
-        out.insert(
-            "reason".into(),
-            json!(format!("certifying HEAD's storage engine {short_source}")),
+        let reason = format!(
+            "background storage engine certification is unavailable: the Python engine \
+             gate was retired, and restart preparation now compiles, identity-checks \
+             and smoke-probes a changed engine natively. HEAD's engine source \
+             {short_source} is not certified; deploy it once with \
+             `tofu ctl restart --deploy-uncertified-engine \"<reason>\"`."
         );
-        out.insert("pid".into(), json!(child.id()));
-        out.insert("log".into(), json!(log.to_string_lossy()));
+        precertify_log(&root, &reason);
+        let mut out = Object::new();
+        out.insert("started".into(), json!(false));
+        out.insert("reason".into(), json!(reason));
         out.insert("commit".into(), json!(pending.commit));
         out.insert("sourceSha256".into(), json!(pending.source_sha256));
         out.insert("contractSha256".into(), json!(pending.contract_sha256));
@@ -1838,6 +1815,30 @@ mod tests {
         assert_eq!(res.get("started"), Some(&json!(false)));
         assert!(res.str_of("reason").contains("already in progress"));
         drop(held);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn precertify_never_spawns_the_retired_python_gate() {
+        let root = temp("precert-retired");
+        make_mini_project(&root);
+        let git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-C", root.to_str().unwrap()])
+                .args(["-c", "user.name=tofu-test", "-c", "user.email=tofu@test"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-q", "-m", "fixture"]);
+        let res = start_background_precertify(&root, "/bin/true");
+        assert_eq!(res.get("started"), Some(&json!(false)));
+        let reason = res.str_of("reason");
+        assert!(!reason.contains("serverctl_pkg"), "{reason}");
+        assert!(!reason.contains("engine_precertify"), "{reason}");
         let _ = fs::remove_dir_all(&root);
     }
 

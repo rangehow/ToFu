@@ -460,7 +460,7 @@ pub const TITLES: &[TitleEntry] = &[
             "• 数据库暂时无法完成请求，请稍后重试；这与 API Key 或模型设置无关。\n",
             "• 若错误详情显示存储运行时已 degraded（连续崩溃后熔断，存储被围栏），",
             "重试无用——需要重启服务器进程才能恢复（服务器管理端执行 ",
-            "python3 serverctl.py restart）。\n",
+            "tofu ctl restart）。\n",
             "• 可在 logs/app.log 中检索 tofu.storage.runtime 确认存储运行时状态。"
         ),
         en_hint: concat!(
@@ -469,7 +469,7 @@ pub const TITLES: &[TitleEntry] = &[
             "• If the error detail says the storage runtime is degraded ",
             "(fenced after repeated crashes), retrying will not help — only a ",
             "server process restart restores it (server manager: ",
-            "python3 serverctl.py restart).\n",
+            "tofu ctl restart).\n",
             "• Check the tofu.storage.runtime entries in logs/app.log to ",
             "confirm the storage runtime state."
         ),
@@ -618,7 +618,7 @@ pub const TITLES: &[TitleEntry] = &[
             "• 这不是你手动停止，也不是模型或网络问题——服务端存储权威端拒绝了本轮的事件写入",
             "（database_integrity），为保护数据一致性中止了本轮，已生成的内容已保留。\n",
             "• 点「重试」或「重新生成」通常会成功；若反复出现：先运行 ",
-            "python3 -m lib.logging_pkg.log_diagnostics --conversation-id <会话ID>",
+            "tofu ctl inspect-conversation <会话ID>",
             "（或 GET /api/v4/logs/diagnostics?conversation_id=<会话ID>），",
             "再把故障时段 logs/app.log 中 tofu.storage.engine / lib.turn_lifecycle ",
             "的记录发给维护者定位。"
@@ -628,7 +628,7 @@ pub const TITLES: &[TitleEntry] = &[
             "storage authority rejected this turn's event writes (database_integrity) ",
             "and stopped the turn to protect consistency; generated content is preserved.\n",
             "• Retry / Regenerate usually succeeds; if it recurs, run ",
-            "python3 -m lib.logging_pkg.log_diagnostics --conversation-id <id> ",
+            "tofu ctl inspect-conversation <id> ",
             "(or GET /api/v4/logs/diagnostics?conversation_id=<id>) first, ",
             "then share the logs/app.log entries from tofu.storage.engine / ",
             "lib.turn_lifecycle around the failure time with the maintainers."

@@ -281,6 +281,10 @@ pub trait TaskExecutionPort: Send + Sync {
         DurableJobAvailability::Unsupported
     }
 
+    fn integration_worker_available(&self, _owner: i64) -> bool {
+        false
+    }
+
     fn compact_idle_conversation(
         &self, _owner: i64, _tenant: &str, _conversation: &str, _document: &Value,
         _billing: Option<&CompactionBilling>,

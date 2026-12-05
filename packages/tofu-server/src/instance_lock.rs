@@ -1,6 +1,6 @@
 //! The one instance lock every launcher already agrees on.
 //!
-//! `tofu-manager`, `serverctl`, `stop.sh` and the retained Python entrypoint all
+//! `tofu-manager`, `tofu ctl`, `stop.sh` and the native server entrypoint all
 //! read `<data root>/.server.lock`, whose first line is `<pid>@<host>`. A
 //! `tofu-server` process must publish that document or the manager cannot
 //! attribute the listener to its worker and a second start would not be

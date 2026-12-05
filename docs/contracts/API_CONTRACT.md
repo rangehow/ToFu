@@ -1172,7 +1172,9 @@ visible after the successor settles.
 With `operation: "answer_guidance"` and `guidanceId`, the Turn Attempt route
 answers the currently waiting `ask_human` question in its original Attempt.
 The resident matches the authenticated tenant and owner with the exact
-conversation, Turn, Attempt and question it registered. Storage checks the
+conversation, Turn, Attempt and question it registered. An owner-only SQLite
+session uses the saved binding for a Coordinator or the server-managed
+workspace for an ordinary conversation. Storage checks the
 submitted projection revision and commits the answer before the tool wakes.
 An identical command replays the durable acceptance. A stale revision, a
 changed answer or a mismatched question cannot wake the tool. The scoped

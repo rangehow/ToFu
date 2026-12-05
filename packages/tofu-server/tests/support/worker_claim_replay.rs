@@ -127,4 +127,13 @@ fn verify_lost_claim_reply(sqlite: bool) {
     assert_eq!(returned, first.2);
     let pending = json!({"task_id":pending_task,"user_id":1});
     assert_eq!(direct.query("worker_job.get", pending.as_object(), None, None).unwrap()["status"], "queued");
+    let next = claim_next_worker_job(&direct, "stable-claim-worker", &[KIND], now, WORKER_LEASE_MS, "next-command").unwrap();
+    assert_eq!(next["taskId"], pending_task);
+    let empty = "claim-before-any-other-job";
+    assert!(claim_next_worker_job(&direct, "stable-claim-worker", &[KIND], now, WORKER_LEASE_MS, empty).unwrap().is_null());
+    let later = json!({"task_id":"later-claim","user_id":1,"task_kind":KIND,
+        "idempotency_key":"later-claim","now_ms":now,"payload":{}});
+    assert_eq!(direct.command("worker_job.enqueue", later.as_object(), Some("later-claim"), None).unwrap()["created"], true);
+    let claimed = claim_next_worker_job(&direct, "stable-claim-worker", &[KIND], now, WORKER_LEASE_MS, empty).unwrap();
+    assert_eq!(claimed["taskId"], "later-claim");
 }

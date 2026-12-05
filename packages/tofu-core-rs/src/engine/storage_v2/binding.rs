@@ -619,6 +619,7 @@ pub fn claim_next_worker_job(
         "task_kinds": task_kinds,
         "now_ms": now_ms,
         "lease_ms": lease_ms,
+        "retain_claim": true,
     });
     client
         .command(

@@ -617,6 +617,12 @@ Specs: the `send_many` cases of `tests/tofudb/test_tofudb_v2_client.py`,
 - a read-only refusal or empty lease claim is not receipt-cached;
 - maintenance commands use the low-priority writer lane and bounded batches.
 
+Each resident startup uses a fresh prefix for Worker claim command IDs, even
+when successive processes use the same configured worker ID. A successful
+claim retains its receipt on both SQLite and TofuDB. Network retries carry
+the same command ID and payload and receive the committed job and fencing
+token. Execution validates that fence at its existing authority boundaries.
+
 `turn.event.record` requires a command receipt when its typed `terminal` field
 is `true`. The operation-domain declaration `receipt_when_true='terminal'`
 projects to `receiptWhenTrue` in the JSON catalog and the native metadata;

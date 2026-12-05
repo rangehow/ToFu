@@ -213,8 +213,9 @@ fn source_installer_does_not_update_an_enclosing_git_repository() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
     let original_path = std::env::var_os("PATH").unwrap();
-    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
-        .unwrap();
+    let path =
+        std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&original_path)))
+            .unwrap();
     let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../install.sh");
     let output = Command::new("bash")
         .arg(installer)

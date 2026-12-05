@@ -9,35 +9,45 @@ const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
 #[test]
 fn native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(false, None);
+    exercise_compaction_view(false, None, false);
 }
 
 #[test]
 fn sqlite_native_compaction_working_view_survives_resident_restart() {
-    exercise_compaction_view(true, None);
+    exercise_compaction_view(true, None, false);
 }
 
 #[test]
 fn native_scheduled_compaction_consumes_the_registered_free_route() {
-    exercise_compaction_view(false, Some(0));
+    exercise_compaction_view(false, Some(0), false);
 }
 
 #[test]
 fn sqlite_scheduled_compaction_consumes_the_registered_free_route() {
-    exercise_compaction_view(true, Some(0));
+    exercise_compaction_view(true, Some(0), false);
 }
 
 #[test]
 fn native_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
-    exercise_compaction_view(false, Some(1));
+    exercise_compaction_view(false, Some(1), false);
 }
 
 #[test]
 fn sqlite_scheduled_compaction_keeps_marker_when_summary_requires_payment() {
-    exercise_compaction_view(true, Some(1));
+    exercise_compaction_view(true, Some(1), false);
 }
 
-fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>) {
+#[test]
+fn native_scheduled_compaction_retires_after_cold_restart_without_another_summary() {
+    exercise_compaction_view(false, Some(0), true);
+}
+
+#[test]
+fn sqlite_scheduled_compaction_retires_after_cold_restart_without_another_summary() {
+    exercise_compaction_view(true, Some(0), true);
+}
+
+fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>, drop_retirement: bool) {
     let root = scratch("compaction-working-view");
     let owner = 2;
     let ordinary_reply = "Reply after the compaction opportunity";
@@ -309,6 +319,18 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>) {
             stderr: Arc::new(Mutex::new(String::new())),
         }
     };
+    let interrupted_retirement = drop_retirement.then(|| {
+        let (arrived, arrival) = mpsc::channel();
+        let (release, waiting) = mpsc::channel();
+        *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+            operation: "record.delete",
+            kind: None,
+            disconnect: true,
+            arrived,
+            release: waiting,
+        });
+        (arrival, release)
+    });
     let mut worker = spawn();
     wait_for_resident_ready(&mut worker, &state, &log_path);
     wait_for_resident_attempt(&client, attempt, &mut worker, &log_path);
@@ -350,16 +372,39 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>) {
     assert!(request_contains(&checkpoint, "Condensed owner history"));
     if let Some(id) = scheduled_request.as_deref() {
         assert_eq!(checkpoint["scheduledRequestId"], id);
-        // Terminal publication and request-specific deletion are two observable
-        // commands. Wait for the Worker join, which occurs after retirement.
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !read_marker().is_null() {
-            assert!(
-                Instant::now() < deadline,
-                "scheduled marker retained: {}",
-                read_marker()
-            );
-            thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+        if let Some((arrival, release)) = interrupted_retirement {
+            let command = arrival
+                .recv_timeout(HTTP_RESPONSE_TIMEOUT)
+                .unwrap()
+                .unwrap();
+            assert!(command.starts_with("scheduled-compaction:retire:"));
+            let marker = read_marker();
+            assert_eq!(marker["value"]["requestId"], id);
+            assert_eq!(marker["value"]["claim"]["attemptId"], attempt);
+            release.send(()).unwrap();
+            let query =
+                json!({"user_id":owner,"task_id":format!("conversation-attempt:{attempt}")});
+            loop {
+                let job = client
+                    .query("worker_job.get", query.as_object(), None, None)
+                    .unwrap();
+                if job["status"] == "succeeded" {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "Worker has not finished: {job}");
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(read_marker(), marker, "the deletion never reached storage");
+        } else {
+            while !read_marker().is_null() {
+                assert!(
+                    Instant::now() < deadline,
+                    "scheduled marker retained: {}",
+                    read_marker()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
         }
     }
     let canonical = client
@@ -391,6 +436,9 @@ fn exercise_compaction_view(sqlite: bool, scheduled_price: Option<u64>) {
     worker = spawn();
     wait_for_resident_ready(&mut worker, &state, &log_path);
     wait_for_resident_attempt(&client, next_attempt, &mut worker, &log_path);
+    if drop_retirement {
+        assert!(read_marker().is_null());
+    }
     serving.join().unwrap();
     let observed: Vec<_> = requests.try_iter().collect();
     let model_messages: Vec<_> = observed.iter().map(|call| &call["messages"]).collect();

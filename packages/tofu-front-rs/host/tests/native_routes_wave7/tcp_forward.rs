@@ -378,7 +378,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     })).await.unwrap_err();
     assert_eq!(plan_refusal.code, "unauthorized");
     assert!(plan_refusal.message.contains("not approved for commands on node tcp-consumer"));
-    let refused = workspace_command(&directory.0, &cwd, &home_only, "touch should-not-run").await;
+    let refused = workspace_command(&directory.0, &json!({"cwd":cwd,"services":home_only}), "touch should-not-run").await;
     assert!(
         matches!(refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { detail }
         if detail.contains("not approved for commands on node tcp-consumer"))
@@ -395,6 +395,9 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     }));
     assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.workspace_write.v1"));
     check_workspace_tcp(&directory.0, &plan, "tcp-consumer").await;
+    let named = json!({"execution":{"run_command":{"workspace":"Consumer project",
+        "runtimes":["git"], "services":{"SERVICE_ADDR":"tofu://service/fixture"}}}});
+    check_workspace_tcp(&directory.0, &named, "tcp-consumer").await;
     stop_workspace_tcp(&directory.0, &cwd, &consumer_root).await;
     fixture_change(
         address,
@@ -567,17 +570,20 @@ async fn workspace_placement(
 
 async fn workspace_command(
     data: &std::path::Path,
-    cwd: &str,
-    services: &Value,
+    inputs: &Value,
     command: &str,
 ) -> tofu_resource_fabric::workspace_execution::WorkspaceExecReply {
     use tofu_resource_fabric::{
         command_services::CommandServices, network::relay_socket,
+        workspace::WorkspaceSelector,
         workspace_execution::WorkspaceExecRequest,
     };
-    let services = CommandServices::from_tool(Some(services)).unwrap();
+    let services = CommandServices::from_tool(inputs.get("services")).unwrap();
     let request = WorkspaceExecRequest {
-        uri: cwd.into(),
+        uri: inputs["cwd"].as_str().unwrap_or_default().into(),
+        selection: inputs["workspace"].as_str().map(|workspace| WorkspaceSelector { workspace: workspace.into(), path: None }),
+        runtimes: inputs.get("runtimes")
+            .map(|value| serde_json::from_value(value.clone())).transpose().unwrap().unwrap_or_default(),
         command: command.into(),
         timeout_seconds: Some(15.0),
         services,
@@ -595,7 +601,7 @@ async fn check_workspace_tcp(data: &std::path::Path, plan: &Value, expected_node
     use tofu_resource_fabric::workspace_execution::WorkspaceExecReply;
     let script = r#"bash -ec 'IFS=: read -r host port <<< "$SERVICE_ADDR"; exec 3<>"/dev/tcp/$host/$port"; IFS= read -r -N 5 hello <&3; printf work >&3; IFS= read -r -N 4 echo <&3; printf "%s %s %s\n" "$hello" "$echo" "$SERVICE_ADDR"'"#;
     let inputs = &plan["execution"]["run_command"];
-    let result = workspace_command(data, inputs["cwd"].as_str().unwrap(), &inputs["services"], script).await;
+    let result = workspace_command(data, inputs, script).await;
     let WorkspaceExecReply::Finished { node, output } = result else {
         panic!("Workspace service command failed: {result:?}");
     };
@@ -625,6 +631,8 @@ async fn stop_workspace_tcp(data: &std::path::Path, cwd: &str, workspace_root: &
     let script = r#"bash -ec 'IFS=: read -r host port <<< "$SERVICE_ADDR"; exec 3<>"/dev/tcp/$host/$port"; IFS= read -r -N 5 hello <&3; printf work >&3; IFS= read -r -N 4 echo <&3; printf "%s" "$SERVICE_ADDR" > active-port; sleep 30; touch after-stop'"#;
     let req = WorkspaceExecRequest {
         uri: cwd.into(),
+        selection: None,
+        runtimes: Default::default(),
         command: script.into(),
         timeout_seconds: Some(45.0),
         services,

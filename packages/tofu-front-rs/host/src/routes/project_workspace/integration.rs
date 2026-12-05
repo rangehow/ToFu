@@ -9,6 +9,27 @@ use tofu_project::git_lanes_engine::{
 };
 use tofu_project::workspace_meta::da_project_acceptance;
 
+pub(super) mod writer;
+
+fn integration_owner(
+    principal: Option<&AuthContext>,
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Result<i64, Box<Response<BoxBody>>> {
+    let owner = require_owner_id(principal)
+        .ok_or_else(|| Box::new(v4_unauthorized(method, path, request_id)))?;
+    if principal.is_some_and(|auth| auth.tenant_id.is_some()) {
+        return Err(Box::new(v4_forbidden(
+            method,
+            "Project integration requires the owner scope",
+            path,
+            request_id,
+        )));
+    }
+    Ok(owner)
+}
+
 pub(super) async fn status(
     routes: &NativeRoutes,
     method: &Method,
@@ -17,17 +38,10 @@ pub(super) async fn status(
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
-    let Some(owner) = require_owner_id(principal) else {
-        return v4_unauthorized(method, path, request_id);
+    let owner = match integration_owner(principal, method, path, request_id) {
+        Ok(owner) => owner,
+        Err(response) => return *response,
     };
-    if principal.is_some_and(|auth| auth.tenant_id.is_some()) {
-        return v4_forbidden(
-            method,
-            "Project integration requires the owner scope",
-            path,
-            request_id,
-        );
-    }
     let explicit = query_param(query, "path").unwrap_or_default();
     let Some(project) = active_project_path_opt(&explicit) else {
         return v4_bad_request(method, "No project path is active", path, request_id);

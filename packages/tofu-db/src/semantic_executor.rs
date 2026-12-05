@@ -4129,6 +4129,27 @@ fn compile_record(
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
     let payload = payload_object(&admitted.request.payload)?;
+    if payload.contains_key(tofu_contracts::coordinator_deadline::DELIVERY) {
+        if admitted.operation.name != "record.put" {
+            return Err(SemanticExecutionError::InvalidPayload);
+        }
+        let delivery = tofu_contracts::coordinator_deadline::Delivery::from_payload(&payload)
+            .ok_or(SemanticExecutionError::InvalidPayload)?;
+        if delivery.user_id != admitted.request.owner_id {
+            return Err(SemanticExecutionError::AuthorityScopeMismatch);
+        }
+        return Ok(TransactionIr {
+            tenant_id: admitted.request.tenant_id.ok_or(SemanticExecutionError::AuthorityScopeMismatch)?,
+            owner_user_id: delivery.user_id,
+            operation: admitted.operation.name.to_owned(),
+            operation_kind: admitted.operation.kind,
+            steps: vec![TransactionIrStep::CoordinatorDeadline {
+                delivery, updated_at_ms: now_unix_ms.max(1), slot: 0,
+            }],
+            result: TransactionIrResult::SlotOrLiteral { slot: 0, missing: b"null".to_vec() },
+            command_effects: Some(command_effects(admitted, &payload, now_unix_ms)?),
+        });
+    }
     if payload.contains_key(tofu_contracts::coordinator_board::WRITE) {
         if admitted.operation.name != "record.put" {
             return Err(SemanticExecutionError::InvalidPayload);
@@ -6989,7 +7010,7 @@ fn scheduler_truncated_text(
     }
 }
 
-fn scheduler_create_document(
+pub(crate) fn scheduler_create_document(
     payload: &Map<String, Value>,
     task_id: &str,
     owner_user_id: u64,

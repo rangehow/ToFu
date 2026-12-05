@@ -762,6 +762,9 @@ fn put_research_resume(session: &Session<'_>, payload: &Payload) -> OpResult<Val
 }
 
 pub fn record_put(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.contains_key(tofu_contracts::coordinator_deadline::DELIVERY) {
+        return crate::ops::turns::coordinator_deadline::deliver(session, payload);
+    }
     if payload.contains_key(tofu_contracts::coordinator_board::WRITE) {
         return crate::ops::turns::coordinator_board::commit(session, payload);
     }

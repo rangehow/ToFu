@@ -311,7 +311,7 @@ fn run(
     let next_commitments =
         commitments::merge_commitments(old_board, &board, &head["commitments"], updated as i64)
             .map_err(|error| reject(error.message))?;
-    if next_commitments.iter().any(|next| {
+    if !binding.accepts_board_deadlines && next_commitments.iter().any(|next| {
         next["state"] == "open"
             && !head["commitments"]
                 .as_array()

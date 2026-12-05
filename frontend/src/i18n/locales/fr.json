@@ -7204,6 +7204,7 @@
   "devicesPage.change.adminOnly": "Un administrateur peut confirmer cette modification.",
   "devicesPage.resources.inventory": "Inventaire",
   "devicesPage.resources.search": "Rechercher des ressources",
+  "devicesPage.resources.searchOrPaste": "Nom, nœud ou URL publique",
   "devicesPage.resources.workspace": "Stockage",
   "devicesPage.resources.model": "Modèle",
   "devicesPage.resources.compute": "Calcul",

@@ -896,19 +896,23 @@ async fn read_event_bounds(
     let mut payload = Map::new();
     payload.insert("task_id".to_owned(), Value::String(task_id.to_owned()));
     let raw = routes.query("event.bounds", payload).await?;
+    Ok(event_bounds(&raw))
+}
+
+fn event_bounds(raw: &Value) -> (i64, i64, i64) {
     let obj = raw.as_object();
     let retained_count = obj
         .map(|m| nonneg_i64(m.get("retained_count")))
         .unwrap_or(0);
     if retained_count == 0 {
-        return Ok((0, 0, 0));
+        return (0, 0, 0);
     }
     let base_cursor = obj.map(|m| nonneg_i64(m.get("base_cursor"))).unwrap_or(0);
     let next_cursor = obj
         .map(|m| nonneg_i64(m.get("next_cursor")))
         .unwrap_or(0)
         .max(base_cursor + 1);
-    Ok((retained_count, base_cursor, next_cursor))
+    (retained_count, base_cursor, next_cursor)
 }
 
 #[derive(Clone)]
@@ -1932,6 +1936,19 @@ async fn handle_task_events(
         }
     }
 
+    if tofu_contracts::headless_client_sqlite::is_task_id(task_id)
+        && (routes.route_store().bound_sqlite_owner().is_some()
+            || routes.route_store().bound_tofudb_tenant().is_some())
+    {
+        return match read_headless_event_snapshot(routes, task_id, owner, requested_cursor).await {
+            Ok(Some(snapshot)) => read_task_event_page(
+                routes, method, path, headers, request_id, requested_cursor, snapshot,
+            ).await,
+            Ok(None) => Some(v4_not_found(method, "Task not found", path, request_id)),
+            Err(error) => Some(v4_storage_problem(method, &error, path, request_id, false)),
+        };
+    }
+
     if !durable_only && has_active_worker_for_task(routes, owner, task_id).await {
         return None;
     }
@@ -1996,6 +2013,39 @@ async fn handle_task_events(
 enum TaskEventSnapshot {
     Native(DurableSnapshot),
     Legacy(DurableSnapshot),
+    Headless {
+        snapshot: DurableSnapshot,
+        rows: Vec<(i64, Value)>,
+        record_version: u64,
+    },
+}
+
+async fn read_headless_event_snapshot(
+    routes: &NativeRoutes,
+    task_id: &str,
+    owner: i64,
+    cursor: i64,
+) -> Result<Option<TaskEventSnapshot>, RouteStorageError> {
+    let raw = routes.query(tofu_contracts::headless_client_sqlite::REPLAY_PAGE_OPERATION, json!({
+        "key":task_id,"user_id":owner,"cursor":cursor,"limit":DURABLE_CHAT_REPLAY_FETCH_LIMIT,
+    }).as_object().unwrap().clone()).await?;
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let invalid = || RouteStorageError::new(
+        "database_protocol_error", "Invalid headless task replay page.", false, None, None,
+    );
+    let record = raw["record"].as_object().ok_or_else(invalid)?;
+    let record_version = raw["record"]["version"].as_u64().ok_or_else(invalid)?;
+    let bounds = raw.get("bounds").filter(|bounds| bounds.is_object()).ok_or_else(invalid)?;
+    let snapshot = DurableSnapshot::from_record(task_id, owner, record,
+        nonneg_i64(record.get("updated_at_ms")), event_bounds(bounds)).map_err(|_| invalid())?;
+    let rows = raw["events"].as_array().ok_or_else(invalid)?.iter().map(|row| {
+        let sequence = row["sequence"].as_i64().ok_or_else(invalid)?;
+        let event = row.get("event").filter(|event| event.is_object()).ok_or_else(invalid)?;
+        Ok((sequence, event.clone()))
+    }).collect::<Result<Vec<_>, RouteStorageError>>()?;
+    Ok(Some(TaskEventSnapshot::Headless { snapshot, rows, record_version }))
 }
 
 async fn read_task_event_page(
@@ -2007,15 +2057,20 @@ async fn read_task_event_page(
     requested_cursor: i64,
     snapshot: TaskEventSnapshot,
 ) -> Option<Response<BoxBody>> {
-    let (snapshot, needs_terminal_payload) = match snapshot {
-        TaskEventSnapshot::Native(snapshot) => (snapshot, false),
-        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true),
+    let (snapshot, needs_terminal_payload, snapshot_rows, record_version) = match snapshot {
+        TaskEventSnapshot::Native(snapshot) => (snapshot, false, None, None),
+        TaskEventSnapshot::Legacy(snapshot) => (snapshot, true, None, None),
+        TaskEventSnapshot::Headless { snapshot, rows, record_version } => {
+            (snapshot, true, Some(rows), Some(record_version))
+        }
     };
     let task_id = snapshot.task_id.as_str();
     let base_cursor = snapshot.base_cursor;
     let boundary = snapshot.next_cursor;
     let effective = requested_cursor.min(boundary).max(base_cursor);
-    let rows = if effective < boundary {
+    let rows = if let Some(rows) = snapshot_rows {
+        rows
+    } else if effective < boundary {
         match read_durable_events(
             routes,
             task_id,
@@ -2139,6 +2194,14 @@ async fn read_task_event_page(
                     ));
                 }
             };
+        if record_version.is_some_and(|version| {
+            full_owned.0.get("version").and_then(Value::as_u64) != Some(version)
+        }) {
+            return Some(super::v4_problem_with_code(
+                method, StatusCode::CONFLICT, "task_replay_changed",
+                "The terminal task changed during replay.", path, request_id,
+            ));
+        }
         let Ok(full_snap) =
             DurableSnapshot::from_record(task_id, owner, &full_owned.0, full_owned.1, bounds)
         else {

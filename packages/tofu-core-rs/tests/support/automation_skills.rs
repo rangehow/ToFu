@@ -96,7 +96,8 @@ for await (const line of createInterface({input:process.stdin})) {
     continue;
   }
   if (method !== 'native_skill_archive' || params.source_id !== 'owned-skill-package'
-      || params.credential !== 'synthetic-skill-source-token' || !/^skill-source-[A-Za-z0-9]{6}$/.test(params.stage)) process.exit(25);
+      || params.credential !== 'synthetic-skill-source-token'
+      || !/^engine-[0-9]+-[0-9]+\/[a-f0-9]{12}(?:-[0-9]+)?\/skill-source-[A-Za-z0-9]{6}$/.test(params.stage)) process.exit(25);
   const archive = readFileSync(join(config,'provider.zip'));
   const destination = join(dirname(config),'automation-skill-transfers',params.stage,'archive.zip');
   writeFileSync(destination, archive, {flag:'wx',mode:0o600});
@@ -220,10 +221,20 @@ for await (const line of createInterface({input:process.stdin})) {
         fs::read_to_string(package.content_root.join("reference.txt")).unwrap(),
         "Updated complete reference."
     );
-    assert!(fs::read_dir(data.join("automation-skill-transfers"))
+    let engines: Vec<_> = fs::read_dir(data.join("automation-skill-transfers"))
         .unwrap()
-        .next()
-        .is_none());
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(engines.len(), 1);
+    let remaining: Vec<_> = fs::read_dir(&engines[0])
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        remaining,
+        [".tofu-scratch.json"],
+        "the transfer lease is released after every provider check"
+    );
     resident.terminate_and_expect_clean_exit();
     drop(http);
     client.close();

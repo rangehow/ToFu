@@ -96,6 +96,11 @@ resource bytes trigger activation even when the guide version stays the same.
 An approved activation verifies the frozen bytes of the matching snapshot from
 the same run. Bundled scripts remain data throughout acquisition and activation.
 
+Transfers use the resident scratch lease and process identity. The network host
+requires the lease to belong to the selected owner. Temporary archive, unpacked
+package and CLI files are removed at the end of the transfer. A later worker
+reclaims a dead worker's scratch after checking for live process references.
+
 `make test-skill-runtime` exercises the private Node subprocess and both selected
 storage authorities using local provider fixtures. The native MCP tests cover
 route admission, private staging and exact archive publication.

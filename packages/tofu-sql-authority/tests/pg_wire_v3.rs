@@ -1085,6 +1085,14 @@ fn worker_lease_clock_shared_and_injected_match_postgres_contract() {
 /// pg_tables/pg_indexes, and pg_quiescence so we can test PgBackend, migrate_external_postgres,
 /// and the full `tofu-sql-authority serve --backend postgres` wire RPC binary end-to-end!
 fn start_stateful_mock_pg(fsync: &'static str, initial_schema_version: Option<i64>) -> MockPgServer {
+    start_stateful_mock_pg_with_health(fsync, initial_schema_version, Arc::new(AtomicBool::new(true)))
+}
+
+fn start_stateful_mock_pg_with_health(
+    fsync: &'static str,
+    initial_schema_version: Option<i64>,
+    healthy: Arc<AtomicBool>,
+) -> MockPgServer {
     type ReceiptRow = (String, Vec<u8>, Vec<u8>, i64);
 
     #[derive(Default)]
@@ -1102,6 +1110,12 @@ fn start_stateful_mock_pg(fsync: &'static str, initial_schema_version: Option<i6
     let handler: QueryHandler = Arc::new(move |sql, params, tx| {
         let trimmed = sql.trim();
         let upper = trimmed.to_ascii_uppercase();
+        if upper == "SELECT 1 AS READY" {
+            if !healthy.load(Ordering::SeqCst) {
+                return MockReply::err("57P01", "PostgreSQL is stopping");
+            }
+            return MockReply::single_row(vec![("ready", OID_INT8, 0)], vec![Some(b"1".to_vec())]);
+        }
         if upper == "BEGIN" {
             *tx = b'T';
             return MockReply::ok_tag("BEGIN");
@@ -1476,6 +1490,8 @@ fn binary_serves_postgres_ready_envelope_and_wire_rpc() {
             dsn_file.to_str().unwrap(),
         ])
         .env("TOFU_STORAGE_TOKEN", &token)
+        .env("TOFU_STORAGE_PARENT_PID", std::process::id().to_string())
+        .env_remove("TOFU_STORAGE_CONNECTION_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1496,9 +1512,80 @@ fn binary_serves_postgres_ready_envelope_and_wire_rpc() {
     assert_eq!(health["result"]["backend"], "postgres");
     assert_eq!(health["result"]["authority_implementation"], "rust");
 
-    // Terminate cleanly.
-    let _ = child.kill();
-    let _ = child.wait();
+    drop(child.stdin.take().unwrap());
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn binary_publishes_private_postgres_handoff_without_a_supervisor() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let healthy = Arc::new(AtomicBool::new(true));
+    let mock_pg = start_stateful_mock_pg_with_health("on", Some(schema::contract().version), Arc::clone(&healthy));
+    let dir = tempfile::tempdir().unwrap();
+    let dsn_file = dir.path().join("pg-dsn");
+    std::fs::write(&dsn_file, format!("postgres://u@127.0.0.1:{}/db?sslmode=disable", mock_pg.port)).unwrap();
+    let handoff = dir.path().join("connection.json");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_tofu-sql-authority"))
+        .args(["serve", "--backend", "postgres", "--root"])
+        .arg(dir.path())
+        .env("TOFU_POSTGRES_DSN_FILE", dsn_file)
+        .env("TOFU_DEPLOYMENT_MODE", "distributed")
+        .env("TOFU_DISTRIBUTED_PREVIEW_MODE", "read-only")
+        .env("TOFU_STORAGE_CONNECTION_FILE", &handoff)
+        .env("TOFUDB_OWNER_ID", "7")
+        .env_remove("TOFU_STORAGE_PARENT_PID")
+        .env_remove("TOFU_STORAGE_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn independent SQL authority");
+    let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        let ready: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(ready["type"], "storage.ready", "{ready}");
+        assert_eq!(ready["backend"], "postgres");
+        let metadata = std::fs::symlink_metadata(&handoff).unwrap();
+        assert!(metadata.is_file());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        let document: Value = serde_json::from_slice(&std::fs::read(&handoff).unwrap()).unwrap();
+        assert_eq!(document["format"], "tofu.storage-connection/v1");
+        assert_eq!(document["host"], "127.0.0.1");
+        assert_eq!(document["protocol"], "storage.v1");
+        assert_eq!(document["backend"], "postgres");
+        assert_eq!(document["ownerId"], 7);
+        assert_eq!(document["port"], ready["port"]);
+        let port = document["port"].as_u64().unwrap() as u16;
+        let token = document["token"].as_str().unwrap();
+        assert!(token.len() >= 32);
+        assert!(!line.contains(token));
+        let health = rpc_call(port, token, json!({"request_id": "health", "kind": "health", "operation": "system.health"}));
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["result"]["backend"], "postgres");
+        assert_eq!(health["result"]["ready"], true);
+        assert!(mock_pg.executed.lock().unwrap().iter().any(|sql| sql == "SELECT 1 AS ready"));
+        let write = rpc_call(port, token, json!({
+            "request_id": "blocked", "kind": "command", "operation": "record.put",
+            "command_id": "preview-write", "payload": {"namespace": "test", "key": "k", "value": "off"},
+        }));
+        assert_eq!(write["ok"], false);
+        assert_eq!(write["error"]["code"], "database_unavailable");
+        assert_eq!(write["error"]["message"], "Distributed preview storage is read-only");
+        healthy.store(false, Ordering::SeqCst);
+        let health = rpc_call(port, token, json!({"request_id": "offline", "kind": "health", "operation": "system.health"}));
+        assert_eq!(health["ok"], true);
+        assert_eq!(health["result"]["ready"], false);
+        assert!(handoff.is_file());
+    }));
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let status = child.wait().unwrap();
+    if let Err(error) = checks {
+        std::panic::resume_unwind(error);
+    }
+    assert!(status.success());
+    assert!(!handoff.exists(), "the stopped authority's handoff must be withdrawn");
 }
 
 #[test]

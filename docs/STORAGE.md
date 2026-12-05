@@ -76,6 +76,20 @@ the manager drains it. API detach closes the API client while the authority
 continues serving the executor. TofuDB uses the authenticated `storage.v2`
 handoff. Deployments with an external connection document use its declared
 authority. See [resident storage lifecycle](NATIVE_STORAGE_LIFECYCLE.md).
+
+An independent PostgreSQL Sidecar starts with
+`tofu-sql-authority serve --backend postgres --root /app`. With
+`TOFU_STORAGE_CONNECTION_FILE` set to an absolute path in the shared Pod
+volume, it generates a fresh token and publishes a private mode-0600
+loopback connection document after binding. The Sidecar and its client must
+share the same UID. This launch uses signals for shutdown and supplies neither
+`TOFU_STORAGE_TOKEN` nor `TOFU_STORAGE_PARENT_PID`. The manager-supervised
+launch continues to use its injected token and stdin ownership pipe.
+Distributed startup requires `TOFU_DISTRIBUTED_PREVIEW_MODE=read-only`
+and initializes the schema separately through `pg-migrate`. Authenticated
+`system.health` checks the selected PostgreSQL server through a pooled read
+connection so its outage revokes readiness.
+
 See [native storage](STORAGE_TOFUDB.md) for its launch and certification contract.
 With the native authority selected, `TOFUDB_TRANSPORT` (default `auto`)
 chooses how the application reaches the engine: `auto` resolves at launch

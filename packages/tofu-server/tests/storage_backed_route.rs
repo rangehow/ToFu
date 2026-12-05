@@ -64,6 +64,8 @@ mod orchestration_control;
 mod automation_reads;
 #[path = "support/project_lead_deliverables.rs"]
 mod project_lead_deliverables;
+#[path = "support/coordinator_report_authority.rs"]
+mod coordinator_report_authority;
 #[path = "support/conversation_wire.rs"]
 mod conversation_wire;
 #[path = "support/database_backend.rs"]

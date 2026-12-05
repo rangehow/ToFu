@@ -1,0 +1,232 @@
+//! Record managed folder inputs on their branch without writing checkout files.
+//! The landing journal owns index installation, branch CAS and crash recovery.
+
+use super::*;
+use crate::git_lanes_engine::capture_managed_input;
+
+pub(crate) fn record_working_input(
+    start: &Path,
+    env: &HashMap<String, String>,
+    before_publish: impl FnOnce() -> ProjectResult<()>,
+) -> ProjectResult<String> {
+    let (top, index) = checkout(start, env)?;
+    let root = Path::new(&top);
+    let journal = pending_path(&index);
+    if journal.exists() {
+        let _lock = IndexLock::acquire(&index)?;
+        if journal.exists() {
+            let record: PendingLanding =
+                serde_json::from_slice(&read(&journal)?).map_err(|error| {
+                    landing_err(format!("invalid landing recovery record: {error}"))
+                })?;
+            if !record.input_snapshot {
+                return Err(ProjectError::workspace_busy(
+                    "Another Git publication is pending",
+                ));
+            }
+            before_publish()?;
+            return finish_snapshot(&top, &index, &journal, &record, env);
+        }
+    }
+    let branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, true)?
+        .stdout_str()
+        .trim()
+        .to_owned();
+    if !branch.starts_with("refs/heads/") {
+        return Err(landing_err("Managed folder must have a checked-out branch"));
+    }
+    if !cl_operations_in_progress(root, env)?.is_empty() {
+        return Err(ProjectError::workspace_busy(
+            "Project has a Git operation in progress",
+        ));
+    }
+    let snapshot = capture_managed_input(&top, env)?;
+    let head = string(&snapshot, "head")?;
+    let tree = string(&snapshot, "tree")?;
+    let head_tree = cl_git(
+        root,
+        &["rev-parse", "--verify", &format!("{head}^{{tree}}")],
+        env,
+        &[],
+        None,
+        true,
+    )?;
+    if head_tree.stdout_str().trim() == tree {
+        return Ok(head.into());
+    }
+    let commit = cl_git(
+        root,
+        &[
+            "commit-tree",
+            tree,
+            "-p",
+            head,
+            "-m",
+            "Record managed project input",
+        ],
+        env,
+        &[
+            ("GIT_AUTHOR_NAME", "Tofu Integration"),
+            ("GIT_AUTHOR_EMAIL", "integration@tofu.local"),
+            ("GIT_COMMITTER_NAME", "Tofu Integration"),
+            ("GIT_COMMITTER_EMAIL", "integration@tofu.local"),
+        ],
+        None,
+        true,
+    )?
+    .stdout_str()
+    .trim()
+    .to_owned();
+    let diff = cl_git(
+        root,
+        &[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--no-abbrev",
+            "--no-commit-id",
+            head,
+            &commit,
+        ],
+        env,
+        &[],
+        None,
+        true,
+    )?;
+    let diff = std::str::from_utf8(&diff.stdout)
+        .map_err(|_| landing_err("Project input contains a path that is not UTF-8"))?;
+    let changes = cl_parse_changes(diff);
+
+    let _lock = IndexLock::acquire(&index)?;
+    let current_branch = cl_git(root, &["symbolic-ref", "-q", "HEAD"], env, &[], None, false)?;
+    if journal.exists()
+        || current_branch.stdout_str().trim() != branch
+        || cl_rev(root, &branch, env)? != head
+        || !cl_operations_in_progress(root, env)?.is_empty()
+    {
+        return Err(ProjectError::workspace_busy(
+            "Project input changed before publication",
+        ));
+    }
+    let before = read_index(&index, true)?;
+    let index_bytes = if before.is_empty() {
+        let scratch = TempDirGuard::new("project-input-index-")?;
+        let private = scratch.path().join("index");
+        let private_path = private
+            .to_str()
+            .ok_or_else(|| landing_err("Invalid scratch index path"))?;
+        cl_git(
+            root,
+            &["read-tree", tree],
+            env,
+            &[("GIT_INDEX_FILE", private_path)],
+            None,
+            true,
+        )?;
+        read(&private)?
+    } else {
+        prepare_index(&top, &index, &changes, head.len(), env)?.unwrap_or_else(|| before.clone())
+    };
+    let record = PendingLanding {
+        branch_ref: branch,
+        head: head.into(),
+        commit: commit.clone(),
+        source: commit,
+        index_before: hash(&before),
+        index_after: hash(&index_bytes),
+        prepared_index: encode_b64(&index_bytes),
+        steps: Vec::new(),
+        input_snapshot: true,
+        delivery_ref: None,
+        delivery_mode: DeliveryMode::WorkingTree,
+    };
+    before_publish()?;
+    write_atomic(
+        &journal,
+        &serde_json::to_vec(&record).map_err(|error| landing_err(error.to_string()))?,
+        0o600,
+    )?;
+    finish_snapshot(&top, &index, &journal, &record, env)
+}
+
+fn prepare_index(
+    top: &str,
+    index: &Path,
+    changes: &[Value],
+    oid_length: usize,
+    env: &HashMap<String, String>,
+) -> ProjectResult<Option<Vec<u8>>> {
+    let root = Path::new(top);
+    let list = |extra: &[(&str, &str)]| {
+        let output = cl_git(
+            root,
+            &["ls-files", "-s", "-v", "-z"],
+            env,
+            extra,
+            None,
+            true,
+        )?;
+        String::from_utf8(output.stdout)
+            .map_err(|_| landing_err("Project index contains a path that is not UTF-8"))
+    };
+    let actual = list(&[])?;
+    let mut updates = changes
+        .iter()
+        .map(|change| {
+            let new = &change[2];
+            json!({
+                "path":change[0],"old":change[1],"new":new,
+                "new_mode":new["mode"],"new_oid":new["oid"],
+            })
+        })
+        .collect::<Vec<_>>();
+    let keep: HashSet<String> = cl_check_staged(&actual, &updates).into_iter().collect();
+    updates.retain(|entry| !keep.contains(entry["path"].as_str().unwrap_or_default()));
+    if updates.is_empty() {
+        return Ok(None);
+    }
+    updates.sort_by_key(|entry| entry["new_mode"].is_string());
+    let prepared =
+        prepare_landing_index(index, top, &updates, oid_length, std::process::id(), env)?;
+    let desired = updates
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap_or_default())
+        .collect::<HashSet<_>>();
+    let untouched = |entry: &&str| {
+        entry
+            .split_once('\t')
+            .is_some_and(|(_, path)| !desired.contains(path))
+    };
+    let path = prepared
+        .0
+        .to_str()
+        .ok_or_else(|| landing_err("Invalid staged index path"))?;
+    let resulting = list(&[("GIT_INDEX_FILE", path)])?;
+    if !actual
+        .split_terminator('\0')
+        .filter(untouched)
+        .eq(resulting.split_terminator('\0').filter(untouched))
+    {
+        return Err(ProjectError::workspace_busy(
+            "Project input would replace unrelated staged entries",
+        ));
+    }
+    Ok(Some(read(&prepared.0)?))
+}
+
+fn finish_snapshot(
+    top: &str,
+    index: &Path,
+    journal: &Path,
+    record: &PendingLanding,
+    env: &HashMap<String, String>,
+) -> ProjectResult<String> {
+    let result = finish(top, index, journal, record, env)?;
+    if result["status"] != "landed" || result["commit"] != record.commit {
+        return Err(ProjectError::workspace_busy(
+            "Project input publication needs recovery",
+        ));
+    }
+    Ok(record.commit.clone())
+}

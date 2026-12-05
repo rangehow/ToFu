@@ -7,7 +7,9 @@ use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tofu_project::error::ProjectError;
-use tofu_project::git_lanes_engine::{managed_references, prepare_managed_folder, ManagedFolderOptions};
+use tofu_project::git_lanes_engine::{
+    managed_references, prepare_managed_folder, ManagedFolderOptions,
+};
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
 
@@ -190,4 +192,87 @@ fn cancellation_and_concurrent_git_initialization_preserve_the_project() {
     assert_eq!(fs::read(root.join("notes.txt")).unwrap(), b"keep me\n");
     assert!(!root.join("AGENTS.md").exists());
     assert_eq!(fs::read_dir(root).unwrap().count(), 2);
+}
+
+#[test]
+fn managed_refresh_records_working_input_and_keeps_separate_staged_bytes() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    fs::write(root.join("notes.txt"), b"initial\n").unwrap();
+    let original = checked(prepare(root, &["--apply"]));
+    fs::write(root.join("notes.txt"), b"separate staged text\n").unwrap();
+    git(root, &["add", "--", "notes.txt"]);
+    fs::write(root.join(".env"), b"fixture secret\n").unwrap();
+    git(root, &["add", "-f", "--", ".env"]);
+    fs::write(root.join("notes.txt"), b"current input\n").unwrap();
+    fs::write(root.join("report.txt"), b"new versioned content\n").unwrap();
+    fs::File::create(root.join("bulk.dat"))
+        .unwrap()
+        .set_len(10 * 1024 * 1024)
+        .unwrap();
+    let original_index = fs::read(root.join(".git/index")).unwrap();
+
+    assert_eq!(
+        checked(prepare(root, &[]))["baseline"],
+        original["baseline"]
+    );
+    let options = ManagedFolderOptions {
+        apply: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        prepare_managed_folder(root, &options, || {
+            Err(ProjectError::aborted("Refresh was withdrawn"))
+        }),
+        Err(ProjectError::Aborted(_))
+    ));
+    assert_eq!(
+        original["baseline"],
+        git(root, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), original_index);
+    assert!(!root.join(".git/tofu-landing-pending.json").exists());
+
+    let applied = checked(prepare(root, &["--apply"]));
+    assert_eq!(applied["state"], "refreshed");
+    assert_eq!(
+        original["baseline"],
+        git(root, &["rev-parse", "HEAD^"]).trim()
+    );
+    assert_eq!(git(root, &["show", "HEAD:notes.txt"]), "current input\n");
+    assert_eq!(git(root, &["show", ":notes.txt"]), "separate staged text\n");
+    assert_eq!(git(root, &["show", ":.env"]), "fixture secret\n");
+    assert_eq!(
+        git(root, &["ls-tree", "-r", "--name-only", "HEAD"]),
+        "AGENTS.md\nnotes.txt\nreport.txt\n"
+    );
+    assert_eq!(
+        fs::read(root.join("notes.txt")).unwrap(),
+        b"current input\n"
+    );
+    assert_eq!(
+        fs::metadata(root.join("bulk.dat")).unwrap().len(),
+        10 * 1024 * 1024
+    );
+    let repeated = checked(prepare(root, &["--apply"]));
+    assert_eq!(repeated["state"], "unchanged");
+    assert_eq!(repeated["baseline"], applied["baseline"]);
+
+    fs::write(root.join("report.txt"), b"concurrent draft\n").unwrap();
+    fs::write(root.join(".git/index.lock"), b"another Git writer").unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    assert!(!prepare(root, &["--apply"]).status.success());
+    assert_eq!(
+        applied["baseline"],
+        git(root, &["rev-parse", "HEAD"]).trim()
+    );
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert_eq!(
+        fs::read(root.join(".git/index.lock")).unwrap(),
+        b"another Git writer"
+    );
+    assert_eq!(
+        fs::read(root.join("report.txt")).unwrap(),
+        b"concurrent draft\n"
+    );
 }

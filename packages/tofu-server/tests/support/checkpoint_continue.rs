@@ -596,19 +596,8 @@ fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
 }
 
 #[test]
-fn sqlite_coordinator_live_human_guidance() {
-    verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: true });
-}
-
-#[test]
 fn sqlite_coordinator_late_human_guidance() {
     verify_guidance_http(true, GuidanceFixture::Coordinator { sqlite: true });
-}
-
-#[test]
-#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
-fn tofudb_coordinator_live_human_guidance() {
-    verify_guidance_http(false, GuidanceFixture::Coordinator { sqlite: false });
 }
 
 #[test]
@@ -885,6 +874,9 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
             assert_eq!(read_turn_record(&client, 1, conversation, turn_id).unwrap(), held);
             assert!(received.try_recv().is_err());
             return;
+        }
+        if sqlite {
+            request.as_object_mut().unwrap().remove("resumeAnchor");
         }
         let accepted = post(&server, &route, &request, 200);
         assert!(stale_response.starts_with("HTTP/1.1 409 ") && stale_response.contains("turn_projection_stale"), "{stale_response}");

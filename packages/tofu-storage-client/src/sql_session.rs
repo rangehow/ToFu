@@ -1700,7 +1700,7 @@ impl SessionTransport for SqlSession {
                 Some("continue" | "checkpoint_resume") => ordinary_checkpoint_attempt(self.owner, payload)
                     || coordinator_checkpoint_attempt(self.owner, payload),
                 Some("answer_guidance") => coordinator_checkpoint_attempt(self.owner, payload)
-                    && payload.get("resume_anchor").is_some_and(Value::is_object)
+                    && payload.get("resume_anchor").is_none_or(|anchor| anchor.is_null() || anchor.is_object())
                     && payload.get("config")
                         .and_then(|config| config.get("_humanGuidanceAnswer"))
                         .is_some_and(Value::is_object),

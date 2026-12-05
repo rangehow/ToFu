@@ -2,7 +2,7 @@
 //! (`lib/conversations/coordinator_task_history.py`), and report links
 //! (`lib/conversations/coordinator_report_links.py`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -36,6 +36,14 @@ pub fn unique_key(title: &str, revision: i64, index: usize) -> String {
         Value::from(index as i64),
     ])[..32]
         .to_owned()
+}
+
+/// Per-page limit of the existing record.list authority.
+pub const HISTORY_RECORD_PAGE_SIZE: usize = 1000;
+
+pub fn progress_head_key(owner: u64, project_path: &str) -> String {
+    let path = py_json_dumps(&json!(project_path), false, false, false);
+    format!("{owner}:{}", sha256_hex(path.as_bytes()))
 }
 
 pub fn scope_prefix(scope: &Value) -> String {
@@ -777,6 +785,53 @@ pub fn is_indexed(row: Option<&Value>, committed: &Value) -> bool {
         m
     };
     strip(row) == strip(committed)
+}
+
+/// Reconcile the indexed history with one committed board head.
+pub fn committed_history_records<'a>(
+    head: &'a Map<String, Value>,
+    mut indexed: BTreeMap<String, Value>,
+) -> Vec<(Value, Option<&'a Value>)> {
+    let Some(board) = head.get("board") else {
+        return Vec::new();
+    };
+    let board_revision = board["revision"].as_i64().unwrap_or(0);
+    indexed.retain(|_, record| record["changedRevision"].as_i64().unwrap_or(0) <= board_revision);
+    if let Some(delta) = head.get("historyDelta").and_then(Value::as_array) {
+        for record in delta {
+            if let Some(key) = record["key"].as_str() {
+                if !is_indexed(indexed.get(key), record) {
+                    indexed.insert(key.to_owned(), record.clone());
+                }
+            }
+        }
+    }
+    let planned_keys: Vec<Value>;
+    let keys = if let Some(keys) = head.get("taskKeys").and_then(Value::as_array) {
+        keys
+    } else {
+        planned_keys = plan_transition_in_memory(&Value::Null, &[], board, &Map::new(), false)
+            .into_iter()
+            .map(Value::String)
+            .collect();
+        &planned_keys
+    };
+    let board_tasks = board["tasks"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut on_board: BTreeMap<_, _> = keys.iter().zip(board_tasks)
+        .filter_map(|(key, task)| key.as_str().map(|key| (key.to_owned(), task)))
+        .collect();
+    let updated_at = board["updatedAt"].as_i64().unwrap_or(0);
+    let mut records: Vec<_> = indexed.into_iter()
+        .map(|(key, record)| (record, on_board.remove(&key)))
+        .collect();
+    for (key, task) in on_board {
+        let first_seen = json!({
+            "key":key,"title":task["title"],"status":task["status"],
+            "firstSeenAt":updated_at,"lastSeenAt":updated_at,"changedAt":updated_at,
+        });
+        records.push((first_seen, Some(task)));
+    }
+    records
 }
 
 pub fn due_outcome(entry: &Value, now_ms: i64) -> Option<&'static str> {

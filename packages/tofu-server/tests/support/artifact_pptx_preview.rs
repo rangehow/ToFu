@@ -35,8 +35,12 @@ fn native_pptx_selected_page_on_tofudb() {
 fn preview_deck(root: &Path) -> Vec<u8> {
     let path = root.join("preview.pptx");
     write_pptx_package(&json!({
-        "out_path":path,"deck":{"width":960,"height":540,"pages":[{}, {}]},
-    })).unwrap();
+        "out_path":path,"deck":{"width":960,"height":540,"pages":[{}, {
+            "elements":[{"elementId":"selected","elementType":"text","bounds":[100,80,400,80],
+              "content":{"text":"<a href='https://example.org/selected'>Selected slide</a>"}}]
+        }]},
+    }))
+    .unwrap();
     let original = std::fs::read(path).unwrap();
     let mut package = ZipWriter::new();
     for part in parse_zip_directory(&original).unwrap() {
@@ -45,10 +49,13 @@ fn preview_deck(root: &Path) -> Vec<u8> {
             let xml = std::str::from_utf8(&bytes).unwrap();
             assert_eq!(xml.matches("<p:sldId ").count(), 2);
             assert!(xml.contains("<p:sldSz cx=\"12192000\" cy=\"6858000\"/>"));
-            let reformatted = xml.replace("<p:sldId ", "<p:sldId\n ")
-                .replace("<p:sldSz cx=\"12192000\" cy=\"6858000\"/>",
-                         "<p:sldSz\n cx = '12192000'\n cy = '6858000'/>");
-            package.add_file(&part.name, reformatted.as_bytes()).unwrap();
+            let reformatted = xml.replace("<p:sldId ", "<p:sldId\n ").replace(
+                "<p:sldSz cx=\"12192000\" cy=\"6858000\"/>",
+                "<p:sldSz\n cx = '12192000'\n cy = '6858000'/>",
+            );
+            package
+                .add_file(&part.name, reformatted.as_bytes())
+                .unwrap();
         } else {
             package.add_file(&part.name, &bytes).unwrap();
         }
@@ -65,11 +72,20 @@ fn storage_at(root: &Path, owner: u64, connection: &Value) -> StorageV2Client {
 }
 
 fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
-    let root = scratch(if sqlite { "pptx-preview-sqlite" } else { "pptx-preview-tofudb" });
+    let root = scratch(if sqlite {
+        "pptx-preview-sqlite"
+    } else {
+        "pptx-preview-tofudb"
+    });
     let sidecar = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| {
-        let database = Arc::new(Mutex::new(AuthorityDatabase::initialize(&root.join("authority")).unwrap()));
-        (authority_with_owner(Some(database.clone()), 1), authority_with_owner(Some(database), 2))
+        let database = Arc::new(Mutex::new(
+            AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+        ));
+        (
+            authority_with_owner(Some(database.clone()), 1),
+            authority_with_owner(Some(database), 2),
+        )
     });
     let connection = |port, owner| {
         if sqlite {
@@ -91,7 +107,9 @@ fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
         if let Some(sidecar) = &sidecar {
             sidecar.seed(operation, payload, command)
         } else {
-            foreign_client.command(operation, payload.as_object(), Some(command), None).unwrap()
+            foreign_client
+                .command(operation, payload.as_object(), Some(command), None)
+                .unwrap()
         }
     });
     client.command("turn.append_settled", json!({
@@ -127,13 +145,37 @@ fn verify_presentation_geometry(sqlite: bool, selected_page: bool) {
         let data = &page["data"];
         assert_eq!(data["index"], 1);
         assert_eq!(data["pageCount"], 2);
-        let png = STANDARD.decode(data["image"].as_str().unwrap().strip_prefix("data:image/png;base64,").unwrap()).unwrap();
+        assert_eq!(data["links"].as_array().unwrap().len(), 1);
+        assert_eq!(data["links"][0]["href"], "https://example.org/selected");
+        assert!(data["links"][0]["x"].as_f64().unwrap() > 0.09);
+        assert!(data["links"][0]["w"].as_f64().unwrap() > 0.03);
+        let png = STANDARD
+            .decode(
+                data["image"]
+                    .as_str()
+                    .unwrap()
+                    .strip_prefix("data:image/png;base64,")
+                    .unwrap(),
+            )
+            .unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1440);
         assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 810);
+        json_response(&get(server.address, &format!("{uri}/2")), 404);
     }
-    let other = start_server_at_connection(scratch("pptx-preview-foreign-owner"), foreign, |_, cmd| {
-        cmd.env("TOFUDB_OWNER_ID", "2").env("TOFU_AUTH_MODE", "multi-user");
-    });
-    json_response(&request_with_token(other.address, "GET", uri, Some(OTHER_KEY)), 404);
+    let other =
+        start_server_at_connection(scratch("pptx-preview-foreign-owner"), foreign, |_, cmd| {
+            cmd.env("TOFUDB_OWNER_ID", "2")
+                .env("TOFU_AUTH_MODE", "multi-user");
+        });
+    json_response(
+        &request_with_token(other.address, "GET", uri, Some(OTHER_KEY)),
+        404,
+    );
+    if selected_page {
+        json_response(
+            &request_with_token(other.address, "GET", &format!("{uri}/1"), Some(OTHER_KEY)),
+            404,
+        );
+    }
 }

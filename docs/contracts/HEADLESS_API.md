@@ -932,8 +932,9 @@ cannot be established, the task reports `billing_pending_usage` and the
 wallet retains that round’s hold. Reusing the same `Idempotency-Key` with the
 same request returns the existing task and sets `Idempotency-Replay: true`.
 A changed request with the same key returns 409. Terminal results and ordered events
-remain available after restart. Pending client interactions require their
-live execution process on both authorities.
+remain available after restart. Each replay page for a scoped standalone Headless
+task reads the task status, event bounds and events in one storage snapshot.
+Pending client interactions require their live execution process on both authorities.
 
 | `trajectory` value | `trajectory` field shape                     |
 |--------------------|----------------------------------------------|

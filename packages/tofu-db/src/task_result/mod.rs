@@ -1402,6 +1402,39 @@ pub(crate) fn replay_get(
     encode(&result, "task result replay response cannot be encoded").map(Some)
 }
 
+pub(crate) fn headless_replay_page(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    request: &tofu_contracts::headless_client_sqlite::ReplayPage,
+) -> io::Result<Option<Vec<u8>>> {
+    use tofu_contracts::headless_client_sqlite::owns_standalone_task;
+
+    let Some(record) = replay_get(database, transaction, &request.key, request.user_id, false, false)? else {
+        return Ok(None);
+    };
+    let mut record: Value = serde_json::from_slice(&record).map_err(|_| invalid_data("task replay record is malformed"))?;
+    if !owns_standalone_task(&record, &request.key, request.user_id) {
+        return Ok(None);
+    }
+    if matches!(record["status"].as_str(), Some("done" | "error" | "aborted")) {
+        let terminal = replay_get(database, transaction, &request.key, request.user_id, true, false)?
+            .ok_or_else(|| invalid_data("task replay terminal record is missing"))?;
+        record = serde_json::from_slice(&terminal).map_err(|_| invalid_data("task replay terminal record is malformed"))?;
+    }
+    let bounds = crate::indexed_stream::bounds(database, transaction, &request.key, false, None)?;
+    let bounds: Value = serde_json::from_slice(&bounds).map_err(|_| invalid_data("task replay bounds are malformed"))?;
+    let events = if let Some(after) = request.after_sequence(&bounds) {
+        let page = crate::indexed_stream::list(database, transaction, &crate::indexed_stream::ListRequest {
+            task_id: request.key.clone(), after_sequence: u64::try_from(after).ok(), limit: request.limit,
+            types: Vec::new(), type_prefixes: Vec::new(), payload_types: None, inspector_projection: false,
+        })?;
+        serde_json::from_slice(&page).map_err(|_| invalid_data("task replay event page is malformed"))?
+    } else {
+        Value::Array(Vec::new())
+    };
+    encode(&json!({"record":record,"bounds":bounds,"events":events}), "task replay page cannot be encoded").map(Some)
+}
+
 pub(crate) fn abort(
     database: &AuthorityDatabase,
     transaction: &mut AuthorityTransaction,

@@ -32,6 +32,7 @@ mod resource_tools;
 pub(super) mod research_discovery;
 pub(super) mod response_documents;
 pub(super) mod device_wait;
+pub(super) mod timer_create;
 pub mod web;
 
 use std::collections::HashMap;
@@ -81,6 +82,7 @@ pub struct ProductionToolPort {
     pub human_gates: Option<Arc<PendingHumanGateRegistry>>,
     guidance_turn_id: Option<String>,
     device_wait: Option<device_wait::Binding>,
+    timer_creation: Option<timer_create::Binding>,
     pub(super) client_tools: HashMap<String, ClientTool>,
     command_stdin: bool,
     pub file_mutex: Arc<FileEditMutex>,
@@ -117,6 +119,7 @@ impl ProductionToolPort {
             human_gates: None,
             guidance_turn_id: None,
             device_wait: None,
+            timer_creation: None,
             client_tools: HashMap::new(),
             command_stdin: false,
             file_mutex: Arc::clone(FileEditMutex::global()),
@@ -229,6 +232,15 @@ impl ProductionToolPort {
             device_wait::specification()["function"]["parameters"].clone(),
         );
         self.device_wait = Some(binding);
+        self
+    }
+
+    pub(super) fn with_timer_creation(mut self, binding: timer_create::Binding) -> Self {
+        use tofu_contracts::timer_management::{create_specification, CREATE_NAME};
+        self.tool_schemas.insert(
+            CREATE_NAME.into(), create_specification()["function"]["parameters"].clone(),
+        );
+        self.timer_creation = Some(binding);
         self
     }
 
@@ -653,6 +665,14 @@ impl ToolPort for ProductionToolPort {
                         };
                     }
                     self.run_storage_tool(call, |ctx| storage_tools::tool_timer_manage(ctx, &args, cancel))
+                }
+                tofu_contracts::timer_management::CREATE_NAME => {
+                    let Some(binding) = &self.timer_creation else {
+                        return ToolRun::RefusedBeforeEntry {
+                            reason: "Timer creation is unavailable for this Turn.".into(),
+                        };
+                    };
+                    self.run_storage_tool(call, |ctx| timer_create::execute(ctx, binding, &args, cancel))
                 }
                 "spawn_agents" | "spawn_subagent" => self.run_storage_tool(call, |ctx| {
                     storage_tools::tool_spawn_agents(ctx, &args, cancel)

@@ -667,6 +667,8 @@ impl SessionTransport for SqlSession {
                 Some("query")
             }
             "timer.cancel" => Some("command"),
+            "timer.create" if self.worker_owner_scope
+                && payload.get("literal_creation").is_some_and(Value::is_object) => Some("command"),
             "timer.poll.commit" if self.worker_owner_scope
                 && payload.get("evaluation").is_some_and(Value::is_object) => Some("command"),
             "timer.update" if self.worker_owner_scope

@@ -15,6 +15,7 @@ use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::Value;
 
+mod direction_draft_source;
 mod manuscript_resume;
 mod published_resume;
 mod protocol_draft;

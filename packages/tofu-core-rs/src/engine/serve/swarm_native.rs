@@ -95,8 +95,7 @@ pub(super) fn prepare(
         .client
         .query("model_routing.get", query.as_object(), None, None)
         .ok()?;
-    let terms = price.verified_terms_for_protocol(&catalog, ctx.owner_user_id, Some("openai"))?;
-    if terms.rates.iter().any(|rate| *rate != 0.0) {
+    if !price.verifies_zero_price(&catalog, ctx.owner_user_id, "openai") {
         return None;
     }
     Some(LaunchPort {

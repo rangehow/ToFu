@@ -176,10 +176,7 @@ fn verify_free_price(
     }
     let catalog =
         crate::model_routing::get(database, tx, &price.tenant_label)?.ok_or_else(refuse_price)?;
-    let terms = price
-        .verified_terms(&serde_json::from_slice(&catalog)?, tx.owner_user_id())
-        .ok_or_else(refuse_price)?;
-    if terms.rates.iter().any(|rate| *rate != 0.0) {
+    if !price.verifies_zero_price(&serde_json::from_slice(&catalog)?, tx.owner_user_id(), "openai") {
         return Err(refuse_price());
     }
 

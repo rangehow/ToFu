@@ -28,8 +28,10 @@ fn native_swarm_dispatch_runs_and_settles_one_fenced_local_worker() {
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
     let mut catalog = super::paper_podcast_reads::routing(address, false, 1);
-    catalog["document"]["offerings"][0]["actual_pricing"] =
-        json!({"input":0,"output":0,"currency":"USD"});
+    catalog["document"]["offerings"][0]["actual_pricing"] = json!({
+        "input":0,"output":0,"cache_read":0,"cache_write":0,
+        "currency":"USD","unit":"per_million_tokens"
+    });
     client
         .command(
             "model_routing.commit",

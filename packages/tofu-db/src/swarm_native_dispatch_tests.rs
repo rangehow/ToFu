@@ -12,7 +12,8 @@ fn catalog(pricing: u64) -> Value {
             "probe_status":"passed","max_output_tokens":4096}],
         "offerings":[{"offering_id":"local","provider_access_id":"local","enabled":true,
             "identity_state":"confirmed","model":{"model_id":"local-model"},"context_window":4096,
-            "actual_pricing":{"input":pricing,"output":0,"currency":"USD"}}]
+            "actual_pricing":{"input":pricing,"output":0,"cache_read":0,"cache_write":0,
+                "currency":"USD","unit":"per_million_tokens"}}]
     })
 }
 
@@ -139,7 +140,7 @@ fn native_swarm_launch_atomically_binds_paid_refusal_current_attempt_roster_and_
             Ok(receipt) => receipt,
             Err(error) => {
                 drop(call);
-                let mut uncommitted = database.begin(7, 11).unwrap();
+                let mut uncommitted = database.begin_with_identity_claim_scopes(7, 11).unwrap();
                 let cause = crate::swarm::execute(
                     &database,
                     &mut uncommitted,

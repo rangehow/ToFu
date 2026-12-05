@@ -5,13 +5,21 @@ use super::{
     read_node_row, read_observation, registered, NativeRoutes, NodeId, NodeManifest,
     RouteStorageError,
 };
-use crate::routes::devices::dispatch::CommandBinding;
+use crate::auth::AuthContext;
+use crate::routes::{
+    devices::{dispatch::CommandBinding, BRIDGE_SCOPE},
+    json_bytes_response, require_owner_id, tenant_id_str, v4_bad_request, v4_forbidden,
+    v4_not_found, v4_storage_problem, v4_unauthorized,
+};
+use crate::BoxBody;
+use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use tofu_resource_fabric::changes;
 use tofu_resource_fabric::network::{
     public_page::{
-        place_public_page, public_web_shares, PublicPage, PublicPageReply, PublicWebScope,
+        place_public_page_for, public_web_shares, PeerPageRequest, PublicPage, PublicPageReply,
+        PublicWebScope, PEER_PAGE_PATH,
     },
     NetworkServiceExport,
 };
@@ -25,6 +33,17 @@ impl NativeRoutes {
         tenant: &str,
         page: &PublicPage,
     ) -> Result<Option<PublicPageReply>, RouteStorageError> {
+        self.read_shared_public_page_from(owner, tenant, None, page)
+            .await
+    }
+
+    async fn read_shared_public_page_from(
+        &self,
+        owner: i64,
+        tenant: &str,
+        source: Option<(&NodeId, &str)>,
+        page: &PublicPage,
+    ) -> Result<Option<PublicPageReply>, RouteStorageError> {
         if owner <= 0 {
             return Ok(None);
         }
@@ -34,7 +53,12 @@ impl NativeRoutes {
         let scopes: Vec<_> = public_web_shares(page).collect();
         let exports: Vec<_> = exports
             .into_iter()
-            .filter(|export| scopes.iter().any(|scope| scope.matches_export(export)))
+            .filter(|export| {
+                scopes.iter().any(|scope| scope.matches_export(export))
+                    && source.is_none_or(|(id, _)| {
+                        export.allows_consumer(id) && export.provider_node_id != *id
+                    })
+            })
             .collect();
         if exports.is_empty() {
             return Ok(None);
@@ -47,6 +71,14 @@ impl NativeRoutes {
         let mut bindings = BTreeMap::new();
         let mut native_nodes = Vec::new();
         let mut manifests = Vec::new();
+        if let Some((id, credential)) = source {
+            if let Some((observation, _)) = read_observation(self, owner, id.as_str()).await? {
+                if observation.credential_id == credential {
+                    manifests.push(observation.manifest);
+                }
+            }
+            native_nodes.push(project_live_node(id, BTreeSet::new()));
+        }
         for node_id in providers {
             let id = node_id.as_str();
             let Some((node, _)) = read_node_row(self, owner, id).await? else {
@@ -58,17 +90,10 @@ impl NativeRoutes {
                 continue;
             };
             manifests.push(manifest);
-            native_nodes.push(inventory::NativeNodeProjection {
-                node_id: node_id.clone(),
-                name: id.into(),
-                online: true,
-                labels: BTreeSet::new(),
-                roots: Vec::new(),
-                model_services: Vec::new(),
-                compute: Vec::new(),
-                tiers: BTreeSet::from(["egress".into()]),
-                read_write: false,
-            });
+            native_nodes.push(project_live_node(
+                &node_id,
+                BTreeSet::from(["egress".into()]),
+            ));
             bindings.insert(node_id.clone(), binding);
         }
         if bindings.is_empty() {
@@ -78,8 +103,10 @@ impl NativeRoutes {
         let network_config = Map::from_iter([("network_exports".into(), json!(exports))]);
         let inventory = registered::project(&network_config, native_nodes, manifests, now)
             .map_err(super::integrity_err)?;
-        let Ok((decision, scope)) = place_public_page(
+        let consumer = source.map_or(&inventory.home.node_id, |(id, _)| id);
+        let Ok((decision, scope)) = place_public_page_for(
             &inventory,
+            consumer,
             page,
             |provider, scope| {
                 bindings.get(provider).is_some_and(|binding| {
@@ -98,6 +125,93 @@ impl NativeRoutes {
             .desktop_commands
             .read_public_page(binding, page, scope)
             .await)
+    }
+}
+
+fn project_live_node(id: &NodeId, tiers: BTreeSet<String>) -> inventory::NativeNodeProjection {
+    inventory::NativeNodeProjection {
+        node_id: id.clone(),
+        name: id.to_string(),
+        online: true,
+        labels: BTreeSet::new(),
+        roots: Vec::new(),
+        model_services: Vec::new(),
+        compute: Vec::new(),
+        tiers,
+        read_write: false,
+    }
+}
+
+/// Borrow an authorized public page route as a current paired node. Pairing
+/// metadata and consumer policy are loaded separately from the provider's poll.
+pub(in crate::routes::devices) async fn peer_public_page(
+    routes: &NativeRoutes,
+    method: &Method,
+    body: &[u8],
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let path = PEER_PAGE_PATH;
+    let Some((principal, owner)) =
+        principal.and_then(|value| require_owner_id(Some(value)).map(|owner| (value, owner)))
+    else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    let tenant = tenant_id_str(Some(principal));
+    let forbidden = || {
+        v4_forbidden(
+            method,
+            "An active pairing with this Home is required.",
+            path,
+            request_id,
+        )
+    };
+    if !principal.scopes.contains(BRIDGE_SCOPE) || !tenant.is_empty() || !cfg!(target_os = "linux")
+    {
+        return forbidden();
+    }
+    let bad_page = || {
+        v4_bad_request(method, "Provide the requesting node and a public HTTP(S) URL without credentials, query or fragment.", path, request_id)
+    };
+    let Ok(request) = serde_json::from_slice::<PeerPageRequest>(body) else {
+        return bad_page();
+    };
+    if request.node_id.as_str() == "home" {
+        return forbidden();
+    }
+    let Some(page) = PublicPage::parse(&request.url) else {
+        return bad_page();
+    };
+    let storage = |error| v4_storage_problem(method, error, path, request_id, false);
+    match read_node_row(routes, owner, request.node_id.as_str()).await {
+        Ok(Some((record, _)))
+            if record["state"] == "active"
+                && record["nodeId"].as_str() == Some(request.node_id.as_str())
+                && record["credentialId"].as_str() == Some(principal.key_id.as_str())
+                && record["tenantId"].as_str().unwrap_or_default() == tenant => {}
+        Ok(_) => return forbidden(),
+        Err(error) => return storage(&error),
+    }
+    match routes
+        .read_shared_public_page_from(
+            owner,
+            &tenant,
+            Some((&request.node_id, &principal.key_id)),
+            &page,
+        )
+        .await
+    {
+        Ok(Some(reply)) => {
+            let body = serde_json::to_vec(&reply).expect("public page reply serializes");
+            json_bytes_response(method, StatusCode::OK, body, Some("no-store"), &[])
+        }
+        Ok(None) => v4_not_found(
+            method,
+            "No authorized paired node can read this public page.",
+            path,
+            request_id,
+        ),
+        Err(error) => storage(&error),
     }
 }
 
@@ -145,6 +259,7 @@ pub(super) async fn approve_web_share(
     config: Map<String, Value>,
     endpoint: &str,
     scope: PublicWebScope,
+    paired_nodes: bool,
 ) -> Result<Result<Map<String, Value>, String>, RouteStorageError> {
     if !cfg!(target_os = "linux") || !tenant.is_empty() {
         return Ok(Err(
@@ -191,5 +306,11 @@ pub(super) async fn approve_web_share(
         ));
     }
     let home = NodeId::parse("home").expect("stable Home identity");
-    Ok(changes::share_public_web(config, &share, &home, providers))
+    Ok(changes::share_public_web(
+        config,
+        &share,
+        &home,
+        providers,
+        paired_nodes,
+    ))
 }

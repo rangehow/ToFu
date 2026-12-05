@@ -633,6 +633,7 @@ impl NativeExecution {
                 Ok(json!({"message": "Swarm abort requested"}))
             }
             Some(agent) => {
+                params["agent_id"] = json!(agent);
                 let result = self.remote_control(
                     "swarm_agent_stop", owner, swarm, params, "stopped",
                 )?.ok_or_else(|| TaskExecutionFailure::new(

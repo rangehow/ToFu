@@ -1,13 +1,11 @@
 # Rust storage.v2 client
 
-The one application-side storage client for the Rust phases: the counterpart
-of `lib/storage/v2_client.py` and `tofu_db/wire.py`. Plan, coverage and
-decisions: `docs/RUST_REWRITE_EVIDENCE.md`, "Phase 3a: Rust storage.v2 client".
+This crate owns application-side storage transport and request policy.
+Current backend selection and connection policy live in `docs/STORAGE.md`.
 
-- Behaviour lands here, with the Python boundary as the oracle: extend
-  `tests/storage/test_storage_v2_rust_client_differential.py` and
-  `tests/storage/test_storage_v2_client_native_parity.py` for every new
-  branch. The Python facade must not grow a second transport or replay loop.
+- The contract tests compare the client with the native wire metadata.
+  `tests/client.rs` checks framing and request policy, and
+  `tests/sql_sidecar_transport.rs` exercises the actual SQLite authority.
 - `src/python.rs` is the PyO3 boundary (`--features python`, abi3):
   `StorageV2Client`, `Cancellation`, the observer/recovery callbacks and the
   Python session connector for the supervisor-owned embedded engine.

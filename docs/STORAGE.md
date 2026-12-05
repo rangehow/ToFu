@@ -3190,6 +3190,12 @@ receipt growth follows retained command results and existing lifecycle ownership
 
 ### Rust client connections to an existing SQL Sidecar
 
+The Rust client verifies its derived wire names, response bounds, operation
+kinds and receipt requirements against the native authority's generated Rust
+metadata. The declared daemon transport operation enum owns the client's
+checkpoint allowlist. Request policy tests cover owner omission and bounded
+maintenance progress without separately generated client fixtures.
+
 An owner-bound connection document may select `backend: sqlite` or
 `backend: postgres` with `protocol: storage.v1`. The Rust client verifies
 the authenticated Sidecar's backend and shares the existing request deadlines,

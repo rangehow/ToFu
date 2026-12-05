@@ -32,6 +32,22 @@ fn cellar_url(raw: &str) -> Option<Url> {
 
 pub(crate) const EUR_LEX_HOST: &str = "eur-lex.europa.eu";
 
+fn cellar_xhtml(body: &[u8], work_path: &str) -> Option<String> {
+    let doc: Value = serde_json::from_slice(body).ok()?;
+    let work_prefix = format!("{work_path}.");
+    let items: BTreeSet<_> = doc
+        .pointer("/results/bindings")?
+        .as_array()?
+        .iter()
+        .filter(|binding| binding.pointer("/type/value").and_then(Value::as_str) == Some("xhtml"))
+        .filter_map(|binding| binding.pointer("/item/value").and_then(Value::as_str))
+        .filter_map(cellar_url)
+        .filter(|url| url.path().starts_with(&work_prefix) && url.path().ends_with("/DOC_1"))
+        .map(|url| url.to_string())
+        .collect();
+    (!items.is_empty()).then(|| items.into_iter().collect::<Vec<_>>().join(", "))
+}
+
 pub(crate) fn positive_site_hosts(scopes: &[SiteScope]) -> BTreeSet<String> {
     scopes
         .iter()
@@ -362,35 +378,39 @@ impl JournalIssue {
         Some(Self { year, number })
     }
 
-    pub fn cellar_query(&self) -> String {
+    pub fn cellar_identity_query(&self) -> String {
         format!(
             r#"PREFIX owl: <http://www.w3.org/2002/07/owl#>
-PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
-SELECT DISTINCT ?eli ?title ?item WHERE {{
+SELECT DISTINCT ?work ?eli WHERE {{
   ?work owl:sameAs <http://publications.europa.eu/resource/oj/L_{}{:05}> ;
         owl:sameAs ?eli .
-  FILTER(STRSTARTS(STR(?eli), "http://publications.europa.eu/resource/eli/"))
-  OPTIONAL {{
-    ?expression cdm:expression_belongs_to_work ?work ;
-                cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
-    OPTIONAL {{ ?expression cdm:expression_title ?title . }}
-    OPTIONAL {{
-      ?manifestation cdm:manifestation_manifests_expression ?expression ;
-                     cdm:manifestation_type "xhtml" .
-      ?item cdm:item_belongs_to_manifestation ?manifestation .
-    }}
-  }}
 }}"#,
             self.year, self.number
         )
     }
 
-    pub fn cellar_row(&self, body: &[u8]) -> Option<EngineRow> {
-        let doc: Value = serde_json::from_slice(body).ok()?;
+    pub fn cellar_editions_query(&self) -> String {
+        format!(
+            r#"PREFIX owl: <http://www.w3.org/2002/07/owl#>
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+SELECT DISTINCT ?type ?item WHERE {{
+  ?work owl:sameAs <http://publications.europa.eu/resource/oj/L_{}{:05}> .
+  ?expression cdm:expression_belongs_to_work ?work ;
+              cdm:expression_uses_language <http://publications.europa.eu/resource/authority/language/ENG> .
+  ?manifestation cdm:manifestation_manifests_expression ?expression ;
+                 cdm:manifestation_type ?type .
+  ?item cdm:item_belongs_to_manifestation ?manifestation .
+}}"#,
+            self.year, self.number
+        )
+    }
+
+    pub fn cellar_row(&self, identities: &[u8], editions: &[u8]) -> Option<EngineRow> {
+        let doc: Value = serde_json::from_slice(identities).ok()?;
         let bindings = doc.pointer("/results/bindings")?.as_array()?;
         let year = self.year.to_string();
         let number = self.number.to_string();
-        let mut rows = std::collections::BTreeMap::new();
+        let mut rows = BTreeSet::new();
         for binding in bindings {
             let Some(eli) = binding
                 .pointer("/eli/value")
@@ -412,36 +432,24 @@ SELECT DISTINCT ?eli ?title ?item WHERE {{
             {
                 continue;
             }
-            let title = binding
-                .pointer("/title/value")
-                .and_then(Value::as_str)
-                .filter(|title| !title.is_empty())
-                .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
-                .unwrap_or_else(|| format!("EU Official Journal — {year}/{number}"));
-            let read_url = binding
-                .pointer("/item/value")
+            let Some(work) = binding
+                .pointer("/work/value")
                 .and_then(Value::as_str)
                 .and_then(cellar_url)
-                .filter(|url| {
-                    url.path().starts_with("/resource/cellar/") && url.path().ends_with("/DOC_1")
-                });
+                .filter(|url| url.path().starts_with("/resource/cellar/"))
+            else {
+                continue;
+            };
             let url = format!("https://{EUR_LEX_HOST}/eli/{kind}/{year}/{number}/oj/eng");
-            let row = rows.entry(url).or_insert((title, BTreeSet::new()));
-            if let Some(read_url) = read_url {
-                row.1.insert(read_url.to_string());
-            }
+            rows.insert((url, work.path().to_owned()));
         }
         if rows.len() != 1 {
             return None;
         }
-        let (url, (title, items)) = rows.pop_first()?;
-        let published = if items.is_empty() {
-            self.url()
-        } else {
-            items.into_iter().collect::<Vec<_>>().join(", ")
-        };
+        let (url, work_path) = rows.pop_first()?;
+        let published = cellar_xhtml(editions, &work_path).unwrap_or_else(|| self.url());
         Some(EngineRow {
-            title,
+            title: format!("EU Official Journal — {year}/{number}"),
             url,
             source: "EU Official Journal".into(),
             snippet: format!(
@@ -514,13 +522,18 @@ mod tests {
             year: 2024,
             number: 1689,
         };
-        assert!(issue.cellar_query().contains("resource/oj/L_202401689>"));
+        assert!(issue
+            .cellar_identity_query()
+            .contains("resource/oj/L_202401689>"));
         let document = r#"{"results":{"bindings":[{
-            "eli":{"type":"uri","value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"},
-            "title":{"type":"literal","value":"Regulation (EU) 2024/1689"},
+            "work":{"type":"uri","value":"http://publications.europa.eu/resource/cellar/record"},
+            "eli":{"type":"uri","value":"http://publications.europa.eu/resource/eli/reg/2024/1689/oj"}
+        }]}}"#;
+        let editions = br#"{"results":{"bindings":[{
+            "type":{"type":"literal","datatype":"http://www.w3.org/2001/XMLSchema#string","value":"xhtml"},
             "item":{"type":"uri","value":"http://publications.europa.eu/resource/cellar/record.0006.03/DOC_1"}
         }]}}"#;
-        let result = issue.cellar_row(document.as_bytes()).unwrap();
+        let result = issue.cellar_row(document.as_bytes(), editions).unwrap();
         assert_eq!(
             result.url,
             "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng"
@@ -533,7 +546,7 @@ mod tests {
             document.replace("/1689/oj", "/16890/oj"),
             document.replace("publications.europa.eu", "foreign.example"),
         ] {
-            assert!(issue.cellar_row(invalid.as_bytes()).is_none());
+            assert!(issue.cellar_row(invalid.as_bytes(), editions).is_none());
         }
     }
 

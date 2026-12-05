@@ -90,6 +90,8 @@ mod timer_sqlite;
 mod billing_reads;
 #[path = "support/admin_user_read.rs"]
 mod admin_user_read;
+#[path = "support/automation_project_put.rs"]
+mod automation_project_put;
 #[path = "support/scheduler_owner_control.rs"]
 mod scheduler_owner_control;
 #[path = "support/scheduler_creator_view.rs"]

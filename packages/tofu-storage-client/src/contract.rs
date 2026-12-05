@@ -1,11 +1,7 @@
 //! Constants derived from the machine contracts, never restated by hand.
 //!
-//! Every value here is read from the same JSON documents the Python client's
-//! generated modules come from (`scripts/gen_storage_v2_contract.py`,
-//! `scripts/gen_worker_control.py`, `scripts/gen_native_checkpoint_control.py`,
-//! `scripts/gen_storage_operation_catalog.py`), embedded at compile time so a
-//! contract edit rebuilds this crate. `contract_tests` pin the derivations
-//! against the checked-in Python projections.
+//! The JSON sources are embedded at compile time. The tests compare client
+//! derivations with the native authority's Rust wire and operation metadata.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -34,8 +30,10 @@ pub(crate) fn router_namespaces() -> &'static Value {
 pub(crate) fn research_budget() -> &'static Value {
     static CONTRACT: OnceLock<Value> = OnceLock::new();
     CONTRACT.get_or_init(|| {
-        serde_json::from_str(include_str!("../../../contracts/research_model_budget_v1.schema.json"))
-            .expect("Research budget contract")
+        serde_json::from_str(include_str!(
+            "../../../contracts/research_model_budget_v1.schema.json"
+        ))
+        .expect("Research budget contract")
     })
 }
 
@@ -248,17 +246,11 @@ fn build() -> Contract {
     let conversation_control = parse(CONVERSATION_CONTROL);
     let checkpoint = parse(CHECKPOINT_CONTROL);
     let transport = &checkpoint["daemonTransport"];
-    let checkpoint_operations = checkpoint["$defs"]
-        .as_object()
-        .expect("checkpoint $defs")
-        .keys()
-        .filter(|key| {
-            !matches!(
-                key.as_str(),
-                "binding" | "response" | "frontier_observation"
-            )
-        })
-        .cloned()
+    let checkpoint_operations = transport["requestSchema"]["properties"]["operation"]["enum"]
+        .as_array()
+        .expect("checkpoint transport operations")
+        .iter()
+        .map(text)
         .collect();
 
     let identity = parse(EXECUTION_IDENTITY);
@@ -317,66 +309,109 @@ pub fn contract() -> &'static Contract {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../tofu-db/src/generated_storage_v2.rs"]
+mod native_wire;
+
+#[cfg(test)]
+#[path = "../../tofu-db/src/generated_worker_control.rs"]
+mod native_worker_control;
+
+#[cfg(test)]
+#[path = "../../tofu-db/src/generated_checkpoint_transport.rs"]
+mod native_checkpoint;
+
+#[cfg(test)]
 mod contract_tests {
     use super::*;
-
-    fn python_generated(path: &str) -> String {
-        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../").to_owned() + path)
-            .expect("generated Python projection")
-    }
+    use tofu_db::generated_storage_operations::{
+        StorageOperationKind, STORAGE_OPERATIONS as NATIVE_OPERATIONS, STORAGE_SCHEMA_VERSION,
+    };
 
     #[test]
-    #[ignore = "checked-in Python projections were retired with the zero-Python tree"]
-    fn derivations_match_the_checked_in_python_projections() {
+    fn storage_wire_derivations_match_the_native_authority() {
         let contract = contract();
-        let semantics = python_generated("lib/storage/generated_v2_semantics.py");
-        for operation in &contract.owner_omitted_operations {
-            assert!(semantics.contains(&format!("'{operation}'")), "{operation}");
-        }
-        assert!(semantics.contains("'turn.cleanup': {'requestLimitField': 'limit'"));
-        let generated = python_generated("tofu_db/generated_v2.py");
-        assert!(generated.contains(&format!(
-            "MAX_COMMIT_NOTICE_KEYS = {}",
-            contract.max_commit_notice_keys
-        )));
-        assert!(generated.contains(&format!(
-            "COMMITTED_EVENTS_CONTRACT = '{}'",
-            contract.committed_events_contract
-        )));
-        let schema = python_generated("tofu_db/generated_contract.py");
-        assert!(schema.contains(&format!(
-            "STORAGE_SCHEMA_VERSION = {}",
-            contract.storage_schema_version
-        )));
-        let worker = python_generated("lib/storage/generated_worker_control.py");
-        assert!(worker.contains(&format!(
-            "WATCH_OPERATION = '{}'",
-            contract.worker_watch_operation
-        )));
-        assert!(worker.contains(&format!(
-            "CONVERSATION_WATCH_OPERATION = '{}'",
-            contract.conversation_watch_operation
-        )));
-        let checkpoint = python_generated("tofu_db/generated_checkpoint_control.py");
-        let quoted: Vec<String> = contract
-            .checkpoint_operations
-            .iter()
-            .map(|name| format!("'{name}'"))
-            .collect();
-        assert!(checkpoint.contains(&format!("OPERATIONS = ({})", quoted.join(", "))));
-        assert!(checkpoint.contains(&format!(
-            "CONTROL_OPERATION = '{}'",
-            contract.checkpoint_control_operation
-        )));
-    }
-
-    #[test]
-    fn the_catalog_and_control_operations_are_all_known() {
-        let contract = contract();
-        let catalog = parse(STORAGE_OPERATIONS);
         assert_eq!(
-            contract.operations.len(),
-            catalog["operationCount"].as_u64().unwrap() as usize + 3
+            contract.max_commit_notice_keys,
+            native_wire::MAX_COMMIT_NOTICE_KEYS
+        );
+        assert_eq!(
+            contract.max_commit_notice_key_bytes,
+            native_wire::MAX_COMMIT_NOTICE_KEY_BYTES
+        );
+        assert_eq!(
+            contract.committed_events_contract,
+            native_wire::COMMITTED_EVENTS_CONTRACT
+        );
+        assert_eq!(
+            contract.commit_notice_contract,
+            native_wire::COMMIT_NOTICE_CONTRACT
+        );
+        assert_eq!(contract.storage_schema_version, STORAGE_SCHEMA_VERSION);
+        assert_eq!(
+            contract.worker_watch_operation,
+            native_worker_control::WATCH_OPERATION
+        );
+        assert_eq!(
+            parse(WORKER_CONTROL)["format"],
+            native_worker_control::FORMAT
+        );
+        assert_eq!(
+            contract.conversation_watch_operation,
+            native_worker_control::CONVERSATION_WATCH_OPERATION
+        );
+        assert_eq!(
+            parse(CONVERSATION_CONTROL)["format"],
+            native_worker_control::CONVERSATION_FORMAT
+        );
+        assert_eq!(
+            contract.checkpoint_transport_format,
+            native_checkpoint::FORMAT
+        );
+        assert_eq!(
+            contract.checkpoint_capabilities_operation,
+            native_checkpoint::CAPABILITIES
+        );
+        assert_eq!(
+            contract.checkpoint_control_operation,
+            native_checkpoint::CONTROL
+        );
+
+        let checkpoint = parse(CHECKPOINT_CONTROL);
+        let mut operations = BTreeSet::new();
+        for operation in &contract.checkpoint_operations {
+            assert!(operations.insert(operation), "duplicate {operation}");
+            assert_eq!(
+                checkpoint["$defs"][operation]["properties"]["format"]["const"],
+                contract.checkpoint_format,
+                "{operation}"
+            );
+        }
+    }
+
+    #[test]
+    fn application_catalog_matches_native_operation_metadata() {
+        let contract = contract();
+        assert_eq!(contract.operations.len(), NATIVE_OPERATIONS.len() + 3);
+        for native in NATIVE_OPERATIONS {
+            let application = &contract.operations[native.name];
+            let kind = match native.kind {
+                StorageOperationKind::Query => OperationKind::Query,
+                StorageOperationKind::Command => OperationKind::Command,
+                StorageOperationKind::Maintenance => OperationKind::Maintenance,
+            };
+            assert_eq!(application.kind, kind, "{}", native.name);
+            assert_eq!(
+                application.receipt_required, native.receipt_required,
+                "{}",
+                native.name
+            );
+        }
+        assert_eq!(
+            NATIVE_OPERATIONS.len(),
+            parse(STORAGE_OPERATIONS)["operationCount"]
+                .as_u64()
+                .unwrap() as usize
         );
         for name in ["system.health", "system.metrics", "system.backup"] {
             assert!(contract.operations.contains_key(name));

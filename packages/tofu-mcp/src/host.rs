@@ -766,6 +766,11 @@ impl Host {
                 let bridge = self.bridge(self.owner(params)?);
                 crate::progressive::host_call(&bridge, m, params).await
             }
+            "catalog.settings_snapshot" => {
+                let owner = self.owner(params)?;
+                let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();
+                Ok(bridge.map_or_else(|| json!({"servers":{}}), |bridge| bridge.settings_snapshot()))
+            }
             "catalog.live_snapshot" | "catalog.live_management" => {
                 let owner = self.owner(params)?;
                 let bridge = self.bridges.lock().unwrap_or_else(|p| p.into_inner()).get(&owner).cloned();

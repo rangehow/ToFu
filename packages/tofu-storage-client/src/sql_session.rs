@@ -89,6 +89,7 @@ impl SessionConnector for SqlConnector {
             turn_event_owner_scope: false,
             conversation_attempt_bounds: false,
             conversation_attempt_events: false,
+            conversation_attempt_round_receipts: false,
             consultation_dispatch: false,
             manual_compaction: false,
             desktop_pairing: false,
@@ -142,6 +143,8 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedConversationAttemptBounds"] == 1;
         session.conversation_attempt_events = self.backend == "sqlite"
             && health["ownerScopedConversationAttemptEvents"] == 1;
+        session.conversation_attempt_round_receipts = self.backend == "sqlite"
+            && health["ownerScopedConversationAttemptRoundReceipts"] == 1;
         session.consultation_dispatch = self.backend == "sqlite"
             && session.turn_event_owner_scope
             && health["ownerScopedProjectConsultationDispatch"] == 1;
@@ -188,6 +191,7 @@ struct SqlSession {
     turn_event_owner_scope: bool,
     conversation_attempt_bounds: bool,
     conversation_attempt_events: bool,
+    conversation_attempt_round_receipts: bool,
     consultation_dispatch: bool,
     manual_compaction: bool,
     desktop_pairing: bool,
@@ -852,13 +856,26 @@ impl SessionTransport for SqlSession {
         } else {
             None
         };
-        use tofu_db::conversation_task_read::{attempt_id, NATIVE_BOUNDS_SCOPE, NATIVE_EVENTS_SCOPE};
+        use tofu_db::conversation_task_read::{
+            attempt_id, NATIVE_BOUNDS_SCOPE, NATIVE_EVENTS_SCOPE, NATIVE_ROUND_RECEIPTS_SCOPE,
+            ROUND_RECEIPT_TYPES,
+        };
         let conversation_attempt_scope = match operation {
             "event.bounds"
                 if self.conversation_attempt_bounds
                     && payload.keys().all(|key| matches!(key.as_str(), "task_id" | "user_id")) =>
             {
                 Some(NATIVE_BOUNDS_SCOPE)
+            }
+            "event.list"
+                if self.conversation_attempt_round_receipts
+                    && payload.get("types") == Some(&json!(ROUND_RECEIPT_TYPES))
+                    && payload.keys().all(|key| matches!(
+                        key.as_str(),
+                        "task_id" | "user_id" | "after_sequence" | "limit" | "types"
+                    )) =>
+            {
+                Some(NATIVE_ROUND_RECEIPTS_SCOPE)
             }
             "event.list"
                 if self.conversation_attempt_events

@@ -120,6 +120,10 @@ enum Exit {
     TaskAbort,
 }
 
+fn inspection_status(body: &Value) -> u64 {
+    body["status"].as_u64().unwrap_or(200)
+}
+
 fn exercise(
     root: &Path,
     storage: &Path,
@@ -155,7 +159,12 @@ fn exercise(
             return;
         }
         if resume.lock().unwrap().recv_timeout(WATCHDOG).is_ok() {
-            sse_chunk(&mut socket, &(sse_finish("stop") + "data: [DONE]\n\n")).unwrap();
+            let usage = json!({"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16}});
+            sse_chunk(
+                &mut socket,
+                &(sse_finish("stop") + &format!("data: {usage}\n\n") + "data: [DONE]\n\n"),
+            )
+            .unwrap();
             socket.write_all(b"0\r\n\r\n").unwrap();
         }
     });
@@ -219,6 +228,15 @@ fn exercise(
     assert_eq!(first["done"], false);
     let cursor = first["next_cursor"].as_u64().unwrap();
     assert_eq!(cursor, task["event_replay"]["next_cursor"]);
+
+    let inspector_path = format!("{path}/requests/1");
+    let live_inspection = matches!(exit, Exit::Completed).then(|| {
+        app.request_with_auth("GET", &inspector_path, "", None, &[401]);
+        assert!(first_events
+            .iter()
+            .any(|event| event["type"] == "round_start" && event["roundNum"] == 1));
+        app.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503])
+    });
 
     let stream_path = format!("{path}/stream");
     let mut live = open_task_stream(&app, &stream_path);
@@ -392,6 +410,31 @@ fn exercise(
         let foreign_http = foreign_task_reader(root, storage, &seed_credential);
         foreign_http.request("GET", &events_path, FOREIGN_TOKEN, None, 404);
         foreign_http.request("GET", &stream_path, FOREIGN_TOKEN, None, 404);
+        let foreign_rounds = foreign
+            .query(
+                "event.list",
+                json!({"task_id":task_id,"types":["round_start","round_usage"]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(foreign_rounds, json!([]));
+        assert!(client
+            .query(
+                "event.list",
+                json!({"task_id":task_id,"types":["messages_snapshot"]}).as_object(),
+                None,
+                None,
+            )
+            .is_err());
+        let refused = foreign_http.request_one_of(
+            "GET",
+            &inspector_path,
+            FOREIGN_TOKEN,
+            None,
+            &[200, 404, 503],
+        );
+        assert_eq!(inspection_status(&refused), 404);
     }
 
     release.send(()).unwrap();
@@ -434,6 +477,59 @@ fn exercise(
         .iter()
         .any(|event| { event["type"] == "done" && event["seq"].as_u64().unwrap() >= caught_up }));
     assert!(replay["next_cursor"].as_u64().unwrap() > caught_up);
+    assert!(replay["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["type"] == "round_usage" && event["roundNum"] == 1));
+    let settled_inspection =
+        reopened.request_one_of("GET", &inspector_path, TOKEN, None, &[200, 404, 503]);
+    let live_inspection = live_inspection.unwrap();
+    assert_eq!(
+        (
+            inspection_status(&live_inspection),
+            inspection_status(&settled_inspection)
+        ),
+        (200, 200),
+        "owned request inspection status while live and after reopening"
+    );
+    assert_eq!(settled_inspection["data"]["tokensIn"].as_u64(), Some(12));
+    assert_eq!(settled_inspection["data"]["tokensOut"].as_u64(), Some(4));
+    assert!(settled_inspection["data"]["model"]
+        .as_str()
+        .is_some_and(|model| !model.is_empty()));
+    for response in [live_inspection, settled_inspection] {
+        let content = &response["data"];
+        assert_eq!(content["roundNum"].as_u64(), Some(1));
+        assert_eq!(content["kind"].as_str(), Some("request"));
+        assert_eq!(content["metadataOnly"].as_bool(), Some(true));
+        assert!(content.get("headers").is_none());
+        assert!(content.get("body").is_none());
+        assert!(content
+            .get("params")
+            .and_then(Value::as_object)
+            .is_none_or(serde_json::Map::is_empty));
+        assert!(content
+            .get("messages")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty));
+        assert!(!content.to_string().contains("Show the live owned task."));
+    }
+    reopened.request("GET", &format!("{path}/requests/2"), TOKEN, None, 404);
+    reopened.request(
+        "GET",
+        &format!("{inspector_path}?kind=state"),
+        TOKEN,
+        None,
+        404,
+    );
+    reopened.request(
+        "GET",
+        &format!("{inspector_path}?turn=unrelated"),
+        TOKEN,
+        None,
+        404,
+    );
     let completed = reopened.request("GET", &format!("{path}?view=durable"), TOKEN, None, 200);
     assert_eq!(completed["data"]["content"], content);
     assert_eq!(completed["data"]["status"], "done");

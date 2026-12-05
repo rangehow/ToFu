@@ -333,12 +333,19 @@ fn active_administrator(
     session: &Session<'_>,
     actor: &tofu_contracts::account_patch::AccountPatchActor,
 ) -> OpResult<bool> {
+    Ok(active_administrator_account(session, actor)?.is_some())
+}
+
+fn active_administrator_account(
+    session: &Session<'_>,
+    actor: &tofu_contracts::account_patch::AccountPatchActor,
+) -> OpResult<Option<String>> {
     use tofu_contracts::account_patch::AccountPatchActor;
     let AccountPatchActor::Credential { owner_user_id, credential_id, tenant_id } = actor else {
-        return Ok(false);
+        return Ok(None);
     };
     if !tenant_id.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let owner_user_id = *owner_user_id as i64;
     let now = std::time::SystemTime::now()
@@ -352,12 +359,54 @@ AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
         &params![credential_id.as_str(), owner_user_id, tenant_id.as_str(), now],
     )?;
     let Some(actor) = actor else {
-        return Ok(false);
+        return Ok(None);
     };
     let scopes = codec::load(actor.require("scopes")?)?;
     let account_user_id = actor.text("account_user_id");
-    Ok(scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
-        && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?))
+    if scopes.as_array().is_some_and(|scopes| scopes.iter().any(|scope| scope == "admin"))
+        && (account_user_id.is_empty() || !account_rejected(session, &account_user_id, owner_user_id)?)
+    {
+        return Ok(Some(account_user_id));
+    }
+    Ok(None)
+}
+
+pub(crate) fn operator_key_mutation(session: &Session<'_>, operation: &str, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::account_patch::OperatorKeyMutation;
+
+    let request: OperatorKeyMutation = serde_json::from_value(Value::Object(payload.clone()))
+        .map_err(|_| StorageError::protocol("Invalid administrator key request"))?;
+    if request.sqlite_actor_owner(operation).is_none() {
+        return fail("database_forbidden", "Administrator key request escaped the configured SQLite scope");
+    }
+    let Some(account) = active_administrator_account(session, &request.actor)? else {
+        return fail("database_forbidden", "Key management requires an active administrator");
+    };
+    let key = &request.operator_key;
+    match operation {
+        "credential.create" => {
+            if get(key, "account_user_id").as_str() != Some(account.as_str()) {
+                return fail("database_forbidden", "Key account must match the administrator credential");
+            }
+            credential_create(session, key)
+        }
+        "credential.update" => {
+            if let Some(requested) = get(key, "updates").get("scopes") {
+                let current = credential_get(session, key)?;
+                if current.is_null() {
+                    return Ok(Value::Null);
+                }
+                let current_scopes = scopes(&current["scopes"])?;
+                let requested_scopes = scopes(requested)?;
+                let admin = |scopes: &[String]| scopes.iter().any(|scope| scope == "admin");
+                if requested_scopes.is_empty() || admin(&current_scopes) != admin(&requested_scopes) {
+                    return fail("database_forbidden", "Key update must preserve the current administrator tier");
+                }
+            }
+            credential_update(session, key)
+        }
+        _ => protocol("Invalid administrator key operation"),
+    }
 }
 
 pub(crate) fn tenant_user_key_mint(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

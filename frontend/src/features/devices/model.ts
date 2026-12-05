@@ -487,6 +487,7 @@ export type ResourceChangeIntent =
   | { operation: 'revoke_public_site'; endpoint: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
+      workspace_exec?: boolean;
       native?: { node_id: string; root_id: string; filesystem_id: string } }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }

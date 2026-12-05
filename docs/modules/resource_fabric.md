@@ -372,6 +372,43 @@ restarts. File payloads travel on the authenticated paired stream or SSH
 stdin. In loopback tests, the Home paired write record held 158 JSON bytes
 while pending, and the SSH checkpoints held 74–85 JSON bytes each.
 
+### Commands in a registered workspace
+
+**Problem.** The model can find the node that holds the project, but an
+ordinary shell call with a local path runs on the conversation's Home.
+
+**Decision.** Supply the binding address or a directory within it as
+`run_command.cwd`. Home resolves the live binding and dispatches to a
+paired Linux node advertising `workspace_exec`. To include execution in a
+workspace review, set `workspace_exec` with `workspace_write` in
+`register_workspace`. For an existing writable registration, the same
+review extends its write grants to execution at their current scope. The
+current directory must have both
+`workspace.exec` and `workspace.write` grants, a writable share, and
+execution approved by the node and its Home device ceiling. Each target
+resource supplies its own grants after a migration.
+
+The node opens the registered directory without following symlinks and runs
+the command under its existing project command guard and process supervisor.
+The supervisor runs as the node account and reaps the command tree. The
+result identifies the serving node and reports stdout, stderr, exit status
+and timeout. Use `timeout_seconds` to give the supervisor a deadline.
+Closing the conversation wait leaves an admitted command with its node
+supervisor. Relative project directories continue through the Home command
+runtime.
+
+Execution uses the same per-binding sequence and lock as remote writes.
+The node records entry before spawning and records settlement after the
+supervisor finishes. If the termination receipt goes missing, the command
+checkpoint protects the binding on that machine boot. Reads and cutovers
+can proceed once the supervisor has settled or the machine has rebooted.
+The command output is delivered through the bridge and the existing
+provider checkpoint retains its state without retaining stdout or stderr.
+
+**Alternatives considered.** Running on Home after copying the checkout
+uses duplicate storage and can select the wrong toolchain. Sending an
+untracked remote shell leaves the binding free to move during execution.
+
 ## SSH adapter & agentless discovery
 
 `packages/tofu-resource-fabric/src/adapters/ssh.rs` uses the system OpenSSH

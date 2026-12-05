@@ -52,6 +52,7 @@ pub mod summary;
 pub mod versioning;
 pub mod workspace;
 pub mod workspace_directory;
+pub mod workspace_execution;
 pub mod workspace_file;
 pub mod workspace_mutation;
 

@@ -28,7 +28,7 @@ use tokio::sync::mpsc;
 
 mod client_task;
 pub(crate) mod task_journal;
-use task_journal::TaskJournal;
+use task_journal::{SqliteChatMode, TaskJournal};
 
 const X_TOFU_TASK_ID: HeaderName = HeaderName::from_static("x-tofu-task-id");
 const MAX_UPSTREAM_JSON_BYTES: usize = super::execution::MAX_AUXILIARY_RESPONSE_BYTES;
@@ -366,11 +366,11 @@ async fn persist_task_upsert(
     model: &str,
     messages: &[Value],
     provider_id: Option<&str>,
-    sqlite_blocking_completion: bool,
+    sqlite_chat_mode: Option<SqliteChatMode>,
 ) -> Result<TaskJournal, RouteStorageError> {
     let mut journal = TaskJournal::new(Arc::clone(store), owner_id, task_id, conv_id, model, messages);
-    if sqlite_blocking_completion {
-        journal.scope_sqlite_blocking_completion();
+    if let Some(mode) = sqlite_chat_mode {
+        journal.scope_sqlite_completion(mode);
     }
     let mut details = json!({"model": model});
     if let Some(provider_id) = provider_id {
@@ -402,27 +402,30 @@ fn stream_headless_task(
             stream_post_lines(&url, &headers, body, DEFAULT_LLM_TIMEOUT_SECS, line_tx).await
         });
         let mut content = String::new();
+        let mut terminal_chunk = None;
         let mut aborted = false;
         while let Some(line) = lines.recv().await {
             if is_task_abort_requested(owner, &task_id) {
                 aborted = true;
                 break;
             }
-            let Some((delta, frame)) = translate_sse_line_to_openai_chunk(
+            let Some(chunk) = translate_sse_line_to_openai_chunk(
                 &target.protocol, &line, &completion_id, &target.model_id, chunk_kind,
             ) else { continue };
-            if let Some(delta) = delta {
-                if let Err(error) = journal.append_delta(&delta).await {
+            if let Some(delta) = &chunk.delta {
+                if let Err(error) = journal.append_delta(delta).await {
                     drop(lines);
                     clear_task_abort_requested(owner, &task_id);
                     let _ = sender.send(sse_task_error(&error.message)).await;
                     let _ = provider.await;
                     return;
                 }
-                content.push_str(&delta);
+                content.push_str(delta);
             }
-            if !sender.is_closed() {
-                let _ = sender.send(Bytes::from(frame)).await;
+            if chunk.finish_reason.is_some() {
+                terminal_chunk = Some(chunk);
+            } else if !sender.is_closed() {
+                let _ = sender.send(Bytes::from(chunk.frame)).await;
             }
         }
         drop(lines);
@@ -433,15 +436,29 @@ fn stream_headless_task(
             ("aborted", Some("Aborted by user".to_owned()))
         } else {
             match result {
-                Ok(Ok(code)) if (200..300).contains(&code) => ("done", None),
+                Ok(Ok(code)) if (200..300).contains(&code) => {
+                    if target.protocol == "anthropic" || terminal_chunk.is_some() {
+                        ("done", None)
+                    } else {
+                        ("error", Some("Provider stream closed before its completion frame.".to_owned()))
+                    }
+                }
                 Ok(Ok(code)) => ("error", Some(format!("Upstream provider returned HTTP {code}"))),
                 Ok(Err(error)) => ("error", Some(error.detail)),
                 Err(_) => ("error", Some("Provider stream closed before completion.".to_owned())),
             }
         };
-        let details = json!({"content": content, "error": error});
+        let mut details = json!({"content": content, "error": error});
+        if status == "done" {
+            if let Some(chunk) = &terminal_chunk {
+                details["finishReason"] = json!(chunk.finish_reason);
+            }
+        }
         match journal.checkpoint(status, details).await {
             Ok(()) => {
+                if let Some(chunk) = terminal_chunk.filter(|_| status == "done") {
+                    let _ = sender.send(Bytes::from(chunk.frame)).await;
+                }
                 if let Some(error) = error.filter(|_| !aborted) {
                     let _ = sender.send(sse_task_error(&error)).await;
                 }
@@ -457,13 +474,19 @@ fn sse_task_error(message: &str) -> Bytes {
     Bytes::from(format!("data: {}\n\n", json!({"error": {"message": message}})))
 }
 
+struct OpenAiRelayChunk {
+    delta: Option<String>,
+    frame: String,
+    finish_reason: Option<String>,
+}
+
 fn translate_sse_line_to_openai_chunk(
     protocol: &str,
     line: &str,
     completion_id: &str,
     model: &str,
     object_kind: &str,
-) -> Option<(Option<String>, String)> {
+) -> Option<OpenAiRelayChunk> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with(':') || trimmed.starts_with("event:") {
         return None;
@@ -498,20 +521,26 @@ fn translate_sse_line_to_openai_chunk(
                     "finish_reason": Value::Null,
                 }],
             });
-            return Some((Some(delta_text.to_owned()), format!("data: {}\n\n", chunk)));
+            return Some(OpenAiRelayChunk {
+                delta: Some(delta_text.to_owned()),
+                frame: format!("data: {chunk}\n\n"),
+                finish_reason: None,
+            });
         }
         return None;
     }
     // OpenAI-compatible SSE chunk
-    let delta_text = parsed
-        .get("choices")
-        .and_then(Value::as_array)
-        .and_then(|a| a.first())
+    let choice = parsed.get("choices").and_then(Value::as_array).and_then(|choices| choices.first());
+    let delta = choice
         .and_then(|c| c.get("delta"))
         .and_then(|d| d.get("content"))
         .and_then(Value::as_str)
         .map(str::to_owned);
-    Some((delta_text, format!("data: {data_str}\n\n")))
+    let finish_reason = choice.and_then(|choice| choice.get("finish_reason"))
+        .and_then(Value::as_str)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_owned);
+    Some(OpenAiRelayChunk { delta, frame: format!("data: {data_str}\n\n"), finish_reason })
 }
 
 /// Run one JSON completion through the shared provider request and response codecs.
@@ -643,11 +672,21 @@ async fn handle_chat_completions(
         random_hex(12).unwrap_or_else(|_| format!("{}", now_millis()))
     );
     let completion_id = format!("chatcmpl-{task_id}");
+    let sqlite_chat_mode = if conv_id.as_deref().is_none_or(str::is_empty)
+        && routes.route_store().bound_sqlite_owner().is_some()
+    {
+        match (stream, target.protocol.as_str()) {
+            (false, _) => Some(SqliteChatMode::Blocking),
+            (true, "openai") => Some(SqliteChatMode::Streaming),
+            _ => None,
+        }
+    } else {
+        None
+    };
     let mut journal = match persist_task_upsert(
         &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), &target.model_id, &messages,
         Some(&target.provider_id),
-        !stream && conv_id.as_deref().is_none_or(str::is_empty)
-            && routes.route_store().bound_sqlite_owner().is_some(),
+        sqlite_chat_mode,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
@@ -808,14 +847,14 @@ async fn handle_chat_stream_direct(
             .await
         });
         while let Some(line) = line_rx.recv().await {
-            if let Some((_, frame)) = translate_sse_line_to_openai_chunk(
+            if let Some(chunk) = translate_sse_line_to_openai_chunk(
                 &protocol,
                 &line,
                 &completion_id,
                 &model_id,
                 "chat.completion.chunk",
             ) {
-                if tx.send(Bytes::from(frame)).await.is_err() {
+                if tx.send(Bytes::from(chunk.frame)).await.is_err() {
                     break;
                 }
             }
@@ -947,7 +986,7 @@ async fn handle_agent_run(
         }
     }
     let mut journal = match persist_task_upsert(
-        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None, false,
+        &routes.store_arc(), owner_id, &task_id, conv_id.as_deref(), model_label, &messages, None, None,
     ).await {
         Ok(journal) => journal,
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),

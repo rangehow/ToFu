@@ -569,6 +569,10 @@ pub fn start_streamed_command(
     Ok(())
 }
 
+pub(crate) fn has_terminal_receipt(result: &Value) -> bool {
+    result["error"].as_str() != Some(MISSING_STATUS)
+}
+
 /// Spawn `argv` (no shell) under the supervisor with `envs` added to the
 /// inherited environment. The caller owns the child: dropping its stdin
 /// retires the whole tree; [`read_supervised`] consumes its stdout.

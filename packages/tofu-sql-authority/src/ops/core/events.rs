@@ -193,7 +193,29 @@ fn append_event_row(session: &Session<'_>, payload: &Payload, advance_read_guard
     Ok(json!({"inserted": count > 0, "task_id": task_id, "sequence": sequence}))
 }
 
+pub(super) fn require_next_chat_sequence(session: &Session<'_>, task_id: &str, sequence: i64) -> OpResult<()> {
+    let last = session.fetch_one(
+        "SELECT COALESCE(MAX(sequence), 0) AS last FROM storage_events WHERE task_id=? AND stream_kind='task'",
+        &params![task_id],
+    )?.expect("aggregate row").int("last")?;
+    if last.checked_add(1) != Some(sequence) {
+        return fail("database_conflict", "Streaming completion event is not the next sequence");
+    }
+    Ok(())
+}
+
 pub fn event_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    use tofu_contracts::headless_completion_sqlite as chat;
+    if payload.contains_key(chat::DELTA_SCOPE) {
+        let task_id = required_text_512(payload, "task_id")?;
+        let owner = integer(payload, "user_id", None, Some(1), None)?;
+        if !chat::delta(payload, owner as u64) {
+            return protocol("Invalid streaming completion delta");
+        }
+        super::records::require_live_chat_stream(session, &task_id, owner)?;
+        let sequence = integer(payload, "sequence", None, Some(2), None)?;
+        require_next_chat_sequence(session, &task_id, sequence)?;
+    }
     append_event_row(session, payload, true, false)
 }
 
@@ -422,6 +444,16 @@ fn may_read_attempt_events(
     scope: &str,
     page_fields: &[&str],
 ) -> OpResult<bool> {
+    use tofu_contracts::headless_completion_sqlite as blocking_chat;
+    if let Some(marker) = payload.get(blocking_chat::EVENTS_SCOPE) {
+        if marker != true || !blocking_chat::event_read(payload, !page_fields.is_empty()) {
+            return protocol("Invalid blocking completion event read");
+        }
+        let owner = integer(payload, "user_id", None, Some(1), None)?;
+        let lookup = json!({"key":task_id, "user_id":owner, (blocking_chat::REPLAY_SCOPE):true});
+        let record = super::records::task_results_replay_get(session, lookup.as_object().expect("blocking task lookup"))?;
+        return Ok(!record.is_null());
+    }
     let Some(marker) = payload.get(scope) else {
         return may_read_task_stream(session, payload, task_id);
     };

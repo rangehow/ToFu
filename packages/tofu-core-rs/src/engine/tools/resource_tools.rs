@@ -58,6 +58,90 @@ fn query_schema() -> Value {
 }
 
 impl ProductionToolPort {
+    pub(super) fn run_registered_workspace_command(
+        &self,
+        args: &Value,
+        cancel: &super::super::cancel::CancelToken,
+    ) -> ToolRun {
+        #[cfg(target_os = "linux")]
+        {
+            use std::net::Shutdown;
+            use tofu_resource_fabric::{
+                network::relay_socket,
+                workspace_execution::{WorkspaceExecReply, WorkspaceExecRequest},
+            };
+
+            let refuse = |reason: &str| ToolRun::RefusedBeforeEntry { reason: reason.into() };
+            let Some(endpoint) = self.web_config.home_resources.as_ref() else {
+                return refuse("This conversation cannot run commands in registered workspaces.");
+            };
+            let Some(command) = super::command::requested_command(args) else {
+                return refuse("run_command requires command.");
+            };
+            if args["env"].as_object().is_some_and(|env| !env.is_empty()) {
+                return refuse("Registered commands use the node's execution environment. The env argument is available for local commands.");
+            }
+            let request = WorkspaceExecRequest {
+                uri: args["cwd"].as_str().unwrap_or_default().into(),
+                command: command.into(),
+                timeout_seconds: super::command::requested_timeout(args, self.default_command_timeout)
+                    .map(|timeout| timeout.as_secs_f64()),
+            };
+            if let Err(error) = request.validate() {
+                return refuse(&error.to_string());
+            }
+            let Ok(stream) = relay_socket::connect(&endpoint.data_dir, self.web_config.timeout) else {
+                return refuse("The Home resource connection is unavailable.");
+            };
+            let Ok(cancel_stream) = stream.try_clone() else {
+                return refuse("The Home resource connection could not be opened.");
+            };
+            let _guard = cancel.on_cancel(move || {
+                let _ = cancel_stream.shutdown(Shutdown::Both);
+            });
+            if cancel.is_cancelled() {
+                return ToolRun::Cancelled { entered: false };
+            }
+            match relay_socket::request_workspace_exec(stream, endpoint.owner, &request) {
+                Ok(WorkspaceExecReply::Finished { node, output }) => {
+                    let mut stderr = output.stderr;
+                    if output.truncated {
+                        stderr.push_str("\n[Node output truncated]\n");
+                    }
+                    if let Some(error) = &output.error {
+                        stderr.push('\n');
+                        stderr.push_str(error);
+                    }
+                    let result = super::command::CommandOutcome {
+                        exit_code: output.exit_code,
+                        signal: None,
+                        timed_out: output.timed_out,
+                        cancelled: output.cancelled,
+                        backgrounded: false,
+                        background_command_id: None,
+                        error_kind: output.error.as_ref().map(|_| "node_command_failed".into()),
+                        stdout: format!("Node: {node}\n{}", output.stdout),
+                        stderr,
+                        pid: None,
+                    };
+                    ToolRun::Finished { output: result.format_tool_output(command), is_error: result.is_error() }
+                }
+                Ok(WorkspaceExecReply::Refused { detail }) => refuse(&detail),
+                Ok(WorkspaceExecReply::Unknown { detail }) => ToolRun::LostAfterEntry { detail },
+                Err(_) => ToolRun::LostAfterEntry {
+                    detail: format!("The command in {} has no confirmed result. Inspect the workspace before repeating it.", request.uri),
+                },
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (args, cancel);
+            ToolRun::RefusedBeforeEntry {
+                reason: "Registered workspace commands require a Linux Home.".into(),
+            }
+        }
+    }
+
     pub(super) fn mutate_workspace_file(
         &self,
         request: WorkspaceMutationRequest,
@@ -526,6 +610,7 @@ fn change_schema() -> Value {
             "workspace_root": {"type": "string", "description": "Absolute Home or paired-node directory for register_workspace, or optional SSH directory for register_ssh."},
             "paired_nodes":{"type":"boolean","description":"For share_public_page or share_public_site, allow current and future paired nodes of this Home to borrow this public route after confirmation."},
             "workspace_write":{"type":"boolean","description":"Grant write access only when the owner asks for it for the exact workspace root."},
+            "workspace_exec":{"type":"boolean","description":"For register_workspace, request command execution on its paired Linux node only when the owner explicitly asks for it. Requires workspace_write."},
             "native":{"type":"object","description":"For a paired workspace, copy the identifiers from resource_query shared_roots_on.",
                 "properties":{"node_id":{"type":"string"},"root_id":{"type":"string"},"filesystem_id":{"type":"string"}},
                 "required":["node_id","root_id","filesystem_id"],"additionalProperties":false

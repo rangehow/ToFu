@@ -411,21 +411,28 @@ impl Bridge {
     /// Keep the existing handle available until its transport confirms closure.
     /// A timed-out owner request can retry under the same per-name lock.
     pub(crate) async fn disconnect_saved_server(&self, name: &str) -> bool {
+        let Some(lock) = self.existing_saved_server_lock(name) else {
+            return true;
+        };
+        let _guard = lock.lock().await;
+        self.close_saved_server(name).await
+    }
+
+    fn existing_saved_server_lock(&self, name: &str) -> Option<Arc<tokio::sync::Mutex<()>>> {
         let known = {
             let state = self.lock();
             state.servers.contains_key(name) || state.configs.contains_key(name)
         };
-        let lock = if known {
-            self.reconnect_lock(name)
+        if known {
+            Some(self.reconnect_lock(name))
         } else {
             // A first connect may already hold a lock before it has a session.
             let locks = self.reconnect.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(lock) = locks.get(name).cloned() else {
-                return true;
-            };
-            lock
-        };
-        let _guard = lock.lock().await;
+            locks.get(name).cloned()
+        }
+    }
+
+    async fn close_saved_server(&self, name: &str) -> bool {
         let session = self.lock().servers.get(name).and_then(|handle| handle.session.clone());
         if let Some(session) = session {
             if !session.is_transport_closed()
@@ -437,6 +444,35 @@ impl Bridge {
         }
         self.detach_server(name, true, false);
         true
+    }
+
+    #[cfg(feature = "native-network")]
+    /// Close the named peer before deleting the exact saved row.
+    pub async fn remove_saved_server(&self, path: &std::path::Path, name: &str) -> Value {
+        use tofu_core_utils::mcp_settings::{McpSettingsError, McpSettingsFile};
+        let lock = self.existing_saved_server_lock(name);
+        let _guard = match &lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let expected = match McpSettingsFile::open(path) {
+            Ok(file) => file.server(name).cloned(),
+            Err(McpSettingsError::Missing) => None,
+            Err(error) => return json!({"error":error.code()}),
+        };
+        if lock.is_some() && !self.close_saved_server(name).await {
+            return json!({"error":"mcp_disconnect_unconfirmed"});
+        }
+        // Do not hold the owner-wide file lock while a transport shuts down.
+        match McpSettingsFile::open(path) {
+            Ok(file) => match file.remove(name, expected.as_ref()) {
+                Ok(()) => json!({"removed":true}),
+                Err(error) => json!({"error":error.code()}),
+            },
+            Err(McpSettingsError::Missing) if expected.is_none() => json!({"removed":true}),
+            Err(McpSettingsError::Missing) => json!({"error":McpSettingsError::Changed.code()}),
+            Err(error) => json!({"error":error.code()}),
+        }
     }
 
     #[cfg(feature = "native-network")]

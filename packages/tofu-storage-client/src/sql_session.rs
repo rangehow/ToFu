@@ -109,6 +109,8 @@ impl SessionConnector for SqlConnector {
             orchestration_role_admission: false,
             orchestration_role_execution: false,
             blocking_chat_completion: false,
+            blocking_chat_events: false,
+            chat_stream_checkpoint: false,
             orchestration_role_chain: false,
             orchestration_first_edge_branch: false,
             orchestration_checklist_role: false,
@@ -176,6 +178,10 @@ impl SessionConnector for SqlConnector {
             && health["ownerScopedOrchestrationRoleAdmission"] == 1;
         session.blocking_chat_completion = self.backend == "sqlite"
             && health[tofu_db::headless_completion_sqlite::CAPABILITY] == 1;
+        session.blocking_chat_events = session.blocking_chat_completion
+            && health[tofu_db::headless_completion_sqlite::EVENTS_CAPABILITY] == 1;
+        session.chat_stream_checkpoint = session.blocking_chat_events
+            && health[tofu_db::headless_completion_sqlite::STREAM_CAPABILITY] == 1;
         session.orchestration_role_execution = session.orchestration_role_admission
             && health["ownerScopedOrchestrationRoleExecution"] == 1;
         session.orchestration_role_chain = session.orchestration_role_execution
@@ -224,6 +230,8 @@ struct SqlSession {
     orchestration_role_admission: bool,
     orchestration_role_execution: bool,
     blocking_chat_completion: bool,
+    blocking_chat_events: bool,
+    chat_stream_checkpoint: bool,
     orchestration_role_chain: bool,
     orchestration_first_edge_branch: bool,
     orchestration_checklist_role: bool,
@@ -253,6 +261,10 @@ fn paper_library_read(operation: &str) -> bool {
             | "paper.library.reader"
             | "paper.library.inputs"
     )
+}
+
+fn paper_cache_read(operation: &str) -> bool {
+    matches!(operation, "paper.report.reopen" | "paper.library.identity")
 }
 
 fn paper_library_write(operation: &str) -> bool {
@@ -295,7 +307,7 @@ fn supported_kind(
         }
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
-        operation if paper_library_read(operation) => Some("query"),
+        operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
         operation if paper_library_write(operation) => Some("command"),
         "system.schema_version"
         | "credential.exists"
@@ -822,9 +834,18 @@ impl SessionTransport for SqlSession {
         if blocking_chat_checkpoint && !blocking_chat::checkpoint(payload, self.owner) {
             return Ok(refusal("database_forbidden", "Invalid owner-scoped blocking completion checkpoint"));
         }
+        let streaming_chat_checkpoint = blocking_chat_checkpoint
+            && payload.get("value").is_some_and(|record| record[blocking_chat::STREAM_RECORD_SCOPE] == true);
+        let streaming_chat_delta = operation == "event.append" && payload.contains_key(blocking_chat::DELTA_SCOPE);
+        if streaming_chat_delta && !blocking_chat::delta(payload, self.owner) {
+            return Ok(refusal("database_forbidden", "Invalid owner-scoped streaming completion delta"));
+        }
         let blocking_chat_replay = self.blocking_chat_completion
             && operation == "task_results.replay_get"
             && blocking_chat::replay(payload);
+        let blocking_chat_event_read = self.blocking_chat_events
+            && matches!(operation, "event.bounds" | "event.list")
+            && blocking_chat::event_read(payload, operation == "event.list");
         let role_operation = self.orchestration_role_execution.then(|| match operation {
             "orchestration.run.get" | "orchestration.run.list" | "orchestration.event.page" => Some("query"),
             "orchestration.run.create" if human_opening => Some("command"),
@@ -1167,9 +1188,11 @@ impl SessionTransport for SqlSession {
             )
         {
             Some("command")
-        } else if blocking_chat_checkpoint && self.blocking_chat_completion {
+        } else if (streaming_chat_checkpoint || streaming_chat_delta) && self.chat_stream_checkpoint {
             Some("command")
-        } else if blocking_chat_replay {
+        } else if blocking_chat_checkpoint && !streaming_chat_checkpoint && self.blocking_chat_completion {
+            Some("command")
+        } else if blocking_chat_replay || blocking_chat_event_read {
             Some("query")
         } else if role_operation.is_some() {
             role_operation
@@ -1250,9 +1273,9 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || (paper_library_write(operation)
+            || ((paper_library_write(operation) || paper_cache_read(operation))
                 && payload.get("user_id").and_then(Value::as_u64) != Some(self.owner))
-            || ((paper_library_read(operation) || paper_library_write(operation) || operation == "turn.image.get")
+            || ((paper_library_read(operation) || paper_library_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && automation_kind.is_none()
@@ -1302,6 +1325,9 @@ impl SessionTransport for SqlSession {
         }
         if timer_watch {
             body.remove("timer_schedule");
+        }
+        if blocking_chat_event_read {
+            body.insert(blocking_chat::EVENTS_SCOPE.into(), Value::Bool(true));
         }
         if blocking_chat_replay {
             body.insert(blocking_chat::REPLAY_SCOPE.into(), Value::Bool(true));

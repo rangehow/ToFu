@@ -99,7 +99,8 @@ fn native_execution(
         .then(|| McpHostClient::discover_binary(None, Some(&engine_config.data_root)))
         .flatten();
     let mut factory = NativeEnginePortsFactory::new(engine_config)
-        .with_public_page_data_dir(config.data_dir.clone());
+        .with_public_page_data_dir(config.data_dir.clone())
+        .with_model_routing_config_dir(config.data_dir.join("config"));
     if let Some(binary) = search_host {
         factory = factory.with_web_search_host(binary, config.data_dir.join("config"));
     }

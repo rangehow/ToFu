@@ -602,6 +602,17 @@ fn tofudb_ordinary_live_human_guidance() {
 }
 
 #[test]
+fn sqlite_ordinary_late_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::SqliteOrdinary);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_ordinary_late_human_guidance() {
+    verify_guidance_http(true, GuidanceFixture::TofuDbOrdinary);
+}
+
+#[test]
 fn late_guidance_resumes_after_worker_exit_without_reasking_or_rebilling() {
     verify_guidance_http(true, GuidanceFixture::Ordinary);
 }
@@ -927,6 +938,14 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         assert!(mismatched_response.starts_with("HTTP/1.1 409 "), "{mismatched_response}");
         let next = accepted["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
         assert_ne!(next, attempt_id);
+        if !coordinator && registered_model {
+            let continued = read_attempt(&client, 1, &next, true).unwrap();
+            for key in ["_conversationWorkspace", "projectPath", "projectPaths", "readOnlyPaths"] {
+                assert_eq!(continued["config"][key], stored["config"][key], "{key}");
+            }
+            let original = &stored["config"]["_conversationExecutionIdentity"]["principal"];
+            assert_eq!(continued["config"]["_conversationExecutionIdentity"]["principal"], *original);
+        }
         assert_eq!(accepted["data"]["attempt"]["resumeAnchor"]["guidanceId"], guidance_id);
         assert_eq!(accepted["data"]["idempotentReplay"], false);
         let replay = post(&server, &route, &request, 200);

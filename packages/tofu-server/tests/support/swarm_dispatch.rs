@@ -21,6 +21,7 @@ enum PollProbe {
     Immediate,
     Wait,
     Stop,
+    CrossResident,
 }
 
 #[test]
@@ -65,6 +66,17 @@ fn sqlite_swarm_poll_stop_interrupts_the_wait_without_stopping_the_member() {
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
 fn tofudb_swarm_poll_stop_interrupts_the_wait_without_stopping_the_member() {
     verify_swarm_poll(false, PollProbe::Stop);
+}
+
+#[test]
+fn sqlite_swarm_poll_waits_for_a_member_on_another_resident() {
+    verify_swarm_poll(true, PollProbe::CrossResident);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN to name the standalone native authority"]
+fn tofudb_swarm_poll_waits_for_a_member_on_another_resident() {
+    verify_swarm_poll(false, PollProbe::CrossResident);
 }
 
 fn verify_swarm_poll(sqlite: bool, probe: PollProbe) {
@@ -387,12 +399,49 @@ fn run_roster(
     run_roster_with_poll(root, connection, client, revision, members, PollProbe::Disabled)
 }
 
+fn start_swarm_resident(root: &Path, log: &Path, address: SocketAddr, worker: &str) -> RunningServer {
+    let state = root.join("data/execution-service.json");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "checkpoint_continue::resident_child", "--nocapture"])
+            .env("TOFU_CHECKPOINT_FIXTURE", root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env("TOFU_FIXTURE_WORKER_ID", worker)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap(),
+        address,
+        data_dir: root.to_path_buf(),
+        stderr: Arc::new(Mutex::new(String::new())),
+    };
+    wait_for_resident_ready(&mut resident, &state, log);
+    resident
+}
+
+fn wait_for_poll_start(client: &StorageV2Client, task: &str) {
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let events = read_all_task_events(client, task).unwrap();
+        if events.iter().any(|row| {
+            let event = &row["event"];
+            event["type"] == "tool_start" && event["toolName"] == "poll"
+        }) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Parent did not start poll: {events:?}");
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
 fn run_roster_with_poll(
     root: &Path, connection: &Value, client: &StorageV2Client,
     revision: u64, members: &[MemberFixture], probe: PollProbe,
 ) -> String {
     let probe_poll = probe != PollProbe::Disabled;
     let probe_wait = matches!(probe, PollProbe::Wait | PollProbe::Stop);
+    let poll_from_launch = matches!(probe, PollProbe::Immediate | PollProbe::Wait | PollProbe::Stop);
     let call_id = format!("spawn-{revision}");
     let provider = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = provider.local_addr().unwrap();
@@ -431,27 +480,7 @@ fn run_roster_with_poll(
     drop(initial);
 
     let log_path = root.join(format!("resident-{revision}.stderr"));
-    let state = root.join("data/execution-service.json");
-    let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--ignored",
-                "--exact",
-                "checkpoint_continue::resident_child",
-                "--nocapture",
-            ])
-            .env("TOFU_CHECKPOINT_FIXTURE", root)
-            .env("TOFU_TEST_GUIDANCE_STATE", &state)
-            .env_remove("TOFU_CHECKPOINT_MOCK")
-            .stdout(Stdio::piped())
-            .stderr(std::fs::File::create(&log_path).unwrap())
-            .spawn()
-            .unwrap(),
-        address,
-        data_dir: root.to_path_buf(),
-        stderr: Arc::new(Mutex::new(String::new())),
-    };
-    wait_for_resident_ready(&mut resident, &state, &log_path);
+    let mut resident = start_swarm_resident(root, &log_path, address, "swarm-worker-resident");
     let api = launch_server(root, connection, true);
     let (publish, received) = mpsc::channel();
     let (allow_poll, poll_allowed) = mpsc::channel();
@@ -470,6 +499,7 @@ fn run_roster_with_poll(
             PollProbe::Disabled => 0,
             PollProbe::Stop => 6,
             PollProbe::Immediate | PollProbe::Wait => 7,
+            PollProbe::CrossResident => 8,
         };
         for _ in 0..offered.len() + 2 + poll_requests {
             let (socket, _) = provider.accept().unwrap();
@@ -500,6 +530,7 @@ fn run_roster_with_poll(
                     "Poll the finished fixture member." => Some("swarm-poll-completed"),
                     "Poll the foreign fixture member." => Some("swarm-poll-foreign"),
                 "Poll the fixture member from an unrelated run." => Some("swarm-poll-wrong-run"),
+                    "Wait for the remote fixture member." => Some("swarm-poll-live"),
                     _ => None,
                 });
             if let Some(child) = child {
@@ -537,7 +568,7 @@ fn run_roster_with_poll(
                 let mut arguments = json!({"agent_id":offered[0].id});
                 if id == "swarm-poll-wrong-run" {
                     arguments["swarm_run_id"] = json!("swarm-run-unrelated");
-                } else if id == "swarm-poll-completed" {
+                } else if matches!(id, "swarm-poll-completed" | "swarm-poll-live") {
                     arguments["wait_s"] = json!(90);
                 }
                 let arguments = arguments.to_string();
@@ -545,7 +576,7 @@ fn run_roster_with_poll(
                     "function":{"name":"poll","arguments":arguments}}]}), "tool_calls");
             } else if let Some(receipt) = receipt {
                 publish.send(("receipt", receipt)).unwrap();
-                if probe_poll {
+                if poll_from_launch {
                     let permit = poll_allowed.take().unwrap();
                     let mut arguments = json!({"ids":[offered[0].id,offered[0].id]});
                     if probe_wait {
@@ -616,22 +647,50 @@ fn run_roster_with_poll(
     for member in members {
         assert_eq!(member_status(&live["data"], member.id), Some("running"), "{live}");
     }
-    if probe_poll {
+    if poll_from_launch {
         allow_poll.send(()).unwrap();
     }
+    let mut remote_poll = None;
+    if probe == PollProbe::CrossResident {
+        wait_for_resident_attempt(client, attempt, &mut resident, &log_path);
+        let remote_root = root.join("poll-resident");
+        std::fs::create_dir(&remote_root).unwrap();
+        let _ = connect_authority(&remote_root, connection);
+        let remote_log = remote_root.join("stderr");
+        let remote = start_swarm_resident(&remote_root, &remote_log, address, "swarm-poll-resident");
+        assert_ne!(resident.child.id(), remote.child.id());
+
+        let worker_job = |task: &str| client.query("worker_job.get", json!({
+            "task_id":task,"user_id":client.owner_id(),
+        }).as_object(), None, None).unwrap();
+        let accepted = &receipt["spawned"][0];
+        let worker_task = accepted["task_id"].as_str().or_else(|| receipt["task_id"].as_str()).unwrap();
+        let running_worker = worker_job(worker_task);
+        assert_eq!(running_worker["claimOwner"], "swarm-worker-resident", "{running_worker}");
+
+        // With its model response already held, briefly pause only the first
+        // fixture process so the second resident deterministically claims the Turn.
+        let worker_pid = resident.child.id().to_string();
+        let signal = |signal: &str| assert!(Command::new("kill").args([signal, &worker_pid]).status().unwrap().success());
+        signal("-STOP");
+        let submitted = json_response(&request_with_body(
+            api.address, "POST", &format!("/api/v4/conversations/{CONVERSATION}/turns"), None,
+            &json!({"commandId":"swarm-cross-resident-poll","message":"Wait for the remote fixture member.",
+                "config":{"model":MODEL}}).to_string(),
+        ), 200);
+        let remote_task = submitted["data"]["attempt"]["taskId"].as_str().unwrap();
+        let remote_attempt = submitted["data"]["attempt"]["attemptId"].as_str().unwrap().to_owned();
+        wait_for_poll_start(client, remote_task);
+        signal("-CONT");
+        let polling_job = worker_job(remote_task);
+        assert_eq!(polling_job["claimOwner"], "swarm-poll-resident", "{polling_job}");
+        let early = received.recv_timeout(Duration::from_secs(2));
+        assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+            "Swarm poll returned while the actual remote member was still held: {early:?}");
+        remote_poll = Some((remote, remote_log, remote_attempt));
+    }
     if probe_wait {
-        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
-        loop {
-            let events = read_all_task_events(client, task).unwrap();
-            if events.iter().any(|row| {
-                let event = &row["event"];
-                event["type"] == "tool_start" && event["toolName"] == "poll"
-            }) {
-                break;
-            }
-            assert!(Instant::now() < deadline, "Parent did not start poll: {events:?}");
-            thread::sleep(Duration::from_millis(25));
-        }
+        wait_for_poll_start(client, task);
         let early = received.recv_timeout(Duration::from_secs(2));
         assert!(matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
             "Swarm poll returned while the actual member was still held: {early:?}");
@@ -653,7 +712,7 @@ fn run_roster_with_poll(
             let still_running = json_response(&get(api.address, &status), 200);
             assert_eq!(member_status(&still_running["data"], members[0].id), Some("running"));
         }
-    } else if probe_poll {
+    } else if probe == PollProbe::Immediate {
         let (event, output) = received.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         assert_eq!(event, "poll-live");
         let output = output.as_str().unwrap();
@@ -698,13 +757,16 @@ fn run_roster_with_poll(
         }
     }
     if probe_poll {
-        if probe == PollProbe::Wait {
+        if matches!(probe, PollProbe::Wait | PollProbe::CrossResident) {
             let (event, value) = received.recv_timeout(Duration::from_secs(15))
                 .expect("committed member completion woke poll before its deadline");
             assert_eq!(event, "poll-live");
             let output = value.as_str().unwrap();
             assert!(output.contains("\"agent_status\":\"completed\"") && output.contains(CHILD_RESULT), "{output}");
             assert!(output.contains(&format!("\"swarm_run_id\":\"{run}\"")), "{output}");
+        }
+        if let Some((mut remote, log, attempt)) = remote_poll {
+            wait_for_resident_attempt(client, &attempt, &mut remote, &log);
         }
         if probe != PollProbe::Stop {
             wait_for_resident_attempt(client, attempt, &mut resident, &log_path);

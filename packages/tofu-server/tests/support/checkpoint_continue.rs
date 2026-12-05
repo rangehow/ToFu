@@ -86,7 +86,8 @@ fn resident_child() {
         storage_config: root.join("resident-storage.json"),
         data_root: root.join("data"),
         provider_base_url: std::env::var("TOFU_CHECKPOINT_MOCK").ok(),
-        worker_id: Some("checkpoint-fixture-resident".into()),
+        worker_id: Some(std::env::var("TOFU_FIXTURE_WORKER_ID")
+            .unwrap_or_else(|_| "checkpoint-fixture-resident".into())),
         control_file: None,
         state_file: std::env::var_os("TOFU_TEST_GUIDANCE_STATE").map(PathBuf::from),
         proxy_url: None,

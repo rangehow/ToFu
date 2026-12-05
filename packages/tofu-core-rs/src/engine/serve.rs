@@ -108,6 +108,7 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
@@ -3447,7 +3448,7 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                                         scheduled_provider.as_ref().map(|provider| provider as &dyn ProviderPort),
                                     );
                                     scheduled_compaction::Scope::new(
-                                        &ctx.client, &identity, &claim, summary,
+                                        &ctx.client, &identity, &claim, &ctx.registry, summary,
                                         view.scheduled_request_id().map(str::to_owned),
                                     )
                                 });

@@ -110,7 +110,9 @@ pub const OWNER_METHODS: [&str; 17] = [
 ];
 
 /// Resident `tofu-engine serve` owner-scoped control methods (empty `taskId`).
-pub const RESIDENT_OWNER_METHODS: [&str; 4] = ["health", "active_turns", "wake", "shutdown"];
+pub const RESIDENT_OWNER_METHODS: [&str; 5] = [
+    "health", "active_turns", "wake", "scheduled_compaction_hint", "shutdown",
+];
 /// Resident `tofu-engine serve` task-scoped control methods (non-empty `taskId`).
 pub const RESIDENT_TASK_METHODS: [&str; 2] = ["steer", "abort"];
 
@@ -722,6 +724,14 @@ struct ActiveTurnEntry {
     steers: VecDeque<Value>,
     guidance_answers: VecDeque<String>,
     client_tool_calls: HashMap<String, Arc<PendingClientTool>>,
+    compaction_retry: Option<CompactionRetry>,
+}
+
+struct CompactionRetry {
+    generation: Arc<()>,
+    tenant: String,
+    catalog_revision: u64,
+    request_id: Option<String>,
 }
 
 /// RAII guard that automatically unregisters an active Turn when dropped.
@@ -858,6 +868,7 @@ impl ActiveTurnRegistry {
                 steers: VecDeque::new(),
                 guidance_answers: VecDeque::new(),
                 client_tool_calls: HashMap::new(),
+                compaction_retry: None,
             },
         );
         Ok(ActiveTurnGuard {
@@ -1307,6 +1318,71 @@ impl ActiveTurnRegistry {
 
     pub fn active_count(&self) -> usize {
         self.turns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub(super) fn begin_compaction_retry(
+        &self,
+        task: &str,
+        attempt: &str,
+        tenant: &str,
+        catalog_revision: u64,
+    ) {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = turns.get_mut(task).filter(|turn| {
+            turn.attempt_id == attempt && !turn.cancel.is_cancelled()
+        }) {
+            entry.compaction_retry = Some(CompactionRetry {
+                generation: Arc::new(()),
+                tenant: tenant.to_owned(),
+                catalog_revision,
+                request_id: None,
+            });
+        }
+    }
+
+    pub(super) fn end_compaction_retry(&self, task: &str, attempt: &str) -> Option<String> {
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = turns.get_mut(task).filter(|turn| turn.attempt_id == attempt)?;
+        entry.compaction_retry.take()?.request_id
+    }
+
+    fn attach_scheduled_compaction(
+        &self,
+        owner: u64,
+        tenant: &str,
+        conversation: &str,
+        request_id: &str,
+        verify: impl FnOnce(u64) -> bool,
+    ) -> Option<String> {
+        let (task, attempt, generation, revision) = {
+            let turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+            let mut candidates = turns.values().filter_map(|entry| {
+                let retry = entry.compaction_retry.as_ref()?;
+                (entry.owner_user_id == owner
+                    && entry.conversation_id == conversation
+                    && retry.tenant == tenant
+                    && !entry.cancel.is_cancelled())
+                .then_some((entry, retry))
+            });
+            let (entry, retry) = candidates.next()?;
+            if candidates.next().is_some() {
+                return None;
+            }
+            (entry.task_id.clone(), entry.attempt_id.clone(), Arc::clone(&retry.generation), retry.catalog_revision)
+        };
+        if !verify(revision) {
+            return None;
+        }
+        let mut turns = self.turns.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = turns.get_mut(&task).filter(|entry| {
+            entry.attempt_id == attempt && !entry.cancel.is_cancelled()
+        })?;
+        let retry = entry.compaction_retry.as_mut().filter(|retry| Arc::ptr_eq(&retry.generation, &generation))?;
+        if retry.request_id.as_deref().is_some_and(|id| id != request_id) {
+            return None;
+        }
+        retry.request_id = Some(request_id.to_owned());
+        Some(attempt)
     }
 
     /// List live Turns belonging strictly to `owner_user_id`.
@@ -2297,6 +2373,23 @@ impl ControlHandler for ResidentControlHandler {
             "active_turns" => Ok(json!({
                 "turns": self.registry.list_owned(request.owner_id),
             })),
+            "scheduled_compaction_hint" => {
+                let tenant = request.params["tenantId"].as_str().ok_or("control_refused")?;
+                let conversation = request.params["conversationId"].as_str().ok_or("control_refused")?;
+                let marker = request.params["requestId"].as_str().ok_or("control_refused")?;
+                let Some(client) = self.storage_client.get().filter(|client| {
+                    !closing && client.owner_id() == request.owner_id
+                }) else {
+                    return Ok(Value::Null);
+                };
+                Ok(self.registry.attach_scheduled_compaction(
+                    request.owner_id, tenant, conversation, marker, |revision| {
+                        super::serve::verify_scheduled_compaction_hint(
+                            client, request.owner_id, tenant, conversation, marker, revision,
+                        )
+                    },
+                ).map_or(Value::Null, |attempt| json!({"requestId": marker, "attemptId": attempt})))
+            }
             "wake" => {
                 let mut dispatched_attempt_id = Value::Null;
                 if let Some(attempt_id) = request
@@ -2882,6 +2975,15 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                         .get("attemptId")
                         .and_then(Value::as_str)
                         .is_some_and(|id| !id.is_empty() && id.chars().count() <= 128))
+        }
+        "scheduled_compaction_hint" => {
+            params.len() == 3
+                && params.get("tenantId").and_then(Value::as_str).is_some_and(|id| id.len() <= 128)
+                && ["conversationId", "requestId"].iter().all(|key| {
+                    params.get(*key).and_then(Value::as_str).is_some_and(|id| {
+                        !id.is_empty() && id.len() <= 128
+                    })
+                })
         }
         "steer" => {
             params

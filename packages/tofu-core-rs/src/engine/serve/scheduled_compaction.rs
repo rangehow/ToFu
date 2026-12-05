@@ -8,10 +8,12 @@ use tofu_contracts::scheduled_compaction::{MarkerClaim, CLAIM, NAMESPACE};
 use tofu_storage_client::StorageV2Client;
 use tofu_turn_lifecycle::diagnostic::scheduled_compaction_key;
 
-use crate::engine::context::{ContextBudgetConfig, ScheduledSummary, ScheduledSummarySource};
+use crate::engine::context::{can_schedule_summary, ContextBudgetConfig, ScheduledSummary, ScheduledSummarySource};
 use crate::engine::ports::ProviderPort;
 use crate::engine::provider_routing::ModelRoutingStore;
+use crate::engine::resident::ActiveTurnRegistry;
 use crate::engine::storage_v2::{StorageIdentity, WorkerClaim};
+use crate::engine::types::Message;
 
 pub(super) struct Quote {
     pub(super) budget: ContextBudgetConfig,
@@ -23,9 +25,11 @@ pub(super) struct Scope<'a> {
     client: &'a Arc<StorageV2Client>,
     identity: &'a StorageIdentity,
     worker: &'a WorkerClaim,
+    registry: &'a ActiveTurnRegistry,
     summary: Option<(&'a Quote, &'a dyn ProviderPort)>,
     inherited: Option<String>,
     claimed: Mutex<Option<Marker>>,
+    next_hint: Mutex<Option<String>>,
 }
 
 impl<'a> Scope<'a> {
@@ -33,6 +37,7 @@ impl<'a> Scope<'a> {
         client: &'a Arc<StorageV2Client>,
         identity: &'a StorageIdentity,
         worker: &'a WorkerClaim,
+        registry: &'a ActiveTurnRegistry,
         summary: Option<(&'a Quote, &'a dyn ProviderPort)>,
         inherited: Option<String>,
     ) -> Option<Self> {
@@ -40,9 +45,11 @@ impl<'a> Scope<'a> {
             client,
             identity,
             worker,
+            registry,
             summary,
             inherited,
             claimed: Mutex::new(None),
+            next_hint: Mutex::new(None),
         })
     }
 
@@ -54,6 +61,22 @@ impl<'a> Scope<'a> {
 }
 
 impl ScheduledSummarySource for Scope<'_> {
+    fn begin_reply_retry(&self, messages: &[Message]) {
+        let Some((quote, _)) = self.summary else { return };
+        if self.claimed.lock().unwrap_or_else(|poison| poison.into_inner()).is_none()
+            && can_schedule_summary(&quote.budget, messages)
+        {
+            self.registry.begin_compaction_retry(
+                &self.identity.task_id, &self.identity.attempt_id, &quote.tenant, quote.revision,
+            );
+        }
+    }
+
+    fn end_reply_retry(&self) {
+        *self.next_hint.lock().unwrap_or_else(|poison| poison.into_inner()) = self
+            .registry.end_compaction_retry(&self.identity.task_id, &self.identity.attempt_id);
+    }
+
     fn claim(&self) -> Option<ScheduledSummary<'_>> {
         let mut current = self
             .claimed
@@ -62,7 +85,11 @@ impl ScheduledSummarySource for Scope<'_> {
         if current.is_some() {
             return None;
         }
+        let hint = self.next_hint.lock().unwrap_or_else(|poison| poison.into_inner()).take();
         let marker = Marker::read(self.client, self.identity)?;
+        if hint.is_some_and(|target| target != marker.request_id) {
+            return None;
+        }
         if self.inherited.as_deref() == Some(marker.request_id.as_str()) {
             marker.retire(self.client);
             return None;
@@ -98,11 +125,15 @@ pub(super) struct Marker {
 
 impl Marker {
     pub(super) fn read(client: &StorageV2Client, identity: &StorageIdentity) -> Option<Self> {
-        let owner = i64::try_from(identity.owner_user_id).ok()?;
-        let key = scheduled_compaction_key(&identity.conversation_id, owner);
+        Self::read_owned(client, identity.owner_user_id, &identity.conversation_id)
+    }
+
+    fn read_owned(client: &StorageV2Client, owner: u64, conversation: &str) -> Option<Self> {
+        let owner = i64::try_from(owner).ok()?;
+        let key = scheduled_compaction_key(conversation, owner);
         let selector = json!({
             "namespace":NAMESPACE, "key":key, "user_id":owner,
-            "conversation_id":identity.conversation_id,
+            "conversation_id":conversation,
         });
         let row = client
             .query("record.get", selector.as_object(), None, None)
@@ -111,7 +142,7 @@ impl Marker {
         let request = value["requestId"].as_str()?;
         let version = row["version"].as_u64().filter(|version| *version > 0)?;
         if value["owner"] != owner
-            || value["conversationId"] != identity.conversation_id
+            || value["conversationId"] != conversation
             || request.is_empty()
             || request.len() > 128
             || !request
@@ -168,6 +199,22 @@ impl Marker {
         payload["expected_value"] = self.value.clone();
         payload
     }
+}
+
+pub(super) fn verify_hint(
+    client: &StorageV2Client,
+    owner: u64,
+    tenant: &str,
+    conversation: &str,
+    marker: &str,
+    catalog_revision: u64,
+) -> bool {
+    Marker::read_owned(client, owner, conversation).is_some_and(|record| {
+        record.request_id == marker && record.value[CLAIM].is_null()
+            && client.get_authority(owner, tenant).ok().flatten().is_some_and(|catalog| {
+                catalog["revision"].as_u64() == Some(catalog_revision)
+            })
+    })
 }
 
 fn command_id(action: &str, payload: &Value) -> String {

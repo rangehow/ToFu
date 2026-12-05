@@ -279,6 +279,17 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn scoped_worker_watch_returns_only_cancellations_for_its_owner() {
+        let hints = BTreeSet::from([
+            Hint::Task(11, "owned-attempt".into()),
+            Hint::Task(12, "foreign-attempt".into()),
+        ]);
+        assert_eq!(encode_hints(&hints, Some(11)), json!(["owned-attempt"]));
+        assert_eq!(encode_hints(&hints, Some(12)), json!(["foreign-attempt"]));
+        assert_eq!(encode_hints(&hints, Some(13)), json!([]));
+    }
+
+    #[test]
     fn scoped_swarm_result_watch_accepts_only_the_exact_owner_conversation_and_run() {
         let control = WorkerControl::default();
         let run = format!("swarm-run:{}", "a".repeat(64));

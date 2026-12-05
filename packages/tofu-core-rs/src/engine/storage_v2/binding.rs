@@ -658,7 +658,7 @@ pub fn start_attempt(
     command_id: &str,
 ) -> Result<Value, StoreError> {
     start_attempt_with_project_grant(
-        client, owner_user_id, attempt_id, task_id, claim, worker_process, false, command_id,
+        client, owner_user_id, attempt_id, task_id, claim, worker_process, false, false, command_id,
     )
 }
 
@@ -671,6 +671,7 @@ pub(crate) fn start_attempt_with_project_grant(
     claim: &WorkerClaim,
     worker_process: Option<Value>,
     segmented_project_grant: bool,
+    native_automation_event: bool,
     command_id: &str,
 ) -> Result<Value, StoreError> {
     if owner_user_id == 0 || client.owner_id() != owner_user_id {
@@ -687,6 +688,9 @@ pub(crate) fn start_attempt_with_project_grant(
     }
     if let Some(process) = worker_process {
         payload["worker_process"] = process;
+    }
+    if native_automation_event {
+        payload["native_automation_event"] = Value::Bool(true);
     }
     client
         .command(

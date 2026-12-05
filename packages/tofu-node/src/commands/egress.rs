@@ -433,7 +433,7 @@ fn public_page_request(
     params: &Value,
     scope: tofu_resource_fabric::network::public_page::PublicWebScope,
 ) -> Value {
-    use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebShare};
+    use tofu_resource_fabric::network::public_page::{PublicPage, PublicWebShare, PAGE_REQUEST_TIMEOUT};
 
     if params["method"] != "GET" {
         return json!({"error": "Webpage exports only support GET"});
@@ -447,17 +447,17 @@ fn public_page_request(
     }) {
         return json!({"error": "This webpage is not shared by the node at the requested scope"});
     }
-    let timeout = match timeout_seconds(params, 30_000, 1.0, 60.0) {
+    let timeout = match timeout_seconds(params, PAGE_REQUEST_TIMEOUT.as_millis() as i64, 1.0, 60.0) {
         Ok(seconds) => Duration::from_secs_f64(seconds),
         Err(error) => return json!({"error": error}),
     };
     let outcome = crate::http::request_public_page(&page, "GET", timeout)
         .ok()
         .and_then(public_page_response);
-    outcome.unwrap_or_else(|| json!({"error": "The node could not read the shared webpage"}))
+    outcome.map_or_else(|| json!({"error": "The node could not read the shared webpage"}), |reply| json!(reply))
 }
 
-fn public_page_response(response: ureq::Response) -> Option<Value> {
+pub(crate) fn public_page_response(response: ureq::Response) -> Option<tofu_resource_fabric::network::public_page::PublicPageReply> {
     use tofu_resource_fabric::network::public_page::PublicPageReply;
 
     if response.header("Content-Encoding").is_some_and(|encoding| {
@@ -485,7 +485,7 @@ fn public_page_response(response: ureq::Response) -> Option<Value> {
     reply.truncated = body.len() > body_capacity;
     body.truncate(body_capacity);
     reply.body_b64 = base64::engine::general_purpose::STANDARD.encode(body);
-    serde_json::to_value(reply).ok()
+    Some(reply)
 }
 
 /// One HTTP request for the server. Transport failures report status zero.

@@ -21,6 +21,8 @@ const SITE_TARGET_PREFIX: &str = "public-site:";
 pub const MAX_TARGET_BYTES: usize = 512;
 /// Existing Desktop buffered-result envelope, including JSON and base64.
 pub const MAX_REPLY_BYTES: usize = 500_000;
+/// Existing paired public page request deadline, also used for local reads.
+pub const PAGE_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PublicPage(Url);
@@ -210,7 +212,22 @@ pub fn place_public_page(
     provider_supports_scope: impl Fn(&NodeId, PublicWebScope) -> bool,
     now: f64,
 ) -> Result<(NetworkPlacementDecision, PublicWebScope)> {
-    let consumer = &inventory.home.node_id;
+    place_public_page_for(
+        inventory,
+        &inventory.home.node_id,
+        page,
+        provider_supports_scope,
+        now,
+    )
+}
+
+pub fn place_public_page_for(
+    inventory: &Inventory,
+    consumer: &NodeId,
+    page: &PublicPage,
+    provider_supports_scope: impl Fn(&NodeId, PublicWebScope) -> bool,
+    now: f64,
+) -> Result<(NetworkPlacementDecision, PublicWebScope)> {
     let request = NetworkPlacementRequest {
         task_id: None,
         task_scope: None,
@@ -222,7 +239,7 @@ pub fn place_public_page(
         data_classification: DataClassification::Public,
         requires_source_egress: false,
         preferred_provider_nodes: Vec::new(),
-        // Home already attempted the ordinary network path.
+        // The consumer has already attempted its ordinary network path.
         excluded_provider_nodes: [consumer.clone()].into(),
     };
     let shares: Vec<_> = public_web_shares(page).collect();
@@ -249,6 +266,15 @@ pub fn place_public_page(
             FabricError::new(codes::INVALID, "web placement requires an approved export")
         })?;
     Ok((decision, scope))
+}
+
+pub const PEER_PAGE_PATH: &str = "/api/desktop/public-page";
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerPageRequest {
+    pub node_id: NodeId,
+    pub url: String,
 }
 
 /// The paired node returns only fields needed to extract a page. The relay

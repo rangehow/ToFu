@@ -9,6 +9,7 @@
 pub mod adapter;
 pub mod codex_login;
 pub mod egress;
+pub(crate) use egress::public_page_response;
 pub mod exec;
 pub mod files;
 pub mod gui;

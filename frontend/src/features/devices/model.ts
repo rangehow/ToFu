@@ -481,9 +481,9 @@ export type ResourceChangeIntent =
   | { operation: 'register_ssh'; host: string; user: string; host_key_sha256: string;
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
-  | { operation: 'share_public_page'; endpoint: string }
+  | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_public_page'; endpoint: string }
-  | { operation: 'share_public_site'; endpoint: string }
+  | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
   | { operation: 'prepare_colab'; requirements?: Partial<ColabSpec> }
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;

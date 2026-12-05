@@ -133,7 +133,7 @@ pub(super) async fn handle(
         Err(_) => return v4_internal_error(method, "RunServiceError", path, request_id),
     };
     let [start, finish] = run.events;
-    let events = [start].into_iter().chain(run.branch_events).chain([finish]);
+    let events = [start].into_iter().chain(run.control_events).chain([finish]);
     if !durable {
         super::live_replay::publish(
             routes, owner_id, tenant, &run_id, request_id, run.result, events.collect(),

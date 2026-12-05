@@ -400,19 +400,9 @@ pub fn execution_start_plan(
     start_id: &str,
     initial_context: &str,
 ) -> Value {
-    let mut context = initial_context.to_string();
-    if context.trim().is_empty() {
-        if let Some(seed) = nodes
-            .get(start_id)
-            .and_then(|n| n.get("params"))
-            .and_then(|p| p.get("seed"))
-            .and_then(Value::as_str)
-        {
-            if !seed.trim().is_empty() {
-                context = seed.to_string();
-            }
-        }
-    }
+    let context = nodes.get(start_id).map_or(initial_context, |start| {
+        tofu_contracts::orchestration_parallel_control::start_context(initial_context, start)
+    });
     let name = definition.get("name").cloned().unwrap_or(Value::Null);
     json!({
         "context": context,
@@ -499,7 +489,7 @@ pub struct ControlFlowRun {
     pub inspection: Value,
     pub result: Value,
     pub events: [Value; 2],
-    pub branch_events: Vec<Value>,
+    pub control_events: Vec<Value>,
 }
 
 struct LinearFlow {
@@ -1023,7 +1013,45 @@ pub fn start_control_flow(
     definition: &Value,
     input: &str,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
+    if definition["nodes"].as_array().is_some_and(|nodes| {
+        nodes.iter().any(|node| node["type"] == "control" && node["kind"] == "parallel")
+    }) {
+        return start_parallel_control_flow(definition, input);
+    }
     run_control_flow(definition, input, true)
+}
+
+fn start_parallel_control_flow(
+    definition: &Value,
+    input: &str,
+) -> Result<ControlFlowRun, ControlFlowRunError> {
+    use tofu_contracts::orchestration_parallel_control;
+    use ControlFlowRunError::RequiresResidentExecutor;
+
+    let started = Instant::now();
+    let (definition, inspection) = prepare_definition(definition, false);
+    let Some(definition) = definition else {
+        return Err(ControlFlowRunError::InvalidDefinition(inspection));
+    };
+    let proof = orchestration_parallel_control::plan(
+        definition.as_object().ok_or(RequiresResidentExecutor)?,
+    ).ok_or(RequiresResidentExecutor)?;
+    let nodes = definition["nodes"].as_array().ok_or(RequiresResidentExecutor)?
+        .iter().filter_map(|node| Some((node["id"].as_str()?.to_owned(), node.clone())))
+        .collect();
+    let graph = GraphNavigator::from_edges(
+        nodes, definition["edges"].as_array().ok_or(RequiresResidentExecutor)?,
+    );
+    let branches = proof.branches.iter().map(|id| (*id).to_owned()).collect::<Vec<_>>();
+    if graph.find_common_barrier(&branches).as_deref() != Some(proof.join_id) {
+        return Err(RequiresResidentExecutor);
+    }
+    let start = execution_start_plan(&definition, &graph.nodes, proof.start_id, input);
+    let context = proof.final_context(input);
+    let event = proof.event();
+    Ok(finish_control_flow(
+        definition, inspection, start["flow_start_event"].clone(), &context, started, vec![event],
+    ))
 }
 
 fn run_control_flow(
@@ -1032,43 +1060,47 @@ fn run_control_flow(
     admit_branch: bool,
 ) -> Result<ControlFlowRun, ControlFlowRunError> {
     let plan = prepare_linear_flow(definition, input, false, admit_branch, false)?;
+    Ok(finish_control_flow(
+        plan.definition, plan.inspection, plan.start_event, &plan.context, plan.started, plan.branch_events,
+    ))
+}
+
+fn finish_control_flow(
+    definition: Value,
+    inspection: Value,
+    start_event: Value,
+    context: &str,
+    started: Instant,
+    control_events: Vec<Value>,
+) -> ControlFlowRun {
     let outcome = classify_terminal_outcome("completed", "", "", "", None, &[], &[]);
     let finish = execution_finish_plan(
         &outcome.as_dict(),
         0,
-        plan.started.elapsed().as_secs_f64(),
-        &plan.context,
+        started.elapsed().as_secs_f64(),
+        context,
         &Value::Null,
     );
     let mut result = finish["result_base"].clone();
     for field in ["transcript", "trace", "loop_exits", "artifacts"] {
         result[field] = json!([]);
     }
-    Ok(ControlFlowRun {
-        definition: plan.definition,
-        inspection: plan.inspection,
+    ControlFlowRun {
+        definition,
+        inspection,
         result,
         events: [
-            plan.start_event,
+            start_event,
             finish["flow_complete_event"].clone(),
         ],
-        branch_events: plan.branch_events,
-    })
+        control_events,
+    }
 }
 
 // ── Parallel runtime helpers (parallel_runtime.py) ──────────────────────
 
 pub fn parallel_merge(context: &str, outputs: &[String]) -> String {
-    let mut merged = context.to_string();
-    for out in outputs {
-        if merged.is_empty() {
-            merged.push_str(out);
-        } else {
-            merged.push_str("\n\n");
-            merged.push_str(out);
-        }
-    }
-    merged
+    tofu_contracts::orchestration_parallel_control::merge_outputs(context, outputs.iter().map(String::as_str))
 }
 
 pub fn parallel_branch_failure(branch_id: &str, error_type: &str, error_msg: &str) -> Value {

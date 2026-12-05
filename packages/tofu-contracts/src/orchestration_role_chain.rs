@@ -160,6 +160,8 @@ impl Cursor {
 /// A branch pick must be the first authored edge of the effect-free path.
 pub fn completed_control_events<'a>(
     definition: &Map<String, Value>,
+    input: &str,
+    final_text: &str,
     events: &'a Value,
 ) -> Option<&'a [Value]> {
     let events = events.as_array()?.as_slice();
@@ -176,8 +178,9 @@ pub fn completed_control_events<'a>(
     let Some(nodes) = definition.get("nodes").and_then(Value::as_array) else {
         return middle.is_empty().then_some(events);
     };
+    let has_subflow = nodes.iter().any(|node| node["type"] == "subflow");
     let expanded;
-    let definition = if nodes.iter().any(|node| node["type"] == "subflow") {
+    let definition = if has_subflow {
         expanded = crate::orchestration_subflow::expand_subflows(
             &Value::Object(definition.clone()),
             &Map::new(), 0, &|_| {},
@@ -189,6 +192,21 @@ pub fn completed_control_events<'a>(
     let nodes = definition.get("nodes")?.as_array()?;
     if nodes.iter().any(|node| node["type"] == "subflow") {
         return None;
+    }
+    if nodes.iter().any(|node| node["kind"] == "parallel") {
+        if has_subflow {
+            return None;
+        }
+        let [fork] = middle else {
+            return None;
+        };
+        let plan = crate::orchestration_parallel_control::plan(definition)?;
+        return (fork == &plan.event()
+            && start["nodes"] == nodes.len()
+            && start.get("name") == definition.get("name")
+            && finish["agents_run"] == 0
+            && plan.matches_final(input, final_text))
+            .then_some(events);
     }
     if middle.is_empty() && !nodes.iter().any(|node| node["kind"] == "branch") {
         return Some(events);

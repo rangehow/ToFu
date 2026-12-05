@@ -408,6 +408,24 @@ impl Bridge {
         }
     }
 
+    /// Keep the existing handle available until its transport confirms closure.
+    /// A timed-out owner request can retry under the same per-name lock.
+    pub(crate) async fn disconnect_saved_server(&self, name: &str) -> bool {
+        let lock = self.reconnect_lock(name);
+        let _guard = lock.lock().await;
+        let session = self.lock().servers.get(name).and_then(|handle| handle.session.clone());
+        if let Some(session) = session {
+            if !session.is_transport_closed()
+                && (tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close()).await.is_err()
+                    || !session.is_transport_closed())
+            {
+                return false;
+            }
+        }
+        self.detach_server(name, true, false);
+        true
+    }
+
     /// `_disconnect_one`: close one transport (bounded). `forget` drops the
     /// breaker and stored configuration (explicit user removal);
     /// `preserve_catalog` keeps the handle and catalog (idle parking).
@@ -421,10 +439,35 @@ impl Bridge {
         if forget && preserve_catalog {
             return Err("forget and preserve_catalog are mutually exclusive".into());
         }
+        let Some(session) = self.detach_server(name, forget, preserve_catalog) else {
+            return Ok(true);
+        };
+        if tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close())
+            .await
+            .is_err()
+        {
+            self.hooks.log(
+                "warning",
+                &format!(
+                    "[MCP] Disconnect {name} did not complete within {}s — force-cancelling owner task",
+                    crate::pyjson::float_repr(MCP_DISCONNECT_TIMEOUT.as_secs_f64())
+                ),
+            );
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    fn detach_server(
+        &self,
+        name: &str,
+        forget: bool,
+        preserve_catalog: bool,
+    ) -> Option<Arc<dyn Session>> {
         if !preserve_catalog {
             self.credential_teardown(name);
         }
-        let session = {
+        {
             let mut state = self.lock();
             let session = if preserve_catalog {
                 state.servers.get_mut(name).and_then(|h| h.session.take())
@@ -448,24 +491,7 @@ impl Bridge {
             }
             state.probe_method.remove(name);
             session
-        };
-        let Some(session) = session else {
-            return Ok(true);
-        };
-        if tokio::time::timeout(MCP_DISCONNECT_TIMEOUT, session.close())
-            .await
-            .is_err()
-        {
-            self.hooks.log(
-                "warning",
-                &format!(
-                    "[MCP] Disconnect {name} did not complete within {}s — force-cancelling owner task",
-                    crate::pyjson::float_repr(MCP_DISCONNECT_TIMEOUT.as_secs_f64())
-                ),
-            );
-            return Ok(false);
         }
-        Ok(true)
     }
 
     /// `disconnect_all`: close every transport, then clear all lifecycle state.
@@ -547,11 +573,13 @@ impl Bridge {
         };
         let lock = self.reconnect_lock(name);
         let _guard = lock.lock().await;
-        let current = self
-            .lock()
-            .servers
-            .get(name)
-            .and_then(|h| h.session.clone());
+        let current = {
+            let state = self.lock();
+            if !state.servers.contains_key(name) && !state.configs.contains_key(name) {
+                return Err(format!("MCP server {name} was disconnected while waiting to reconnect"));
+            }
+            state.servers.get(name).and_then(|handle| handle.session.clone())
+        };
         if let Some(current) = current {
             if old.as_ref().is_none_or(|old| !same_session(old, &current)) {
                 self.hooks.log(

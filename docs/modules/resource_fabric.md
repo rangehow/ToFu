@@ -201,45 +201,47 @@ Key invariants enforced in `packages/tofu-resource-fabric/src/network/`:
   probes only explicitly registered targets — never scans LAN/subnet ranges.
 ### Shared public webpage reads
 
-**Problem.** A paired node could report that it could reach an endpoint, but
-the ordinary conversation had no way to read the page through that node.
+**Problem.** A paired node may have a working route to a public site when
+Home cannot connect. When resources and authorization are expressed per
+page, every new path on the site requires a separate approval.
 
-**Decision.** On Linux Home, `web_fetch` and its `fetch_url` alias use the
-ordinary connection first. After a DNS or TCP connection failure, they
-may dispatch one credential-free GET through an authorized, connected native
-node. Home uses the existing network placement authority and paired desktop
-command queue. Each request checks the current Home grant, device ceiling,
-node credential, fresh reachable observation, and the node's own declaration
-of the same URL. The paired process checks its local export and egress switch
-before opening the connection. Home rejects cross-owner requests on the
-process-local socket and accepts the current execution process. Normal extraction, cancellation, and redirect validation
-also apply to replies from a paired node.
+**Decision.** On Linux Home, `web_fetch` and `fetch_url` try the ordinary
+connection first. After a DNS or TCP connection failure, Resource Fabric
+selects one eligible paired node. Its grant, current credential, egress
+ceiling, live connection, and matching reachability evidence must support the
+request. The node also checks its current local declaration before reading
+the page with its existing outbound route.
 
-A public web share covers an exact HTTP(S) URL with no query, fragment, or
-credentials. On the paired node, run `tofu node config share-page <URL>`.
-This declares the URL and the node probes it automatically. The node and
-Home egress switches still apply. In the normal conversation, ask Tofu to
-share that URL. The `resource_change` tool returns a review link. One Home
-confirmation grants access through the live, eligible nodes that already
-offer the same URL. It writes explicit provider grants to the existing
-`network_exports` authority. Subsequent web reads only need the URL.
+Public reads use credential-free HTTP(S) GET requests. Eligible URLs contain
+no query, fragment, or credentials. A page share covers one canonical URL.
+A site share covers an HTTP origin defined by scheme, host, and effective
+port. Its root probe has a distinct target identity from a page probe at the
+same URL. A recorded denial for a requested page still applies to a site
+route for that page. A received HTTP response ends route selection. A
+redirect is admitted and authorized independently at its new destination.
 
-Ask in chat to withdraw the URL to revoke the Home grants in one review.
-The node operator can also run `tofu node config unshare-page <URL>`.
-The paired connection advertises the `fabric_public_page` feature in its
-poll. The current execution authority exposes this path to personal Home
-conversations on Linux. Managed tenant-bound execution requires a tenant
-identity at the process boundary.
+On the paired node, use `tofu node config share-site <URL>` or
+`tofu node config share-page <URL>` to advertise the scope. The node probes
+the declaration automatically. In ordinary chat, ask Tofu to share the
+site or page using its URL. The `resource_change` review displays the scope
+and its canonical URL. One confirmation creates provider grants for the
+connected eligible nodes that already offer that scope. Reading a page
+then needs only its URL. The resource center shows the site origin and
+current evidence in the network view.
 
-Once an HTTP response is available, its result takes precedence over any
-alternative path. A redirect re-enters ordinary URL admission and receives
-a separate authorization if it also needs a relay. Responses use the existing
-buffered Desktop result envelope and report truncation.
+The owner can revoke the same scope through chat. A node can withdraw its
+advertisement with `tofu node config unshare-site <URL>` or
+`tofu node config unshare-page <URL>`. Page and site grants settle
+independently. Site commands use the paired protocol's `fabric_public_site`
+capability. Page commands retain `fabric_public_page`. The current
+process-local relay accepts the owner and execution process of a personal
+Linux Home. Tenant-bound execution requires a tenant identity at that
+boundary. The existing buffered Desktop response limit applies.
 
-Alternative designs considered included an origin-wide proxy, transferring
-the task to the node, and selecting a route in the conversation before each
-fetch. Exact-page sharing avoids forwarding task payloads or requiring
-explicit node selection for routine reads.
+An origin-wide tunnel would admit additional methods and payloads. The
+chosen scope describes public reads and keeps the destination explicit.
+Selecting a node in chat for every read would also duplicate the existing
+routing authority.
 
 ## Unified Resource Graph & 5D joint scheduling
 

@@ -56,6 +56,13 @@ export function openResourceChange(
       renderApproval(current, t(sharing ? 'devicesPage.change.sharePublicPageReview' : 'devicesPage.change.revokePublicPageReview'));
       return;
     }
+    if (intent.operation === 'share_public_site' || intent.operation === 'revoke_public_site') {
+      const sharing = intent.operation === 'share_public_site';
+      body.append(el('h3', '', t(sharing ? 'devicesPage.change.sharePublicSite' : 'devicesPage.change.revokePublicSite')));
+      renderFacts([[t('devicesPage.change.publicSiteUrl'), intent.endpoint]]);
+      renderApproval(current, t(sharing ? 'devicesPage.change.sharePublicSiteReview' : 'devicesPage.change.revokePublicSiteReview'));
+      return;
+    }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
       return;

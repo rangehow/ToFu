@@ -221,6 +221,7 @@ pub struct ResolvedProviderRoute {
     pub extra_headers: Vec<(String, String)>,
     pub inference_profile: Option<Value>,
     pub max_output_tokens: Option<u64>,
+    pub context_window: Option<u64>,
     pub revision: u64,
 }
 
@@ -241,6 +242,7 @@ impl fmt::Debug for ResolvedProviderRoute {
             .field("api_key", &"[redacted]")
             .field("extra_header_names", &header_names)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("context_window", &self.context_window)
             .field("revision", &self.revision)
             .finish()
     }
@@ -1081,6 +1083,11 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 .get("max_output_tokens")
                 .and_then(Value::as_u64)
                 .filter(|&v| v > 0);
+            let context_window = candidate
+                .offering
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .filter(|&window| window > 0);
 
             resolved.push(ResolvedProviderRoute {
                 provider_id: candidate.provider_id,
@@ -1120,6 +1127,7 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                 extra_headers,
                 inference_profile,
                 max_output_tokens,
+                context_window,
                 revision: row_rev,
             });
         }
@@ -2016,6 +2024,7 @@ mod tests {
         assert_eq!(chat.wire_model_id, "gpt-4.1-2025-04-14");
         assert_eq!(chat.api_key, "sk-openai-secret-1234567890");
         assert_eq!(chat.max_output_tokens, Some(16384));
+        assert_eq!(chat.context_window, Some(128_000));
         assert!(chat
             .extra_headers
             .contains(&("X-Conn".into(), "chat-conn".into())));
@@ -2056,6 +2065,41 @@ mod tests {
         assert_eq!(anthropic.base_url, "https://api.anthropic.com");
         assert_eq!(anthropic.wire_model_id, "claude-sonnet-4-20250514");
         assert_eq!(anthropic.api_key, "sk-ant-raw-secret-abcdef12345");
+    }
+
+    #[test]
+    fn preserves_each_authorized_offerings_own_context_capacity() {
+        let key = test_fernet_key();
+        let credential = seal_secret("fixture-key", 7, "sec-openai-1", &key, [1u8; 16], 100)
+            .unwrap();
+        let mut authority = sample_authority_for_dialects(json!([]), true);
+        let document = authority["document"].as_object_mut().unwrap();
+        let exact_offering = document["offerings"][0].clone();
+        let exact_deployment = document["deployments"][0].clone();
+        for (name, capacity) in [("smaller", Some(32_768)), ("unknown", None)] {
+            let mut offering = exact_offering.clone();
+            offering["offering_id"] = json!(name);
+            offering["context_window"] = json!(capacity);
+            document.get_mut("offerings").unwrap().as_array_mut().unwrap().push(offering);
+            let mut deployment = exact_deployment.clone();
+            deployment["deployment_id"] = json!(name);
+            deployment["offering_id"] = json!(name);
+            deployment["wire_model_id"] = json!(format!("gpt-4.1-{name}"));
+            document.get_mut("deployments").unwrap().as_array_mut().unwrap().push(deployment);
+        }
+        let resolver = StorageProviderResolver::new(
+            MockModelRoutingStore::new(7, Some(authority), vec![("sec-openai-1", credential)]),
+            SecretKeySource::Explicit(key),
+        );
+        let routes = resolver.resolve_all(&RouteLookup::for_model(7, "gpt-4.1")).unwrap();
+        let capacity = |id| {
+            let route = routes.iter().find(|route| route.offering_id == id).unwrap();
+            assert_eq!(route.revision, 3);
+            route.context_window
+        };
+        assert_eq!(capacity("off-gpt41"), Some(128_000));
+        assert_eq!(capacity("smaller"), Some(32_768));
+        assert_eq!(capacity("unknown"), None);
     }
 
     #[test]

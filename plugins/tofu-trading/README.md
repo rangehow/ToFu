@@ -1,5 +1,14 @@
 # tofu-trading
 
+> **Status (2026-12-06): Python backend retired, not yet ported.** The
+> zero-Python cutover removed the `tofu_trading` Python package and its test
+> suite. This directory now retains static templates/JS, design documents and
+> packaging metadata only; the Rust host does not serve `/api/v1/trading/*` or
+> the `trading-sim` runtime. The deleted tests are recorded as a coverage gap
+> in
+> [`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json).
+> The install/enable instructions below describe the retired Python plugin.
+
 Trading subsystem for **Tofu (豆腐)** — extracted from the core repo into a
 installable workspace plugin so trading keeps an explicit boundary from the
 core agent backend while changing atomically with host contracts.

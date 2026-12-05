@@ -431,7 +431,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Project-relative path or a file address in a writable Home workspace (tofu://workspace/)."},
+                "path": {"type": "string", "description": "Project-relative path or a file address in a writable registered workspace (tofu://workspace/)."},
                 "content": {"type": "string"},
                 "append": {"type": "boolean"},
                 "overwrite": {"type": "boolean"}
@@ -444,7 +444,7 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
         json!({
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "Project-relative path or a file address in a writable Home workspace (tofu://workspace/). Use one file per call for logical addresses."},
+                "path": {"type": "string", "description": "Project-relative path or a file address in a writable registered workspace (tofu://workspace/). Use one file per call for logical addresses."},
                 "target": {"type": "string"},
                 "replacement": {"type": "string"},
                 "replace_all": {"type": "boolean"},

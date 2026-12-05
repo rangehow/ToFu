@@ -201,6 +201,12 @@ async fn settle(
             .await
             .map_err(|_| integrity_err("The workspace lease worker stopped."))??;
     let lease = Arc::new(lease);
+    #[cfg(target_os = "linux")]
+    super::super::workspace_remote_write::Binding {
+        owner,
+        workspace: &placement.workspace,
+        alias: &placement.before.alias,
+    }.reconcile(routes).await.map_err(|error| Failure::CopyUnavailable(error.to_string()))?;
     let (current, mut row_version) = read_change(routes, record.owner, &record.id)
         .await?
         .ok_or_else(|| integrity_err("Missing workspace review"))?;

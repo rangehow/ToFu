@@ -57,6 +57,8 @@
     "resource_workspace_list": "read",
     "resource_workspace_export": "read",
     "resource_workspace_import": "write",
+    "resource_workspace_mutate": "write",
+    "resource_workspace_seal_mutation": "read",
     "project_list_dir": "read",
     "project_read_files": "read",
     "project_grep_search": "read",

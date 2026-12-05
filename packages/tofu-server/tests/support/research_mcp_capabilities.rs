@@ -4,6 +4,7 @@ use super::*;
 
 const CAPABILITIES: &str = "/api/v4/research/capabilities";
 const CONNECT: &str = "/api/v4/mcp/connect";
+const TOOLS: &str = "/api/v4/mcp/tools";
 
 fn owner_mcp_config(root: &Path, config: Value) {
     let directory = root.join("data/config/mcp_servers");
@@ -289,6 +290,47 @@ fn research_capabilities_reads_only_the_cached_live_owner_catalog() {
         2
     );
     assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+
+    let empty_case = root.join("mcp-empty.json");
+    std::fs::write(&empty_case, r#"{"tools":[]}"#).unwrap();
+    let empty_wire = root.join("mcp-empty-wire.log");
+    let empty = json!({"enabled":true,"command":"node","args":[replay,empty_case,empty_wire]});
+    owner_mcp_config(
+        &root,
+        json!({"fixture":settings,"offline":disabled,"empty":empty}),
+    );
+    let connected = json_response(&connect("owner-scope", "empty"), 200);
+    assert_eq!(connected["data"]["tools_count"], 0);
+    let empty_baseline = std::fs::read_to_string(&empty_wire).unwrap();
+    let tools = |path| {
+        request_with_token(
+            server.address,
+            "GET",
+            path,
+            Some("tofu_live_research_mcp_owner-scope"),
+        )
+    };
+    let inventory = json_response(&tools(TOOLS), 200);
+    let inventory = &inventory["data"];
+    assert_eq!(inventory["servers_connected"], 2);
+    assert_eq!(inventory["total"], 2);
+    let items = inventory["tools"].as_array().unwrap();
+    let enabled =
+        |name: &str| items.iter().find(|row| row["name"] == name).unwrap()["enabled"].clone();
+    assert_eq!(enabled("search"), true);
+    assert_eq!(enabled("disabled"), false);
+    let zero = json_response(&tools("/api/v4/mcp/tools?server=empty"), 200);
+    assert_eq!(zero["data"]["tools"], json!([]));
+    assert_eq!(zero["data"]["total"], 0);
+    assert_eq!(zero["data"]["servers_connected"], 2);
+    let one = json_response(&tools("/api/v4/mcp/tools?server=fixture"), 200);
+    assert_eq!(one["data"]["tools"], inventory["tools"]);
+    assert_eq!(json_response(&tools(TOOLS), 200)["data"], *inventory);
+    assert_eq!(json_response(&read(), 200)["data"]["catalog"], *catalog);
+    assert_eq!(
+        std::fs::read_to_string(&empty_wire).unwrap(),
+        empty_baseline
+    );
 
     // A published socket with the wrong process incarnation cannot authorize a read.
     incarnation["processStartTime"] = json!(ticks + 1);

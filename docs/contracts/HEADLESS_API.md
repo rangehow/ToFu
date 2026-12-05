@@ -907,12 +907,16 @@ location and the same events via its `/stream` endpoint. Send the
 The session resumes the provider using the result and writes the terminal
 record and event together. Structured model and provider-offering selections
 use the owner's model-routing authority. A plain model ID or an omitted model
-uses the existing direct route selector on TofuDB. On SQLite, client tools
-require the sidecar's owner-scoped client-tool capability and a standalone
-request with no tenant or conversation label. SQLite requires a structured
-selection that resolves to a local identity on a loopback provider with
-explicit USD rates for input, output, cache reads, and cache writes. Paid
-OpenAI Chat Completions require an authenticated wallet and enabled billing.
+uses the existing direct route selector on TofuDB when wallet billing is
+inactive. Wallet-backed client tools require a standalone request with no
+tenant or conversation label. SQLite also requires its owner-scoped sidecar
+capability for client tools. TofuDB binds wallet-backed tasks to the selected
+storage tenant.
+With an authenticated wallet and enabled billing, both authorities accept a
+structured selection for paid OpenAI Chat Completions from a local identity
+on a loopback provider. All four USD rates must be explicit. TofuDB also
+accepts authorized explicit-zero deployments in this scope. SQLite keeps its
+loopback requirement for zero-price deployments.
 The session keeps the selected deployment and revalidates its exact price
 before authorizing each physical request. Each verified round settles before
 the next client-tool handoff or successful terminal event. If actual usage
@@ -1542,7 +1546,7 @@ For native paid OpenAI Chat streams, the raw usage object must accompany an
 explicit matching finish reason and the provider's `[DONE]` marker. Conflicting
 usage, a provider error, or data after that marker leave usage unresolved.
 Resident stream reports expose the same evidence for a single physical call.
-Paid SQLite client-tool Agent sessions use an independent wallet receipt for
+Paid SQLite and TofuDB client-tool Agent sessions use an independent wallet receipt for
 each model round, tied to the same durable task identity.
 Price conversion, component sums, margin and reserve estimates reject invalid
 values or charges outside the signed microcredit range before writing a hold

@@ -3,7 +3,7 @@
 
 use super::*;
 use tofu_core_rs::engine::ports::{ProviderPort, ProviderRequest, StreamItem};
-use tofu_core_rs::engine::storage_v2::{owns_sqlite_headless_tool_record, paid_headless_round_id, PAID_CONTEXT};
+use tofu_core_rs::engine::storage_v2::{owns_sqlite_headless_tool_record, owns_tofudb_headless_tool_record, paid_headless_round_id, PAID_CONTEXT};
 use tofu_core_rs::engine::cancel::CancelToken;
 use tofu_core_rs::engine::types::ProviderOutcome;
 
@@ -94,10 +94,19 @@ impl NativeEnginePortsFactory {
             let unavailable = || HostError::LaunchFailed { detail: "Invalid paid Headless route binding".into() };
             let price: PaidHeadlessRoute = serde_json::from_value(value.clone()).map_err(|_| unavailable())?;
             let admit = self.paid_headless_admitter.as_ref().ok_or_else(unavailable)?;
+            let owns_registered_task = match client.backend() {
+                tofu_storage_client::StorageBackend::Sqlite => price.storage_tenant.is_none()
+                    && owns_sqlite_headless_tool_record(&checkpoint["record"], id, owner),
+                tofu_storage_client::StorageBackend::TofuDb => client.tenant_id().is_some_and(|tenant| {
+                    price.storage_tenant == Some(tenant)
+                        && owns_tofudb_headless_tool_record(&checkpoint["record"], id, owner, tenant)
+                }),
+                _ => false,
+            };
             if price.owner != owner || price.wallet.is_empty() || !price.price.tenant_label.is_empty()
                 || price.price.model != task.model || !price.price.valid()
                 || task.fallback_model.is_some() || paid_headless_round_id(owner, id, 1).is_none()
-                || !owns_sqlite_headless_tool_record(&checkpoint["record"], id, owner)
+                || !owns_registered_task
                 || task.context["headlessRoute"].is_object()
             {
                 return Err(unavailable());

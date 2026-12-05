@@ -187,9 +187,9 @@ impl NativeExecution {
         let call_id = params["call_id"].as_str().expect("validated call ID").to_owned();
         let local = self.commands.as_ref()
             .is_some_and(|registry| registry.resolve_client_tool(owner, task, &params));
-        // Standalone SQLite headless tasks start in this API host. A missed
+        // Scoped standalone headless tasks start in this API host. A missed
         // callback is a replay or belongs to another task, never the resident.
-        let local_headless = tofu_core_rs::engine::storage_v2::is_sqlite_headless_tool_task_id(task);
+        let local_headless = tofu_core_rs::engine::storage_v2::is_scoped_headless_tool_task_id(task);
         if !local && (local_headless || self.remote_control(
             "client_tool_result", owner, task, Value::Object(params), "resolved",
         )?.is_none()) {

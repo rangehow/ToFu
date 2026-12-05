@@ -4,7 +4,7 @@ use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, PublicWebR
 use crate::changes::PublicWebReview;
 use crate::observations::ObservationRequest;
 use crate::placement_advice::AdviceRequest;
-use crate::workspace_execution::{CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest};
+use crate::workspace_execution::{CommandServiceReview, CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
@@ -410,9 +410,13 @@ pub fn request_command_network(
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let reviews: CommandServiceReviews = serde_json::from_slice(&body).map_err(io::Error::other)?;
-            let reviewed = reviews.0.iter().filter(|review| {
-                review.for_home() && request.pages.contains(review.target())
-            }).map(|review| review.target()).collect::<std::collections::BTreeSet<_>>();
+            let reviewed = reviews.0.iter().filter_map(|review| match review {
+                CommandServiceReview::PublicWeb(review) if review.for_home() && request.pages.contains(review.target()) =>
+                    Some(review.target().to_owned()),
+                CommandServiceReview::Named(review) if review.for_home() && request.ids.contains(review.service_id()) =>
+                    Some(crate::network::http_service::address(review.service_id())),
+                _ => None,
+            }).collect::<std::collections::BTreeSet<_>>();
             if reviewed.is_empty() || reviewed.len() != reviews.0.len() {
                 return Err(io::ErrorKind::InvalidData.into());
             }

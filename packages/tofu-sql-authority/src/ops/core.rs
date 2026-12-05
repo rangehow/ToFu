@@ -105,7 +105,8 @@ fn schema_version(session: &Session<'_>, _payload: &Payload) -> OpResult<Value> 
     Ok(json!({
         "version": version,
         "projectConsultationDispatch": consultations,
-        "projectConsultationTextDependencies": consultations
+        "projectConsultationTextDependencies": consultations,
+        (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY): consultations
     }))
 }
 

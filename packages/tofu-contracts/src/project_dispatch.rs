@@ -1,8 +1,128 @@
 //! Shared evidence checks for reviewed text prerequisites of a consultation.
 //! Callers supply rows from the selected owner-scoped repository.
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+
+pub const STORAGE_FORMAT: &str = "tofu.project-dispatch-storage/v2";
+pub const CUTOVER_FORMAT: &str = "tofu.project-dispatch-cutover/v2";
+pub const LEGACY_NAMESPACE: &str = "project.dispatch.v1";
+pub const SEGMENTED_GRANTS_CAPABILITY: &str = "projectConsultationSegmentedGrants";
+pub const SEGMENTED_GRANTS_WORKER: &str = "project_segmented_grants";
+pub const SEGMENTED_GRANT_CONFIG: &str = "_projectSegmentedGrant";
+
+/// A dispatch document resolved by its public identity. Keep the envelope when
+/// updating a segmented record so its sequence and other index evidence survive.
+#[derive(Debug)]
+pub struct DispatchDocument {
+    pub storage_id: String,
+    pub version: u64,
+    value: Value,
+    segmented: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DispatchDocumentError {
+    Invalid,
+    Duplicate,
+}
+
+impl DispatchDocument {
+    pub fn resolve(
+        id: &str,
+        segmented_id: &str,
+        direct: Option<(Value, u64)>,
+        segmented: Option<(Value, u64)>,
+    ) -> Result<Option<Self>, DispatchDocumentError> {
+        let (value, version, storage_id, segmented) = match (direct, segmented) {
+            (Some(_), Some(_)) => return Err(DispatchDocumentError::Duplicate),
+            (Some((value, version)), None) => (value, version, id, false),
+            (None, Some((value, version))) => (value, version, segmented_id, true),
+            (None, None) => return Ok(None),
+        };
+        let document = Self {
+            storage_id: storage_id.to_owned(),
+            version,
+            value,
+            segmented,
+        };
+        if document.version == 0
+            || document.record()["id"].as_str() != Some(id)
+            || (segmented && document.sequence().is_none())
+            || (!segmented && document.value.get("record").is_some())
+        {
+            return Err(DispatchDocumentError::Invalid);
+        }
+        Ok(Some(document))
+    }
+
+    pub fn resolve_envelopes(
+        id: &str,
+        segmented_id: &str,
+        direct: Value,
+        segmented: Value,
+    ) -> Result<Option<Self>, DispatchDocumentError> {
+        fn decode(mut envelope: Value) -> Result<Option<(Value, u64)>, DispatchDocumentError> {
+            if envelope.is_null() {
+                return Ok(None);
+            }
+            let version = envelope["version"]
+                .as_u64()
+                .ok_or(DispatchDocumentError::Invalid)?;
+            let value = envelope
+                .as_object_mut()
+                .and_then(|envelope| envelope.remove("value"))
+                .ok_or(DispatchDocumentError::Invalid)?;
+            Ok(Some((value, version)))
+        }
+        Self::resolve(id, segmented_id, decode(direct)?, decode(segmented)?)
+    }
+
+    pub fn is_segmented(&self) -> bool {
+        self.segmented
+    }
+
+    pub fn sequence(&self) -> Option<u64> {
+        self.value["sequence"]
+            .as_u64()
+            .filter(|sequence| *sequence > 0)
+    }
+
+    pub fn record(&self) -> &Value {
+        if self.segmented {
+            &self.value["record"]
+        } else {
+            &self.value
+        }
+    }
+
+    pub fn record_mut(&mut self) -> &mut Value {
+        if self.segmented {
+            &mut self.value["record"]
+        } else {
+            &mut self.value
+        }
+    }
+
+    pub fn stored_value(&self) -> &Value {
+        &self.value
+    }
+
+    pub fn into_record(mut self) -> Value {
+        if self.segmented {
+            self.value["record"].take()
+        } else {
+            self.value
+        }
+    }
+}
+
+/// Effects can use a segmented grant once the owning cutover published it.
+pub fn segmented_ready(head: &Value) -> bool {
+    head["format"] == STORAGE_FORMAT
+        && head["state"]["format"] == CUTOVER_FORMAT
+        && head["state"]["phase"] == "ready"
+}
 
 // $defs.dependencies.maxItems in contracts/project_dispatch_v1.schema.json.
 const MAX_DEPENDENCIES: usize = 8;
@@ -226,6 +346,50 @@ fn row_in_scope(row: &Value, id: &str, scope: &DependencyScope<'_>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn dispatch_document_keeps_its_storage_address_and_envelope() {
+        use super::{DispatchDocument, DispatchDocumentError};
+        use serde_json::json;
+
+        let stored = json!({
+            "record":{"id":"assignment","execution":null},
+            "sequence":4,
+            "receiptMetadata":{"retained":true},
+        });
+        let mut document =
+            DispatchDocument::resolve("assignment", "hash", None, Some((stored.clone(), 7)))
+                .unwrap()
+                .unwrap();
+        assert_eq!(document.storage_id, "hash");
+        assert_eq!(document.version, 7);
+        document.record_mut()["execution"] = json!({"attemptId":"attempt"});
+        assert_eq!(document.sequence(), Some(4));
+        assert_eq!(
+            document.stored_value()["receiptMetadata"],
+            stored["receiptMetadata"]
+        );
+        assert_eq!(document.into_record()["execution"]["attemptId"], "attempt");
+        assert_eq!(
+            DispatchDocument::resolve(
+                "assignment",
+                "hash",
+                Some((json!({"id":"assignment"}), 7)),
+                Some((stored, 7))
+            )
+            .unwrap_err(),
+            DispatchDocumentError::Duplicate,
+        );
+        assert_eq!(
+            DispatchDocument::resolve(
+                "assignment",
+                "hash",
+                None,
+                Some((json!({"record":{"id":"other"},"sequence":1}), 7))
+            )
+            .unwrap_err(),
+            DispatchDocumentError::Invalid,
+        );
+    }
     use super::*;
 
     fn reference(id: &str) -> Value {

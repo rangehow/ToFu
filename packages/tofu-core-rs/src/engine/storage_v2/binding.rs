@@ -655,6 +655,7 @@ pub fn start_attempt(
     task_id: &str,
     claim: &WorkerClaim,
     worker_process: Option<Value>,
+    segmented_project_grant: bool,
     command_id: &str,
 ) -> Result<Value, StoreError> {
     if owner_user_id == 0 || client.owner_id() != owner_user_id {
@@ -666,6 +667,9 @@ pub fn start_attempt(
         "user_id": owner_user_id,
         "worker_claim": claim.to_json(),
     });
+    if segmented_project_grant {
+        payload[tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER] = Value::Bool(true);
+    }
     if let Some(process) = worker_process {
         payload["worker_process"] = process;
     }

@@ -2779,7 +2779,10 @@ pub fn turn_attempt_start(session: &Session<'_>, payload: &Payload) -> OpResult<
         if get(payload, "worker_claim").is_null() {
             return fail("database_conflict", "Project model entry requires its durable worker fence");
         }
-        Some(super::project_birth::reserve_model(session, user_id, &attempt, &Value::Object(config.clone()), &task_id, now)?)
+        Some(super::project_birth::reserve_model(
+            session, user_id, &attempt, &Value::Object(config.clone()), &task_id, now,
+            get(payload, tofu_contracts::project_dispatch::SEGMENTED_GRANTS_WORKER) == &Value::Bool(true),
+        )?)
     } else {
         None
     };

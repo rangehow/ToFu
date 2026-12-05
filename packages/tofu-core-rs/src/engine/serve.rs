@@ -2418,6 +2418,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         task_id,
         &claim,
         worker_process,
+        attempt["config"][tofu_contracts::project_dispatch::SEGMENTED_GRANT_CONFIG] == true,
         &format!("start:{attempt_id}:{}", claim.fencing_token),
     ) {
         Ok(res) => res,

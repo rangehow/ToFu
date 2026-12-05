@@ -12887,7 +12887,8 @@
         .unwrap();
         assert_eq!(
             response,
-            json!({"version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION, "projectConsultationDispatch":1,"projectConsultationTextDependencies":1})
+            json!({"version": crate::generated_storage_operations::STORAGE_SCHEMA_VERSION, "projectConsultationDispatch":1,"projectConsultationTextDependencies":1,
+                (tofu_contracts::project_dispatch::SEGMENTED_GRANTS_CAPABILITY):1})
         );
         assert_eq!(
             execute(

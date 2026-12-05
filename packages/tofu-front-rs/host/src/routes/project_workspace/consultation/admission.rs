@@ -1,7 +1,7 @@
 //! Public authorization of an immutable consultation or batch before Turn birth.
 
-use super::history::{CUTOVER_FORMAT, LEGACY_NAMESPACE, STORAGE_FORMAT};
 use super::*;
+use tofu_contracts::project_dispatch::{CUTOVER_FORMAT, LEGACY_NAMESPACE, STORAGE_FORMAT};
 use tofu_project::dispatch_repo_core::{
     repo_batch_assignment_id, repo_batch_identity, repo_batch_requests_derive,
     repo_command_identity,
@@ -158,12 +158,12 @@ impl Proposal {
     async fn replay(&self, dispatch: &Dispatch<'_>) -> Result<bool, Error> {
         if let Some(expected) = self.manifest.as_ref() {
             let Some(manifest) = dispatch
-                .history_document("batches", &self.command_id)
+                .dispatch_document("batches", &self.command_id)
                 .await?
             else {
                 return Ok(false);
             };
-            let actual = manifest.get("record").unwrap_or(&manifest);
+            let actual = manifest.record();
             if actual["request"] != expected["request"]
                 || actual["assignmentIds"] != expected["assignmentIds"]
             {
@@ -172,14 +172,14 @@ impl Proposal {
         }
         for row in &self.rows {
             let id = identity(&row["id"])?;
-            let Some(stored) = dispatch.history_document("assignments", id).await? else {
+            let Some(stored) = dispatch.dispatch_document("assignments", id).await? else {
                 return if self.manifest.is_none() {
                     Ok(false)
                 } else {
                     Err(Error::Refused(RetryRefusal::InvalidRecord))
                 };
             };
-            let existing = stored.get("record").unwrap_or(&stored);
+            let existing = stored.record();
             dispatch.require_owner(existing)?;
             if existing["request"] != row["request"] {
                 return Err(Error::Refused(RetryRefusal::InvalidRecord));
@@ -254,7 +254,7 @@ impl Dispatch<'_> {
                 row["grant"]["bindingRevision"] = binding["revision"].clone();
                 let id = identity(&row["id"])?;
                 let evidence = self
-                    .candidate(id, json!({"version":1,"value":row}), &binding)
+                    .candidate(id, row, 1, &binding)
                     .await?;
                 plan_assignment_retry(
                     self.principal,
@@ -320,7 +320,7 @@ impl Dispatch<'_> {
     }
 }
 
-fn append_document(head: &mut Value, field: &str, mut row: Value) -> Result<Vec<Value>, Error> {
+fn append_document(head: &mut Value, field: &str, row: Value) -> Result<Vec<Value>, Error> {
     let increment = |number: &Value| {
         number
             .as_i64()
@@ -330,16 +330,7 @@ fn append_document(head: &mut Value, field: &str, mut row: Value) -> Result<Vec<
     let sequence = increment(&head["nextSequence"])?;
     head["nextSequence"] = json!(sequence);
     head["counts"][field] = json!(increment(&head["counts"][field])?);
-    let mut changes = seg_build_changes(field, &row, sequence, 0, true, &json!({}));
-    let document = changes
-        .first_mut()
-        .ok_or(Error::Refused(RetryRefusal::InvalidRecord))?;
-    // The resident consultation owner addresses these documents by their public id.
-    // Publish their immutable sequence through the same admission-order indexes.
-    document["id"] = row["id"].clone();
-    row["sequence"] = json!(sequence);
-    document["value"] = row;
-    Ok(changes)
+    Ok(seg_build_changes(field, &row, sequence, 0, true, &json!({})))
 }
 
 pub(in crate::routes::project_workspace) async fn authorize(
@@ -362,6 +353,9 @@ pub(in crate::routes::project_workspace) async fn authorize(
             return Err(Error::InvalidInput);
         }
         let dispatch = available_context(routes, auth, &input).await?;
+        if !dispatch.segmented_grants {
+            return Err(Error::Unsupported);
+        }
         let batch = path.ends_with("/batches");
         let proposal = Proposal::new(&dispatch, input, command, batch, auth)?;
         dispatch.authorize_proposal(&proposal).await?;

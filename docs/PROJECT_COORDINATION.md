@@ -8245,6 +8245,20 @@ allowance. This path can extend a ready segmented project and initialize
 history for a project without a legacy dispatch snapshot. Projects still
 owned by a legacy snapshot require cutover before receiving a new grant.
 
+New grants and batches use the existing hashed document identity, sequence
+and record envelope. The HTTP service, both storage authorities and the
+resident resolve the same public assignment ID across that layout and the
+earlier Rust documents keyed directly by assignment ID. Two documents for
+one assignment conflict. Birth, queue admission and paid entry require a
+published segmented head. Review, withdrawal and settlement update the
+selected document in place and preserve its sequence and envelope metadata.
+Public authorization uses the segmented-grant storage capability. At paid
+entry the storage authority requires the claimed resident to advertise that
+it can settle the segmented format before reserving model usage.
+These checks allow an unfinished historical grant to use the native resident
+after cutover. Resuming a historical Attempt still requires its original
+execution and accounting evidence.
+
 The Rust server accepts `POST /api/v4/project/coordination/assignments/dispatch`
 and `POST /api/v4/project/coordination/batches/dispatch` for existing grants on
 a TofuDB or SQLite authority that advertises consultation dispatch. A supported grant

@@ -174,6 +174,32 @@ it('shows command execution before confirming a writable paired workspace grant'
   }
 });
 
+it('shows the live binding and write scope when enabling workspace execution', async () => {
+  const change: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 5, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'enable_workspace_execution', workspace: 'Reports' },
+      address: 'tofu://workspace/reports/live/' },
+    workspace_execution_review: { node_id: 'archive', path: '/archive/reports',
+      addresses: ['tofu://workspace/reports/live/', 'tofu://workspace/shared/reports/'] },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...change, state: 'applied' });
+  const client = { resourceChange: vi.fn().mockResolvedValue(change), confirmResourceChange: confirm };
+  const close = openResourceChange({ client, refresh: vi.fn() } as unknown as DevicesStore, change.id, vi.fn());
+  try {
+    await vi.waitFor(() => expect(document.body.textContent).toContain('/archive/reports'));
+    expect(document.body.textContent).toContain('tofu://workspace/reports/live/');
+    expect(document.body.textContent).toContain('tofu://workspace/shared/reports/');
+    expect(document.body.textContent).toContain(t('devicesPage.change.workspaceExecutionReview'));
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(change.id));
+  } finally {
+    close();
+  }
+});
+
 it('hands a settled Colab allocation to the ordinary chat composer', async () => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'applied',

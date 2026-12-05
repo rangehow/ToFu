@@ -132,6 +132,25 @@ fn resource_change_registers_an_advertised_workspace_by_name_and_replays_its_rev
     assert_eq!(review(port.run(&move_call, &CancelToken::new())), move_review);
     assert_eq!(client.query("record.get", config_query.as_object(), None, None).unwrap()["value"], config);
 
+    let permission = ToolCall {
+        id: "execution-call".into(), name: "resource_change".into(),
+        arguments: json!({"operation":"enable_workspace_execution","workspace":"Reports"}).to_string(),
+    };
+    let request_execution = || port.run(&permission, &CancelToken::new());
+    assert!(matches!(request_execution(), ToolRun::Finished { is_error: true, .. }));
+    let mut writable = config;
+    writable["workspaces"][0]["bindings"][0]["mode"] = json!("read_write");
+    writable["grants"][0]["capabilities"] = json!(["workspace.read","workspace.write"]);
+    put(registered::CONFIG_NAMESPACE, &OWNER_ID.to_string(), 1, writable.clone());
+    let execution_review = review(request_execution());
+    assert_eq!(execution_review["preview"]["address"], "tofu://workspace/reports/files/");
+    assert_eq!(execution_review["workspace_execution_review"]["path"], "/project/reports");
+    let mut changed = writable.clone();
+    changed["home_roots"][0]["path"] = json!("/project/later");
+    put(registered::CONFIG_NAMESPACE, &OWNER_ID.to_string(), 2, changed.clone());
+    assert_eq!(review(request_execution()), execution_review);
+    assert_eq!(client.query("record.get", config_query.as_object(), None, None).unwrap()["value"], changed);
+
     drop(port);
     drop(client);
     let _ = db.shutdown();

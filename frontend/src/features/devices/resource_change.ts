@@ -39,6 +39,21 @@ export function openResourceChange(
       return;
     }
     const { intent } = current.preview;
+    if (intent.operation === 'enable_workspace_execution' || current.workspace_execution_review) {
+      const review = current.workspace_execution_review;
+      if (!review) {
+        body.append(createAlert({ variant: 'error', title: t('devicesPage.change.reconcile') }).el);
+        return;
+      }
+      body.append(el('h3', '', t('devicesPage.tierLong.exec')));
+      renderFacts([
+        [t('devicesPage.drawer.colDevice'), current.preview.node_name ?? review.node_id],
+        [t('devicesPage.fabric.sshRootPath'), review.path],
+        ...review.addresses.map((address): [string, string] => [t('devicesPage.change.workspaceBinding'), address]),
+      ]);
+      renderApproval(current, t('devicesPage.change.workspaceExecutionReview'));
+      return;
+    }
     if (intent.operation === 'register_workspace') {
       body.append(el('h3', '', t('devicesPage.change.registerWorkspace')));
       renderFacts([

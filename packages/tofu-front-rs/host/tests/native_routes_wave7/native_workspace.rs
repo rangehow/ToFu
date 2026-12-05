@@ -454,10 +454,36 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
                 execution_grant.to_string().as_bytes()).await;
             assert_eq!(status, 201, "{draft}");
             assert_eq!(draft["data"]["preview"]["intent"]["workspace_exec"], true);
-            let grant_review = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+            let addresses = draft["data"]["workspace_execution_review"]["addresses"].as_array().unwrap();
+            assert!(addresses.contains(&json!(cwd)));
+            if register_on_move {
+                assert_eq!(draft["data"]["preview"]["address"], cwd);
+            } else {
+                assert!(draft["data"]["preview"]["address"].is_null());
+            }
+            let request = json!({"operation":"enable_workspace_execution","workspace":"Fixture"});
+            let (status, _, mut logical) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+            assert_eq!(status, 201, "{logical}");
+            assert_eq!(logical["data"]["preview"]["address"], cwd);
+            assert_eq!(logical["data"]["preview"]["workspace_id"], "fixture-project");
+            assert_eq!(logical["data"]["workspace_execution_review"]["path"], json!(target));
+            if register_on_move {
+                store.records.lock().unwrap().get_mut(&config_key).unwrap().1 += 1;
+                let stale = format!("{collection}/{}/confirm", logical["data"]["id"].as_str().unwrap());
+                let (status, _, rejected) = send_raw(address, "POST", &stale, &admin, b"{}").await;
+                assert_eq!(status, 200, "{rejected}");
+                assert_eq!(rejected["data"]["state"], "revision_changed");
+                assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
+                    WorkspaceExecReply::Refused { detail } if detail.contains("workspace.exec")));
+                let (status, _, fresh) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+                assert_eq!(status, 201, "{fresh}");
+                logical = fresh;
+            }
+            let grant_review = format!("{collection}/{}/confirm", logical["data"]["id"].as_str().unwrap());
             let (status, _, approved) = send_raw(address, "POST", &grant_review, &admin, b"{}").await;
             assert_eq!(status, 200, "{approved}");
             assert_eq!(approved["data"]["state"], "applied", "{approved}");
+            assert_eq!(approved["data"]["preview"]["address"], cwd);
             let result = run_fixture_workspace(data.clone(), cwd, "pwd").await;
             match result {
                 WorkspaceExecReply::Finished { node, output } => {

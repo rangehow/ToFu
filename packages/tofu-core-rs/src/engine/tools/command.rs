@@ -848,8 +848,29 @@ fn execute_prepared_command_with_background(
         }
 
         if let (Some(registry), Some(handoff)) = (&spec.registry, &handoff) {
-            let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
+            let state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.is_pending_at(Instant::now()) {
+                // The foreground process and abort hook remain active during staging.
+                drop(state);
+                #[cfg(target_os = "linux")]
+                let prepared = registry.active_handoff_delivery(spec.owner_user_id, &spec.task_id)
+                    .map(|delivery| delivery.prepare_handoff(&spec.command, pid))
+                    .transpose();
+                #[cfg(not(target_os = "linux"))]
+                let prepared: std::io::Result<Option<super::command_background::Completion>> = Ok(None);
+                let mut state = handoff.state.lock().unwrap_or_else(|e| e.into_inner());
+                let mut completion = match prepared {
+                    Ok(completion) => completion,
+                    Err(error) => {
+                        eprintln!("background handoff could not stage the command ({error})");
+                        state.closed = true;
+                        handoff.changed.notify_all();
+                        continue;
+                    }
+                };
+                if !state.is_pending_at(Instant::now()) || !child.try_wait().is_ok_and(|status| status.is_none()) {
+                    continue;
+                }
                 // Serialize detachment with the Turn's process-group signal hook.
                 #[cfg(unix)]
                 let mut foreground = foreground_signal.lock().unwrap_or_else(|e| e.into_inner());
@@ -860,10 +881,15 @@ fn execute_prepared_command_with_background(
                 ) {
                     #[cfg(unix)]
                     { *foreground = false; }
-                    let bg_id = format!("bg-{pid}-{}", spec.tool_call_id);
+                    let bg_id = if let Some(completion) = completion.as_mut() {
+                        completion.accept_handoff();
+                        completion.command_id().to_owned()
+                    } else {
+                        format!("bg-{pid}-{}", spec.tool_call_id)
+                    };
                     #[cfg(target_os = "linux")]
                     drop(input.take());
-                    registry.register_background_command(BackgroundCommandHandle::spawn_tracker(
+                    registry.register_background_command(BackgroundCommandHandle::spawn_tracker_with_completion(
                         spec.owner_user_id,
                         spec.task_id.clone(),
                         conversation_id,
@@ -874,6 +900,7 @@ fn execute_prepared_command_with_background(
                         stdout_handle,
                         stderr_handle,
                         services.take(),
+                        completion,
                         stop_scope,
                     ));
                     state.completed = Some((claimed_at, bg_id.clone()));

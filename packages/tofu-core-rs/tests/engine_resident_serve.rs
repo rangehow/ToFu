@@ -2678,36 +2678,36 @@ fn resident_human_guidance_persists_the_owned_answer_before_resuming() {
 
 #[test]
 fn resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(false, false, false);
+    exercise_resident_local_background(false, false, false, false);
 }
 
 #[test]
 fn sqlite_resident_starts_a_local_background_command_and_persists_its_real_completion() {
-    exercise_resident_local_background(true, false, false);
+    exercise_resident_local_background(true, false, false, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn tofudb_resident_recovers_a_background_command_after_sigkill() {
-    exercise_resident_local_background(false, true, false);
+    exercise_resident_local_background(false, true, false, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn sqlite_resident_recovers_a_background_command_after_sigkill() {
-    exercise_resident_local_background(true, true, false);
+    exercise_resident_local_background(true, true, false, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn tofudb_resident_stops_a_verified_recovered_background_command() {
-    exercise_resident_local_background(false, true, true);
+    exercise_resident_local_background(false, true, true, false);
 }
 
 #[test]
 #[cfg(target_os = "linux")]
 fn sqlite_resident_stops_a_verified_recovered_background_command() {
-    exercise_resident_local_background(true, true, true);
+    exercise_resident_local_background(true, true, true, false);
 }
 
 #[test]
@@ -2840,7 +2840,19 @@ fn exercise_resident_handoff_stop(sqlite: bool) {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
+#[test]
+#[cfg(target_os = "linux")]
+fn sqlite_resident_publishes_and_wakes_after_a_manual_handoff() {
+    exercise_resident_local_background(true, false, false, true);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn tofudb_resident_publishes_and_wakes_after_a_manual_handoff() {
+    exercise_resident_local_background(false, false, false, true);
+}
+
+fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool, manual: bool) {
     struct ReleaseGate(PathBuf);
     impl Drop for ReleaseGate {
         fn drop(&mut self) {
@@ -2891,14 +2903,16 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
             let _ = resumed_tx.send(result["content"].clone());
             sse_text("Command accepted.") + &sse_finish("stop")
         } else {
-            let command = if stop {
+            let command = if manual {
+                "printf before-handoff; printf 'launched\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
+            } else if stop {
                 "printf 'launched\\n' >> background-started; (trap '' TERM; exec /bin/sleep 120) & printf '%s' \"$!\" > resistant-child; printf captured-before-stop; until test -f background-release; do sleep .05; done"
             } else {
                 "printf 'launched\\n' >> background-started; until test -f background-release; do sleep .05; done; touch background-exit-reached; printf captured-stdout; printf captured-stderr >&2; exit 7"
             };
             let args = json!({
                 "command": command,
-                "background": true,
+                "background": !manual,
             });
             sse_tool_call("explicit-background", "run_command", &args.to_string())
                 + &sse_finish("tool_calls")
@@ -2913,18 +2927,35 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
     let gate = ReleaseGate(data.join("background-release"));
     let endpoint = ControlEndpoint::from_file(&control).unwrap();
     let conversation = "conv-explicit-background";
-    let (turn, attempt, _) = enqueue_turn(
+    let (turn, attempt, task) = enqueue_turn(
         &client, conversation, "Run the detached command.",
         json!({"model":"gpt-4.1","protocol":"openai","apiKey":"test-key","temperature":0.31}),
         "explicit-background",
     );
     CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
 
+    let handoff = manual.then(|| {
+        wait_until("real subprocess before handoff", || data.join("background-started").is_file().then_some(()));
+        let result = CommandControlClient::call(
+            &endpoint, "background", &task, OWNER_ID,
+            json!({"round_num":1,"tool_call_id":"explicit-background"}), None,
+        ).unwrap();
+        assert_eq!(result["backgrounded"], true, "{result}");
+        result
+    });
     let pending = resumed_rx.recv_timeout(WATCHDOG).expect("command receipt before gate opened");
     let pending = pending.as_str().unwrap();
-    assert!(pending.contains("\"exitCode\":\"background\""), "{pending}");
+    if manual {
+        assert!(pending.contains("[backgrounded: command_id="), "{pending}");
+    } else {
+        assert!(pending.contains("\"exitCode\":\"background\""), "{pending}");
+    }
     let command_id = pending.split_once("command_id=").unwrap().1.split_whitespace().next().unwrap();
-    assert!(command_id.starts_with("bg_"));
+    if let Some(handoff) = handoff {
+        assert_eq!(handoff["commandId"], command_id);
+    } else {
+        assert!(command_id.starts_with("bg_"));
+    }
     wait_until("real subprocess reached the gate", || data.join("background-started").is_file().then_some(()));
     wait_until("original Turn settled while the child remained gated", || {
         let document = read_turn_record(&client, OWNER_ID, conversation, &turn).ok()?;
@@ -2945,6 +2976,15 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
     let empty = list(&client);
     assert_eq!(empty["items"], json!([]), "{empty}");
     let record_dir = data.join("background_commands").join(command_id);
+    if manual {
+        if let Ok(bytes) = fs::read(record_dir.join("record.json")) {
+            let record: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(record["pipe_capture"], true);
+            assert_eq!(record["stop_protocol"], false);
+            assert_eq!(record["wake_attempt"], attempt);
+            eprintln!("manual handoff record: {} bytes", bytes.len());
+        }
+    }
     let recovery_test = if crash {
         let bytes = fs::read(record_dir.join("record.json")).unwrap();
         let source: Value = serde_json::from_slice(&bytes).unwrap();
@@ -3131,6 +3171,26 @@ fn exercise_resident_local_background(sqlite: bool, crash: bool, stop: bool) {
     assert!(result.contains("captured-stdoutcaptured-stderr"), "{result}");
     assert_eq!(fs::read_to_string(data.join("background-started")).unwrap(), "launched\n");
     assert_eq!(list(&client)["items"].as_array().unwrap().len(), 1);
+    if manual {
+        assert!(result.contains("before-handoffcaptured-stdoutcaptured-stderr"), "{result}");
+        let resumed = wake_rx.recv_timeout(WATCHDOG).expect("manual handoff woke the origin");
+        let messages = resumed["messages"].to_string();
+        assert!(messages.contains("captured-stdoutcaptured-stderr"), "{messages}");
+        assert_eq!(resumed["temperature"], 0.31);
+        wait_until("manual handoff wake settled", || {
+            let original = json!({"user_id":OWNER_ID,"conv_id":conversation,"derive_messages":true});
+            let state = client.query("conversation.get", original.as_object(), None, None).ok()?;
+            state.to_string().contains("Background result reviewed.").then_some(())
+        });
+        CommandControlClient::call(&endpoint, "wake", "", OWNER_ID, json!({}), None).unwrap();
+        assert!(wake_rx.recv_timeout(Duration::from_millis(300)).is_err());
+        let other = "conv-handoff-unrelated";
+        let create = json!({"user_id":OWNER_ID,"conv_id":other});
+        client.command("conversation.create", create.as_object(), Some("handoff-unrelated"), None).unwrap();
+        let scope = json!({"user_id":OWNER_ID,"conv_id":other,"mode":"background_page"});
+        let unrelated = client.query("queue.list", scope.as_object(), None, None).unwrap();
+        assert_eq!(unrelated["items"], json!([]));
+    }
     if let Some((source_bytes, blocker)) = recovery_test {
         let replacement_endpoint = ControlEndpoint::from_file(&control).unwrap();
         let activity_after_exit = CommandControlClient::call(

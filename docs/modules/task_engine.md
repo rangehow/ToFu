@@ -462,8 +462,16 @@ foreground-to-background handoff on Linux. The resident checks the original
 owner, tenant and conversation before asking its reaper to stop the process.
 The reaper verifies the kernel identity and holds the original child unreaped
 through both signals. Its PID stays reserved while descendants keep output
-pipes open or need KILL after the leader exits. Manual handoffs are tracked
-only in the resident that accepted them.
+pipes open or need KILL after the leader exits. The reaper publishes the
+captured stdout, stderr and observed exit through the same background
+receipt queue. The existing collective wake supplies that evidence to the
+originating conversation using the original attempt configuration. The
+handoff keeps the original process and its open pipes. The SQLite and
+TofuDB fixtures used 845–848 bytes of launch metadata before adding the
+staged receipt. Successful admission deletes the temporary journal.
+A restart can publish results already staged by the original resident.
+Recovery discards unstaged handoff journals because their pipes belonged
+to the previous resident.
 
 For ordinary saved conversations on Linux, all known local commands must
 publish before the resident submits a collective wake. It reads the selected

@@ -963,7 +963,7 @@ Problem: work that must run on one of the owner's devices (desktop tools or a
 remote worktree) failed while that device was offline, and nothing continued it
 when the device returned; the owner had to notice the reconnect and ask again.
 
-Decision: `await_device(device, reason)` registers one durable wait for the
+Decision: the `await_device(device, reason)` contract registers one durable wait for the
 current conversation and the model ends its turn. The owner-scoped records
 follow `contracts/device_waits_v1.schema.json`: one record per wait for its whole
 lifetime, plus a pending pointer `<owner>:<deviceKey>:<conversationId>` that
@@ -976,8 +976,8 @@ registered.
 
 `register_agent` reports a device's online transition once per connection
 epoch: its first poll in this process, a poll after the connection window
-lapsed, or a poll under another owner. The poll route then wakes every pending
-wait of that owner naming the device through `dispatch_scheduled_turn`: one
+lapsed, or a poll under another binding. The former Python route woke waits
+through `dispatch_scheduled_turn`: one
 `proactive` nonhuman notice, `steer` into a busy conversation, and a command ID
 hashed from (owner, wait ID), so a replay after a crash, reconnect or restart
 reuses the command the conversation already received. `started`, `steered` and
@@ -1040,7 +1040,10 @@ rechecks the active bridge credential, its node and reverse binding, and
 settles a known-device wait together with the nonhuman notice and its durable
 conversation Attempt. The wait stays pending while Plan mode, an active Turn,
 an already queued human or Goal continuation, or a newer Stop blocks the
-observed connection. The v3 reconnect ingress and the agent tool still need wiring.
+observed connection. The v3 desktop poll forwards only new accepted connection
+observations for the active registry binding. It reads the known device’s
+pending-index prefix and keeps the normal command response even if wait
+delivery fails. The resident agent tool still needs wiring.
 
 Alternatives considered:
 - A `timer_create` watcher polling device presence: adds a poll interval, a

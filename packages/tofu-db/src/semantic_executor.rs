@@ -2870,6 +2870,7 @@ fn compile_turn(
                         text,
                         images,
                         author,
+                        router_report_notice: None,
                         updated_at_ms: now_unix_ms,
                         committed_at_ms: now_unix_ms,
                     },

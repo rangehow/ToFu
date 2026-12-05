@@ -73,6 +73,9 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "glob"
         | "grep_search"
         | "search_files"
+        // Background execution snapshots
+        | "poll"
+        | "check_background_command"
         // Git & project read-only
         | "git_status"
         | "git_diff"
@@ -131,7 +134,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
         | "docx_read"
         | "doc_extract"
         // Plugin discovery read-only
-        | "plugin_list" | "poll" | "check_background_command" => EffectClass::ReadOnly,
+        | "plugin_list" => EffectClass::ReadOnly,
         _ => EffectClass::Mutating,
     }
 }
@@ -142,7 +145,8 @@ pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
         // ── Native filesystem, search, shell, patch, git ──────────────────────
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
-        | "search_files" | "run_command" | "kill" | "kill_background_command" | "git_status" | "git_diff" | "git_log"
+        | "search_files" | "run_command" | "poll" | "check_background_command" | "kill" | "kill_background_command"
+        | "git_status" | "git_diff" | "git_log"
         | "integration_checkpoint" => {
             Some(ToolRoute::Native)
         }
@@ -637,6 +641,10 @@ mod tests {
     #[test]
     fn registry_routes_every_domain_and_separates_effect_classes() {
         assert_eq!(effect_class_for_tool("read_file"), EffectClass::ReadOnly);
+        for tool in ["poll", "check_background_command"] {
+            assert_eq!(effect_class_for_tool(tool), EffectClass::ReadOnly);
+            assert_eq!(route_for_tool(tool), Some(ToolRoute::Native));
+        }
         assert_eq!(effect_class_for_tool("pdf_extract"), EffectClass::ReadOnly);
         assert_eq!(effect_class_for_tool("pptx_read"), EffectClass::ReadOnly);
         assert_eq!(effect_class_for_tool("pptx_create"), EffectClass::Mutating);

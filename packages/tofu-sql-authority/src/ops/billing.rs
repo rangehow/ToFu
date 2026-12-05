@@ -316,6 +316,7 @@ fn ledger_append(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let ts = int_min(payload, "ts", 0)?;
     let ref_type = text(payload, "ref_type", 100, false)?;
     let ref_id = text(payload, "ref_id", 300, false)?;
+    reject_timer_wallet_mutation(&ref_id)?;
     let note = text(payload, "note", 4000, false)?;
     if is_admission_kind(&kind)
         || (ref_type == "reserve" && (kind == "reserve" || kind == "reserve_release"))
@@ -407,6 +408,39 @@ balance_micro = excluded.balance_micro, updated_at = excluded.updated_at",
 }
 
 fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    wallet_apply_inner(session, payload, false)
+}
+
+fn reject_timer_wallet_mutation(request: &str) -> OpResult<()> {
+    if request.starts_with(tofu_contracts::timer_management::MODEL_CHECK_REQUEST_PREFIX) {
+        return fail("database_forbidden", "Timer billing requires its exact evaluation authority");
+    }
+    Ok(())
+}
+
+/// Use the existing wallet ledger under the timer transaction's live claim.
+pub(crate) fn apply_model_check_hold(
+    session: &Session<'_>,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    claim: &tofu_contracts::timer_management::EvaluationClaim,
+    held: i64,
+) -> OpResult<bool> {
+    let Some([reserve, admission]) = payer.wallet_entries(claim, held, now_seconds() as u64) else {
+        return fail("database_protocol_error", "Invalid timer wallet hold");
+    };
+    let reserved = wallet_apply_inner(session, reserve.as_object().unwrap(), true)?;
+    if reserved["insufficient"] == true {
+        return Ok(false);
+    }
+    if reserved["applied"] != true
+        || wallet_apply_inner(session, admission.as_object().unwrap(), true)?["applied"] != true
+    {
+        return fail("database_conflict", "Unexpected timer wallet entry");
+    }
+    Ok(true)
+}
+
+fn wallet_apply_inner(session: &Session<'_>, payload: &Payload, timer_authorized: bool) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let kind = ledger_kind(payload)?;
     let amount = int_any(payload, "amount_micro")?;
@@ -416,6 +450,9 @@ fn wallet_apply(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let ledger_id = text(payload, "ledger_id", 200, true)?;
     let ts = if !get(payload, "occurred_at").is_null() { int_min(payload, "occurred_at", 0)? } else { now_seconds() };
     let allow_negative = get(payload, "allow_negative") == &Value::Bool(true);
+    if !timer_authorized {
+        reject_timer_wallet_mutation(&ref_id)?;
+    }
     session.lock_key("billing.wallet", &user_id);
     guard_native_reservation(session, &user_id, &kind, &ref_type, &ref_id, amount, true)?;
     if let Some(existing) = ledger_find_row(session, &user_id, &kind, &ref_type, &ref_id)? {
@@ -491,6 +528,7 @@ pub(crate) fn verify_compaction_settlement(
 pub(crate) fn wallet_settle(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = text(payload, "user_id", 200, true)?;
     let ref_id = text(payload, "ref_id", 300, true)?;
+    reject_timer_wallet_mutation(&ref_id)?;
     let reserved = int_min(payload, "reserved_micro", 0)?;
     let actual = int_min(payload, "actual_micro", 0)?;
     let note = text(payload, "note", 4000, false)?;

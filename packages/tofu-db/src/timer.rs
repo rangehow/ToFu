@@ -596,6 +596,7 @@ pub enum Request {
     AdmitEvaluation {
         timer_id: String,
         admission: tofu_contracts::timer_management::EvaluationAdmission,
+        updated_at_ms: u64,
     },
     LiteralCheck {
         timer_id: String,
@@ -687,7 +688,7 @@ impl Request {
                     + serde_json::to_vec(document).map_or(0, |raw| raw.len())
             }
             Self::Get { timer_id, .. } => timer_id.len(),
-            Self::AdmitEvaluation { timer_id, admission } if admission.valid() => {
+            Self::AdmitEvaluation { timer_id, admission, .. } if admission.valid() => {
                 timer_id.len() + admission.worker_claim.worker_id.len()
             }
             Self::LiteralCheck { timer_id, request, updated_at_ms }
@@ -1008,7 +1009,7 @@ pub(crate) fn execute(
                     .map_err(|_| invalid_data("timer get response cannot be encoded"))
             })
             .transpose(),
-        Request::AdmitEvaluation { timer_id, admission } => {
+        Request::AdmitEvaluation { timer_id, admission, updated_at_ms } => {
             let outcome = match read_document(database, tx, timer_id)? {
                 None => "missing",
                 Some(timer) => {
@@ -1030,6 +1031,11 @@ pub(crate) fn execute(
                                     io::ErrorKind::PermissionDenied,
                                     "Model check requires the exact active owner payer",
                                 ));
+                            }
+                            if let Some(price) = &payer.price {
+                                return admit_priced_evaluation(
+                                    database, tx, timer_id, admission, payer, price, *updated_at_ms,
+                                );
                             }
                         }
                     }
@@ -1285,6 +1291,40 @@ pub(crate) fn execute(
             encode_response(&documents, "timer poll log exceeds 8 MiB")
         }
     }
+}
+
+fn admit_priced_evaluation(
+    database: &AuthorityDatabase,
+    tx: &mut AuthorityTransaction,
+    timer: &str,
+    admission: &tofu_contracts::timer_management::EvaluationAdmission,
+    payer: &tofu_contracts::timer_management::ModelCheckPayer,
+    price: &tofu_contracts::direct_model_pricing::DirectModelPriceWitness,
+    at_ms: u64,
+) -> io::Result<Option<Vec<u8>>> {
+    let response = |body: Value| -> io::Result<Option<Vec<u8>>> {
+        Ok(Some(serde_json::to_vec(&body)?))
+    };
+    if crate::worker_job::timer_evaluation_cursor(database, tx, timer, admission)? != 0 {
+        return response(json!({"outcome":"already_admitted"}));
+    }
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "Timer model price changed or is unavailable");
+    let tenant = tx.tenant_id().to_string();
+    if !price.tenant_label.is_empty() && price.tenant_label != tenant {
+        return Err(refused());
+    }
+    let catalog = crate::model_routing::get(database, tx, &price.tenant_label)?.ok_or_else(refused)?;
+    let catalog = serde_json::from_slice(&catalog)?;
+    let held = price.verified_hold(&catalog, tx.owner_user_id()).ok_or_else(refused)?;
+    if !crate::billing::apply_model_check_hold(
+        database, tx, payer, &admission.worker_claim, held, at_ms / 1000,
+    )? {
+        return response(json!({"outcome":"insufficient_funds"}));
+    }
+    if !crate::worker_job::admit_timer_evaluation(database, tx, timer, admission)? {
+        return Err(invalid_data("Timer wallet hold lost its evaluation fence"));
+    }
+    response(json!({"outcome":"admitted","held_micro":held}))
 }
 
 fn scan_rows_paged(

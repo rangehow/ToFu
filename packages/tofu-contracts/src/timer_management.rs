@@ -9,6 +9,7 @@ pub const EVALUATION_WORKER_LEASE_MS: u64 = 60_000;
 pub const EVALUATION_CANCEL_REASON: &str = "Timer cancelled";
 pub const CREATE_NAME: &str = "timer_create";
 pub const CREATOR_EVIDENCE_NAMESPACE: &str = "timer.creator-evidence.v1";
+pub const MODEL_CHECK_REQUEST_PREFIX: &str = "timer-model-check:";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -234,6 +235,8 @@ pub struct EvaluationAdmission {
 pub struct ModelCheckPayer {
     pub wallet: String,
     pub request_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub price: Option<crate::direct_model_pricing::DirectModelPriceWitness>,
 }
 
 impl ModelCheckPayer {
@@ -241,8 +244,42 @@ impl ModelCheckPayer {
         !self.wallet.is_empty()
             && self.wallet.trim() == self.wallet
             && self.wallet.chars().count() <= 256
-            && self.request_id == format!("timer-model-check:{owner}:{poll_count}:{timer}")
+            && self.request_id == format!("{MODEL_CHECK_REQUEST_PREFIX}{owner}:{poll_count}:{timer}")
     }
+
+    pub fn wallet_entries(&self, claim: &EvaluationClaim, held: i64, at_seconds: u64) -> Option<[Value; 2]> {
+        let price = self.price.as_ref()?;
+        if held <= 0 || self.wallet.chars().count() > 200 {
+            return None;
+        }
+        let entry = |kind: &str, amount, note: &str, suffix: &str| {
+            json!({
+                "user_id":self.wallet,"kind":kind,"amount_micro":amount,
+                "ref_type":"reserve","ref_id":self.request_id,
+                "ledger_id":format!("{}:{suffix}", self.request_id),
+                "note":note,"allow_negative":amount == 0,"occurred_at":at_seconds,
+            })
+        };
+        let claim = format!("{}:{}", claim.worker_id, claim.fencing_token);
+        let admission = crate::direct_model_pricing::single_request_note(
+            &price.model, &price.provider, &claim,
+        );
+        Some([
+            entry("reserve", -held, "Direct request wallet hold", "hold"),
+            entry("request_admission", 0, &admission, "admit"),
+        ])
+    }
+}
+
+pub fn model_check_request_owner(request: &str) -> Option<u64> {
+    let mut fields = request.strip_prefix(MODEL_CHECK_REQUEST_PREFIX)?.splitn(3, ':');
+    let raw_owner = fields.next()?;
+    let owner: u64 = raw_owner.parse().ok()?;
+    let raw_count = fields.next()?;
+    let count: i64 = raw_count.parse().ok()?;
+    let timer = fields.next()?;
+    (owner > 0 && owner.to_string() == raw_owner && count >= 0 && count.to_string() == raw_count
+        && !timer.is_empty() && timer.chars().count() <= 128).then_some(owner)
 }
 
 pub fn model_check_instruction(timer: &Value) -> Option<&str> {
@@ -269,6 +306,7 @@ impl EvaluationAdmission {
             && !self.worker_claim.worker_id.is_empty()
             && self.worker_claim.worker_id.chars().count() <= 256
             && (1..=i64::MAX as u64).contains(&self.worker_claim.fencing_token)
+            && self.payer.as_ref().and_then(|payer| payer.price.as_ref()).is_none_or(|price| price.valid())
     }
 }
 

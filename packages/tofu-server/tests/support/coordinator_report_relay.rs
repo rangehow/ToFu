@@ -1,6 +1,7 @@
 //! Exercise a published report and the owned Global Router handoff.
 #![cfg(target_os = "linux")]
 
+use super::checkpoint_continue::wait_for_resident_ready;
 use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect, connect_authority, launch_server};
@@ -240,9 +241,29 @@ fn verify(sqlite: bool) {
         )
         .unwrap();
     drop(server);
-    let _resident = start_server_at_connection(root.clone(), connection, |_, command| {
-        command.env_remove("TOFU_PROCESS_ROLE").env("TZ", timezone);
-    });
+    let state = root.join("data/execution-service.json");
+    let log = root.join("router-relay-resident.stderr");
+    let mut resident = RunningServer {
+        child: Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "checkpoint_continue::resident_child",
+                "--nocapture",
+            ])
+            .env("TOFU_CHECKPOINT_FIXTURE", &root)
+            .env("TOFU_TEST_GUIDANCE_STATE", &state)
+            .env("TZ", timezone)
+            .env_remove("TOFU_CHECKPOINT_MOCK")
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap(),
+        address: provider.local_addr().unwrap(),
+        data_dir: root.clone(),
+        stderr: Arc::default(),
+    };
+    wait_for_resident_ready(&mut resident, &state, &log);
     let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
     loop {
         let job = read_job(&active_task);
@@ -251,8 +272,9 @@ fn verify(sqlite: bool) {
             break;
         }
         assert!(
-            Instant::now() < deadline,
-            "Router report stayed unserved: {job}"
+            Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+            "Router report stayed unserved: {job}\n{}",
+            std::fs::read_to_string(&log).unwrap_or_default()
         );
         thread::sleep(Duration::from_millis(25));
     }

@@ -197,78 +197,107 @@ fn kernel_hostname() -> Result<String, Error> {
 fn quiescent_with(identity: &Value, use_pidfd: bool) -> Result<bool, Error> {
     #[cfg(target_os = "linux")]
     {
-        let (boot, namespace) = kernel_scope().map_err(|_| Error::Storage)?;
-        if identity["boot_id"].as_str() != Some(boot.as_str())
-            || identity["pid_namespace"].as_u64() != Some(namespace)
-        {
-            return Ok(false);
-        }
-        let pid = identity["pid"]
-            .as_u64()
-            .filter(|p| *p > 0 && *p <= i32::MAX as u64)
-            .ok_or(Error::Invalid)?;
-        let start = identity["start_ticks"]
-            .as_u64()
-            .filter(|s| *s > 0)
-            .ok_or(Error::Invalid)?;
-        // pidfd bypasses procfs hidepid: ENOENT from a hidden /proc directory
-        // alone is never death evidence. Poll waits for the entire thread group
-        // to exit, rather than trusting a zombie group leader's stat state.
-        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-        let raw_fd = if use_pidfd {
-            unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) }
-        } else {
-            -1
-        };
-        let pidfd_observed = if raw_fd >= 0 {
-            let process = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
-            let mut event = libc::pollfd {
-                fd: process.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let polled = unsafe { libc::poll(&mut event, 1, 0) };
-            if polled < 0 {
-                return Err(Error::Storage);
-            }
-            if event.revents & libc::POLLIN != 0 {
-                return Ok(true);
-            }
-            true
-        } else {
-            if use_pidfd {
-                match io::Error::last_os_error().raw_os_error() {
-                    Some(libc::ESRCH) => return Ok(true),
-                    // Linux before 5.3 lacks pidfd_open.
-                    Some(libc::ENOSYS) => {}
-                    _ => return Err(Error::Storage),
-                }
-            }
-            // kill(2) existence is kernel evidence that hidepid cannot hide.
-            if !signal_target_exists(pid as libc::pid_t)? {
-                return Ok(true);
-            }
-            false
-        };
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Ok(raw) => {
-                let (state, threads, current_start) =
-                    process_stat(&raw).map_err(|_| Error::Storage)?;
-                // A recycled PID proves that the captured process is gone.
-                // Without pidfd, a zombie leader proves group exit only after
-                // its kernel thread count drops to the leader itself.
-                Ok(current_start != start
-                    || (!pidfd_observed && matches!(state, "Z" | "X") && threads <= 1))
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-            Err(_) => Err(Error::Storage),
-        }
+        linux_quiescent(identity, use_pidfd, |pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        })
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (identity, use_pidfd);
         Ok(false)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn linux_quiescent(
+    identity: &Value,
+    use_pidfd: bool,
+    read_stat: impl FnOnce(u64) -> io::Result<String>,
+) -> Result<bool, Error> {
+    let (boot, namespace) = kernel_scope().map_err(|_| Error::Storage)?;
+    if identity["boot_id"].as_str() != Some(boot.as_str())
+        || identity["pid_namespace"].as_u64() != Some(namespace)
+    {
+        return Ok(false);
+    }
+    let pid = identity["pid"]
+        .as_u64()
+        .filter(|p| *p > 0 && *p <= i32::MAX as u64)
+        .ok_or(Error::Invalid)?;
+    let start = identity["start_ticks"]
+        .as_u64()
+        .filter(|s| *s > 0)
+        .ok_or(Error::Invalid)?;
+    // pidfd bypasses procfs hidepid: ENOENT from a hidden /proc directory
+    // alone is never death evidence. Poll waits for the entire thread group
+    // to exit, rather than trusting a zombie group leader's stat state.
+    use std::os::fd::{FromRawFd, OwnedFd};
+    let raw_fd = if use_pidfd {
+        unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) }
+    } else {
+        -1
+    };
+    let process = if raw_fd >= 0 {
+        let process = unsafe { OwnedFd::from_raw_fd(raw_fd as libc::c_int) };
+        if pidfd_exited(&process)? {
+            return Ok(true);
+        }
+        Some(process)
+    } else {
+        if use_pidfd {
+            match io::Error::last_os_error().raw_os_error() {
+                Some(libc::ESRCH) => return Ok(true),
+                // Linux before 5.3 lacks pidfd_open.
+                Some(libc::ENOSYS) => {}
+                _ => return Err(Error::Storage),
+            }
+        }
+        // kill(2) existence is kernel evidence that hidepid cannot hide.
+        if !signal_target_exists(pid as libc::pid_t)? {
+            return Ok(true);
+        }
+        None
+    };
+    let stat = read_stat(pid).and_then(|raw| {
+        let (state, threads, current_start) = process_stat(&raw)?;
+        // A recycled PID proves that the captured process is gone.
+        // Without pidfd, a zombie leader proves group exit only after
+        // its kernel thread count drops to the leader itself.
+        Ok(current_start != start
+            || (process.is_none() && matches!(state, "Z" | "X") && threads <= 1))
+    });
+    match stat {
+        Ok(exited) => Ok(exited),
+        Err(error) => {
+            // A task can exit after the first poll and while procfs is
+            // serving its stat file. Only the same pinned descriptor can
+            // distinguish that race from an unavailable procfs witness.
+            if let Some(process) = process.as_ref() {
+                if pidfd_exited(process)? {
+                    return Ok(true);
+                }
+            }
+            if error.kind() == io::ErrorKind::NotFound {
+                Ok(false)
+            } else {
+                Err(Error::Storage)
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pidfd_exited(process: &std::os::fd::OwnedFd) -> Result<bool, Error> {
+    use std::os::fd::AsRawFd;
+    let mut event = libc::pollfd {
+        fd: process.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    if unsafe { libc::poll(&mut event, 1, 0) } < 0 {
+        return Err(Error::Storage);
+    }
+    Ok(event.revents & libc::POLLIN != 0)
 }
 
 #[cfg(target_os = "linux")]
@@ -286,6 +315,26 @@ fn signal_target_exists(pid: libc::pid_t) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn process_exit_during_procfs_read_is_proved_with_the_same_pidfd() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let identity = capture_pid(child.id()).unwrap();
+        let observed = linux_quiescent(&identity, true, |_| {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            Err(io::Error::from_raw_os_error(libc::ESRCH))
+        });
+        if child.try_wait().unwrap().is_none() {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
+        assert_eq!(observed, Ok(true));
+    }
     #[test]
     fn stat_handles_parentheses_and_never_accepts_missing_start() {
         let raw = format!("23 (worker (name)) Z {} 3 0 456 0", vec!["0"; 16].join(" "));

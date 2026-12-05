@@ -514,6 +514,13 @@ impl Record {
                         continue;
                     }
                     Ok(true) => {}
+                    Err(checkpoint_writer::Error::Storage)
+                        if self.source.stop_protocol
+                            && self.path.join(STOP_REQUESTED).is_file() =>
+                    {
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
                     Err(error) => {
                         eprintln!(
                             "background command {} process identity is unavailable ({error:?})",

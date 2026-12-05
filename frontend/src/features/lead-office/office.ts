@@ -17,7 +17,7 @@
  * at a time; no polling or timers.
  * Entry: createLeadOffice.
  */
-import { createButton } from '../../ui';
+import { createButton, createDisclosureSummary } from '../../ui';
 import { t } from '../../i18n';
 import { apiFailure } from '../../api/errors';
 import type { ProjectDispatchPage } from '../../api/project-dispatch.generated';
@@ -81,8 +81,7 @@ export function createLeadOffice(ports: LeadOfficePorts) {
   const status = document.createElement('div'); status.className = 'lead-office-status';
   status.setAttribute('role', 'status'); status.hidden = true;
   const archived = document.createElement('details');
-  const archivedTitle = document.createElement('summary');
-  archivedTitle.textContent = t('projectCoordination.followUp.archiveView');
+  const archivedTitle = createDisclosureSummary(document, t('projectCoordination.followUp.archiveView'));
   const archivedList = document.createElement('ul');
   archived.append(archivedTitle, archivedList);
   archived.hidden = true;

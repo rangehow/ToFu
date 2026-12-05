@@ -265,6 +265,11 @@ impl Drop for RunningServer {
 
 #[cfg(target_os = "linux")]
 fn start_native_authority(root: &Path, enable_search_projection: bool) -> RunningServer {
+    start_native_authority_for_owner(root, 1, enable_search_projection)
+}
+
+#[cfg(target_os = "linux")]
+fn start_native_authority_for_owner(root: &Path, owner: u64, enable_search_projection: bool) -> RunningServer {
     let binary = PathBuf::from(
         std::env::var_os("TOFUDB_CERTIFICATION_BIN")
             .expect("absolute path to a standalone tofu-db built with its default features"),
@@ -276,7 +281,7 @@ fn start_native_authority(root: &Path, enable_search_projection: bool) -> Runnin
     command
         .args(["serve", "--data-dir"])
         .arg(data)
-        .args(["--owner-id", "1", "--tenant-id", "1"])
+        .arg("--owner-id").arg(owner.to_string()).args(["--tenant-id", "1"])
         .env("TOFU_STORAGE_TOKEN", TOKEN)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped());

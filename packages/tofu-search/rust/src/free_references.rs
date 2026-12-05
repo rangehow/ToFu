@@ -186,22 +186,38 @@ pub(crate) struct JournalIssue {
 impl JournalIssue {
     pub fn url(&self) -> String {
         format!(
-            "https://{EUR_LEX_HOST}/legal-content/EN/TXT/?uri=OJ:L_{}{:05}",
+            "https://{EUR_LEX_HOST}/legal-content/EN/TXT/HTML/?uri=OJ:L_{}{:05}",
             self.year, self.number
         )
     }
 
-    /// An explicit original-edition query and one unambiguous numbered act
-    /// are needed before using the act-by-act Official Journal record.
+    /// One numbered act and explicit publication or legal context are needed
+    /// before using the act-by-act Official Journal record.
     pub fn from_query(plan: &QueryPlan) -> Option<Self> {
         if !positive_site_hosts(&plan.site_scopes).contains(EUR_LEX_HOST) {
             return None;
         }
         let subject = plan.subject.to_lowercase();
-        let original = ["original", "official journal", "原始", "公报"]
+        if ["consolidated", "consolidé", "konsolidiert", "合并", "整合"]
+            .iter()
+            .any(|marker| subject.contains(marker))
+        {
+            return None;
+        }
+        let asks_for_original = ["original", "official journal", "原始", "公报"]
             .iter()
             .any(|marker| subject.contains(marker));
-        if !original {
+        let has_legal_context = [
+            "regulation",
+            "directive",
+            "decision",
+            "article",
+            "条例",
+            "条款",
+        ]
+        .iter()
+        .any(|marker| subject.contains(marker));
+        if !(asks_for_original || has_legal_context && subject.contains('/')) {
             return None;
         }
         let mut matches = subject
@@ -233,15 +249,20 @@ impl JournalIssue {
         if Url::parse(source_url).ok()?.host_str() != Some(EUR_LEX_HOST) {
             return None;
         }
-        let head = html.get(..html.find("</head>")?)?;
-        let dom = parse(head);
-        let title = dom.get_text(dom.find_named(ROOT, "title")?, " ", true);
+        let dom = parse(html);
+        let head = dom.find_named(ROOT, "head")?;
+        let title = dom.get_text(dom.find_named(head, "title")?, " ", true);
         let expected = format!("{}/{}", self.year, self.number);
-        if !title.contains(&expected) {
+        let issue_title = format!("L_{}{:05}EN.", self.year, self.number);
+        let title = if title.starts_with(&issue_title) {
+            format!("EUR-Lex Official Journal — {expected}")
+        } else if title.contains(&expected) {
+            title
+        } else {
             return None;
-        }
+        };
         let canon = dom
-            .find_all_named(ROOT, "link")
+            .find_all_named(head, "link")
             .into_iter()
             .find(|&node| dom.attr_str(node, "rel").as_deref() == Some("canonical"))
             .and_then(|node| dom.attr_str(node, "href"))?;
@@ -269,7 +290,7 @@ impl JournalIssue {
             url: url.into(),
             source: "EU Official Journal".into(),
             snippet: format!(
-                "EUR-Lex identifies this as the original Official Journal edition of {expected}."
+                "EUR-Lex identifies this as the original Official Journal edition of {expected}. Published HTML: {source_url}"
             ),
             ..Default::default()
         })
@@ -288,13 +309,20 @@ mod tests {
             "en",
         );
         let issue = JournalIssue::from_query(&q).unwrap();
+        assert_eq!(
+            JournalIssue::from_query(&plan_query(
+                "site:eur-lex.europa.eu 2024/1689 Article 113",
+                "en"
+            )),
+            Some(issue.clone())
+        );
         assert!(issue.url().ends_with("OJ:L_202401689"));
         assert!(JournalIssue::from_query(&plan_query(
             "2024/1689 consolidated site:eur-lex.europa.eu",
             "en"
         ))
         .is_none());
-        let html = r#"<html><head><title>Regulation - EU - 2024/1689 - EN - EUR-Lex</title>
+        let html = r#"<html><head><title>L_202401689EN.000101.fmx.xml</title>
             <link rel="canonical" href="https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng"/></head>"#;
         let candidate = issue.canonical_row(html, &issue.url()).unwrap();
         assert!(candidate.url.ends_with("/eli/reg/2024/1689/oj/eng"));

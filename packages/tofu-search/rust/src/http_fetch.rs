@@ -37,11 +37,12 @@ use crate::providers_api::{build_provider_request, parse_provider_response};
 use crate::public_job_boards::{ashby_board_scope, ashby_feed_url, rank_ashby_postings};
 use crate::pyurl;
 use crate::quality::{
-    is_established_evidence, partition_fetchable, unrelated_serp_evidence, RowFields,
+    classify_relevance, is_established_evidence, partition_fetchable, unrelated_serp_evidence,
+    RowFields,
 };
 use crate::query_plan::{
-    bing_accept_language, bing_market_for_query, is_cjk_query, plan_domain_subtypes, plan_query,
-    site_scopes,
+    bing_accept_language, bing_market_for_query, is_cjk_query, matches_site_constraints,
+    plan_domain_subtypes, plan_query, site_scopes, SiteScope,
 };
 use crate::readability::{
     decode_html_bytes, extract_readable_document, parse_bing_html, parse_brave_html,
@@ -391,6 +392,31 @@ impl SearchRuntime {
         timeout_override: Option<Duration>,
         enforce_fetch_skip: bool,
     ) -> Result<RawHttpResponse, (String, String)> {
+        self.fetch_raw_body(
+            method,
+            url,
+            extra_headers,
+            query_params,
+            body_json,
+            timeout_override,
+            enforce_fetch_skip,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fetch_raw_body(
+        &self,
+        method: Method,
+        url: &str,
+        extra_headers: &[(String, String)],
+        query_params: &[(String, String)],
+        body_json: Option<&str>,
+        timeout_override: Option<Duration>,
+        enforce_fetch_skip: bool,
+        body_end: Option<&[u8]>,
+    ) -> Result<RawHttpResponse, (String, String)> {
         let mut current_url = url.to_string();
         let mut current_method = method;
         let mut current_body = body_json.map(String::from);
@@ -569,11 +595,17 @@ impl SearchRuntime {
                 if remaining == 0 {
                     break;
                 }
-                if chunk.len() > remaining {
-                    buf.extend_from_slice(&chunk[..remaining]);
+                let previous_len = buf.len();
+                buf.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+                if let Some(end) =
+                    body_end.and_then(|marker| body_prefix_end(&buf, previous_len, marker))
+                {
+                    buf.truncate(end);
                     break;
                 }
-                buf.extend_from_slice(&chunk);
+                if buf.len() == max_bytes {
+                    break;
+                }
             }
 
             return Ok(RawHttpResponse {
@@ -2073,8 +2105,19 @@ impl SearchRuntime {
                     return Ok((Vec::new(), Vec::new()));
                 };
                 let url = issue.url();
+                // The publisher's title and canonical URL are both in the head.
+                // The complete legislation belongs to the subsequent page read.
                 let response = self
-                    .fetch_raw(Method::GET, &url, &[], &[], None, None, false)
+                    .fetch_raw_body(
+                        Method::GET,
+                        &url,
+                        &[],
+                        &[],
+                        None,
+                        None,
+                        false,
+                        Some(b"</head>"),
+                    )
                     .await
                     .map_err(|(reason, detail)| format!("{reason}: {detail}"))?;
                 if response.status != 200 {
@@ -2227,6 +2270,34 @@ impl SearchRuntime {
         Ok((rows, warnings))
     }
 
+    fn journal_covers_search(
+        &self,
+        row: &EngineRow,
+        req: &SearchRequest,
+        scopes: &[SiteScope],
+    ) -> bool {
+        if !matches_site_constraints(&row.url, scopes)
+            || crate::safety::url_is_blocked(&row.url, &self.config.safety.skip_domains)
+        {
+            return false;
+        }
+        let fields = RowFields {
+            title: &row.title,
+            snippet: &row.snippet,
+            url: &row.url,
+            full_content: &row.full_content,
+            source: &row.source,
+        };
+        let evidence = classify_relevance(&fields, &req.query);
+        unrelated_serp_evidence(&req.query, &[fields]).is_none()
+            && is_established_evidence(
+                &evidence.status,
+                &req.query,
+                &row.full_content,
+                evidence.cross_language,
+            )
+    }
+
     pub async fn web_search(&self, req: &SearchRequest) -> SearchResponse {
         let plan = plan_query(&req.query, &self.config.language);
         let max_results = req.max_results.clamp(1, 20);
@@ -2304,15 +2375,49 @@ impl SearchRuntime {
         let mut selected = HashSet::new();
         engine_names.retain(|name| selected.insert(name.clone()));
 
-        // Dispatch all engines concurrently
-        let engine_futs = engine_names.into_iter().map(|name| async move {
+        let run_engine = |name: String| async move {
             let outcome =
                 tokio::time::timeout_at(deadline, self.search_engine(&name, req, max_results * 2))
                     .await;
             (name, outcome)
-        });
+        };
 
-        let engine_outputs = join_all(engine_futs).await;
+        let sole_publisher =
+            req.engines.is_empty() && req.freshness.is_empty() && plan.site_scopes.len() == 1;
+        let journal = sole_publisher
+            .then(|| {
+                engine_names
+                    .iter()
+                    .position(|name| name == "EU Official Journal")
+            })
+            .flatten()
+            .map(|index| engine_names.remove(index));
+        let general = join_all(engine_names.into_iter().map(run_engine));
+        let engine_outputs = if let Some(journal) = journal {
+            let exact = run_engine(journal);
+            tokio::pin!(exact, general);
+            tokio::select! {
+                biased;
+                result = &mut exact => {
+                    if matches!(&result.1, Ok(Ok((rows, _))) if rows.iter().any(|row| {
+                        self.journal_covers_search(row, req, &plan.site_scopes)
+                    }))
+                    {
+                        vec![result]
+                    } else {
+                        let mut outputs = general.await;
+                        outputs.push(result);
+                        outputs
+                    }
+                }
+                mut outputs = &mut general => {
+                    outputs.push(exact.await);
+                    outputs
+                }
+            }
+        } else {
+            general.await
+        };
 
         let mut diag = SearchDiagnostics::default();
         let mut acc = CandidateAccumulator::new(
@@ -2752,6 +2857,15 @@ pub struct SearchResponse {
     pub formatted: String,
 }
 
+fn body_prefix_end(body: &[u8], previous_len: usize, marker: &[u8]) -> Option<usize> {
+    // Only a partial marker at the end of the previous chunk needs rechecking.
+    let search_from = previous_len.saturating_sub(marker.len() - 1);
+    body[search_from..]
+        .windows(marker.len())
+        .position(|window| window.eq_ignore_ascii_case(marker))
+        .map(|offset| search_from + offset + marker.len())
+}
+
 fn decoded_non_empty(bytes: &[u8]) -> bool {
     !bytes.is_empty()
 }
@@ -2814,6 +2928,103 @@ mod tests {
             }
         });
         format!("http://127.0.0.1:{}", addr.port())
+    }
+
+    #[tokio::test]
+    async fn can_complete_a_metadata_read_when_the_remaining_body_fails() {
+        let head = "<html><head><title>Public record</title></HeAd>";
+        let server = spawn_mock_http(move |_| {
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{head}",
+                head.len() * 2
+            )
+        })
+        .await;
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        let runtime = SearchRuntime::new(config).unwrap();
+        let metadata = runtime
+            .fetch_raw_body(
+                Method::GET,
+                &server,
+                &[],
+                &[],
+                None,
+                None,
+                false,
+                Some(b"</head>"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metadata.body, head.as_bytes());
+        assert!(runtime
+            .fetch_raw(Method::GET, &server, &[], &[], None, None, false)
+            .await
+            .is_err());
+        assert_eq!(body_prefix_end(b"a</HeAd>body", 4, b"</head>"), Some(8));
+    }
+
+    #[tokio::test]
+    async fn exact_official_record_finishes_before_unresponsive_general_engines() {
+        struct JournalFixture {
+            client: Client,
+            endpoint: String,
+        }
+
+        impl SearchHttpTransport for JournalFixture {
+            fn send(
+                &self,
+                request: reqwest::Request,
+            ) -> BoxFuture<'_, Result<reqwest::Response, (String, String)>> {
+                Box::pin(async move {
+                    if request.url().host_str() != Some("eur-lex.europa.eu") {
+                        return std::future::pending().await;
+                    }
+                    self.client
+                        .get(&self.endpoint)
+                        .send()
+                        .await
+                        .map_err(|err| ("fixture_error".into(), err.to_string()))
+                })
+            }
+        }
+
+        let endpoint = spawn_mock_http(|_| {
+            let body = "<html><head><title>L_202401689EN.000101.fmx.xml</title>\
+                <link rel='canonical' href='https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng'>\
+                </head>";
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+        })
+        .await;
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        let runtime = SearchRuntime::with_transport(
+            config,
+            Arc::new(JournalFixture {
+                client: Client::builder().no_proxy().build().unwrap(),
+                endpoint,
+            }),
+        )
+        .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            runtime.web_search(&SearchRequest {
+                query: "site:eur-lex.europa.eu 2024/1689 Article 113".into(),
+                fetch_pages: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("exact record should settle without waiting for other engines");
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(
+            result.results[0].url,
+            "https://eur-lex.europa.eu/eli/reg/2024/1689/oj/eng"
+        );
+        assert!(result.formatted.contains("/TXT/HTML/?uri=OJ:L_202401689"));
     }
 
     #[tokio::test]

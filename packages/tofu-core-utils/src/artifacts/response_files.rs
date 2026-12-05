@@ -668,7 +668,12 @@ pub fn op_check_delivery_args(payload: &Value) -> CoreUtilsResult<Value> {
     Ok(Value::Bool(true))
 }
 
-pub fn op_decode_file_row(payload: &Value) -> CoreUtilsResult<Value> {
+pub struct DecodedResponseFile {
+    pub info: Map<String, Value>,
+    pub bytes: Vec<u8>,
+}
+
+pub fn decode_response_file_row(payload: &Value) -> CoreUtilsResult<DecodedResponseFile> {
     let fail = || CoreUtilsError::new("ArtifactNotFoundError", "Response file unavailable");
     if opt_str(payload, "expected_conv_id")
         .is_some_and(|exp| opt_str(payload, "conv_id") != Some(exp))
@@ -698,7 +703,7 @@ pub fn op_decode_file_row(payload: &Value) -> CoreUtilsResult<Value> {
     let kind = public.get("kind").and_then(Value::as_str).unwrap_or("");
     let filename = public.get("filename").and_then(Value::as_str).unwrap_or("");
 
-    let (raw_b64, data_bytes): (Option<String>, Vec<u8>) = if kind == "attachment" {
+    let data_bytes = if kind == "attachment" {
         let env_val: Value = serde_json::from_str(content).map_err(|_| fail())?;
         let env_obj = env_val.as_object().ok_or_else(fail)?;
         if env_obj.len() != 4
@@ -712,21 +717,28 @@ pub fn op_decode_file_row(payload: &Value) -> CoreUtilsResult<Value> {
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(fail)?;
-        let decoded = STANDARD.decode(b64).map_err(|_| fail())?;
-        (Some(b64.to_owned()), decoded)
+        STANDARD.decode(b64).map_err(|_| fail())?
     } else {
-        (None, content.as_bytes().to_vec())
+        content.as_bytes().to_vec()
     };
 
     let (actual_fmt, actual_info) = compute_file_info(&data_bytes, filename).map_err(|_| fail())?;
-    if actual_info != public || actual_fmt != format {
+    // Native attachment rows use the text store's Markdown format for the envelope.
+    let physical_attachment = kind == "attachment" && format == "markdown" && actual_fmt == "file";
+    if actual_info != public || (actual_fmt != format && !physical_attachment) {
         return Err(fail());
     }
 
-    Ok(json!({
-        "info": public,
-        "raw_b64": raw_b64,
-    }))
+    Ok(DecodedResponseFile {
+        info: public,
+        bytes: data_bytes,
+    })
+}
+
+pub fn op_decode_file_row(payload: &Value) -> CoreUtilsResult<Value> {
+    let decoded = decode_response_file_row(payload)?;
+    let raw_b64 = (decoded.info["kind"] == "attachment").then(|| STANDARD.encode(&decoded.bytes));
+    Ok(json!({"info":decoded.info,"raw_b64":raw_b64}))
 }
 
 pub fn op_download_metadata(payload: &Value) -> CoreUtilsResult<Value> {

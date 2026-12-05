@@ -1620,12 +1620,14 @@ disposable Chromium print process. JavaScript and resource requests outside the
 document are blocked. The attachment uses `private, no-store` and `nosniff`.
 If the isolated renderer is unavailable, the route returns `503 pdf_render_failed`.
 The Rust rich-action endpoint `GET /api/response-assets/artifacts/{id}` requires
-`conversationId` to match the stored origin for an owned inline artifact. A
-metadata request returns `{artifactId}`. Adding `download=1` rechecks the origin
-and serves the stored bytes with the inline attachment policy.
-The same download endpoints accept persisted Markdown and plain-text response
-files in the selected owner storage. They verify the publication's owner,
-filename, media type, byte count and SHA-256 before serving the snapshot.
+`conversationId` to match the stored origin for an owned artifact. A metadata
+request returns `{artifactId}`. Adding `download=1` rechecks the origin and serves
+the stored bytes with the attachment policy.
+The same download endpoints accept persisted Markdown, plain-text and supported
+binary response files in the selected owner storage. They verify the publication's
+owner, filename, media type, byte count and SHA-256. For binary response files,
+the Rust handler decodes the Markdown-backed base64 envelope and serves the
+original bytes with the recorded media type and a safe attachment filename.
 No dependency fetching, directory hosting, storage migration or second lifecycle
 is introduced. Preview/code-consent presentation follows [the render contract](../RENDER_CONTRACT.md#native-rich-responses-and-published-assets).
 

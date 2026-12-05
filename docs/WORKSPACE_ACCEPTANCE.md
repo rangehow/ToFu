@@ -90,6 +90,15 @@ settlement, the worker removes the temporary ref. The workspace keeps the
 single accepted receipt, with the original checkpoint and verified target.
 The same worker transport and lifecycle serve both database authorities.
 
+Reconcile HEAD checks the committed canonical history from a clean checkout.
+It advances the candidate through a fast-forward or a verified merge and
+reports conflicts before publishing. Stable promotion requires a fast-forward
+and explicit acknowledgment when the canonical and candidate histories diverge.
+It uses the configured stable command or falls back to the integration
+command. Both operations retain the canonical working tree and publish the
+exact checked Git target and evidence together in a ref transaction.
+Git's configured reflog expiry governs historical ref evidence.
+
 Delivered or merged rows without records remain visibly unverified. Acceptance
 is scoped to the recorded candidate; it does not turn working-tree delivery
 into a gated operation. Artifact/research/creative acceptance remains with its

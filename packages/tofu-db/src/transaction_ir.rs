@@ -9454,6 +9454,9 @@ fn prepare_transaction_ir_mode(
                 updated_at_ms,
                 slot,
             } => {
+                crate::swarm::guard_run_result_write(
+                    database, &mut transaction, namespace, logical_key, Some(value_json),
+                )?;
                 slots[*slot] = Some(Some(crate::versioned_document::put(
                     database,
                     &mut transaction,
@@ -9475,6 +9478,9 @@ fn prepare_transaction_ir_mode(
                 expected_value_json,
                 slot,
             } => {
+                crate::swarm::guard_run_result_write(
+                    database, &mut transaction, namespace, logical_key, None,
+                )?;
                 slots[*slot] = Some(Some(crate::versioned_document::delete_matching(
                     database,
                     &mut transaction,

@@ -31,7 +31,7 @@ pub(super) fn missing_destination() -> ToolRun {
 pub(in crate::engine) fn kill_specification() -> Value {
     json!({"type":"function","function":{
         "name":"kill",
-        "description":"Stop an explicit local background command by its handle in this conversation.",
+        "description":"Stop a local background command by its handle in the originating conversation.",
         "parameters":{"type":"object","properties":{
             "id":{"type":"string"},
             "ids":{"type":"array","items":{"type":"string"}},
@@ -105,12 +105,18 @@ fn kill_owned(
             reason: "A background command handle is required.".into(),
         };
     }
+    use crate::engine::resident::{BackgroundStopScope, BackgroundStopTarget};
+    let Some(scope) = BackgroundStopScope::from_storage(storage) else {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "A background command is unavailable in this conversation.".into(),
+        };
+    };
     let targets: Option<Vec<_>> = ids
         .into_iter()
         .map(|id| {
             registry
-                .owned_background_supervisor(port.owner_user_id, &port.conversation_id, id)
-                .map(|identity| (id, identity))
+                .owned_background_stop(port.owner_user_id, &port.conversation_id, id, scope)
+                .map(|target| (id, target))
         })
         .collect();
     let Some(targets) = targets else {
@@ -120,15 +126,16 @@ fn kill_owned(
     };
     let mut results = Vec::new();
     let mut accepted = false;
-    for (id, identity) in targets {
-        let signalled = super::command_background_records::request_stop(
-            root,
-            storage,
-            &port.conversation_id,
-            id,
-            &identity,
-        )
-        .unwrap_or(false);
+    for (id, target) in targets {
+        let signalled = match target {
+            BackgroundStopTarget::Recorded(identity) => {
+                super::command_background_records::request_stop(
+                    root, storage, &port.conversation_id, id, &identity,
+                )
+                .unwrap_or(false)
+            }
+            BackgroundStopTarget::Handoff(handoff) => handoff.request(),
+        };
         accepted |= signalled;
         let outcome = tofu_tasks_handlers::handlers::gateway_project::format_kill_handle_outcome(
             id, "command", "running", signalled, false,
@@ -323,6 +330,7 @@ impl Prepared {
                             stderr,
                             services,
                             Some(completion),
+                            None,
                         ))
                     },
                 )

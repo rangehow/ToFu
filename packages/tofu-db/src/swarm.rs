@@ -8,6 +8,7 @@
 pub(crate) mod migration;
 mod lifecycle;
 mod native_dispatch;
+pub(crate) use lifecycle::guard_run_result_write;
 
 use std::collections::BTreeSet;
 use std::io;

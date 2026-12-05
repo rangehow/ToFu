@@ -2655,21 +2655,61 @@ fn collision_memory_id(base: &str, counter: usize) -> String {
     format!("{prefix}{suffix}")
 }
 
-fn allocate_memory_id(dirpath: &Path, base_id: &str) -> (String, PathBuf) {
-    let is_taken = |candidate: &str| {
-        std::fs::symlink_metadata(dirpath.join(format!("{candidate}.md"))).is_ok()
-            || std::fs::symlink_metadata(dirpath.join(candidate)).is_ok()
-    };
-    if !is_taken(base_id) {
-        return (base_id.to_owned(), dirpath.join(format!("{base_id}.md")));
-    }
-    let mut counter = 1usize;
+fn allocate_memory_id(
+    dirpath: &Path,
+    base_id: &str,
+    mut counter: usize,
+) -> (String, PathBuf, usize) {
     loop {
-        let candidate = collision_memory_id(base_id, counter);
-        if !is_taken(&candidate) {
-            return (candidate.clone(), dirpath.join(format!("{candidate}.md")));
+        let candidate = if counter == 0 {
+            base_id.to_owned()
+        } else {
+            collision_memory_id(base_id, counter)
+        };
+        let path = dirpath.join(format!("{candidate}.md"));
+        if std::fs::symlink_metadata(&path).is_err()
+            && std::fs::symlink_metadata(dirpath.join(&candidate)).is_err()
+        {
+            return (candidate, path, counter);
         }
         counter += 1;
+    }
+}
+
+fn publish_new_memory_file(
+    dirpath: &Path,
+    base_id: &str,
+    content: &str,
+) -> std::io::Result<(String, PathBuf)> {
+    let candidate = allocate_memory_id(dirpath, base_id, 0);
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".memory-").suffix(".tmp");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(dirpath)?;
+    staged.write_all(content.as_bytes())?;
+    staged.as_file().sync_all()?;
+    persist_new_memory_file(dirpath, base_id, staged, candidate)
+}
+
+fn persist_new_memory_file(
+    dirpath: &Path,
+    base_id: &str,
+    mut staged: tempfile::NamedTempFile,
+    mut candidate: (String, PathBuf, usize),
+) -> std::io::Result<(String, PathBuf)> {
+    loop {
+        match staged.persist_noclobber(&candidate.1) {
+            Ok(_) => return Ok((candidate.0, candidate.1)),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                staged = error.file;
+                candidate = allocate_memory_id(dirpath, base_id, candidate.2 + 1);
+            }
+            Err(error) => return Err(error.error),
+        }
     }
 }
 
@@ -3241,13 +3281,13 @@ async fn handle_create_memory(
             .and_then(Value::as_str)
             .unwrap_or("memory")
             .to_owned();
-        let (final_id, filepath) = allocate_memory_id(&dirpath, &base_id);
-        record.insert("id".to_owned(), Value::String(final_id));
         let (md, stamp) = serialize_memory_markdown(&record, None);
+        let (final_id, _) = match publish_new_memory_file(&dirpath, &base_id, &md) {
+            Ok(result) => result,
+            Err(err) => return WriteOutcome::IoError(err.to_string()),
+        };
+        record.insert("id".to_owned(), Value::String(final_id));
         record.insert("updated".to_owned(), Value::String(stamp));
-        if let Err(err) = write_text_file_atomic(&filepath, &md, false) {
-            return WriteOutcome::IoError(err.to_string());
-        }
         invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
         WriteOutcome::Created(Value::Object(record))
     })
@@ -3804,8 +3844,6 @@ async fn handle_merge_memories(
             .and_then(Value::as_str)
             .unwrap_or("merged_memory")
             .to_owned();
-        let (final_id, merged_path) = allocate_memory_id(&dirpath, &base_id);
-        merged.insert("id".to_owned(), Value::String(final_id));
         merged.insert("sensitive".to_owned(), Value::Bool(sensitive));
         let has_merge_policy = !merged_frontmatter.is_empty();
         for key in ["requires_bins", "requires_env"] {
@@ -3814,6 +3852,11 @@ async fn handle_merge_memories(
             }
         }
         let (md, stamp) = serialize_memory_markdown(&merged, Some(&merged_frontmatter));
+        let (final_id, merged_path) = match publish_new_memory_file(&dirpath, &base_id, &md) {
+            Ok(result) => result,
+            Err(err) => return MergeOutcome::IoError(err.to_string()),
+        };
+        merged.insert("id".to_owned(), Value::String(final_id));
         merged.insert("updated".to_owned(), Value::String(stamp));
         if has_merge_policy {
             if let FlatFileOutcome::Ok { record: Value::Object(projected), .. } =
@@ -3829,9 +3872,6 @@ async fn handle_merge_memories(
                     }
                 }
             }
-        }
-        if let Err(err) = write_text_file_atomic(&merged_path, &md, false) {
-            return MergeOutcome::IoError(err.to_string());
         }
         invalidate_memory_listing_snapshot(&data_dir, &dirpath, &scope);
 
@@ -4114,5 +4154,24 @@ mod tests {
         assert_eq!(current.len(), revision.len());
         assert_eq!(current.modified().unwrap(), revision.modified().unwrap());
         assert!(!memory_source_revision_matches(&revision, &current));
+    }
+
+    #[test]
+    fn new_memory_does_not_overwrite_a_path_claimed_after_id_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let candidate = allocate_memory_id(dir.path(), "fixture", 0);
+        std::fs::write(&candidate.1, "First writer.").unwrap();
+        let mut staged = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        staged.write_all(b"Second writer.").unwrap();
+        staged.as_file().sync_all().unwrap();
+
+        let (id, path) = persist_new_memory_file(dir.path(), "fixture", staged, candidate).unwrap();
+        assert_eq!(id, "fixture_1");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("fixture.md")).unwrap(),
+            "First writer."
+        );
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "Second writer.");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

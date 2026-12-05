@@ -20,4 +20,6 @@ pub mod research_discovery;
 pub mod research_discovery_birth;
 pub mod research_review_dispatch;
 pub mod research_survey_map;
+pub mod timer_management;
+pub mod utc;
 pub mod wire;

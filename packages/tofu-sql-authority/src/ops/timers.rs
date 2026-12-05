@@ -187,6 +187,9 @@ fn timer_cancel(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = timer_owner(payload)?;
     session.lock_key("timer", &timer_id);
     let now = match payload.get("now") {
+        None => SqlValue::Text(tofu_contracts::utc::format_utc_iso8601(
+            crate::ops::core::records::now_ms() / 1000,
+        )),
         Some(value) if crate::json::truthy(value) => bind(value)?,
         _ => SqlValue::Text(String::new()),
     };

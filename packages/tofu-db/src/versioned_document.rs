@@ -2347,6 +2347,18 @@ pub(crate) fn delete(
     logical_key: &str,
     expected_version: Option<u64>,
 ) -> io::Result<Vec<u8>> {
+    delete_matching(database, transaction, key, namespace, logical_key, expected_version, None)
+}
+
+pub(crate) fn delete_matching(
+    database: &AuthorityDatabase,
+    transaction: &mut AuthorityTransaction,
+    key: EntityKey,
+    namespace: &str,
+    logical_key: &str,
+    expected_version: Option<u64>,
+    expected_value_json: Option<&[u8]>,
+) -> io::Result<Vec<u8>> {
     let current = database.entity_get(transaction, &key)?;
     if let Some(raw) = current {
         let document = Document::decode(&raw)?;
@@ -2355,6 +2367,19 @@ pub(crate) fn delete(
         }
         if expected_version.is_some_and(|expected| expected != document.version) {
             return Err(conflict());
+        }
+        if let Some(expected) = expected_value_json {
+            let current = materialize_value(
+                database, transaction.tenant_id(), transaction.owner_user_id(),
+                &document.value, MAX_MIGRATION_DOCUMENT_BYTES,
+            )?;
+            let current: Value = serde_json::from_slice(&current)
+                .map_err(|_| invalid_data("versioned document value is not JSON"))?;
+            let expected: Value = serde_json::from_slice(expected)
+                .map_err(|_| invalid_input("conditional delete expected value is not JSON"))?;
+            if current != expected {
+                return Err(conflict());
+            }
         }
         database.entity_delete(transaction, key)?;
         Ok(br#"{"deleted":true}"#.to_vec())

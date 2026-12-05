@@ -809,6 +809,32 @@ pub(crate) fn record_delete_owned(session: &Session<'_>, payload: &Payload) -> O
         session.lock_key("record", &format!("{namespace}:{key}"));
     }
     let expected = expected_version(payload)?;
+    if let Some(expected_value) = payload.get("expected_value") {
+        let Some(version) = expected.filter(|version| *version > 0) else {
+            return protocol("Conditional storage record deletion requires a positive version");
+        };
+        session.lock_key("record", &format!("{namespace}:{key}"));
+        let current = session.fetch_one(
+            "SELECT version, value_json FROM storage_records WHERE namespace = ? AND record_key = ?",
+            &params![&namespace, &key],
+        )?;
+        let Some(current) = current else {
+            return Ok(json!({"deleted":false}));
+        };
+        let raw = current.get("value_json");
+        if current.int("version")? != version || load(raw)? != *expected_value {
+            return fail("database_conflict", "Storage record witness conflict");
+        }
+        // Compare the observed storage value in the write itself, including
+        // when a delete/recreate has reused the same version.
+        if session.execute(
+            "DELETE FROM storage_records WHERE namespace = ? AND record_key = ? AND version = ? AND value_json = ?",
+            &params![&namespace, &key, version, raw],
+        )? == 0 {
+            return fail("database_conflict", "Storage record witness conflict");
+        }
+        return Ok(json!({"deleted":true}));
+    }
     let count = match expected {
         None => session.execute(
             "DELETE FROM storage_records WHERE namespace = ? AND record_key = ?",

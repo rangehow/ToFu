@@ -4563,19 +4563,9 @@ async fn handle_cancel_scheduled_compaction(
             request_id,
         ));
     }
-    if conversation_has_active_worker_job(routes, owner_id, conv_id).await {
-        // Active task may already be applying this scheduled compaction; fall through to Python.
-        return None;
-    }
-    let key = format!("{owner_id}:{}", sha256_hex_bytes(conv_id.as_bytes()));
-    let mut get_payload = Map::new();
-    get_payload.insert(
-        "namespace".to_owned(),
-        Value::String(SCHEDULED_COMPACTION_NAMESPACE.to_owned()),
-    );
-    get_payload.insert("key".to_owned(), Value::String(key.clone()));
+    let get_payload = scheduled_compaction_selector(conv_id, owner_id);
 
-    let row = match routes.query("record.get", get_payload).await {
+    let row = match routes.query("record.get", get_payload.clone()).await {
         Ok(v) => v,
         Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
     };
@@ -4588,13 +4578,9 @@ async fn handle_cancel_scheduled_compaction(
                 && val.get("requestId").and_then(Value::as_str) == Some(compaction_req_id)
                 && ver >= 1
             {
-                let mut del_payload = Map::new();
-                del_payload.insert(
-                    "namespace".to_owned(),
-                    Value::String(SCHEDULED_COMPACTION_NAMESPACE.to_owned()),
-                );
-                del_payload.insert("key".to_owned(), Value::String(key));
+                let mut del_payload = get_payload;
                 del_payload.insert("expected_version".to_owned(), Value::from(ver));
+                del_payload.insert("expected_value".to_owned(), Value::Object(val.clone()));
                 let cmd_id = format!("working-view-compaction-clear:{compaction_req_id}");
                 match routes
                     .command("record.delete", del_payload, Some(cmd_id))
@@ -4622,6 +4608,15 @@ async fn handle_cancel_scheduled_compaction(
         }),
         request_id,
     ))
+}
+
+fn scheduled_compaction_selector(conv_id: &str, owner_id: i64) -> Map<String, Value> {
+    Map::from_iter([
+        ("namespace".to_owned(), Value::from(SCHEDULED_COMPACTION_NAMESPACE)),
+        ("key".to_owned(), Value::from(tofu_turn_lifecycle::diagnostic::scheduled_compaction_key(conv_id, owner_id))),
+        ("conversation_id".to_owned(), Value::from(conv_id)),
+        ("user_id".to_owned(), Value::from(owner_id)),
+    ])
 }
 
 // ── Wave 5 Batch D: Search, Config/Settings Resolve, Export, Turn Sync,
@@ -9026,13 +9021,7 @@ async fn handle_compact_conversation(
     }
 
     if let Some((reason, prot_label)) = protection {
-        let key = format!("{owner_id}:{}", sha256_hex_bytes(conv_id.as_bytes()));
-        let mut get_payload = Map::new();
-        get_payload.insert(
-            "namespace".to_owned(),
-            Value::String(SCHEDULED_COMPACTION_NAMESPACE.to_owned()),
-        );
-        get_payload.insert("key".to_owned(), Value::String(key.clone()));
+        let get_payload = scheduled_compaction_selector(conv_id, owner_id);
         let existing = match routes.query("record.get", get_payload.clone()).await {
             Ok(v) => v,
             Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
@@ -9072,12 +9061,7 @@ async fn handle_compact_conversation(
             "requestedAt": requested_at,
             "reason": reason,
         });
-        let mut put_payload = Map::new();
-        put_payload.insert(
-            "namespace".to_owned(),
-            Value::String(SCHEDULED_COMPACTION_NAMESPACE.to_owned()),
-        );
-        put_payload.insert("key".to_owned(), Value::String(key));
+        let mut put_payload = get_payload.clone();
         put_payload.insert("value".to_owned(), value);
         put_payload.insert("expected_version".to_owned(), Value::from(0));
         let cmd_id = format!("working-view-compaction:{new_req_id}");

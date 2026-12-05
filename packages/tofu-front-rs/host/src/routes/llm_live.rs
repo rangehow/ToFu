@@ -264,7 +264,7 @@ pub(crate) fn build_upstream_chat_request(
     (url, hdrs, bytes)
 }
 
-fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
+pub(super) fn parse_blocking_completion(protocol: &str, body: &[u8]) -> Result<Value, &'static str> {
     let raw = serde_json::from_slice::<Value>(body)
         .ok()
         .filter(Value::is_object)

@@ -1199,6 +1199,10 @@ print(resp.choices[0].message.content)
 * `model` remains the upstream-compatible string. Native
   `/api/v4/chat/completions` instead requires the structured creator/model
   identity shown in §3.1.
+* Blocking `/v1/chat/completions` and `/v1/messages` require a complete
+  upstream response. An invalid JSON body, an upstream error object, or a
+  missing completion reason returns HTTP 502 in the endpoint's native error
+  format. Complete same-protocol replies retain the provider's response body.
 * Streaming returns standard `chat.completion.chunk` SSE frames.
 * Task-backed responses (no `tools`) report in `model` the model that
   answered, as OpenAI defines it, not the requested one. The source is the

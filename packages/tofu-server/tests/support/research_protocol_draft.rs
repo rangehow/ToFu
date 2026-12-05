@@ -1162,15 +1162,25 @@ fn complete_direction_source(owner: u64, task: &str, created_at: u64) -> (Value,
 
 #[test]
 fn sqlite_resumes_an_acknowledged_legacy_research_publication() {
-    verify_legacy_published_resume(true);
+    verify_legacy_published_resume(true, true);
 }
 
 #[test]
 fn tofudb_resumes_an_acknowledged_legacy_research_publication() {
-    verify_legacy_published_resume(false);
+    verify_legacy_published_resume(false, true);
 }
 
-fn verify_legacy_published_resume(sqlite: bool) {
+#[test]
+fn sqlite_resumes_a_pending_legacy_research_publication() {
+    verify_legacy_published_resume(true, false);
+}
+
+#[test]
+fn tofudb_resumes_a_pending_legacy_research_publication() {
+    verify_legacy_published_resume(false, false);
+}
+
+fn verify_legacy_published_resume(sqlite: bool, already_published: bool) {
     let root = scratch("legacy-published-research-resume");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| {
@@ -1270,17 +1280,23 @@ fn verify_legacy_published_resume(sqlite: bool) {
             .unwrap()
     };
     assert_eq!(read_artifacts(), json!([]));
-    command(
-        "research.artifact.upsert",
-        json!({"user_id":1,"publication_pair":pair}),
-        "legacy-research-publication",
-    );
-    let published_artifacts = read_artifacts();
-    assert_eq!(published_artifacts.as_array().unwrap().len(), 2);
+    let acknowledged_artifacts = if already_published {
+        command(
+            "research.artifact.upsert",
+            json!({"user_id":1,"publication_pair":pair}),
+            "legacy-research-publication",
+        );
+        let artifacts = read_artifacts();
+        assert_eq!(artifacts.as_array().unwrap().len(), 2);
 
-    // The historical executor saved stage_done before writing the terminal.
-    // Recreate a crash after that acknowledged checkpoint on the original row.
-    frozen["checkpoint"]["stages"]["publish"] = published_checkpoint;
+        // The historical executor saved stage_done before writing the terminal.
+        // Recreate a crash after that acknowledged checkpoint on the original row.
+        frozen["checkpoint"]["stages"]["publish"] = published_checkpoint;
+        Some(artifacts)
+    } else {
+        frozen["status"] = json!("aborted");
+        None
+    };
     command(
         "record.put",
         json!({"namespace":"research.runs.v1","key":key,
@@ -1300,6 +1316,17 @@ fn verify_legacy_published_resume(sqlite: bool) {
         let index = lookup("research.run_index.v1", &index);
         assert_eq!(index["version"], 2);
         assert_eq!(index["value"]["status"], "done");
-        assert_eq!(read_artifacts(), published_artifacts);
+        let artifacts = read_artifacts();
+        if let Some(acknowledged) = &acknowledged_artifacts {
+            assert_eq!(&artifacts, acknowledged);
+        } else {
+            let actual = artifacts.as_array().unwrap();
+            assert_eq!(actual.len(), 2);
+            for artifact in pair.as_array().unwrap() {
+                assert!(actual.iter().any(|row| {
+                    row["lang_key"] == artifact["lang_key"] && row["report"] == artifact["report"]
+                }));
+            }
+        }
     }
 }

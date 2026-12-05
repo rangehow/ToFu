@@ -106,6 +106,12 @@ pub(super) fn read(
 }
 
 pub(super) fn run(ctx: &StorageToolContext<'_>, args: &Value, cancel: &CancelToken) -> ToolRun {
+    if cancel.is_cancelled() {
+        return ToolRun::Cancelled { entered: false };
+    }
+    if let Err(refused) = ctx.verify_owner() {
+        return refused;
+    }
     let refused = || ToolRun::RefusedBeforeEntry {
         reason: "get_agent_result requires an exact swarm_run_id and either agent_id or agent_ids".into(),
     };

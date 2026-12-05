@@ -4,7 +4,10 @@ use super::{NativeRoutes, RouteStorageError};
 use serde_json::{json, Value};
 use tofu_research::json_util::{canonical_digest, is_hex64};
 use tofu_research::research::{
-    program::{empty_history, readiness, validate_observation_page, validate_receipt_page},
+    program::{
+        empty_history, readiness, validate_observation_page, validate_receipt_index_root,
+        validate_receipt_page, validate_receipt_progress,
+    },
     records_action::{direction_read_candidates, empty_workspace, normalize_workspace},
     science_reduction::bound_receipt_evidence,
 };
@@ -13,7 +16,6 @@ const OBSERVATIONS: &str = "research.observations.v1";
 
 pub(super) enum Error {
     BadCursor,
-    UnavailableEvidence,
     InvalidWorkspace,
     Storage(RouteStorageError),
 }
@@ -72,37 +74,7 @@ async fn project(
         {
             return Err(Error::InvalidWorkspace);
         }
-        if run
-            .get("receipt_progress")
-            .is_some_and(|value| !value.is_null())
-        {
-            return Err(Error::UnavailableEvidence);
-        }
-        if let Some(head) = run["receipt_history"]["head"]
-            .as_str()
-            .filter(|head| !head.is_empty())
-        {
-            let run_id = run["id"]
-                .as_str()
-                .filter(|id| !id.is_empty())
-                .ok_or(Error::InvalidWorkspace)?;
-            let hypothesis =
-                receipt_digest(&run["hypothesis_digest"]).ok_or(Error::InvalidWorkspace)?;
-            let protocol =
-                receipt_digest(&run["protocol_digest"]).ok_or(Error::InvalidWorkspace)?;
-            let scope = canonical_digest(&json!({
-                "run_id":run_id,"hypothesis_digest":hypothesis,"protocol_digest":protocol,
-            }));
-            let payload = json!({
-                "namespace":"research.receipt_pages.v1","key":format!("{prefix}:{scope}:{head}"),
-            });
-            let row = routes
-                .query("record.get", payload.as_object().unwrap().clone())
-                .await
-                .map_err(Error::Storage)?;
-            validate_receipt_page(&row, &run["receipt_history"])
-                .map_err(|_| Error::InvalidWorkspace)?;
-        }
+        verify_run_receipts(routes, prefix, run).await?;
     }
     let history = match workspace.get("history") {
         Some(value) => value.clone(),
@@ -116,6 +88,62 @@ async fn project(
         response["history_page"] = page;
     }
     Ok(response)
+}
+
+async fn verify_run_receipts(
+    routes: &NativeRoutes,
+    prefix: &str,
+    run: &Value,
+) -> Result<(), Error> {
+    let reference = &run["receipt_history"];
+    let head = reference["head"].as_str().filter(|head| !head.is_empty());
+    let progress = run["receipt_progress"].as_str();
+    if head.is_none() && progress.is_none() {
+        return Ok(());
+    }
+    let run_id = run["id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
+        .ok_or(Error::InvalidWorkspace)?;
+    let hypothesis = receipt_digest(&run["hypothesis_digest"]).ok_or(Error::InvalidWorkspace)?;
+    let protocol = receipt_digest(&run["protocol_digest"]).ok_or(Error::InvalidWorkspace)?;
+    let scope = canonical_digest(&json!({
+        "run_id":run_id,"hypothesis_digest":hypothesis,"protocol_digest":protocol,
+    }));
+    let scoped = format!("{prefix}:{scope}");
+    if let Some(pointer) = progress {
+        let checkpoint =
+            scoped_page(routes, "research.receipt_progress.v1", &scoped, pointer).await?;
+        let (sources, jobs) = validate_receipt_progress(&checkpoint, pointer, reference)
+            .map_err(|_| Error::InvalidWorkspace)?;
+        for (namespace, root) in [
+            ("research.pending_source_nodes.v1", sources),
+            ("research.pending_job_nodes.v1", jobs),
+        ] {
+            if !root.is_empty() {
+                let row = scoped_page(routes, namespace, &scoped, root).await?;
+                validate_receipt_index_root(&row, root).map_err(|_| Error::InvalidWorkspace)?;
+            }
+        }
+    }
+    if let Some(head) = head {
+        let page = scoped_page(routes, "research.receipt_pages.v1", &scoped, head).await?;
+        validate_receipt_page(&page, reference).map_err(|_| Error::InvalidWorkspace)?;
+    }
+    Ok(())
+}
+
+async fn scoped_page(
+    routes: &NativeRoutes,
+    namespace: &str,
+    prefix: &str,
+    hash: &str,
+) -> Result<Value, Error> {
+    let payload = json!({"namespace":namespace,"key":format!("{prefix}:{hash}")});
+    routes
+        .query("record.get", payload.as_object().unwrap().clone())
+        .await
+        .map_err(Error::Storage)
 }
 
 fn receipt_digest(value: &Value) -> Option<&str> {
@@ -142,11 +170,7 @@ async fn history_page(
     let mut hash = head.to_owned();
     let mut count = total;
     loop {
-        let payload = json!({"namespace":OBSERVATIONS,"key":format!("{prefix}:{hash}")});
-        let row = routes
-            .query("record.get", payload.as_object().unwrap().clone())
-            .await
-            .map_err(Error::Storage)?;
+        let row = scoped_page(routes, OBSERVATIONS, prefix, &hash).await?;
         let page =
             validate_observation_page(&row, &hash, count).map_err(|_| Error::InvalidWorkspace)?;
         // Even a workspace-only read verifies the head before exposing readiness.

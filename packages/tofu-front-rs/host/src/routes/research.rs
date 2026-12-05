@@ -17,7 +17,7 @@ use crate::auth::AuthContext;
 use crate::routes::{
     percent_decode_segment, query_param, require_owner_id, sha256_hex,
     v4_bad_request, v4_conditional_read_response, v4_internal_error, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -911,10 +911,6 @@ pub(crate) async fn handle(
                 Err(workspace_read::Error::BadCursor) => {
                     v4_bad_request(method, "Research history cursor is not a committed page boundary", path, request_id)
                 }
-                Err(workspace_read::Error::UnavailableEvidence) => v4_problem_with_code(
-                    method, StatusCode::SERVICE_UNAVAILABLE, "research_receipt_progress_unavailable",
-                    "Stored Research receipt progress requires its checkpoint verifier", path, request_id,
-                ),
                 Err(workspace_read::Error::InvalidWorkspace) => {
                     v4_internal_error(method, "internal_error", path, request_id)
                 }

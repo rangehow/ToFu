@@ -497,11 +497,11 @@ fn exact_lower_hex(value: Option<&str>, length: usize) -> bool {
     })
 }
 
-fn research_archive_key(suffix: &str, receipt_page: bool) -> bool {
+fn research_archive_key(suffix: &str, run_scoped: bool) -> bool {
     let mut parts = suffix.split(':');
     exact_lower_hex(parts.next(), 32)
         && matches!(parts.next(), Some("en" | "zh"))
-        && (!receipt_page || exact_lower_hex(parts.next(), 64))
+        && (!run_scoped || exact_lower_hex(parts.next(), 64))
         && exact_lower_hex(parts.next(), 64)
         && parts.next().is_none()
 }
@@ -515,9 +515,12 @@ fn research_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         Some(namespace) if namespace == &publication["index"] => research_index_suffix(suffix),
         Some(namespace) if namespace == &publication["budgets"] => suffix.len() == 64
             && suffix.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
-        Some(namespace) if namespace == "research.observations.v1" || namespace == "research.receipt_pages.v1" => {
+        Some(namespace) if matches!(namespace.as_str(), Some(
+            "research.observations.v1" | "research.receipt_pages.v1" | "research.receipt_progress.v1"
+            | "research.pending_source_nodes.v1" | "research.pending_job_nodes.v1"
+        )) => {
             payload.get("tenant_id").is_none_or(|tenant| tenant == "")
-                && research_archive_key(suffix, namespace == "research.receipt_pages.v1")
+                && research_archive_key(suffix, namespace != "research.observations.v1")
         }
         _ => false,
     }

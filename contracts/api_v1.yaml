@@ -13833,7 +13833,9 @@ paths:
       tags:
       - research
       summary: Reopen a durable Research run snapshot
-      description: ''
+      description: An owned native run with a settled Survey synthesis includes survey_evidence in its detail.
+        Its semantic_assessment_pending status accompanies matching gap digests and original source span references.
+        Earlier pending candidates can have an empty references list.
       parameters:
       - name: task_id
         in: path

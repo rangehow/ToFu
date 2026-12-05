@@ -1174,7 +1174,11 @@ The fixture retains one bound span from five supplied references.
 Historical synthesis without references remains pending. Claim entailment and
 novelty require independent assessment, and Survey stays open. Evidence binding
 runs within the existing synthesis call and journal entry. Additional reduction
-levels and semantic assessment remain open. A failed probe of the verified
+levels and semantic assessment remain open. The owned Research record detail
+returns survey_evidence with semantic_assessment_pending status once synthesis
+settles. It shows selected gap text, the matching gap digest and whitelisted
+source spans. The listing stays compact. The detail uses the existing scoped
+record read. A failed probe of the verified
 live Survey worker returns HTTP 503 with research_survey_runtime_unavailable
 before admission. A resident with confirmed absent support may still return
 the last durable receipt.

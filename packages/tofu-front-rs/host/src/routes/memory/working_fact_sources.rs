@@ -1,11 +1,10 @@
 //! Resolve exact source evidence for one owned working-facts request.
 use super::working_fact_seals::{SealSelection, SealedSources};
-use crate::routes::artifacts::read_artifact_criteria;
-use crate::routes::turn_review::{read_turn_criteria, ReviewError};
 use crate::routes::{sha256_hex, NativeRoutes, RouteStorageError};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
+use tofu_contracts::acceptance_records::{self as review, RequirementReadError};
 use tofu_memory::working_facts::sources::{
     acquisition_duration, source_key, valid_sealed_source, version_digest, Target,
 };
@@ -84,12 +83,45 @@ async fn read_criteria(
     conversation: &str,
     target: Target,
     id: &str,
+    deadline: Instant,
 ) -> Result<Option<Evidence>, RouteStorageError> {
-    let result = if target == Target::TurnCriterion {
-        read_turn_criteria(routes, conversation, id, owner, tenant).await
-    } else {
-        read_artifact_criteria(routes, conversation, id, owner, tenant).await
-    };
+    let store = routes.store.0.clone();
+    let tenant = tenant.map(str::to_owned);
+    let conversation = conversation.to_owned();
+    let id = id.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        let target = if target == Target::TurnCriterion {
+            review::Target::Turn {
+                conversation: &conversation,
+                turn: &id,
+            }
+        } else {
+            review::Target::Artifact(&id)
+        };
+        review::read_requirements(
+            owner as u64,
+            tenant.as_deref(),
+            &conversation,
+            target,
+            |operation, payload| {
+                if Instant::now() >= deadline {
+                    return Err(acquisition_timeout());
+                }
+                store.query(operation, &payload)
+            },
+            sha256_hex,
+        )
+    })
+    .await
+    .map_err(|_| {
+        RouteStorageError::new(
+            "database_unavailable",
+            "Working fact requirement worker stopped",
+            true,
+            None,
+            None,
+        )
+    })?;
     match result {
         Ok(view) => {
             let rows = view["criteria"]
@@ -100,15 +132,16 @@ async fn read_criteria(
                 .collect();
             Ok(Some(Evidence::Criteria(rows)))
         }
-        Err(ReviewError::Storage(error))
-            if !matches!(
+        Err(RequirementReadError::Unavailable) => Ok(None),
+        Err(RequirementReadError::Storage(error))
+            if matches!(
                 error.code.as_str(),
                 "database_forbidden" | "database_not_found"
             ) =>
         {
-            Err(error)
+            Ok(None)
         }
-        Err(_) => Ok(None),
+        Err(RequirementReadError::Storage(error)) => Err(error),
     }
 }
 
@@ -153,7 +186,10 @@ impl QuotedSources {
                     Target::Artifact => {
                         read_artifact(routes, owner, conversation, id, capture).await?
                     }
-                    _ => read_criteria(routes, owner, tenant, conversation, target, id).await?,
+                    _ => {
+                        read_criteria(routes, owner, tenant, conversation, target, id, deadline)
+                            .await?
+                    }
                 };
                 if let Some(evidence) = evidence {
                     external

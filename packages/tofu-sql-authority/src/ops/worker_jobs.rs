@@ -296,6 +296,12 @@ fn worker_job_enqueue(session: &Session<'_>, payload: &Payload) -> OpResult<Valu
     {
         return fail("database_protocol_error", "Orchestration role jobs require their workflow authority");
     }
+    if kind == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND
+        || payload.get("task_id").and_then(Value::as_str)
+            .is_some_and(|task| task.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX))
+    {
+        return fail("database_protocol_error", "Native Swarm jobs require their exact launch");
+    }
     if reserved_task_kinds().contains(&kind) {
         return fail("database_protocol_error", "Automation jobs require their atomic owner");
     }
@@ -1081,6 +1087,11 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
 }
 
 fn worker_job_complete(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.get("task_id").and_then(Value::as_str)
+        .is_some_and(|task| task.starts_with(tofu_contracts::swarm_native_dispatch::WORKER_TASK_PREFIX))
+    {
+        return fail("database_protocol_error", "Native Swarm jobs finish with their exact agent result");
+    }
     if payload.get("task_id").and_then(Value::as_str).is_some_and(|task| {
         task.starts_with(tofu_contracts::orchestration_role_chain::TASK_PREFIX)
     }) {

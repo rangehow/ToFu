@@ -533,6 +533,43 @@ fn archive_address_matches(key: &str, value: Option<&Value>) -> bool {
 
 /// `_swarm_teardown.py::put_archive`.
 pub(crate) fn put_archive(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
+    if payload.get("value").and_then(|value| value["swarmRunId"].as_str())
+        .and_then(tofu_contracts::swarm_native_dispatch::native_run_digest).is_some()
+    {
+        return fail("database_conflict", "Native Swarm archive requires its fenced worker outcome");
+    }
+    put_archive_owned(session, payload)
+}
+
+pub(super) fn put_native_worker_archive(
+    session: &Session<'_>, identity: &Value, agent_id: &str, status: &str, result: &Value, now_ms: i64,
+) -> OpResult<()> {
+    let owner = identity["owner_id"].as_i64().unwrap_or(0);
+    let run = identity["run_id"].as_str().unwrap_or("");
+    let swarm = identity["swarm_key"].as_str().unwrap_or("");
+    let stored = session.fetch_one(
+        "SELECT role, objective, status, rounds_used FROM swarm_agents WHERE swarm_key=? AND agent_id=?",
+        &params![swarm, agent_id],
+    )?;
+    let Some(agent) = stored.filter(|agent| agent.text("status") == status) else {
+        return fail("database_conflict", "Native Swarm archive requires its exact terminal agent");
+    };
+    let result = result.as_object().ok_or_else(|| crate::error::StorageError::protocol("Invalid Swarm archive result"))?;
+    let value = json!({
+        "format":SWARM_RUN_RESULT_FORMAT,"ownerId":owner,"tenantId":identity["tenant_id"],
+        "swarmRunId":run,"swarmKey":swarm,"conversationId":identity["conversation_id"],
+        "agentId":agent_id,"role":agent.text("role"),"objective":agent.text("objective"),
+        "status":status,"result":swarm_archive_result(result,Some(agent.int("rounds_used")?)),
+    });
+    let request = json!({
+        "namespace":SWARM_RUN_RESULT_NAMESPACE,"key":swarm_run_result_key(owner,run,agent_id),
+        "user_id":owner,"value":value,"expected_version":0,"now_ms":now_ms,
+    });
+    put_archive_owned(session, request.as_object().expect("Swarm archive request object"))?;
+    Ok(())
+}
+
+fn put_archive_owned(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let key = required_text_512(payload, "key")?;
     let value = payload.get("value");
     if !archive_address_matches(&key, value)

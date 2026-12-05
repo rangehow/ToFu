@@ -148,7 +148,8 @@ fn kill_owned(
     }
 }
 
-pub(super) struct Delivery {
+#[derive(Clone)]
+pub(in crate::engine) struct Delivery {
     storage: Arc<StorageV2Client>,
     conversation: String,
     #[cfg(target_os = "linux")]
@@ -162,6 +163,24 @@ impl Delivery {
         if cancel.is_cancelled() {
             return Err(ToolRun::Cancelled { entered: false });
         }
+        let delivery = Self::owned(port)?;
+        let scope = json!({"conv_id":delivery.conversation,"user_id":delivery.storage.owner_id(),"derive_messages":false});
+        let saved = delivery.storage
+            .query_with_wait("conversation.get", scope.as_object(), None, None, false)
+            .map_err(|_| ToolRun::RefusedBeforeEntry {
+                reason: "The saved conversation for background command completion is unavailable."
+                    .into(),
+            })?;
+        if !saved.is_object() {
+            return Err(missing_destination());
+        }
+        if cancel.is_cancelled() {
+            return Err(ToolRun::Cancelled { entered: false });
+        }
+        Ok(delivery)
+    }
+
+    pub(super) fn owned(port: &ProductionToolPort) -> Result<Self, ToolRun> {
         if port.command_background_root.is_none()
             || port.conversation_id.is_empty()
             || !port.registry.as_ref().is_some_and(|registry| {
@@ -176,41 +195,41 @@ impl Delivery {
         }
         let Some(storage) = port.storage_client.as_ref().filter(|client| {
             cfg!(unix)
-                && matches!(
-                    client.backend(),
-                    StorageBackend::TofuDb | StorageBackend::Sqlite
-                )
+                && matches!(client.backend(), StorageBackend::TofuDb | StorageBackend::Sqlite)
                 && client.owner_id() == port.owner_user_id
         }) else {
             return Err(ToolRun::RefusedBeforeEntry {
                 reason: "The selected storage or runtime cannot publish background command completion. Run this command in the foreground.".into(),
             });
         };
-        let scope = json!({"conv_id":port.conversation_id,"user_id":port.owner_user_id,"derive_messages":false});
-        let saved = storage
-            .query_with_wait("conversation.get", scope.as_object(), None, None, false)
-            .map_err(|_| ToolRun::RefusedBeforeEntry {
-                reason: "The saved conversation for background command completion is unavailable."
-                    .into(),
-            })?;
-        if !saved.is_object() {
-            return Err(missing_destination());
-        }
-        if cancel.is_cancelled() {
-            return Err(ToolRun::Cancelled { entered: false });
-        }
         Ok(Self {
             storage: Arc::clone(storage),
             conversation: port.conversation_id.clone(),
             #[cfg(target_os = "linux")]
-            data_root: port
-                .command_background_root
-                .as_ref()
-                .expect("admitted root")
-                .clone(),
+            data_root: port.command_background_root.as_ref().expect("admitted root").clone(),
             #[cfg(target_os = "linux")]
             wake: port.command_background_wake.clone(),
         })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(in crate::engine) fn prepare_handoff(self, command: &str, pid: u32) -> std::io::Result<Completion> {
+        let command_id = format!("bg_{}", crate::round::random_hex(6));
+        let mut record = Record::create(
+            &self.data_root, &self.storage, &self.conversation, &command_id, command,
+            self.wake.as_ref().map(|(attempt, _)| attempt.as_str()),
+        )?;
+        record.prepare_handoff(pid)?;
+        Ok(Completion { delivery: self, command_id, deadline: None, record })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn drive_wakes(&self) {
+        if let Some((_, shutdown)) = &self.wake {
+            super::command_background_records::drive_wakes(
+                &self.data_root, &self.storage, shutdown, Some(&self.conversation),
+            );
+        }
     }
 
     pub(super) fn prepare(self, command: &str) -> std::io::Result<Prepared> {
@@ -372,9 +391,18 @@ pub(in crate::engine) struct Completion {
 }
 
 impl Completion {
+    pub(in crate::engine) fn command_id(&self) -> &str {
+        &self.command_id
+    }
+
+    pub(in crate::engine) fn accept_handoff(&mut self) {
+        #[cfg(target_os = "linux")]
+        self.record.accept_handoff();
+    }
+
     #[cfg(target_os = "linux")]
-    pub(in crate::engine) fn supervisor_identity(&self) -> Value {
-        self.record.supervisor_identity().clone()
+    pub(in crate::engine) fn supervisor_identity(&self) -> Option<Value> {
+        (!self.record.captures_handoff()).then(|| self.record.supervisor_identity().clone())
     }
 
     pub(in crate::engine) fn started_at_ms(&self) -> Option<u64> {
@@ -391,7 +419,9 @@ impl Completion {
     pub(in crate::engine) fn exit_code(&self, status: Option<ExitStatus>) -> Option<i32> {
         #[cfg(target_os = "linux")]
         {
-            let _ = status;
+            if self.record.captures_handoff() {
+                return status.and_then(|status| status.code());
+            }
             self.record.logged_exit()
         }
         #[cfg(not(target_os = "linux"))]
@@ -419,27 +449,53 @@ impl Completion {
         self,
         status: Option<ExitStatus>,
         timed_out: bool,
-        _stdout: String,
-        _stderr: String,
+        interrupted: bool,
+        stdout: String,
+        stderr: String,
     ) {
-        if let Err(error) = self
-            .record
-            .publish(&self.delivery.storage, status, timed_out)
-        {
+        if self.record.captures_handoff() {
+            let Some(status) = status else {
+                eprintln!("background command {} could not establish a subprocess exit", self.command_id);
+                self.record.discard();
+                self.delivery.drive_wakes();
+                return;
+            };
+            use std::os::unix::process::ExitStatusExt;
+            let outcome = CommandOutcome {
+                exit_code: status.code(),
+                signal: status.signal(),
+                timed_out,
+                cancelled: interrupted,
+                backgrounded: false,
+                background_command_id: None,
+                error_kind: None,
+                stdout,
+                stderr,
+                pid: None,
+            };
+            if let Err(error) = self.record.stage_handoff_result(&self.delivery.storage, &outcome) {
+                eprintln!("background command {} completion capture failed ({error})", self.command_id);
+                match self.record.discard_unstaged_handoff() {
+                    Ok(true) => {
+                        self.delivery.drive_wakes();
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("background handoff {} journal cleanup failed ({error})", self.command_id);
+                        return;
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.record.publish(&self.delivery.storage, status, timed_out) {
             eprintln!(
                 "background command {} completion publication failed ({error})",
                 self.command_id
             );
             return;
         }
-        if let Some((_, shutdown)) = &self.delivery.wake {
-            super::command_background_records::drive_wakes(
-                &self.delivery.data_root,
-                &self.delivery.storage,
-                shutdown,
-                Some(&self.delivery.conversation),
-            );
-        }
+        self.delivery.drive_wakes();
     }
 
     #[cfg(not(target_os = "linux"))]
@@ -447,6 +503,7 @@ impl Completion {
         self,
         status: Option<ExitStatus>,
         timed_out: bool,
+        interrupted: bool,
         stdout: String,
         stderr: String,
     ) {
@@ -468,7 +525,7 @@ impl Completion {
             exit_code: status.code(),
             signal,
             timed_out,
-            cancelled: false,
+            cancelled: interrupted,
             backgrounded: false,
             background_command_id: None,
             error_kind: None,

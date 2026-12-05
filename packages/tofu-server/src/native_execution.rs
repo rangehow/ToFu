@@ -1896,6 +1896,7 @@ fn parse_messages(body: &Value) -> Result<Vec<Message>, TaskExecutionFailure> {
             content,
             tool_calls,
             tool_call_id,
+            steer_blocks: Vec::new(),
         });
     }
     Ok(messages)

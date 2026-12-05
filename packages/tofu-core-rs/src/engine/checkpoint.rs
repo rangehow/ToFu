@@ -460,6 +460,7 @@ mod tests {
             content: String::new(),
             tool_calls: ids.iter().map(|id| call(id)).collect(),
             tool_call_id: None,
+            steer_blocks: Vec::new(),
         }
     }
 

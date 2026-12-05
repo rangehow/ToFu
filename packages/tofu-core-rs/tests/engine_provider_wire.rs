@@ -99,6 +99,7 @@ fn seals_canonical_history_and_selected_protocol() {
         content: String::new(),
         tool_calls: vec![call.clone()],
         tool_call_id: None,
+        steer_blocks: Vec::new(),
     });
     req.messages.push(Message::tool_result(&call.id, "found"));
     let prepared = prepare(&req, &options(Protocol::OpenAi)).unwrap();

@@ -859,6 +859,7 @@ mod tests {
                     arguments: "{}".into(),
                 }],
                 tool_call_id: None,
+                steer_blocks: Vec::new(),
             },
             Message::tool_result(
                 "t",

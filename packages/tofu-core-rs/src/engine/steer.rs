@@ -29,7 +29,7 @@
 //! `SteerLedger::salvage` (requeue as the next Turn, `requeue_record`).
 //! Pure: no I/O.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Map, Value};
 
@@ -37,7 +37,7 @@ use super::types::{Message, Role};
 use crate::pyjson::{compact, py_prefix};
 
 /// `lib/turn_initiation.py::STEER_BLOCK_PREFIX`.
-pub const STEER_BLOCK_PREFIX: &str = "injection:user-steer:";
+pub use tofu_contracts::turn_steer::BLOCK_PREFIX as STEER_BLOCK_PREFIX;
 /// `committed_steers.INJECTION_PREVIEW_CHARS`: both storage authorities store
 /// a steer record's preview as `text[:1200]`.
 pub const INJECTION_PREVIEW_CHARS: usize = 1200;
@@ -244,10 +244,31 @@ impl SteerLedger {
         &self.pending
     }
 
-    /// A verified provider return consumed the injected carrier: the steers
-    /// are delivered (the chip and `deliveryState: delivered` follow now).
-    pub fn confirm_consumed(&mut self) -> Vec<SteerItem> {
-        let confirmed = std::mem::take(&mut self.pending);
+    /// A compaction or compiled context may omit an in-memory steer. Only its
+    /// tagged carrier with the original text proves this request carried it.
+    pub fn carried_blocks(&self, messages: &[Message]) -> BTreeSet<String> {
+        if self.pending.is_empty() {
+            return BTreeSet::new();
+        }
+        let pending: BTreeMap<_, _> = self.pending.iter()
+            .map(|item| (item.block_id.as_str(), item.value.as_str()))
+            .collect();
+        messages.iter().filter(|message| message.role == Role::User && !message.steer_blocks.is_empty())
+            .filter(|message| {
+                message.steer_blocks.iter()
+                    .map(|block| pending.get(block.as_str()).copied())
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|texts| texts.join("\n\n") == message.content)
+            })
+            .flat_map(|message| message.steer_blocks.iter().cloned())
+            .collect()
+    }
+
+    /// A verified provider return consumed only the steers carried by its request.
+    pub fn confirm_consumed(&mut self, carried: &BTreeSet<String>) -> Vec<SteerItem> {
+        let (confirmed, pending): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending)
+            .into_iter().partition(|item| carried.contains(&item.block_id));
+        self.pending = pending;
         self.delivered
             .extend(confirmed.iter().map(|i| i.block_id.clone()));
         confirmed
@@ -344,7 +365,9 @@ pub fn inject_steers(
         .map(|item| item.value.as_str())
         .collect::<Vec<_>>()
         .join("\n\n");
-    messages.push(Message::text(Role::User, text));
+    let mut carrier = Message::text(Role::User, text);
+    carrier.steer_blocks = items.iter().map(|item| item.block_id.clone()).collect();
+    messages.push(carrier);
     ledger.pending.extend(items);
     true
 }
@@ -499,6 +522,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             tool_call_id: None,
+            steer_blocks: Vec::new(),
         });
         let mut ledger = SteerLedger::default();
         assert!(!inject_steers(
@@ -522,7 +546,15 @@ mod tests {
             take_steers(&[], vec![local("a", "stop that")], &ledger),
             vec![]
         );
-        assert_eq!(ledger.confirm_consumed().len(), 2);
+        let same_text_without_carrier = [Message::text(Role::User, last.content.clone())];
+        let uncarried = ledger.carried_blocks(&same_text_without_carrier);
+        assert!(ledger.confirm_consumed(&uncarried).is_empty());
+        let mut changed_carrier = last.clone();
+        changed_carrier.content.push_str("\npartial rewrite");
+        let uncarried = ledger.carried_blocks(&[changed_carrier]);
+        assert!(ledger.confirm_consumed(&uncarried).is_empty());
+        let carried = ledger.carried_blocks(&messages);
+        assert_eq!(ledger.confirm_consumed(&carried).len(), 2);
         assert!(ledger.salvage().is_empty());
     }
 

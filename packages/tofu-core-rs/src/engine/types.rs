@@ -104,6 +104,8 @@ pub struct Message {
     pub videos: Vec<MessageVideo>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_call_id: Option<String>,
+    /// Local provenance for a steer carrier. The provider encoders omit it.
+    pub steer_blocks: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -134,6 +136,7 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            steer_blocks: Vec::new(),
         }
     }
 
@@ -145,6 +148,7 @@ impl Message {
             videos: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.to_string()),
+            steer_blocks: Vec::new(),
         }
     }
 }

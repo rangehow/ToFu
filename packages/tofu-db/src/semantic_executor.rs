@@ -1279,6 +1279,11 @@ fn compile_turn_event_record_request(
                 .and_then(|event| compile_event_item(event, logical_now))
         })
         .transpose()?;
+    let provider_event = payload.get("task_event").and_then(|carrier| carrier.get("event"));
+    let steer_delivery = tofu_contracts::turn_steer::Delivery::from_event(
+        payload.get("steer_delivery"),
+        provider_event.unwrap_or(&Value::Null),
+    ).map_err(SemanticExecutionError::InvalidPayloadFence)?;
     let preceding_task_events = match payload
         .get("task_event")
         .and_then(Value::as_object)
@@ -1312,6 +1317,7 @@ fn compile_turn_event_record_request(
     Ok(crate::turn::EventRecordRequest {
         worker_claim: crate::worker_job::PublicationClaim::parse(payload.get("worker_claim"))
             .map_err(|_| SemanticExecutionError::InvalidPayload)?,
+        steer_delivery,
         model_continuation: payload
             .get("model_continuation")
             .cloned()

@@ -662,6 +662,7 @@ mod tests {
                     arguments: r#"{"path":"a.rs"}"#.into(),
                 }],
                 tool_call_id: None,
+                steer_blocks: Vec::new(),
             },
             Message::tool_result("c1", "x".repeat(2000)),
             Message::text(Role::User, "latest question"),

@@ -878,6 +878,7 @@ mod tests {
                 arguments: "{}".into(),
             }],
             tool_call_id: None,
+            steer_blocks: Vec::new(),
         });
         tool_loop.push(Message::tool_result("c1", "file body"));
         assert!(!state.retry_primary_for_messages(&tool_loop));
@@ -1191,6 +1192,7 @@ mod refusal_skip_tests {
                     arguments: "{}".into(),
                 }],
                 tool_call_id: None,
+                steer_blocks: Vec::new(),
             },
             Message::tool_result(id, "ok"),
         ]

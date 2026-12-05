@@ -6,6 +6,7 @@ pub mod market;
 pub mod metrics;
 pub mod replay;
 pub mod risk;
+pub mod storage;
 
 use std::fmt;
 

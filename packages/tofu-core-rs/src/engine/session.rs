@@ -25,7 +25,7 @@
 //! The loop is synchronous and deterministic: time and randomness enter only
 //! through ports (`Ports::pause`), so a scripted session replays exactly.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -170,6 +170,7 @@ enum RoundEnd {
         text: String,
         tool_calls: Vec<ToolCall>,
         finish_reason: String,
+        carried_steers: BTreeSet<String>,
         pre_executed: PreExecutedMap,
     },
     /// The stream ended without a provider finish: resend the identical
@@ -374,9 +375,10 @@ impl Loop<'_> {
                     text,
                     tool_calls,
                     finish_reason,
+                    carried_steers,
                     pre_executed,
                 } => {
-                    let confirmed = self.ledger.confirm_consumed();
+                    let confirmed = self.ledger.confirm_consumed(&carried_steers);
                     let records: Vec<_> = confirmed
                         .iter()
                         .map(|item| delivery_record(item, round, "delivered"))
@@ -421,6 +423,7 @@ impl Loop<'_> {
                                 content: text.trim_end().to_string(),
                                 tool_calls: Vec::new(),
                                 tool_call_id: None,
+                                steer_blocks: Vec::new(),
                             });
                             let answer = format!("{}{text}", self.live_text);
                             self.trace.content = delivered_answer(&answer).into_owned();
@@ -453,6 +456,7 @@ impl Loop<'_> {
                         content: text.trim_end().to_string(),
                         tool_calls: tool_calls.clone(),
                         tool_call_id: None,
+                        steer_blocks: Vec::new(),
                     });
                     self.run_tools(round, &tool_calls, pre_executed);
                     self.checkpoint(None);
@@ -720,6 +724,7 @@ impl Loop<'_> {
                         text,
                         tool_calls,
                         finish_reason,
+                        carried_steers: self.ledger.carried_blocks(&request.messages),
                         pre_executed,
                     };
                 }

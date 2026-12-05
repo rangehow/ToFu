@@ -64,6 +64,7 @@ fn logical(database: &AuthorityDatabase, owner: u64) -> Value {
 fn request(revision: u64, content: &str, thinking: &str) -> EventRecordRequest {
     EventRecordRequest {
         worker_claim: None,
+        steer_delivery: None,
         model_continuation: Value::Null,
         attempt_id: "text-attempt".to_owned(),
         task_id: "text-task".to_owned(),

@@ -1,10 +1,9 @@
 # tofu-environments
 
-> **Status (2026-12-06): Python SDK retired, not yet ported.** The zero-Python
-> cutover removed the `tofu_environments` Python package and its test suite.
-> Only the JSON schemas remain here; no `pip install`, module import or
-> `tofu-environments-mcp` launcher is available from the Rust runtime. The
-> deleted tests are recorded as a coverage gap in
+> **Status (2026-12-06).** The native batch job runner is available on Linux.
+> Provider composition and the MCP launcher remain in the migration ledger.
+> The retired Python SDK examples below document the earlier embedding contract.
+> Coverage is recorded in
 > [`docs/evidence/rust-migration-status-20261204/retired-test-coverage.json`](../../docs/evidence/rust-migration-status-20261204/retired-test-coverage.json).
 
 Optional provider-neutral environment/batch SDK with a separate MCP service. Install from
@@ -107,16 +106,17 @@ and preserves the primary failure if cleanup also fails. Providers implement
 credentials and presigned URLs must never enter returned receipts. This generic
 collection API does not supply a platform transport.
 
-A POSIX experiment entrypoint is available as
-`python -m tofu_environments.job_runner job-spec.json --workdir .`.
-It runs explicit argv in a process group, applies the runtime deadline, bounds
-combined captured stdout/stderr and declared result bytes, hashes result files,
-and emits `TOFU_JOB_RESULT=` JSON with the real process exit code. Timeout or
-output overflow stops the process group. Missing/unsafe output paths fail.
-The runner is for trusted experiment code: it is not a filesystem sandbox,
-disk quota, scheduler admission or proof of GPU allocation. Cluster templates
-must still enforce CPU/memory/GPU resources and bind the receipt to the exact
-owned operation. The wrapper must be included in the sealed job source.
+Build and install the Linux batch runner from this directory with
+`cargo install --path . --locked --offline --bin tofu-job-runner`. Launch a
+prepared job with `tofu-job-runner job-spec.json --workdir .`. The runner
+validates the job specification and passes its explicit argv to the shared Rust
+process supervisor. One result byte allowance covers stdout, stderr and the
+declared output files. Timeout or overflow stops and reaps the process tree.
+The runner opens files relative to the pinned job directory, refuses symbolic
+links and special files, and emits `TOFU_JOB_RESULT=` JSON with the real exit
+code and per-file SHA-256 receipts. Cluster templates own source admission,
+resource allocations and binding the receipt to an admitted operation.
+Verify the binary with `make test-environment-runner` from the repository root.
 
 Batch provider input ports may use `job_sources.extract_job_source(actor, source,
 destination, byte_limit=..., file_limit=..., reserved=...)` for local ZIP sources.

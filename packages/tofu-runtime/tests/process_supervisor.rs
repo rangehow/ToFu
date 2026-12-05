@@ -4,7 +4,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use tofu_runtime::process_supervisor::{execute, Error, Request};
+use tofu_runtime::process_supervisor::{execute, execute_with_output_limit, Error, Request};
 fn request(script: &str) -> Request {
     Request {
         executable: "/bin/sh".into(),
@@ -57,6 +57,37 @@ fn caps_captures_but_continues_draining_both_pipes() {
     assert_eq!(value.metadata["stdout_truncated"], true);
     assert_eq!(value.metadata["stderr_truncated"], true);
     assert_eq!(value.metadata["exit_code"], 0);
+}
+
+#[test]
+fn shared_capture_budget_stops_before_either_stream_limit() {
+    let output = execute_with_output_limit(
+        worker(),
+        &request("printf 'hello'; printf 'world' >&2; sleep 30"),
+        8,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(output.stdout, b"hello");
+    assert_eq!(output.stderr, b"wor");
+    assert_eq!(output.metadata["output_limit"], true);
+    assert_eq!(output.metadata["timed_out"], false);
+    assert_eq!(output.metadata["reaped"], true);
+}
+
+#[test]
+fn shared_capture_requires_pipe_completion_within_the_deadline() {
+    let mut req = request("sleep 30 & echo $!; exit 0");
+    req.timeout = Duration::from_secs(1);
+    let output = execute_with_output_limit(worker(), &req, 64, || false).unwrap();
+    let pid = std::str::from_utf8(&output.stdout)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert_gone(pid);
+    assert_eq!(output.metadata["timed_out"], true);
+    assert_eq!(output.metadata["output_limit"], false);
 }
 #[test]
 fn normal_exit_reaps_leftover_process_group() {

@@ -22,6 +22,7 @@ use std::{
 };
 
 pub const REQUEST_FORMAT: &str = "tofu.native-process-request/v1";
+const SHARED_CAPTURE_REQUEST_FORMAT: &str = "tofu.native-process-request/v2";
 pub const RESULT_FORMAT: &str = "tofu.native-process-result/v1";
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -71,6 +72,28 @@ impl From<io::Error> for Error {
 pub fn execute(
     worker: &Path,
     request: &Request,
+    stopped: impl FnMut() -> bool,
+) -> Result<Output, Error> {
+    execute_inner(worker, request, None, stopped)
+}
+
+/// Stop a process tree on overflow of the shared stdout/stderr byte allowance.
+pub fn execute_with_output_limit(
+    worker: &Path,
+    request: &Request,
+    output_limit: usize,
+    stopped: impl FnMut() -> bool,
+) -> Result<Output, Error> {
+    if output_limit == 0 {
+        return Err(Error::InvalidRequest);
+    }
+    execute_inner(worker, request, Some(output_limit), stopped)
+}
+
+fn execute_inner(
+    worker: &Path,
+    request: &Request,
+    output_limit: Option<usize>,
     mut stopped: impl FnMut() -> bool,
 ) -> Result<Output, Error> {
     if stopped() {
@@ -87,19 +110,19 @@ pub fn execute(
     if let Some(limits) = request.limits {
         limits.validate().map_err(|_| Error::InvalidRequest)?;
     }
-    let limit = request
-        .stdout_bytes
-        .checked_add(request.stderr_bytes)
-        .and_then(|v| v.checked_add(4100))
+    let streams = request.stdout_bytes.saturating_add(request.stderr_bytes);
+    let limit = output_limit
+        .map_or(streams, |limit| limit.min(streams))
+        .checked_add(4100)
         .ok_or(Error::InvalidRequest)?;
     // Serialize borrowed launch fields through an admitted writer. No duplicate
     // environment tree or over-budget serialized configuration is constructed.
-    let config = configuration(request, interval)?;
+    let config = configuration(request, interval, output_limit)?;
     let mut command = Command::new(worker);
     command
         .arg("process-worker")
-        .arg(REQUEST_FORMAT)
-        .arg(request.config_bytes.to_string())
+        .arg(request_format(output_limit))
+        .arg(config.len().to_string())
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -192,6 +215,9 @@ pub fn execute(
     if out_length > request.stdout_bytes
         || err_length > request.stderr_bytes
         || split.checked_add(err_length) != Some(capture.bytes.len())
+        || output_limit.is_some_and(|limit| {
+            out_length.saturating_add(err_length) > limit || !metadata["output_limit"].is_boolean()
+        })
     {
         return Err(Error::Protocol);
     }
@@ -243,13 +269,24 @@ struct Configuration<'a> {
     interval: i32,
     timeout_ms: u64,
     grace_ms: u64,
+    output_limit: Option<usize>,
 }
+
+fn request_format(output_limit: Option<usize>) -> &'static str {
+    if output_limit.is_some() {
+        SHARED_CAPTURE_REQUEST_FORMAT
+    } else {
+        REQUEST_FORMAT
+    }
+}
+
 impl serde_core::Serialize for Configuration<'_> {
     fn serialize<S: serde_core::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde_core::ser::SerializeMap;
         let r = self.request;
-        let mut map = serializer.serialize_map(Some(11))?;
-        map.serialize_entry("format", REQUEST_FORMAT)?;
+        let mut map =
+            serializer.serialize_map(Some(11 + usize::from(self.output_limit.is_some())))?;
+        map.serialize_entry("format", request_format(self.output_limit))?;
         map.serialize_entry("executable", &r.executable)?;
         map.serialize_entry("arguments", &r.arguments)?;
         map.serialize_entry("directory", &r.directory)?;
@@ -260,10 +297,17 @@ impl serde_core::Serialize for Configuration<'_> {
         map.serialize_entry("grace_ms", &self.grace_ms)?;
         map.serialize_entry("poll_ms", &self.interval)?;
         map.serialize_entry("limits", &r.limits)?;
+        if let Some(limit) = self.output_limit {
+            map.serialize_entry("combined_output_bytes", &limit)?;
+        }
         map.end()
     }
 }
-fn configuration(request: &Request, interval: i32) -> Result<Vec<u8>, Error> {
+fn configuration(
+    request: &Request,
+    interval: i32,
+    output_limit: Option<usize>,
+) -> Result<Vec<u8>, Error> {
     let config = Configuration {
         request,
         interval,
@@ -271,6 +315,7 @@ fn configuration(request: &Request, interval: i32) -> Result<Vec<u8>, Error> {
             .map_err(|_| Error::InvalidRequest)?,
         grace_ms: u64::try_from(request.termination_grace.as_millis())
             .map_err(|_| Error::InvalidRequest)?,
+        output_limit,
     };
     let mut writer = BoundedWriter {
         bytes: Vec::new(),
@@ -312,6 +357,10 @@ impl Capture {
         }
     }
     fn drain(&mut self, reader: &mut impl Read) -> io::Result<()> {
+        self.drain_to(reader, self.limit)
+    }
+    fn drain_to(&mut self, reader: &mut impl Read, combined_limit: usize) -> io::Result<()> {
+        let limit = self.limit.min(combined_limit);
         let mut buffer = [0u8; 16384];
         // Bound each drain so a flooding producer cannot starve Stop observation.
         for _ in 0..16 {
@@ -322,7 +371,7 @@ impl Capture {
                 }
                 Ok(n) => {
                     self.total = self.total.saturating_add(n as u64);
-                    let keep = n.min(self.limit.saturating_sub(self.bytes.len()));
+                    let keep = n.min(limit.saturating_sub(self.bytes.len()));
                     self.bytes.extend_from_slice(&buffer[..keep]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
@@ -473,6 +522,27 @@ fn reap_adopted() -> io::Result<()> {
         }
     }
 }
+
+fn drain_tool_output(
+    stdout: &mut Capture,
+    out: &mut impl Read,
+    stderr: &mut Capture,
+    err: &mut impl Read,
+    output_limit: Option<usize>,
+) -> io::Result<bool> {
+    match output_limit {
+        Some(limit) => {
+            stdout.drain_to(out, limit.saturating_sub(stderr.bytes.len()))?;
+            stderr.drain_to(err, limit.saturating_sub(stdout.bytes.len()))?;
+            Ok(stdout.total.saturating_add(stderr.total) > limit as u64)
+        }
+        None => {
+            stdout.drain(out)?;
+            stderr.drain(err)?;
+            Ok(false)
+        }
+    }
+}
 impl Drop for ToolGuard {
     fn drop(&mut self) {
         loop {
@@ -518,9 +588,14 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Put the version before the numeric bound: pre-version workers reject it
     // before reading any tool request, so skew cannot silently omit new limits.
-    if std::env::args().nth(2).as_deref() != Some(REQUEST_FORMAT) {
-        return Err("unsupported process worker format".into());
-    }
+    let format = std::env::args()
+        .nth(2)
+        .ok_or("missing process worker format")?;
+    let shared_capture = match format.as_str() {
+        REQUEST_FORMAT => false,
+        SHARED_CAPTURE_REQUEST_FORMAT => true,
+        _ => return Err("unsupported process worker format".into()),
+    };
     let limit: usize = std::env::args()
         .nth(3)
         .ok_or("missing config bound")?
@@ -537,7 +612,7 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("config bound exceeded".into());
     }
     let v: Value = serde_json::from_slice(&config)?;
-    if v.get("format").and_then(Value::as_str) != Some(REQUEST_FORMAT) {
+    if v.get("format").and_then(Value::as_str) != Some(format.as_str()) {
         return Err("unsupported process request format".into());
     }
     let str_field = |name| v[name].as_str().ok_or("invalid process config");
@@ -571,19 +646,28 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let timeout = Duration::from_millis(num("timeout_ms")?);
     let grace = Duration::from_millis(num("grace_ms")?);
+    let output_limit = if shared_capture {
+        let limit = usize::try_from(num("combined_output_bytes")?)?;
+        if limit == 0 {
+            return Err("invalid combined process output budget".into());
+        }
+        Some(limit)
+    } else {
+        None
+    };
     let mut stdout = Capture::new(usize::try_from(num("stdout_bytes")?)?);
     let mut stderr = Capture::new(usize::try_from(num("stderr_bytes")?)?);
     let limits = ResourceLimits::parse(v.get("limits").ok_or("missing process limits field")?)?;
     drop(v);
     drop(config);
     if STOP.load(Ordering::Relaxed) {
-        write_report(
-            json!({"reaped":true,"cancelled":true,"timed_out":false,
+        let mut report = json!({"reaped":true,"cancelled":true,"timed_out":false,
             "stdout_total":0,"stderr_total":0,"stdout_truncated":false,"stderr_truncated":false,
-            "exit_code":null,"signal":null}),
-            &[],
-            &[],
-        )?;
+            "exit_code":null,"signal":null});
+        if shared_capture {
+            report["output_limit"] = json!(false);
+        }
+        write_report(report, &[], &[])?;
         return Ok(());
     }
     let mut command = launch.command();
@@ -606,6 +690,7 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
     let mut stopping = None;
     let mut cancelled = false;
     let mut timed_out = false;
+    let mut over_limit = false;
     loop {
         cancelled |= STOP.load(Ordering::Relaxed);
         timed_out |= started.elapsed() >= timeout;
@@ -613,9 +698,12 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
             signal(-(guard.child.id() as libc::pid_t), libc::SIGTERM)?;
             stopping = Some(Instant::now());
         }
-        stdout.drain(&mut out)?;
-        stderr.drain(&mut err)?;
-        if exited(guard.child.id())? || stopping.is_some_and(|at| at.elapsed() >= grace) {
+        over_limit |=
+            drain_tool_output(&mut stdout, &mut out, &mut stderr, &mut err, output_limit)?;
+        let leader_exited = exited(guard.child.id())?;
+        let clean_child_exit =
+            leader_exited && (!shared_capture || (stdout.eof && stderr.eof) || stopping.is_some());
+        if over_limit || clean_child_exit || stopping.is_some_and(|at| at.elapsed() >= grace) {
             break;
         }
         let remain = stopping
@@ -623,7 +711,7 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(|| timeout.saturating_sub(started.elapsed()));
         let wait = interval.min(i32::try_from(remain.as_millis()).unwrap_or(i32::MAX));
         let mut fds = [tool_exit.as_raw_fd(), -1, -1];
-        let mut count = 1;
+        let mut count = usize::from(!leader_exited);
         if !stdout.eof {
             fds[count] = out.as_raw_fd();
             count += 1;
@@ -637,21 +725,21 @@ pub fn worker_main() -> Result<(), Box<dyn std::error::Error>> {
     let status = guard.finish()?;
     while !stdout.eof || !stderr.eof {
         let before = stdout.total.saturating_add(stderr.total);
-        stdout.drain(&mut out)?;
-        stderr.drain(&mut err)?;
+        over_limit |=
+            drain_tool_output(&mut stdout, &mut out, &mut stderr, &mut err, output_limit)?;
         if (!stdout.eof || !stderr.eof) && before == stdout.total.saturating_add(stderr.total) {
             return Err("output still owned outside the reaped process tree".into());
         }
     }
     cancelled |= STOP.load(Ordering::Relaxed);
-    write_report(
-        json!({"reaped":true,"cancelled":cancelled,"timed_out":timed_out,
+    let mut report = json!({"reaped":true,"cancelled":cancelled,"timed_out":timed_out,
         "exit_code":status.code(),"signal":status.signal(),
         "stdout_total":stdout.total,"stderr_total":stderr.total,
         "stdout_truncated":stdout.total > stdout.bytes.len() as u64,
-        "stderr_truncated":stderr.total > stderr.bytes.len() as u64}),
-        &stdout.bytes,
-        &stderr.bytes,
-    )?;
+        "stderr_truncated":stderr.total > stderr.bytes.len() as u64});
+    if shared_capture {
+        report["output_limit"] = json!(over_limit);
+    }
+    write_report(report, &stdout.bytes, &stderr.bytes)?;
     Ok(())
 }

@@ -84,6 +84,8 @@ pub struct AttemptBinding {
     pub objective_digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skill_snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_mcp_ids: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -126,6 +128,18 @@ impl AttemptBinding {
         let arguments = &run["steps"][step_id]["arguments"];
         let objective = action.objective(arguments)?;
         let skill_snapshot_id = arguments["skillSnapshotId"].as_str().map(str::to_owned);
+        let target_mcp_ids = match arguments.get("targetMcpIds") {
+            Some(ids) => ids
+                .as_array()?
+                .iter()
+                .map(|id| {
+                    id.as_str()
+                        .filter(|id| !id.is_empty() && id.trim() == *id)
+                        .map(str::to_owned)
+                })
+                .collect::<Option<Vec<_>>>()?,
+            None => Vec::new(),
+        };
         let conversation_id = if action.creates_conversation(arguments) {
             new_conversation_id(run_key, effect_key, &digest)
         } else if arguments["conversationPolicy"] == "reuse" {
@@ -146,6 +160,7 @@ impl AttemptBinding {
             conversation_id,
             objective_digest: digest(objective.as_bytes()),
             skill_snapshot_id,
+            target_mcp_ids,
         })
     }
 
@@ -191,6 +206,7 @@ impl AttemptBinding {
                 Some("dispatching" | "waiting_agent" | "reconciliation_required")
             )
             && Self::from_step(&self.run_key, run, &self.step_id, digest).as_ref() == Some(self)
+            && (self.target_mcp_ids.is_empty() || tenant.is_empty())
             && self.skill_snapshot_id.as_ref().is_none_or(|snapshot| {
                 activated_skill_output(run, &self.step_id, snapshot).is_some()
             })

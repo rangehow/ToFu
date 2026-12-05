@@ -436,7 +436,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
         return;
     }
     let encoded: String = project.bytes().map(|byte| format!("%{byte:02X}")).collect();
-    let reports = json_response(
+    let mut reports = json_response(
         &get(
             api.address,
             &format!("/api/v4/project/coordination/reports?path={encoded}"),
@@ -460,6 +460,7 @@ fn verify(sqlite: bool, exercise: ReportExercise) {
     assert_eq!(reports["data"]["unread"], true);
     if let Some(office) = office {
         office.verify_publish_and_read(&api, project, &reports["data"]["latest"]);
+        reports["data"]["unread"] = json!(false);
     }
     drop(api);
     let cold_api = launch_server(&root, &connection, true);

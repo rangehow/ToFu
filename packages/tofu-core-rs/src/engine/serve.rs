@@ -4192,10 +4192,6 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         None
     };
 
-    if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1 {
-        coordinator_deadline_recovery::recover(&authority.client, authority.owner_user_id, &config.data_root);
-    }
-
     let mut state_record: Option<Map<String, Value>> = if let Some(ref state_path) =
         config.state_file
     {
@@ -4321,6 +4317,11 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         &ctx.data_root, Arc::clone(&ctx.client), Arc::clone(&shutdown),
         Arc::clone(&registry),
     );
+    if storage_health[tofu_contracts::coordinator_deadline::RECOVERY_CAPABILITY] == 1
+        && !shutdown.load(Ordering::SeqCst)
+    {
+        coordinator_deadline_recovery::recover(&ctx.client, ctx.owner_user_id, &ctx.data_root);
+    }
     let mut worker_threads: Vec<JoinHandle<()>> = Vec::new();
     let claim_incarnation = random_hex(16);
     let mut claim_seq: u64 = 1;

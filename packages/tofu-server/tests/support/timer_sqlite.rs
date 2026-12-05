@@ -251,6 +251,7 @@ fn sqlite_timer_check_delivers_recorded_readiness_without_an_extra_poll() {
 fn sqlite_scheduler_reads_owned_tasks_and_poll_history() {
     let root = scratch("sqlite-scheduler-reads");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = root.join("storage-connection.json");
     let server = start_server_at_connection(
         root,
         json!({
@@ -308,4 +309,13 @@ fn sqlite_scheduler_reads_owned_tasks_and_poll_history() {
     let summary = json_response(&get(server.address, "/api/v4/scheduler/proactive/status"), 200);
     assert_eq!(summary["data"]["proactive"]["active"], 1);
     assert_eq!(summary["data"]["proactive"]["total"], 2);
+
+    let storage = tofu_front_host::storage_auth::open_storage_client(&connection, 1).unwrap();
+    for payload in [
+        json!({"user_id":2, "task_id":"foreign-active"}),
+        json!({"user_id":1, "tenant_id":"other-tenant", "task_id":"owned-active"}),
+    ] {
+        let error = storage.query("scheduler.task.get", payload.as_object(), None, None).unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
 }

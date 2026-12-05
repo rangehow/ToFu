@@ -2791,9 +2791,8 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
         (1, "conv_w5".to_owned(), "turn_a".to_owned(), 0),
         json!({"base64": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}),
     );
-    store.seed_record(
-        "task_results",
-        "task_flow_1",
+    store.task_results.lock().unwrap().insert(
+        (1, "task_flow_1".to_owned()),
         json!({
             "user_id": 1,
             "metadata": {
@@ -2801,7 +2800,6 @@ async fn wave5_conversations_search_resolve_export_sync_turns_images_autopilot_a
                 "flowTrace": [{"step": "search", "ms": 42}],
             },
         }),
-        1,
     );
 
     let (server, _data_dir, _uploads_dir) = start_wave5_server(Arc::clone(&store)).await;

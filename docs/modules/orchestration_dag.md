@@ -383,6 +383,11 @@ keeps the second copy and fails again at the next event-less mutation; giving
 every parallel child its own visible Turn needs several live Turns per phase in
 the Turn authority, a larger contract change with no current product surface.
 
+The v4 Flow trace read uses the owner-checked task result checkpoint for
+both active and settled workers. The latest saved node trace is readable
+as soon as the checkpoint is visible to the selected storage authority.
+Requests without an owned checkpoint containing metadata return 404.
+
 ## Change routing
 
 | Change | Start here | Then verify |

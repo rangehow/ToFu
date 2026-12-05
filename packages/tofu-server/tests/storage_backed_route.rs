@@ -68,6 +68,8 @@ mod project_lead_deliverables;
 mod coordinator_report_authority;
 #[path = "support/conversation_wire.rs"]
 mod conversation_wire;
+#[path = "support/archived_turn_read.rs"]
+mod archived_turn_read;
 #[path = "support/conversation_diagnostic.rs"]
 mod conversation_diagnostic;
 #[path = "support/database_backend.rs"]

@@ -124,7 +124,13 @@ test-visual: build-frontend-tools ## Verify production bundle startup in Chromiu
 	npm run build:frontend
 
 test-e2e: test-api test-chaos ## Run HTTP and process-recovery integration suites
-test-all: test-full contracts-check test-frontend test-sdk ## Run Rust, browser, SDK and contract verification
+.PHONY: test-skill-runtime
+
+test-skill-runtime: ## Verify the resident skill provider with local Node fixtures
+	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --lib engine::serve::automation::skill_source -- --include-ignored
+	$(RUST_TEST) --manifest-path $(ENGINE_MANIFEST) --test engine_resident_serve automation_skills:: -- --include-ignored
+
+test-all: test-full contracts-check test-frontend test-sdk test-skill-runtime ## Run Rust, browser, SDK and contract verification
 test-coverage: test-full ## Run the Rust suites (coverage is external)
 
 build-frontend-tools:

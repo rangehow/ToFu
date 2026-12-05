@@ -7,7 +7,7 @@ use tofu_knowledge_studio::skills::automation_artifacts::{
 };
 use tofu_knowledge_studio::skills::installer::DEFAULT_MAX_BYTES;
 
-const CHECK: &str = "skills.check";
+pub(super) const CHECK: &str = "skills.check";
 pub(super) const ACTIVATE: &str = "skills.activate";
 
 pub(super) fn pending_activation(run: &Value) -> Option<&str> {
@@ -47,7 +47,7 @@ pub(super) fn activate(controller: &Run<'_>, run: &Value, step: &str) -> Result<
     Ok(json!({"snapshotId":snapshot,"revisions":revisions,"activated":true}))
 }
 
-fn open_artifacts(data_root: &std::path::Path) -> Result<SkillArtifactStore, String> {
+pub(super) fn open_artifacts(data_root: &std::path::Path) -> Result<SkillArtifactStore, String> {
     let root = data_root
         .canonicalize()
         .map_err(|_| "The owned automation data directory is unavailable")?;

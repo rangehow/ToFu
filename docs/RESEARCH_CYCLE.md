@@ -176,6 +176,11 @@ Read `GET /api/v4/research/workspace?direction=...&history_cursor=0`, then use
 workspace revision and page hash; run IDs are scoped to that page. Cursors must
 match reachable page boundaries, so orphan or foreign-owner pages are excluded.
 
+The Research direction lookup and list read the existing owner-scoped survey
+and idea artifacts on SQLite and TofuDB. Empty lookup means the selected
+authority found no artifacts for that owner, direction and language. Storage
+errors surface through the route instead of appearing as an empty workspace.
+
 The Rust workspace read returns the acknowledged revision and normalized
 readiness on SQLite and TofuDB. It verifies the observation head and scoped
 receipt-page heads before returning them. A live receipt-progress pointer

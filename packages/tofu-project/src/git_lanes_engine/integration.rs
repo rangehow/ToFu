@@ -15,7 +15,45 @@ mod checkpoint;
 mod create;
 pub use candidate::{update_integration_refs, CandidatePreparation, CandidateTransaction, IntegrationRefAction};
 pub use checkpoint::{prepare_integration_checkpoint, CheckpointPin};
-pub use create::create_integration_writer;
+pub use create::{create_assignment_writer, create_integration_writer};
+
+pub(crate) fn linear_checkpoint(root: &Path, env: &HashMap<String, String>) -> ProjectResult<bool> {
+    let explicit = env
+        .get("TOFU_LINEAR_GIT_CHECKPOINT")
+        .cloned()
+        .or_else(|| std::env::var("TOFU_LINEAR_GIT_CHECKPOINT").ok());
+    if let Some(explicit) = explicit
+        .as_deref()
+        .map(str::trim)
+        .filter(|mode| !mode.is_empty())
+    {
+        return Ok(matches!(
+            explicit.to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        ));
+    }
+    let mode = lanes_git(
+        root,
+        &[
+            "config",
+            "--local",
+            "--no-includes",
+            "--type=bool",
+            "--get-all",
+            "tofu.linearCheckpoint",
+        ],
+        env,
+        &[],
+        "",
+        None,
+        false,
+    )?;
+    match (mode.code, mode.stdout_str().trim_end()) {
+        (0, "true") => Ok(true),
+        (0, "false") | (1, "") => Ok(false),
+        _ => Err(lane_err("Invalid repository delivery policy")),
+    }
+}
 
 fn project_identity(path: &Path) -> ProjectResult<(PathBuf, PathBuf)> {
     let env = HashMap::new();

@@ -616,3 +616,52 @@ it('offers pinned Home-only named HTTP reviews for reads and downloads', () => {
       expect(document.querySelector(selector)).toBeNull());
   }
 });
+
+it('offers one explicit scope choice for several pages with the same approved site', () => {
+  const target = 'https://downloads.example/';
+  const pages = ['docs', 'asset'].map(path => ({
+    operation: 'share_public_page_from_site', endpoint: target + path, follow_delegated_providers: true,
+  }));
+  const site = { operation: 'set_public_web_audience', scope: 'site', endpoint: target, paired_nodes: true };
+  const workspace = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  const choice = { state: 'approval_required', reason: 'site_access_choice_required', consumer: 'node-1',
+    target, review_choices: { pages, site } };
+  const selector = '[data-tool-resource-offer-review]';
+  const render = (item: unknown, status = 'done') => presentation.renderGenericResultHtml({
+    toolName: 'resource_query', status, roundNum: 3, _deferToolResultBody: true, toolContent: JSON.stringify({
+      evidence: 'authorized_resource_placement',
+      network: { state: 'approval_required', reason: 'paired_audience_missing', consumer: 'node-1',
+        target: pages[0].endpoint, review_request: pages[0] },
+      execution: {
+        state: 'approval_required', code: 'workspace_execution_approval_required',
+        review_request: workspace, service_reviews: [item],
+      },
+    }),
+  }, {}, header);
+  for (const [selected, changes] of [[1, [workspace, ...pages]], [2, [workspace, site]]] as const) {
+    inspect(render(choice), document => {
+      mountToolResourceOfferFields(document);
+      const select = document.querySelector<HTMLSelectElement>('select')!;
+      expect([...select.options].slice(1).map(option => option.text)).toEqual([
+        'tool.shareRequestedPages', 'tool.shareEntireSite',
+      ]);
+      const open = vi.fn().mockResolvedValue(undefined);
+      const button = document.querySelector<HTMLButtonElement>(selector)!;
+      button.addEventListener('click', event => handleToolCardClick(event, vi.fn(), open));
+      button.click();
+      expect(open).not.toHaveBeenCalled();
+      select.selectedIndex = selected;
+      button.click();
+      expect(open).toHaveBeenCalledOnce();
+      expect(open.mock.calls[0][0]).toEqual({ operation: 'approve_command_access', changes });
+    });
+  }
+  const unrelated = { ...pages[1], endpoint: 'https://different.example/asset' };
+  for (const item of [
+    { ...choice, review_choices: { site, pages: [pages[0], unrelated] } },
+    { ...choice, review_choices: { site: { ...site, endpoint: 'https://different.example/' }, pages } },
+    { ...choice, review_choices: { site, pages: [pages[0], pages[0]] } },
+  ]) {
+    inspect(render(item), document => expect(document.querySelector(selector)).toBeNull());
+  }
+});

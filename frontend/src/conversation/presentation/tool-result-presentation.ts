@@ -1202,9 +1202,11 @@ export function createToolResultPresentation(
     const offerControls = hasChoices ? ` data-tool-resource-offer-choices="" data-rn="${escapeHtmlText(round.roundNum)}"` : '';
     const reviewListHtml = grouped || hasChoices ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight"${offerControls}>${reviews.map(item => {
       if ('choices' in item) {
-        const options = item.choices.map(({ endpoint, request }) =>
-          `<option value="${escapeHtmlText(JSON.stringify(request))}">${escapeHtmlText(endpoint)}</option>`).join('');
-        const prompt = escapeHtmlText(translate('tool.chooseNamedServiceEndpoint'));
+        const options = item.choices.map(choice => {
+          const label = 'endpoint' in choice ? choice.endpoint : translate(choice.label);
+          return `<option value="${escapeHtmlText(JSON.stringify(choice.request))}">${escapeHtmlText(label)}</option>`;
+        }).join('');
+        const prompt = escapeHtmlText(translate(item.prompt));
         return `<template data-tool-resource-offer-field="${escapeHtmlText(item.address)}"><option value="">${prompt}</option>${options}</template>`;
       }
       const { request, label } = item;

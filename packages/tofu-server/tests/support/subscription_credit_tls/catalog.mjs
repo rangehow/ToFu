@@ -43,6 +43,12 @@ const catalog = serveHttps({key: readFileSync(path('tls-key.pem')), cert: readFi
     appendFileSync(path('calls'), 'accepted\n');
   } else if (key === 'Bearer credit-add-new-synthetic-only') {
     appendFileSync(path('calls'), 'added\n');
+  } else if (key === 'Bearer credit-first-link-synthetic-only') {
+    appendFileSync(path('calls'), 'first-link\n');
+    res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [
+      {id: 'gpt-4.1-mini'}, {id: 'unregistered-model-fixture'}
+    ]}));
+    return;
   } else if (key === `Bearer ${wrongWireKey}`) {
     appendFileSync(path('calls'), 'unrelated\n');
     res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [{id: 'unrelated-model'}]}));

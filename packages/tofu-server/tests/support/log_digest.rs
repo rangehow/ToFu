@@ -75,14 +75,8 @@ fn sqlite_digest_falls_back_without_replacing_the_last_aggregate_baseline() {
     assert_eq!(recovered["summary"]["occurrences"], 5);
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["count"], 5);
-    let (fingerprint, template) = tofu_server_platform::logging_pkg::fingerprint_text(
-        "ERROR",
-        "fixture.storage",
-        "Storage request 101 failed",
-        None,
-    );
-    assert_eq!(rows[0]["fingerprint"], fingerprint);
-    assert_eq!(rows[0]["template"], template);
+    assert_eq!(rows[0]["fingerprint"], "89b31e2ea701ea3f");
+    assert_eq!(rows[0]["template"], "Storage request <n> failed");
 
     std::fs::write(&journal, incident("", "1", 1, false).to_string()).unwrap();
     let unavailable = read(VIEWER_TOKEN);

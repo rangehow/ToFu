@@ -961,6 +961,45 @@ impl StorageV2DurableStore {
         Ok(payload)
     }
 
+    fn read_prepared_file_intent(&self, payload: &Value) -> Result<bool, StoreError> {
+        let row = &payload["task_event"];
+        let event = &row["event"];
+        let effect = &event["executionEffect"];
+        let reference = &effect["reconciliation"];
+        if self.worker_claim.is_none()
+            || payload["terminal"] != false
+            || payload["attempt_id"] != self.identity.attempt_id
+            || payload["user_id"] != self.identity.owner_user_id
+            || row["task_id"] != self.identity.task_id
+            || row["user_id"] != self.identity.owner_user_id
+            || event["type"] != "tool_effect" || event["toolName"] != "write_file"
+            || effect["state"] != "entered" || reference["kind"] != "project_file_write"
+            || reference["taskId"] != self.identity.task_id
+            || effect["operationId"] != reference["changeId"]
+        {
+            return Ok(false);
+        }
+        let Some(sequence) = row["sequence"].as_u64().and_then(|sequence| sequence.checked_sub(1)) else {
+            return Ok(false);
+        };
+        let query = json!({"task_id": self.identity.task_id, "after_sequence": sequence, "limit": 1});
+        let rows = self.client.query("event.list", query.as_object(), None, None).map_err(storage_error)?;
+        let Some(stored) = rows.as_array().and_then(|rows| rows.first()) else {
+            return Ok(false);
+        };
+        // The native event owner stamps its reserved format field after
+        // admission. Compare the complete format-stamped producer event.
+        let mut expected = event.clone();
+        expected["v"] = json!(tofu_db::generated_tofudb_ir::EVENT_FORMAT_VERSION);
+        if stored["sequence"] != row["sequence"] || stored["event"] != expected {
+            return Ok(false);
+        }
+        let turn = read_turn_record(
+            &self.client, self.identity.owner_user_id, &self.identity.conversation_id, &self.identity.turn_id,
+        )?;
+        Ok(prepared_file_projection_matches(&turn, &self.identity, payload))
+    }
+
     fn record(&self, events: &[Value], terminal: Option<&Value>) -> Result<(), StoreError> {
         self.record_with_sequences(events, terminal, false).map(|_| ())
     }
@@ -1022,7 +1061,20 @@ impl StorageV2DurableStore {
             };
             pending.insert(id.clone(), payload);
         }
-        let result = self.command(operation, &pending[&id], &id)?;
+        let result = match self.command(operation, &pending[&id], &id) {
+            Ok(result) => result,
+            Err(error) if self.client.backend() == StorageBackend::TofuDb
+                && operation == "turn.event.record"
+                && (error.code == "turn_projection_stale" || error.message == "turn_projection_stale")
+                && self.read_prepared_file_intent(&pending[&id])? =>
+            {
+                // Nonterminal TofuDB events lack a generic receipt. Adopt only this
+                // exact persisted task event and its matching projection revision.
+                pending.remove(&id);
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
         let exact_ack = |result: &Value, entry: &Value| {
             result.get("applied") == Some(&Value::Bool(true))
                 && result.get("task_event_count").and_then(Value::as_u64) == Some(1)
@@ -1065,6 +1117,60 @@ impl StorageV2DurableStore {
         };
         Ok(Some(applied_sequences))
     }
+}
+
+fn prepared_file_projection_matches(turn: &Value, identity: &StorageIdentity, payload: &Value) -> bool {
+    let event = &payload["task_event"]["event"];
+    let effect = &event["executionEffect"];
+    if turn["turnId"] != identity.turn_id
+        || turn["conversationId"] != identity.conversation_id
+        || turn["currentAttemptId"] != identity.attempt_id
+        || turn["projectionRevision"] != payload["projection_patch"]["targetRevision"]
+    {
+        return false;
+    }
+    let Some(rounds) = turn["projection"]["toolRounds"].as_array() else {
+        return false;
+    };
+    let mut matches = rounds.iter().filter(|round| round["executionEffect"]["operationId"] == effect["operationId"]);
+    matches.next().is_some_and(|round| {
+        round["toolCallId"] == event["toolCallId"] && round["toolName"] == "write_file"
+            && round["taskId"] == identity.task_id && round["status"] == "running"
+            && round["executionEffect"] == *effect
+    }) && matches.next().is_none()
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_file_ack_requires_the_exact_committed_projection() {
+    let identity = StorageIdentity {
+        owner_user_id: 1, conversation_id: "owned-conversation".into(),
+        turn_id: "owned-turn".into(), attempt_id: "current-attempt".into(),
+        task_id: "current-task".into(),
+    };
+    let effect = json!({
+        "state":"entered","operationId":"file-id",
+        "reconciliation":{"kind":"project_file_write","postDigest":"expected-digest"}
+    });
+    let payload = json!({
+        "projection_patch":{"targetRevision":9},
+        "task_event":{"event":{"toolCallId":"same-call","executionEffect":effect}}
+    });
+    let mut turn = json!({
+        "turnId":identity.turn_id,"conversationId":identity.conversation_id,
+        "currentAttemptId":identity.attempt_id,"projectionRevision":9,
+        "projection":{"toolRounds":[{"toolCallId":"same-call","toolName":"write_file",
+            "taskId":identity.task_id,"status":"running","executionEffect":effect}]}
+    });
+    assert!(prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projection"]["toolRounds"][0]["executionEffect"]["reconciliation"]["postDigest"] = json!("different-digest");
+    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projection"]["toolRounds"][0]["executionEffect"] = effect;
+    turn["projectionRevision"] = json!(10);
+    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
+    turn["projectionRevision"] = json!(9);
+    turn["currentAttemptId"] = json!("different-attempt");
+    assert!(!prepared_file_projection_matches(&turn, &identity, &payload));
 }
 
 impl DurableStore for StorageV2DurableStore {

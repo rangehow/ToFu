@@ -14,6 +14,7 @@ import {
   type ConversationBlockViewModel,
   type ConversationTurnViewModel,
 } from '../../presentation/conversation-view-model';
+import { mountToolResourceOfferFields } from '../tool-cards';
 import { programExecutionCardHtml } from '../program-execution-card';
 
 import { isNativeProgramGateway } from '../../presentation/program-gateway-presentation';
@@ -171,7 +172,7 @@ function renderToolBlockContent(
   const richHtml = ports.renderToolBlockHtml?.(displayedBlock, turn) ?? '';
   if (richHtml) {
     node.dataset.rendererMode = 'rich';
-    setManagedRichHtml(node, richHtml);
+    if (setManagedRichHtml(node, richHtml)) mountToolResourceOfferFields(node);
     mountToolDiffReview(node, displayedBlock, turn,
       (key, fallback) => ports.localizedText?.(key, fallback) ?? fallback);
     bodyState.detach?.();

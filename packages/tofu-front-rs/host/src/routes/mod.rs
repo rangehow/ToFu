@@ -78,6 +78,8 @@ pub mod myday;
 pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
+mod oauth_codex_store;
+mod oauth_device;
 pub mod oauth_ext;
 pub mod optimizer;
 pub mod orchestrations;
@@ -86,8 +88,10 @@ pub mod pages;
 pub mod paper;
 pub mod paper_builds_ext;
 mod trading;
+pub mod trading_asset_search;
 mod trading_cash;
 mod trading_holdings;
+mod trading_holdings_clear;
 mod trading_holdings_write;
 mod trading_market_coverage;
 mod trading_nav_history;
@@ -328,8 +332,10 @@ pub struct NativeRoutes {
     #[cfg(unix)]
     pub(crate) workspace_bridge: Arc<desktop_workspace::WorkspaceBridge>,
     desktop_commands: Arc<devices::DesktopCommands>,
+    trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
+    oauth_device: oauth_device::Flights,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     last_mcp_activity_ms: AtomicU64,
@@ -456,8 +462,10 @@ impl NativeRoutes {
             #[cfg(unix)]
             workspace_bridge: Default::default(),
             desktop_commands: Arc::new(devices::DesktopCommands::default()),
+            trading_asset_search: None,
             colab_transport: None,
             resource_endpoint_probe: None,
+            oauth_device: oauth_device::Flights::default(),
             antigravity_installer: None,
             resource_oci_runtime: None,
             last_mcp_activity_ms: AtomicU64::new(0),
@@ -592,6 +600,16 @@ impl NativeRoutes {
         Arc::get_mut(&mut self)
             .expect("slide page writer attaches before routes are shared")
             .slide_page_patch = Some(patch);
+        self
+    }
+
+    pub fn with_trading_asset_search(
+        mut self: Arc<Self>,
+        transport: Arc<dyn trading_asset_search::TradingAssetSearchPort>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("trading asset search attaches before routes are shared")
+            .trading_asset_search = Some(transport);
         self
     }
 
@@ -1181,6 +1199,7 @@ impl NativeRoutes {
             || folders::claims_mutation(method, path)
             || trading_replay_jobs::claims_mutation(method, path)
             || trading_cash::claims_mutation(method, path)
+            || trading_holdings_clear::claims_mutation(method, path)
             || trading_holdings_write::claims_mutation(method, path)
             || memory::claims_mutation(method, path)
             || scheduler::claims_mutation(method, path)
@@ -1482,6 +1501,11 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
+            trading_holdings_clear::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
             trading_holdings_write::handle(self, method, path, query, headers, &body, principal, request_id).await
         {
             return Some(response);
@@ -1493,6 +1517,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_transactions::handle(self, method, path, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_asset_search::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

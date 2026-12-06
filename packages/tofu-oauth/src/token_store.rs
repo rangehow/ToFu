@@ -19,12 +19,22 @@ pub struct LocalCodexFiles<'a> {
 }
 
 fn read_codex_store(config: &Path) -> Option<Value> {
+    serde_json::from_slice(&read_codex_login_witness(config).ok()??).ok()
+}
+
+/// Capture the exact bytes of the private credential for a fenced login write.
+pub fn read_codex_login_witness(config: &Path) -> Result<Option<Vec<u8>>, &'static str> {
     let directory = config.join("oauth");
-    if !std::fs::symlink_metadata(&directory).ok()?.is_dir() {
-        return None;
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        _ => return Err("codex_credentials_unreadable"),
     }
-    let file = directory.join("codex.json");
-    serde_json::from_slice(&read_private_file(&file, None, cfg!(windows)).ok()?).ok()
+    match read_private_file(&directory.join("codex.json"), None, cfg!(windows)) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err("codex_not_signed_in") => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 fn shared_codex_enabled(config: &Path) -> bool {

@@ -421,6 +421,27 @@ outside the review. Raw node URLs would tie each caller to the service's
 placement and require callers to know where the private address is valid.
 
 
+**Problem.** Reading a newly advertised named HTTP service in chat produced a
+connection error. The user or model needed a separate placement query to find
+an approval before retrying the read.
+
+**Decision.** The authenticated Home stream can return an approval alongside
+its existing response and unavailable outcomes. Home uses the same live
+offer selection as command placement, restricted to HTTP(S) for this entry
+point. A single usable endpoint produces a pinned review. Several usable
+endpoints appear in the conversation's existing address selector.
+`web_fetch`, `fetch_url` and `download_file` surface these reviews for the
+current user. The review starts with Home as its audience. Actual reads
+still require a current grant, and a download awaiting approval publishes
+no destination file. Creating the advice sends no GET and writes no
+configuration or review records. Named reads obtain their content through
+the current route and skip public archive recovery.
+
+**Alternatives considered.** Retrying through placement after a generic
+stream error would add a second Home request and could offer a TCP
+destination in an HTTP read. Serving a cached response after denial would
+bypass the current grant.
+
 A registered destination uses its current binding when publication begins.
 Home applies the same writable path grants, paired node ceilings and
 migration lease as other file writes. The byte transport works with local
@@ -1120,13 +1141,16 @@ request with the same service ID.
 **Decision.** Read-only placement and command admission choose among offers
 from current paired providers with usable reachability and support for the
 offer's transport. One remaining endpoint produces a `share_named_service`
-review even if another advertised endpoint is unavailable. Several usable
-endpoints require an explicit selection. The advice carries the logical
-address, current command audience and a digest of the exact endpoint selected
-by placement. Opening the review uses that digest to keep the selected
-endpoint, including when another provider serves it. The exact address
-appears in the owner confirmation. A separate `placement.network`
-query for that address can return the same review. Commands with both
+review even if another advertised endpoint is unavailable. The advice
+carries the logical address, current command audience and a digest for that
+endpoint. When several distinct endpoints are usable, owner-scoped placement
+and typed command refusals provide their canonical addresses and pinned
+requests in `offer_choices`. Ordinary chat shows one selector for each
+ambiguous service in the tool result. It requires an explicit selection and
+groups the selected requests with other pending approvals. Multiple providers
+for the same endpoint yield one choice. Opening the review rechecks the
+selected endpoint by digest, and owner confirmation displays the exact
+destination. A separate `placement.network` query can return the same review. Commands with both
 named service and public page dependencies return the pending reviews
 together before opening listeners or launching a command. Current grants,
 provider readiness and paired tool features are checked again on a later
@@ -1135,6 +1159,11 @@ command attempt.
 The digest adds 82 bytes to a compact JSON request that pins a command offer.
 An individual draft may retain that request in its existing selector field.
 A combined draft stores the resolved endpoint in its existing intent.
+Ambiguous results project one endpoint string and pinned request per
+distinct usable destination. A paired TCP choice for the fixture service
+`multi-route` at `tcp://127.0.0.1:12345` occupies 233 bytes in compact JSON.
+The chooser creates a draft only after the owner selects an endpoint and
+opens the review.
 
 **Alternatives considered.** Choosing among several usable endpoints could
 share a different service than the caller expected. Reopening a review for every

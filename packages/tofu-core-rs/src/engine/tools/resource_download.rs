@@ -88,7 +88,7 @@ impl ProductionToolPort {
                 Err(web::HttpFetchError::SharedRouteApproval { direct_failure, review })
                     if self.exposes_resource_reviews() =>
                 {
-                    return web::public_web_read_result(
+                    return web::web_read_result(
                         format!("Download failed: network error: {direct_failure}"), true, [review],
                     );
                 }

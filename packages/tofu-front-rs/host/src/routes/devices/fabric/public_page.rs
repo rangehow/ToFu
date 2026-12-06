@@ -31,7 +31,7 @@ use tofu_resource_fabric::{
     error::{codes, FabricError},
     network::{NetworkTopology, ReachabilityState},
     network::public_page::{place_public_page_for, PublicWebRead, PublicWebShare},
-    workspace_execution::CommandServiceReviews,
+    workspace_execution::{CommandServiceReviews, NamedServiceReview},
 };
 
 pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
@@ -641,9 +641,18 @@ impl NativeRoutes {
         &self,
         owner: i64,
         id: &ServiceId,
-    ) -> std::io::Result<Option<BoxBody>> {
-        self.open_http_service_for(owner, "", None, id, false).await
-            .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))
+    ) -> std::io::Result<PublicWebRead<BoxBody, NamedServiceReview>> {
+        let (config, _) = load_config(self, owner).await
+            .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?;
+        let response = self.open_http_service_for(owner, "", None, id, false, Some(&config)).await
+            .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?;
+        if let Some(body) = response {
+            return Ok(PublicWebRead::Response(body));
+        }
+        Ok(match self.named_http_read_review(owner, id, &config).await {
+            Some(review) => PublicWebRead::ApprovalRequired { review },
+            None => PublicWebRead::Unavailable,
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -672,13 +681,24 @@ impl NativeRoutes {
         source: Option<(&NodeId, &str)>,
         id: &ServiceId,
         shared_export: bool,
+        mut initial_config: Option<&Map<String, Value>>,
     ) -> Result<Option<BoxBody>, RouteStorageError> {
         let mut failed = BTreeSet::new();
         loop {
             if !failed.is_empty() && !paired_reader_is_current(self, owner, tenant, source).await? {
                 return Ok(None);
             }
-            let Some((node, service, link)) = self.select_http_service(owner, tenant, source, id, shared_export, &failed).await? else {
+            let config;
+            let current = match initial_config.take() {
+                Some(config) => config,
+                None => {
+                    config = load_config(self, owner).await?.0;
+                    &config
+                }
+            };
+            let Some((node, service, link)) = self.select_http_service_in_config(
+                owner, tenant, source, id, shared_export, &failed, current, None,
+            ).await? else {
                 return Ok(None);
             };
             match self.workspace_bridge.open_web_read(
@@ -690,15 +710,6 @@ impl NativeRoutes {
                 Err(_) => return Ok(None),
             }
         }
-    }
-
-    #[cfg(unix)]
-    async fn select_http_service(
-        &self, owner: i64, tenant: &str, source: Option<(&NodeId, &str)>,
-        id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>,
-    ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
-        let (config, _) = load_config(self, owner).await?;
-        self.select_http_service_in_config(owner, tenant, source, id, shared_export, failed, &config, None).await
     }
 
     #[cfg(unix)]
@@ -888,7 +899,7 @@ pub(in crate::routes::devices) async fn peer_public_page(
         if !prefers_stream {
             return v4_bad_request(method, "Named HTTP services require a streaming response.", path, request_id);
         }
-        return match routes.open_http_service_for(owner, &tenant, source, &id, request.shared_export).await {
+        return match routes.open_http_service_for(owner, &tenant, source, &id, request.shared_export, None).await {
             Ok(Some(body)) => web_stream_response(body),
             Ok(None) => v4_not_found(method, "No authorized paired node can read this HTTP service.", path, request_id),
             Err(error) => storage(&error),
@@ -1175,16 +1186,15 @@ pub(super) fn observed_route_is_usable(manifest: &NodeManifest, target: &str, pr
 
 /// Resolve the same service offer at command placement and when the owner
 /// opens its review. Protocol support and reachability belong to the offer.
-pub(super) fn resolve_live_named_service(
-    routes: &NativeRoutes,
-    request: &changes::NamedServiceRequest,
-    providers: &[LiveProvider],
+pub(super) fn live_named_offer_filter<'a>(
+    routes: &'a NativeRoutes,
+    providers: &'a [LiveProvider],
     now: f64,
-) -> Result<changes::ChangeIntent, String> {
+) -> impl Fn(&tofu_resource_fabric::NodeManifest, &tofu_resource_fabric::discovery::ExportedServiceDecl) -> bool + 'a {
     let bindings: BTreeMap<_, _> = providers.iter().map(|(binding, manifest, _)| {
         (&manifest.node.id, binding)
     }).collect();
-    request.resolve_with(providers.iter().map(|(_, manifest, _)| manifest), now, |manifest, offer| {
+    move |manifest, offer| {
         bindings.get(&manifest.node.id).is_some_and(|binding| {
             let commands = &routes.desktop_commands;
             let supported = if offer.protocol == tcp_service::PROTOCOL {
@@ -1195,7 +1205,7 @@ pub(super) fn resolve_live_named_service(
             };
             supported && observed_route_is_usable(manifest, &offer.target, &offer.protocol, now)
         })
-    })
+    }
 }
 
 pub(super) fn resolve_named_service_review(
@@ -1205,7 +1215,11 @@ pub(super) fn resolve_named_service_review(
     now: f64,
 ) -> Result<changes::ChangeIntent, String> {
     if request.offer_digest.is_some() {
-        resolve_live_named_service(routes, request, providers, now)
+        request.resolve_with(
+            providers.iter().map(|(_, manifest, _)| manifest),
+            now,
+            live_named_offer_filter(routes, providers, now),
+        )
     } else {
         request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
     }

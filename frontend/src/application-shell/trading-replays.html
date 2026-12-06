@@ -13,6 +13,10 @@
     <details id="tradingPortfolio" class="trading-panel">
       <summary class="ui-disclosure" data-i18n="trading.portfolio">持仓</summary>
       <p id="tradingPortfolioStatus" role="status"></p>
+      <div class="trading-holding-form">
+        <button type="button" id="tradingClearHoldings" data-i18n="trading.clearHoldings" disabled>清空当前持仓</button>
+      </div>
+      <p id="tradingClearHoldingsStatus" role="status"></p>
       <div id="tradingPortfolioContent" hidden>
         <form id="tradingPortfolioCashForm" class="trading-portfolio-cash">
           <label for="tradingPortfolioCash" data-i18n="trading.availableCash">可用现金</label>
@@ -36,6 +40,15 @@
         </div>
         <details class="trading-holding-editor" id="tradingHoldingEditor">
           <summary class="ui-disclosure" data-i18n="trading.addHolding">新增持仓</summary>
+          <details id="tradingAssetSearch">
+            <summary class="ui-disclosure" data-i18n="trading.assetSearch">搜索标的</summary>
+            <form class="trading-replay-query">
+              <label><span data-i18n="trading.asset">标的</span><input type="search" name="q" required></label>
+              <button type="submit" data-i18n="trading.assetSearch">搜索标的</button>
+            </form>
+            <p role="status"></p>
+            <ul></ul>
+          </details>
           <form id="tradingAddHolding" class="trading-holding-form">
             <label><span data-i18n="trading.asset">标的</span><input name="symbol" type="text" required></label>
             <label><span data-i18n="trading.assetName">标的名称</span><input name="asset_name" type="text"></label>
@@ -93,6 +106,11 @@
     </details>
     <details id="tradingManagedReplay" class="trading-panel">
       <summary class="ui-disclosure" data-i18n="trading.startReplay">运行历史回放</summary>
+      <details id="tradingActiveReplayJobs">
+        <summary class="ui-disclosure" data-i18n="trading.activeReplayJobs">正在处理的回放</summary>
+        <p id="tradingActiveReplayStatus" role="status"></p>
+        <ul id="tradingActiveReplayRows"></ul>
+      </details>
       <form id="tradingManagedReplayForm" class="trading-replay-query">
         <label><span data-i18n="trading.scenarioFile">场景文件（JSON）</span><input type="file" accept=".json,application/json" required></label>
         <button type="submit" data-i18n="trading.startReplay">运行历史回放</button>

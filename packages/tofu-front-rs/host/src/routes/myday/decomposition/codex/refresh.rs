@@ -2,10 +2,10 @@
 
 use super::{bearer_digest, personal_owner, Route};
 use crate::routes::execution::{SharedTaskExecutionPort, CODEX_CLIENT_ID};
+use crate::routes::oauth_codex_store::{lock_file, write_record};
 use crate::routes::{now_seconds, RouteStore};
 use http::StatusCode;
 use serde_json::Value;
-use std::fs::{File, OpenOptions};
 use std::path::Path;
 use tofu_oauth::jwt::parse_codex_jwt_claims;
 use tofu_oauth::providers::{
@@ -13,7 +13,7 @@ use tofu_oauth::providers::{
     is_terminal_codex_refresh_error,
 };
 use tofu_oauth::token_store::{
-    codex_snapshot_expiry, owned_codex_snapshot, read_owned_codex_record, token_store_prepare_save,
+    codex_snapshot_expiry, owned_codex_snapshot, read_owned_codex_record,
 };
 
 pub(super) async fn eligible(config: &Path, owner: i64, tenant: &str) -> Option<Value> {
@@ -142,39 +142,8 @@ pub(super) async fn invalidate_bearer(
     .ok()?
 }
 
-/// Replace the record while its write lock is held.
-fn write_record(directory: &Path, record: &Value, now: f64) -> Option<()> {
-    let written = token_store_prepare_save(Some(record), now);
-    let file = tempfile::NamedTempFile::new_in(directory).ok()?;
-    serde_json::to_writer(file.as_file(), written["payload"].as_object()?).ok()?;
-    file.as_file().sync_all().ok()?;
-    file.persist(directory.join("codex.json")).ok()?;
-    #[cfg(unix)]
-    File::open(directory).ok()?.sync_all().ok()?;
-    Some(())
-}
-
 fn refresh_token(record: &Value) -> Option<&str> {
     record["refresh_token"]
         .as_str()
         .filter(|token| !token.trim().is_empty())
-}
-
-fn lock_file(path: &Path) -> Option<File> {
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create(true).truncate(false);
-    #[cfg(unix)]
-    {
-        use rustix::fs::OFlags;
-        use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32);
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
-    fs2::FileExt::lock_exclusive(&file).ok()?;
-    Some(file)
 }

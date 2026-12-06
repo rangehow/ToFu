@@ -275,6 +275,44 @@ it('uses the same removal key after a lost response and refreshes the owner book
   await vi.waitFor(() => expect(document.getElementById('tradingTransactionRows')?.textContent).toContain('settled sale'));
 });
 
+it('searches public assets through the app mount and fills the unsaved holding draft', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+    let data: object = {available_cash: 100, cash_version: '1', holdings: []};
+    if (String(path).includes('/search?')) {
+      expect(init?.method).toBe('GET');
+      expect(String(path)).toBe('/proxy/15000/api/v4/trading/search?q=000001');
+      data = {
+        results: [
+          {code: '000001', name: '平安银行', market: 'SZ', type: '股票'},
+          {code: '000001', name: '<b>华夏成长</b>', market: 'fund', type: '基金'},
+        ],
+        unavailable_sources: [],
+      };
+    }
+    return new Response(JSON.stringify({data, meta: {requestId: 'asset-search-test'}}), {
+      headers: {'Content-Type': 'application/json'},
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
+  await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
+
+  const panel = document.querySelector<HTMLDetailsElement>('#tradingAssetSearch')!;
+  const search = panel.querySelector('form')!;
+  search.querySelector('input')!.value = '000001';
+  search.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+  await vi.waitFor(() => expect(panel.querySelectorAll('li')).toHaveLength(2));
+  expect(panel.querySelector('ul b')).toBeNull();
+  panel.querySelector<HTMLButtonElement>('li:last-child button')!.click();
+  expect(document.querySelector<HTMLInputElement>('#tradingAddHolding [name="symbol"]')?.value).toBe('000001');
+  expect(document.querySelector<HTMLInputElement>('#tradingAddHolding [name="asset_name"]')?.value).toBe('<b>华夏成长</b>');
+  expect(fetch.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+});
+
 it('reads and renders terminal performance on disclosure for the selected proxied replay', async () => {
   const run = '00000000-0000-0000-0000-000000000701';
   window.history.replaceState(null, '', `/proxy/15000/trading.html?run=${run}`);

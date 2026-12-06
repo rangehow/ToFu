@@ -1,5 +1,6 @@
 /** Edit failures expose retained evidence without guessing that a patch ran. */
 import { describe, expect, it, vi } from 'vitest';
+import { handleToolCardClick, mountToolResourceOfferFields } from '../ui/tool-cards';
 import { parseToolResourceReviewRequest } from './resource-review';
 import { createToolResultPresentation } from './tool-result-presentation';
 
@@ -548,4 +549,70 @@ describe('command admission and uncertain result summaries', () => {
       expect(document.querySelector('.ptool-result-body')?.textContent).toContain('result_revision 2814');
     });
   });
+});
+
+it('requires an endpoint choice in chat before opening one grouped approval', () => {
+  const workspace = { operation: 'enable_workspace_execution', workspace: 'tofu://workspace/reports/files/' };
+  const service = { operation: 'share_named_service', service_id: 'tofu://service/catalog', paired_nodes: true };
+  const choices = [
+    { endpoint: 'https://catalog.example/first', review_request: { ...service, offer_digest: 'a'.repeat(64) } },
+    { endpoint: 'tcp://catalog.example:9000', review_request: { ...service, offer_digest: 'b'.repeat(64) } },
+  ];
+  const item = { state: 'approval_required', reason: 'service_offer_choice_required', consumer: 'node-1',
+    target: service.service_id, offer_choices: choices };
+  const output = { evidence: 'authorized_resource_placement', execution: {
+    state: 'approval_required', code: 'workspace_execution_approval_required',
+    review_request: workspace, service_reviews: [item],
+  } };
+  const render = (result: unknown, toolName = 'resource_query') => presentation.renderGenericResultHtml({
+    toolName, status: 'done', roundNum: 4, _deferToolResultBody: true, toolContent: JSON.stringify(result),
+  }, {}, header);
+  const selector = '[data-tool-resource-offer-review]';
+  inspect('<article data-turn-id="turn">' + render(output) + '</article>', document => {
+    expect(document.querySelector('[data-tool-resource-review]')).toBeNull();
+    mountToolResourceOfferFields(document);
+    const select = document.querySelector<HTMLSelectElement>('select')!;
+    expect([...select.options].slice(1).map(option => option.text)).toEqual(choices.map(choice => choice.endpoint));
+    expect(select.value).toBe('');
+    const open = vi.fn().mockResolvedValue(undefined);
+    const button = document.querySelector<HTMLButtonElement>(selector)!;
+    button.addEventListener('click', event => handleToolCardClick(event, vi.fn(), open, 'conversation'));
+    button.click();
+    expect(open).not.toHaveBeenCalled();
+    select.selectedIndex = 2;
+    button.click();
+    expect(open).toHaveBeenCalledExactlyOnceWith({
+      operation: 'approve_command_access', changes: [workspace, choices[1].review_request],
+    }, expect.any(Function), { conversation_id: 'conversation', turn_id: 'turn', round: 4 });
+  });
+  inspect(render(output, 'run_command'), document => expect(document.querySelector(selector)).toBeNull());
+  const malformed = { ...item, offer_choices: [choices[0], { ...choices[1], review_request: service }] };
+  inspect(render({ evidence: output.evidence, network: malformed }), document =>
+    expect(document.querySelector(selector)).toBeNull());
+});
+
+it('offers pinned Home-only named HTTP reviews for reads and downloads', () => {
+  const service = 'tofu://service/catalog';
+  const request = { operation: 'share_named_service', service_id: service, offer_digest: 'a'.repeat(64) };
+  const review = { state: 'approval_required', reason: 'share_missing', consumer: 'home',
+    target: service, review_request: request };
+  const envelope = { code: 'web_read_approval_required', state: 'approval_required',
+    output: 'The service requires approval.', service_reviews: [review] };
+  const render = (toolName: string, result: unknown) => presentation.renderGenericResultHtml({
+    toolName, status: 'error', roundNum: 1, toolContent: JSON.stringify(result),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  for (const name of ['web_fetch', 'download_file']) {
+    inspect(render(name, envelope), document => {
+      expect(parseToolResourceReviewRequest(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || undefined))
+        .toEqual(request);
+    });
+  }
+  for (const item of [
+    { ...review, consumer: 'other', review_request: { ...request, paired_nodes: true } },
+    { ...review, review_request: { ...request, offer_digest: undefined } },
+  ]) {
+    inspect(render('web_fetch', { ...envelope, service_reviews: [item] }), document =>
+      expect(document.querySelector(selector)).toBeNull());
+  }
 });

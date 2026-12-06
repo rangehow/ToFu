@@ -29,6 +29,11 @@ reader requires bars for each symbol within the configured dates. It uses the
 retained NAV for the close and preserves unavailable opens. Archived inputs
 come from the same configured storage authority and enter the run fingerprint.
 
+To fill the code and name of a new holding, open **搜索标的** inside the
+holding editor. Public catalogue results distinguish Shanghai, Shenzhen,
+and open-end funds. Selecting a result fills the holding draft. The usual
+holding form confirms and saves it.
+
 Open **归档行情** on the trading page to read the same historical observations
 used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
 a pair of inclusive dates, or the legacy `days` range ending on the server’s
@@ -49,6 +54,10 @@ tofu-trading status STORAGE.json RUN_ID
 tofu-trading day STORAGE.json RUN_ID YYYY-MM-DD
 tofu-trading cancel STORAGE.json RUN_ID
 ```
+
+Open **正在处理的回放** to find queued and running scripted jobs after navigation
+or a restart. GET `/api/v4/trading/replay-jobs` reads the owner’s active jobs.
+Each link opens the durable status and cancellation controls for that run.
 
 Use **交易** in the application header or open `/trading.html` to view a run.
 Enter its ID and optionally a trading date. The page reads the owner-scoped
@@ -101,6 +110,17 @@ Use **移除** to close a position in the book. The
 commits the removal with a sell entry at the retained purchase price and an
 immutable acceptance receipt. Available cash has its own update command. The
 journal uses the application server’s local calendar date.
+
+Use **清空当前持仓** to review and remove the displayed holding versions.
+The server saves the exact selection before processing it. Each accepted
+removal records its sale at book price and preserves an independent retry
+receipt. A newer version or missing holding is returned for review.
+The complete result stays available under the same `Idempotency-Key`.
+An interrupted browser can resume the saved selection without sending a
+new snapshot. The book remains scoped to the authenticated owner.
+A clear retains one plan for its exact selection and final result. The
+three-selection fixture retains 285 JSON payload bytes after settlement,
+excluding the storage key, envelope and each sale’s existing receipt.
 
 Use **保存** beside available cash to update its retained book amount.
 `GET /api/v4/trading/cash` returns the current amount and row version.

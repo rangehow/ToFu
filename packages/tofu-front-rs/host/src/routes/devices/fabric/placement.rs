@@ -1,15 +1,16 @@
 //! Owner-scoped command network admission and read-only resource placement.
 
-use super::public_page::{available_web_providers, public_route_requirement, resolve_live_named_service, EgressEvidence};
+use super::public_page::{available_web_providers, live_named_offer_filter, public_route_requirement, EgressEvidence};
 use super::workspace_file::WorkspaceCommandTarget;
 use super::{build_inventory_with_egress, load_config, now_millis, NativeRoutes};
 use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeSet, io};
 use tofu_resource_fabric::{
-    changes::{named_service_offer_digest, ChangeIntent, NamedServiceAccess, NamedServiceRequest},
+    changes::{ChangeIntent, NamedServiceAccess, NamedServiceRequest},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
+    native_workspace::EXEC_SERVICES_NAMED_HTTP_VERSION,
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
     registered::config_list,
     workspace_execution::{CommandServiceReview, NamedServiceReview},
@@ -21,6 +22,11 @@ use tofu_resource_fabric::{
 pub(super) struct CommandNetworkAdmission {
     pub(super) http: BTreeSet<ServiceId>,
     pub(super) reviews: Vec<CommandServiceReview>,
+}
+
+enum NamedTransport {
+    Command,
+    HttpRead,
 }
 
 struct NamedAccess {
@@ -36,6 +42,7 @@ impl NativeRoutes {
         config: &Map<String, Value>, ids: &BTreeSet<ServiceId>,
         link: Option<&crate::routes::desktop_workspace::Link>,
         evidence: Option<&EgressEvidence>,
+        transport: NamedTransport,
     ) -> io::Result<NamedAccess> {
         let empty = NamedAccess { http: BTreeSet::new(), tcp: BTreeSet::new(), pending_http: false, reviews: Vec::new() };
         if ids.is_empty() {
@@ -85,13 +92,47 @@ impl NativeRoutes {
                 offer_digest: None,
                 paired_nodes: consumer != home,
             };
-            let intent = resolve_live_named_service(self, &request, providers, now)
-                .map_err(|_| unapproved())?;
-            let digest = named_service_offer_digest(&intent).ok_or_else(unapproved)?;
-            access.pending_http |= matches!(intent, ChangeIntent::ShareHttpService { .. });
-            access.reviews.push(CommandServiceReview::Named(NamedServiceReview::for_offer(id.clone(), consumer.clone(), digest)));
+            let mut offers = request.selectable_offers(
+                providers.iter().map(|(_, manifest, _)| manifest),
+                now,
+                live_named_offer_filter(self, providers, now),
+            ).map_err(|_| unapproved())?;
+            let is_http = |offer: &tofu_resource_fabric::changes::NamedServiceOffer| {
+                matches!(offer.intent, ChangeIntent::ShareHttpService { .. })
+            };
+            if matches!(transport, NamedTransport::HttpRead) {
+                offers.retain(is_http);
+            } else if offers.iter().any(|offer| !is_http(offer)) && link.is_some_and(|link| {
+                !self.desktop_commands.workspace_command_services_available(link, EXEC_SERVICES_NAMED_HTTP_VERSION)
+            }) {
+                offers.retain(|offer| !is_http(offer));
+            }
+            if offers.is_empty() {
+                return Err(unapproved());
+            }
+            access.pending_http |= offers.iter().any(is_http);
+            let review = if offers.len() == 1 {
+                let offer = offers.pop().expect("one usable named service offer");
+                NamedServiceReview::for_offer(id.clone(), consumer.clone(), offer.digest)
+            } else {
+                NamedServiceReview::for_choices(id.clone(), consumer.clone(), offers)
+            };
+            access.reviews.push(CommandServiceReview::Named(review));
         }
         Ok(access)
+    }
+
+    pub(super) async fn named_http_read_review(
+        &self, owner: i64, id: &ServiceId, config: &Map<String, Value>,
+    ) -> Option<NamedServiceReview> {
+        let home = NodeId::parse("home").expect("stable Home identity");
+        let access = self.named_access(
+            owner, &home, &home, config, &[id.clone()].into(), None, None, NamedTransport::HttpRead,
+        ).await.ok()?;
+        match access.reviews.into_iter().next()? {
+            CommandServiceReview::Named(review) => Some(review),
+            CommandServiceReview::PublicWeb(_) => None,
+        }
     }
 
     /// Use the ordinary placement authority on an in-memory candidate.
@@ -123,7 +164,7 @@ impl NativeRoutes {
         inventory: Option<&Inventory>, check_tcp: bool,
         evidence: Option<&EgressEvidence>,
     ) -> io::Result<CommandNetworkAdmission> {
-        use tofu_resource_fabric::native_workspace::{EXEC_SERVICES_NAMED_HTTP_VERSION, EXEC_SERVICES_WEB_VERSION};
+        use tofu_resource_fabric::native_workspace::EXEC_SERVICES_WEB_VERSION;
         use tofu_resource_fabric::network::public_page::PublicPage;
         let home = NodeId::parse("home").expect("stable Home identity");
         if let (Some(view), Some(link)) = (evidence, link) {
@@ -132,7 +173,7 @@ impl NativeRoutes {
             }
         }
         let NamedAccess { http, tcp, pending_http, mut reviews } =
-            self.named_access(owner, &home, node, config, &request.ids, link, evidence).await?;
+            self.named_access(owner, &home, node, config, &request.ids, link, evidence, NamedTransport::Command).await?;
         let source = link.map(|link| (node, link.credential.as_str()));
         if let Some(link) = link.filter(|_| !request.ids.is_empty() || !request.pages.is_empty()) {
             let minimum = if !http.is_empty() || pending_http { EXEC_SERVICES_NAMED_HTTP_VERSION }
@@ -309,7 +350,7 @@ impl NativeRoutes {
             }
             SharedRouteTarget::NamedService(id) => {
                 let address = http_service::address(&id);
-                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into(), link.as_ref(), Some(evidence))
+                let access = self.named_access(owner, &inventory.home.node_id, &consumer, config, &[id.clone()].into(), link.as_ref(), Some(evidence), NamedTransport::Command)
                     .await.map_err(command_refusal)?;
                 if let Some(review) = access.reviews.first() {
                     return Ok(review.advice());

@@ -33,6 +33,25 @@ projects each owned run day to its equity and settlement totals. The route
 checks the terminal frontier and expected receipt count before reporting.
 
 
+DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
+selection of holding IDs and versions. A bodyless retry with the same
+`Idempotency-Key` resumes the stored selection. Each accepted sale and
+holding removal commit together. Changed or missing holdings are reported
+individually and the final receipt remains readable through the same command.
+
+GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
+jobs from compact storage metadata in descending creation order. A suspended
+job appears as queued. The individual job route owns cancellation state.
+When submitting a replay, an explicit null market source means the same
+thing as omitting that field. The other source must supply an array.
+
+GET `/api/v4/trading/search` and `/api/v4/trading/sim/search` read the same
+public listed-security and open-end fund catalogues through the authenticated owner's network settings. Each
+result carries its market and code. Matching listed and fund codes keep
+their separate market identities. A partial response lists unavailable
+catalogues, and complete catalogue failure returns 503. Blank queries
+return an empty response. Search does not write to the book or archive.
+
 The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
 `/api/v4/trading/sim/session/{session_id}` and
 `/api/v4/trading/sim/journal/{session_id}`. These reads use the same

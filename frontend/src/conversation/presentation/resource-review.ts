@@ -8,7 +8,11 @@ export type { ResourceReviewOrigin } from '../../features/devices/model';
 type ReviewLabel = 'tool.workspaceExecutionApprovalRequired'
   | 'tool.publicWebShareApprovalRequired' | 'tool.publicWebAudienceApprovalRequired'
   | 'tool.namedServiceShareApprovalRequired' | 'tool.namedServiceConsumerApprovalRequired';
-type ToolResourceReview = { request: CommandAccessPrerequisiteRequest; label: ReviewLabel };
+type NamedOfferRequest = Extract<CommandAccessPrerequisiteRequest, { operation: 'share_named_service' }>;
+type NamedOfferChoice = { endpoint: string; request: NamedOfferRequest };
+type ToolResourceReview =
+  | { request: CommandAccessPrerequisiteRequest; label: ReviewLabel }
+  | { choices: NamedOfferChoice[]; address: string; label: 'tool.namedServiceShareApprovalRequired' };
 
 function isWorkspaceBindingAddress(value: unknown): value is string {
   if (typeof value !== 'string') return false;
@@ -89,10 +93,55 @@ export function parseToolResourceReviewRequest(encoded: string | undefined): Too
   }
 }
 
+function namedOfferChoices(network: Record<string, unknown>): ToolResourceReview | null {
+  if (!isNamedServiceAddress(network.target) || typeof network.consumer !== 'string' || !network.consumer
+      || 'review_request' in network || !Array.isArray(network.offer_choices)) return null;
+  const choices: NamedOfferChoice[] = [];
+  const endpoints = new Set<string>();
+  const digests = new Set<string>();
+  for (const choice of network.offer_choices) {
+    const request = reviewRequest(choice?.review_request);
+    const endpoint = choice?.endpoint;
+    if (request?.operation !== 'share_named_service' || !request.offer_digest || request.service_id !== network.target
+        || (network.consumer !== 'home') !== (request.paired_nodes === true) || typeof endpoint !== 'string'
+        || (!isPublicPageAddress(endpoint) && !/^tcp:\/\/[^/?#@\s]+:[0-9]+$/u.test(endpoint))
+        || endpoints.has(endpoint) || digests.has(request.offer_digest)) return null;
+    endpoints.add(endpoint);
+    digests.add(request.offer_digest);
+    choices.push({ endpoint, request });
+  }
+  return choices.length > 1 ? { choices, address: network.target, label: 'tool.namedServiceShareApprovalRequired' } : null;
+}
+
+export function resolveToolResourceOfferReview(
+  encoded: string | undefined, selections: string[],
+): ToolResourceReviewRequest | null {
+  if (!encoded) return null;
+  try {
+    const plan: unknown = JSON.parse(encoded);
+    if (!Array.isArray(plan) || !selections.length) return null;
+    let selected = 0;
+    const changes: CommandAccessPrerequisiteRequest[] = [];
+    for (const entry of plan) {
+      const request = entry === null
+        ? parseToolResourceReviewRequest(selections[selected++])
+        : reviewRequest(entry);
+      if (!request || request.operation === 'approve_command_access') return null;
+      if (entry === null && (request.operation !== 'share_named_service' || !request.offer_digest)) return null;
+      changes.push(request);
+    }
+    if (selected !== selections.length || changes.length === 0) return null;
+    return changes.length === 1 ? changes[0] : { operation: 'approve_command_access', changes };
+  } catch {
+    return null;
+  }
+}
+
 function networkReview(value: unknown): ToolResourceReview | null {
   if (!value || typeof value !== 'object') return null;
   const network = value as Record<string, unknown>;
   if (network.state !== 'approval_required' || 'provider' in network) return null;
+  if (network.reason === 'service_offer_choice_required') return namedOfferChoices(network);
   const request = reviewRequest(network.review_request);
   if (request?.operation === 'extend_named_service_access') {
     if (network.reason !== 'consumer_access_missing' || network.target !== request.service_id
@@ -124,9 +173,9 @@ export function toolResourceReviewPresentation(
   const placement = toolName === 'resource_query' && (status === 'done' || status === 'completed');
   const effect = toolEffectOutcome(executionEffect, status);
   const refused = toolName === 'run_command' && effect === 'not_started';
-  const publicRead = (toolName === 'web_fetch' || toolName === 'fetch_url' || toolName === 'download_file')
+  const webRead = (toolName === 'web_fetch' || toolName === 'fetch_url' || toolName === 'download_file')
     && (status === 'done' || status === 'completed' || status === 'error') && effect === null;
-  if ((!placement && !refused && !publicRead) || typeof content !== 'string' || !content.includes('review_request')) {
+  if ((!placement && !refused && !webRead) || typeof content !== 'string' || !content.includes('review_request')) {
     return { reviews: [] };
   }
   try {
@@ -136,14 +185,23 @@ export function toolResourceReviewPresentation(
     if (placement && execution && typeof execution === 'object' && 'run_command' in execution) return { reviews: [] };
     const reviews = new Map<string, ToolResourceReview>();
     const add = (review: ToolResourceReview | null) => {
-      if (review) reviews.set(JSON.stringify(review.request), review);
+      if (review) reviews.set('request' in review ? JSON.stringify(review.request) : review.address, review);
     };
-    if (publicRead) {
-      if (result?.code !== 'public_web_approval_required' || result.state !== 'approval_required'
+    if (webRead) {
+      const includesNamedServices = result?.code === 'web_read_approval_required';
+      if ((!includesNamedServices && result?.code !== 'public_web_approval_required') || result.state !== 'approval_required'
           || typeof result.output !== 'string' || !Array.isArray(result.service_reviews)) return { reviews: [] };
       for (const item of result.service_reviews) {
+        if (item?.consumer !== 'home') continue;
         const review = networkReview(item);
-        if (review?.request.operation === 'share_public_page' && !review.request.paired_nodes && item.consumer === 'home') {
+        if (!review) continue;
+        if ('choices' in review) {
+          if (includesNamedServices && review.choices.every(choice => isPublicPageAddress(choice.endpoint))) add(review);
+        } else if (
+          (review.request.operation === 'share_public_page'
+            || (includesNamedServices && review.request.operation === 'share_named_service' && review.request.offer_digest))
+          && !review.request.paired_nodes
+        ) {
           add(review);
         }
       }

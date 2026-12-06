@@ -77282,6 +77282,106 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs
         handler: handle
+  /api/v4/trading/holdings/all:
+    delete:
+      operationId: clearTradingHoldings
+      tags: [trading]
+      summary: Clear the selected portfolio holdings
+      description: Removes the explicitly confirmed holding versions and records each accepted sale at its book price. Use the same Idempotency-Key to continue a saved clear. The first request includes the selection. A later request may omit the body.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, minLength: 1 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingHoldingClearRequest'
+      responses:
+        '200':
+          description: The number of committed removals and the selections that could not be removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingHoldingClearResult'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: This key has no retained clear and the request supplied no selection.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/holdings/all
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Clear the selected portfolio holdings
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs
+        handler: handle
   /api/v4/trading/transactions:
     get:
       operationId: getTradingTransactions
@@ -77359,6 +77459,168 @@ paths:
         public: false
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_transactions.rs
+        handler: handle
+  /api/v4/trading/search:
+    get:
+      operationId: searchTradingAssets
+      tags: [trading]
+      summary: Search listed securities and open-end funds
+      description: Search public market catalogues by name or code using the authenticated trading user's network settings.
+      parameters:
+      - name: q
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Market catalogue matches. The reported unavailable sources may have additional matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingAssetSearch'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or repeated query keyword
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: All market catalogues are unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/search
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Search listed securities and open-end funds
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
+        handler: handle
+  /api/v4/trading/sim/search:
+    get:
+      operationId: searchTradingSimulationAssets
+      tags: [trading]
+      summary: Search listed securities and open-end funds
+      description: Search public market catalogues by name or code using the authenticated trading user's network settings.
+      parameters:
+      - name: q
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Market catalogue matches. The reported unavailable sources may have additional matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingAssetSearch'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or repeated query keyword
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: All market catalogues are unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/search
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Search listed securities and open-end funds
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
         handler: handle
   /api/v4/trading/nav_history:
     get:
@@ -77539,6 +77801,90 @@ paths:
         transport: http
         responseContract: tofu.api/v4
         summary: Submit a scripted historical replay
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/replay-jobs:
+    get:
+      operationId: listTradingReplayJobs
+      tags: [trading]
+      summary: List active historical replay jobs
+      description: Returns the owner’s queued or running jobs, newest first. Suspended replay jobs remain in the queued state.
+      responses:
+        '200':
+          description: Owned active historical replay jobs.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [jobs]
+                    properties:
+                      jobs:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/TradingActiveReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List active historical replay jobs
         tags: [trading]
         scope: tasks
         requiredScopes: [tasks]
@@ -97174,6 +97520,39 @@ components:
         buy_price: { type: number, minimum: 0 }
         buy_date: { type: string }
         note: { type: string }
+    TradingHoldingClearRequest:
+      type: object
+      additionalProperties: false
+      required: [holdings]
+      properties:
+        holdings:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHoldingClearSelection'
+    TradingHoldingClearSelection:
+      type: object
+      additionalProperties: false
+      required: [holding_id, expected_version]
+      properties:
+        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+        expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingHoldingClearResult:
+      type: object
+      additionalProperties: false
+      required: [deleted, conflicts]
+      properties:
+        deleted: { type: integer, format: int64, minimum: 0 }
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHoldingClearConflict'
+    TradingHoldingClearConflict:
+      type: object
+      additionalProperties: false
+      required: [holding_id, reason]
+      properties:
+        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+        reason: { type: string, enum: [missing, version_changed] }
     TradingHoldingEdit:
       type: object
       additionalProperties: false
@@ -97368,6 +97747,27 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TradingSimJournalEntry'
+    TradingAssetMatch:
+      type: object
+      additionalProperties: false
+      required: [code, name, type, market]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        type: { type: string }
+        market: { type: string, enum: [SH, SZ, fund] }
+    TradingAssetSearch:
+      type: object
+      additionalProperties: false
+      required: [results, unavailable_sources]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingAssetMatch'
+        unavailable_sources:
+          type: array
+          items: { type: string, enum: [listed, funds] }
     TradingMarketHistory:
       type: object
       additionalProperties: false
@@ -97389,6 +97789,14 @@ components:
         open: { type: number, nullable: true }
         acc_nav: { type: number, nullable: true }
         change_pct: { type: number, nullable: true }
+    TradingActiveReplayJob:
+      type: object
+      additionalProperties: false
+      required: [run_id, status, created_at_ms]
+      properties:
+        run_id: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running] }
+        created_at_ms: { type: integer, format: int64, minimum: 0 }
     TradingReplayJob:
       type: object
       additionalProperties: false
@@ -97403,17 +97811,21 @@ components:
       required: [run_id, config]
       oneOf:
       - required: [bars]
+        properties:
+          bars: { type: array }
       - required: [archive_symbols]
+        properties:
+          archive_symbols: { type: array }
       properties:
         run_id: { type: string, format: uuid }
         config:
           $ref: '#/components/schemas/TradingReplayConfiguration'
         bars:
-          type: array
+          type: [array, 'null']
           items:
             $ref: '#/components/schemas/TradingReplayBar'
         archive_symbols:
-          type: array
+          type: [array, 'null']
           items: { type: string, minLength: 1 }
         decisions:
           type: object

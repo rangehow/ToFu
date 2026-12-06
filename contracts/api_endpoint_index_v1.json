@@ -12839,6 +12839,24 @@
       "handler": "handle"
     },
     {
+      "method": "DELETE",
+      "path": "/api/v4/trading/holdings/all",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Clear the selected portfolio holdings",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs",
+      "handler": "handle"
+    },
+    {
       "method": "GET",
       "path": "/api/v4/trading/nav_history",
       "transport": "http",
@@ -12854,6 +12872,24 @@
       "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_nav_history.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replay-jobs",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List active historical replay jobs",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
       "handler": "handle"
     },
     {
@@ -12966,6 +13002,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/search",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Search listed securities and open-end funds",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/sim/coverage",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -12998,6 +13052,24 @@
       "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/search",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Search listed securities and open-end funds",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
       "handler": "handle"
     },
     {

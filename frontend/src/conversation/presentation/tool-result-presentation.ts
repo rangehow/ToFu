@@ -1188,13 +1188,26 @@ export function createToolResultPresentation(
     )) : '';
     const failureHtml = failure
       ? `<span class="ptool-artifact-failure ptool-error-reason"${effectOutcome ? ` data-tool-effect-outcome="${effectOutcome}"` : ''}>${escapeHtmlText(failure)}</span>` : '';
-    const reviewButton = (request: ToolResourceReviewRequest, accessibleLabel?: string) =>
-      `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" data-tool-resource-review="${escapeHtmlText(JSON.stringify(request))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
-    const reviewHtml = grouped
-      ? reviewButton({ operation: 'approve_command_access', changes: reviews.map(({ request }) => request) },
-        translate('tool.resourcesRequireApproval'))
-      : review ? reviewButton(review.request) : '';
-    const reviewListHtml = grouped ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight">${reviews.map(({ request, label }) => {
+    const hasChoices = reviews.some(item => 'choices' in item);
+    const reviewPlan = reviews.map(item => 'request' in item ? item.request : null);
+    const fixedReviews = reviewPlan.filter(item => item !== null);
+    const reviewButton = (request: ToolResourceReviewRequest | null, accessibleLabel?: string) => {
+      const attribute = request ? 'data-tool-resource-review' : 'data-tool-resource-offer-review';
+      return `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" ${attribute}="${escapeHtmlText(JSON.stringify(request ?? reviewPlan))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
+    };
+    const groupedLabel = grouped ? translate('tool.resourcesRequireApproval') : undefined;
+    const reviewHtml = hasChoices || !fixedReviews.length ? '' : grouped
+      ? reviewButton({ operation: 'approve_command_access', changes: fixedReviews }, groupedLabel)
+      : reviewButton(fixedReviews[0]);
+    const offerControls = hasChoices ? ` data-tool-resource-offer-choices="" data-rn="${escapeHtmlText(round.roundNum)}"` : '';
+    const reviewListHtml = grouped || hasChoices ? `<div class="ptool-artifact-request ui-stack ui-stack--bounded ui-stack--tight"${offerControls}>${reviews.map(item => {
+      if ('choices' in item) {
+        const options = item.choices.map(({ endpoint, request }) =>
+          `<option value="${escapeHtmlText(JSON.stringify(request))}">${escapeHtmlText(endpoint)}</option>`).join('');
+        const prompt = escapeHtmlText(translate('tool.chooseNamedServiceEndpoint'));
+        return `<template data-tool-resource-offer-field="${escapeHtmlText(item.address)}"><option value="">${prompt}</option>${options}</template>`;
+      }
+      const { request, label } = item;
       let address: string;
       switch (request.operation) {
         case 'enable_workspace_execution': address = request.workspace; break;
@@ -1206,7 +1219,7 @@ export function createToolResultPresentation(
       }
       const reason = translate(label);
       return `<div>${escapeHtmlText(reason)} <code>${escapeHtmlText(address)}</code></div>`;
-    }).join('')}</div>` : '';
+    }).join('')}${hasChoices ? `<div>${reviewButton(null, groupedLabel)}</div>` : ''}</div>` : '';
     const closingHtml = `</details>${reviewListHtml}`;
     const openingHtml = `<details class="ptool-result-block"${failed ? ' data-tool-failure-evidence="collapsed"' : ''}${isDeferred ? ' data-lazy-tool-result=""' : ''} data-tool-result-authority="${
       authoritative.source

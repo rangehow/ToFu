@@ -2,6 +2,28 @@
 
 use serde_json::{Map, Value};
 
+pub const PLANNER_DISPATCH_MODE: &str = "managed_planner_executor";
+pub const PLANNER_JOB_KIND: &str = "conversation-planner";
+pub const PLANNER_JOB_CONTRACT: &str = "tofu.conversation-planner-job/v1";
+pub const CONVERSATION_JOB_KIND: &str = "conversation-attempt";
+pub const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+
+pub fn managed_planner(plan_mode: &Value, actor: &str, kind: &str) -> bool {
+    plan_mode == &Value::Bool(true) && actor == "planner" && kind == "plan"
+}
+
+pub fn attempt_job_kind(plan_mode: &Value, actor: &str, kind: &str) -> (&'static str, &'static str) {
+    if managed_planner(plan_mode, actor, kind) {
+        (PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT)
+    } else {
+        (CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT)
+    }
+}
+
+pub fn is_conversation_job(kind: &str) -> bool {
+    matches!(kind, CONVERSATION_JOB_KIND | PLANNER_JOB_KIND)
+}
+
 pub fn meaningful(value: &Value) -> bool {
     match value {
         Value::Null | Value::Bool(false) => false,

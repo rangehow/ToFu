@@ -1882,7 +1882,9 @@ Managed chat admits Plan Mode as a text-only planner Turn on the same owner
 and model route. The model request has an empty tool catalog. An unsolicited
 tool response fails the Turn before tool announcement or entry. Normal
 completion with a complete plan block stores the proposal for explicit
-acceptance.
+acceptance. The Planner dispatch mode requires a storage authority that can
+queue a Planner job. Earlier residents service ordinary conversation jobs
+while Planner jobs stay queued for a compatible resident.
 
 `planExecution` is server-authored. Ordinary create/attempt/settled inputs
 cannot mint it, and a generic turn update may only preserve the exact sidecar

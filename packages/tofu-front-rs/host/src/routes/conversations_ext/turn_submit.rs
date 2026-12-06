@@ -707,6 +707,9 @@ pub(super) async fn submit(
         }).collect());
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
+    if plan_mode {
+        payload.insert("dispatch_mode".into(), json!(tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE));
+    }
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation_id)),
         ("user_id".into(), json!(owner)),

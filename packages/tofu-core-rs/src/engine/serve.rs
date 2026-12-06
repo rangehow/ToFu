@@ -88,8 +88,7 @@ pub const FAILURE_BACKOFF_MS: u64 = 1_000;
 pub const ACTION_WAIT_MS: u64 = 1_000;
 pub const HORIZON_REANCHOR_MS: u64 = 60_000;
 
-const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
-const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+use tofu_contracts::conversation_dispatch::{CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT, PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT};
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
@@ -2552,7 +2551,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if payload.get("contract").and_then(Value::as_str) != Some(CONVERSATION_JOB_CONTRACT) {
+    let planner_job = job["taskKind"] == PLANNER_JOB_KIND;
+    let job_contract = if planner_job { PLANNER_JOB_CONTRACT } else { CONVERSATION_JOB_CONTRACT };
+    if payload.get("contract").and_then(Value::as_str) != Some(job_contract) {
         finish_worker_job(
             &ctx.client,
             task_id,
@@ -2981,7 +2982,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
-    let planner = attempt_config.get("planMode") == Some(&Value::Bool(true));
+    let planner = planner_job || attempt_config.get("planMode") == Some(&Value::Bool(true));
     let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
@@ -4225,7 +4226,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
     let native_swarm = authority.backend == StorageBackend::TofuDb
         || (authority.backend == StorageBackend::Sqlite
             && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);

@@ -1101,6 +1101,8 @@
   "feishu.statusDotTitle": "Verbindungsstatus",
   "fileChanges.filesChanged": "Geänderte Dateien: {n}",
   "fileChanges.redo": "Wiederholen",
+  "fileChanges.resumeUndo": "Rückgängig fortsetzen",
+  "fileChanges.resumeRedo": "Wiederherstellen fortsetzen",
   "fileChanges.undo": "Rückgängig",
   "fileChanges.undone": "Rückgängig gemachte Dateien: {n}",
   "finishInfo.actLabel": "↳ Ausgeführte Operationen ({n}): {tools}",

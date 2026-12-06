@@ -307,6 +307,8 @@ export function createConversationSurfaceEngine(
     const blockNode = target.closest<HTMLElement>('[data-block-id]');
     const laneNode = target.closest<HTMLElement>('[data-lane-id]');
     const queueNode = target.closest<HTMLElement>('[data-queue-id]');
+    const commandId = target.dataset.fileChangesCommandId;
+    const expectedProjectionRevision = Number(target.dataset.fileChangesRevision);
     options.onIntent?.({
       type: target.dataset.conversationAction ?? '',
       conversationId: currentConversationId,
@@ -315,6 +317,8 @@ export function createConversationSurfaceEngine(
       ...(laneNode?.dataset.laneId ? { laneId: laneNode.dataset.laneId } : {}),
       ...(queueNode?.dataset.queueId ? { queueId: queueNode.dataset.queueId } : {}),
       ...(target.dataset.operation ? { operation: target.dataset.operation } : {}),
+      ...(commandId && Number.isSafeInteger(expectedProjectionRevision) && expectedProjectionRevision >= 0
+        ? { fileChangesRequest: { commandId, expectedProjectionRevision } } : {}),
     });
   };
   root.addEventListener('click', emitIntent);

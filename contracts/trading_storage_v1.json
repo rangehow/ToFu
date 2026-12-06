@@ -4,6 +4,40 @@
     "table": "trading_sim_prices",
     "ownerUserId": 0
   },
+  "marketCoverage": {
+    "projection": "trading_shared_coverage_v1",
+    "indexCloseView": "index_closes",
+    "datasets": {
+      "indices": {
+        "table": "trading_sim_indices",
+        "dateField": "date",
+        "groupField": "secid",
+        "groups": {
+          "1.000001": "上证指数",
+          "0.399001": "深证成指",
+          "0.399006": "创业板指",
+          "1.000300": "沪深300",
+          "1.000905": "中证500",
+          "1.000852": "中证1000"
+        }
+      },
+      "macro": {
+        "table": "trading_sim_macro",
+        "dateField": "date",
+        "groupField": "indicator",
+        "groups": {
+          "cpi": "cpi",
+          "ppi": "ppi",
+          "pmi": "pmi",
+          "m2": "m2"
+        }
+      },
+      "intel": {
+        "table": "trading_intel_cache",
+        "dateField": "published_date"
+      }
+    }
+  },
   "manifest": {
     "namespace": "tofu.trading",
     "version": 1,
@@ -955,6 +989,11 @@
     "trading_user_config"
   ],
   "ownedRuntimeTables": [
+    {
+      "table": "trading_holding_clear_receipts",
+      "columns": ["request_id", "holdings", "result"],
+      "primaryKey": ["request_id"]
+    },
     {
       "table": "trading_holding_change_receipts",
       "columns": ["request_id", "input_digest", "holding_id"],

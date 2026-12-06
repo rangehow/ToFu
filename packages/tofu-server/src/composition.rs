@@ -239,6 +239,10 @@ pub fn compose_with_resident(
         }))
     };
     let routes = routes.with_colab_transport(resource_network.clone())
+        .with_oauth_reachability(resource_network.clone())
+        .with_plan_quota_network(resource_network.clone())
+        .with_trading_asset_search(resource_network.clone())
+        .with_trading_provider_history(resource_network.clone())
         .with_resource_endpoint_probe(resource_network)
         .with_resource_oci_runtime(Arc::new(crate::oci_runtime::DockerRuntime::default()));
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {

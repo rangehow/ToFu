@@ -10,7 +10,7 @@ use base64::Engine as _;
 
 use crate::error::{PaperError, PaperResult};
 use crate::overleaf_build::{
-    execute_overleaf_build, OverleafArtifactSink, OverleafBuildRequest, OverleafMcp,
+    check_active, execute_overleaf_build, OverleafArtifactSink, OverleafBuildRequest, OverleafMcp,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -235,7 +235,14 @@ pub fn retain_paper_build(
 ) -> PaperResult<Value> {
     verify_artifacts(receipt, files)?;
     if receipt["status"].as_str() == Some("success") {
-        retain_success(store, owner_user_id, document_id, generation, receipt, files)
+        retain_success(
+            store,
+            owner_user_id,
+            document_id,
+            generation,
+            receipt,
+            files,
+        )
     } else {
         finish_failure(store, owner_user_id, document_id, generation, receipt)
     }
@@ -267,6 +274,7 @@ pub fn run_overleaf_paper_build(
             "Invalid Overleaf paper build request",
         ));
     }
+    check_active(mcp)?;
     let registered = command(
         store,
         "paper.document.register",
@@ -282,6 +290,7 @@ pub fn run_overleaf_paper_build(
         }),
     )?;
     let document_id = required_text(&registered, "document_id")?;
+    check_active(mcp)?;
     let requested = command(
         store,
         "paper.document.request",
@@ -309,7 +318,11 @@ pub fn run_overleaf_paper_build(
         completed_at_ms: request.now_ms,
     };
     let mut artifacts = Artifacts::default();
-    let outcome = match execute_overleaf_build(&build, mcp, &mut artifacts) {
+    let executed = execute_overleaf_build(&build, mcp, &mut artifacts).and_then(|outcome| {
+        check_active(mcp)?;
+        Ok(outcome)
+    });
+    let outcome = match executed {
         Ok(outcome) => outcome,
         Err(error) => {
             let _ = store.command(
@@ -331,7 +344,26 @@ pub fn run_overleaf_paper_build(
         generation,
         &receipt,
         &artifacts.files,
-    )?;
+    ).and_then(|result| {
+        if result["viewer_cancelled"] == true {
+            return Err(PaperError::build_error("paper_build_cancelled", "The paper viewer subscription ended"));
+        }
+        Ok(result)
+    });
+    let finished = match finished {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = store.command(
+                "paper.document.abandon",
+                &json!({
+                    "user_id": request.owner_user_id,
+                    "document_id": document_id,
+                    "generation": generation,
+                }),
+            );
+            return Err(error);
+        }
+    };
     Ok(json!({
         "receipt": receipt,
         "document_id": document_id,
@@ -345,10 +377,13 @@ pub fn run_overleaf_paper_build(
 mod tests {
     use super::*;
     use crate::overleaf_build::OverleafMcp;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
+    #[derive(Default)]
     struct MockMcp {
         success: bool,
+        stop_on_release: bool,
+        stopped: Cell<bool>,
     }
 
     impl OverleafMcp for MockMcp {
@@ -396,9 +431,15 @@ mod tests {
                 }));
             }
             if tool.ends_with("paper_release_build") {
+                if self.stop_on_release {
+                    self.stopped.set(true);
+                }
                 return Ok(json!({"released": true}));
             }
             Err(format!("unexpected tool {tool}"))
+        }
+        fn cancelled(&self) -> bool {
+            self.stopped.get()
         }
     }
 
@@ -457,7 +498,10 @@ mod tests {
 
     #[test]
     fn composes_build_retention_and_publication_end_to_end() {
-        let mcp = MockMcp { success: true };
+        let mcp = MockMcp {
+            success: true,
+            ..MockMcp::default()
+        };
         let store = MockStore::default();
         let outcome = run_overleaf_paper_build(&mcp, &store, &request()).unwrap();
         assert_eq!(outcome["published"], true);
@@ -484,8 +528,34 @@ mod tests {
     }
 
     #[test]
+    fn stop_at_lease_release_abandons_the_exact_generation_before_retention() {
+        let mcp = MockMcp {
+            success: true,
+            stop_on_release: true,
+            ..MockMcp::default()
+        };
+        let store = MockStore::default();
+        let error = run_overleaf_paper_build(&mcp, &store, &request()).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("paper_build_cancelled"));
+        let calls = store.calls.borrow();
+        let ops: Vec<&str> = calls.iter().map(|(op, _)| op.as_str()).collect();
+        assert_eq!(
+            ops,
+            [
+                "paper.document.register",
+                "paper.document.request",
+                "paper.document.abandon"
+            ]
+        );
+        assert_eq!(
+            calls[2].1,
+            json!({"user_id":7,"document_id":"d".repeat(64),"generation":3})
+        );
+    }
+
+    #[test]
     fn a_failed_compile_finishes_with_the_log_receipt_and_no_retention() {
-        let mcp = MockMcp { success: false };
+        let mcp = MockMcp::default();
         let store = MockStore::default();
         let outcome = run_overleaf_paper_build(&mcp, &store, &request()).unwrap();
         assert_eq!(outcome["receipt"]["status"], "failed");

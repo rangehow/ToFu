@@ -20,11 +20,41 @@ The composed server and resident recovery targets (`make test-server` and
 `make test-engine-recovery`) launch several native processes per test. They set
 `RUST_TEST_THREADS=8` to keep fixture concurrency within the suites' fixed
 deadlines on many-core hosts. This setting belongs to the test harness.
+`make test-server` builds the standalone TofuDB fixture from the current
+checkout and verifies the crate manifest in Cargo’s executable report.
+All `tofu-xtask` commands resolve the checkout from the invocation directory
+or an explicit `--root DIR`. Shared Cargo targets can reuse the tool across
+worktrees. A supplied
+`TOFUDB_CERTIFICATION_BIN` selects the artifact for a pinned certification run.
 The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
+
+The CLI Chromium and integration tests create executable fixtures in helper
+processes. A concurrent test fork cannot inherit a writable descriptor from
+those helpers and block the native probe or delegation from starting.
+The CLI's Wasmtime repair holds the manager's flock lease through publication
+and releases it explicitly when the repair scope ends. The lock test keeps
+an inherited-equivalent descriptor open across that release and verifies
+that a new repair can acquire the lease while its own competitors remain
+excluded.
+The front-host Turn fixture exercises retained legacy projections through
+Rust and checks that every route in the fixture stays on the native host.
 The composed server fixture closes its in-process storage listener at the end
 of each case. Subsequent cases do not inherit those blocked accept threads.
+The SQLite fault relay forwards idle upstream socket closure to the client.
+The Worker can discard the closed connection before its next storage read,
+including when it takes over an expired claim. Pausing requests and dropping
+a committed reply still happen at the frame boundary.
+The paid Research proposal and model-based timer checks use the same one-shot
+chat transport. The caller retains the domain's durable billing and outcome
+state. Research's HTTP fixture advertises a deployment output limit above the
+draft's budget and checks the provider request carries the amount reserved by
+the server.
+The paid Research client-tool fixture uses the process fixture deadline
+for durable terminal events. Individual HTTP polls keep their request
+deadline. The workspace cancellation fixture waits for the inherited lock
+to release when the cancelled group finishes exiting.
 The TofuDB background-drain test seeds its 11,999-row backlog in transactions sized by
 the native overlay envelope. It verifies the backlog size, drain progress and retained rows
 with the real storage engine.
@@ -39,6 +69,9 @@ The Python wrappers and parity oracles described below were retired on
 The native DAG HTTP fixture keeps its loopback provider available while it
 observes each Worker completion and the Coordinator wake. It checks two Worker
 requests, one Coordinator request and both durable Worker outcomes.
+The Coordinator Board fixture observes each model round's tool receipt before
+waiting for the next one. If progress stops, the failure names the last
+receipt so a stalled round can be distinguished from several slow rounds.
 When replaying a pinned `storage_backed_route` executable, set
 `TOFU_SERVER_CERTIFICATION_BIN` to the frozen `tofu-server` path alongside the
 existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.

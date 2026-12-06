@@ -17,8 +17,6 @@ use crate::params;
 use crate::payload::{integer, required_text, Payload};
 use crate::session::{Row, Session, SqlValue};
 
-const JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
-const JOB_KIND: &str = "conversation-attempt";
 const MAX_CLOCK_MS: i64 = 9_223_372_036_854_775_000;
 const MAX_JOB_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_CLOCK_SKEW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -361,8 +359,9 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
             &column_str(attempt.get("turn_id")), &attempt_id), &config,
         &principal.to_payload(), automation_agent.as_ref(),
     )?;
+    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(&turn.text("actor"));
     let job_payload = json!({
-        "contract": JOB_CONTRACT,
+        "contract": job_contract,
         "conversationId": column_str(attempt.get("conversation_id")),
         "turnId": column_str(attempt.get("turn_id")),
         "attemptId": column_str(attempt.get("attempt_id")),
@@ -374,7 +373,7 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
     enqueue.insert("task_id".into(), Value::String(task_id.clone()));
     enqueue.insert("user_id".into(), Value::from(user_id));
     enqueue.insert("tenant_id".into(), Value::String(principal.tenant_id.clone().unwrap_or_default()));
-    enqueue.insert("task_kind".into(), Value::String(JOB_KIND.into()));
+    enqueue.insert("task_kind".into(), Value::String(job_kind.into()));
     enqueue.insert("idempotency_key".into(), Value::String(task_id.clone()));
     enqueue.insert("payload".into(), job_payload);
     enqueue.insert("priority".into(), Value::from(priority));

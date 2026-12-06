@@ -1,19 +1,16 @@
 //! One owner-model protocol proposal with recoverable, receipt-backed billing.
 
-use crate::direct_model_price::DirectModelPrice;
-use http::{StatusCode, Uri};
+use crate::{direct_model_price::DirectModelPrice, metered_text};
+use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, net::IpAddr, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,
-    ports::ProviderRequest,
-    provider_routing::{ModelRoutingStore, ProviderDialect, RouteLookup, StorageProviderResolver},
-    provider_wire::{
-        ResilientStreamingProvider, RetryBackoffConfig, StreamingTransportPort, WireEndpointTarget,
-    },
+    provider_routing::{ModelRoutingStore, RouteLookup, StorageProviderResolver},
+    provider_wire::StreamingTransportPort,
     types::{Message, ProviderOutcome, Role},
 };
 use tofu_execution_host::direct_billing::{
@@ -223,25 +220,7 @@ pub(crate) fn execute(
     let route = StorageProviderResolver::for_storage_client(client.clone(), config_dir.clone())
         .resolve(&lookup)
         .map_err(|_| unavailable())?;
-    let uri = route.base_url.parse::<Uri>().map_err(|_| unavailable())?;
-    let trusted_local = route.keyless_local
-        && route.api_key.is_empty()
-        && route.extra_headers.is_empty()
-        && uri.host().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-    if route.dialect != ProviderDialect::Chat
-        || authority["revision"].as_u64() != Some(route.revision)
-        || !uri
-            .authority()
-            .is_some_and(|part| !part.as_str().contains('@'))
-        || (uri.scheme_str() != Some("https")
-            && !(uri.scheme_str() == Some("http") && trusted_local))
-    {
+    if !metered_text::verified_chat_route(&route, authority["revision"].as_u64()) {
         return Err(unavailable());
     }
     let offering = authority["document"]["offerings"]
@@ -347,29 +326,13 @@ pub(crate) fn execute(
     } else {
         None
     };
-    let provider = ResilientStreamingProvider {
-        routes: HashMap::from([(
-            model.clone(),
-            vec![WireEndpointTarget::from_resolved(route, output)],
-        )]),
+    let (outcome, entered) = metered_text::invoke(
+        route,
+        output,
         transport,
-        retry: RetryBackoffConfig::default(),
-        temperature: Some(0.0),
-        tools: None,
-        reasoning: Some(json!({"thinking_enabled":false})),
-        lineage: "research_protocol_draft".into(),
-        working_dir: String::new(),
-        trace_id: identity.clone(),
-        sleep_fn: None,
-        circuit_breaker: None,
-    };
-    let (outcome, attempts) = provider.stream_metered_chat_with_stats(
-        &ProviderRequest {
-            allow_tools: true,
-            model: model.clone(),
-            messages: prompt,
-            round: 1,
-        },
+        "research_protocol_draft",
+        identity.clone(),
+        prompt,
         &CancelToken::new(),
     );
     let unknown_usage = || {
@@ -379,13 +342,13 @@ pub(crate) fn execute(
             invalid_reply()
         }
     };
-    let response = match (attempts, outcome) {
-        (0, _) => ObservedResponse {
+    let response = match (entered, outcome) {
+        (false, _) => ObservedResponse {
             quote: None,
             text: None,
         },
         (
-            1,
+            true,
             ProviderOutcome::Completed {
                 text,
                 tool_calls,

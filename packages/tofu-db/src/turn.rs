@@ -8903,10 +8903,17 @@ fn stage_projection_update(
         .cloned()
         .ok_or_else(|| invalid_data("turn projection is malformed"))?;
 
-    let next_projection = serde_json::from_slice::<Value>(&request.projection_json)
+    let mut next_projection = serde_json::from_slice::<Value>(&request.projection_json)
         .ok()
         .and_then(|value| value.as_object().cloned())
         .ok_or_else(|| invalid_input("turn projection must be an object"))?;
+
+    if mode == ProjectionUpdateMode::TypedSettledEdit {
+        tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(
+            &previous_projection,
+            &mut next_projection,
+        );
+    }
 
     if crate::model_continuation::model_projections_equal(&previous_projection, &next_projection) {
         let context_revision = model_context_revision(&document)?;
@@ -12283,8 +12290,11 @@ pub(crate) fn attempt_dispatch_worker(
         database, transaction, &loaded.document, &loaded.conversation_id, request,
     )?;
     let task_id = format!("conversation-attempt:{}", request.attempt_id);
+    let actor = turn.document.get("actor").and_then(Value::as_str)
+        .ok_or_else(|| invalid_data("worker Turn actor is missing"))?;
+    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(actor);
     let job_payload = json!({
-        "contract": "tofu.conversation-attempt-job/v1",
+        "contract": job_contract,
         "conversationId": loaded.conversation_id,
         "turnId": loaded.document.get("turnId").and_then(Value::as_str)
             .ok_or_else(|| invalid_data("attempt Turn identity is malformed"))?,
@@ -12307,7 +12317,7 @@ pub(crate) fn attempt_dispatch_worker(
     }
     let digest_input = serde_json::to_vec(&json!({
         "tenantId": request.tenant_label,
-        "taskKind": "conversation-attempt",
+        "taskKind": job_kind,
         "payload": job_payload,
     }))
     .map_err(|_| invalid_data("conversation worker digest cannot be encoded"))?;
@@ -12347,7 +12357,7 @@ pub(crate) fn attempt_dispatch_worker(
             task_id: task_id.clone(),
             user_id: request.user_id,
             tenant_id: request.tenant_label.clone(),
-            task_kind: "conversation-attempt".to_owned(),
+            task_kind: job_kind.to_owned(),
             payload: job_payload,
             idempotency_key: task_id.clone(),
             request_digest,

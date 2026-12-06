@@ -7131,6 +7131,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/optimizer/evidence"),
+        rule: "/api/v4/optimizer/evidence",
+        operation_id: Some("getOptimizerEvidence"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_evidence",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/optimizer/proposals"),
         rule: "/api/v4/optimizer/proposals",
         operation_id: Some("api_v1_optimizer_v4_list_proposals_0_get"),
@@ -7222,8 +7238,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "run_now",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_run_now",
     },
     Operation {
         method: "GET",
@@ -11115,6 +11131,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/resources/network-route"),
+        rule: "/api/v4/resources/network-route",
+        operation_id: Some("resource_network_route_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get_network_route",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/resources/observations"),
         rule: "/api/v4/resources/observations",
         operation_id: Some("resource_observations_get"),
@@ -12506,6 +12538,38 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "handle",
     },
     Operation {
+        method: "DELETE",
+        path: Some("/api/v4/trading/holdings/all"),
+        rule: "/api/v4/trading/holdings/all",
+        operation_id: Some("clearTradingHoldings"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/market/history"),
+        rule: "/api/v4/trading/market/history",
+        operation_id: Some("getTradingProviderMarketHistory"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_provider_history.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/trading/nav_history"),
         rule: "/api/v4/trading/nav_history",
@@ -12523,9 +12587,89 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/replay-jobs"),
+        rule: "/api/v4/trading/replay-jobs",
+        operation_id: Some("listTradingReplayJobs"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/replay-jobs/{run_id}"),
+        rule: "/api/v4/trading/replay-jobs/<run_id>",
+        operation_id: Some("getTradingReplayJob"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/replay-jobs/{run_id}/cancel"),
+        rule: "/api/v4/trading/replay-jobs/<run_id>/cancel",
+        operation_id: Some("cancelTradingReplayJob"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/replays"),
+        rule: "/api/v4/trading/replays",
+        operation_id: Some("submitTradingReplay"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}"),
         rule: "/api/v4/trading/replays/<run_id>",
         operation_id: Some("getTradingReplay"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/replays/{run_id}/benchmark"),
+        rule: "/api/v4/trading/replays/<run_id>/benchmark",
+        operation_id: Some("getTradingReplayBenchmark"),
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
@@ -12551,6 +12695,134 @@ pub static OPERATIONS: &[Operation] = &[
         bridge: false,
         documented: true,
         owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/replays/{run_id}/performance"),
+        rule: "/api/v4/trading/replays/<run_id>/performance",
+        operation_id: Some("getTradingReplayPerformance"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/search"),
+        rule: "/api/v4/trading/search",
+        operation_id: Some("searchTradingAssets"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/coverage"),
+        rule: "/api/v4/trading/sim/coverage",
+        operation_id: Some("getTradingSimCoverage"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/journal/{session_id}"),
+        rule: "/api/v4/trading/sim/journal/<session_id>",
+        operation_id: Some("listTradingSimJournal"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/search"),
+        rule: "/api/v4/trading/sim/search",
+        operation_id: Some("searchTradingSimulationAssets"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_asset_search.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/session/{session_id}"),
+        rule: "/api/v4/trading/sim/session/<session_id>",
+        operation_id: Some("getTradingSimSession"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/sessions"),
+        rule: "/api/v4/trading/sim/sessions",
+        operation_id: Some("listTradingSimSessions"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/strategies"),
+        rule: "/api/v4/trading/sim/strategies",
+        operation_id: Some("getTradingSimStrategies"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs",
         handler: "handle",
     },
     Operation {
@@ -13490,6 +13762,48 @@ pub struct TradingHoldingCreate {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TradingHoldingClearRequest {
+    #[serde(rename = "holdings")]
+    pub holdings: Vec<TradingHoldingClearSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingHoldingClearSelection {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+    #[serde(rename = "expected_version")]
+    pub expected_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingHoldingClearResult {
+    #[serde(rename = "deleted")]
+    pub deleted: i64,
+    #[serde(rename = "conflicts")]
+    pub conflicts: Vec<TradingHoldingClearConflict>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingHoldingClearConflict {
+    #[serde(rename = "holding_id")]
+    pub holding_id: String,
+    #[serde(rename = "reason")]
+    pub reason: TradingHoldingClearConflictReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingHoldingClearConflictReason {
+    #[serde(rename = "missing")]
+    Missing,
+    #[serde(rename = "version_changed")]
+    VersionChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingHoldingEdit {
     #[serde(rename = "shares", default, skip_serializing_if = "Option::is_none")]
     pub shares: Option<serde_json::Number>,
@@ -13505,6 +13819,320 @@ pub struct TradingHoldingEdit {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyArchive {
+    #[serde(rename = "strategies")]
+    pub strategies: Vec<TradingStrategyRecord>,
+    #[serde(rename = "performance")]
+    pub performance: std::collections::BTreeMap<String, TradingStrategyPerformance>,
+    #[serde(rename = "aggregate")]
+    pub aggregate: TradingStrategyAggregate,
+    #[serde(rename = "type_labels")]
+    pub type_labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyRecord {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(rename = "logic")]
+    pub logic: String,
+    #[serde(rename = "scenario")]
+    pub scenario: String,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "source")]
+    pub source: String,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyObservation {
+    #[serde(rename = "return_pct")]
+    pub return_pct: Option<serde_json::Number>,
+    #[serde(rename = "source")]
+    pub source: String,
+    #[serde(rename = "date")]
+    pub date: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyPerformance {
+    #[serde(rename = "win_rate")]
+    pub win_rate: Option<serde_json::Number>,
+    #[serde(rename = "avg_return")]
+    pub avg_return: Option<serde_json::Number>,
+    #[serde(rename = "best_return")]
+    pub best_return: Option<serde_json::Number>,
+    #[serde(rename = "worst_return")]
+    pub worst_return: Option<serde_json::Number>,
+    #[serde(rename = "total_uses")]
+    pub total_uses: i64,
+    #[serde(rename = "recent")]
+    pub recent: Vec<TradingStrategyObservation>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingStrategyAggregate {
+    #[serde(rename = "total_strategies")]
+    pub total_strategies: i64,
+    #[serde(rename = "active_count")]
+    pub active_count: i64,
+    #[serde(rename = "with_performance_data")]
+    pub with_performance_data: i64,
+    #[serde(rename = "avg_win_rate")]
+    pub avg_win_rate: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBenchmark {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "index_id")]
+    pub index_id: String,
+    #[serde(rename = "index_name")]
+    pub index_name: String,
+    #[serde(rename = "source")]
+    pub source: TradingReplayBenchmarkSource,
+    #[serde(rename = "benchmark_return_pct")]
+    pub benchmark_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "replay_return_pct")]
+    pub replay_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "alpha_pct")]
+    pub alpha_pct: Option<serde_json::Number>,
+    #[serde(rename = "curve")]
+    pub curve: Vec<TradingReplayBenchmarkDay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayBenchmarkSource {
+    #[serde(rename = "retained_archive")]
+    RetainedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBenchmarkDay {
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "equity")]
+    pub equity: serde_json::Number,
+    #[serde(rename = "index_close")]
+    pub index_close: serde_json::Number,
+    #[serde(rename = "index_equity")]
+    pub index_equity: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageReport {
+    #[serde(rename = "source")]
+    pub source: TradingCoverageReportSource,
+    #[serde(rename = "date_range")]
+    pub date_range: TradingCoverageDates,
+    #[serde(rename = "prices")]
+    pub prices: std::collections::BTreeMap<String, TradingCoveragePrice>,
+    #[serde(rename = "indices")]
+    pub indices: std::collections::BTreeMap<String, TradingCoverageCount>,
+    #[serde(rename = "macro")]
+    pub r#macro: std::collections::BTreeMap<String, TradingCoverageCount>,
+    #[serde(rename = "intel")]
+    pub intel: TradingCoverageIntel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingCoverageReportSource {
+    #[serde(rename = "retained_archive")]
+    RetainedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageDates {
+    #[serde(rename = "start")]
+    pub start: String,
+    #[serde(rename = "end")]
+    pub end: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoveragePrice {
+    #[serde(rename = "count")]
+    pub count: i64,
+    #[serde(rename = "first")]
+    pub first: Option<String>,
+    #[serde(rename = "last")]
+    pub last: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageCount {
+    #[serde(rename = "count")]
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageIntel {
+    #[serde(rename = "total_items")]
+    pub total_items: i64,
+    #[serde(rename = "dates_covered")]
+    pub dates_covered: i64,
+    #[serde(rename = "total_days")]
+    pub total_days: i64,
+    #[serde(rename = "coverage_pct")]
+    pub coverage_pct: serde_json::Number,
+    #[serde(rename = "avg_items_per_day")]
+    pub avg_items_per_day: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimIdentity {
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "initial_capital")]
+    pub initial_capital: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimSummary {
+    #[serde(rename = "session")]
+    pub session: TradingSimIdentity,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+    #[serde(rename = "strategy")]
+    pub strategy: String,
+    #[serde(rename = "config")]
+    pub config: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "metrics")]
+    pub metrics: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "benchmark")]
+    pub benchmark: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimSessions {
+    #[serde(rename = "sessions")]
+    pub sessions: Vec<TradingSimSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimStats {
+    #[serde(rename = "session")]
+    pub session: TradingSimIdentity,
+    #[serde(rename = "metrics")]
+    pub metrics: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "benchmark")]
+    pub benchmark: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "trade_count")]
+    pub trade_count: i64,
+    #[serde(rename = "total_trades")]
+    pub total_trades: i64,
+    #[serde(rename = "winning_trades")]
+    pub winning_trades: i64,
+    #[serde(rename = "total_pnl")]
+    pub total_pnl: serde_json::Number,
+    #[serde(rename = "total_fees")]
+    pub total_fees: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimJournalEntry {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    #[serde(rename = "sim_date")]
+    pub sim_date: String,
+    #[serde(rename = "entry_type")]
+    pub entry_type: String,
+    #[serde(rename = "action")]
+    pub action: String,
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "amount")]
+    pub amount: serde_json::Number,
+    #[serde(rename = "reasoning")]
+    pub reasoning: String,
+    #[serde(rename = "signals")]
+    pub signals: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "confidence")]
+    pub confidence: i64,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimJournal {
+    #[serde(rename = "journal")]
+    pub journal: Vec<TradingSimJournalEntry>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingAssetMarket {
+    #[serde(rename = "SH")]
+    SH,
+    #[serde(rename = "SZ")]
+    SZ,
+    #[serde(rename = "fund")]
+    Fund,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingAssetMatch {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "type")]
+    pub r#type: String,
+    #[serde(rename = "market")]
+    pub market: TradingAssetMarket,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingAssetSearch {
+    #[serde(rename = "results")]
+    pub results: Vec<TradingAssetMatch>,
+    #[serde(rename = "unavailable_sources")]
+    pub unavailable_sources: Vec<TradingAssetSearchUnavailableSourcesItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingAssetSearchUnavailableSourcesItem {
+    #[serde(rename = "listed")]
+    Listed,
+    #[serde(rename = "funds")]
+    Funds,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -13526,17 +14154,201 @@ pub enum TradingMarketHistorySource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TradingProviderMarketHistory {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "market")]
+    pub market: TradingAssetMarket,
+    #[serde(rename = "source")]
+    pub source: TradingProviderMarketHistorySource,
+    #[serde(rename = "price_basis")]
+    pub price_basis: TradingProviderMarketHistoryPriceBasis,
+    #[serde(rename = "history")]
+    pub history: Vec<TradingMarketObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingProviderMarketHistorySource {
+    #[serde(rename = "eastmoney")]
+    Eastmoney,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingProviderMarketHistoryPriceBasis {
+    #[serde(rename = "unadjusted_close")]
+    UnadjustedClose,
+    #[serde(rename = "published_nav")]
+    PublishedNav,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingMarketObservation {
     #[serde(rename = "date")]
     pub date: String,
     #[serde(rename = "nav")]
-    pub nav: serde_json::Number,
+    pub nav: Option<serde_json::Number>,
     #[serde(rename = "open")]
-    pub open: serde_json::Number,
+    pub open: Option<serde_json::Number>,
     #[serde(rename = "acc_nav")]
-    pub acc_nav: serde_json::Number,
+    pub acc_nav: Option<serde_json::Number>,
     #[serde(rename = "change_pct")]
-    pub change_pct: serde_json::Number,
+    pub change_pct: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingActiveReplayJob {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: TradingActiveReplayJobStatus,
+    #[serde(rename = "created_at_ms")]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingActiveReplayJobStatus {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "running")]
+    Running,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayJob {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: TradingReplayJobStatus,
+    #[serde(rename = "cancel_requested")]
+    pub cancel_requested: bool,
+    /// A terminal replay record exists for this cancelled job. Returned when inspecting a cancelled job.
+    #[serde(
+        rename = "report_available",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub report_available: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayJobStatus {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "complete")]
+    Complete,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+}
+
+pub type TradingReplayScenario = serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayProviderAsset {
+    #[serde(rename = "market")]
+    pub market: TradingReplayProviderAssetMarket,
+    #[serde(rename = "code")]
+    pub code: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayProviderAssetMarket {
+    #[serde(rename = "SH")]
+    SH,
+    #[serde(rename = "SZ")]
+    SZ,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayConfiguration {
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "initial_capital")]
+    pub initial_capital: serde_json::Number,
+    #[serde(rename = "max_positions")]
+    pub max_positions: i64,
+    #[serde(rename = "max_position_pct")]
+    pub max_position_pct: serde_json::Number,
+    #[serde(rename = "min_confidence")]
+    pub min_confidence: serde_json::Number,
+    #[serde(rename = "step_days")]
+    pub step_days: i64,
+    /// A fixed or adaptive risk policy in the native replay scenario format.
+    #[serde(rename = "risk")]
+    pub risk: TradingReplayConfigurationRisk,
+}
+
+/// A fixed or adaptive risk policy in the native replay scenario format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradingReplayConfigurationRisk {
+    #[serde(rename = "mode")]
+    pub mode: TradingReplayConfigurationRiskMode,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayConfigurationRiskMode {
+    #[serde(rename = "fixed")]
+    Fixed,
+    #[serde(rename = "adaptive")]
+    Adaptive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBar {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "open", default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<serde_json::Number>,
+    #[serde(rename = "close", default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayDecision {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "confidence")]
+    pub confidence: serde_json::Number,
+    #[serde(rename = "reason")]
+    pub reason: String,
+    #[serde(rename = "intent")]
+    pub intent: TradingReplayDecisionIntent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradingReplayDecisionIntent {
+    #[serde(rename = "action")]
+    pub action: TradingReplayDecisionIntentAction,
+    #[serde(rename = "amount", default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<serde_json::Number>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayDecisionIntentAction {
+    #[serde(rename = "buy")]
+    Buy,
+    #[serde(rename = "sell")]
+    Sell,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40398,6 +41210,95 @@ pub type ApiV1OptimizerV4RevertProposal4PostResponseN429 = Problem;
 /// `500` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN500 = Problem;
 
+/// Path and query parameters of `GET /api/v4/optimizer/evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceParams {
+    #[serde(
+        rename = "window_hours",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_hours: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/optimizer/evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetOptimizerEvidenceResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceResponseN200Data {
+    #[serde(rename = "window_hours")]
+    pub window_hours: i64,
+    #[serde(rename = "generated_at")]
+    pub generated_at: String,
+    #[serde(rename = "source_coverage")]
+    pub source_coverage: GetOptimizerEvidenceResponseN200DataSourceCoverage,
+    #[serde(rename = "unavailable_signals")]
+    pub unavailable_signals: Vec<String>,
+    #[serde(rename = "failing_scheduled_tasks")]
+    pub failing_scheduled_tasks: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "idle_proactive_tasks")]
+    pub idle_proactive_tasks: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "top_cost_conversations")]
+    pub top_cost_conversations: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "prior_actions")]
+    pub prior_actions: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetOptimizerEvidenceResponseN200DataSourceCoverage {
+    #[serde(rename = "scheduler")]
+    pub scheduler: GetOptimizerEvidenceResponseN200DataSourceCoverageScheduler,
+    #[serde(rename = "latest_cost_date")]
+    pub latest_cost_date: Option<String>,
+    #[serde(rename = "prior_actions")]
+    pub prior_actions: GetOptimizerEvidenceResponseN200DataSourceCoveragePriorActions,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetOptimizerEvidenceResponseN200DataSourceCoverageScheduler {
+    #[serde(rename = "lifetime")]
+    Lifetime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetOptimizerEvidenceResponseN200DataSourceCoveragePriorActions {
+    #[serde(rename = "latest_receipts")]
+    LatestReceipts,
+}
+
+/// `400` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN503 = Problem;
+
 /// JSON request body of `POST /api/v4/optimizer/run-now`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ApiV1OptimizerV4RunNow5PostRequest {
@@ -40425,9 +41326,24 @@ pub struct ApiV1OptimizerV4RunNow5PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RunNow5PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "summary")]
+    pub summary: ApiV1OptimizerV4RunNow5PostResponseN200DataSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OptimizerV4RunNow5PostResponseN200DataSummary {
+    #[serde(rename = "dry_run")]
+    pub dry_run: bool,
+    #[serde(rename = "evidence_summary")]
+    pub evidence_summary: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "proposals")]
+    pub proposals: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "pending_review")]
+    pub pending_review: Vec<serde_json::Map<String, serde_json::Value>>,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -40439,17 +41355,35 @@ pub type ApiV1OptimizerV4RunNow5PostResponseN400 = Problem;
 /// `401` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN401 = Problem;
 
+/// `402` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN402 = Problem;
+
 /// `403` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN409 = Problem;
+
+/// `422` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN422 = Problem;
+
 /// `429` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN501 = Problem;
+
+/// `502` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/scheduler/tasks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42607,6 +43541,111 @@ pub type ResourceObservationsGetResponseN404 = Problem;
 
 /// `503` JSON response of `GET /api/v4/resources/observations`.
 pub type ResourceObservationsGetResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/network-route`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceNetworkRouteGetParams {
+    #[serde(rename = "network")]
+    pub network: String,
+    #[serde(rename = "workspace", default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/resources/network-route`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceNetworkRouteGetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourceNetworkRouteGetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceNetworkRouteGetResponseN200Data {
+    #[serde(rename = "evidence")]
+    pub evidence: ResourceNetworkRouteGetResponseN200DataEvidence,
+    #[serde(rename = "network")]
+    pub network: ResourceNetworkRouteGetResponseN200DataNetwork,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceNetworkRouteGetResponseN200DataEvidence {
+    #[serde(rename = "authorized_resource_placement")]
+    AuthorizedResourcePlacement,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceNetworkRouteGetResponseN200DataNetwork {
+    #[serde(rename = "consumer")]
+    pub consumer: String,
+    #[serde(rename = "target")]
+    pub target: String,
+    #[serde(rename = "provider", default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(rename = "mode", default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<ResourceNetworkRouteGetResponseN200DataNetworkMode>,
+    #[serde(rename = "protocol", default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(rename = "state", default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ResourceNetworkRouteGetResponseN200DataNetworkState>,
+    #[serde(rename = "reason", default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(
+        rename = "review_request",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_request: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(
+        rename = "offer_choices",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub offer_choices: Option<Vec<serde_json::Map<String, serde_json::Value>>>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceNetworkRouteGetResponseN200DataNetworkMode {
+    #[serde(rename = "service_relay")]
+    ServiceRelay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceNetworkRouteGetResponseN200DataNetworkState {
+    #[serde(rename = "approval_required")]
+    ApprovalRequired,
+}
+
+/// `400` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN409 = Problem;
+
+/// `501` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN501 = Problem;
+
+/// `503` JSON response of `GET /api/v4/resources/network-route`.
+pub type ResourceNetworkRouteGetResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/resources/colab`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58738,6 +59777,46 @@ pub type RemoveTradingHoldingResponseN502 = Problem;
 /// `503` JSON response of `DELETE /api/v4/trading/holdings/{holding_id}`.
 pub type RemoveTradingHoldingResponseN503 = Problem;
 
+/// JSON request body of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsRequest = TradingHoldingClearRequest;
+
+/// `200` JSON response of `DELETE /api/v4/trading/holdings/all`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClearTradingHoldingsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingHoldingClearResult,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN400 = Problem;
+
+/// `401` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN401 = Problem;
+
+/// `403` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN403 = Problem;
+
+/// `404` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN404 = Problem;
+
+/// `409` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN409 = Problem;
+
+/// `429` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN429 = Problem;
+
+/// `500` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN500 = Problem;
+
+/// `502` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN502 = Problem;
+
+/// `503` JSON response of `DELETE /api/v4/trading/holdings/all`.
+pub type ClearTradingHoldingsResponseN503 = Problem;
+
 /// `200` JSON response of `GET /api/v4/trading/transactions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58772,6 +59851,129 @@ pub type GetTradingTransactionsResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/transactions`.
 pub type GetTradingTransactionsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchTradingAssetsParams {
+    #[serde(rename = "q", default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchTradingAssetsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingAssetSearch,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/search`.
+pub type SearchTradingAssetsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchTradingSimulationAssetsParams {
+    #[serde(rename = "q", default, skip_serializing_if = "Option::is_none")]
+    pub q: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/search`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchTradingSimulationAssetsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingAssetSearch,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/search`.
+pub type SearchTradingSimulationAssetsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/market/history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingProviderMarketHistoryParams {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "market")]
+    pub market: TradingAssetMarket,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/market/history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingProviderMarketHistoryResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingProviderMarketHistory,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/nav_history`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58821,6 +60023,369 @@ pub type GetTradingNavHistoryResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/nav_history`.
 pub type GetTradingNavHistoryResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayRequest = TradingReplayScenario;
+
+/// `202` JSON response of `POST /api/v4/trading/replays`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitTradingReplayResponseN202 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayJob,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN403 = Problem;
+
+/// `409` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN409 = Problem;
+
+/// `413` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN413 = Problem;
+
+/// `422` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN422 = Problem;
+
+/// `429` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN500 = Problem;
+
+/// `502` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/replay-jobs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingReplayJobsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ListTradingReplayJobsResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingReplayJobsResponseN200Data {
+    #[serde(rename = "jobs")]
+    pub jobs: Vec<TradingActiveReplayJob>,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replay-jobs/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayJobParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayJobResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayJob,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN503 = Problem;
+
+/// Path and query parameters of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTradingReplayJobParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTradingReplayJobResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayJob,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN500 = Problem;
+
+/// `502` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/sim/strategies`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimStrategiesResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingStrategyArchive,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/strategies`.
+pub type GetTradingSimStrategiesResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/coverage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimCoverageParams {
+    #[serde(rename = "symbols")]
+    pub symbols: String,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/coverage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimCoverageResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingCoverageReport,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimSessionsParams {
+    #[serde(rename = "limit", default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimSessionsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingSimSessions,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/session/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimSessionParams {
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimSessionResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingSimStats,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/journal/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimJournalParams {
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    #[serde(rename = "limit", default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimJournalResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingSimJournal,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58882,6 +60447,176 @@ pub type GetTradingReplayResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/replays/{run_id}`.
 pub type GetTradingReplayResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayBenchmarkParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "index", default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayBenchmarkResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayBenchmark,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN409 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/performance`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetTradingReplayPerformanceResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceResponseN200Data {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: GetTradingReplayPerformanceResponseN200DataStatus,
+    #[serde(rename = "first_equity")]
+    pub first_equity: Option<serde_json::Number>,
+    #[serde(rename = "final_equity")]
+    pub final_equity: Option<serde_json::Number>,
+    #[serde(rename = "total_return_pct")]
+    pub total_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "drawdown")]
+    pub drawdown: Option<GetTradingReplayPerformanceResponseN200DataDrawdown>,
+    #[serde(rename = "total_fees")]
+    pub total_fees: serde_json::Number,
+    #[serde(rename = "closed_trades")]
+    pub closed_trades: i64,
+    #[serde(rename = "winning_trades")]
+    pub winning_trades: i64,
+    #[serde(rename = "risk")]
+    pub risk: Option<GetTradingReplayPerformanceResponseN200DataRisk>,
+    #[serde(rename = "equity_curve")]
+    pub equity_curve: Vec<GetTradingReplayPerformanceResponseN200DataEquityCurveItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetTradingReplayPerformanceResponseN200DataStatus {
+    #[serde(rename = "complete")]
+    Complete,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceResponseN200DataDrawdown {
+    #[serde(rename = "percent")]
+    pub percent: serde_json::Number,
+    #[serde(rename = "peak_date")]
+    pub peak_date: String,
+    #[serde(rename = "trough_date")]
+    pub trough_date: String,
+    #[serde(rename = "periods_to_trough")]
+    pub periods_to_trough: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceResponseN200DataRisk {
+    #[serde(rename = "annualized_return_pct")]
+    pub annualized_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "annualized_volatility_pct")]
+    pub annualized_volatility_pct: serde_json::Number,
+    #[serde(rename = "sharpe_ratio")]
+    pub sharpe_ratio: serde_json::Number,
+    #[serde(rename = "sortino_ratio")]
+    pub sortino_ratio: serde_json::Number,
+    #[serde(rename = "calmar_ratio")]
+    pub calmar_ratio: Option<serde_json::Number>,
+    #[serde(rename = "profit_factor")]
+    pub profit_factor: Option<serde_json::Number>,
+    #[serde(rename = "win_rate_pct")]
+    pub win_rate_pct: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayPerformanceResponseN200DataEquityCurveItem {
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "equity")]
+    pub equity: serde_json::Number,
+    #[serde(rename = "cash")]
+    pub cash: serde_json::Number,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN409 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replays/{run_id}/performance`.
+pub type GetTradingReplayPerformanceResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/days/{date}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

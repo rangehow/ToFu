@@ -9,6 +9,7 @@ use tofu_storage_client::{ClientConfig, KnownCredentialRedactor, StorageV2Client
 enum PaidEndpoint {
     ResearchProtocolDraft,
     DirectChat,
+    Optimizer,
     AgentTools { anthropic: bool },
     AgentText,
 }
@@ -63,12 +64,25 @@ fn tofudb_paid_native_async_text_agent() {
     verify(false, PaidEndpoint::AgentText);
 }
 
+#[test]
+fn sqlite_paid_optimizer_seals_proposals_and_charges_once() {
+    verify(true, PaidEndpoint::Optimizer);
+}
+
+#[test]
+fn tofudb_paid_optimizer_seals_proposals_and_charges_once() {
+    verify(false, PaidEndpoint::Optimizer);
+}
+
 fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     let direct_chat = endpoint != PaidEndpoint::ResearchProtocolDraft;
+    let optimizer = endpoint == PaidEndpoint::Optimizer;
     let anthropic = matches!(endpoint, PaidEndpoint::AgentText | PaidEndpoint::AgentTools { anthropic: true });
     let directory = scratch(match (sqlite, endpoint) {
         (true, PaidEndpoint::ResearchProtocolDraft) => "sqlite-paid-protocol-draft",
         (false, PaidEndpoint::ResearchProtocolDraft) => "tofudb-paid-protocol-draft",
+        (true, PaidEndpoint::Optimizer) => "sqlite-paid-optimizer",
+        (false, PaidEndpoint::Optimizer) => "tofudb-paid-optimizer",
         (true, PaidEndpoint::DirectChat) => "sqlite-paid-direct-chat",
         (false, PaidEndpoint::DirectChat) => "tofudb-paid-direct-chat",
         (true, PaidEndpoint::AgentTools { anthropic: false }) => "sqlite-paid-headless-tools",
@@ -129,7 +143,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         "tenant.user.create",
         json!({
             "user_id":wallet,"email":"protocol-wallet@example.test","password_hash":"fixture",
-            "display_name":"Protocol Test","role":"user","created_at":100,
+            "display_name":"Protocol Test","role":if optimizer { "admin" } else { "user" },"created_at":100,
         }),
         "protocol-account",
     );
@@ -142,6 +156,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
             "scopes": match endpoint {
                 PaidEndpoint::AgentText | PaidEndpoint::AgentTools { .. } => json!(["agents:run", "tasks"]),
                 PaidEndpoint::DirectChat => json!(["chat"]),
+                PaidEndpoint::Optimizer => json!(["admin"]),
                 PaidEndpoint::ResearchProtocolDraft => json!(["research"]),
             },
             "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
@@ -156,17 +171,17 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     let routing = json!({
         "contract_version":"tofu.model-routing/v2","revision":1,
         "creators":[{"creator_id":"local","name":"Local"}],
-        "models":[{"creator_id":"local","model_id":"protocol","display_name":"Protocol","capabilities":["text"],"context_window":16384}],
+        "models":[{"creator_id":"local","model_id":"protocol","display_name":"Protocol","capabilities":if optimizer { json!(["text","cheap"]) } else { json!(["text"]) },"context_window":16384}],
         "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
         "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
         "connections":[{"connection_id":"local","provider_access_id":"local","base_url":base_url,
             "protocol":if anthropic { "anthropic" } else if direct_chat { "openai" } else { "local_serve" },"priority":1,"enabled":true}],
         "credentials":[{"credential_id":"local","provider_access_id":"local","kind":"local_identity","enabled":true,"secret_reference":"","authorization":{"connection_ids":["local"],"models":[{"creator_id":"local","model_id":"protocol"}]},"quota_policy":{}}],
-        "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"protocol"},"capabilities":["text"],"context_window":16384,"enabled":true,"stale":false,"priority":1,
+        "offerings":[{"offering_id":"local","provider_access_id":"local","identity_state":"confirmed","model":{"creator_id":"local","model_id":"protocol"},"capabilities":if optimizer { json!(["text","cheap"]) } else { json!(["text"]) },"context_window":16384,"enabled":true,"stale":false,"priority":1,
             "actual_pricing":{"currency":"USD","unit":"per_million_tokens","input":1,
                 "output":if anthropic {1} else {0},"cache_read":if anthropic {0.25} else {0.0},
                 "cache_write":if anthropic {0.5} else {0.0}}}],
-        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"protocol-wire","priority":1,"max_output_tokens":2048,"identity_confidence":"high","probe_status":"passed"}],
+        "deployments":[{"deployment_id":"local","offering_id":"local","connection_id":"local","wire_model_id":"protocol-wire","priority":1,"max_output_tokens":if endpoint == PaidEndpoint::ResearchProtocolDraft { 8192 } else { 2048 },"identity_confidence":"high","probe_status":"passed"}],
         "revocation_history":[]
     });
     seed(
@@ -182,6 +197,10 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     if endpoint == PaidEndpoint::AgentText {
         verify_paid_headless_text(directory, connection, provider, owner, wallet, token, &seed, &client,
             authority.pause.as_ref());
+        return;
+    }
+    if optimizer {
+        verify_paid_optimizer(directory, connection, provider, owner, wallet, token, &seed, &client);
         return;
     }
     if direct_chat {
@@ -445,6 +464,7 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
     assert_eq!(workspace()["data"]["workspace"]["revision"], 0);
     let wire = requests.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(wire["model"], "protocol-wire");
+    assert_eq!(wire["max_tokens"], tofu_contracts::research_protocol_draft::MAX_OUTPUT_TOKENS);
     assert_eq!(wire["stream_options"]["include_usage"], true);
     let grounding: Value =
         serde_json::from_str(wire["messages"][1]["content"].as_str().unwrap()).unwrap();
@@ -534,6 +554,216 @@ fn verify(sqlite: bool, endpoint: PaidEndpoint) {
         .map(|(_, payload)| payload["ref_id"].as_str().unwrap())
         .collect();
     assert_eq!(settlements.len(), 1);
+}
+
+fn verify_paid_optimizer(
+    directory: PathBuf,
+    connection: Value,
+    provider: TcpListener,
+    owner: u64,
+    wallet: &str,
+    token: &str,
+    seed: &impl Fn(&str, Value, &str) -> Value,
+    client: &StorageV2Client,
+) {
+    let start = || {
+        start_server_at_connection(directory.clone(), connection.clone(), |root, command| {
+            let config = root.join("data/config");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("server_config.json"), "{}").unwrap();
+            std::fs::write(config.join("pricing.json"), r#"{"default_margin":0.2}"#).unwrap();
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env("TOFUDB_OWNER_ID", owner.to_string())
+                .env("TOFU_OPTIMIZER_ENABLED", "true")
+                .env("TOFU_RELAY_BILLING", "true");
+        })
+    };
+    let send = |address: SocketAddr, key: &str, window_hours, dry_run| {
+        let body = json!({"window_hours":window_hours, "dry_run":dry_run}).to_string();
+        let mut socket = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        write!(socket, "POST /api/v4/optimizer/run-now HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nIdempotency-Key: {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let initial = 50_000;
+    seed(
+        "billing.wallet.apply",
+        json!({
+            "user_id":wallet,"kind":"topup","amount_micro":initial,"ref_type":"deposit",
+            "ref_id":"paid-optimizer-funds","ledger_id":"paid-optimizer-funds",
+        }),
+        "paid-optimizer-funds",
+    );
+    let balance = || {
+        client
+            .query(
+                "billing.wallet.get",
+                json!({"user_id":wallet}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()["balance_micro"]
+            .as_i64()
+            .unwrap()
+    };
+    let list = |address| {
+        json_response(
+            &request_with_token(address, "GET", "/api/v4/optimizer/proposals", Some(token)),
+            200,
+        )["data"]["proposals"]
+            .clone()
+    };
+
+    let mut server = start();
+    provider.set_nonblocking(true).unwrap();
+    let (arrived, requests) = mpsc::channel();
+    let (complete, release) = mpsc::channel();
+    let (done, stop_provider) = mpsc::channel();
+    let upstream = thread::spawn(move || loop {
+        let (socket, _) = match provider.accept() {
+            Ok(next) => next,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if !matches!(stop_provider.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            Err(error) => panic!("Optimizer fixture accept failed: {error}"),
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        let mut socket = BufReader::new(socket);
+        let mut line = String::new();
+        socket.read_line(&mut line).unwrap();
+        assert!(line.starts_with("POST /v1/chat/completions "), "{line}");
+        let mut length = None;
+        loop {
+            line.clear();
+            assert!(socket.read_line(&mut line).unwrap() > 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+        }
+        let mut bytes = vec![0; length.unwrap()];
+        socket.read_exact(&mut bytes).unwrap();
+        let request = serde_json::from_slice::<Value>(&bytes).unwrap();
+        assert_eq!(request["model"], "protocol-wire");
+        assert_eq!(request["max_tokens"], 2048);
+        assert!(request["tools"].is_null());
+        arrived.send(()).unwrap();
+        let include_usage = release.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+        let proposal = json!({"proposals":[{
+            "title":"Inspect scheduler report", "rationale":"Review the saved scheduler counters.",
+            "action_type":"other", "action_args":{"report":"scheduler"}, "severity":"low",
+            "confidence":0.9, "evidence_ids":["scheduler"], "ttl_days":7,
+        }]});
+        let chunk = json!({"choices":[{"index":0,"delta":{"content":proposal.to_string()},
+                "finish_reason":"stop"}]});
+        let usage = if include_usage {
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":800,\"completion_tokens\":49,\"total_tokens\":849}}\n\n"
+        } else {
+            ""
+        };
+        let data = format!("data: {chunk}\n\n{usage}data: [DONE]\n\n");
+        write!(socket.get_mut(), "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).unwrap();
+    });
+    let address = server.address;
+    let first = thread::scope(|threads| {
+        let in_flight = threads.spawn(|| send(address, "optimize", 12, false));
+        if requests.recv_timeout(Duration::from_secs(5)).is_err() {
+            panic!(
+                "No optimizer provider call: {}\nServer diagnostics: {}",
+                in_flight.join().unwrap(),
+                server.stderr.lock().unwrap()
+            );
+        }
+        let pending = json_response(&send(address, "optimize", 12, false), 503);
+        assert_eq!(pending["code"], "optimizer_run_pending");
+        let changed = json_response(&send(address, "optimize", 24, false), 409);
+        assert_eq!(changed["code"], "optimizer_run_input_changed");
+        complete.send(true).unwrap();
+        in_flight.join().unwrap()
+    });
+    let first = json_response(&first, 200)["data"].clone();
+    assert_eq!(first["summary"]["evidence_summary"]["window_hours"], 12);
+    let proposal = &first["summary"]["pending_review"][0];
+    assert_eq!(proposal["title"], "Inspect scheduler report");
+    assert_eq!(balance(), initial - 960);
+    let reviews = list(server.address);
+    assert_eq!(reviews.as_array().unwrap().len(), 1);
+    assert_eq!(reviews[0]["id"], proposal["id"]);
+
+    // Reopen the API process and prove that it replays the storage receipt.
+    drop(server);
+    server = start();
+    assert_eq!(
+        json_response(&send(server.address, "optimize", 12, false), 200)["data"],
+        first
+    );
+    assert_eq!(balance(), initial - 960);
+    assert!(requests.try_recv().is_err(), "replay entered the provider");
+
+    complete.send(true).unwrap();
+    let preview = json_response(&send(server.address, "preview", 24, true), 200);
+    requests.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+    assert_eq!(preview["data"]["summary"]["dry_run"], true);
+    assert_eq!(
+        preview["data"]["summary"]["pending_review"][0]["status_reason"],
+        "dry_run"
+    );
+    assert_eq!(list(server.address), reviews);
+    assert_eq!(balance(), initial - 1920);
+
+    complete.send(false).unwrap();
+    let unresolved = json_response(&send(server.address, "missing-usage", 12, false), 503);
+    requests.recv_timeout(HTTP_RESPONSE_TIMEOUT).unwrap();
+    assert_eq!(unresolved["code"], "optimizer_run_pending");
+    assert_eq!(list(server.address), reviews);
+    let reserved_balance = balance();
+    assert!(reserved_balance < initial - 1920);
+    let retry = json_response(&send(server.address, "missing-usage", 12, false), 503);
+    assert_eq!(retry["code"], "optimizer_run_pending");
+    assert_eq!(balance(), reserved_balance);
+    assert!(
+        requests.try_recv().is_err(),
+        "uncertain usage entered the provider again"
+    );
+    let reject_url = format!(
+        "/api/v4/optimizer/proposals/{}/reject",
+        proposal["id"].as_str().unwrap()
+    );
+    for reason in ["reviewed offline", "duplicate retry"] {
+        let body = json!({"reason":reason}).to_string();
+        let result = json_response(
+            &request_with_body(server.address, "POST", &reject_url, Some(token), &body),
+            200,
+        );
+        assert_eq!(result["data"]["status"], "rejected");
+    }
+    let reviewed = list(server.address);
+    assert_eq!(reviewed[0]["status"], "rejected");
+    assert_eq!(reviewed[0]["status_reason"], "reviewed offline");
+    assert_eq!(
+        json_response(&send(server.address, "optimize", 12, false), 200)["data"],
+        first
+    );
+    assert_eq!(list(server.address), reviewed);
+    done.send(()).unwrap();
+    upstream.join().unwrap();
 }
 
 fn verify_paid_direct_chat(
@@ -803,7 +1033,9 @@ fn verify_paid_headless_tools(
     };
     let wait_event = |address, task: &str, kind: &str| {
         let route = format!("/api/v4/tasks/{task}/events");
-        let deadline = Instant::now() + HTTP_RESPONSE_TIMEOUT;
+        // Each HTTP request already has a response deadline. The event also
+        // waits for the resident round and durable payment settlement.
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
         loop {
             let data = json_response(&request_with_token(address, "GET", &route, Some(token)), 200);
             if let Some(event) = data["data"]["events"].as_array().unwrap().iter()

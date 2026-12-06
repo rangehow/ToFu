@@ -34828,15 +34828,129 @@ paths:
         documented: true
         owner: routes/api_v1/optimizer.py
         handler: revert_proposal
+  /api/v4/optimizer/evidence:
+    get:
+      operationId: getOptimizerEvidence
+      tags: [optimizer]
+      summary: Read the retained evidence available to the Daily Optimizer
+      description: Read the owner's current scheduler signals, latest dated daily cost snapshot and recent action receipts. Source coverage identifies which evidence can be used in the requested window.
+      parameters:
+      - name: window_hours
+        in: query
+        schema: { type: integer, minimum: 1, maximum: 336, default: 24 }
+      responses:
+        '200':
+          description: Retained evidence and explicit source coverage.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                additionalProperties: false
+                properties:
+                  data:
+                    type: object
+                    required: [window_hours, generated_at, source_coverage, unavailable_signals, failing_scheduled_tasks, idle_proactive_tasks, top_cost_conversations, prior_actions]
+                    properties:
+                      window_hours: { type: integer, minimum: 1, maximum: 336 }
+                      generated_at: { type: string }
+                      source_coverage:
+                        type: object
+                        required: [scheduler, latest_cost_date, prior_actions]
+                        properties:
+                          scheduler: { type: string, enum: [lifetime] }
+                          latest_cost_date: { type: [string, 'null'], format: date }
+                          prior_actions: { type: string, enum: [latest_receipts] }
+                      unavailable_signals:
+                        type: array
+                        items: { type: string }
+                      failing_scheduled_tasks:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                      idle_proactive_tasks:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                      top_cost_conversations:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                      prior_actions:
+                        type: array
+                        items: { type: object, additionalProperties: true }
+                    additionalProperties: false
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Optimizer evidence request problem.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [admin]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/optimizer/evidence
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the retained evidence available to the Daily Optimizer
+        tags: [optimizer]
+        scope: admin
+        requiredScopes: [admin]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_evidence
   /api/v4/optimizer/run-now:
     post:
       operationId: api_v1_optimizer_v4_run_now_5_post
       tags:
       - optimizer
-      summary: Run the optimizer pipeline now
-      description: 'Synchronously runs analyser → proposer → applier. Body fields: ``dry_run`` (bool,
-        default false), ``window_hours`` (int 1..336, default 24).'
-      parameters: []
+      summary: Run the Daily Optimizer for review
+      description: Runs the metered Rust proposer against the administrator’s saved evidence. A
+        dry run returns proposed actions without creating review rows. Reuse an Idempotency-Key
+        with the same inputs after an unconfirmed response.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           description: OK
@@ -34851,16 +34965,36 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - run_id
+                    - summary
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      run_id:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                      summary:
+                        type: object
+                        required:
+                        - dry_run
+                        - evidence_summary
+                        - proposals
+                        - pending_review
+                        properties:
+                          dry_run:
+                            type: boolean
+                          evidence_summary:
+                            type: object
+                          proposals:
+                            type: array
+                            items:
+                              type: object
+                          pending_review:
+                            type: array
+                            items:
+                              type: object
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34873,6 +35007,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '402':
+          description: Wallet authorization or funds required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '403':
           description: Forbidden
           content:
@@ -34881,6 +35021,18 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: This request identity already binds different inputs
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Evidence exceeds the verified model context
           content:
             application/problem+json:
               schema:
@@ -34900,6 +35052,24 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '501':
+          description: Native execution was not bound to this host
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Evidence or model result could not be validated
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Model or execution unavailable, or the run outcome is still unconfirmed
           content:
             application/problem+json:
               schema:
@@ -34927,7 +35097,7 @@ paths:
         rule: /api/v4/optimizer/run-now
         transport: http
         responseContract: tofu.api/v4
-        summary: Run the optimizer pipeline now
+        summary: Run the Daily Optimizer for review
         tags:
         - optimizer
         scope: admin
@@ -34935,8 +35105,8 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: run_now
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_run_now
   /api/v4/scheduler/tasks:
     get:
       operationId: api_v1_scheduler_v4_list_tasks_0_get
@@ -39538,6 +39708,109 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: get_observations
+  /api/v4/resources/network-route:
+    get:
+      operationId: resource_network_route_get
+      tags: [capabilities]
+      summary: Check access to a shared network address from Home or a workspace
+      description: Uses current grants and recorded route evidence. It starts no probes or transfers. Access review selectors require the admin scope.
+      parameters:
+      - name: network
+        in: query
+        required: true
+        description: Exact public HTTP(S) URL or tofu service address
+        schema:
+          type: string
+          minLength: 1
+      - name: workspace
+        in: query
+        description: Optional workspace name, ID, or exact binding URI
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Route placement or required access review
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, network]
+                    properties:
+                      evidence:
+                        type: string
+                        enum: [authorized_resource_placement]
+                      network:
+                        type: object
+                        required: [consumer, target]
+                        properties:
+                          consumer: {type: string}
+                          target: {type: string}
+                          provider: {type: string}
+                          mode: {type: string, enum: [service_relay]}
+                          protocol: {type: string}
+                          state: {type: string, enum: [approval_required]}
+                          reason: {type: string}
+                          review_request: {type: object}
+                          offer_choices:
+                            type: array
+                            items: {type: object}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid network address or workspace selector
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The caller lacks capabilities access
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: Policy or authorization denies the shared route
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The requested workspace or service does not exist
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: No authorized route is currently available to the consumer
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '501':
+          description: Shared network placement requires a Linux Home
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: Resource inventory unavailable
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/network-route
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Check access to a shared network address from Home or a workspace
+        tags: [capabilities]
+        scope: capabilities
+        public: false
+        requiredScopes: [capabilities]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get_network_route
   /api/v4/resources/colab:
     get:
       operationId: resources_colab_list
@@ -39788,6 +40061,15 @@ paths:
                     type: boolean
                     description: Review current and future providers that delegate public web access to this Home.
               - type: object
+                required: [operation, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_public_page_from_site}
+                  endpoint: {type: string, format: uri}
+                  follow_delegated_providers:
+                    type: boolean
+                    description: Inherit delegation from the existing Home-only site share when the placement review reports it.
+              - type: object
                 required: [operation, endpoint, scope, paired_nodes]
                 additionalProperties: false
                 properties:
@@ -39817,6 +40099,10 @@ paths:
                     type: string
                     format: uri
                     description: Exact advertised endpoint if several destinations use the same ID.
+                  offer_digest:
+                    type: string
+                    pattern: '^[a-f0-9]{64}$'
+                    description: Exact endpoint selection from a verified command placement. Copy the value from its review request when present.
                   paired_nodes:
                     type: boolean
                     default: false
@@ -77269,6 +77555,106 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs
         handler: handle
+  /api/v4/trading/holdings/all:
+    delete:
+      operationId: clearTradingHoldings
+      tags: [trading]
+      summary: Clear the selected portfolio holdings
+      description: Removes the explicitly confirmed holding versions and records each accepted sale at its book price. Use the same Idempotency-Key to continue a saved clear. The first request includes the selection. A later request may omit the body.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, minLength: 1 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingHoldingClearRequest'
+      responses:
+        '200':
+          description: The number of committed removals and the selections that could not be removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingHoldingClearResult'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: This key has no retained clear and the request supplied no selection.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/holdings/all
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Clear the selected portfolio holdings
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs
+        handler: handle
   /api/v4/trading/transactions:
     get:
       operationId: getTradingTransactions
@@ -77346,6 +77732,262 @@ paths:
         public: false
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_transactions.rs
+        handler: handle
+  /api/v4/trading/search:
+    get:
+      operationId: searchTradingAssets
+      tags: [trading]
+      summary: Search listed securities and open-end funds
+      description: Search public market catalogues by name or code using the authenticated trading user's network settings.
+      parameters:
+      - name: q
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Market catalogue matches. The reported unavailable sources may have additional matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingAssetSearch'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or repeated query keyword
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: All market catalogues are unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/search
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Search listed securities and open-end funds
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
+        handler: handle
+  /api/v4/trading/sim/search:
+    get:
+      operationId: searchTradingSimulationAssets
+      tags: [trading]
+      summary: Search listed securities and open-end funds
+      description: Search public market catalogues by name or code using the authenticated trading user's network settings.
+      parameters:
+      - name: q
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Market catalogue matches. The reported unavailable sources may have additional matches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingAssetSearch'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid or repeated query keyword
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: All market catalogues are unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/search
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Search listed securities and open-end funds
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_asset_search.rs
+        handler: handle
+  /api/v4/trading/market/history:
+    get:
+      operationId: getTradingProviderMarketHistory
+      tags: [trading]
+      summary: Read historical daily prices from the market provider
+      description: Read inclusive dates for one listed security or open-end fund. The price basis distinguishes unadjusted exchange prices from published fund NAV.
+      parameters:
+      - name: code
+        in: query
+        required: true
+        schema: { type: string, pattern: '^[0-9]{6}$' }
+      - name: market
+        in: query
+        required: true
+        schema: { $ref: '#/components/schemas/TradingAssetMarket' }
+      - name: start_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      - name: end_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Daily provider observations in chronological order.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingProviderMarketHistory'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid market, symbol or date range
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/market/history
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read historical daily prices from the market provider
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_provider_history.rs
         handler: handle
   /api/v4/trading/nav_history:
     get:
@@ -77438,6 +78080,794 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_nav_history.rs
         handler: handle
+  /api/v4/trading/replays:
+    post:
+      operationId: submitTradingReplay
+      tags: [trading]
+      summary: Submit a scripted historical replay
+      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. A provider source verifies the exchange instrument, then snapshots listed securities and their fee classes before admission. Requires the trading capability.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingReplayScenario'
+      responses:
+        '202':
+          description: Owner-scoped replay job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Replay ID already has different inputs
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          description: Scenario exceeds the storage transport limit
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: A selected security is unsupported or has no bars in the requested period.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid provider bars or storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Market provider or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Submit a scripted historical replay
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/replay-jobs:
+    get:
+      operationId: listTradingReplayJobs
+      tags: [trading]
+      summary: List active historical replay jobs
+      description: Returns the owner’s queued or running jobs, newest first. Suspended replay jobs remain in the queued state.
+      responses:
+        '200':
+          description: Owned active historical replay jobs.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [jobs]
+                    properties:
+                      jobs:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/TradingActiveReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List active historical replay jobs
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/replay-jobs/{run_id}:
+    get:
+      operationId: getTradingReplayJob
+      tags: [trading]
+      summary: Read the status of an owned replay job
+      description: Returns the durable job state and whether the owner requested cancellation.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Owner-scoped replay job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Replay job not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs/<run_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the status of an owned replay job
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/replay-jobs/{run_id}/cancel:
+    post:
+      operationId: cancelTradingReplayJob
+      tags: [trading]
+      summary: Request cancellation of an owned replay job
+      description: Records cancellation for the claimed replay worker and returns the current durable job state.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Owner-scoped replay job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Replay job not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs/<run_id>/cancel
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Request cancellation of an owned replay job
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/sim/strategies:
+    get:
+      operationId: getTradingSimStrategies
+      tags: [trading]
+      summary: Read retained trading strategies and performance
+      description: Returns owner-scoped strategy definitions and historical performance observations. Requires the trading capability.
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingStrategyArchive'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/strategies
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read retained trading strategies and performance
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs
+        handler: handle
+  /api/v4/trading/sim/coverage:
+    get:
+      operationId: getTradingSimCoverage
+      tags: [trading]
+      summary: Read retained simulation data coverage
+      description: Counts retained prices, indices, macro observations and dated intelligence over an inclusive calendar range. Requires the trading capability.
+      parameters:
+      - name: symbols
+        in: query
+        required: true
+        description: Comma-separated symbols to measure.
+        schema: { type: string, minLength: 1 }
+      - name: start_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      - name: end_date
+        in: query
+        required: true
+        schema: { type: string, format: date }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingCoverageReport'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/coverage
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read retained simulation data coverage
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs
+        handler: handle
+  /api/v4/trading/sim/sessions:
+    get:
+      operationId: listTradingSimSessions
+      tags: [trading]
+      summary: List retained trading simulations
+      description: Returns saved simulation sessions in descending creation order. Requires the trading capability and the authenticated task owner.
+      parameters:
+      - name: limit
+        in: query
+        description: Requested entry count within one trading storage page.
+        schema: { type: integer, minimum: 0, maximum: 1000, default: 20 }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingSimSessions'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/sessions
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List retained trading simulations
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs
+        handler: handle
+  /api/v4/trading/sim/session/{session_id}:
+    get:
+      operationId: getTradingSimSession
+      tags: [trading]
+      summary: Read a retained trading simulation
+      description: Returns the saved result for a simulation belonging to the authenticated task owner. Requires the trading capability.
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingSimStats'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/session/<session_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read a retained trading simulation
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs
+        handler: handle
+  /api/v4/trading/sim/journal/{session_id}:
+    get:
+      operationId: listTradingSimJournal
+      tags: [trading]
+      summary: Read the retained trading simulation journal
+      description: Returns owned journal entries in descending date and ID order. A type filter selects that entry type in ascending date and ID order. Requires the trading capability.
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1 }
+      - name: limit
+        in: query
+        description: Requested entry count within one trading storage page.
+        schema: { type: integer, minimum: 0, maximum: 1000, default: 100 }
+      - name: type
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingSimJournal'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/journal/<session_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the retained trading simulation journal
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}:
     get:
       operationId: getTradingReplay
@@ -77524,6 +78954,241 @@ paths:
         transport: http
         responseContract: tofu.api/v4
         summary: Read historical trading replay status
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
+        handler: handle
+  /api/v4/trading/replays/{run_id}/benchmark:
+    get:
+      operationId: getTradingReplayBenchmark
+      tags: [trading]
+      summary: Compare terminal historical replay with a retained index
+      description: Compare one retained index with terminal replay equity only on dates observed by both. An absent index observation is never forward-filled.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      - name: index
+        in: query
+        required: false
+        description: Archived index identifier. Defaults to the CSI 300.
+        schema: { type: string, default: '1.000300' }
+      responses:
+        '200':
+          description: Terminal replay benchmark.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayBenchmark'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Replay is still running.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays/<run_id>/benchmark
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Compare terminal historical replay with a retained index
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
+        handler: handle
+  /api/v4/trading/replays/{run_id}/performance:
+    get:
+      operationId: getTradingReplayPerformance
+      tags: [trading]
+      summary: Read terminal historical replay performance
+      description: Read the accepted, date-ordered equity curve and cumulative settlement totals after the owned replay completes or is cancelled.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Terminal replay performance.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [run_id, status, first_equity, final_equity, total_return_pct, drawdown, total_fees, closed_trades, winning_trades, equity_curve, risk]
+                    properties:
+                      run_id: { type: string, format: uuid }
+                      status: { type: string, enum: [complete, cancelled] }
+                      first_equity: { type: [number, 'null'] }
+                      final_equity: { type: [number, 'null'] }
+                      total_return_pct: { type: [number, 'null'] }
+                      drawdown:
+                        type: [object, 'null']
+                        additionalProperties: false
+                        required: [percent, peak_date, trough_date, periods_to_trough]
+                        properties:
+                          percent: { type: number }
+                          peak_date: { type: string, format: date }
+                          trough_date: { type: string, format: date }
+                          periods_to_trough: { type: integer, minimum: 0 }
+                      total_fees: { type: number }
+                      closed_trades: { type: integer, minimum: 0 }
+                      winning_trades: { type: integer, minimum: 0 }
+                      risk:
+                        type: [object, 'null']
+                        additionalProperties: false
+                        required: [annualized_return_pct, annualized_volatility_pct, sharpe_ratio, sortino_ratio, calmar_ratio, profit_factor, win_rate_pct]
+                        properties:
+                          annualized_return_pct: { type: [number, 'null'] }
+                          annualized_volatility_pct: { type: number }
+                          sharpe_ratio: { type: number }
+                          sortino_ratio: { type: number }
+                          calmar_ratio: { type: [number, 'null'] }
+                          profit_factor: { type: [number, 'null'] }
+                          win_rate_pct: { type: number }
+                      equity_curve:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [date, equity, cash]
+                          properties:
+                            date: { type: string, format: date }
+                            equity: { type: number }
+                            cash: { type: number }
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Replay is still running.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays/<run_id>/performance
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read terminal historical replay performance
         tags: [trading]
         scope: tasks
         requiredScopes: [tasks]
@@ -96339,6 +98004,39 @@ components:
         buy_price: { type: number, minimum: 0 }
         buy_date: { type: string }
         note: { type: string }
+    TradingHoldingClearRequest:
+      type: object
+      additionalProperties: false
+      required: [holdings]
+      properties:
+        holdings:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHoldingClearSelection'
+    TradingHoldingClearSelection:
+      type: object
+      additionalProperties: false
+      required: [holding_id, expected_version]
+      properties:
+        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+        expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingHoldingClearResult:
+      type: object
+      additionalProperties: false
+      required: [deleted, conflicts]
+      properties:
+        deleted: { type: integer, format: int64, minimum: 0 }
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHoldingClearConflict'
+    TradingHoldingClearConflict:
+      type: object
+      additionalProperties: false
+      required: [holding_id, reason]
+      properties:
+        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+        reason: { type: string, enum: [missing, version_changed] }
     TradingHoldingEdit:
       type: object
       additionalProperties: false
@@ -96348,6 +98046,240 @@ components:
         buy_date: { type: string }
         note: { type: string }
         expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingStrategyArchive:
+      type: object
+      additionalProperties: false
+      required: [strategies, performance, aggregate, type_labels]
+      properties:
+        strategies:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingStrategyRecord'
+        performance:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingStrategyPerformance'
+        aggregate:
+          $ref: '#/components/schemas/TradingStrategyAggregate'
+        type_labels:
+          type: object
+          additionalProperties: { type: string }
+    TradingStrategyRecord:
+      type: object
+      additionalProperties: false
+      required: [id, name, type, logic, scenario, status, source, created_at]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        name: { type: string }
+        type: { type: string }
+        logic: { type: string }
+        scenario: { type: string }
+        status: { type: string }
+        source: { type: string }
+        created_at: { type: string }
+    TradingStrategyObservation:
+      type: object
+      additionalProperties: false
+      required: [return_pct, source, date]
+      properties:
+        return_pct: { type: [number, 'null'] }
+        source: { type: string }
+        date: { type: string }
+    TradingStrategyPerformance:
+      type: object
+      additionalProperties: false
+      required: [win_rate, avg_return, best_return, worst_return, total_uses, recent]
+      properties:
+        win_rate: { type: [number, 'null'] }
+        avg_return: { type: [number, 'null'] }
+        best_return: { type: [number, 'null'] }
+        worst_return: { type: [number, 'null'] }
+        total_uses: { type: integer, format: int64, minimum: 0 }
+        recent:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingStrategyObservation'
+    TradingStrategyAggregate:
+      type: object
+      additionalProperties: false
+      required: [total_strategies, active_count, with_performance_data, avg_win_rate]
+      properties:
+        total_strategies: { type: integer, format: int64, minimum: 0 }
+        active_count: { type: integer, format: int64, minimum: 0 }
+        with_performance_data: { type: integer, format: int64, minimum: 0 }
+        avg_win_rate: { type: [number, 'null'] }
+    TradingReplayBenchmark:
+      type: object
+      additionalProperties: false
+      required: [run_id, index_id, index_name, source, benchmark_return_pct, replay_return_pct, alpha_pct, curve]
+      properties:
+        run_id: { type: string, format: uuid }
+        index_id: { type: string }
+        index_name: { type: string }
+        source: { type: string, enum: [retained_archive] }
+        benchmark_return_pct: { type: [number, 'null'] }
+        replay_return_pct: { type: [number, 'null'] }
+        alpha_pct: { type: [number, 'null'] }
+        curve:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingReplayBenchmarkDay'
+    TradingReplayBenchmarkDay:
+      type: object
+      additionalProperties: false
+      required: [date, equity, index_close, index_equity]
+      properties:
+        date: { type: string, format: date }
+        equity: { type: number }
+        index_close: { type: number, exclusiveMinimum: 0 }
+        index_equity: { type: [number, 'null'] }
+    TradingCoverageReport:
+      type: object
+      additionalProperties: false
+      required: [source, date_range, prices, indices, macro, intel]
+      properties:
+        source: { type: string, enum: [retained_archive] }
+        date_range:
+          $ref: '#/components/schemas/TradingCoverageDates'
+        prices:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingCoveragePrice'
+        indices:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingCoverageCount'
+        macro:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/TradingCoverageCount'
+        intel:
+          $ref: '#/components/schemas/TradingCoverageIntel'
+    TradingCoverageDates:
+      type: object
+      additionalProperties: false
+      required: [start, end]
+      properties:
+        start: { type: string, format: date }
+        end: { type: string, format: date }
+    TradingCoveragePrice:
+      type: object
+      additionalProperties: false
+      required: [count, first, last]
+      properties:
+        count: { type: integer, minimum: 0, format: int64 }
+        first: { type: [string, 'null'], format: date }
+        last: { type: [string, 'null'], format: date }
+    TradingCoverageCount:
+      type: object
+      additionalProperties: false
+      required: [count]
+      properties:
+        count: { type: integer, minimum: 0, format: int64 }
+    TradingCoverageIntel:
+      type: object
+      additionalProperties: false
+      required: [total_items, dates_covered, total_days, coverage_pct, avg_items_per_day]
+      properties:
+        total_items: { type: integer, minimum: 0, format: int64 }
+        dates_covered: { type: integer, minimum: 0, format: int64 }
+        total_days: { type: integer, minimum: 1, format: int64 }
+        coverage_pct: { type: number, minimum: 0, maximum: 100 }
+        avg_items_per_day: { type: number, minimum: 0 }
+    TradingSimIdentity:
+      type: object
+      additionalProperties: false
+      required: [session_id, status, start_date, end_date, initial_capital]
+      properties:
+        session_id: { type: string, minLength: 1 }
+        status: { type: string }
+        start_date: { type: string }
+        end_date: { type: string }
+        initial_capital: { type: number }
+    TradingSimSummary:
+      type: object
+      additionalProperties: false
+      required: [session, created_at, strategy, config, metrics, benchmark]
+      properties:
+        session:
+          $ref: '#/components/schemas/TradingSimIdentity'
+        created_at: { type: string }
+        strategy: { type: string }
+        config: { type: object, additionalProperties: true }
+        metrics: { type: object, additionalProperties: true }
+        benchmark: { type: object, additionalProperties: true }
+    TradingSimSessions:
+      type: object
+      additionalProperties: false
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingSimSummary'
+    TradingSimStats:
+      type: object
+      additionalProperties: false
+      required: [session, metrics, benchmark, trade_count, total_trades, winning_trades, total_pnl, total_fees]
+      properties:
+        session:
+          $ref: '#/components/schemas/TradingSimIdentity'
+        metrics: { type: object, additionalProperties: true }
+        benchmark: { type: object, additionalProperties: true }
+        trade_count: { type: integer, minimum: 0, format: int64 }
+        total_trades: { type: integer, minimum: 0, format: int64 }
+        winning_trades: { type: integer, minimum: 0, format: int64 }
+        total_pnl: { type: number }
+        total_fees: { type: number }
+    TradingSimJournalEntry:
+      type: object
+      additionalProperties: false
+      required: [id, session_id, sim_date, entry_type, action, symbol, amount, reasoning, signals, confidence, created_at]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        session_id: { type: string, minLength: 1 }
+        sim_date: { type: string }
+        entry_type: { type: string }
+        action: { type: string }
+        symbol: { type: string }
+        amount: { type: number }
+        reasoning: { type: string }
+        signals: { type: object, additionalProperties: true }
+        confidence: { type: integer, format: int64 }
+        created_at: { type: string }
+    TradingSimJournal:
+      type: object
+      additionalProperties: false
+      required: [journal]
+      properties:
+        journal:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingSimJournalEntry'
+    TradingAssetMarket:
+      type: string
+      enum: [SH, SZ, fund]
+    TradingAssetMatch:
+      type: object
+      additionalProperties: false
+      required: [code, name, type, market]
+      properties:
+        code: { type: string }
+        name: { type: string }
+        type: { type: string }
+        market: { $ref: '#/components/schemas/TradingAssetMarket' }
+    TradingAssetSearch:
+      type: object
+      additionalProperties: false
+      required: [results, unavailable_sources]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingAssetMatch'
+        unavailable_sources:
+          type: array
+          items: { type: string, enum: [listed, funds] }
     TradingMarketHistory:
       type: object
       additionalProperties: false
@@ -96359,16 +98291,140 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TradingMarketObservation'
+    TradingProviderMarketHistory:
+      type: object
+      additionalProperties: false
+      required: [code, market, source, price_basis, history]
+      properties:
+        code: { type: string, pattern: '^[0-9]{6}$' }
+        market: { $ref: '#/components/schemas/TradingAssetMarket' }
+        source: { type: string, enum: [eastmoney] }
+        price_basis: { type: string, enum: [unadjusted_close, published_nav] }
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingMarketObservation'
     TradingMarketObservation:
       type: object
       additionalProperties: false
       required: [date, nav, open, acc_nav, change_pct]
       properties:
         date: { type: string, format: date }
-        nav: { type: number, nullable: true }
+        nav: { type: [number, 'null'] }
+        open: { type: [number, 'null'] }
+        acc_nav: { type: [number, 'null'] }
+        change_pct: { type: [number, 'null'] }
+    TradingActiveReplayJob:
+      type: object
+      additionalProperties: false
+      required: [run_id, status, created_at_ms]
+      properties:
+        run_id: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running] }
+        created_at_ms: { type: integer, format: int64, minimum: 0 }
+    TradingReplayJob:
+      type: object
+      additionalProperties: false
+      required: [run_id, status, cancel_requested]
+      properties:
+        run_id: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running, complete, failed, cancelled] }
+        cancel_requested: { type: boolean }
+        report_available:
+          type: boolean
+          description: A terminal replay record exists for this cancelled job. Returned when inspecting a cancelled job.
+    TradingReplayScenario:
+      type: object
+      additionalProperties: false
+      required: [run_id, config]
+      oneOf:
+      - required: [bars]
+        properties:
+          bars: { type: array }
+      - required: [archive_symbols]
+        properties:
+          archive_symbols: { type: array }
+      - required: [provider_assets]
+        properties:
+          provider_assets: { type: array }
+      properties:
+        run_id: { type: string, format: uuid }
+        config:
+          $ref: '#/components/schemas/TradingReplayConfiguration'
+        bars:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/TradingReplayBar'
+        archive_symbols:
+          type: [array, 'null']
+          items: { type: string, minLength: 1 }
+        provider_assets:
+          type: [array, 'null']
+          minItems: 1
+          uniqueItems: true
+          description: Listed securities whose unadjusted open and close are fetched and frozen by the server. Decisions and fees use the qualified symbol MARKET.CODE.
+          items:
+            $ref: '#/components/schemas/TradingReplayProviderAsset'
+        decisions:
+          type: object
+          description: Explicit decisions indexed by the ISO calendar date of a decision step.
+          additionalProperties:
+            type: array
+            items:
+              $ref: '#/components/schemas/TradingReplayDecision'
+        zero_cost: { type: boolean, default: false }
+        fee_schedules:
+          type: array
+          items: { type: object }
+          description: Frozen per-symbol fee schedules in the native replay scenario format.
+    TradingReplayProviderAsset:
+      type: object
+      additionalProperties: false
+      required: [market, code]
+      properties:
+        market: { type: string, enum: [SH, SZ] }
+        code: { type: string, pattern: '^[0-9]{6}$' }
+    TradingReplayConfiguration:
+      type: object
+      additionalProperties: false
+      required: [start_date, end_date, initial_capital, max_positions, max_position_pct, min_confidence, step_days, risk]
+      properties:
+        start_date: { type: string, format: date }
+        end_date: { type: string, format: date }
+        initial_capital: { type: number, minimum: 0 }
+        max_positions: { type: integer, minimum: 0 }
+        max_position_pct: { type: number, minimum: 0, maximum: 100 }
+        min_confidence: { type: number, minimum: 0, maximum: 100 }
+        step_days: { type: integer, minimum: 1 }
+        risk:
+          type: object
+          required: [mode]
+          description: A fixed or adaptive risk policy in the native replay scenario format.
+          properties:
+            mode: { type: string, enum: [fixed, adaptive] }
+    TradingReplayBar:
+      type: object
+      additionalProperties: false
+      required: [symbol, date]
+      properties:
+        symbol: { type: string, minLength: 1 }
+        date: { type: string, format: date }
         open: { type: number, nullable: true }
-        acc_nav: { type: number, nullable: true }
-        change_pct: { type: number, nullable: true }
+        close: { type: number, nullable: true }
+    TradingReplayDecision:
+      type: object
+      additionalProperties: false
+      required: [symbol, intent, confidence, reason]
+      properties:
+        symbol: { type: string, minLength: 1 }
+        confidence: { type: number }
+        reason: { type: string }
+        intent:
+          type: object
+          required: [action]
+          properties:
+            action: { type: string, enum: [buy, sell] }
+            amount: { type: number }
     TradingHolding:
       type: object
       additionalProperties: false

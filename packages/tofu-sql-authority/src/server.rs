@@ -481,6 +481,7 @@ impl Server {
                         health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
                         health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
                         health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
+                        health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] = json!(1);
                     }
                     health["ownerScopedTurnEvents"] = json!(1);
                     health["ownerScopedConversationAttemptBounds"] = json!(1);
@@ -713,6 +714,14 @@ impl Server {
         }
         if device_wait && self.backend.backend_name() != "sqlite" {
             return Err(StorageError::new("database_forbidden", "Invalid native desktop wait scope"));
+        }
+        let optimizer_run = payload.get("namespace").and_then(Value::as_str)
+            == Some(tofu_contracts::optimizer_run::NAMESPACE);
+        if (optimizer_run || payload.contains_key(tofu_contracts::optimizer_run::SQLITE_SCOPE))
+            && (self.backend.backend_name() != "sqlite"
+                || !tofu_contracts::optimizer_run::owns_sqlite_record(&operation, payload))
+        {
+            return Err(StorageError::new("database_forbidden", "Optimizer run requires its scoped authority"));
         }
         let draft_scope = payload.get("namespace").and_then(Value::as_str)
             == Some(tofu_contracts::research_protocol_draft::NAMESPACE)

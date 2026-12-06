@@ -47,6 +47,8 @@ if (typeof showToast !== 'function') throw new Error('utility-panels runtime dep
 let _optimizerPanelOpen = false;
 let _optimizerPollTimer = null;
 let _optimizerLastRefresh = 0;
+let _optimizerRunKey = null;
+let _optimizerRunInFlight = false;
 
 function toggleOptimizerPanel(e) {
   const panel = document.getElementById("optimizerPanel");
@@ -142,10 +144,10 @@ async function _refreshOptimizerPanel() {
       return;
     }
     const data = await Api.optimizer.proposals(60);
-    if (!data || !data.ok) return;
+    if (!Array.isArray(data?.proposals)) return;
     _optimizerLastRefresh = Date.now();
 
-    const proposals = data.proposals || [];
+    const proposals = data.proposals;
 
     // Filter to "today" (server-local TZ matches client TZ closely enough for a badge count)
     const todayStart = new Date();
@@ -177,7 +179,7 @@ async function _refreshOptimizerPanel() {
 
     if (proposals.length === 0) {
       content.innerHTML = '<div class="optimizer-panel-empty">' + t('optimizer.empty') + '</div>' +
-        '<div style="margin-top:10px;text-align:center"><button class="opt-run-btn" data-tofu-action="_optimizerRunNow()">' + t('optimizer.runNow') + '</button></div>';
+        '<div class="opt-toolbar"><button class="opt-run-btn" data-tofu-action="_optimizerRunNow(this)">' + t('optimizer.runNow') + '</button></div>' + _optimizerEvidenceControl();
       return;
     }
 
@@ -192,7 +194,7 @@ async function _refreshOptimizerPanel() {
     // Header: last run time + manual-run button
     html += `<div class="opt-toolbar">
       <span class="opt-toolbar-info">${t('optimizer.lastRefresh')}${new Date(_optimizerLastRefresh).toLocaleTimeString()}</span>
-      <button class="opt-run-btn" data-tofu-action="_optimizerRunNow()" title="${t('optimizer.runNowTitle')}">${t('optimizer.runNow')}</button>
+      <button class="opt-run-btn" data-tofu-action="_optimizerRunNow(this)" title="${t('optimizer.runNowTitle')}">${t('optimizer.runNow')}</button>
     </div>`;
 
     for (const sec of sections) {
@@ -216,9 +218,41 @@ async function _refreshOptimizerPanel() {
       html += '</div>';
     }
 
-    content.innerHTML = html;
+    content.innerHTML = html + _optimizerEvidenceControl();
   } catch (e) {
     console.warn("[Optimizer] Panel refresh failed:", e);
+  }
+}
+
+function _optimizerEvidenceControl() {
+  return `<section>
+    <button class="opt-run-btn" type="button" data-tofu-action="_optimizerReadEvidence(this)">${t('optimizer.evidenceButton')}</button>
+    <p class="opt-toolbar-info" role="status" hidden></p>
+  </section>`;
+}
+
+async function _optimizerReadEvidence(button) {
+  const status = button.parentElement?.querySelector('[role="status"]');
+  if (!status || button.disabled) return;
+  button.disabled = true;
+  status.hidden = false;
+  status.textContent = t('compactionViewer.loading');
+  try {
+    const data = await Api.optimizer.evidence();
+    if (!data?.source_coverage || !Array.isArray(data.failing_scheduled_tasks)
+        || !Array.isArray(data.idle_proactive_tasks) || !Array.isArray(data.prior_actions)) {
+      throw new Error(t('context.loadFailed'));
+    }
+    status.textContent = t('optimizer.evidenceSummary', {
+      failing: data.failing_scheduled_tasks.length,
+      idle: data.idle_proactive_tasks.length,
+      date: data.source_coverage.latest_cost_date || '—',
+      actions: data.prior_actions.length,
+    });
+  } catch (error) {
+    status.textContent = error instanceof Error ? error.message : t('context.loadFailed');
+  } finally {
+    button.disabled = false;
   }
 }
 
@@ -232,7 +266,9 @@ function _optToggleHistory() {
 }
 
 function _renderOptimizerRow(p) {
-  const sev = p.severity || "low";
+  const sev = ["low", "med", "high"].includes(p.severity) ? p.severity : "low";
+  const status = ["applied", "pending_review", "rejected", "expired", "reverted"].includes(p.status) ? p.status : "unknown";
+  const id = escapeHtml(p.id || "");
   const conf = typeof p.confidence === "number" ? Math.round(p.confidence * 100) : 50;
   const rationale = (p.rationale || "").slice(0, 260);
   const reasonText = _optStatusReasonText((p.status_reason || "").slice(0, 200));
@@ -241,14 +277,14 @@ function _renderOptimizerRow(p) {
   let actions = "";
   if (p.status === "pending_review") {
     actions = `
-      <button class="opt-btn opt-btn-approve" data-tofu-action="_optApprove('${p.id}')" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
-      <button class="opt-btn opt-btn-reject" data-tofu-action="_optReject('${p.id}')" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
+      <button class="opt-btn opt-btn-approve" data-proposal-id="${id}" data-tofu-action="_optApprove(this.dataset.proposalId)" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
+      <button class="opt-btn opt-btn-reject" data-proposal-id="${id}" data-tofu-action="_optReject(this.dataset.proposalId)" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
     `;
   } else if (p.status === "applied") {
-    actions = `<button class="opt-btn opt-btn-revert" data-tofu-action="_optRevert('${p.id}')" title="${t('optimizer.revertTitle')}">${t('optimizer.revert')}</button>`;
+    actions = `<button class="opt-btn opt-btn-revert" data-proposal-id="${id}" data-tofu-action="_optRevert(this.dataset.proposalId)" title="${t('optimizer.revertTitle')}">${t('optimizer.revert')}</button>`;
   }
 
-  return `<div class="opt-row opt-status-${p.status || 'unknown'}">
+  return `<div class="opt-row opt-status-${status}">
     <div class="opt-row-head">
       <span class="opt-status-icon">${_optStatusIcon(p.status)}</span>
       <span class="opt-action-summary">${_optRenderAction(p)}</span>
@@ -267,7 +303,7 @@ function _renderOptimizerRow(p) {
 async function _optApprove(id) {
   try {
     const data = await Api.optimizer.approve(id);
-    if (data && data.ok) {
+    if (data?.status === "applied") {
       debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} approved & applied`, "success");
     } else {
       debugLog(`🧭 Approve failed: ${(data && data.error) || "unknown"}`, "error");
@@ -280,9 +316,10 @@ async function _optApprove(id) {
 
 async function _optReject(id) {
   const reason = await showPrompt(t('optimizer.rejectPrompt'), { defaultValue: "" });
+  if (reason == null) return;
   try {
     const data = await Api.optimizer.reject(id, reason || "");
-    if (data && data.ok) debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} rejected`, "info");
+    if (data?.status === "rejected") debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} rejected`, "info");
     else debugLog(`🧭 Reject failed: ${(data && data.error) || "unknown"}`, "error");
   } catch (e) {
     debugLog(`🧭 Reject error: ${e.message}`, "error");
@@ -294,7 +331,7 @@ async function _optRevert(id) {
   if (!await showConfirm(t('optimizer.revertConfirm'), { danger: true })) return;
   try {
     const data = await Api.optimizer.revert(id);
-    if (data && data.ok) debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
+    if (data?.status === "reverted") debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
     else debugLog(`🧭 Revert failed: ${(data && data.error) || "unknown"}`, "error");
   } catch (e) {
     debugLog(`🧭 Revert error: ${e.message}`, "error");
@@ -302,25 +339,26 @@ async function _optRevert(id) {
   _refreshOptimizerPanel();
 }
 
-async function _optimizerRunNow() {
-  const btn = event && event.target;
+async function _optimizerRunNow(btn) {
+  if (_optimizerRunInFlight) return;
+  _optimizerRunInFlight = true;
   if (btn) { btn.disabled = true; btn.textContent = t('optimizer.running'); }
   try {
-    const data = await Api.optimizer.runNow({ dry_run: false, window_hours: 24 });
-    if (data && data.ok) {
-      const s = data.summary || {};
-      debugLog(
-        `🧭 Optimizer: produced=${(s.proposals || []).length} applied=${(s.applied || []).length} pending=${(s.pending_review || []).length} reverts=${(s.reverts || []).length}`,
-        "success"
-      );
-    } else {
-      debugLog(`🧭 Run failed: ${(data && data.error) || "unknown"}`, "error");
+    _optimizerRunKey ??= Api.optimizer.newRunKey();
+    const data = await Api.optimizer.runNow({}, _optimizerRunKey);
+    if (!data?.run_id || !data.summary) throw new Error(t('optimizer.runUnconfirmed'));
+    _optimizerRunKey = null;
+    const summary = data.summary;
+    debugLog(`🧭 Optimizer: produced=${summary.proposals.length} pending=${summary.pending_review.length}`, "success");
+  } catch (error) {
+    if ((error.status >= 400 && error.status < 500 && error.status !== 429) || error.code === "optimizer_proposal_invalid") {
+      _optimizerRunKey = null;
     }
-  } catch (e) {
-    debugLog(`🧭 Run error: ${e.message}`, "error");
+    showToast(error.message, "error");
   } finally {
+    _optimizerRunInFlight = false;
     if (btn) { btn.disabled = false; btn.textContent = t('optimizer.runNow'); }
-    _refreshOptimizerPanel();
+    await _refreshOptimizerPanel();
   }
 }
 
@@ -1191,9 +1229,11 @@ function _restartObservePreparation(approvalId) {
         'preparation=' + snapshot.phase + ' elapsed=' + snapshot.elapsedSeconds.toFixed(1) + 's');
       const title = document.getElementById('updRestartTitle');
       const sub = document.getElementById('updRestartSub');
-      if (title) title.textContent = t('update.preparation.' + snapshot.phase);
-      if (sub) sub.textContent = t('update.preparation.' +
-        (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint');
+      if (!_restartCardSelectionActive()) {
+        if (title) _setRestartText(title, t('update.preparation.' + snapshot.phase));
+        if (sub) _setRestartText(sub, t('update.preparation.' +
+          (snapshot.recovering === true ? 'retrying' : snapshot.phase) + 'Hint'));
+      }
     },
   );
 }
@@ -1265,6 +1305,24 @@ function _renderRestartProgress() {
     '</div>';
 }
 
+/** True while the operator is selecting text inside the live restart card. */
+function _restartCardSelectionActive() {
+  const card = document.getElementById('updRestartCard');
+  if (!card || typeof document.getSelection !== 'function') return false;
+  const selection = document.getSelection();
+  if (!selection || selection.isCollapsed || !selection.rangeCount) return false;
+  for (let index = 0; index < selection.rangeCount; index++) {
+    const range = selection.getRangeAt(index);
+    if (card.contains(range.startContainer) || card.contains(range.endContainer)) return true;
+  }
+  return false;
+}
+
+/** Assign text only when it differs; identical writes still break selection. */
+function _setRestartText(element, text) {
+  if (element && element.textContent !== text) element.textContent = text;
+}
+
 function _paintRestartProgress(progress, totalElapsed) {
   const bounded = Math.min(96, Math.max(_restartLastPct, progress.pct));
   _restartLastPct = bounded;
@@ -1272,8 +1330,12 @@ function _paintRestartProgress(progress, totalElapsed) {
   const pctEl = document.getElementById('updRestartPct');
   const phaseEl = document.getElementById('updRestartPhase');
   const bar = document.getElementById('updRestartBar');
+  // The frame loop repaints several times a second; replacing text under an
+  // active selection collapses it and makes the card impossible to copy. Skip
+  // only the text writes — the bar and its accessible value stay truthful.
+  const selectionActive = _restartCardSelectionActive();
   if (fill) fill.style.width = bounded.toFixed(1) + '%';
-  if (pctEl) pctEl.textContent = _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—';
+  if (pctEl && !selectionActive) _setRestartText(pctEl, _restartAcceptedAt > 0 ? Math.round(bounded) + '%' : '—');
   if (bar) {
     if (_restartAcceptedAt > 0) bar.setAttribute('aria-valuenow', String(Math.round(bounded)));
     else {
@@ -1282,7 +1344,7 @@ function _paintRestartProgress(progress, totalElapsed) {
         (_restartPreparationSnapshot ? _restartPreparationSnapshot.phase : 'checking')));
     }
   }
-  if (phaseEl) {
+  if (phaseEl && !selectionActive) {
     const observedPhase = _restartObservedBoot && _restartObservedBoot.currentPhase;
     const label = _restartAcceptedAt === 0 && _restartPreparationSnapshot
       ? t('update.preparation.' + _restartPreparationSnapshot.phase)
@@ -1290,7 +1352,7 @@ function _paintRestartProgress(progress, totalElapsed) {
         observedPhase && observedPhase.key === progress.key ? observedPhase.label : '');
     const secs = ' · ' + t('update.restartElapsed').replace(
       '%s', String(Math.round(totalElapsed)));
-    phaseEl.textContent = label + secs;
+    _setRestartText(phaseEl, label + secs);
   }
 }
 
@@ -1561,7 +1623,7 @@ function _restartShowNotice(notice) {
   const unreachable = notice === 'unreachable';
   const text = t(unreachable ? 'update.restartUnreachable' : 'update.restartTimeout');
   const sub = document.getElementById('updRestartSub');
-  if (sub) sub.textContent = text;
+  if (sub && !_restartCardSelectionActive()) _setRestartText(sub, text);
   showToast(unreachable ? '⚠️' : '⏳', text, '', unreachable ? 12000 : 6000);
 }
 
@@ -2559,6 +2621,7 @@ runtimeScope._copyUpdateLog = _copyUpdateLog;
 runtimeScope._jumpToTimerConv = _jumpToTimerConv;
 runtimeScope._lcDecide = _lcDecide;
 runtimeScope._optApprove = _optApprove;
+runtimeScope._optimizerReadEvidence = _optimizerReadEvidence;
 runtimeScope._optimizerRunNow = _optimizerRunNow;
 runtimeScope._optReject = _optReject;
 runtimeScope._optRevert = _optRevert;

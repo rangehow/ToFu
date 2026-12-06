@@ -4,7 +4,7 @@ use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, PublicWebR
 use crate::changes::PublicWebReview;
 use crate::observations::ObservationRequest;
 use crate::placement_advice::AdviceRequest;
-use crate::workspace_execution::{CommandServiceReview, CommandServiceReviews, WorkspaceExecReply, WorkspaceExecRequest};
+use crate::workspace_execution::{CommandServiceReview, CommandServiceReviews, NamedServiceReview, WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
 use sha2::{Digest, Sha256};
@@ -231,7 +231,7 @@ pub fn request_public_stream_with_review(
     owner: u64,
     page: &PublicPage,
 ) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream)>> {
-    request_web_stream(stream, owner, page.target(), Some(page))
+    request_web_stream(stream, owner, page.target(), |review| validate_web_review(review, page))
 }
 
 pub fn request_http_service(
@@ -239,16 +239,28 @@ pub fn request_http_service(
     owner: u64,
     id: &crate::ServiceId,
 ) -> io::Result<Option<(PublicPageHead, PublicStream)>> {
-    let address = super::http_service::address(id);
-    request_web_stream(stream, owner, &address, None).map(PublicWebRead::response)
+    request_http_service_with_review(stream, owner, id).map(PublicWebRead::response)
 }
 
-fn request_web_stream(
+pub fn request_http_service_with_review(
+    stream: UnixStream,
+    owner: u64,
+    id: &crate::ServiceId,
+) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream), NamedServiceReview>> {
+    request_web_stream(stream, owner, &super::http_service::address(id), |review: &NamedServiceReview| {
+        if !review.for_home() || review.service_id() != id {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        Ok(())
+    })
+}
+
+fn request_web_stream<R: serde::de::DeserializeOwned>(
     mut stream: UnixStream,
     owner: u64,
     target: &str,
-    page: Option<&PublicPage>,
-) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream)>> {
+    validate_review: impl FnOnce(&R) -> io::Result<()>,
+) -> io::Result<PublicWebRead<(PublicPageHead, PublicStream), R>> {
     let mut request = vec![PUBLIC_STREAM_FRAME];
     request.extend_from_slice(target.as_bytes());
     send(&mut stream, owner, &request)?;
@@ -266,9 +278,8 @@ fn request_web_stream(
             Ok(PublicWebRead::Response((head, body)))
         }
         PUBLIC_STREAM_REVIEW_STATUS => {
-            let page = page.ok_or(io::ErrorKind::InvalidData)?;
             let review = read_web_reply(stream)?;
-            validate_web_review(&review, page)?;
+            validate_review(&review)?;
             Ok(PublicWebRead::ApprovalRequired { review })
         }
         _ => Err(io::ErrorKind::InvalidData.into()),
@@ -596,33 +607,4 @@ fn send(stream: &mut UnixStream, owner: u64, payload: &[u8]) -> io::Result<()> {
     stream.write_all(&owner.to_be_bytes())?;
     stream.write_all(&length.to_be_bytes())?;
     stream.write_all(payload)
-}
-
-#[cfg(test)]
-mod workspace_dispatch_tests {
-    use super::*;
-    use rustix::fs::{flock, FlockOperation};
-
-    #[test]
-    fn a_transferred_workspace_lease_survives_the_home_connection() {
-        let root = tempfile::tempdir().unwrap();
-        let file = tempfile::NamedTempFile::new().unwrap();
-        let lease = file.reopen().unwrap();
-        let competitor = file.reopen().unwrap();
-        flock(&lease, FlockOperation::NonBlockingLockShared).unwrap();
-        let directory = crate::migration::open_workspace_directory(root.path(), "").unwrap();
-        let (sender, receiver) = UnixStream::pair().unwrap();
-        HomeWorkspaceCommand::new(directory, lease.into()).send(&sender).unwrap();
-        drop(sender);
-        let WorkspaceDispatch::Local(command) = receive_workspace_dispatch(receiver).unwrap() else {
-            panic!("The runner received a remote reply.");
-        };
-        assert_eq!(command.directory_path().canonicalize().unwrap(), root.path());
-        assert_eq!(
-            flock(&competitor, FlockOperation::NonBlockingLockExclusive).unwrap_err(),
-            rustix::io::Errno::WOULDBLOCK,
-        );
-        drop(command);
-        flock(&competitor, FlockOperation::NonBlockingLockExclusive).unwrap();
-    }
 }

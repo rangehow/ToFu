@@ -13,21 +13,27 @@
 //! - `POST` `/api/v4/oauth/accounts/commands`
 
 use crate::auth::AuthContext;
-use crate::routes::http_client::request_bytes;
+use super::oauth_reachability::{self, OAuthEndpoint};
 use crate::routes::{
-    is_strict_int, json_bytes_response, parse_json_body, query_param, require_owner_id,
+    is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, require_owner_id,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
-    v4_unauthorized,
-    NativeRoutes,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use tofu_oauth::flow_manager::project_oauth_status;
+use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
+
+mod account_metadata;
+mod credit_rotation;
 
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
 const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
+
+mod tier;
 
 enum OAuthExtRoute {
     Status,
@@ -74,7 +80,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-fn is_human_ui_provenance(
+pub(super) fn is_human_ui_provenance(
     principal: &AuthContext,
     headers: &HeaderMap,
     query: Option<&str>,
@@ -196,7 +202,7 @@ fn is_valid_account_id(s: &str) -> bool {
     s.strip_prefix("oa_").is_some_and(is_hex_32)
 }
 
-async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> {
+async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64, ctx: &AuthContext) -> Option<bool> {
     let mut payload = Map::new();
     payload.insert("owner_user_id".to_owned(), Value::from(owner));
     match routes.query("oauth_token.list", payload).await {
@@ -211,7 +217,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> 
         }
         Ok(Value::Null) => Some(false),
         Ok(_) => Some(true),
-        Err(_) => {
+        Err(_) if super::oauth::can_use_host_oauth_files(routes, ctx) => {
             // Fallback to checking legacy token file in data_dir/oauth_tokens.json.
             let p = routes.data_dir().join("oauth_tokens.json");
             if !p.is_file() {
@@ -224,6 +230,7 @@ async fn has_any_oauth_token(routes: &NativeRoutes, owner: i64) -> Option<bool> 
                 .unwrap_or(false);
             Some(!empty)
         }
+        Err(_) => Some(false),
     }
 }
 
@@ -290,6 +297,41 @@ fn unauthenticated_provider_status(provider: &str) -> Value {
     Value::Object(obj)
 }
 
+pub(super) async fn owned_host_codex_status(
+    routes: &NativeRoutes,
+    owner: i64,
+    ctx: &AuthContext,
+) -> Option<Value> {
+    if !super::oauth::can_use_host_oauth_files(routes, ctx) {
+        return None;
+    }
+    let config = routes.config_dir();
+    tokio::task::spawn_blocking(move || {
+        let (mut stored, proof) = read_owned_codex_record(&config, owner, "", Some(owner))?;
+        let expiry = codex_snapshot_expiry(&stored, &proof)?;
+        if expiry <= 0.0 {
+            return None;
+        }
+        let stored = stored.as_object_mut()?;
+        stored.insert("expire".to_owned(), json!(expiry));
+        let provider_fields = Map::from_iter([
+            ("logged_in".to_owned(), Value::Bool(true)),
+            ("expires_at".to_owned(), json!(expiry)),
+        ]);
+        let mut status = unauthenticated_provider_status("codex");
+        let Value::Object(projection) =
+            project_oauth_status("codex", None, Some(stored), &provider_fields, now_seconds())
+        else {
+            return None;
+        };
+        status.as_object_mut()?.extend(projection);
+        Some(status)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -317,42 +359,13 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let probe = |url: &'static str| async move {
-                match request_bytes("GET", url, &[], None, 8, false, 64 * 1024).await {
-                    Ok(r) => {
-                        let location = r.headers.get("location").cloned().unwrap_or_default();
-                        let body_prefix: String =
-                            String::from_utf8_lossy(&r.body).chars().take(500).collect();
-                        let blocked = (r.status == 302
-                            && location.contains("unavailable-in-region"))
-                            || body_prefix.contains("unsupported_country_region_territory");
-                        let detail: String = if r.status == 302 {
-                            location.chars().take(200).collect()
-                        } else {
-                            body_prefix.chars().take(200).collect()
-                        };
-                        json!({
-                            "url": url,
-                            "status": r.status,
-                            "reachable": !blocked,
-                            "blocked": blocked,
-                            "detail": detail,
-                        })
-                    }
-                    Err(e) => json!({
-                        "url": url,
-                        "status": Value::Null,
-                        "reachable": false,
-                        "blocked": false,
-                        "error": e.detail,
-                    }),
-                }
-            };
+            let network = routes.oauth_reachability.as_deref();
+            let owner = u64::try_from(owner).expect("repository owner is positive");
             let (ct, ca, xt, xa) = tokio::join!(
-                probe("https://platform.claude.com/v1/oauth/token"),
-                probe("https://claude.ai/"),
-                probe("https://auth.openai.com/oauth/token"),
-                probe("https://auth.openai.com/"),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::ClaudeToken),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::ClaudeAuth),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::CodexToken),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::CodexAuth),
             );
             let mut results = Map::new();
             results.insert("claude_token".to_owned(), ct);
@@ -371,7 +384,9 @@ pub(crate) async fn handle(
             if !provider.is_empty() && !OAUTH_PROVIDERS.contains(&provider.as_str()) {
                 return Some(v4_bad_request(method, "Invalid provider", path, request_id));
             }
-            let has_tokens = has_any_oauth_token(routes, owner).await.unwrap_or(false);
+            let has_tokens = has_any_oauth_token(routes, owner, auth_ctx)
+                .await
+                .unwrap_or(false);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             let stored_rows: Vec<Map<String, Value>> = if has_tokens {
@@ -391,6 +406,22 @@ pub(crate) async fn handle(
             } else {
                 Vec::new()
             };
+            let local_codex = if (provider.is_empty() || provider == "codex")
+                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+            {
+                let mut status = owned_host_codex_status(routes, owner, auth_ctx)
+                    .await.unwrap_or_else(|| unauthenticated_provider_status("codex"));
+                if let Some(flow) = is_human_ui_provenance(auth_ctx, headers, query, owner)
+                    .then(|| routes.oauth_device.projection()).flatten()
+                {
+                    for key in ["status", "device", "error"] {
+                        status[key] = flow[key].clone();
+                    }
+                }
+                Some(status)
+            } else {
+                None
+            };
             let status_for = |p: &str| -> Value {
                 if let Some(row) = stored_rows
                     .iter()
@@ -407,6 +438,8 @@ pub(crate) async fn handle(
                         }
                     }
                     st
+                } else if let Some(status) = local_codex.as_ref().filter(|_| p == "codex") {
+                    status.clone()
                 } else {
                     unauthenticated_provider_status(p)
                 }
@@ -420,6 +453,11 @@ pub(crate) async fn handle(
                 }
                 Value::Object(all)
             };
+            if data["device"].is_object() || data["codex"]["device"].is_object() {
+                return Some(super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &data, request_id, Some("no-store"), &[],
+                ));
+            }
             Some(v4_conditional_read_response(
                 method, headers, &data, request_id,
             ))
@@ -455,6 +493,14 @@ pub(crate) async fn handle(
                     "Device login is only available for provider=codex or kimi",
                     path,
                     request_id,
+                ));
+            }
+            let flow = (provider == "codex" && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                && is_human_ui_provenance(auth_ctx, headers, query, owner))
+                .then(|| routes.oauth_device.projection()).flatten();
+            if let Some(flow) = flow {
+                return Some(super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &flow, request_id, Some("no-store"), &[],
                 ));
             }
             Some(v4_conditional_read_response(
@@ -494,13 +540,31 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            if provider == "kimi" {
+                return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
+                    "device_login_unavailable",
+                    "Native Kimi device authorization is unavailable.", path, request_id));
+            }
+            if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                || !is_human_ui_provenance(auth_ctx, headers, query, owner)
+            {
+                return Some(v4_forbidden(method, "Start Codex device login from your own Settings page.", path, request_id));
+            }
+            Some(match super::oauth_device::start(routes, owner).await {
+                Ok(started) => super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &started, request_id, Some("no-store"), &[],
+                ),
+                Err(error) => json_bytes_response(method, error.status, serde_json::to_vec(&json!({
+                    "error":error.message,"reason":error.reason,
+                    "status_code":if error.status == StatusCode::SERVICE_UNAVAILABLE { 0 } else { error.status.as_u16() },
+                })).unwrap_or_default(), Some("no-store"), &[]),
+            })
         }
         OAuthExtRoute::ResetOfferConsume => {
             if let Err(msg) = parse_json_body(body, headers, false, false, None) {
                 return Some(v4_bad_request(method, &msg, path, request_id));
             }
-            if has_any_oauth_token(routes, owner).await == Some(false) {
+            if has_any_oauth_token(routes, owner, auth_ctx).await == Some(false) {
                 let bytes = serde_json::to_vec(&json!({
                     "ok": false,
                     "error": "not_authenticated",
@@ -706,7 +770,10 @@ pub(crate) async fn handle(
                 ));
             }
             let provider = parsed.get("provider").and_then(Value::as_str).unwrap_or("");
-            if !SUBSCRIPTION_PROVIDERS.contains(&provider) {
+            let tier_command = matches!(action, "select_tier" | "clear_tier");
+            if !SUBSCRIPTION_PROVIDERS.contains(&provider)
+                && !(tier_command && super::oauth_accounts::find_spec(provider).is_some())
+            {
                 return Some(v4_bad_request(
                     method,
                     "Unknown subscription",
@@ -734,17 +801,33 @@ pub(crate) async fn handle(
                 }
                 return None;
             }
-            if parsed
+            let Some(expected_revision) = parsed
                 .get("expected_revision")
                 .and_then(is_strict_int)
-                .is_none_or(|v| v < 0)
-            {
+                .filter(|revision| *revision >= 0)
+            else {
                 return Some(v4_bad_request(
                     method,
                     "Expected a nonnegative JSON integer",
                     path,
                     request_id,
                 ));
+            };
+            if tier_command {
+                return Some(tier::commit(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    tier::Selection {
+                        owner,
+                        tenant: &super::tenant_id_str(principal),
+                        provider,
+                        expected: expected_revision,
+                        tier: parsed.get("tier").and_then(Value::as_str),
+                        clear: action == "clear_tier",
+                    },
+                ).await);
             }
             if required.contains(&"account_id") {
                 let aid = parsed
@@ -767,6 +850,13 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ));
+            }
+            if matches!(action, "rename" | "default" | "remove") {
+                return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
+                    .await;
+            }
+            if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
+                return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
             None
         }

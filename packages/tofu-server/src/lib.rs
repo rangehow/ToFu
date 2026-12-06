@@ -43,6 +43,8 @@ pub mod native_execution;
 mod manual_compaction;
 mod direct_model_price;
 mod direct_chat_billing;
+mod metered_text;
+mod optimizer_model_run;
 mod timer_model_check;
 pub mod server;
 pub mod storage;
@@ -58,6 +60,9 @@ mod slide_page_inventory;
 #[cfg(target_os = "linux")]
 mod slide_page_patch;
 mod resource_network;
+mod plan_quota_network;
+mod trading_asset_search;
+mod trading_provider_history;
 mod research_protocol_draft;
 mod oci_runtime;
 

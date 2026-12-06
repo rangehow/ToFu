@@ -23,7 +23,7 @@ mod local;
 pub use local::{
     copy_verified, export_tree, import_tree, list_directory, mutate_file, open_workspace_directory,
     read_file_prefix, transport_tree_version, tree_version, upload_file, workspace_regular_file,
-    FileAccess, FileDurabilityError, FileQuoteMatch, FileTextSnapshot, ScopedFilesystem,
+    FileAccess, FileCreationConflict, FileDurabilityError, FileQuoteMatch, FileTextSnapshot, ScopedFilesystem,
 };
 
 #[cfg(unix)]
@@ -209,6 +209,13 @@ impl WorkspaceMove {
 
     pub fn apply(&self, config: &mut Map<String, Value>) -> Result<(), String> {
         let mut workspaces: Vec<DistributedWorkspace> = config_list(config, "workspaces")?;
+        self.project_binding(&mut workspaces)?;
+        config.insert("workspaces".into(), json!(workspaces));
+        Ok(())
+    }
+
+    /// Apply the same binding check to an ephemeral inventory or a durable change.
+    pub fn project_binding(&self, workspaces: &mut [DistributedWorkspace]) -> Result<(), String> {
         let workspace = workspaces
             .iter_mut()
             .find(|workspace| workspace.id == self.workspace)
@@ -222,9 +229,7 @@ impl WorkspaceMove {
             return Err("The workspace binding changed.".into());
         }
         *binding = self.after.clone();
-        workspace.validate().map_err(|error| error.message)?;
-        config.insert("workspaces".into(), json!(workspaces));
-        Ok(())
+        workspace.validate().map_err(|error| error.message)
     }
 }
 

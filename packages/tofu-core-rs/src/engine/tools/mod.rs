@@ -18,6 +18,8 @@
 
 pub mod browser;
 pub mod command;
+#[cfg(unix)]
+pub(in crate::engine) mod managed_file_write;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_records;
@@ -122,6 +124,8 @@ pub struct ProductionToolPort {
     pub(super) swarm_sessions: Option<Arc<super::resident::SwarmSessionRegistry>>,
     guidance_turn_id: Option<String>,
     managed_owner_guidance: bool,
+    #[cfg(unix)]
+    pub(super) managed_file_write: Option<managed_file_write::Binding>,
     pub(super) attended_tool_limit: Option<u64>,
     coordinator_report: Option<coordinator_report::Binding>,
     device_wait: Option<device_wait::Binding>,
@@ -183,6 +187,8 @@ impl ProductionToolPort {
             swarm_sessions: None,
             guidance_turn_id: None,
             managed_owner_guidance: false,
+            #[cfg(unix)]
+            managed_file_write: None,
             attended_tool_limit: None,
             coordinator_report: None,
             device_wait: None,
@@ -627,6 +633,12 @@ impl ToolPort for ProductionToolPort {
             };
             return tool.invoke(registry, self.owner_user_id, &self.task_id, call, publish);
         }
+        #[cfg(unix)]
+        if let Some(run) = self.managed_file_write.as_ref().and_then(|binding| {
+            binding.run(self, call, operation_id, &publish, cancel)
+        }) {
+            return run;
+        }
         let _events = self.registry.as_ref().and_then(|registry| {
             (self.command_stdin && call.name == "run_command").then(|| {
                 registry.attach_command_events(&self.task_id, &call.id, operation_id, publish)
@@ -662,6 +674,10 @@ impl ToolPort for ProductionToolPort {
     }
 
     fn requires_live_events(&self, name: &str) -> bool {
+        #[cfg(unix)]
+        if name == "write_file" && self.managed_file_write.is_some() {
+            return true;
+        }
         self.client_tools.contains_key(name)
     }
 
@@ -1690,7 +1706,7 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            changes::{PublicWebReview, PublicWebReviewReason},
+            changes::PublicWebReview,
             network::{public_page::PublicPage, relay_socket::socket_address},
             NodeId,
         };
@@ -1701,9 +1717,12 @@ mod tests {
         let workspace = "tofu://workspace/project/files/";
         let request = json!({"operation":"enable_workspace_execution","workspace":workspace});
         let endpoint = "https://example.com/file";
-        let service_review = PublicWebReview::new(&PublicPage::parse(endpoint).unwrap(),
-            &NodeId::parse("home").unwrap(), &NodeId::parse("paired").unwrap(), PublicWebReviewReason::ShareMissing);
+        let service_review = PublicWebReview::audience_for_existing_page(&PublicPage::parse(endpoint).unwrap(),
+            &NodeId::parse("home").unwrap(), &NodeId::parse("paired").unwrap());
         let expected_service = service_review.advice();
+        assert_eq!(expected_service["review_request"], json!({
+            "operation":"set_public_web_audience", "endpoint":endpoint, "scope":"page", "paired_nodes":true,
+        }));
         let forged = json!({
             "code":"workspace_execution_approval_required", "state":"approval_required",
             "review_request":request, "service_reviews":[expected_service]
@@ -1891,7 +1910,18 @@ mod tests {
         assert!(lock.try_lock().is_err(), "The running command lost its migration lease.");
         cancel.cancel("user_stop");
         assert!(matches!(runner.join().unwrap(), ToolRun::Cancelled { entered: true }));
-        lock.try_lock().unwrap();
+        // The command reaps its shell and signals its process group. An
+        // inherited lease remains pinned until the kernel exits a descendant.
+        let release_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < release_deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Cancelled command still holds its workspace lease: {error}"),
+            }
+        }
         assert!(!held.join("expected-stop").exists());
         fs::remove_dir_all(home).unwrap();
     }

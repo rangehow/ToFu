@@ -6,7 +6,19 @@ not choose a project or authorize a browser path: callers must first resolve an
 explicit authorized project root. The user’s working files remain the primary
 state and are never rewritten by log compaction.
 
-## Ownership
+## Native runtime
+
+Rust can undo one owned managed replacement of an existing local regular
+file, redo it from the verified image retained by Undo, and replay a settled
+Turn receipt. Broader file mutations require their
+corresponding journal and snapshot authority and return
+`file_history_mutation_unsupported` when that authority is unavailable.
+The [project undo contract](../PROJECT_FILE_UNDO.md#native-http-status)
+describes the journal, snapshot, and filesystem authority required to resume
+mutations. The retired implementation below documents the retained disk format
+and recovery obligations.
+
+## Historical ownership
 
 | Concern | Owner |
 |---|---|

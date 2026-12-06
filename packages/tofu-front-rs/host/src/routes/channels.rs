@@ -7,6 +7,8 @@
 //! - `PUT` `/api/v4/channels/{dx,github,wecom,qq,wechat}/threads/{thread_key}`
 //!   (multi-segment `<path:thread_key>` for GitHub `owner/repo#number`)
 //! - `GET` / `HEAD` `/api/v4/channels/outbox`
+//! - `GET` / `HEAD` `/api/v4/channels/outbox/{id}/attachments/{idx}` for published
+//!   originals and workspace originals with verified registration.
 //! - `POST` `/api/v4/channels/outbox/{item_id}/{approve,discard}`
 //! - `GET` / `HEAD` `/api/v4/channels/audit`
 //!
@@ -15,7 +17,6 @@
 //!   (out-of-tree Meituan dx adapter).
 //! - `PUT /api/v4/channels/{wecom,qq,wechat}` (live QQ/WeChat
 //!   network probes, encrypted vault writes, and supervisor session notifications).
-//! - `GET /api/v4/channels/outbox/{id}/attachments/{idx}`.
 //! GitHub Settings updates use the authenticated resident execution port.
 
 use crate::auth::AuthContext;
@@ -37,6 +38,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 
 mod outbox_approval;
+#[cfg(unix)]
+mod registered_workspace;
 
 const CHANNELS_NAMESPACE: &str = "channels.v1";
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
@@ -1458,6 +1461,25 @@ async fn hydrate_thread_titles(
     Ok(titles)
 }
 
+fn sqlite_outbox_read_scope(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Option<Response<BoxBody>> {
+    (routes.store.bound_sqlite_owner().is_some()
+        && principal.is_some_and(|actor| actor.tenant_id.is_some()))
+        .then(|| {
+            v4_forbidden(
+                method,
+                "SQLite channel outbox reads require the default tenant",
+                path,
+                request_id,
+            )
+        })
+}
+
 async fn handle_outbox(
     routes: &NativeRoutes,
     method: &Method,
@@ -1470,6 +1492,9 @@ async fn handle_outbox(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return refusal;
+    }
     let raw_channel = query_param(query, "channel").unwrap_or_default();
     let trimmed_channel = raw_channel.trim();
     let channel_filter = if trimmed_channel.is_empty() {
@@ -1696,6 +1721,35 @@ fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn attachment_bytes_response(method: &Method, bytes: Vec<u8>, mime: &str) -> Response<BoxBody> {
+    let len = bytes.len();
+    let body = if *method == Method::HEAD {
+        full_body(Bytes::new())
+    } else {
+        full_body(Bytes::from(bytes))
+    };
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    if let Ok(val) = HeaderValue::from_str(mime) {
+        resp.headers_mut().insert(CONTENT_TYPE, val);
+    }
+    resp.headers_mut()
+        .insert(CONTENT_LENGTH, HeaderValue::from(len));
+    resp.headers_mut().insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    resp.headers_mut()
+        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
+    resp.headers_mut().insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
+
 async fn handle_outbox_attachment(
     routes: &NativeRoutes,
     item_id: &str,
@@ -1708,15 +1762,8 @@ async fn handle_outbox_attachment(
     let Some(owner_id) = require_owner_id(principal) else {
         return Some(v4_unauthorized(method, path, request_id));
     };
-    if routes.store.bound_sqlite_owner().is_some()
-        && principal.is_some_and(|actor| actor.tenant_id.is_some())
-    {
-        return Some(v4_forbidden(
-            method,
-            "SQLite outbox images require the default tenant",
-            path,
-            request_id,
-        ));
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return Some(refusal);
     }
     let outbox_key = format!("u{owner_id}/outbox/{item_id}");
     let item = match store_get(routes, &outbox_key).await {
@@ -1769,7 +1816,57 @@ async fn handle_outbox_attachment(
             request_id,
         ));
     };
-    // Workspace-path attachments require Python's no-follow file_snapshot verification.
+    #[cfg(unix)]
+    if source.contains_key("path")
+        && (source.contains_key("worker")
+            || source.contains_key("project")
+            || registered_workspace::is_conversation_source(&item["origin"], source))
+    {
+        let worker = source.contains_key("worker");
+        let personal = principal.is_some_and(|actor| actor.tenant_id.is_none());
+        let explicit_project = source.contains_key("project");
+        let result = match (worker, explicit_project, personal) {
+            (true, _, true) => {
+                registered_workspace::read_worker(routes, owner_id, &item["origin"], source, record)
+                    .await
+            }
+            (true, _, false) => Err(registered_workspace::UNKNOWN_WORKER),
+            (false, true, true) => {
+                registered_workspace::read(routes, owner_id, source, record).await
+            }
+            (false, false, true) => {
+                registered_workspace::read_conversation(
+                    routes,
+                    owner_id,
+                    &item["origin"],
+                    source,
+                    record,
+                )
+                .await
+            }
+            (false, _, false) => Err("attachment_project_unknown"),
+        };
+        return Some(match result {
+            Ok((bytes, mime)) => attachment_bytes_response(method, bytes, &mime),
+            Err(code) => {
+                let name = record.get("name").and_then(Value::as_str).unwrap_or("");
+                let detail = match code {
+                    registered_workspace::UNKNOWN_WORKER => {
+                        "The attachment's Worker checkout is no longer registered to its Coordinator".to_owned()
+                    }
+                    "attachment_project_unknown" => {
+                        "The attachment's project is not registered under this owner".to_owned()
+                    }
+                    "attachment_changed" => {
+                        format!("{name} changed after it was queued; send it again")
+                    }
+                    _ => format!("{name} is not a readable registered workspace file"),
+                };
+                channel_error(method, code, &detail, path, request_id)
+            }
+        });
+    }
+    // Other workspace sources use a separate provenance boundary.
     if source.contains_key("path") {
         return None;
     }
@@ -1824,15 +1921,29 @@ async fn handle_outbox_attachment(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
     let (bytes, actual_sha) = if source.get("store").and_then(Value::as_str) == Some("asset") {
-        if record.get("type").and_then(Value::as_str) != Some("image/png") {
+        let Some(mime @ ("image/png" | "image/jpeg" | "image/gif")) =
+            record.get("type").and_then(Value::as_str)
+        else {
             return Some(missing_artifact());
-        }
+        };
+        let max_bytes = if mime == "image/gif" {
+            let bound = tofu_channels_router::channels::attachments::size_below_bytes();
+            let Ok(limit) = usize::try_from(bound.saturating_sub(1)) else {
+                return Some(missing_artifact());
+            };
+            Some(limit)
+        } else {
+            None
+        };
+        let mime = mime.to_owned();
         let expected_conv = expected_conv.to_owned();
         let result = tokio::task::spawn_blocking(move || {
-            tofu_core_utils::artifacts::decode_published_png(
+            tofu_core_utils::artifacts::decode_published_image(
                 &Value::Object(art_row),
                 owner_id,
                 &expected_conv,
+                &mime,
+                max_bytes,
             )
         })
         .await;
@@ -1878,32 +1989,7 @@ async fn handle_outbox_attachment(
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("application/octet-stream");
-    let len = bytes.len();
-    let body = if *method == Method::HEAD {
-        full_body(Bytes::new())
-    } else {
-        full_body(Bytes::from(bytes))
-    };
-    let mut resp = Response::new(body);
-    *resp.status_mut() = StatusCode::OK;
-    if let Ok(val) = HeaderValue::from_str(mime) {
-        resp.headers_mut().insert(CONTENT_TYPE, val);
-    }
-    resp.headers_mut()
-        .insert(CONTENT_LENGTH, HeaderValue::from(len));
-    resp.headers_mut().insert(
-        HeaderName::from_static("x-content-type-options"),
-        HeaderValue::from_static("nosniff"),
-    );
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
-    resp.headers_mut()
-        .insert(CONTENT_DISPOSITION, HeaderValue::from_static("inline"));
-    resp.headers_mut().insert(
-        HeaderName::from_static("referrer-policy"),
-        HeaderValue::from_static("no-referrer"),
-    );
-    Some(resp)
+    Some(attachment_bytes_response(method, bytes, mime))
 }
 
 async fn handle_audit(
@@ -1918,6 +2004,9 @@ async fn handle_audit(
     let Some(owner_id) = require_owner_id(principal) else {
         return v4_unauthorized(method, path, request_id);
     };
+    if let Some(refusal) = sqlite_outbox_read_scope(routes, method, path, principal, request_id) {
+        return refusal;
+    }
     let raw_channel = query_param(query, "channel").unwrap_or_default();
     let Some(channel) = match_channel_name(raw_channel.trim()) else {
         return channel_error(

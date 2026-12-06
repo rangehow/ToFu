@@ -18,17 +18,27 @@ ordinary Stop. A settled deadline is a budget failure with
 the terminal projection sets `usageComplete: false` and retains any previously
 confirmed totals.
 
-A fresh attended main Attempt with only a tool-call limit has a native
-single-file `read_file` path. The resident counts admitted reads across model
-rounds and checks the entire offered batch before entering any effects. This
+When a fresh attended main Attempt can use a model, its tool-call limit caps
+the native single-file `read_file` path. The resident counts admitted reads
+across model rounds and checks each batch before entering any effects. This
 mode disables speculative tool execution, rejects batched reads and nested
 execution, and durably records completed reads and pre-entry refusals.
+The same Attempt can carry a deadline, which still stops the current model
+stream and prevents entry if the deadline has already passed.
 An expired Worker claim retires the bounded source without admitting an
 automatic successor. An accepted continuation from that exact source also
 requires a renewed authority before execution because its previous budget
-is unconfirmed. Finite token limits and combined limits still require their
-own cumulative and recovery proof. Usage Recovery confirmation remains
-unavailable until those dimensions are enforced.
+is unconfirmed.
+
+An ordinary attended main Attempt with a finite token limit stops before
+opening model transport. An expired deadline reports
+`execution_deadline_exceeded`, and a zero token allowance reports
+`execution_token_budget_exhausted`. An unexpired positive allowance reports
+`execution_token_budget_unavailable` until the resident can bind exact input
+measurement, cumulative reservation and wallet settlement to the same sealed
+exchange. This also covers combined limits carrying a token cap. The refused
+Attempt keeps a terminal receipt without invented usage or a successor that
+silently drops the limit. Usage Recovery confirmation remains unavailable.
 
 **Located evidence:** at source base `643bac01bb01021e7f27ac04a8129bbbc19c48d1`,
 the previous proposal's `run_phase.py`, `run_phase_control.py`, test suite and

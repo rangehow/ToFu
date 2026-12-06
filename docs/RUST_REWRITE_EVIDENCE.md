@@ -52,6 +52,89 @@ resident from `52761366`. The six Chromium opt-in PDF, PPTX and slide-edit
 cases passed. The research MCP catalog case passed with a locally built host
 from `2945ebae1`.
 
+The dispatch inventory on `400436909` matched 764 indexed v4 operations
+(318 reads and 446 writes). The six audit cases passed. The inventory fixture
+returned 13 HTTP 500, three HTTP 502 and four HTTP 503 responses and counted
+both separately mounted streams.
+
+On `b589025c2`, the inventory fixture used the native paginated array shapes
+for Router instructions, applications and portfolio records. The instructions
+and portfolio routes returned HTTP 200. All six audit cases passed and the
+inventory registered 11 HTTP 500 responses.
+
+On `02a43bf34`, the six route audit cases passed for 772 indexed v4
+operations (324 reads and 448 writes) and two separate streams. The dispatch
+fixture returned 11 HTTP 500, seven HTTP 502 and four HTTP 503 responses.
+
+On `2aefd9fd4`, the six audit cases passed for 779 indexed v4 operations
+(330 reads and 449 writes) and two separately mounted streams. The dispatch
+fixture recorded no unclaimed operations and returned 11 HTTP 500, seven
+HTTP 502, four HTTP 503 and one typed HTTP 501 response.
+
+The six audit cases on `a317549a7` passed for 781 indexed v4 operations
+(332 reads and 449 writes) and two separately mounted streams. The dispatch
+fixture found no unclaimed operations or migration labels. It returned
+11 HTTP 500, seven HTTP 502, four HTTP 503 and one typed HTTP 501 response.
+All 58 tracked Rust lockfiles passed local validation.
+
+The combined server and standalone TofuDB suite on `ce50e6062` used the tree
+published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
+and one failure among 424 cases. Both execution gate tests passed. All four
+executable hashes matched before and after the run. The SQLite Coordinator
+Board test timed out waiting for the combined tool receipts while the board
+was still advancing. It passed an isolated replay with the same executables.
+On `f9893104a`, the fixture observes each receipt as it arrives. The Board
+and Office publication tests passed together on SQLite and standalone TofuDB.
+
+The frozen `ce50e6062` executables also passed 108 supplemental cases, including
+102 standalone TofuDB cases and six Chromium cases. All four executable
+hashes still matched. The earlier frozen legacy-resident and MCP results
+above cover their separate fixture dependencies.
+
+The frozen `82c057fb2` server and standalone TofuDB run passed 313 of 430 cases,
+with 116 opt-in cases ignored and one SQLite knowledge upload failure. The
+multipart fixture reached its 10-second socket read deadline. The isolated
+rerun and a four-case parallel run with nearby knowledge and attachment tests
+passed with the same frozen binaries. Both execution gate cases and all 110
+selected supplemental cases passed. All four executable hashes matched after
+the runs. The five-case follow-up with the corrected SQLite relay passed the
+knowledge upload and nearby tests, including direct idle-close propagation.
+Multipart read failures now include the route, fixture filenames and response
+progress.
+
+The native server and standalone TofuDB built from `28203fdab` passed all
+335 default storage-backed cases. Supplemental runs passed 135 of the 136
+ignored entries, for 470 passing storage-backed cases in total. The remaining
+entry is the resident subprocess fixture, which the integration tests launch
+with a seeded workspace. The supplemental runs used a standalone trading
+binary and MCP host built from `28203fdab`. The two legacy compatibility tests
+used the Rust resident fixture built from `d7f5422da`, the parent of the Router
+long-report compatibility fix. The MCP case passed after supplying its native
+host executable. Both native execution gate checks passed. The five original
+executable digests matched after the default and supplemental runs.
+
+The Rust workspace test run on `16e215f96` passed 984 cases and ignored eight.
+An earlier run received `WouldBlock` when it tried to reacquire a transferred
+workspace lease. The same executable passed four subsequent package runs.
+An independent local fork fixture demonstrated that a close-on-exec lease
+can remain open in a child before exec. The isolated Linux integration test
+keeps unrelated test subprocesses from inheriting the descriptor during
+the lifetime check.
+
+The workspace suites on `48de3f9c6` and `bd25b09e3` each passed 985
+cases with zero failures and eight ignored entries. A wider repeat had exposed transient executable
+writer and lease inheritance failures. The CLI moved executable fixture
+writes outside the shared test process and reused the manager's explicit
+flock lease release for Wasmtime repair. The already-built vendor CLI,
+Chromium and loopback SSH tests provided six additional passing opt-ins.
+The remaining two ignored entries are the small- and large-stack subprocess
+fixtures exercised by the passing stack-overflow test.
+
+The frontend gate on `4babc4c2` passed the runtime and contract checks, type
+checking, the Vite build and the browser bundle canary. The build generated
+248 assets and the main entry compressed to 604.5 KiB within the 628 KiB budget.
+The Rust note registry executable matched its pre-run hash.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

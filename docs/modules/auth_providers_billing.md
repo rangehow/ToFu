@@ -35,6 +35,17 @@ The personal administrator's Antigravity status route opens a temporary
 session through the Rust ACP adapter. A verified session supplies the model
 catalog to the response and refreshes the owner-scoped runtime cache.
 
+CatPaw Settings reads the saved connection and model count from the signed
+owner and tenant’s model-routing document. The read does not inspect installed
+bundles or start a provider. Local import and interactive login still lack a
+native owner, so the status reports local import and CLI onboarding as
+unavailable.
+
+The access-matrix status read identifies an interrupted saved probe when the
+legacy provider identity and credential roster match current owner-scoped
+model routing. It returns no partial verdicts for that run and leaves the
+saved snapshot intact. The read does not start or rerun a probe.
+
 ## Ownership
 
 | Concern | Owner |
@@ -50,7 +61,7 @@ catalog to the response and refreshes the owner-scoped runtime cache.
 | Subscription OAuth | `lib/oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code device sign-in and refresh | `lib/oauth/kimi.py` |
-| Device-code login loop (Codex, Kimi) | `lib/oauth/manager/_device.py` |
+| Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
 | Codex account usage / earned resets | `lib/oauth/codex_usage.py` |
 | Provider-specific outbound identity | `lib/oauth/outbound.py` |
@@ -292,6 +303,21 @@ card owns no model-routing supply, so it has no roster to refresh. Ordinary
 status repolls and all-provider status reads remain read-only, and the existing
 Codex refresher owns later supply changes; no polling interval, tuning knob or
 new setting is added.
+
+The personal Settings browser can start Codex device authorization through
+`POST /api/v4/oauth/device-login`. The server uses the fixed OpenAI device and
+token endpoints through the shared subscription egress authority. The device ID,
+exchange code and credentials stay on the server. The same-origin status poll
+shows only the verification URL, user code and current outcome. Replacement,
+expiry and sign-out retire the old attempt. A successful exchange replaces the
+private Codex record only if the previously observed credential still matches,
+under the same locks as refresh. GET requests are read-only. Native Kimi device
+authorization remains unavailable. The resident resolves OAuth secrets from the
+owner's model-routing aggregate. Kimi device login needs a protected enrollment
+that binds the stored grant to the official Kimi Code endpoint and the current
+credential generation. Refresh needs the original device identity, the fixed
+first-party token endpoint and a generation-checked update on both authorities.
+The SQLite transport currently exposes no scoped OAuth secret refresh write.
 Alternatives rejected: shortening the background poll, refreshing on every
 status repoll, adding a browser-owned discovery timer, writing tracked source
 templates at runtime, widening unscoped Codex grants, and treating a cached
@@ -586,6 +612,15 @@ under `docs/evidence/subscription-tier-ranking-20261125/` and
 `docs/evidence/subscription-detail-progressive-20261126/`.
 
 ## Plan quota: the vendor's own meters
+
+The Rust quota route reads connected plan accounts from the owner's routing
+document. OpenCode Go and Command Code meters use first-party GET requests
+through the shared subscription network. Each request revalidates the routing
+revision and key before sending. Responses retain the existing 30-second
+per-request deadline and 1 MiB body limit. Plans that require console
+credentials or lack a connected key return account-level reasons. The local
+usage route remains independent of vendor reads.
+
 
 A coding plan's remaining allowance is provider accounting, never a local
 estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
@@ -956,6 +991,74 @@ RSA checks, bad merchant/amount/no-order refusals, opaque wallets, same-millisec
 orders, storage restart, concurrent delivery, committed lost ACKs and public HTTP.
 
 ## Subscription account model
+
+Host-local OAuth configuration belongs to the personal owner in Open or Private
+mode with no tenant. Other owners and tenant sessions use their own account
+authority. The presence of personal configuration does not change their
+subscription directory, account inventory, usage, or legacy login detection.
+
+In this personal scope, the OAuth status endpoint reads an existing service-owned
+Codex login through the same account-binding and expiry checks used by native
+Codex requests. The response reports the account's verified login state and
+effective expiry without exposing credentials. Routing and catalog readiness
+remain separate from local login status.
+
+The subscription directory uses the requesting owner's model-routing document
+for account and model projections. Personal mode includes an owned Codex
+record after its account binding and expiry have been verified. The directory
+uses that credential's expiry to distinguish a connected account from one
+ready to use.
+The directory remains available with legacy Claude or Kimi files on disk.
+Claude and Kimi connection and readiness are projected from the owner's
+routing account evidence.
+
+The directory counts cached Antigravity models only for a verified personal
+CLI account in the same owned routing document. It uses the same normalized
+cache as the Antigravity composer catalog. A leftover cache has no effect on
+the other subscriptions.
+
+The account inventory projects the owner's durable subscription accounts at
+their current routing revision. Native usage attributes receipts to exact
+account IDs. Receipts for removed accounts and those without an account ID
+appear under Unknown. Account availability and management fields remain
+readable when tenant scope or storage reads prevent attribution.
+
+Owned durable OAuth and local CLI account rows support `rename` and `default`
+through `/api/v4/oauth/accounts/commands`. Both commands commit the existing
+owner/tenant's routing document with the submitted `expected_revision`. The
+response carries the committed revision. Alias and default changes preserve
+other providers, credential references and account generations.
+
+`remove` retires the exact owned OAuth or local CLI account at the submitted
+revision and leaves the default unset when that account was selected. New
+dispatches cannot resolve the retired account. After commit, the storage
+authority attempts to reclaim its encrypted OAuth generation and retains it
+if another account or routing credential still references it.
+
+Existing Codex companion credit links with one bound OpenAI first-party
+connection support API key rotation. Before staging the replacement, the
+shared network authority verifies that the key lists an already authorized
+wire model at the official catalog. The routing CAS retains the account ID,
+default, connection and model grants. It reclaims the old encrypted key only
+after confirming the commit and rechecking current references. An unconfirmed
+commit keeps its staged generation available to the storage authority.
+
+Settings can add another key to an existing Codex companion credit registration
+with one approved OpenAI connection and one registered model and wire. The
+catalog check must confirm that wire for the new key. Adding preserves the
+provider registration, authorized models and existing account defaults. It
+returns the new account ID and committed revision.
+
+The subscription usage endpoint compiles the owner's stored native Turn usage
+and aggregates distinct observed request receipts. It reads the conversation
+projections in a batch and reports unavailable analytics when the scope or
+storage reads cannot establish a result. Subscription pricing combines the
+published catalog with the owner's selected tiers and the recorded exchange
+rate. Selecting or clearing a published tier uses the owner's routing revision.
+A revision conflict leaves prior selections intact. Repeating the current
+selection at its current revision leaves that revision intact. A clear is
+stored explicitly so the pricing projection can distinguish it from a plan
+that has never been selected.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 

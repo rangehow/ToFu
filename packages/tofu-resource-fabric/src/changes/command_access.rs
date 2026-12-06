@@ -2,7 +2,7 @@
 //! same canonical scopes as standalone changes and share a configuration revision.
 
 use super::{ChangeIntent, WorkspaceExecutionReview};
-use crate::network::{http_service, public_page::PublicPage};
+use crate::network::{http_service, public_page::{PublicPage, PublicWebScope, PublicWebShare}};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -24,9 +24,16 @@ impl CommandAccessItem {
         }
         match &self.intent {
             ChangeIntent::EnableWorkspaceExecution { .. } => Ok(("workspace", String::new())),
-            ChangeIntent::SharePublicPage { endpoint, .. } => PublicPage::parse(endpoint)
+            ChangeIntent::SharePublicPage { endpoint, .. }
+            | ChangeIntent::SharePublicPageFromSite { endpoint, .. }
+            | ChangeIntent::SetPublicWebAudience { endpoint, scope: PublicWebScope::Page, paired_nodes: true } => PublicPage::parse(endpoint)
                 .map(|page| ("page", page.target().to_owned()))
                 .ok_or_else(|| "Choose an exact public webpage.".into()),
+            ChangeIntent::SetPublicWebAudience { endpoint, scope: PublicWebScope::Site, paired_nodes: true } => {
+                PublicWebShare::parse(endpoint, PublicWebScope::Site)
+                    .map(|share| ("site", share.page().target().to_owned()))
+                    .ok_or_else(|| "Choose an exact public site.".into())
+            }
             ChangeIntent::ShareHttpService { service_id, .. }
             | ChangeIntent::ShareTcpService { service_id, .. } => {
                 Ok(("service", service_id.to_string()))
@@ -131,9 +138,44 @@ mod tests {
             first, {"operation":"register_service","name":"Others","endpoint":"https://example.test"},
         ]}), "invalid").is_err());
         assert!(CommandAccessReview::new(vec![
-            item(first),
+            item(first.clone()),
             item(page("https://EXAMPLE.test:443/first")),
         ])
         .is_err());
+        let edit = ChangeIntent::SetPublicWebAudience {
+            endpoint: "https://EXAMPLE.test:443/first".into(),
+            scope: PublicWebScope::Page,
+            paired_nodes: true,
+        };
+        let from_site = |endpoint: &str| ChangeIntent::SharePublicPageFromSite {
+            endpoint: endpoint.into(), follow_delegated_providers: true,
+        };
+        assert!(CommandAccessReview::new(vec![item(first.clone()), item(edit.clone())]).is_err());
+        assert!(CommandAccessReview::new(vec![
+            item(first), item(from_site("https://EXAMPLE.test:443/first")),
+        ]).is_err());
+        let group = json!({"operation":"approve_command_access", "changes":[
+            edit, from_site("https://example.test/second"),
+        ]});
+        assert!(matches!(DraftRequest::parse(&group, "invalid"), Ok(DraftRequest::ApproveCommandAccess(_))));
+        let mut widened = group.clone();
+        widened["changes"][0]["scope"] = json!("site");
+        assert!(matches!(DraftRequest::parse(&widened, "invalid"), Ok(DraftRequest::ApproveCommandAccess(_))));
+        let site_audience = |endpoint: &str| ChangeIntent::SetPublicWebAudience {
+            endpoint: endpoint.into(),
+            scope: PublicWebScope::Site,
+            paired_nodes: true,
+        };
+        assert!(CommandAccessReview::new(vec![
+            item(site_audience("https://EXAMPLE.test:443/first")),
+            item(site_audience("https://example.test/second")),
+        ]).is_err());
+        assert!(CommandAccessReview::new(vec![
+            item(site_audience("https://example.test/")),
+            item(page("https://example.test/")),
+        ]).is_ok());
+        let mut narrowed = group;
+        narrowed["changes"][0]["paired_nodes"] = json!(false);
+        assert!(DraftRequest::parse(&narrowed, "invalid").is_err());
     }
 }

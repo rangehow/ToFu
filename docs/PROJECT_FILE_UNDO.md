@@ -1,10 +1,95 @@
 # Project command snapshots and undo
 
-The runtime owners are `lib/project_mod/run_command.py` (change observations),
+The historical runtime owners were `lib/project_mod/run_command.py` (change observations),
 `snapshot_content.py` (bounded pre-images), `modifications.py` (history and undo
 receipts), and `undo_filesystem.py` (anchored mutations and post-image evidence).
 The persisted `postImage` field follows
 [`project_undo_postimage_v1.schema.json`](../contracts/project_undo_postimage_v1.schema.json).
+
+## Native HTTP status
+
+The authenticated Turn undo route can restore a single recorded replacement
+of an existing regular file in a managed local conversation workspace. The
+completed Attempt, the owner-scoped task events and the project journal all
+need to identify the exact same file change. The owner's workspace binding
+and the recorded root device and inode determine the descriptor used for
+the restore. The current file must still match the recorded write, and a
+newer journaled change on the same path blocks the undo. A completed Turn
+advertises Undo when it recorded one eligible write and no other mutating
+tool effect. The route rechecks the journal and current file on each new undo.
+
+A managed local conversation records a successful `write_file` replacement
+within the existing project history byte limit. The resident verifies the
+owner workspace and current worker claim, then commits the existing
+`project_file_write` effect reference before publishing the replacement.
+The project journal holds the original bytes and exact staged inode under
+the file's lock. The journal commits the modification receipt after the
+filesystem rename and directory sync. The Turn file change uses the same
+change ID and root.
+
+Within an existing managed directory, the native writer can also record a
+new file. It confirms the target has no directory entry, obtains the normal
+journal acknowledgment and records verified absence in the prepared
+intent. The existing descriptor boundary publishes the staged inode with
+an exclusive link. An intervening entry causes a conflict. If the atomic link reports a name
+collision after preparation, the writer archives the original intent bytes
+under the same path lock and syncs the journal directory. The refusal then
+leaves later writes eligible, while the original command identity stays
+reserved. The completed
+journal records explicit creation and the Turn displays the existing
+structured file receipt. The live fixture records 795 bytes for one created
+file with no previous image. Creation receipts keep file removal unavailable
+until the specific inverse has an anchored authority.
+
+An undo command first records its owner, tenant, Turn, Attempt, workspace,
+change ID and requested projection revision in the same per-path journal.
+The Turn revision CAS then admits the exact pending command. The file's
+replacement uses the existing no-follow descriptor and staged-inode intent.
+A retry can resume the verified stage or recognize its completed rename.
+A newly admitted pending Turn exposes the original command ID and source
+projection revision in `fileChanges.effect.resumeRequest`. Refreshing the
+conversation makes that exact request available for an explicit Resume click.
+A changed request or projection needs another refresh. The server still
+validates the original private reservation and current workspace before
+performing any reconciliation. The public pending request disappears when the
+Turn settles. The journal keeps the original quote with its existing reservation.
+For the live fixture, projecting the request adds 101 bytes to the Undo
+reservation and 90 bytes to the Redo reservation.
+The journal records a successful inverse before settling the Turn. Once
+settled, retrying the same command reads the immutable receipt against the
+authorized Turn projection. The receipt remains available while a later
+operation holds the path lock. A pending or new command still needs that lock
+to reconcile or touch the file. The original replacement record remains available to verify
+the source change. The temporary inverse write intent is removed after its
+committed outcome is durable. The original file bytes stay in the retained
+write journal. An undo also retains the exact post-write bytes observed
+before the inverse. The original write digest and byte count verify
+that image. One immutable image is kept per source write, within the existing
+512 KiB file history limit. Later toggles can share that image. For the live
+21-byte fixture, a completed Undo and Redo retained 4,523 bytes of command
+metadata and image, including the 88-byte image record.
+
+Redo accepts the same completed Attempt and owner workspace and reads the
+image named by the last authoritative Undo receipt. It requires the current
+file to match the original preimage that Undo restored. Redo uses the same
+revision CAS, path lock, staged inode and durable settlement. Redo requires
+both the Undo receipt and its verified image. A historical Undo receipt can
+replay independently of that requirement.
+
+A lost writer confirmation can be retried with the exact storage command.
+SQLite replays its receipt. If TofuDB reports a stale projection after
+applying the nonterminal command, the resident verifies the original task
+event and its exact Attempt, projection revision and prepared tool round
+before proceeding. File publication still requires a live worker claim.
+A prepared but unsettled file intent preserves its original evidence for
+reconciliation.
+
+The retained Turn receipt can also be replayed. Wider Turn mutations and the
+Project undo and redo routes return `file_history_mutation_unsupported` when
+a valid request needs a mutation outside the native path. Wider redo needs a
+verified task snapshot and durable recovery for its anchored filesystem
+changes. The historical modules below document these disk formats.
+
 
 ## Change observations
 

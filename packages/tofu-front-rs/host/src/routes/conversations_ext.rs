@@ -29,8 +29,12 @@ use std::collections::{HashMap, HashSet};
 const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
 mod debug_messages;
+mod file_changes;
+#[cfg(unix)]
+mod managed_undo;
 mod stop;
 mod live_guidance;
+mod plan_execute;
 mod turn_attempt;
 mod turn_submit;
 #[cfg(unix)]
@@ -51,8 +55,7 @@ enum ConvExtRoute {
     TurnCreate(String),
     AttemptCreate { conv_id: String, turn_id: String },
     AttemptAbort(String),
-    FileChangesUndo { conv_id: String, turn_id: String },
-    FileChangesRedo { conv_id: String, turn_id: String },
+    FileChanges { conv_id: String, turn_id: String, operation: &'static str },
     PlanExecute { conv_id: String, turn_id: String },
     ChatAbortConv(String),
 }
@@ -107,16 +110,13 @@ fn match_route(method: &Method, path: &str) -> Option<ConvExtRoute> {
                 turn_id: percent_decode_segment(raw_tid)?,
             })
         }
-        (&Method::POST, [_, "turns", raw_tid, "file-changes", "undo"]) if !raw_tid.is_empty() => {
-            Some(ConvExtRoute::FileChangesUndo {
+        (&Method::POST, [_, "turns", raw_tid, "file-changes", operation @ ("undo" | "redo")])
+            if !raw_tid.is_empty() =>
+        {
+            Some(ConvExtRoute::FileChanges {
                 conv_id,
                 turn_id: percent_decode_segment(raw_tid)?,
-            })
-        }
-        (&Method::POST, [_, "turns", raw_tid, "file-changes", "redo"]) if !raw_tid.is_empty() => {
-            Some(ConvExtRoute::FileChangesRedo {
-                conv_id,
-                turn_id: percent_decode_segment(raw_tid)?,
+                operation: if *operation == "undo" { "undo" } else { "redo" },
             })
         }
         (&Method::POST, [_, "turns", raw_tid, "plan", "execute"]) if !raw_tid.is_empty() => {
@@ -537,38 +537,14 @@ pub(crate) async fn handle(
                 Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
             }
         }
-        ConvExtRoute::FileChangesUndo { conv_id, turn_id }
-        | ConvExtRoute::FileChangesRedo { conv_id, turn_id }
-        | ConvExtRoute::PlanExecute { conv_id, turn_id } => {
-            let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
-                Ok(o) => o,
-                Err(r) => return Some(r),
-            };
-            if let Err(msg) = parse_json_body(body, headers, false, false, None) {
-                return Some(v4_bad_request(method, &msg, path, request_id));
-            }
-            match load_conversation_meta(routes, owner, &conv_id, false).await {
-                Ok(None) => {
-                    return Some(v4_not_found(
-                        method,
-                        "Conversation not found",
-                        path,
-                        request_id,
-                    ));
-                }
-                Ok(Some(_)) => {}
-                Err(err) => return Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
-            let mut turn_q = Map::new();
-            turn_q.insert("conversation_id".to_owned(), Value::String(conv_id));
-            turn_q.insert("turn_id".to_owned(), Value::String(turn_id));
-            turn_q.insert("user_id".to_owned(), Value::from(owner));
-            match routes.query("turn.get", turn_q).await {
-                Ok(Value::Null) => Some(v4_not_found(method, "Turn not found", path, request_id)),
-                Ok(_) => None,
-                Err(err) => Some(v4_storage_problem(method, &err, path, request_id, false)),
-            }
-        }
+        ConvExtRoute::PlanExecute { conv_id, turn_id } => Some(plan_execute::execute(
+            routes, method, path, headers, body, principal, request_id, request_started_at_ms, &conv_id, &turn_id,
+        ).await),
+        ConvExtRoute::FileChanges { conv_id, turn_id, operation } => Some(
+            file_changes::mutate_or_replay(
+                routes, method, path, headers, body, principal, request_id, &conv_id, &turn_id, operation,
+            ).await,
+        ),
         ConvExtRoute::AttemptAbort(attempt_id) => {
             let owner = match require_scope_opt(method, path, principal, "chat", request_id) {
                 Ok(o) => o,

@@ -274,3 +274,129 @@ it('uses the same removal key after a lost response and refreshes the owner book
   expect(keys[0]).toBe(keys[1]);
   await vi.waitFor(() => expect(document.getElementById('tradingTransactionRows')?.textContent).toContain('settled sale'));
 });
+
+it('searches public assets through the app mount and fills the unsaved holding draft', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (path: RequestInfo | URL, init?: RequestInit) => {
+    let data: object = {available_cash: 100, cash_version: '1', holdings: []};
+    if (String(path).includes('/search?')) {
+      expect(init?.method).toBe('GET');
+      expect(String(path)).toBe('/proxy/15000/api/v4/trading/search?q=000001');
+      data = {
+        results: [
+          {code: '000001', name: '平安银行', market: 'SZ', type: '股票'},
+          {code: '000001', name: '<b>华夏成长</b>', market: 'fund', type: '基金'},
+        ],
+        unavailable_sources: [],
+      };
+    }
+    return new Response(JSON.stringify({data, meta: {requestId: 'asset-search-test'}}), {
+      headers: {'Content-Type': 'application/json'},
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+  document.querySelector<HTMLDetailsElement>('#tradingPortfolio')!.open = true;
+  await vi.waitFor(() => expect(document.getElementById('tradingPortfolioContent')?.hidden).toBe(false));
+
+  const panel = document.querySelector<HTMLDetailsElement>('#tradingAssetSearch')!;
+  const search = panel.querySelector('form')!;
+  search.querySelector('input')!.value = '000001';
+  search.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+  await vi.waitFor(() => expect(panel.querySelectorAll('li')).toHaveLength(2));
+  expect(panel.querySelector('ul b')).toBeNull();
+  panel.querySelector<HTMLButtonElement>('li:last-child button')!.click();
+  expect(document.querySelector<HTMLInputElement>('#tradingAddHolding [name="symbol"]')?.value).toBe('000001');
+  expect(document.querySelector<HTMLInputElement>('#tradingAddHolding [name="asset_name"]')?.value).toBe('<b>华夏成长</b>');
+  expect(fetch.mock.calls.every(([, options]) => options?.method === 'GET')).toBe(true);
+});
+
+it('reads and renders terminal performance on disclosure for the selected proxied replay', async () => {
+  const run = '00000000-0000-0000-0000-000000000701';
+  window.history.replaceState(null, '', `/proxy/15000/trading.html?run=${run}`);
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const data = String(input).endsWith('/performance')
+      ? {
+        run_id: run, status: 'complete', first_equity: 100, final_equity: 85,
+        total_return_pct: -15, drawdown: {percent: 20}, total_fees: 2,
+        risk: {
+          annualized_return_pct: -18.52, annualized_volatility_pct: 15.25, sharpe_ratio: -0.521,
+          sortino_ratio: -0.411, calmar_ratio: -0.926, profit_factor: null, win_rate_pct: 25,
+        },
+        equity_curve: [
+          {date: '2024-01-05', equity: 100, cash: 100},
+          {date: '2024-01-08', equity: 85, cash: 85},
+        ],
+      }
+      : {run_id: run, status: 'complete'};
+    return new Response(JSON.stringify({data, meta: {requestId: 'performance-test'}}), {
+      headers: {'Content-Type': 'application/json'},
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+
+  const panel = document.querySelector<HTMLDetailsElement>('#tradingReplayPerformance')!;
+  await vi.waitFor(() => expect(panel.hidden).toBe(false));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  panel.open = true;
+  await vi.waitFor(() => expect(panel.querySelector('section')?.hidden).toBe(false));
+  expect(panel.querySelector('[data-field="equity"]')?.textContent).toBe('85');
+  expect(panel.querySelector<HTMLElement>('#tradingReplayRisk')?.hidden).toBe(false);
+  expect(panel.querySelector('[data-field="profit_factor"]')?.textContent).toBe('—');
+  expect(panel.querySelector('[data-field="annualized_volatility_pct"]')?.textContent).toBe('15.25%');
+  expect(panel.querySelector('tbody tr:last-child')?.textContent).toBe('2024-01-088585');
+  expect(fetch.mock.calls.map(([path]) => String(path))).toEqual([
+    `/proxy/15000/api/v4/trading/replays/${run}`,
+    `/proxy/15000/api/v4/trading/replays/${run}/performance`,
+  ]);
+});
+
+it('loads the benchmark separately and ignores a response for the previous replay', async () => {
+  const first = '00000000-0000-0000-0000-000000000701';
+  const second = '00000000-0000-0000-0000-000000000702';
+  window.history.replaceState(null, '', `/proxy/15000/trading.html?run=${first}`);
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const response = (data: object) => new Response(JSON.stringify({data, meta: {requestId: 'benchmark-test'}}), {
+    headers: {'Content-Type': 'application/json'},
+  });
+  let finishFirst: (value: Response) => void = () => {};
+  const fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const path = String(input);
+    const run = path.includes(first) ? first : second;
+    if (!path.endsWith('/benchmark')) return response({run_id: run, status: 'complete'});
+    if (run === first) return new Promise<Response>(resolve => { finishFirst = resolve; });
+    return response({
+      run_id: run, index_id: '1.000300', index_name: 'CSI 300', source: 'retained_archive',
+      benchmark_return_pct: 10, replay_return_pct: 8, alpha_pct: -2,
+      curve: [{date: '2024-01-05', equity: 108, index_close: 330, index_equity: 110}],
+    });
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingReplay(document.getElementById('tradingReplay')!, createPluginHost(document));
+
+  const panel = document.querySelector<HTMLDetailsElement>('#tradingReplayBenchmark')!;
+  await vi.waitFor(() => expect(panel.hidden).toBe(false));
+  expect(fetch).toHaveBeenCalledTimes(1);
+  panel.open = true;
+  await vi.waitFor(() => expect(fetch.mock.calls.some(([path]) => String(path).endsWith('/benchmark'))).toBe(true));
+  const form = document.querySelector<HTMLFormElement>('#tradingReplayQuery')!;
+  form.querySelector<HTMLInputElement>('input[name="run"]')!.value = second;
+  form.dispatchEvent(new Event('submit', {cancelable: true}));
+  await vi.waitFor(() => expect(panel.querySelector('[data-field="index"]')?.textContent).toBe('CSI 300'));
+  finishFirst(response({run_id: first, index_name: 'Obsolete'}));
+  await vi.waitFor(() => expect(panel.querySelector('tbody tr')?.textContent).toBe('2024-01-05108330110'));
+  expect(panel.querySelector('[data-field="index"]')?.textContent).toBe('CSI 300');
+  expect(panel.querySelector('[data-field="alpha"]')?.textContent).toBe('-2%');
+  expect(fetch.mock.calls.map(([path]) => String(path))).toEqual([
+    `/proxy/15000/api/v4/trading/replays/${first}`,
+    `/proxy/15000/api/v4/trading/replays/${first}/benchmark`,
+    `/proxy/15000/api/v4/trading/replays/${second}`,
+    `/proxy/15000/api/v4/trading/replays/${second}/benchmark`,
+  ]);
+});

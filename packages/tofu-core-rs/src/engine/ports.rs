@@ -128,6 +128,8 @@ pub struct PreparedHumanGuidance<'a> {
 
 /// Serializes a live tool event through the owning Session and acknowledges
 /// only events committed to the same stream as its tool intent.
+pub(super) const FILE_WRITE_PREPARED: &str = "project_file_write_prepared";
+
 pub type ToolEventPublisher = std::sync::Arc<
     dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>> + Send + Sync,
 >;
@@ -139,6 +141,11 @@ pub struct WorkingFactInput {
 }
 
 pub trait ToolPort: Send + Sync {
+    /// Plan Mode rejects provider tool output before tool announcement or entry.
+    fn planner_text_only(&self) -> bool {
+        false
+    }
+
     fn attended_tool_limit(&self) -> Option<u64> {
         None
     }

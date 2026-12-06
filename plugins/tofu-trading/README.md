@@ -17,7 +17,8 @@ Run from a manager-issued storage connection file for the replay owner. Pass a
 JSON scenario with a UUID `run_id`, replay `config`, dated `bars`, and optional
 `decisions` keyed by decision date and a fee policy. The runner emits one JSON
 line per newly settled day after the checkpoint and receipt commit together,
-followed by a run status line. The status and day commands read the accepted
+followed by one terminal run status for an opened run, including cancellation.
+The status and day commands read the accepted
 records without reopening the scenario. Pass `-` in place of `SCENARIO.json` to
 read the same scenario document from standard input. Both entry points use
 the shared scenario runner and receipt publisher.
@@ -28,11 +29,29 @@ reader requires bars for each symbol within the configured dates. It uses the
 retained NAV for the close and preserves unavailable opens. Archived inputs
 come from the same configured storage authority and enter the run fingerprint.
 
-Open **归档行情** on the trading page to read the same historical observations
-used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
+To fill the code and name of a new holding, open **搜索标的** inside the
+holding editor. Public catalogue results distinguish Shanghai, Shenzhen,
+and open-end funds. Selecting a result fills the holding draft. The usual
+holding form confirms and saves it.
+
+Open **历史行情** and select a source. The local archive reads the same
+observations used by the replay runner. Selecting Shanghai, Shenzhen or an
+open-end fund reads historical observations from Eastmoney for the supplied
+dates. The page identifies unadjusted exchange prices and published fund NAV.
+The provider view reads directly and does not write to the simulation archive.
+
+`GET /api/v4/trading/nav_history` takes a symbol and
 a pair of inclusive dates, or the legacy `days` range ending on the server’s
 local calendar date. It returns the observed close or NAV in date order.
 An unavailable opening price appears as an empty cell.
+The archive reader accepts the retired import’s signed integer primary keys
+and symbol/date keys. When a date has both, the symbol/date record wins.
+Repeated integer-key dates use the greatest original ID. Multi-symbol replay
+shares the legacy key scan and uses the same date selection as the page.
+
+Open **归档数据覆盖** to check a set of symbols and an inclusive interval
+before running a replay. The report uses the retained archive to count
+prices, indices, macro observations and dated intelligence.
 
 ```sh
 tofu-trading run STORAGE.json SCENARIO.json
@@ -41,12 +60,36 @@ tofu-trading day STORAGE.json RUN_ID YYYY-MM-DD
 tofu-trading cancel STORAGE.json RUN_ID
 ```
 
+Open **正在处理的回放** to find queued and running scripted jobs after navigation
+or a restart. GET `/api/v4/trading/replay-jobs` reads the owner’s active jobs.
+Each link opens the durable status and cancellation controls for that run.
+
 Use **交易** in the application header or open `/trading.html` to view a run.
 Enter its ID and optionally a trading date. The page reads the owner-scoped
 status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 `GET /api/v4/trading/replays/{run_id}/days/{date}`. The account needs the `tasks`
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
+The status endpoint requests a thin projection from the selected authority.
+It reads the retained run’s status without transmitting the replay checkpoint
+over storage.v2. Older authorities can still return their existing run row.
+
+Open **回放表现** after a run completes or is cancelled to view the accepted
+equity and cash curve and cumulative fees. The report API uses first observed
+equity for return and the shared observed-equity drawdown calculation.
+Lost or inconsistent accepted receipts cause an integrity error.
+
+
+Install the compiled `tofu-trading` executable next to the resident executable
+or on its startup PATH to enable **运行历史回放**. Upload the same scenario JSON
+used by the command line. The server admits an owner-bound job through
+`POST /api/v4/trading/replays` once per run UUID and immutable scenario.
+Use **刷新状态** to read the job or **取消** to request cancellation. The
+job receipt is accessible at `GET /api/v4/trading/replay-jobs/{run_id}`.
+Each accepted job retains the scenario once in the shared worker queue.
+The payload follows the storage worker protocol’s size limit. Accepted days
+are published through the replay receipt endpoints and remain available
+when the job is cancelled.
 
 Open **持仓** on the same page to read saved positions and available cash.
 `GET /api/v4/trading/holdings` projects the owner’s book records in purchase
@@ -73,6 +116,17 @@ commits the removal with a sell entry at the retained purchase price and an
 immutable acceptance receipt. Available cash has its own update command. The
 journal uses the application server’s local calendar date.
 
+Use **清空当前持仓** to review and remove the displayed holding versions.
+The server saves the exact selection before processing it. Each accepted
+removal records its sale at book price and preserves an independent retry
+receipt. A newer version or missing holding is returned for review.
+The complete result stays available under the same `Idempotency-Key`.
+An interrupted browser can resume the saved selection without sending a
+new snapshot. The book remains scoped to the authenticated owner.
+A clear retains one plan for its exact selection and final result. The
+three-selection fixture retains 285 JSON payload bytes after settlement,
+excluding the storage key, envelope and each sale’s existing receipt.
+
 Use **保存** beside available cash to update its retained book amount.
 `GET /api/v4/trading/cash` returns the current amount and row version.
 `POST /api/v4/trading/cash` accepts `amount` and the previously read
@@ -83,6 +137,17 @@ latest committed version.
 Open **交易记录** to view recent book transactions. The
 `GET /api/v4/trading/transactions` route reads verified rows in the current
 owner’s partition and preserves the retained journal’s 200-entry window.
+
+Open **归档模拟** to read an imported simulator session, its report and its
+decision journal. The page lists recent session IDs and accepts a bookmarked
+`sim` query parameter or a manually entered ID. Both native storage authorities
+scan compact indexes over the existing migrated rows and preserve their
+original identifiers and order. The journal query parameter `type` selects
+entries such as `step_summary` in ascending date order.
+
+Open **归档策略** to read saved strategy definitions and their historical
+win rate, average return and observation count. Analytics join observations
+to an existing owned strategy before computing its results.
 
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day

@@ -5,7 +5,13 @@ import { readBrowserStorage } from './core/browser-storage';
 import { _applyI18n, ready, t } from './i18n';
 import { createPluginHost, type PluginHostV1 } from './plugins/ports';
 import { mountTradingHoldings } from './trading-holdings';
+import { mountTradingReplayJob } from './trading-replay-jobs';
+import { mountTradingReplayBenchmark } from './trading-replay-benchmark';
+import { mountTradingReplayPerformance } from './trading-replay-performance';
 import { mountTradingTransactions } from './trading-transactions';
+import { mountTradingStrategyArchive } from './trading-strategy-archive';
+import { mountTradingSimArchive } from './trading-sim-archive';
+import { mountTradingCoverage } from './trading-market-coverage';
 import { mountTradingMarketHistory } from './trading-market-history';
 
 const STATUS_LABEL = {
@@ -17,7 +23,13 @@ const STATUS_LABEL = {
 export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void {
   const refreshJournal = mountTradingTransactions(root, host);
   mountTradingHoldings(root, host, refreshJournal);
+  mountTradingStrategyArchive(root, host);
+  mountTradingSimArchive(root, host);
+  mountTradingCoverage(root, host);
   mountTradingMarketHistory(root, host);
+  mountTradingReplayJob(root, host);
+  const selectPerformance = mountTradingReplayPerformance(root, host);
+  const selectBenchmark = mountTradingReplayBenchmark(root, host);
   const form = root.querySelector<HTMLFormElement>('#tradingReplayQuery');
   const run = form?.querySelector<HTMLInputElement>('[name="run"]');
   const date = form?.querySelector<HTMLInputElement>('[name="date"]');
@@ -40,6 +52,8 @@ export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void 
     submit.disabled = true;
     status.textContent = t('compactionViewer.loading');
     result.hidden = true;
+    selectPerformance(null);
+    selectBenchmark(null);
     try {
       const [replay, receipt] = await Promise.all([
         host.api.trading.replayStatus(runId, controller.signal),
@@ -47,6 +61,10 @@ export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void 
       ]);
       if (controller.signal.aborted) return;
       status.textContent = t(STATUS_LABEL[replay.status]);
+      if (replay.status !== 'running') {
+        selectPerformance(replay.run_id);
+        selectBenchmark(replay.run_id);
+      }
       if (receipt) {
         const balance = receipt.report.cash;
         cash.textContent = typeof balance === 'number' && Number.isFinite(balance) ? String(balance) : '—';

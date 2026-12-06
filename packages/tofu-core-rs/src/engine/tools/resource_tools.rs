@@ -12,13 +12,13 @@ use tofu_resource_fabric::changes::{
     NamedServiceMoveRequest, PairedWorkspaceRequest, PairedWorkspaceReview, Settlement, NAMESPACE,
 };
 use tofu_resource_fabric::{
-    inventory::NativeNodeProjection, placement_advice, registered, workspace::binding_uri,
+    inventory::NativeNodeProjection, migration::selection::WorkspaceMoveSelection, placement_advice, registered, workspace::binding_uri,
     workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest}, NodeId,
 };
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. Set placement.workspace_move to check the destination's command access, required runtimes and shared services. Omit its destination_node to find a different node for those requirements. If the only remaining prerequisite is service approval, use the returned network service reviews and recheck placement after approval. Set workspace_exec in the move selector only if the owner asks to approve target execution with the move. When the owner asks to move, open the review with the returned workspace_move.review_request. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -429,7 +429,7 @@ impl ProductionToolPort {
             }}),
             json!({"type": "function", "function": {
                 "name": "resource_change",
-                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use extend_named_service_access with the review_request from placement or command admission to add one paired node to an existing service. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. When a command or placement result already shows several approvals, use its combined owner review. Never request credentials in chat.",
+                "description": "Prepare a resource registration, public webpage, site, or named HTTP or TCP service sharing or revocation, workspace move, service endpoint cutover, model endpoint move, OCI deployment, rollback, or Colab runtime request. For public web sharing, pass the URL as endpoint. The owner review covers that exact public scope and current or future paired providers that delegate public web access to this Home. Choose share_public_site or revoke_public_site only when the user requests the whole site. A site covers the same scheme, host and port. Use register_workspace with paired_workspace and a node name to register an advertised directory. Use directory_id from discoveries, or its name or exact path if needed. Use set_workspace_requirements with workspace and workspace_requirements only when the owner asks to remember toolchains or service bindings for future placement. An empty workspace_requirements object clears them. Use move_workspace with selection for the workspace name or binding address and destination node name. Include the exact directory only when needed to disambiguate. Use share_named_service with an advertised service ID or tofu://service address to review access to an HTTP or TCP service. Supply an endpoint only when the user chose one or several offers need disambiguation. Use extend_named_service_access with the review_request from placement or command admission to add one paired node to an existing service. Use move_service with the service ID and destination_node to move an approved named service. Its address and existing access follow the move. For a directly registered external service, move_service instead takes a destination URL. Use the protocol-specific revocation with the service ID. For named services and public web shares, set paired_nodes when the owner asks to share with this Home’s paired nodes too. For Colab, pass only required hardware constraints. Opening the review prefers an existing runtime and asks for approval for any new allocation. Return the review link. When a command or placement result already shows several approvals, use its combined owner review. Never request credentials in chat.",
                 "parameters": change_schema()
             }}),
         ]
@@ -929,9 +929,11 @@ fn change_schema() -> Value {
     let operations = [
         "register_ssh",
         "register_workspace",
+        "set_workspace_requirements",
         "enable_workspace_execution",
         "register_service",
         "share_public_page",
+        "share_public_page_from_site",
         "revoke_public_page",
         "share_public_site",
         "revoke_public_site",
@@ -955,7 +957,7 @@ fn change_schema() -> Value {
         "type": "object",
         "properties": {
             "operation": {"type": "string", "enum": operations},
-            "workspace":{"type":"string","description":"For enable_workspace_execution, supply the registered writable workspace name, ID, or tofu://workspace binding URI. This follows the current binding without requiring a host or path."},
+            "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address for set_workspace_requirements or enable_workspace_execution."},
             "paired_workspace":{
                 "type":"object",
                 "description":"Register a directory advertised by a paired node. Use this or the explicit registration fields.",
@@ -969,17 +971,7 @@ fn change_schema() -> Value {
                 },
                 "required":["node"],"additionalProperties":false
             },
-            "selection":{
-                "type":"object","description":"Resolve a move_workspace by name or address. A writable directory advertised by a paired node can be registered in the same review. Supply this or the workspace and target IDs.",
-                "properties":{
-                    "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address."},
-                    "destination_node":{"type":"string","description":"Registered destination node name or ID."},
-                    "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
-                    "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
-                    "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."}
-                },
-                "required":["workspace","destination_node"],"additionalProperties":false
-            },
+            "selection":WorkspaceMoveSelection::schema("Resolve a move_workspace by name or address. A writable directory advertised by a paired node can be registered in the same review. Supply this or the workspace and target IDs."),
             "workspace_id":{"type":"string","description":"The stable workspace ID to move."},
             "alias":{"type":"string","description":"The binding to move or enable for execution when a workspace has several and the target is not already specified."},
             "target_resource_id":{"type":"string","description":"The registered workspace resource that will receive the verified copy."},
@@ -1042,8 +1034,18 @@ fn change_schema() -> Value {
         "additionalProperties": false
     });
     let properties = &mut schema["properties"];
+    properties["workspace_requirements"] = tofu_resource_fabric::workspace::WorkspaceRequirements::schema();
+    properties["follow_delegated_providers"] = json!({
+        "type": "boolean",
+        "description": "For share_public_page_from_site, copy this field from the placement review request when present. The page inherits the existing site provider policy."
+    });
     properties["consumer"] = json!({"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."});
     properties["grant"] = json!({"type":"string","description":"Approval snapshot from extend_named_service_access review_request."});
+    properties["offer_digest"] = json!({
+        "type":"string",
+        "pattern":"^[a-f0-9]{64}$",
+        "description":"For share_named_service, copy this value from review_request when present. It selects the exact endpoint verified by placement."
+    });
     schema
 }
 
@@ -1264,8 +1266,15 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     };
     let empty_config = serde_json::Map::new();
     let config = config["value"].as_object().unwrap_or(&empty_config);
+    if let Err(message) = intent.validate_workspace_requirements_change(config) {
+        return draft_error(&message);
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-    let workspace_execution_review = match intent.review_workspace_execution(config, now) {
+    let execution_review = match &workspace_move_review {
+        Some(review) => review.destination_execution_review(config, now),
+        None => intent.review_workspace_execution(config, now),
+    };
+    let workspace_execution_review = match execution_review {
         Ok(review) => review,
         Err(message) => return draft_error(&message),
     };

@@ -165,6 +165,23 @@ export interface FabricSharedResource {
   authorized: boolean;
 }
 
+export interface ResourceNetworkRouteScope {
+  network: string;
+  workspace?: string;
+}
+
+export interface ResourceNetworkRouteAdvice {
+  evidence: 'authorized_resource_placement';
+  network: {
+    consumer: string;
+    target: string;
+    mode?: 'service_relay';
+    state?: 'approval_required';
+    provider?: string;
+    protocol?: string;
+  };
+}
+
 export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
 
 export interface FabricNetworkResourceProvider {
@@ -252,7 +269,7 @@ export interface FabricResourceCenter {
   services: FabricServiceSummary[];
   reachability_matrix?: FabricReachabilityMatrix;
   network_exports?: FabricSharedResource[];
-  delegated_public_web?: { target: string; paired_nodes: boolean }[];
+  delegated_public_web?: { target: string; paired_nodes: boolean; from_site?: boolean }[];
   network_resources?: FabricNetworkResource[];
   discovered?: {
     workspaces?: { node_id: string; directory_id: string; name: string }[];
@@ -544,6 +561,7 @@ type SingleResourceChangeIntent =
       port?: number; name?: string; known_hosts?: string; workspace_root?: string; workspace_write?: boolean }
   | { operation: 'register_service'; name: string; endpoint: string }
   | { operation: 'share_public_page'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
+  | { operation: 'share_public_page_from_site'; endpoint: string; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_page'; endpoint: string }
   | { operation: 'share_public_site'; endpoint: string; paired_nodes?: boolean; follow_delegated_providers?: boolean }
   | { operation: 'revoke_public_site'; endpoint: string }
@@ -557,6 +575,8 @@ type SingleResourceChangeIntent =
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
       native?: { node_id: string; root_id: string; filesystem_id: string } }
+  | { operation: 'set_workspace_requirements'; workspace: string;
+      workspace_requirements: { runtimes?: string[]; services?: Record<string, string> } }
   | { operation: 'enable_workspace_execution'; workspace: string; alias?: string }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
@@ -575,13 +595,26 @@ export interface NamedServiceOfferSelector {
 
 export type DiscoveredResourceReview =
   | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
-  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector }
+  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector; offer_digest?: string }
   | { operation: 'extend_named_service_access'; service_id: string; consumer: string; grant: string };
 
 export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;
 
 export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeIntent | DiscoveredResourceReview,
-  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_named_service' }> | ServiceAccessReviewRequest;
+  { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_public_page_from_site' | 'share_named_service' }>
+  | ServiceAccessReviewRequest
+  | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: true };
+
+export interface WorkspaceMoveReviewRequest {
+  operation: 'move_workspace';
+  selection: {
+    workspace: string;
+    destination_node: string;
+    destination_directory: string;
+    placement_digest: string;
+    workspace_exec?: true;
+  };
+}
 
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';
@@ -598,9 +631,10 @@ interface CommandAccessPreviewItem {
   preview: {
     address?: string;
     node_name?: string;
+    site?: string;
     intent: Extract<SingleResourceChangeIntent, {
       operation: 'enable_workspace_execution' | 'share_public_page' | 'share_http_service'
-        | 'share_tcp_service' | 'extend_named_service_access';
+        | 'share_public_page_from_site' | 'share_tcp_service' | 'extend_named_service_access' | 'set_public_web_audience';
     }>;
   };
   workspace_execution_review?: WorkspaceExecutionReview;
@@ -612,7 +646,8 @@ export type ResourceChangeIntent = SingleResourceChangeIntent | {
   follow_delegated_providers: boolean;
 };
 
-export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview | CommandAccessReviewRequest;
+export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview
+  | CommandAccessReviewRequest | WorkspaceMoveReviewRequest;
 
 export interface ResourceReviewOrigin {
   conversation_id: string;
@@ -630,7 +665,7 @@ export interface ResourceChange {
   state: 'awaiting_confirmation' | 'model_endpoint_reviewed' | 'applying' | 'applied' | 'revision_changed' | 'needs_reconciliation' | 'colab_offered' | 'colab_failed';
   base_revision: number;
   revision: number | null;
-  preview: { resource_id?: string; address?: string; node_name?: string; intent: ResourceChangeIntent };
+  preview: { resource_id?: string; address?: string; node_name?: string; site?: string; intent: ResourceChangeIntent };
   colab?: { spec: ColabSpec; runtime?: string; outcome?: 'created' | 'reused'; provider_code?: number };
   oci_service?: { container_id?: string | null; endpoint?: string | null; resource_id?: string | null; reason?: string | null };
   model_endpoint?: {

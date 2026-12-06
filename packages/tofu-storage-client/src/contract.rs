@@ -440,7 +440,7 @@ mod contract_tests {
 }
 
 /// Owner-scoped native paper build task records.
-pub const PAPER_BUILD_TASK_NAMESPACE: &str = "paper.build.task.v1";
+pub use tofu_db::paper_build_viewer::TASK_NAMESPACE as PAPER_BUILD_TASK_NAMESPACE;
 
 pub const ENVIRONMENT_GET: &str = "plugin.tofu.environments.get";
 pub const ENVIRONMENT_PUT: &str = "plugin.tofu.environments.put";
@@ -494,6 +494,17 @@ impl TradingMarketArchive {
         pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[symbol, date]).ok()?)
     }
 
+    /// The retired importer stored the SQLite primary key, a signed row ID.
+    pub fn legacy_id_key(&self, id: i64) -> Option<String> {
+        pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[id]).ok()?)
+    }
+
+    pub(crate) fn legacy_id_prefixes(&self) -> [String; 2] {
+        // A base64url-encoded JSON integer tuple starts with Wz for a digit
+        // after '[' and Wy0 for '-' followed by a digit.
+        [format!("{}Wz", self.key_prefix), format!("{}Wy0", self.key_prefix)]
+    }
+
     /// The archive key packs a JSON [symbol, date] tuple. Encode only its
     /// complete Base64 groups through the end of the symbol, so the prefix
     /// covers all dated keys for exactly this symbol.
@@ -516,6 +527,14 @@ impl TradingMarketArchive {
     pub(crate) fn contains_key_prefix(&self, prefix: &str) -> bool {
         prefix.len() <= 512 && prefix.strip_prefix(&self.key_prefix).is_some_and(is_trading_key_suffix)
     }
+}
+
+/// The legacy coverage datasets use signed SQLite row IDs.
+pub fn trading_coverage_key(
+    dataset: &tofu_db::trading_market_coverage_contract::Dataset,
+    id: i64,
+) -> Option<String> {
+    pack_trading_row_key(&dataset.prefix(), &serde_json::to_vec(&[id]).ok()?)
 }
 
 pub fn trading_list_limit() -> usize {
@@ -569,6 +588,18 @@ pub fn trading_key_in_owner_scope(owner: u64, key: &str) -> bool {
 
 pub fn canonical_trading_run_id(raw: &str) -> Option<String> {
     uuid::Uuid::parse_str(raw).ok().map(|id| id.to_string())
+}
+
+/// The composite day receipts of exactly one canonical run. The JSON prefix
+/// ends at a base64 group boundary, so seeking it matches every run day key.
+pub fn trading_replay_step_prefix(owner: u64, run: &str) -> Option<String> {
+    if canonical_trading_run_id(run)?.as_str() != run {
+        return None;
+    }
+    let scope = trading_owner_prefix(owner, tofu_db::trading_replay_read::STEP_TABLE)?;
+    let tuple_prefix = format!("[\"{run}\"");
+    debug_assert_eq!(tuple_prefix.len() % 3, 0);
+    pack_trading_row_key(&scope, tuple_prefix.as_bytes())
 }
 
 /// Encode the original versioned trading row identity.

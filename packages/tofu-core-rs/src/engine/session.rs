@@ -48,13 +48,13 @@ use super::intent_stall::{
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
-    StoreError, StreamItem, ToolPort, WorkingFactWireInput,
+    StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
-use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
+use super::redaction::{redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
 use super::steer::{delivery_record, inject_steers, take_steers, SteerLedger};
 use super::tool_effect::{
-    decide_entry, plan_effect, project_failure, settle_effect, EffectScope, EntryDecision,
+    decide_entry, intent_event, plan_effect, project_failure, settle_effect, EffectScope, EntryDecision,
     EntryRefusal, ExecutionEffect, FailureContext, RecoveryPolicy, ToolFailure, TypedToolError,
     INTENT_NOT_ACKNOWLEDGED,
 };
@@ -574,8 +574,9 @@ impl Loop<'_> {
                 .fallback
                 .begin_request(in_refused_tool_loop)
                 .to_string();
+            let planner_text_only = self.ports.tools.planner_text_only();
             let mut request = ProviderRequest {
-                allow_tools: true,
+                allow_tools: !planner_text_only,
                 model,
                 messages: self.trace.messages.clone(),
                 round,
@@ -600,7 +601,7 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let enable_spec = self.runtime.enable_streaming_tool_exec
+            let enable_spec = !planner_text_only && self.runtime.enable_streaming_tool_exec
                 && attempt == 0
                 && self.tool_limit.is_none();
             let enable_repair = self.runtime.enable_tool_input_repair;
@@ -631,6 +632,10 @@ impl Loop<'_> {
                             }
                         }
                         StreamItem::ToolCall(call) => {
+                            if planner_text_only {
+                                announced.push(call);
+                                return;
+                            }
                             // A round's first attempt announces each call as it
                             // streams, durably, before the stream ends.
                             if attempt == 0 {
@@ -719,6 +724,21 @@ impl Loop<'_> {
                     }
                 }
                 return RoundEnd::Stopped { partial: streamed };
+            }
+            if planner_text_only && (!announced.is_empty() || matches!(
+                &outcome,
+                ProviderOutcome::Completed { tool_calls, finish_reason, .. }
+                    if !tool_calls.is_empty() || finish_reason == "tool_calls"
+            )) {
+                if let ProviderOutcome::Completed { usage, .. } = &outcome {
+                    self.record_reply_usage(round, &request.model, usage);
+                }
+                self.reset_live_text(round, &streamed);
+                return RoundEnd::Failed {
+                    finish_reason: "error".into(),
+                    kind: "planning_tool_call".into(),
+                    detail: "Plan Mode admits text responses only".into(),
+                };
             }
             let text_only = announced.is_empty() && !streamed_thinking && fact_input.is_none();
             if let ProviderOutcome::Dropped { detail, .. } = outcome {
@@ -1135,6 +1155,12 @@ impl Loop<'_> {
                 }
             }
         }
+        let issued: HashMap<_, _> = admitted.iter()
+            .filter(|(index, _, _)| effective_calls[*index].name == "write_file"
+                && tools.requires_live_events("write_file"))
+            .map(|(index, effect, _)| (*index, effect.clone()))
+            .collect();
+        let mut prepared_files = HashMap::new();
         let runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
             let (events, live_events) = std::sync::mpsc::channel();
             let handles: Vec<_> = admitted
@@ -1150,7 +1176,7 @@ impl Loop<'_> {
                                     let tool_call_id = call.id.clone();
                                     let publish = std::sync::Arc::new(move |kind, fields: Value| {
                                         let (complete, ack) = std::sync::mpsc::sync_channel(1);
-                                        events.send((kind, fields, tool_call_id.clone(), complete))
+                                        events.send((index, kind, fields, tool_call_id.clone(), complete))
                                             .ok().map(|()| ack)
                                     });
                                     tools.run_with_live_events(call, round, &effect.operation_id, publish, cancel)
@@ -1165,7 +1191,32 @@ impl Loop<'_> {
                 })
                 .collect();
             drop(events);
-            for (kind, fields, tool_call_id, ack) in live_events {
+            for (index, kind, fields, tool_call_id, ack) in live_events {
+                if kind == FILE_WRITE_PREPARED {
+                    let accepted = if let Some(effect) = issued.get(&index)
+                        .filter(|effect| !prepared_files.contains_key(&index)
+                            && fields["kind"] == "project_file_write"
+                            && fields["changeId"] == effect.operation_id
+                            && !cancel.is_cancelled())
+                    {
+                        let mut effect = effect.clone();
+                        effect.recovery = RecoveryPolicy::Reconcile;
+                        effect.reconciliation = Some(fields);
+                        let intent = intent_event(&effective_calls[index], i64::from(round), &effect);
+                        if self.commit_pending_events()
+                            && self.retry_transient(|store| store.commit_tool_intent(&intent)).is_ok()
+                        {
+                            prepared_files.insert(index, effect);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let _ = ack.send(accepted);
+                    continue;
+                }
                 let mut fields = self.ports.redactor.redact_value(self.config.owner_user_id, &fields);
                 fields["roundNum"] = json!(round);
                 fields["toolCallId"] = json!(tool_call_id);
@@ -1184,14 +1235,22 @@ impl Loop<'_> {
         for (index, effect, run) in runs {
             settled[index] = Some((effect, run));
         }
-        for (call, slot) in effective_calls.iter().zip(settled) {
+        for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
             let (effect, run) = slot.expect("every call is planned");
+            let effect = prepared_files.remove(&index).unwrap_or(effect);
             self.settle_tool(round, call, effect, run);
         }
     }
 
     fn settle_tool(&mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun) {
         let owner = self.config.owner_user_id;
+        let creation_receipt = match (&run, effect.reconciliation.as_ref()) {
+            (ToolRun::Finished { output, is_error: false }, Some(reference))
+                if call.name == "write_file" => {
+                redact_creation_receipt(self.ports.redactor, owner, reference, output)
+            }
+            _ => None,
+        };
         let run = redact_tool_run(self.ports.redactor, owner, &run);
         let mut effect = settle_effect(&effect, &run);
         let (result, is_error) = match &run {
@@ -1279,7 +1338,7 @@ impl Loop<'_> {
             let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
                 "toolCallId": call.id, "executionEffect": effect.to_json(),
-                "toolContent": result, "isError": is_error,
+                "toolContent": creation_receipt.as_ref().unwrap_or(&result), "isError": is_error,
             });
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.

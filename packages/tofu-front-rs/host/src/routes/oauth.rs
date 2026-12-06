@@ -50,14 +50,30 @@ pub(super) fn antigravity_cache_path(data_dir: &Path) -> PathBuf {
         .join(format!("antigravity_u{PERSONAL_USER_ID}.json"))
 }
 
-pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+pub(super) fn can_use_host_oauth_files(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
     ctx.owner_user_id == Some(PERSONAL_USER_ID)
         && ctx.tenant_id.is_none()
-        && cfg!(unix)
         && matches!(
             routes.auth_mode_state().mode,
             AuthMode::Open | AuthMode::Private
         )
+}
+
+pub(super) fn supports_antigravity(routes: &NativeRoutes, ctx: &AuthContext) -> bool {
+    cfg!(unix) && can_use_host_oauth_files(routes, ctx)
+}
+
+pub(super) async fn read_cached_antigravity_models(data_dir: &Path) -> Vec<Value> {
+    let cached = tokio::fs::read(antigravity_cache_path(data_dir))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("antigravity"));
+    cached
+        .as_ref()
+        .and_then(|entry| entry.get("models"))
+        .map(tofu_oauth::flow_manager::antigravity_normalize_models)
+        .unwrap_or_default()
 }
 
 /// Probe the resident capability off the HTTP event loop for catalog reads and Turn admission.
@@ -82,16 +98,7 @@ pub(super) async fn antigravity_runtime_catalog(
     tofu_core_utils::antigravity::verified_account(&routing)?;
     let available = antigravity_turn_ready(routes).await;
 
-    let cached = tokio::fs::read(antigravity_cache_path(&routes.data_dir()))
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .filter(|value| value.get("subscription").and_then(Value::as_str) == Some("antigravity"));
-    let models = cached
-        .as_ref()
-        .and_then(|entry| entry.get("models"))
-        .map(tofu_oauth::flow_manager::antigravity_normalize_models)
-        .unwrap_or_default();
+    let models = read_cached_antigravity_models(&routes.data_dir()).await;
     Some(json!({
         "runtime": "acp",
         "subscription": "antigravity",

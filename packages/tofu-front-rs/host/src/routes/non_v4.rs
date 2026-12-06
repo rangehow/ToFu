@@ -1882,6 +1882,24 @@ pub(crate) async fn handle(
                     "provider must be claude, codex, or kimi",
                 ));
             }
+            if provider == "codex" {
+                let Some(ctx) = principal else {
+                    return Some(plain_json_error(method, StatusCode::UNAUTHORIZED, "Authentication required"));
+                };
+                if *method != Method::POST {
+                    return Some(plain_json_error(method, StatusCode::METHOD_NOT_ALLOWED, "Send Codex logout as POST"));
+                }
+                if !super::oauth::can_use_host_oauth_files(routes, ctx)
+                    || !super::oauth_ext::is_human_ui_provenance(ctx, headers, query, owner_id)
+                {
+                    return Some(plain_json_error(method, StatusCode::FORBIDDEN, "Sign out of Codex from your own Settings page"));
+                }
+                if let Err(error) = super::oauth_device::logout(routes, owner_id).await {
+                    return Some(plain_json_error(method, error.status, error.message));
+                }
+                return Some(raw_json_response(method, StatusCode::OK,
+                    &json!({"ok":true,"provider":provider,"logged_out":true})));
+            }
             let mut del = Map::new();
             del.insert("owner_user_id".to_owned(), Value::from(owner_id));
             del.insert("provider".to_owned(), Value::String(provider.clone()));

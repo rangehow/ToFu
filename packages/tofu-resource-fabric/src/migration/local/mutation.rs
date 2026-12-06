@@ -1,6 +1,7 @@
 //! Confined atomic writes on a registered POSIX filesystem.
 
 use super::{
+    open_regular_file,
     invalid, open_relative_directory, permissions, reject_special_modes, FileAccess,
     ScopedFilesystem,
 };
@@ -37,6 +38,18 @@ impl std::fmt::Display for FileDurabilityError {
 }
 
 impl std::error::Error for FileDurabilityError {}
+
+/// The atomic no-replace link did not publish a staged creation.
+#[derive(Debug)]
+pub struct FileCreationConflict;
+
+impl std::fmt::Display for FileCreationConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The file was created by another writer")
+    }
+}
+
+impl std::error::Error for FileCreationConflict {}
 
 pub(super) fn same_entry(before: &Stat, after: &Stat) -> bool {
     before.st_dev == after.st_dev
@@ -75,14 +88,18 @@ fn stage_file<'a>(
     directory: &'a OwnedFd,
     filename: &str,
     initial: Option<&Stat>,
+    requested: Option<&str>,
 ) -> io::Result<(File, StagedFile<'a>)> {
     loop {
-        let name = format!(
+        let name = requested.map_or_else(|| format!(
             ".tofu-workspace-file.{}.{}",
             std::process::id(),
             TEMP_NONCE.fetch_add(1, Ordering::Relaxed),
-        );
+        ), str::to_owned);
         if name == filename {
+            if requested.is_some() {
+                return Err(invalid("The file name is reserved for its write stage"));
+            }
             continue;
         }
         let mode = initial.map_or(Mode::from_bits_truncate(0o644), |stat| {
@@ -107,7 +124,7 @@ fn stage_file<'a>(
                 }
                 return Ok((file, staged));
             }
-            Err(Errno::EXIST) => continue,
+            Err(Errno::EXIST) if requested.is_none() => continue,
             Err(error) => return Err(error.into()),
         }
     }
@@ -141,6 +158,7 @@ pub(super) fn mutate_scoped_file(
         name,
         FileSource::Mutation(mutation),
         Some((scope, relative)),
+        None,
     )
 }
 
@@ -157,12 +175,95 @@ pub(super) fn replace_scoped_edit(
         name,
         FileSource::ScopedEdit { previous, content },
         Some((scope, relative)),
+        None,
     )
+}
+
+pub(super) fn replace_journaled_file(
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    previous: Option<&[u8]>,
+    content: &[u8],
+    stage_name: &str,
+    before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
+) -> io::Result<String> {
+    require_stage_name(stage_name)?;
+    scope.require(FileAccess::Write(relative))?;
+    let (directory, name) = scope.parent(relative, false)?;
+    publish_at(
+        directory,
+        name,
+        previous.map_or(FileSource::ScopedCreate { content }, |previous| {
+            FileSource::ScopedEdit { previous, content }
+        }),
+        Some((scope, relative)),
+        Some((stage_name, before_publish)),
+    )
+}
+
+fn require_stage_name(stage: &str) -> io::Result<()> {
+    if !stage.strip_prefix(".tofu_atomic_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(invalid("Invalid project write stage name"));
+    }
+    Ok(())
+}
+
+pub(super) fn resume_journaled_file(
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    previous: &[u8],
+    content: &[u8],
+    stage: &str,
+    staged_identity: [u64; 2],
+) -> io::Result<()> {
+    require_stage_name(stage)?;
+    scope.require(FileAccess::Write(relative))?;
+    let (directory, name) = scope.parent(relative, false)?;
+    if stage == name {
+        return Err(invalid("The file name is reserved for its write stage"));
+    }
+    flock(&directory, FlockOperation::LockExclusive)?;
+    let current = open_regular_file(&directory, name)?;
+    let before = fstat(&current)?;
+    let staged = open_regular_file(&directory, stage)?;
+    let staged_before = fstat(&staged)?;
+    reject_special_modes(before.st_mode)?;
+    reject_special_modes(staged_before.st_mode)?;
+    if before.st_nlink != 1
+        || staged_before.st_nlink != 1
+        || permissions(before.st_mode) != permissions(staged_before.st_mode)
+        || [staged_before.st_dev as u64, staged_before.st_ino as u64] != staged_identity
+        || !matches_image(&current, previous)?
+        || !matches_image(&staged, content)?
+    {
+        return Err(changed());
+    }
+    scope.require(FileAccess::Write(relative))?;
+    scope.check_parent(relative, &directory)?;
+    if !same_entry(&before, &statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?)
+        || !same_entry(&staged_before, &statat(&directory, stage, AtFlags::SYMLINK_NOFOLLOW)?)
+    {
+        return Err(changed());
+    }
+    renameat(&directory, stage, &directory, name)?;
+    rustix::fs::fsync(directory)?;
+    Ok(())
+}
+
+fn matches_image(file: &File, expected: &[u8]) -> io::Result<bool> {
+    use sha2::{Digest, Sha256};
+
+    let digest: [u8; 32] = Sha256::digest(expected).into();
+    Ok(file.metadata()?.len() == expected.len() as u64
+        && file_digest(file.take(expected.len() as u64 + 1))? == digest)
 }
 
 enum FileSource<'a> {
     Mutation(FileMutation),
     Upload(FileUpload, &'a mut dyn Read),
+    ScopedCreate { content: &'a [u8] },
     ScopedEdit {
         previous: &'a [u8],
         content: &'a [u8],
@@ -176,7 +277,7 @@ fn publish_file(root: &Path, relative: &str, source: FileSource<'_>) -> io::Resu
     }
     let (parent, filename) = relative.rsplit_once('/').unwrap_or(("", &relative));
     let directory = open_relative_directory(root, parent)?;
-    publish_at(directory, filename, source, None)
+    publish_at(directory, filename, source, None, None)
 }
 
 fn publish_at(
@@ -184,6 +285,7 @@ fn publish_at(
     filename: &str,
     source: FileSource<'_>,
     scope: Option<(&ScopedFilesystem<'_>, &str)>,
+    tracked_stage: Option<(&str, &mut dyn FnMut([u64; 2]) -> io::Result<()>)>,
 ) -> io::Result<String> {
     flock(&directory, FlockOperation::LockExclusive)?;
     let entry = match statat(&directory, filename, AtFlags::SYMLINK_NOFOLLOW) {
@@ -198,6 +300,10 @@ fn publish_at(
         Err(Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
+    let journaled_creation = matches!(source, FileSource::ScopedCreate { .. });
+    if journaled_creation && entry.is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     let open_current = || -> io::Result<File> {
         let initial = entry.as_ref().ok_or(io::ErrorKind::NotFound)?;
         let file = File::from(openat(
@@ -217,7 +323,7 @@ fn publish_at(
         None
     };
 
-    let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref())?;
+    let (mut output, mut staged) = stage_file(&directory, filename, entry.as_ref(), tracked_stage.as_ref().map(|stage| stage.0))?;
     let receipt = match source {
         FileSource::Mutation(FileMutation::Write {
             content,
@@ -268,6 +374,10 @@ fn publish_at(
             }
             format!("wrote {bytes} bytes")
         }
+        FileSource::ScopedCreate { content } => {
+            output.write_all(content)?;
+            format!("wrote {} bytes", content.len())
+        }
         FileSource::ScopedEdit { previous, content } => {
             use sha2::{Digest, Sha256};
             let expected: [u8; 32] = Sha256::digest(previous).into();
@@ -279,6 +389,11 @@ fn publish_at(
         }
     };
     output.sync_all()?;
+    if let Some((_, before_publish)) = tracked_stage {
+        let identity = fstat(&output)?;
+        rustix::fs::fsync(&directory)?;
+        before_publish([identity.st_dev as u64, identity.st_ino as u64])?;
+    }
     if let Some((scope, relative)) = scope {
         scope.require(FileAccess::Write(relative))?;
         scope.check_parent(relative, &directory)?;
@@ -309,7 +424,13 @@ fn publish_at(
             &directory,
             filename,
             AtFlags::empty(),
-        )?;
+        ).map_err(|error| {
+            if journaled_creation && error == Errno::EXIST {
+                io::Error::new(io::ErrorKind::AlreadyExists, FileCreationConflict)
+            } else {
+                error.into()
+            }
+        })?;
     }
     drop(staged);
     let synced = File::from(directory).sync_all();

@@ -250,6 +250,30 @@ it('hands a settled Colab allocation to the ordinary chat composer', async () =>
   }
 });
 
+it('shows the exact saved workspace dependencies before approval', async () => {
+  const draft: ResourceChange = {
+    id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
+    base_revision: 4, revision: null, can_confirm: true,
+    preview: { intent: { operation: 'set_workspace_requirements', workspace: 'Reports',
+      workspace_requirements: { runtimes: ['git', 'cargo'], services: { DATABASE_ADDR: 'tofu://service/reports' } } } },
+  };
+  const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
+  const store = { client: { confirmResourceChange: confirm }, refresh: vi.fn() } as unknown as DevicesStore;
+  const close = openResourceChange(store, draft.id, vi.fn(), undefined, draft);
+  try {
+    expect(document.body.textContent).toContain('Reports');
+    expect(document.body.textContent).toContain('git, cargo');
+    expect(document.body.textContent).toContain('DATABASE_ADDR');
+    expect(document.body.textContent).toContain('tofu://service/reports');
+    expect(confirm).not.toHaveBeenCalled();
+    Array.from(document.querySelectorAll('button'))
+      .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
+    await vi.waitFor(() => expect(confirm).toHaveBeenCalledWith(draft.id));
+  } finally {
+    close();
+  }
+});
+
 it('reviews the workspace destination and displays the verified move receipt', async () => {
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
@@ -260,6 +284,10 @@ it('reviews the workspace destination and displays the verified move receipt', a
       workspace_name: 'Sample Project', address: 'tofu://workspace/project/files/',
       source: { node: 'home', name: 'Tofu Home', path: '/srv/project' },
       destination: { node: 'backup', name: 'Backup server', path: '/archive/project' },
+    },
+    workspace_execution_review: {
+      node_id: 'backup', path: '/archive/project',
+      addresses: ['tofu://workspace/project/files/', 'tofu://workspace/other/files/'],
     },
   };
   const confirm = vi.fn().mockResolvedValue({
@@ -276,13 +304,15 @@ it('reviews the workspace destination and displays the verified move receipt', a
     await vi.waitFor(() => expect(document.body.textContent).toContain('Backup server · /archive/project'));
     expect(document.body.textContent).toContain('Tofu Home · /srv/project');
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceMoveRegisterDestination'));
+    expect(document.body.textContent).toContain(t('devicesPage.change.workspaceExecutionReview'));
+    expect(document.body.textContent).toContain('tofu://workspace/other/files/');
     expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
     Array.from(document.querySelectorAll('button'))
       .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
     await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes')));
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
-    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(confirm).toHaveBeenCalledWith(draft.id, { workspace_exec: true });
     expect(refresh).toHaveBeenCalledOnce();
   } finally {
     close();
@@ -366,14 +396,20 @@ it.each([
   ['share_public_site', 'devicesPage.change.sharePublicSiteReview', false],
   ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview', false],
   ['share_public_site', 'devicesPage.change.followDelegatedSiteReview', true],
+  ['share_public_page_from_site', 'devicesPage.change.sharePublicPageFromSiteReview', false],
+  ['share_public_page_from_site', 'devicesPage.change.followDelegatedPageFromSiteReview', true],
 ] as const)('shows the public web scope for %s before approval', async (operation, description, followsDelegation) => {
-  const endpoint = operation.endsWith('_site') ? 'https://pages.example.test/' : 'https://pages.example.test/article';
+  const site = 'https://pages.example.test/';
+  const endpoint = operation === 'share_public_site' || operation === 'revoke_public_site' ? site : `${site}article`;
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: operation === 'share_public_site'
       ? { operation, endpoint, paired_nodes: true, follow_delegated_providers: followsDelegation }
-      : { operation, endpoint } },
+      : operation === 'share_public_page_from_site'
+        ? { operation, endpoint, follow_delegated_providers: followsDelegation }
+        : { operation, endpoint },
+    ...(operation === 'share_public_page_from_site' ? { site } : {}) },
   };
   const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
   const store = { client: { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm }, refresh: vi.fn() };
@@ -383,7 +419,12 @@ it.each([
     await vi.waitFor(() => expect(dialog?.textContent).toContain(endpoint));
     expect(dialog?.textContent).toContain(t(description));
     const peerScope = t('devicesPage.change.shareWithPairedNodes');
-    if (operation === 'share_public_site') expect(dialog?.textContent).toContain(peerScope);
+    if (operation === 'share_public_page_from_site') {
+      expect([...dialog!.querySelectorAll('dd')].map(node => node.textContent)).toContain(site);
+    }
+    if (operation === 'share_public_site' || operation === 'share_public_page_from_site') {
+      expect(dialog?.textContent).toContain(peerScope);
+    }
     else expect(dialog?.textContent).not.toContain(peerScope);
     expect(confirm).not.toHaveBeenCalled();
     const button = [...dialog!.querySelectorAll('button')]
@@ -410,6 +451,8 @@ it('shows each approved scope and confirms a grouped review once', async () => {
         },
         { preview: { intent: { operation: 'share_public_page', endpoint: 'https://example.test/report',
           paired_nodes: true, follow_delegated_providers: true } } },
+        { preview: { intent: { operation: 'set_public_web_audience', endpoint: 'https://example.test/data',
+          scope: 'page', paired_nodes: true } } },
         { preview: { address: 'tofu://service/metrics', intent: {
           operation: 'extend_named_service_access', service_id: 'metrics',
           consumer: 'worker', endpoint: 'tcp://metrics.internal:5432', providers: ['provider'],
@@ -424,6 +467,7 @@ it('shows each approved scope and confirms a grouped review once', async () => {
     await vi.waitFor(() => expect(document.body.textContent).toContain(binding));
     expect(document.body.textContent).toContain('/srv/reports');
     expect(document.body.textContent).toContain('https://example.test/report');
+    expect(document.body.textContent).toContain('https://example.test/data');
     expect(document.body.textContent).toContain(t('devicesPage.change.followDelegatedPageReview'));
     expect(document.body.textContent).toContain(t('devicesPage.change.shareWithPairedNodes'));
     expect(document.body.textContent).toContain('tcp://metrics.internal:5432');

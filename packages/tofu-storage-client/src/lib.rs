@@ -40,6 +40,7 @@ mod session;
 mod sql_session;
 pub mod swarm_archive;
 pub mod trading_archive;
+pub mod trading_replay_job;
 mod timed_lock;
 
 pub use cancel::Cancellation;
@@ -49,7 +50,7 @@ pub use client::{
 };
 pub use connection_file::{read_connection_file, read_connection_file_for_owner};
 pub use error::{StorageError, StorageResult};
-pub use model_routing_secrets::ModelRoutingKnownSecrets;
+pub use model_routing_secrets::{ModelRoutingKnownSecrets, CREDIT_ROTATION_STAGE_PREFIX};
 pub use policy::{
     compose_stage_budget, compose_stage_deadline, storage_write_deadline,
     transient_retry_attempt_limit, transient_retry_backoff, AttemptDecision, AttemptFailure,

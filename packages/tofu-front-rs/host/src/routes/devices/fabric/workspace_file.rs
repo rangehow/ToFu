@@ -152,7 +152,6 @@ impl NativeRoutes {
     pub(super) async fn workspace_command_target(
         &self, owner: i64, inventory: &Inventory, uri: &str, now: f64, home_only: bool,
     ) -> io::Result<(WorkspaceCommandTarget, Option<WorkspaceExecutionApproval>)> {
-        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let (path, approval) = match resolve_workspace_uri_for(inventory, uri, WORKSPACE_EXEC, now) {
             Ok(path) => {
                 resolve_workspace_uri_for(inventory, uri, WORKSPACE_WRITE, now)
@@ -185,16 +184,23 @@ impl NativeRoutes {
         if !path.access.iter().any(|access| access.kind == AccessKind::Native) {
             return Err(unavailable_node());
         }
-        let node = path.node_id.clone();
+        let link = self.workspace_execution_link(owner, path.node_id.as_str()).await?;
+        Ok((WorkspaceCommandTarget::Paired { path, link }, approval))
+    }
+
+    pub(super) async fn workspace_execution_link(
+        &self, owner: i64, node: &str,
+    ) -> io::Result<desktop_workspace::Link> {
+        let unavailable = || io::Error::other("The registered workspace inventory is unavailable.");
         let (policy, _) = super::super::read_device_policy(self, owner).await.map_err(|_| unavailable())?;
-        if super::super::ceiling_tiers(&policy, node.as_str())["exec"] != true {
+        if super::super::ceiling_tiers(&policy, node)["exec"] != true {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Home does not allow execution on this node."));
         }
-        let link = registered_resource_node_link(self, owner, "", node.as_str()).await
+        registered_resource_node_link(self, owner, "", node).await
             .map_err(|_| unavailable())?
             .filter(|link| self.desktop_commands.workspace_operation_available(link, EXECUTE))
-            .ok_or_else(unavailable_node)?;
-        Ok((WorkspaceCommandTarget::Paired { path, link }, approval))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected,
+                "Run a registered workspace command on a paired Linux node with workspace execution enabled."))
     }
 
     pub(crate) async fn execute_workspace(
@@ -325,6 +331,7 @@ impl NativeRoutes {
             let network = self.workspace_command_network(
                 owner, inventory, config, &target, &request.services,
                 flexible || check_tcp || approval.is_some(),
+                None,
             ).await?;
             if approval.is_some() || !network.reviews.is_empty() {
                 return Ok(CommandAdmission::Review(WorkspaceExecReply::refused_for_reviews(approval, network.reviews)));

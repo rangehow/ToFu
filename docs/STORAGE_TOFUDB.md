@@ -1065,6 +1065,8 @@ recovery copy. This prevents read-only daemon restarts from repeatedly packing
 the same carried bytes. The process gate checks preserved values, unchanged
 WAL bytes and stable file inventory across consecutive reopens; it does not
 depend on whether maintenance or the adoption driver publishes a pack.
+The fixture seeds deterministic incompressible bytes to exercise pack
+admission and polls the catalog published in CONTROL before its first stop.
 
 **Startup recovery — Problem:** a missing whole WAL suffix can end at a valid record boundary while CONTROL still acknowledges later records. The previous open discovered this only after expensive payload replay, and application boot retried the deterministic failure six times. Identifier-only WAL references also repeatedly searched segment indexes outside the carried-block lookup. **Decision:** scan the acknowledged WAL prefix before opening payload catalogs; clean EOF below CONTROL is an integrity failure just like a corrupt record. Keep failed-open evidence intact and report checkpoint/durable/recovered sequences. Native `storage.error` startup envelopes carry a bounded diagnostic, code and Boolean `retryable`; the supervisor preserves this verdict, and boot does not retry explicitly terminal failures. Lease contention remains retryable. Search-index open errors identify the projection separately from the authority.
 

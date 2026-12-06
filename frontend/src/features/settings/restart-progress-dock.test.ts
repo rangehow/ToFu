@@ -25,4 +25,24 @@ describe('restart progress dock', () => {
     buttons[buttons.length - 1].click();
     expect(document.getElementById('restart-progress-dock')).toBeNull();
   });
+
+  it('leaves an active log selection untouched while diagnostics continue', () => {
+    document.body.innerHTML = '<div id="updateModal" class="open"><div id="card"></div></div>';
+    const card = document.getElementById('card')!;
+    dockRestartProgress(card, 'Debug logs');
+    recordRestartDiagnostic(card, 'first line');
+    const logs = card.querySelector('pre')!;
+    const range = document.createRange();
+    range.selectNodeContents(logs);
+    const selection = document.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    const selectedText = logs.textContent;
+    recordRestartDiagnostic(card, 'second line');
+    expect(logs.textContent).toBe(selectedText);
+    selection.removeAllRanges();
+    recordRestartDiagnostic(card, 'third line');
+    expect(logs.textContent).toContain('second line');
+    expect(logs.textContent).toContain('third line');
+  });
 });

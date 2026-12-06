@@ -1,24 +1,21 @@
 //! One attended, paid timer exchange using the selected owner's provider and wallet.
 
+use crate::metered_text;
 use std::{
-    collections::HashMap,
     path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use http::{StatusCode, Uri};
+use http::StatusCode;
 use serde_json::{json, Value};
 use tofu_core_lib::cost_engine::{billable_usage_evidence, validate_reported_usage_counters};
 use tofu_core_lib::network_auth::route_specs::{NetworkRoutePolicy, ProxyEnvironment};
 use tofu_core_rs::engine::{
     cancel::CancelToken,
     context::estimate_messages_tokens,
-    ports::ProviderRequest,
-    provider_routing::{ModelRoutingStore, ProviderDialect, RouteLookup, StorageProviderResolver},
-    provider_wire::{
-        ResilientStreamingProvider, RetryBackoffConfig, StreamingTransportPort, WireEndpointTarget,
-    },
+    provider_routing::{ModelRoutingStore, RouteLookup, StorageProviderResolver},
+    provider_wire::StreamingTransportPort,
     types::{Message, ProviderOutcome, Role},
 };
 use tofu_front_host::routes::execution::timer_contract::{self, EVALUATION_WORKER_LEASE_MS};
@@ -68,24 +65,7 @@ pub(crate) fn check(
     let route = StorageProviderResolver::for_storage_client(client.clone(), config_dir.to_owned())
         .resolve(&lookup)
         .map_err(|_| unavailable())?;
-    let uri: Uri = route.base_url.parse().map_err(|_| unavailable())?;
-    let local = route.keyless_local
-        && route.api_key.is_empty()
-        && route.extra_headers.is_empty()
-        && uri.host().is_some_and(|host| {
-            host == "localhost"
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        });
-    if route.dialect != ProviderDialect::Chat
-        || authority["revision"] != route.revision
-        || !uri
-            .authority()
-            .is_some_and(|part| !part.as_str().contains('@'))
-        || !(uri.scheme_str() == Some("https") || (local && uri.scheme_str() == Some("http")))
-    {
+    if !metered_text::verified_chat_route(&route, authority["revision"].as_u64()) {
         return Err(unavailable());
     }
     let offer = authority["document"]["offerings"]
@@ -164,23 +144,7 @@ pub(crate) fn check(
         }
         return Err(pending());
     }
-    let model = route.logical_model_id.clone();
     let redactor = route.credential_redactor();
-    let mut target = WireEndpointTarget::from_resolved(route, output);
-    target.max_tokens = output;
-    let provider = ResilientStreamingProvider {
-        routes: HashMap::from([(model.clone(), vec![target])]),
-        transport,
-        retry: RetryBackoffConfig::default(),
-        tools: None,
-        temperature: Some(0.0),
-        reasoning: Some(json!({"thinking_enabled":false})),
-        lineage: "timer_check".into(),
-        working_dir: String::new(),
-        trace_id: charge,
-        sleep_fn: None,
-        circuit_breaker: None,
-    };
     let cancel = CancelToken::new();
     let remaining =
         Duration::from_millis(EVALUATION_WORKER_LEASE_MS).saturating_sub(starting.elapsed());
@@ -194,25 +158,25 @@ pub(crate) fn check(
             cancel.cancel("timer evaluation lease elapsed");
         })
     };
-    let (outcome, attempts) = provider.stream_metered_chat_with_stats(
-        &ProviderRequest {
-            allow_tools: true,
-            model,
-            messages,
-            round: 1,
-        },
+    let (outcome, entered) = metered_text::invoke(
+        route,
+        output,
+        transport,
+        "timer_check",
+        charge,
+        messages,
         &cancel,
     );
     timeout.abort();
     let (
-        1,
+        true,
         ProviderOutcome::Completed {
             text,
             tool_calls,
             finish_reason,
             usage,
         },
-    ) = (attempts, outcome)
+    ) = (entered, outcome)
     else {
         let _ = model_step("cancel_unstarted", None);
         return Err(pending());

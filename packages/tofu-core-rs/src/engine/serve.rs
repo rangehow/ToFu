@@ -20,7 +20,7 @@
 //! `engine::recovery`, `engine::provider_wire`, `engine::session`, and
 //! `engine::storage_v2`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -88,8 +88,7 @@ pub const FAILURE_BACKOFF_MS: u64 = 1_000;
 pub const ACTION_WAIT_MS: u64 = 1_000;
 pub const HORIZON_REANCHOR_MS: u64 = 60_000;
 
-const CONVERSATION_ATTEMPT_KIND: &str = "conversation-attempt";
-const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+use tofu_contracts::conversation_dispatch::{CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT, PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT};
 const PROJECT_DISPATCH_ADMISSION_KEY: &str = "_projectDispatchAdmission";
 const PROJECT_DISPATCH_RUNTIME_UNAVAILABLE: &str = "project_dispatch_runtime_unavailable";
 
@@ -111,6 +110,7 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+mod trading_replay;
 mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
@@ -805,6 +805,7 @@ mod signals {
 /// composed host can bind the same projection to `StorageV2DurableStore`
 /// instead of growing a second projection implementation.
 pub struct LiveProjection {
+    planner: bool,
     next_sequence: AtomicU64,
     next_revision: AtomicU64,
     state: Mutex<ProjectionAccumulator>,
@@ -814,6 +815,10 @@ struct ProjectionAccumulator {
     content: String,
     thinking: String,
     tool_rounds: Vec<Value>,
+    file_changes: BTreeMap<String, Value>,
+    file_task: Option<String>,
+    file_undo_operation: Option<String>,
+    file_undo_exclusive: bool,
     rolled_back: Vec<Value>,
     usage: TurnUsageTotals,
 }
@@ -826,13 +831,19 @@ impl LiveProjection {
         initial_thinking: String,
         initial_tool_rounds: Vec<Value>,
     ) -> Self {
+        let file_undo_exclusive = initial_tool_rounds.is_empty();
         Self {
+            planner: false,
             next_sequence: AtomicU64::new(next_sequence.max(1)),
             next_revision: AtomicU64::new(base_revision),
             state: Mutex::new(ProjectionAccumulator {
                 content: initial_content,
                 thinking: initial_thinking,
                 tool_rounds: initial_tool_rounds,
+                file_changes: BTreeMap::new(),
+                file_task: None,
+                file_undo_operation: None,
+                file_undo_exclusive,
                 rolled_back: Vec::new(),
                 usage: TurnUsageTotals::default(),
             }),
@@ -841,6 +852,11 @@ impl LiveProjection {
 }
 
 impl LiveProjection {
+    fn with_planner(mut self, planner: bool) -> Self {
+        self.planner = planner;
+        self
+    }
+
     fn with_recovery_history(self, usage: TurnUsageTotals, rolled_back: Vec<Value>) -> Self {
         {
             let mut state = self.state.lock().unwrap_or_else(|err| err.into_inner());
@@ -911,7 +927,46 @@ impl StorageProjection for LiveProjection {
                 }));
             }
             Some("tool_effect") => {
-                let state = event["executionEffect"]["state"].as_str().unwrap_or("");
+                let effect = &event["executionEffect"];
+                let state = effect["state"].as_str().unwrap_or("");
+                let reference = &effect["reconciliation"];
+                let journaled = event["toolName"] == "write_file" && reference["kind"] == "project_file_write";
+                if effect["recovery"] != "read_only" {
+                    let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
+                    if event["toolName"] != "write_file" || operation.is_none()
+                        || guard.file_undo_operation.as_deref().is_some_and(|known| Some(known) != operation)
+                    {
+                        guard.file_undo_exclusive = false;
+                    } else if let Some(operation) = operation {
+                        guard.file_undo_operation.get_or_insert_with(|| operation.to_owned());
+                    }
+                }
+                if journaled && state == "entered" {
+                    guard.tool_rounds.push(json!({
+                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":"write_file",
+                        "taskId":reference["taskId"],"executionEffect":effect,"status":"running",
+                    }));
+                }
+                if journaled && state == "returned" && event["isError"] == false {
+                    if let (Some(path), Some(task)) = (reference["path"].as_str(), reference["taskId"].as_str()) {
+                        if guard.file_task.as_deref().is_none_or(|current| current == task) {
+                            guard.file_task.get_or_insert_with(|| task.to_owned());
+                            let creation = event["toolContent"].as_str().and_then(|result| {
+                                tofu_project::modifications_cmd_core::settled_creation_status(reference, result)
+                            });
+                            if creation.is_some() {
+                                guard.file_undo_exclusive = false;
+                            }
+                            if creation != Some(false) {
+                                guard.file_changes.insert(path.to_owned(), json!({
+                                    "changeId":reference["changeId"],"path":path,
+                                    "rootPath":reference["basePath"],
+                                    "action":if creation == Some(true) { "created" } else { "written" },
+                                }));
+                            }
+                        }
+                    }
+                }
                 if matches!(state, "returned" | "not_started" | "unknown") {
                     let finished = json!({
                         "toolCallId": event["toolCallId"],
@@ -921,10 +976,11 @@ impl StorageProjection for LiveProjection {
                         "status": if event["isError"] == true { "error" } else { "done" },
                     });
                     if let Some(prompt) = guard.tool_rounds.iter_mut().rev().find(|round| {
-                        round["toolCallId"] == event["toolCallId"] && (
+                        (journaled && round["executionEffect"]["operationId"] == effect["operationId"])
+                            || (round["toolCallId"] == event["toolCallId"] && (
                             round["status"] == "awaiting_human"
                             || (round["stdinId"].is_string() && matches!(round["status"].as_str(), Some("awaiting_stdin" | "running")))
-                        )
+                        ))
                     }) {
                         prompt.as_object_mut().expect("guidance round is an object")
                             .extend(finished.as_object().expect("finished round is an object").clone());
@@ -955,6 +1011,16 @@ impl StorageProjection for LiveProjection {
         .as_object()
         .unwrap()
         .clone();
+        if let Some(task) = &guard.file_task {
+            // The Conversation Sync contract bounds projected file rows to 512.
+            const MAX_PROJECTED_FILE_CHANGES: usize = 512;
+            let count = guard.file_changes.len();
+            projection.insert("fileChanges".into(), json!({
+                "blockId":"file-changes","taskId":task,"count":count,"state":"applied","undoAvailable":false,
+                "truncated":count > MAX_PROJECTED_FILE_CHANGES,
+                "files":guard.file_changes.values().take(MAX_PROJECTED_FILE_CHANGES).collect::<Vec<_>>(),
+            }));
+        }
         if !guard.rolled_back.is_empty() {
             projection.insert("rolledBack".into(), json!(guard.rolled_back));
         }
@@ -965,6 +1031,14 @@ impl StorageProjection for LiveProjection {
                 Some("error") => "failed",
                 _ => "completed",
             };
+            if status == "completed" && guard.file_undo_exclusive && guard.file_changes.len() == 1
+                && guard.file_changes.values().next().and_then(|file| file["changeId"].as_str())
+                    == guard.file_undo_operation.as_deref()
+            {
+                if let Some(file_changes) = projection.get_mut("fileChanges") {
+                    file_changes["undoAvailable"] = json!(true);
+                }
+            }
             let finish_reason = event
                 .get("finishReason")
                 .or_else(|| summary.get("finishReason"))
@@ -973,6 +1047,13 @@ impl StorageProjection for LiveProjection {
             let mut settlement_map = Map::new();
             settlement_map.insert("outcome".into(), Value::from(status));
             let user_stopped = summary["status"] == "aborted" && finish_reason == "aborted";
+            if self.planner && status == "completed" && finish_reason == "stop" {
+                if let Some(plan) = tofu_core_lib::turn_contracts::proposed_plan_document(
+                    None, true, projection.get("content"),
+                ) {
+                    projection.insert("proposedPlan".into(), plan);
+                }
+            }
             settlement_map.insert("finishReason".into(), finish_reason);
             if summary["usageComplete"] == false {
                 projection.insert("usageComplete".into(), Value::Bool(false));
@@ -1509,6 +1590,7 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    trading_replay: Option<trading_replay::Runner>,
     coordinator_board_available: bool,
     coordinator_deadline_available: bool,
     coordinator_report_files_available: bool,
@@ -1804,6 +1886,14 @@ fn load_initial_messages(
         let projection = parent["projection"].as_object();
         let content = projection.and_then(|p| p.get("content")).and_then(Value::as_str).unwrap_or("");
         let mut formatted = content.to_owned();
+        if actor == "human" && parent["kind"] == "plan_execution" {
+            let handoff = &parent["projection"]["planExecution"];
+            formatted = tofu_core_lib::turn_contracts::plan_execution_model_prompt(handoff)
+                .map_err(|error| error.to_string())?;
+            if submitted_parent.as_deref() == Some(parent_id.as_str()) && handoff["contextMode"] == "fresh" {
+                cursor = None;
+            }
+        }
         let mut images = Vec::new();
         let mut videos = Vec::new();
         if let Some(projection) = projection.filter(|_| actor == "human") {
@@ -1887,7 +1977,7 @@ fn load_initial_messages(
             }
         }
         if !formatted.is_empty() || !images.is_empty() || !videos.is_empty() {
-            let role = if actor == "assistant" { Role::Assistant } else { Role::User };
+            let role = if matches!(actor, "assistant" | "planner") { Role::Assistant } else { Role::User };
             let mut message = Message::text(role, formatted);
             message.images = images;
             message.videos = videos;
@@ -2428,6 +2518,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == tofu_storage_client::trading_replay_job::kind() {
+        trading_replay::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
         swarm_native::execute(ctx, &job, task_id, &claim);
         return;
@@ -2530,7 +2624,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
-    if payload.get("contract").and_then(Value::as_str) != Some(CONVERSATION_JOB_CONTRACT) {
+    let planner_job = job["taskKind"] == PLANNER_JOB_KIND;
+    let job_contract = if planner_job { PLANNER_JOB_CONTRACT } else { CONVERSATION_JOB_CONTRACT };
+    if payload.get("contract").and_then(Value::as_str) != Some(job_contract) {
         finish_worker_job(
             &ctx.client,
             task_id,
@@ -2831,6 +2927,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
         return;
     }
+    if let Some(reason) = limits.as_ref().and_then(|limits| {
+        attended_limits::model_preflight_refusal(limits, now_unix_ms() as f64 / 1000.0)
+    }) {
+        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        return;
+    }
     let tool_limit = limits.as_ref().and_then(|limits| limits.max_tool_calls);
     let deadline = limits.as_ref().and_then(attended_deadline::Deadline::from_limits);
     if deadline.as_ref().is_some_and(attended_deadline::Deadline::expired) {
@@ -2959,6 +3061,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     } else {
         None
     };
+    let planner = planner_job || attempt_config.get("planMode") == Some(&Value::Bool(true));
     let restricted_project = consultation.is_some() || file_worker.is_some() || staged_automation_agent;
     let attended_checkpoint = is_attended_checkpoint_recovery(&attempt, &attempt_config);
     let has_resume_source = attempt_config.get("_resumeSource").is_some_and(Value::is_object);
@@ -2999,7 +3102,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     };
 
     let mut client_tools = HashMap::new();
-    let conversation_input_allowed = !restricted_project && !deadline_notice
+    let conversation_input_allowed = !planner && !restricted_project && !deadline_notice
         && ProductionToolPort::permits_conversation_input(Some(&attempt_config));
     let managed_owner_guidance = conversation_input_allowed
         && ctx.client.backend() == StorageBackend::Sqlite
@@ -3215,7 +3318,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         }
     }
 
-    let browser = (!restricted_project)
+    let browser = (!planner && !restricted_project)
         .then(|| {
             super::tools::browser::BrowserTools::for_turn(
                 &ctx.browser,
@@ -3275,6 +3378,9 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             specs.retain(|spec| limit > 0 && spec["function"]["name"].as_str()
                 .is_some_and(super::session::attended_tool_budget::advertises));
         }
+    }
+    if planner {
+        attempt_config.remove("tools");
     }
     let (mut provider, route_context) = match build_provider_with_context_window(
         ctx,
@@ -3439,6 +3545,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         }
     }
     if let Some(publication) = response_publication {
+        #[cfg(unix)]
+        if !attended_checkpoint && attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE).is_none() {
+            tools.managed_file_write = Some(super::tools::managed_file_write::Binding {
+                data_root: ctx.data_root.clone(), claim: claim.clone(),
+            });
+        }
         tools = tools.with_response_publication(publication);
     }
     tools.client_tools = client_tools;
@@ -3454,8 +3566,9 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if deadline_notice {
         attempt_config.insert("tools".into(), json!([]));
     }
-    let no_tools = project_consultation::NoTools;
+    let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
+        _ if planner => &no_tools,
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
         (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
@@ -3671,17 +3784,31 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                 match messages {
                     Err(detail) => Err(("invalid_turn_input".to_owned(), detail)),
                     Ok(mut messages) => {
+                        if planner {
+                            let end = messages.iter().take_while(|message| message.role == Role::System).count();
+                            messages.insert(end, Message::text(Role::System, concat!(
+                                "Draft a plan using the supplied conversation context. ",
+                                "Only text is available. Do not call tools or perform the work. ",
+                                "When the plan is ready, finish with one complete <proposed_plan> block ",
+                                "containing the summary, key changes, test plan, and open questions. ",
+                                "The user accepts and starts execution in a separate action."
+                            )));
+                        }
                         if let Some(material) = automation_skill_material {
                             let end = messages.iter().take_while(|message| message.role == Role::System).count();
                             messages.insert(end, material);
                         }
-                        let projection = Arc::new(LiveProjection::new(
-                            base_revision,
-                            1,
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                        ));
+                        let planner_turn = planner && turn["actor"] == "planner" && turn["kind"] == "plan";
+                        let projection = Arc::new(
+                            LiveProjection::new(
+                                base_revision,
+                                1,
+                                String::new(),
+                                String::new(),
+                                Vec::new(),
+                            )
+                            .with_planner(planner_turn),
+                        );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
                             identity.clone(),
@@ -3817,8 +3944,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     }
                 }
             }
-            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
-                finish_deadline_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
+            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
+                || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
+            {
+                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
             } else {
                 finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
             }
@@ -3955,8 +4084,8 @@ fn settle_attempt_refusal(
     })();
     if let Some((status, error)) = settled {
         ctx.registry.set_status(&identity.task_id, status);
-        if cause == attended_deadline::EXCEEDED {
-            finish_deadline_worker_job(ctx, &identity.task_id, claim, status, error);
+        if code == "budget_exceeded" {
+            finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
         } else {
             finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
         }
@@ -3968,7 +4097,7 @@ fn settle_attempt_refusal(
     }
 }
 
-fn finish_deadline_worker_job(
+fn finish_budget_worker_job(
     ctx: &ServeContext,
     task: &str,
     claim: &WorkerClaim,
@@ -4150,6 +4279,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         search_cli_bin,
         search_endpoint: config.search_endpoint.clone(),
         proxy_url: config.proxy_url.clone(),
+        fetch_quality_settings: Some(config_dir.join("server_config.json")),
         ..WebToolConfig::default()
     };
     let oauth_transport = Arc::new(RustlsOAuthRefreshTransport {
@@ -4184,7 +4314,15 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
     let can_execute_roles = authority.backend == StorageBackend::TofuDb
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
-    let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    let mut kinds = vec![CONVERSATION_JOB_KIND, PLANNER_JOB_KIND];
+    let trading_replay = if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+        trading_replay::Runner::discover(&config.storage_config)
+    } else {
+        None
+    };
+    if trading_replay.is_some() {
+        kinds.push(tofu_storage_client::trading_replay_job::kind());
+    }
     let native_swarm = authority.backend == StorageBackend::TofuDb
         || (authority.backend == StorageBackend::Sqlite
             && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);
@@ -4463,6 +4601,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         research_harvest_available,
         native_swarm,
         automation_execution,
+        trading_replay,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
         coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
         coordinator_deadline_available: storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1,

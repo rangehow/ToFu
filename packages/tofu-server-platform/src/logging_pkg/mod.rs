@@ -12,13 +12,14 @@ mod rate_limit;
 mod retention;
 mod signals;
 
-pub use common::pid_is_alive_native;
+pub use common::{is_truthy, pid_is_alive_native, secure_private_log_file};
 
 use crate::error::{RpcError, RpcResult};
 use serde_json::Value;
 use std::collections::HashMap;
 
 pub use aggregates::{fingerprint_text, replay_log_lines_slice};
+pub use diagnostics::incident_fingerprint;
 
 #[derive(Debug, Default)]
 pub struct LoggingState {

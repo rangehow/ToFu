@@ -1,7 +1,8 @@
 //! Owner-scoped holding writes and their immutable acceptance receipts.
 
 use super::trading::{
-    manifest_is_missing, require_trading_owner, retained_row, ReadError, PLUGIN_INCOMPATIBLE,
+    manifest_is_missing, register_trading_manifest, require_trading_owner, retained_row, ReadError,
+    PLUGIN_INCOMPATIBLE,
 };
 use super::{
     http_idempotency_command_id, now_millis, parse_json_body, v4_bad_request, v4_json_response,
@@ -13,9 +14,7 @@ use serde::Serialize;
 use serde_json::{json, Map, Number, Value};
 use sha2::{Digest, Sha256};
 use tofu_contracts::utc::{format_utc_iso8601, local_utc_offset_seconds};
-use tofu_storage_client::contract::{
-    trading_row_key, trading_storage_manifest, TRADING_BATCH, TRADING_GET,
-};
+use tofu_storage_client::contract::{trading_row_key, TRADING_BATCH, TRADING_GET};
 
 const PATH: &str = "/api/v4/trading/holdings";
 const HOLDINGS: &str = "trading_holdings";
@@ -203,7 +202,7 @@ fn read_edit_input(headers: &HeaderMap, body: &[u8]) -> Option<(Position, Option
     Some((position, expected))
 }
 
-fn parse_version(raw: &str) -> Option<u64> {
+pub(super) fn parse_version(raw: &str) -> Option<u64> {
     let parsed = raw.parse::<u64>().ok()?;
     (parsed > 0 && parsed < u64::MAX && parsed.to_string() == raw).then_some(parsed)
 }
@@ -342,23 +341,7 @@ impl<'a> HoldingProof<'a> {
                     && manifest_is_missing(routes, self.owner).await? =>
             {
                 if self.table == ADD_RECEIPTS {
-                    let manifest = trading_storage_manifest();
-                    let request = Map::from_iter([
-                        ("user_id".into(), json!(self.owner)),
-                        ("manifest".into(), manifest.clone()),
-                    ]);
-                    let registered = routes
-                        .command(
-                            "plugin.register",
-                            request,
-                            Some(format!("trading-manifest-holding:{}", self.owner)),
-                        )
-                        .await?;
-                    if registered["namespace"] != manifest["namespace"]
-                        || registered["version"] != manifest["version"]
-                    {
-                        return Err(ReadError::InvalidReceipt);
-                    }
+                    register_trading_manifest(routes, self.owner).await?;
                 }
                 return Ok(false);
             }
@@ -535,7 +518,7 @@ async fn current_holding(
     Ok(Some((row, current)))
 }
 
-async fn remove_holding(
+pub(super) async fn remove_holding(
     routes: &NativeRoutes,
     owner: u64,
     command: &str,
@@ -548,7 +531,9 @@ async fn remove_holding(
     }
     let key = trading_row_key(owner, HOLDINGS, &[json!(id)]).ok_or(ReadError::InvalidReceipt)?;
     let Some((row, current)) = current_holding(routes, owner, id, &key).await? else {
-        return Ok(None);
+        // A concurrent identical command can commit between the receipt and
+        // holding reads. Recover its acceptance before declaring absence.
+        return Ok(proof.accepted(routes).await?.then_some(proof.holding_id));
     };
     let shares = row["shares"].as_f64().ok_or(ReadError::InvalidReceipt)?;
     let price = row["buy_price"].as_f64().ok_or(ReadError::InvalidReceipt)?;

@@ -636,6 +636,9 @@ the exact preview budget and source projection revision. It creates an ordinary
 human/assistant pair with finite token/tool/time limits and a `usageRecovery`
 confirmation receipt. Source revision, idle lane, lane tail and pending-human
 fences commit in the existing `turn.create_pair` transaction on both stores.
+Public settled imports omit the server-owned confirmation field. A projection
+edit preserves any committed confirmation within its revision-checked transaction,
+even when the client omits it or submits a replacement.
 The old Turn/Attempt and unknown accounting are unchanged. Only user-facing
 preferences cross into the new config, including write-approval/readonly
 restrictions and the selected browser device; old checkpoint, wallet, Goal and
@@ -1878,6 +1881,14 @@ use the durable `planner` actor; an explicit compatible sidecar remains readable
 for imports and retries. Its `planId` is a content hash, and consumers never
 rediscover it from rendered HTML or a message index.
 
+Managed chat admits Plan Mode as a text-only planner Turn on the same owner
+and model route. The model request has an empty tool catalog. An unsolicited
+tool response fails the Turn before tool announcement or entry. Normal
+completion with a complete plan block stores the proposal for explicit
+acceptance. The Planner dispatch mode requires a storage authority that can
+queue a Planner job. Earlier residents service ordinary conversation jobs
+while Planner jobs stay queued for a compatible resident.
+
 `planExecution` is server-authored. Ordinary create/attempt/settled inputs
 cannot mint it, and a generic turn update may only preserve the exact sidecar
 already stored by the server. Settled imports may carry a self-consistent
@@ -1898,6 +1909,11 @@ do not select a live execution owner.
 `contextMode=fresh` projects only that handoff for model transcript history;
 normal system/workspace constraints are still composed. Fresh execution never
 deletes or rewrites durable conversation history.
+
+The native HTTP command accepts retained proposals in managed chat. SQLite and
+TofuDB check the source revision and lane tail in the transaction that creates
+the handoff and worker job. The resident renders the committed handoff into
+the model request using the shared Plan prompt.
 
 ## Replay and recovery
 

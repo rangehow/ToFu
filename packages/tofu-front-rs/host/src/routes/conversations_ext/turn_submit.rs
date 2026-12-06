@@ -52,6 +52,15 @@ pub(super) fn coordinator_workspace_matches(settings: &Map<String, Value>, proje
         && read_only.as_ref().is_none_or(|roots| roots.is_null() || roots.as_array().is_some_and(Vec::is_empty))
 }
 
+fn protected_except_plan(conversation: &str, settings: &Map<String, Value>) -> bool {
+    if !settings.contains_key("planMode") {
+        return protected(conversation, settings);
+    }
+    let mut other = settings.clone();
+    other.remove("planMode");
+    protected(conversation, &other)
+}
+
 struct TextInput<'a> {
     text: &'a str,
     quotes: Option<&'a Value>,
@@ -496,13 +505,22 @@ pub(super) async fn submit(
         .and_then(|doc| doc.get("settings"))
         .or_else(|| metadata.and_then(|meta| meta.get("settings")))
         .and_then(Value::as_object);
-    let protected_selection = protected(conversation_id, config)
-        || raw_settings.is_some_and(|settings| protected(conversation_id, settings))
-        || stored_settings.is_some_and(|settings| protected(conversation_id, settings))
-        || metadata.is_some_and(|meta| protected(conversation_id, meta));
+    let plan_mode = match config.get("planMode")
+        .or_else(|| raw_settings.and_then(|settings| settings.get("planMode")))
+        .or_else(|| stored_settings.and_then(|settings| settings.get("planMode")))
+    {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        _ => return bad_request("planMode must be a boolean"),
+    };
+    let protected_selection = [Some(config), raw_settings, stored_settings, metadata]
+        .into_iter().flatten().any(|settings| protected_except_plan(conversation_id, settings));
     let external = config.get("externalRuntime")
         .or_else(|| stored_settings.and_then(|settings| settings.get("externalRuntime")))
         .filter(|value| !value.is_null());
+    if plan_mode && (protected_selection || external.is_some() || text.trim().is_empty()) {
+        return unsupported("Plan Mode requires a managed text Turn");
+    }
     let external_account = if let Some(selection) = external {
         use crate::auth_mode::AuthMode;
         if selection != &json!({"runtime":"acp","subscription":"antigravity"}) {
@@ -629,7 +647,15 @@ pub(super) async fn submit(
         .private_conversation_setting_keys
         .clone();
     private.insert("_portableImport".to_owned());
+    if plan_mode {
+        config.insert("planMode".into(), Value::Bool(true));
+    }
+    let (output_actor, output_kind) =
+        tofu_tasks_core::policy_and_modes::interaction_mode_generated_turn_identity(
+            Some(&json!({"planMode":plan_mode})),
+        );
     let planning = json!({
+        "plan_mode":plan_mode,"output_actor_override":output_actor,"output_kind_override":output_kind,
         "data":parsed,"config":{},"command_id":command,"request_started_at":request_started_at_ms as f64 / 1000.0,
         "expected_conversation_revision":expected_revision,"raw_defaults":defaults,"raw_message":{"text":text},
         "private_setting_keys":private.iter().collect::<BTreeSet<_>>(),
@@ -681,6 +707,9 @@ pub(super) async fn submit(
         }).collect());
     }
     let mut payload = plan["pairKwargs"].as_object().cloned().unwrap_or_default();
+    if plan_mode {
+        payload.insert("dispatch_mode".into(), json!(tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE));
+    }
     payload.extend(Map::from_iter([
         ("conversation_id".into(), json!(conversation_id)),
         ("user_id".into(), json!(owner)),

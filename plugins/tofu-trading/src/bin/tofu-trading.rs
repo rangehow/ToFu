@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use tofu_storage_client::trading_replay_job::{self as replay_job, WorkerOutcome};
 use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, StorageV2Client};
 use tofu_trading::scenario::run_scenario;
 use tofu_trading::session::{cancel_replay, read_replay_day, read_replay_status};
@@ -17,7 +18,32 @@ const USAGE: &str =
     "usage: tofu-trading <run|status|day|cancel> STORAGE.json <SCENARIO.json|-|RUN_ID> [DATE]";
 
 fn main() -> ExitCode {
-    match execute() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [argument] = args.as_slice() {
+        if argument == replay_job::probe_command() {
+            println!("{}", replay_job::protocol_version());
+            return ExitCode::SUCCESS;
+        }
+    }
+    if let [command, storage, task, worker, fence, witness] = args.as_slice() {
+        if command == replay_job::worker_command() {
+            let outcome = match (
+                task.to_str(),
+                worker.to_str(),
+                fence.to_str().and_then(|fence| fence.parse().ok()),
+                witness.to_str(),
+            ) {
+                (Some(task), Some(worker), Some(fence), Some(witness))
+                    if !worker.is_empty() && fence > 0 =>
+                {
+                    worker_run(Path::new(storage), task, worker, fence, witness)
+                }
+                _ => WorkerOutcome::Invalid,
+            };
+            return ExitCode::from(outcome.exit_code());
+        }
+    }
+    match execute(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("tofu-trading: {error}");
@@ -26,10 +52,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn execute() -> Result<(), String> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
+fn execute(args: &[std::ffi::OsString]) -> Result<(), String> {
     let mut output = io::stdout().lock();
-    match args.as_slice() {
+    match args {
         [help] if help == "--help" => {
             writeln!(output, "{USAGE}").map_err(|error| error.to_string())
         }
@@ -88,6 +113,10 @@ fn parse_id(value: &OsStr) -> Result<Uuid, String> {
 }
 
 fn open_repository(path: &Path) -> Result<TradingRepository, String> {
+    TradingRepository::register(open_storage(path)?).map_err(|error| error.to_string())
+}
+
+fn open_storage(path: &Path) -> Result<Arc<StorageV2Client>, String> {
     let config = read_connection_file(path)?;
     let hex: String = config
         .secret
@@ -100,7 +129,7 @@ fn open_repository(path: &Path) -> Result<TradingRepository, String> {
     ]);
     let storage = Arc::new(StorageV2Client::new(config).map_err(|error| error.code)?);
     storage.set_write_redactor(Arc::new(redactor));
-    TradingRepository::register(storage).map_err(|error| error.to_string())
+    Ok(storage)
 }
 
 fn write_json(output: &mut dyn Write, data: &impl Serialize) -> Result<(), String> {
@@ -108,4 +137,84 @@ fn write_json(output: &mut dyn Write, data: &impl Serialize) -> Result<(), Strin
     writeln!(output)
         .and_then(|()| output.flush())
         .map_err(|error| error.to_string())
+}
+
+fn worker_run(
+    binding: &Path,
+    task_id: &str,
+    worker_id: &str,
+    fence: u64,
+    witness: &str,
+) -> WorkerOutcome {
+    use tofu_trading::scenario::{run_controlled, ScenarioFailure};
+    use tofu_trading::session::Status;
+
+    let Ok(storage) = open_storage(binding) else {
+        return WorkerOutcome::Retry;
+    };
+    if witness != replay_job::authority_witness(&storage) {
+        return WorkerOutcome::Retry;
+    }
+    let owner = storage.owner_id();
+    let tenant = storage
+        .tenant_id()
+        .map(|tenant| tenant.to_string())
+        .unwrap_or_default();
+    let query = json!({"task_id": task_id, "user_id": owner});
+    let Ok(job) = storage.query("worker_job.get", query.as_object(), None, None) else {
+        return WorkerOutcome::Retry;
+    };
+    let Some((run, scenario)) = replay_job::owned_payload(&job, owner, &tenant, task_id) else {
+        return WorkerOutcome::Invalid;
+    };
+    let Ok(bytes) = serde_json::to_vec(scenario) else {
+        return WorkerOutcome::Invalid;
+    };
+    let should_continue = || {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| ScenarioFailure::Retry(error.to_string()))?
+            .as_millis();
+        let claim = json!({
+            "task_id":task_id,"user_id":owner,"worker_id":worker_id,
+            "fencing_token":fence,"now_ms":now_ms,
+        });
+        let state = storage
+            .query("worker_job.claim_state", claim.as_object(), None, None)
+            .map_err(|error| ScenarioFailure::Retry(error.code))?;
+        if state["ok"] != true {
+            return Err(ScenarioFailure::Retry(
+                "Trading worker claim expired".into(),
+            ));
+        }
+        state["cancelRequestedAtMs"]
+            .as_u64()
+            .map(|time| time == 0)
+            .ok_or_else(|| ScenarioFailure::Retry("Trading worker claim was malformed".into()))
+    };
+    match run_controlled(
+        &bytes,
+        || TradingRepository::register(Arc::clone(&storage)).map_err(|error| error.to_string()),
+        should_continue,
+        |_| Ok(()),
+    ) {
+        Ok(Status::Complete) => WorkerOutcome::Completed,
+        Ok(Status::Cancelled) => {
+            let Ok(id) = Uuid::parse_str(run) else {
+                return WorkerOutcome::Invalid;
+            };
+            let Ok(repository) = TradingRepository::register(Arc::clone(&storage)) else {
+                return WorkerOutcome::Retry;
+            };
+            match cancel_replay(&repository, id) {
+                Err(tofu_trading::session::SessionError::Terminal(Status::Complete)) => {
+                    WorkerOutcome::Completed
+                }
+                Ok(_) => WorkerOutcome::Cancelled,
+                Err(_) => WorkerOutcome::Retry,
+            }
+        }
+        Ok(Status::Running) | Err(ScenarioFailure::Retry(_)) => WorkerOutcome::Retry,
+        Err(ScenarioFailure::Invalid(_)) => WorkerOutcome::Invalid,
+    }
 }

@@ -551,6 +551,57 @@ carries the value.
 
 Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_attended_and_continuation_turns`.
 
+## Daily Optimizer proposal history
+
+Settings saves the Daily Optimizer switch in `config/features.json`. Feature
+discovery and optimizer write routes resolve the same setting on each request.
+`TOFU_OPTIMIZER_ENABLED` and the historical `OPTIMIZER_ENABLED` are deployment
+overrides. A saved value in `config/features.json` takes precedence over the
+legacy Rust setting in `config/config.json`.
+
+Settings reads saved proposals through `GET /api/v4/optimizer/proposals` and
+`GET /api/v4/optimizer/proposals/{id}` on SQLite and TofuDB. The list keeps the
+status filter and limit. Details include the latest saved action receipt, when
+present, with the recorded metrics. Reads use the signed owner and the selected
+storage tenant. SQLite binds them to its configured owner in the default tenant.
+
+GET `/api/v4/optimizer/evidence` reads the administrator's retained evidence
+from the selected Rust storage authority. Scheduler patterns use lifetime
+counters. Cost is the latest dated daily snapshot, and action history uses
+the most recent receipts available to the proposer. The response identifies
+which rolling-window signals have no native collection binding. Scheduler
+commands and saved action payloads stay outside the evidence response.
+
+`POST /api/v4/optimizer/run-now` accepts administrator requests on the
+selected Rust storage authority. It freezes the evidence and sends a
+tool-free request to the owner's verified low-cost chat model. A paid run
+reserves funds before provider entry and settles once against verified usage.
+Dry runs cover the same model usage and leave the proposal history untouched.
+Other runs save validated proposals for explicit review.
+
+A client-supplied `Idempotency-Key` binds the run to the signed owner, tenant
+and account. Reuse it with the same window and dry-run inputs after an
+unconfirmed response. The saved outcome and wallet settlement can be replayed
+across API restarts. Changing either input under the same key yields a
+conflict. Unconfirmed provider usage remains a pending run and does not
+trigger another model call under that key. Each saved review has a
+deterministic proposal ID, so a retry after an interrupted projection fills
+gaps without creating duplicates. Rejecting a pending proposal is an atomic
+review transition. Retrying the rejection preserves the original review reason.
+
+Approval can replay a saved application with its matching, unreverted action
+receipt. An applied status with missing or reverted evidence yields
+`optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
+`optimizer_action_unavailable` until the native configuration executor can
+prove who owns the change and record its effect. Existing receipts do not bind
+the host config revision or establish whether the domain came from the user or
+from the Optimizer. The config-file lock and the database transaction
+protect different writes. A native action owner needs durable intent and
+recovery that tie the exact config delta to its receipt and proposal outcome.
+It also needs a resident search consumer for that committed delta. Expiry recovery belongs to
+the action owner's scheduler. The proposal path keeps configuration changes
+outside its metered execution and review projection.
+
 ## Claude effort and prompt cache
 
 Anthropic's [effort](https://platform.claude.com/docs/en/build-with-claude/effort) and [thinking/cache](https://platform.claude.com/docs/en/build-with-claude/thinking#thinking-and-prompt-caching) contracts render resolved effort/thinking configuration into the prompt: changing effort changes the prefix, not necessarily deleting an entry. Message breakpoints miss; tool/system breakpoints may also miss. Omitted versus explicit default high is not an effort change. Keep effort stable when cache reuse matters.

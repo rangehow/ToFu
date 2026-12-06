@@ -888,6 +888,9 @@ top-level fields and non-string session/URL values are rejected before any
 entry is logged. The page URL is accepted for wire compatibility but is not
 written to the log; session labels and messages collapse CR/LF so neither can
 forge a second record. The sink retains the newest 200 entries of a burst.
+The Rust sink redacts credential shapes before bounding each line. It
+acknowledges accepted entries after syncing the private frontend log and
+its directory. An unavailable sink returns a failed receipt.
 
 Browser recovered-stall evidence is owned by
 `frontend/src/core/browser-responsiveness-monitor.ts`. A visible page passively
@@ -1183,6 +1186,12 @@ producer
 `error.log` remains human-readable evidence. `incident.jsonl` is the preferred
 machine index. The database aggregate and differential digest are caches: when
 storage is unavailable, `/api/v4/logs/digest` falls back to the incident index.
+
+The native fallback preserves the last successful aggregate baseline and marks
+the differential digest unavailable. A non-administrator receives only their
+own structured incidents, with host inventory and maintenance fields omitted.
+The reader groups legacy rows with retained sample or template text using
+the same incident fingerprint as the log diagnostics engine.
 
 Routine request rows and explicitly handled client failures stay in the access
 or DEBUG plane. In particular, an incompatible browser extension emits one

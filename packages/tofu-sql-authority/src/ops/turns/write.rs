@@ -271,7 +271,8 @@ fn create_pair_owned(
     use tofu_contracts::automation_agent::{AttemptBinding, QueueClaim, ATTEMPT_FIELD, QUEUE_FIELD};
 
     let (conv_id, user_id) = turn_identity(payload)?;
-    let dispatch_mode = attempt_dispatch_mode(payload)?;
+    let planner_dispatch = get(payload, "dispatch_mode") == tofu_contracts::conversation_dispatch::PLANNER_DISPATCH_MODE;
+    let dispatch_mode = if planner_dispatch { "conversation_executor".to_owned() } else { attempt_dispatch_mode(payload)? };
     let command_id = required_text(payload, "command_id", 256)?;
     let lane_id = text_or(get(payload, "lane_id"), "main");
     let input_actor = text_or(get(payload, "input_actor"), "human");
@@ -300,6 +301,13 @@ fn create_pair_owned(
         return fail("database_protocol_error", "Worker admission requires a non-queued executor Turn");
     }
     let dispatch_principal = payload.get("dispatch_principal");
+    if planner_dispatch && (!dispatch_worker || input_actor != "human" || dispatch_principal.is_none()
+        || !tofu_contracts::conversation_dispatch::managed_planner(
+            &get(payload, "config")["planMode"], &output_actor, &text_or(get(payload, "kind"), "reply"),
+        ))
+    {
+        return fail("database_protocol_error", "Invalid managed Planner Turn admission");
+    }
     let invalid_agent = |_| crate::error::StorageError::new(
         "database_protocol_error", "Invalid automation Agent Turn birth",
     );
@@ -2632,11 +2640,14 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
     if row.int("projection_revision")? != expected {
         return fail("turn_projection_stale", "The turn changed since editing began.");
     }
-    let projection = match projection {
+    let mut projection = match projection {
         Value::Object(map) => map,
         other => as_obj(&json!({"content": text(&other)})),
     };
     let previous = projection_map(session, &row)?;
+    tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(
+        &previous, &mut projection,
+    );
     let mut display_offset = row.opt_int("model_context_display_offset").unwrap_or(0);
     if same_json(
         &Value::Object(model_projection_for_context(&previous)),

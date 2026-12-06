@@ -191,7 +191,7 @@ async fn extend_named_service_access(
         ).await? else {
             return Ok(Err("The recipient must still have an active pairing with this Home.".into()));
         };
-        if !_routes.named_access_extension_ready(_owner, &link, plan, &candidate).await? {
+        if !_routes.named_access_extension_ready(_owner, &link, plan, &candidate, None).await? {
             return Ok(Err("No currently eligible route to the approved endpoint for this paired node.".into()));
         }
     }
@@ -231,9 +231,13 @@ pub(in crate::routes::devices) async fn create(
         if !matches!(&request,
             DraftRequest::ApproveCommandAccess(_) | DraftRequest::ShareNamedService(_)
                 | DraftRequest::ExtendNamedServiceAccess(_)
-                | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. })
-        ) {
-            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites.", path, request_id);
+                | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. }
+                    | ChangeIntent::SharePublicPageFromSite { .. })
+                | DraftRequest::Exact(ChangeIntent::SetPublicWebAudience {
+                    scope: tofu_resource_fabric::network::public_page::PublicWebScope::Page, paired_nodes: true, ..
+                })
+        ) && !matches!(&request, DraftRequest::MoveWorkspace(selection) if selection.placement_digest.is_some()) {
+            return v4_bad_request(method, "Tool-round reviews are for resource access prerequisites and preflighted workspace moves.", path, request_id);
         }
         match origin.open(routes, user as u64).await {
             Ok(Ok(review_origin::ReviewSlot::Existing(record))) => return response(
@@ -272,13 +276,13 @@ pub(in crate::routes::devices) async fn create(
         },
         DraftRequest::ShareNamedService(request) => {
             let providers = match super::public_page::available_web_providers(
-                routes, user, &tenant_id_str(principal),
+                routes, user, &tenant_id_str(principal), None,
             ).await {
                 Ok(providers) => providers,
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             };
             let now = crate::routes::now_millis() as f64 / 1000.0;
-            match request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now) {
+            match super::public_page::resolve_named_service_review(routes, &request, &providers, now) {
                 Ok(intent) => (intent, None, None, Some(request)),
                 Err(message) => return v4_bad_request(method, &message, path, request_id),
             }
@@ -311,8 +315,15 @@ pub(in crate::routes::devices) async fn create(
             }
         }
     };
+    if let Err(message) = intent.validate_workspace_requirements_change(&config) {
+        return v4_bad_request(method, &message, path, request_id);
+    }
     let now = crate::routes::now_millis() as f64 / 1000.0;
-    let workspace_execution_review = match intent.review_workspace_execution(&config, now) {
+    let execution_review = match &workspace_move_review {
+        Some(review) => review.destination_execution_review(&config, now),
+        None => intent.review_workspace_execution(&config, now),
+    };
+    let workspace_execution_review = match execution_review {
         Ok(review) => review,
         Err(message) => return v4_bad_request(method, &message, path, request_id),
     };
@@ -503,6 +514,15 @@ pub(in crate::routes::devices) async fn confirm(
         &record.intent,
         ChangeIntent::MoveWorkspace { .. } | ChangeIntent::RollbackWorkspace { .. }
     ) {
+        if record.settlement == Settlement::AwaitingConfirmation
+            && record.workspace_move_review.as_ref().is_some_and(|review| review.selection.workspace_exec)
+            && !serde_json::from_slice::<Value>(body).is_ok_and(|value| value["workspace_exec"] == true)
+        {
+            return v4_bad_request(
+                method, "Confirm the reviewed command execution permission on the destination.",
+                path, request_id,
+            );
+        }
         #[cfg(unix)]
         {
             return workspace_migration::confirm(
@@ -589,19 +609,6 @@ pub(in crate::routes::devices) async fn confirm(
             };
             let tenant = tenant_id_str(Some(principal));
             let candidate = match &record.intent {
-                ChangeIntent::SetPublicWebAudience { endpoint, scope, paired_nodes } => {
-                    if !cfg!(target_os = "linux") || !tenant.is_empty() {
-                        return v4_bad_request(method, "Shared page reading requires a personal Home on Linux.", path, request_id);
-                    }
-                    tofu_resource_fabric::changes::parse_public_web_share(endpoint, *scope)
-                        .and_then(|share| tofu_resource_fabric::changes::set_public_web_audience(
-                            existing,
-                            &share,
-                            &tofu_resource_fabric::NodeId::parse("home").expect("stable Home identity"),
-                            *paired_nodes,
-                            crate::routes::now_millis() as f64 / 1000.0,
-                        ))
-                }
                 ChangeIntent::MoveNamedService { plan } => match Box::pin(
                     super::public_page::verify_named_service_move(routes, owner, &tenant, plan)
                 ).await {
@@ -619,7 +626,9 @@ pub(in crate::routes::devices) async fn confirm(
                 | ChangeIntent::ShareTcpService { .. }
                 | ChangeIntent::ShareHttpService { .. }
                 | ChangeIntent::SharePublicPage { .. }
+                | ChangeIntent::SharePublicPageFromSite { .. }
                 | ChangeIntent::SharePublicSite { .. }
+                | ChangeIntent::SetPublicWebAudience { .. }
                 | ChangeIntent::EnableWorkspaceExecution { .. } => match command_access::stage(
                     routes, owner, &tenant, existing, &record.intent, record.workspace_execution_review.as_ref(),
                 ).await {

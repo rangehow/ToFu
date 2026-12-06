@@ -1423,7 +1423,7 @@ async fn conversations_list_and_get_enforce_owner_isolation_pagination_etag_and_
 }
 
 #[tokio::test]
-async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_routes_proxy() {
+async fn turn_rounds_history_and_legacy_single_turn_use_the_native_projection() {
     let store = MockApiStore::new();
     store.seed_turn(
         1,
@@ -1460,7 +1460,7 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
             "projectionRevision": 1,
             "projection": {
                 "content": "legacy",
-                "_legacyOverlayKey": "must-proxy-to-python"
+                "_legacyOverlayKey": "legacy-overlay"
             }
         }),
     );
@@ -1644,10 +1644,7 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     assert_eq!(method_405.status, 405);
     assert_eq!(method_405.json()["code"], "method_not_allowed");
 
-    // Zero upstream hits before testing explicit proxy fall-throughs!
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
-
-    // 5. Legacy single-Turn projection still uses the existing compatibility path.
+    // 5. The single-Turn route normalizes retained legacy projections in Rust.
     let legacy = send(
         server.addr,
         "GET",
@@ -1656,11 +1653,15 @@ async fn turns_rounds_history_and_single_turn_serve_natively_and_non_native_rout
     )
     .await;
     assert_eq!(legacy.status, 200);
+    let legacy_body = legacy.json();
+    assert_eq!(legacy_body["contract"], "tofu.conversation-sync.turn-read/v1");
+    assert_eq!(legacy_body["turn"]["presentationId"], "turn-legacy");
+    assert_eq!(legacy_body["turn"]["projection"]["content"], "legacy");
     assert_eq!(
-        legacy.headers.get("x-proxied-by").map(String::as_str),
-        Some("upstream")
+        legacy_body["turn"]["projection"]["segments"][0]["blockId"],
+        "text:terminal"
     );
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
     // Verify every storage query carried an explicit owner_user_id.
     let queries = store.recorded_queries();

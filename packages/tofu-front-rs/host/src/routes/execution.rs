@@ -101,6 +101,21 @@ pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
     tofu_research::json_util::canonical_digest(&Value::Array(messages.to_vec()))
 }
 
+/// The authenticated Optimizer input and its source-bound, tool-free prompt.
+pub struct OptimizerRunRequest {
+    pub scope: tofu_contracts::optimizer_run::RunScope,
+    pub model: Option<OptimizerModel>,
+    pub evidence: Option<Value>,
+    pub messages: Vec<Value>,
+    pub billing: Option<CompactionBilling>,
+}
+
+pub struct OptimizerModel {
+    pub model: String,
+    pub provider: String,
+    pub offering: String,
+}
+
 pub struct ResearchDraftRequest {
     pub messages: Vec<Value>,
     pub scope: research_draft_contract::DraftScope,
@@ -116,6 +131,12 @@ pub use tofu_oauth::providers::{CODEX_CLIENT_ID, CODEX_TOKEN_URL};
 pub type CodexRefreshFuture<'a> = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<(StatusCode, Value), StatusCode>> + Send + 'a>,
 >;
+
+pub enum CodexDeviceRequest {
+    Start,
+    Poll { device_auth_id: String, user_code: String },
+    Exchange { form: Vec<u8> },
+}
 
 pub struct CodexTextRequest {
     pub owner: i64,
@@ -330,6 +351,7 @@ pub trait TaskExecutionPort: Send + Sync {
     fn run_paper_build(
         &self,
         _request: &PaperBuildExecutionRequest,
+        _viewer_task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -376,6 +398,10 @@ pub trait TaskExecutionPort: Send + Sync {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }
 
+    fn codex_device_request(&self, _owner: i64, _request: CodexDeviceRequest) -> CodexRefreshFuture<'_> {
+        Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
+    }
+
     fn send_codex_text(&self, _request: CodexTextRequest) -> CodexTextFuture<'_> {
         Box::pin(async { Err(StatusCode::SERVICE_UNAVAILABLE) })
     }
@@ -388,10 +414,21 @@ pub trait TaskExecutionPort: Send + Sync {
         DurableJobAvailability::Unsupported
     }
 
+    fn run_daily_optimizer(&self, _request: OptimizerRunRequest) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED, "optimizer_execution_unavailable", "Optimizer unavailable",
+            "The native Optimizer model execution owner is unavailable.",
+        ))
+    }
+
     fn draft_research_protocol(&self, _owner: i64, _request: ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(StatusCode::SERVICE_UNAVAILABLE,
             "research_draft_worker_unavailable", "Research protocol draft",
             "The native Research protocol model owner is unavailable"))
+    }
+
+    fn trading_replay_worker_availability(&self, _owner: i64) -> DurableJobAvailability {
+        DurableJobAvailability::Unsupported
     }
 
     fn research_review_worker_availability(&self, _owner: i64) -> DurableJobAvailability {

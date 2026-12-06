@@ -65,9 +65,26 @@ export function openResourceChange(
       renderApproval(current);
       return;
     }
+    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
+      renderWorkspaceMigration(current);
+      return;
+    }
     const access = renderAccessDetails(current);
     if (access !== undefined) {
       if (access !== null) renderApproval(current, access);
+      return;
+    }
+    if (intent.operation === 'set_workspace_requirements') {
+      const { runtimes = [], services = {} } = intent.workspace_requirements;
+      const serviceRows = Object.entries(services);
+      body.append(el('h3', '', t('devicesPage.change.workspaceRequirements')));
+      renderFacts([
+        [t('devicesPage.resources.workspace'), intent.workspace],
+        ...(runtimes.length ? [[t('devicesPage.fabric.runtimes'), runtimes.join(', ')] as [string, string]] : []),
+        ...serviceRows.map(([name, address]): [string, string] => [name, address]),
+      ]);
+      renderApproval(current, t(runtimes.length || serviceRows.length
+        ? 'devicesPage.change.workspaceRequirementsReview' : 'devicesPage.change.workspaceRequirementsClear'));
       return;
     }
     if (intent.operation === 'register_workspace') {
@@ -96,10 +113,6 @@ export function openResourceChange(
     }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
-      return;
-    }
-    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
-      renderWorkspaceMigration(current);
       return;
     }
     if (intent.operation === 'move_model_endpoint' || intent.operation === 'rollback_model_endpoint') {
@@ -179,9 +192,12 @@ export function openResourceChange(
     renderFacts(rows);
     if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
     const description = t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview');
-    renderApproval(change, review?.register_destination
-      ? `${description} ${t('devicesPage.change.workspaceMoveRegisterDestination')}`
-      : description);
+    const execution = change.workspace_execution_review ? renderAccessDetails(change) : undefined;
+    renderApproval(change, [
+      description,
+      review?.register_destination ? t('devicesPage.change.workspaceMoveRegisterDestination') : undefined,
+      execution,
+    ].filter(Boolean).join(' '));
   }
 
   function renderServiceEndpoint(change: ResourceChange): void {
@@ -306,6 +322,16 @@ export function openResourceChange(
           : 'devicesPage.change.sharePublicPageReview'
         : 'devicesPage.change.revokePublicPageReview');
       return sharing && intent.paired_nodes ? `${summary} ${t('devicesPage.change.shareWithPairedNodes')}` : summary;
+    }
+    if (intent.operation === 'share_public_page_from_site') {
+      body.append(el('h3', '', t('devicesPage.change.sharePublicPage')));
+      const rows: [string, string][] = [[t('devicesPage.change.publicPageUrl'), intent.endpoint]];
+      if (change.preview.site) rows.push([t('devicesPage.change.publicSiteUrl'), change.preview.site]);
+      renderFacts(rows);
+      const summary = t(intent.follow_delegated_providers
+        ? 'devicesPage.change.followDelegatedPageFromSiteReview'
+        : 'devicesPage.change.sharePublicPageFromSiteReview');
+      return `${summary} ${t('devicesPage.change.shareWithPairedNodes')}`;
     }
     if (intent.operation === 'set_public_web_audience') {
       body.append(el('h3', '', t(intent.paired_nodes ? 'devicesPage.change.allowPairedWeb' : 'devicesPage.change.limitWebToHome')));
@@ -481,10 +507,15 @@ export function openResourceChange(
     try {
       const intent = current?.preview.intent;
       const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site'
+        || intent?.operation === 'share_public_page_from_site'
         || intent?.operation === 'approve_command_access') && intent.follow_delegated_providers;
-      current = await (followsDelegation
-        ? store.client.confirmResourceChange(reviewedId, true)
-        : store.client.confirmResourceChange(reviewedId));
+      if (intent.operation === 'move_workspace' && current.workspace_execution_review) {
+        current = await store.client.confirmResourceChange(reviewedId, { workspace_exec: true });
+      } else if (followsDelegation) {
+        current = await store.client.confirmResourceChange(reviewedId, true);
+      } else {
+        current = await store.client.confirmResourceChange(reviewedId);
+      }
       if (current.state === 'applied') void store.refresh();
     } catch (failure) {
       if (disposed) return;

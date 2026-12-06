@@ -73,16 +73,22 @@ impl Drop for FixtureNode {
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn native_workspace_migration_streams_real_client_bytes_and_rolls_back() {
-    exercise_native_workspace_migration(false).await;
+    exercise_native_workspace_migration(false, false).await;
 }
 
 #[tokio::test]
 #[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
 async fn native_workspace_migration_registers_an_advertised_destination_at_cutover() {
-    exercise_native_workspace_migration(true).await;
+    exercise_native_workspace_migration(true, false).await;
 }
 
-async fn exercise_native_workspace_migration(register_on_move: bool) {
+#[tokio::test]
+#[ignore = "set TOFU_TEST_NATIVE_NODE_BINARY to a locally built tofu-node"]
+async fn native_workspace_migration_approves_execution_in_the_same_cutover() {
+    exercise_native_workspace_migration(true, true).await;
+}
+
+async fn exercise_native_workspace_migration(register_on_move: bool, execution_on_move: bool) {
     let binary = std::env::var_os("TOFU_TEST_NATIVE_NODE_BINARY").unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let source = scratch.path().join("home-workspace");
@@ -329,19 +335,71 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
         assert_eq!(root["root"]["filesystem_id"], "native-volume");
     }
 
-    let request = if register_on_move {
+    let mut request = if register_on_move {
         json!({"operation":"move_workspace","selection":{"workspace":"Fixture","destination_node":"Native fixture"}})
     } else {
         json!({"operation":"move_workspace","workspace_id":"fixture-project","target_resource_id":"fixture-native.destination"})
     };
     let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
+    let confirmation: &[u8] = if execution_on_move { br#"{"workspace_exec":true}"# } else { b"{}" };
+    if execution_on_move {
+        request["selection"]["workspace_exec"] = json!(true);
+        let mut records = store.records.lock().unwrap();
+        records.get_mut(&config_key).unwrap().0["grants"][0]["capabilities"]
+            .as_array_mut().unwrap().push(json!("workspace.exec"));
+    }
     if register_on_move {
+        let draft_count = || store.records.lock().unwrap().keys().filter(|(namespace, _)|
+            namespace == tofu_resource_fabric::changes::NAMESPACE).count();
+        let before = draft_count();
+        let advice = super::tcp_forward::workspace_placement(&data, json!({
+            "workspace_move":request["selection"], "runtimes":["git"],
+        })).await.unwrap();
+        assert_eq!(advice["evidence"], "proposed_workspace_move");
+        let mut query = request["selection"].clone();
+        query.as_object_mut().unwrap().remove("destination_node");
+        query["workspace_exec"] = json!(true);
+        let automatic = super::tcp_forward::workspace_placement(&data, json!({
+            "workspace_move":query, "runtimes":["git"],
+        })).await.unwrap();
+        let automatic = &automatic["workspace_move"];
+        assert_eq!(automatic["destination"]["node"], "fixture-native");
+        assert_eq!(automatic["register_destination"], true);
+        assert_eq!(automatic["review_request"]["selection"]["workspace_exec"], true);
+        let proposed = &advice["workspace_move"];
+        assert_eq!(proposed["address"], "tofu://workspace/fixture-project/files/");
+        assert_eq!(proposed["source"]["node"], "home");
+        assert_eq!(proposed["destination"]["node"], "fixture-native");
+        assert_eq!(proposed["destination"]["path"], json!(target));
+        assert_eq!(proposed["register_destination"], true);
+        assert_eq!(proposed["runtimes"]["state"], "available");
+        assert_eq!(proposed["execution"]["state"], "approval_required");
+        assert!(proposed["execution"].get("review_request").is_none());
+        assert!(proposed["execution"].get("run_command").is_none());
+        assert!(!target.join("payload.bin").exists());
+        assert_eq!(draft_count(), before);
+        request = proposed["review_request"].clone();
+        assert_eq!(request["selection"]["destination_directory"], "fixture-native.destination");
+        assert_eq!(request["selection"].get("workspace_exec"), execution_on_move.then_some(&Value::Bool(true)));
+        let mut stale = request.clone();
+        stale["selection"]["placement_digest"] = json!("0".repeat(64));
+        let (status, _, rejected) = send_raw(address, "POST", collection, &admin, stale.to_string().as_bytes()).await;
+        assert_eq!(status, 400, "{rejected}");
+        assert!(rejected["detail"].as_str().unwrap().contains("changed since preflight"), "{rejected}");
+        assert_eq!(draft_count(), before);
+        eprintln!("Workspace move review request: {} compact JSON bytes", request.to_string().len());
+        {
+            let records = store.records.lock().unwrap();
+            let (config, revision) = &records[&config_key];
+            assert_eq!(*revision, 1);
+            assert!(config["native_roots"].is_null());
+        }
         let occupied = target.join("existing.txt");
         std::fs::write(&occupied, b"keep this").unwrap();
         let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
         assert_eq!(status, 201, "{draft}");
         let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
-        let (status, _, conflict) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        let (status, _, conflict) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
         assert_eq!(status, 200, "{conflict}");
         assert_eq!(conflict["data"]["state"], "needs_reconciliation");
         assert_eq!(std::fs::read(&occupied).unwrap(), b"keep this");
@@ -354,10 +412,16 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             assert_eq!(config["grants"].as_array().unwrap().len(), 1);
         }
         std::fs::remove_file(occupied).unwrap();
+        request["review_origin"] = json!({"conversation_id":"fixture-chat","turn_id":"fixture-turn","round":1});
     }
     let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
     let first = draft["data"]["id"].as_str().unwrap();
+    if register_on_move {
+        let (status, _, reopened) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 200, "{reopened}");
+        assert_eq!(reopened["data"]["id"], first);
+    }
     assert!(!target.join("payload.bin").exists());
     #[cfg(target_os = "linux")]
     let original = {
@@ -378,11 +442,26 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
         assert_eq!(review["address"], "tofu://workspace/fixture-project/files/");
         assert_eq!(review["destination"]["path"], json!(target));
         let key = ("resource_fabric.change.v1".to_owned(), format!("1:{first}"));
+        if execution_on_move {
+            assert_eq!(draft["data"]["workspace_execution_review"], json!({
+                "node_id":"fixture-native", "path":target, "addresses":["tofu://workspace/fixture-project/files/"]
+            }));
+            let size = store.records.lock().unwrap()[&key].0["workspace_execution_review"].to_string().len();
+            eprintln!("Workspace move execution review: {size} compact JSON bytes");
+        } else {
+            assert!(draft["data"].get("workspace_execution_review").is_none());
+        }
         let size = store.records.lock().unwrap()[&key].0["workspace_move_review"].to_string().len();
         eprintln!("Workspace move with advertised destination review: {size} compact JSON bytes");
         let policy = ("desktop.device_policy.v1".to_owned(), "1".to_owned());
+        if execution_on_move {
+            let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+            assert_eq!(status, 400, "{refusal}");
+            assert!(refusal["detail"].as_str().unwrap().contains("Confirm the reviewed command execution"), "{refusal}");
+            assert!(!target.join("payload.bin").exists());
+        }
         store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["write"] = json!(false);
-        let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
         assert_eq!(status, 400, "{refusal}");
         assert!(!target.join("payload.bin").exists());
         {
@@ -393,8 +472,17 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             assert_eq!(config["workspaces"][0]["bindings"][0]["resource_id"], "home-workspace");
         }
         store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["write"] = json!(true);
+        if execution_on_move {
+            store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["exec"] = json!(false);
+            let (status, _, refusal) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
+            assert_eq!(status, 400, "{refusal}");
+            assert!(refusal["detail"].as_str().unwrap().contains("does not allow execution"), "{refusal}");
+            assert!(!target.join("payload.bin").exists());
+            assert_eq!(store.records.lock().unwrap()[&config_key].1, 1);
+            store.records.lock().unwrap().get_mut(&policy).unwrap().0["ceilings"]["fixture-native"]["exec"] = json!(true);
+        }
         store.lose_resource_receipt.store(true, Ordering::SeqCst);
-        let (status, _, missing_receipt) = send_raw(address, "POST", &confirm, &admin, b"{}").await;
+        let (status, _, missing_receipt) = send_raw(address, "POST", &confirm, &admin, confirmation).await;
         assert_eq!(status, 503, "{missing_receipt}");
         assert_eq!(std::fs::read(target.join("payload.bin")).unwrap(), payload);
         let records = store.records.lock().unwrap();
@@ -403,7 +491,11 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
         assert_eq!(config["workspaces"].as_array().unwrap().len(), 1);
         assert_eq!(config["workspaces"][0]["bindings"][0]["resource_id"], "fixture-native.destination");
         assert_eq!(config["native_roots"][0]["root"]["filesystem_id"], "native-volume");
-        assert_eq!(config["grants"][1]["capabilities"], json!(["workspace.read","workspace.search","workspace.write"]));
+        let mut capabilities = vec!["workspace.read", "workspace.search", "workspace.write"];
+        if execution_on_move {
+            capabilities.insert(0, "workspace.exec");
+        }
+        assert_eq!(config["grants"][1]["capabilities"], json!(capabilities));
     }
     let (status, _, receipt) = tokio::time::timeout(
         Duration::from_secs(25),
@@ -451,49 +543,54 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
             let plan = super::tcp_forward::workspace_placement(&data, json!({
                 "workspace":cwd, "execute":true, "runtimes":["git"],
             })).await.unwrap();
-            assert_eq!(plan["execution"]["state"], "approval_required");
-            assert!(plan["execution"].get("run_command").is_none());
-            let request = &plan["execution"]["review_request"];
-            let WorkspaceExecReply::Refused { approval: Some(approval), .. } =
-                run_fixture_workspace(data.clone(), cwd, "pwd").await
-            else { panic!("Expected an execution review after migration."); };
-            assert_eq!(&approval.refusal()["review_request"], request);
-            assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":cwd}));
-            let mut execution_grant = adopt.clone();
-            execution_grant["paired_workspace"]["workspace_exec"] = json!(true);
-            let (status, _, draft) = send_raw(address, "POST", collection, &admin,
-                execution_grant.to_string().as_bytes()).await;
-            assert_eq!(status, 201, "{draft}");
-            assert_eq!(draft["data"]["preview"]["intent"]["workspace_exec"], true);
-            let addresses = draft["data"]["workspace_execution_review"]["addresses"].as_array().unwrap();
-            assert!(addresses.contains(&json!(cwd)));
-            if register_on_move {
-                assert_eq!(draft["data"]["preview"]["address"], cwd);
+            if execution_on_move {
+                assert_eq!(plan["execution"]["run_command"]["cwd"], cwd);
+                assert_eq!(plan["execution"]["node"], "fixture-native");
             } else {
-                assert!(draft["data"]["preview"]["address"].is_null());
+                assert_eq!(plan["execution"]["state"], "approval_required");
+                assert!(plan["execution"].get("run_command").is_none());
+                let request = &plan["execution"]["review_request"];
+                let WorkspaceExecReply::Refused { approval: Some(approval), .. } =
+                    run_fixture_workspace(data.clone(), cwd, "pwd").await
+                else { panic!("Expected an execution review after migration."); };
+                assert_eq!(&approval.refusal()["review_request"], request);
+                assert_eq!(request, &json!({"operation":"enable_workspace_execution","workspace":cwd}));
+                let mut execution_grant = adopt.clone();
+                execution_grant["paired_workspace"]["workspace_exec"] = json!(true);
+                let (status, _, draft) = send_raw(address, "POST", collection, &admin,
+                    execution_grant.to_string().as_bytes()).await;
+                assert_eq!(status, 201, "{draft}");
+                assert_eq!(draft["data"]["preview"]["intent"]["workspace_exec"], true);
+                let addresses = draft["data"]["workspace_execution_review"]["addresses"].as_array().unwrap();
+                assert!(addresses.contains(&json!(cwd)));
+                if register_on_move {
+                    assert_eq!(draft["data"]["preview"]["address"], cwd);
+                } else {
+                    assert!(draft["data"]["preview"]["address"].is_null());
+                }
+                let (status, _, mut logical) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+                assert_eq!(status, 201, "{logical}");
+                assert_eq!(logical["data"]["preview"]["address"], cwd);
+                assert_eq!(logical["data"]["preview"]["workspace_id"], "fixture-project");
+                assert_eq!(logical["data"]["workspace_execution_review"]["path"], json!(target));
+                if register_on_move {
+                    store.records.lock().unwrap().get_mut(&config_key).unwrap().1 += 1;
+                    let stale = format!("{collection}/{}/confirm", logical["data"]["id"].as_str().unwrap());
+                    let (status, _, rejected) = send_raw(address, "POST", &stale, &admin, b"{}").await;
+                    assert_eq!(status, 200, "{rejected}");
+                    assert_eq!(rejected["data"]["state"], "revision_changed");
+                    assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
+                        WorkspaceExecReply::Refused { approval: Some(_), .. }));
+                    let (status, _, fresh) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
+                    assert_eq!(status, 201, "{fresh}");
+                    logical = fresh;
+                }
+                let grant_review = format!("{collection}/{}/confirm", logical["data"]["id"].as_str().unwrap());
+                let (status, _, approved) = send_raw(address, "POST", &grant_review, &admin, b"{}").await;
+                assert_eq!(status, 200, "{approved}");
+                assert_eq!(approved["data"]["state"], "applied", "{approved}");
+                assert_eq!(approved["data"]["preview"]["address"], cwd);
             }
-            let (status, _, mut logical) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
-            assert_eq!(status, 201, "{logical}");
-            assert_eq!(logical["data"]["preview"]["address"], cwd);
-            assert_eq!(logical["data"]["preview"]["workspace_id"], "fixture-project");
-            assert_eq!(logical["data"]["workspace_execution_review"]["path"], json!(target));
-            if register_on_move {
-                store.records.lock().unwrap().get_mut(&config_key).unwrap().1 += 1;
-                let stale = format!("{collection}/{}/confirm", logical["data"]["id"].as_str().unwrap());
-                let (status, _, rejected) = send_raw(address, "POST", &stale, &admin, b"{}").await;
-                assert_eq!(status, 200, "{rejected}");
-                assert_eq!(rejected["data"]["state"], "revision_changed");
-                assert!(matches!(run_fixture_workspace(data.clone(), cwd, "pwd").await,
-                    WorkspaceExecReply::Refused { approval: Some(_), .. }));
-                let (status, _, fresh) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;
-                assert_eq!(status, 201, "{fresh}");
-                logical = fresh;
-            }
-            let grant_review = format!("{collection}/{}/confirm", logical["data"]["id"].as_str().unwrap());
-            let (status, _, approved) = send_raw(address, "POST", &grant_review, &admin, b"{}").await;
-            assert_eq!(status, 200, "{approved}");
-            assert_eq!(approved["data"]["state"], "applied", "{approved}");
-            assert_eq!(approved["data"]["preview"]["address"], cwd);
             let result = run_fixture_workspace(data.clone(), cwd, "pwd").await;
             match result {
                 WorkspaceExecReply::Finished { node, output, .. } => {

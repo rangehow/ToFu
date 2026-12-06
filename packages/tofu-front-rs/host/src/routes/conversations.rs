@@ -3988,6 +3988,27 @@ fn delete_receipt_command_id(kind: &str, identities: &[&str]) -> String {
     format!("{kind}:{}", sha256_hex_bytes(joined.as_bytes()))
 }
 
+/// Apply the public Turn adapters to a stored file-history command replay.
+pub(super) fn prepare_public_point_turn(stored: &mut Value) -> bool {
+    let Some(obj) = stored.as_object_mut() else {
+        return false;
+    };
+    if !obj
+        .get("presentationId")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+    {
+        let fallback_id = obj
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        obj.insert("presentationId".to_owned(), Value::String(fallback_id));
+    }
+    adapt_turn_read(stored);
+    normalize_public_turn(stored) || snapshot_projection::normalize_legacy(stored)
+}
+
 pub(super) fn raw_v3_ok(method: &Method, val: &Value) -> Response<BoxBody> {
     let mut owned = val.clone();
     if let Some(obj) = owned.as_object_mut() {
@@ -4689,7 +4710,7 @@ const UNSAFE_TOOL_FLAGS: [&str; 10] = [
     "error",
 ];
 const UNSAFE_TOOL_STATUSES: [&str; 5] = ["error", "failed", "rejected", "interrupted", "running"];
-const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
+const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
     "_turnOwnerUserId",
     "_turnPrincipalKind",
     "_turnPrincipalSubject",
@@ -4702,6 +4723,7 @@ const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
     "_dispatchAuthority",
     "_workerExecutionIdentity",
     "_workspaceTaskId",
+    tofu_contracts::conversation_dispatch::USAGE_RECOVERY_CONFIRMATION_FIELD,
 ];
 
 fn server_boot_id() -> &'static str {

@@ -23,6 +23,8 @@ pub const DELEGATION_FEATURE: &str = "fabric_public_web_delegation";
 pub const PROBE_COMMAND: &str = "resource_public_web_probe";
 pub const STREAM_MEDIA_TYPE: &str = "application/vnd.tofu.public-page-stream";
 const SITE_SERVICE_SCOPE: &str = "public_site_read";
+const PAGE_FROM_SITE: &str = "public_web_read_from_site";
+const DELEGATED_PAGE_FROM_SITE: &str = "delegated_public_web_read_from_site";
 const SITE_TARGET_PREFIX: &str = "public-site:";
 pub const MAX_TARGET_BYTES: usize = 512;
 /// Head limit shared by the local HTTP reader and the node HTTP transport.
@@ -134,6 +136,10 @@ impl PublicWebScope {
     }
 }
 
+pub(crate) fn page_from_site_service_scope(delegated: bool) -> &'static str {
+    if delegated { DELEGATED_PAGE_FROM_SITE } else { PAGE_FROM_SITE }
+}
+
 /// The declared target is also the observation key. A site probes its root
 /// under a distinct key so evidence or consent for the root page stays exact.
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -185,13 +191,21 @@ impl PublicWebShare {
 
     pub fn matches_export(&self, export: &NetworkServiceExport) -> bool {
         export.bridge_kind == BridgeKind::ServiceRelay
-            && (export.service_scope == self.scope.service_scope() || self.delegates_export(export))
+            && (export.service_scope == self.scope.service_scope()
+                || self.delegates_export(export)
+                || self.uses_site_provider(export))
             && export.target == self.target
             && export.protocol == self.probe_page.protocol()
     }
 
     pub fn delegates_export(&self, export: &NetworkServiceExport) -> bool {
         export.service_scope == self.scope.delegated_service_scope()
+            || (self.scope == PublicWebScope::Page && export.service_scope == DELEGATED_PAGE_FROM_SITE)
+    }
+
+    pub(crate) fn uses_site_provider(&self, export: &NetworkServiceExport) -> bool {
+        self.scope == PublicWebScope::Page
+            && matches!(export.service_scope.as_str(), PAGE_FROM_SITE | DELEGATED_PAGE_FROM_SITE)
     }
 
     pub fn is_declared_by(&self, manifest: &NodeManifest, now: f64) -> bool {
@@ -309,6 +323,10 @@ impl<'a> PublicWebPlacement<'a> {
         })
     }
 
+    pub fn topology(&self) -> &NetworkTopology {
+        &self.topology
+    }
+
     pub fn place_for(
         &self,
         consumer: &NodeId,
@@ -337,6 +355,12 @@ impl<'a> PublicWebPlacement<'a> {
             excluded_provider_nodes,
         };
         let shares: Vec<_> = public_web_shares(page).collect();
+        let site = shares.iter().find(|share| share.scope() == PublicWebScope::Site);
+        let provider_share = |export: &NetworkServiceExport| {
+            let share = shares.iter().find(|share| share.matches_export(export))?;
+            let provider = if share.uses_site_provider(export) { site? } else { share };
+            Some((provider, share.delegates_export(export)))
+        };
         let scoped_exports = || {
             shares.iter().flat_map(|share| {
                 self.exports_by_target.get(share.target()).into_iter().flatten().copied()
@@ -344,10 +368,8 @@ impl<'a> PublicWebPlacement<'a> {
         };
         let eligible_exports = scoped_exports().filter(|export| {
             export.data_policy.allowed_environments.is_empty()
-                && shares.iter().any(|share| {
-                    let delegated = share.delegates_export(export);
-                    share.matches_export(export)
-                        && provider_supports_scope(&export.provider_node_id, share.scope(), delegated)
+                && provider_share(export).is_some_and(|(share, delegated)| {
+                    provider_supports_scope(&export.provider_node_id, share.scope(), delegated)
                         && (delegated
                             || inventory.manifest(&export.provider_node_id)
                                 .is_some_and(|manifest| share.is_declared_by(manifest, now)))
@@ -359,15 +381,16 @@ impl<'a> PublicWebPlacement<'a> {
             &request,
             now,
             paths,
-            |export| shares.iter().any(|share| share.delegates_export(export)),
+            |export| provider_share(export).is_some_and(|(_, delegated)| delegated),
+            |export| provider_share(export).map_or(export.target.as_str(), |(share, _)| share.target()),
             eligible_exports,
         )?;
         let (scope, delegated) = scoped_exports()
             .find_map(|export| {
                 (decision.export_id.as_deref() == Some(export.id.as_str()))
-                    .then(|| shares.iter().find(|share| share.matches_export(export)))
+                    .then(|| provider_share(export))
                     .flatten()
-                    .map(|share| (share.scope(), share.delegates_export(export)))
+                    .map(|(share, delegated)| (share.scope(), delegated))
             })
             .ok_or_else(|| {
                 FabricError::new(codes::INVALID, "web placement requires an approved export")
@@ -462,13 +485,21 @@ pub struct PublicPageReply {
 /// receipts and cannot supply an approval request.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum PublicWebRead<T> {
+pub enum PublicWebRead<T, R = crate::changes::PublicWebReview> {
     Response(T),
-    ApprovalRequired { review: crate::changes::PublicWebReview },
+    ApprovalRequired { review: R },
     Unavailable,
 }
 
-impl<T> PublicWebRead<T> {
+impl<T, R> PublicWebRead<T, R> {
+    pub fn map_review<U>(self, map: impl FnOnce(R) -> U) -> PublicWebRead<T, U> {
+        match self {
+            Self::Response(response) => PublicWebRead::Response(response),
+            Self::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review: map(review) },
+            Self::Unavailable => PublicWebRead::Unavailable,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn response(self) -> Option<T> {
         match self {
@@ -478,7 +509,7 @@ impl<T> PublicWebRead<T> {
     }
 }
 
-impl<T> From<Option<T>> for PublicWebRead<T> {
+impl<T, R> From<Option<T>> for PublicWebRead<T, R> {
     fn from(value: Option<T>) -> Self {
         value.map(Self::Response).unwrap_or(Self::Unavailable)
     }

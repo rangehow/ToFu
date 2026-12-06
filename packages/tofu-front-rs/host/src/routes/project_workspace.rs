@@ -398,13 +398,13 @@ pub(crate) async fn handle(
             handle_write_approval(routes, method, path, headers, body, principal, request_id)
         }
         (&Method::POST, "/api/v4/project/undo") => {
-            handle_project_undo(routes, method, path, headers, body, principal, request_id)
+            handle_project_undo(method, path, headers, body, principal, request_id)
         }
         (&Method::POST, "/api/v4/project/undo-all") => {
-            handle_project_undo_all(routes, method, path, headers, body, principal, request_id)
+            handle_project_undo_all(method, path, headers, body, principal, request_id)
         }
         (&Method::POST, "/api/v4/project/redo") => {
-            handle_project_redo(routes, method, path, headers, body, principal, request_id)
+            handle_project_redo(method, path, headers, body, principal, request_id)
         }
         (&Method::GET | &Method::HEAD, "/api/v4/project/gitignore/suggestions") => {
             handle_gitignore_suggestions(method, path, query, headers, principal, request_id)
@@ -1050,8 +1050,19 @@ fn handle_write_approval(
     ))
 }
 
+pub(super) fn file_history_mutation_unsupported(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+) -> Response<BoxBody> {
+    v4_problem_with_code(
+        method, StatusCode::NOT_IMPLEMENTED, "file_history_mutation_unsupported",
+        "File history mutation requires the project journal and filesystem write authority",
+        path, request_id,
+    )
+}
+
 fn handle_project_undo(
-    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1088,9 +1099,6 @@ fn handle_project_undo(
         .map(str::trim)
         .unwrap_or("");
     if active_project_path_opt(explicit).is_none() {
-        if routes.has_execution_activity() {
-            return None;
-        }
         return Some(v4_bad_request(
             method,
             "No active project",
@@ -1106,19 +1114,10 @@ fn handle_project_undo(
             request_id,
         ));
     }
-    if routes.has_execution_activity() {
-        return None;
-    }
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({ "ok": true, "undone": 0, "failed": 0, "files": [] }),
-        request_id,
-    ))
+    Some(file_history_mutation_unsupported(method, path, request_id))
 }
 
 fn handle_project_undo_all(
-    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1146,19 +1145,10 @@ fn handle_project_undo_all(
             request_id,
         ));
     }
-    if routes.has_execution_activity() {
-        return None;
-    }
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({ "ok": true, "undone": 0, "failed": 0, "files": [] }),
-        request_id,
-    ))
+    Some(file_history_mutation_unsupported(method, path, request_id))
 }
 
 fn handle_project_redo(
-    routes: &NativeRoutes,
     method: &Method,
     path: &str,
     headers: &HeaderMap,
@@ -1205,15 +1195,7 @@ fn handle_project_redo(
             request_id,
         ));
     }
-    if routes.has_execution_activity() {
-        return None;
-    }
-    Some(v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({ "ok": false, "redone": 0, "error": "Nothing to redo for this task" }),
-        request_id,
-    ))
+    Some(file_history_mutation_unsupported(method, path, request_id))
 }
 
 fn handle_gitignore_suggestions(

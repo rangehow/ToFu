@@ -72,12 +72,39 @@ mod coordinator_report_authority;
 mod conversation_wire;
 #[path = "support/archived_turn_read.rs"]
 mod archived_turn_read;
+#[path = "support/trading_replay_activity.rs"]
+mod trading_replay_activity;
+#[cfg(target_os = "linux")]
+#[path = "support/trading_replay_job.rs"]
+mod trading_replay_job;
+#[path = "support/trading_replay_performance.rs"]
+mod trading_replay_performance;
+#[path = "support/trading_market_coverage.rs"]
+mod trading_market_coverage;
+#[path = "support/trading_holdings_clear.rs"]
+mod trading_holdings_clear;
+#[path = "support/trading_sim_archive.rs"]
+mod trading_sim_archive;
 #[path = "support/conversation_diagnostic.rs"]
 mod conversation_diagnostic;
+#[path = "support/optimizer_reads.rs"]
+mod optimizer_reads;
+#[path = "support/provider_settings.rs"]
+mod provider_settings;
+#[path = "support/skill_zip.rs"]
+mod skill_zip;
+#[path = "support/log_digest.rs"]
+mod log_digest;
+#[path = "support/client_log_relay.rs"]
+mod client_log_relay;
+#[path = "support/mcp_settings_save.rs"]
+mod mcp_settings_save;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]
 mod swarm_status;
+#[path = "support/subscription_usage.rs"]
+mod subscription_usage;
 #[path = "support/swarm_dispatch.rs"]
 mod swarm_dispatch;
 #[path = "support/swarm_dependency.rs"]
@@ -105,8 +132,24 @@ mod usage_recovery_read;
 #[path = "support/attended_deadline.rs"]
 mod attended_deadline;
 #[cfg(target_os = "linux")]
+#[path = "support/plan_execution.rs"]
+mod plan_execution;
+#[cfg(target_os = "linux")]
+#[cfg(unix)]
+#[path = "support/managed_file_write_history.rs"]
+mod managed_file_write_history;
+
+#[path = "support/file_history_refusal.rs"]
+mod file_history_refusal;
+
+#[path = "support/planner_turn.rs"]
+mod planner_turn;
+#[cfg(target_os = "linux")]
 #[path = "support/attended_tool_budget.rs"]
 mod attended_tool_budget;
+#[cfg(target_os = "linux")]
+#[path = "support/attended_token_budget.rs"]
+mod attended_token_budget;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]
@@ -146,10 +189,16 @@ mod response_surfaces;
 mod artifact_owner_reads;
 #[path = "support/channel_outbox_images.rs"]
 mod channel_outbox_images;
+#[path = "support/channel_outbox_reads.rs"]
+mod channel_outbox_reads;
+#[path = "support/channel_outbox_workspace.rs"]
+mod channel_outbox_workspace;
 #[path = "support/artifact_pptx_preview.rs"]
 mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
+#[path = "support/paper_local_discovery.rs"]
+mod paper_local_discovery;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]
@@ -179,6 +228,13 @@ mod password_session;
 #[cfg(unix)]
 #[path = "support/antigravity_status.rs"]
 mod antigravity_status;
+#[cfg(unix)]
+#[path = "support/legacy_subscription_directory.rs"]
+mod legacy_subscription_directory;
+#[path = "support/oauth_account_metadata.rs"]
+mod oauth_account_metadata;
+#[path = "support/subscription_credit_rotation.rs"]
+mod subscription_credit_rotation;
 #[path = "support/antigravity_conversation.rs"]
 mod antigravity_conversation;
 #[cfg(unix)]
@@ -216,6 +272,9 @@ mod research_protocol_draft;
 mod research_direction_reads;
 #[path = "support/research_mcp_capabilities.rs"]
 mod research_mcp_capabilities;
+#[cfg(target_os = "linux")]
+#[path = "support/paper_cached_overleaf.rs"]
+mod paper_cached_overleaf;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]
@@ -239,6 +298,14 @@ fn pause_before_command(
     let current = pending.as_ref().is_some_and(|fault| {
         operation == fault.operation && fault.kind.is_none_or(|kind| {
             payload["kind"] == kind || (
+                operation == "turn.event.record"
+                    && payload["task_event"]["event"]["type"] == "tool_effect"
+                    && payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
+                    && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
+            ) || (
+                operation == "turn.projection.update"
+                    && payload["projection"]["fileChanges"]["state"] == kind
+            ) || (
                 operation == "turn.event.record_batch"
                     && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
                         let event = &entry["task_event"]["event"];

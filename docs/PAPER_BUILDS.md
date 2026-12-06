@@ -24,11 +24,13 @@ detach/renew update the subscriber record by compare-and-set so build settlement
 preserves concurrent subscription changes. An unknown task or subscriber returns
 the corresponding `detached: false` or `renewed: false` response. Renewal requires
 an attached subscriber and an active build in the current server instance.
-An expired subscription cannot renew. For a local build, detachment or
-expiry stops source acquisition and the compiler, and the task settles as
-`aborted`. The compiler uses the same lease to check final publication, which
-serializes against a detach that has committed. Each local task abandons only
-its own requested document generation.
+An expired subscription cannot renew. Detachment or expiry stops local
+source acquisition and compilation. The resident Overleaf build checks the
+durable browser subscription before starting its export. For both targets,
+final publication checks that subscription inside the document's storage
+transaction, which also handles a detach that commits while the resident
+transfers artifacts. A revoked subscription settles the build as `aborted`
+and abandons only its requested document generation.
 A task whose owning route instance
 changed is reported as `interrupted by restart` instead of staying queued
 forever.
@@ -261,6 +263,33 @@ DTOs. Local paths are relative to an exact owned `project_root`; Overleaf
 descriptors carry project/server identity and an optional configured main file.
 The current descriptor is always `paperDocument`, regardless of execution target.
 
+The native local scan admits the conversation's authorized roots when its
+MCP setting is enabled, disabled, or unset. It returns the same explicit
+selection or singleton candidate in all three cases. Discovery reads no MCP
+credentials and starts no remote calls for local results.
+The SQL Sidecar resolves existing paper identities only for the configured
+owner and its supported tenant scope. Discovery never creates an identity.
+Selecting a local file registers its exact source through that same scope.
+Re-selecting the source reuses the registered identity and applies the
+selection through the existing conversation settings compare-and-set.
+When the request names a tenant, discovery and selection require it to match the configured
+TofuDB tenant. Opening a document from a bound TofuDB tenant applies the
+same check before reading the retained record.
+SQLite and default-scope credentials retain their existing owner binding.
+
+Native Overleaf discovery can recover the conversation's existing selection
+when its registered document and all three retained capability fingerprints
+match the cached MCP catalog of the same owner and tenant. The catalog read
+does not start or relist a server. If a role or its schemas change, the saved
+selection is reported stale and the grant remains stored. The browser can
+open a recovered document through its owned identity. The document chooser
+also lists other registered Overleaf sources with matching cached capability
+fingerprints. An explicit choice revalidates the retained grant during the
+conversation settings compare-and-set and confirms the persisted selection.
+Overleaf discovery and selection make no tool calls and register no documents.
+Adding a new Overleaf grant and running Overleaf builds remain separate
+capabilities.
+
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,
 vendor and output trees are excluded. Symlinks are refused; special inputs
@@ -340,6 +369,14 @@ shipped Overleaf launch commands, including the interim upstream `uvx` shapes
 and the retired Python wrapper, migrate to the native launcher while preserving
 credentials, disabled tools and server enablement. Custom commands stay
 intact.
+
+The native host checks owner, project, request and lease identity before
+admitting artifact work. After that check it sends one release even when the
+remaining manifest is invalid, the transfer fails, or an agent stops the
+build. Release carries the exact lease identity and uses an independent MCP
+call so the Stop does not cancel cleanup. A Stop observed before retention
+abandons the matching document generation. If the manifest never reaches the
+host, the exporter still owns lease expiration.
 
 `POST /api/v1/paper/documents/overleaf/select` stores an owned project/server,
 optional main file and validated capability contracts in conversation settings;

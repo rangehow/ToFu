@@ -27,6 +27,8 @@ hex = "0.4"
 indexmap = "2"
 percent-encoding = "2"
 png = "0.18"
+gif = { version = "=0.14.2", default-features = false, features = ["std"] }
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }

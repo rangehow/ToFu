@@ -101,6 +101,21 @@ pub fn research_draft_prompt_digest(messages: &[Value]) -> String {
     tofu_research::json_util::canonical_digest(&Value::Array(messages.to_vec()))
 }
 
+/// The authenticated Optimizer input and its source-bound, tool-free prompt.
+pub struct OptimizerRunRequest {
+    pub scope: tofu_contracts::optimizer_run::RunScope,
+    pub model: Option<OptimizerModel>,
+    pub evidence: Option<Value>,
+    pub messages: Vec<Value>,
+    pub billing: Option<CompactionBilling>,
+}
+
+pub struct OptimizerModel {
+    pub model: String,
+    pub provider: String,
+    pub offering: String,
+}
+
 pub struct ResearchDraftRequest {
     pub messages: Vec<Value>,
     pub scope: research_draft_contract::DraftScope,
@@ -396,6 +411,13 @@ pub trait TaskExecutionPort: Send + Sync {
         _role: DurableOrchestrationRole,
     ) -> DurableJobAvailability {
         DurableJobAvailability::Unsupported
+    }
+
+    fn run_daily_optimizer(&self, _request: OptimizerRunRequest) -> Result<Value, TaskExecutionFailure> {
+        Err(TaskExecutionFailure::new(
+            StatusCode::NOT_IMPLEMENTED, "optimizer_execution_unavailable", "Optimizer unavailable",
+            "The native Optimizer model execution owner is unavailable.",
+        ))
     }
 
     fn draft_research_protocol(&self, _owner: i64, _request: ResearchDraftRequest) -> Result<String, TaskExecutionFailure> {

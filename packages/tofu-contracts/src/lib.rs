@@ -51,6 +51,7 @@ pub mod project_responsibility;
 pub mod router_report_notice;
 pub mod research_discovery;
 pub mod research_discovery_birth;
+pub mod optimizer_run;
 pub mod research_protocol_draft;
 pub mod direct_model_pricing;
 pub mod research_analysis_resume;

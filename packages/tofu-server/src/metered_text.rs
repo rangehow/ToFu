@@ -46,7 +46,7 @@ pub(crate) fn invoke(
     trace_id: String,
     messages: Vec<Message>,
     cancel: &CancelToken,
-) -> (ProviderOutcome, u32) {
+) -> (ProviderOutcome, bool) {
     let model = route.logical_model_id.clone();
     let mut target = WireEndpointTarget::from_resolved(route, output_tokens);
     // The caller reserved this cap against the verified price and context.
@@ -64,13 +64,16 @@ pub(crate) fn invoke(
         sleep_fn: None,
         circuit_breaker: None,
     };
-    provider.stream_metered_chat_with_stats(
+    let (outcome, evidence) = provider.stream_metered_chat_with_evidence(
         &ProviderRequest {
             allow_tools: true,
             model,
             messages,
             round: 1,
         },
+        &mut |_| {},
         cancel,
-    )
+        output_tokens,
+    );
+    (outcome, evidence.entered_transport)
 }

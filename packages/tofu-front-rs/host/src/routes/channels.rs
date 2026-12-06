@@ -1824,15 +1824,18 @@ async fn handle_outbox_attachment(
         Err(error) => return Some(v4_storage_problem(method, &error, path, request_id, false)),
     }
     let (bytes, actual_sha) = if source.get("store").and_then(Value::as_str) == Some("asset") {
-        if record.get("type").and_then(Value::as_str) != Some("image/png") {
+        let Some(mime @ ("image/png" | "image/jpeg")) = record.get("type").and_then(Value::as_str)
+        else {
             return Some(missing_artifact());
-        }
+        };
+        let mime = mime.to_owned();
         let expected_conv = expected_conv.to_owned();
         let result = tokio::task::spawn_blocking(move || {
-            tofu_core_utils::artifacts::decode_published_png(
+            tofu_core_utils::artifacts::decode_published_image(
                 &Value::Object(art_row),
                 owner_id,
                 &expected_conv,
+                &mime,
             )
         })
         .await;

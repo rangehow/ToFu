@@ -2,6 +2,7 @@
 
 use super::{knowledge_batch_upload::json_response, *};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use sha2::{Digest, Sha256};
 
 const OUTBOX: &str = "ob1234567890abcdef1234567890abcdef";
 const OTHER_OUTBOX: &str = "obfedcba0987654321fedcba0987654321";
@@ -32,6 +33,22 @@ const ANIMATED: [(&str, &str, &str); 3] = [
         "94476733e9fe1d76eae913a2c88d4e834c28f13f0bda71ba3ec146447010d470",
     ),
 ];
+const JPEG: &[u8] = include_bytes!("../fixtures/channel-baseline.jpg");
+
+fn jpeg_images() -> [(&'static str, &'static [u8]); 4] {
+    [
+        ("channel-baseline-jpeg", JPEG),
+        (
+            "channel-progressive-jpeg",
+            include_bytes!("../fixtures/channel-progressive.jpg"),
+        ),
+        (
+            "channel-jpeg-with-trailer",
+            include_bytes!("../fixtures/channel-with-trailer.jpg"),
+        ),
+        ("channel-jpeg-without-end", &JPEG[..JPEG.len() - 2]),
+    ]
+}
 
 #[test]
 fn sqlite_channel_downloads_a_published_outbox_image() {
@@ -94,6 +111,16 @@ fn outbox(owner: u64, id: &str) -> Value {
         record["size"] = json!(STANDARD.decode(data).unwrap().len());
         attachments.push(record);
     }
+    for (artifact, bytes) in jpeg_images() {
+        attachments.push(json!({
+            "name":"response.jpg","type":"image/jpeg","size":bytes.len(),"kind":"image",
+            "sha256":format!("{:x}", Sha256::digest(bytes)),
+            "source":{"artifact":artifact,"store":"asset","conversationId":CONVERSATION}
+        }));
+    }
+    let mut mismatched_type = original;
+    mismatched_type["type"] = json!("image/jpeg");
+    attachments.push(mismatched_type);
     json!({"namespace":"channels.v1","user_id":owner,"key":format!("u{owner}/outbox/{id}"),
         "expected_version":0,"value":{"id":id,"attachments":attachments}})
 }
@@ -104,24 +131,42 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         json!({"conv_id":CONVERSATION,"user_id":1}),
         CONVERSATION,
     );
-    for (artifact, data, sha256) in [
+    let png = [
         (ARTIFACT, PNG_BASE64, PNG_SHA),
         // Dimensions and both digests match this version. Its PNG data CRC is invalid.
         (CORRUPT_ARTIFACT, INVALID_PNG_BASE64, INVALID_PNG_SHA),
     ]
     .into_iter()
     .chain(ANIMATED)
-    {
+    .map(|(artifact, data, digest)| {
+        (
+            artifact,
+            STANDARD.decode(data).unwrap(),
+            digest.to_owned(),
+            "image/png",
+            1,
+        )
+    });
+    let jpeg = jpeg_images().into_iter().map(|(artifact, bytes)| {
+        (
+            artifact,
+            bytes.to_vec(),
+            format!("{:x}", Sha256::digest(bytes)),
+            "image/jpeg",
+            2,
+        )
+    });
+    for (artifact, data, sha256, mime, dimension) in png.chain(jpeg) {
         let result = seed(
             "artifact.create",
             json!({
                 "user_id":1,"artifact_id":artifact,"conv_id":CONVERSATION,"source":"response_asset",
                 "format":"markdown","title":"Published original",
-                "content":json!({"version":1,"data":data}).to_string(),
+                "content":json!({"version":1,"data":STANDARD.encode(&data)}).to_string(),
                 "task_id":"historical-channel-image-publication","created_at":2500,
                 "meta":{"responseAsset":{"version":1,"ownerUserId":1,"alt":"Published original",
-                    "mime":"image/png","width":1,"height":1,
-                    "sizeBytes":STANDARD.decode(data).unwrap().len(),"sha256":sha256}},
+                    "mime":mime,"width":dimension,"height":dimension,
+                    "sizeBytes":data.len(),"sha256":sha256}},
             }),
             artifact,
         );
@@ -132,7 +177,12 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
         command.env("TOFU_PROCESS_ROLE", "api");
     });
     let attachment = |item, index| format!("/api/v4/channels/outbox/{item}/attachments/{index}");
-    verify_image_bytes(server.address, &attachment(OUTBOX, 0), PNG_BASE64);
+    verify_image_bytes(
+        server.address,
+        &attachment(OUTBOX, 0),
+        "image/png",
+        &STANDARD.decode(PNG_BASE64).unwrap(),
+    );
 
     let head = request(server.address, "HEAD", &attachment(OUTBOX, 0));
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
@@ -147,14 +197,41 @@ fn verify(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str) -> 
     let foreign = json_response(&get(server.address, &attachment(OTHER_OUTBOX, 0)), 404);
     assert_eq!(foreign["code"], "not_found");
 
-    verify_image_bytes(server.address, &attachment(OUTBOX, 4), ANIMATED[0].1);
-    verify_image_bytes(server.address, &attachment(OUTBOX, 5), ANIMATED[1].1);
+    for (offset, (_, encoded, _)) in ANIMATED[..2].iter().enumerate() {
+        verify_image_bytes(
+            server.address,
+            &attachment(OUTBOX, 4 + offset),
+            "image/png",
+            &STANDARD.decode(encoded).unwrap(),
+        );
+    }
     let invalid_frame = json_response(&get(server.address, &attachment(OUTBOX, 6)), 409);
     assert_eq!(invalid_frame["code"], "attachment_not_found");
+
+    for (offset, (_, bytes)) in jpeg_images()[..3].iter().enumerate() {
+        verify_image_bytes(
+            server.address,
+            &attachment(OUTBOX, 7 + offset),
+            "image/jpeg",
+            bytes,
+        );
+    }
+    let jpeg_head = request(server.address, "HEAD", &attachment(OUTBOX, 7));
+    assert!(jpeg_head.starts_with("HTTP/1.1 200 "), "{jpeg_head}");
+    assert!(jpeg_head
+        .to_ascii_lowercase()
+        .contains("content-type: image/jpeg"));
+    assert!(jpeg_head
+        .to_ascii_lowercase()
+        .contains(&format!("content-length: {}", JPEG.len())));
+    assert_eq!(jpeg_head.split_once("\r\n\r\n").unwrap().1, "");
+    for index in [10, 11] {
+        let invalid = json_response(&get(server.address, &attachment(OUTBOX, index)), 409);
+        assert_eq!(invalid["code"], "attachment_not_found");
+    }
 }
 
-fn verify_image_bytes(address: SocketAddr, path: &str, encoded: &str) {
-    let expected = STANDARD.decode(encoded).unwrap();
+fn verify_image_bytes(address: SocketAddr, path: &str, mime: &str, expected: &[u8]) {
     let response = request_with_body_bytes(address, "GET", path, None, "");
     let split = response
         .windows(4)
@@ -168,7 +245,7 @@ fn verify_image_bytes(address: SocketAddr, path: &str, encoded: &str) {
         "{path}: {}",
         String::from_utf8_lossy(&response)
     );
-    assert!(headers.contains("content-type: image/png"));
+    assert!(headers.contains(&format!("content-type: {mime}")));
     assert!(headers.contains(&format!("content-length: {}", expected.len())));
     assert!(headers.contains("cache-control: private, no-store"));
     assert!(headers.contains("x-content-type-options: nosniff"));

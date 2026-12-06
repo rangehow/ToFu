@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust tasks runtime domain engine (orchestrator, tool dispatch, context composer, cache tracking), rlib, and zero-libpython CLI & JSON-lines RPC daemon"
+description = "First-party tasks runtime: orchestrator, tool dispatch, context composer, cache tracking and JSON-lines RPC."
 publish = false
 
 # Standalone workspace: never joins the root Cargo workspace.

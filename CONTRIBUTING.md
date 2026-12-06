@@ -44,33 +44,30 @@ Never hand-edit generated artifacts. Edit their source and run the owner:
 |---|---|---|
 | `frontend/src/runtime/app-runtime.js` | `frontend/src/runtime/sections/` | `npm run generate:runtime` |
 | `static/styles.css`, `static/settings.css` | `frontend/src/styles/` | `npm run generate:styles` |
-| Conversation clients/validators | `contracts/conversation_sync_v3.yaml` | `npm run generate:conversation-sync` |
-| Model-routing clients/validators and `lib/model_routing/generated_inference_defaults.py` | model-routing contracts and `lib/model_info/model_inference_defaults.json` | `python3 scripts/gen_api_v1_model_routing_contract.py` |
+| Settings panels | `frontend/src/settings-panels/` | `npm run generate:settings-panels` |
 | Runtime action catalog | action source modules | `npm run generate:actions` |
-| Tool inventory | tool registry | `python3 scripts/gen_tool_inventory.py` |
+| UI navigation targets | nav source modules | `npm run generate:ui-nav` |
 | i18n contract, language module, locale delivery JSON | `frontend/src/i18n/languages.json`, `frontend/src/i18n/locales/` | `npm run generate:i18n` |
-| Derived locales `frontend/src/i18n/locales/{ja,ko,fr,de,ru}.json` | source locales `{zh,en}.json`, `translation-glossary.json` | `python3 scripts/translate_i18n_locales.py --model <translator> --review-model <reviewer>` |
+| Note presentation registry | system-note source modules | `npm run generate:note-presentation` |
+| Vendor browser assets | `scripts/frontend_vendor_assets.mjs` | `npm run generate:vendor` |
+| Rust HTTP/event types, endpoint index, wire fixtures, event TypeScript | `contracts/api_v1.yaml`, `contracts/events_v1.json`, `contracts/conversation_sync_v3.yaml` | `make contracts` |
+| `docs/PACKAGE_MAP.md` | `packages/**/Cargo.toml` | `make package-map` |
 
-Checks use the corresponding `check:*` command and fail on stale output.
+Checks use the corresponding `check:*` command or `make contracts-check` /
+`make package-map-check` and fail on stale output.
 
-Python generated modules live beside their consumer under a package-local
-`generated_*.py` (or legacy `*_generated.py`) name — never a loose `api_*` /
-`tool_*` module name that hides its generated status. The generator’s
-`--check` mode and the owning contract test must agree on the path.
-
-Generated Rust (`packages/*/src/generated_*.rs`) is covered by the crates'
-`cargo fmt --check` gate, so a generator passes its output through
-`scripts/generated_rust.py` (rustfmt from the resolved toolchain) before it
-writes or compares; otherwise its `--check` and the fmt gate disagree.
+Generated Rust lives beside its consumer as
+`packages/*/src/generated_*.rs` (or `*_generated.rs` where the name predates
+the convention) and is produced by `tofu-xtask`, which passes its output
+through the resolved `rustfmt` before writing. Do not patch a generated Rust
+file or its TypeScript consumer by hand.
 
 Product copy is authored only in the source locales
 (`frontend/src/i18n/locales/{zh,en}.json`). After adding or editing source
-copy, run the translation tool above: it translates only missing, stale or
-invalid derived keys through the running application's LLM API, using two
-strong models from different families (translator and independent reviewer).
-Builds deliver a pending translation from English; `check:i18n` fails until
-every derived locale is complete and current. See
-`frontend/src/i18n/AGENTS.md`.
+copy, follow [`frontend/src/i18n/AGENTS.md`](frontend/src/i18n/AGENTS.md):
+derived locales are translated from both sources with glossary terminology and
+an independent review, and `npm run check:i18n` fails until every derived
+locale is complete and current.
 
 The source locales also feed a dead-key scan,
 `scripts/check_i18n_dead_keys.mjs --fail`, wired into `check:i18n` /

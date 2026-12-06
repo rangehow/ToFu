@@ -608,4 +608,3 @@ fn send(stream: &mut UnixStream, owner: u64, payload: &[u8]) -> io::Result<()> {
     stream.write_all(&length.to_be_bytes())?;
     stream.write_all(payload)
 }
-

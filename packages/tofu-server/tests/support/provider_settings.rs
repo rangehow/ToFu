@@ -124,7 +124,9 @@ fn check_probe(root: PathBuf, connection: Value, seed: &mut dyn FnMut(&str, Valu
     let path = cache_dir.join("6e3ea9bb57b4994f.json");
     let (server, tenant) = start_signed(root, connection, seed);
 
-    let mut routing = super::paper_podcast_reads::routing("127.0.0.1:1".parse().unwrap(), false, 1);
+    let provider = TcpListener::bind("127.0.0.1:0").unwrap();
+    provider.set_nonblocking(true).unwrap();
+    let mut routing = super::paper_podcast_reads::routing(provider.local_addr().unwrap(), false, 1);
     routing["tenant_id"] = json!(tenant);
     seed("model_routing.commit", routing, "provider-probe-routing");
     let poll = || {
@@ -158,8 +160,19 @@ fn check_probe(root: PathBuf, connection: Value, seed: &mut dyn FnMut(&str, Valu
     unrelated["credential_ids"] = json!(["missing-from-current-roster"]);
     std::fs::write(&path, unrelated.to_string()).unwrap();
     assert_eq!(poll(), json!({"status":"none"}));
-    let mut moved = snapshot;
+    let mut moved = snapshot.clone();
     moved["provider_id"] = json!("some-other-provider");
     std::fs::write(&path, moved.to_string()).unwrap();
     assert_eq!(poll(), json!({"status":"none"}));
+
+    let mut completed = snapshot;
+    completed["status"] = json!("done");
+    completed["finished_at"] = json!(2);
+    completed["done_count"] = json!(2);
+    std::fs::write(&path, completed.to_string()).unwrap();
+    assert_eq!(poll()["status"], "done");
+    assert_eq!(
+        provider.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }

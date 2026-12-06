@@ -1025,7 +1025,11 @@ and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or
 storage reads cannot establish a result. Subscription pricing combines the
 published catalog with the owner's selected tiers and the recorded exchange
-rate.
+rate. Selecting or clearing a published tier uses the owner's routing revision.
+A revision conflict leaves prior selections intact. Repeating the current
+selection at its current revision leaves that revision intact. A clear is
+stored explicitly so the pricing projection can distinguish it from a plan
+that has never been selected.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 

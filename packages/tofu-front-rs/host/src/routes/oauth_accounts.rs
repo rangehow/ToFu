@@ -46,7 +46,7 @@ fn all_specs() -> &'static [Value] {
         .unwrap_or(&[])
 }
 
-fn find_spec(provider: &str) -> Option<&'static Map<String, Value>> {
+pub(super) fn find_spec(provider: &str) -> Option<&'static Map<String, Value>> {
     all_specs()
         .iter()
         .filter_map(Value::as_object)

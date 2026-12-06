@@ -1,7 +1,11 @@
 //! Signed Settings requests rotate the current owned companion credit link.
 
+#![cfg(target_os = "linux")]
+
 use super::{knowledge_batch_upload::json_response, *};
 use sha2::{Digest, Sha256};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 
 const ACTIONS: &str = "/api/v4/oauth/accounts/commands";
 const INVENTORY: &str = "/api/v4/oauth/accounts?provider=codex";
@@ -9,38 +13,49 @@ const ADMIN: &str = "tofu_live_credit_rotation_admin_fixture";
 const ACCOUNT: &str = "oa_ae5328e9a59e921e664c9ac69d1fa663";
 const OLD_REFERENCE: &str = "mrs_credit_rotation_prior_fixture";
 const NEW_KEY: &str = "credit-rotation-new-synthetic-only";
+const RACE_KEY: &str = "credit-rotation-race-synthetic-only";
+const WRONG_WIRE_KEY: &str = "credit-rotation-wrong-wire-synthetic-only";
 const BASE: &str = "https://api.openai.com/v1";
 const WIRE: &str = "credit-rotation-fixture-wire";
 
 #[test]
+#[ignore = "requires Node, OpenSSL, and rustc for the offline loopback TLS catalog"]
 fn sqlite_subscription_credit_rotation() {
     let root = scratch("sqlite-subscription-credit-rotation");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
-    seed("", |operation, payload, id| {
-        sidecar.seed(operation, payload, id)
-    });
     verify(
         root,
         json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
+        "",
+        |operation, payload, id| sidecar.seed(operation, payload, id),
+        |operation, payload| sidecar.query_fixture(operation, payload),
     );
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for the offline TLS catalog"]
 fn tofudb_subscription_credit_rotation() {
     let root = scratch("tofudb-subscription-credit-rotation");
     let authority = start_native_authority(&root, false);
     let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
         "ownerId":1,"tenantId":1});
     let client = swarm_dispatch::connect_authority(&root, &connection);
-    seed("1", |operation, payload, id| {
-        client
-            .command(operation, payload.as_object(), Some(id), None)
-            .unwrap()
-    });
-    verify(root, connection);
+    verify(
+        root,
+        connection,
+        "1",
+        |operation, payload, id| {
+            client
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap()
+        },
+        |operation, payload| {
+            client
+                .query(operation, payload.as_object(), None, None)
+                .unwrap()
+        },
+    );
 }
 
 fn seed(tenant: &str, command: impl Fn(&str, Value, &str) -> Value) {
@@ -98,37 +113,206 @@ fn seed(tenant: &str, command: impl Fn(&str, Value, &str) -> Value) {
     );
 }
 
-fn verify(root: PathBuf, connection: Value) {
-    let server = start_server_at_connection(root, connection, |_, command| {
+struct LocalCatalog {
+    child: Child,
+    root: PathBuf,
+    proxy: String,
+}
+
+impl LocalCatalog {
+    fn start(root: &Path) -> Self {
+        let root = root.join("catalog");
+        std::fs::create_dir(&root).unwrap();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/subscription_credit_tls");
+        let compile = Command::new("rustc")
+            .args(["--edition=2021", "--crate-type=cdylib"])
+            .arg(fixture.join("offline_dns.rs"))
+            .arg("-o")
+            .arg(root.join("offline_dns.so"))
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "{}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let mut child = Command::new("node")
+            .arg(fixture.join("catalog.mjs"))
+            .arg(&root)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let port = line
+            .trim()
+            .parse::<u16>()
+            .expect("local catalog proxy port");
+        Self {
+            child,
+            root,
+            proxy: format!("http://127.0.0.1:{port}"),
+        }
+    }
+
+    fn configure(&self, command: &mut Command) {
+        for name in [
+            "http_proxy",
+            "https_proxy",
+            "HTTP_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY",
+            "PROXY_BYPASS_DOMAINS",
+        ] {
+            command.env_remove(name);
+        }
         command
-            .env("TOFU_PROCESS_ROLE", "api")
-            .env("TOFU_AUTH_MODE", "multi-user");
-    });
-    let read = || {
+            .env("HTTPS_PROXY", &self.proxy)
+            .env("SSL_CERT_FILE", self.root.join("ca.pem"))
+            .env_remove("TOFU_SECRET_ENCRYPTION_KEY")
+            .env("LD_PRELOAD", self.root.join("offline_dns.so"));
+    }
+
+    fn calls(&self) -> String {
+        std::fs::read_to_string(self.root.join("calls")).unwrap_or_default()
+    }
+}
+
+impl Drop for LocalCatalog {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn verify(
+    root: PathBuf,
+    connection: Value,
+    tenant: &str,
+    commit: impl Fn(&str, Value, &str) -> Value,
+    query: impl Fn(&str, Value) -> Value,
+) {
+    seed(tenant, &commit);
+    let catalog = LocalCatalog::start(&root);
+    let config = root.join("data/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("server_config.json"), "{}").unwrap();
+    let start = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            catalog.configure(command);
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "multi-user");
+        })
+    };
+    let server = start();
+    let read = |server: &RunningServer| {
         json_response(
             &request_with_token(server.address, "GET", INVENTORY, Some(ADMIN)),
             200,
         )["data"]
             .clone()
     };
-    let initial = read();
-    assert_eq!(initial["revision"], 1);
-    let credit = initial["accounts"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["account_id"] == ACCOUNT)
+    let payload = |key: &str, revision: i64| {
+        json!({"action":"reauth","provider":"codex","method":"api_credit","account_id":ACCOUNT,
+        "api_key":key,"expected_revision":revision})
+    };
+    let send = |body: Value, token: Option<&str>| {
+        let response = request_with_body(server.address, "POST", ACTIONS, token, &body.to_string());
+        assert!(
+            !response.contains(NEW_KEY)
+                && !response.contains(RACE_KEY)
+                && !response.contains(WRONG_WIRE_KEY)
+        );
+        response
+    };
+    let boundary = || json!({"owner_user_id":1,"tenant_id":tenant});
+    let raw = || query("model_routing.get", boundary())["document"].clone();
+    let stored_secret = |reference: &str| {
+        let mut scope = boundary();
+        scope["secret_reference"] = json!(reference);
+        query("model_routing.secret.get", scope)
+    };
+    let before = read(&server);
+    assert_eq!(before["revision"], 1);
+    assert_eq!(before["accounts"][0]["account_id"], ACCOUNT);
+    assert_eq!(before["accounts"][0]["status"], "authorized");
+    let original = raw();
+    let retained_secret = stored_secret(OLD_REFERENCE);
+    assert_eq!(retained_secret["secret_reference"], OLD_REFERENCE);
+    json_response(&send(payload(NEW_KEY, 1), None), 401);
+    json_response(&send(payload(NEW_KEY, 0), Some(ADMIN)), 409);
+    let mut change_origin = payload(NEW_KEY, 1);
+    change_origin["base_url"] = json!("https://fixture-invalid-origin.invalid/v1");
+    json_response(&send(change_origin, Some(ADMIN)), 400);
+    assert_eq!(catalog.calls(), "");
+    json_response(&send(payload(WRONG_WIRE_KEY, 1), Some(ADMIN)), 400);
+    assert_eq!(catalog.calls(), "unrelated\n");
+    assert_eq!(raw(), original);
+
+    let competing_write = std::thread::scope(|test| {
+        let contender = test.spawn(|| send(payload(RACE_KEY, 1), Some(ADMIN)));
+        let deadline = Instant::now() + Duration::from_secs(7);
+        while !catalog.calls().contains("race\n") {
+            assert!(
+                Instant::now() < deadline,
+                "catalog did not observe the racing verification"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let mut document = original.clone();
+        document["revision"] = json!(2);
+        document["subscription_accounts"][0]["alias"] = json!("Updated concurrently");
+        let committed = commit(
+            "model_routing.commit",
+            json!({"owner_user_id":1,"tenant_id":tenant,
+            "document":document,"expected_revision":1,"updated_at":2.0}),
+            "credit-rotation-competing-write",
+        );
+        assert_eq!(committed["revision"], 2);
+        std::fs::write(catalog.root.join("release"), []).unwrap();
+        json_response(&contender.join().unwrap(), 409);
+        document
+    });
+    assert_eq!(raw(), competing_write);
+    assert_eq!(stored_secret(OLD_REFERENCE), retained_secret);
+    let references = query("model_routing.secret.list", boundary());
+    assert_eq!(references.as_array().unwrap().len(), 1);
+    let rotated = send(payload(NEW_KEY, 2), Some(ADMIN));
+    assert_eq!(json_response(&rotated, 200)["data"], json!({"revision":3}));
+    assert_eq!(catalog.calls(), "unrelated\nrace\naccepted\n");
+    let after = raw();
+    let reference = after["credentials"][0]["secret_reference"]
+        .as_str()
         .unwrap();
-    assert_eq!(credit["status"], "authorized");
-    let body = json!({"action":"reauth","provider":"codex","method":"api_credit","account_id":ACCOUNT,
-        "api_key":NEW_KEY,"expected_revision":1});
-    let response = request_with_body(
-        server.address,
-        "POST",
-        ACTIONS,
-        Some(ADMIN),
-        &body.to_string(),
+    assert!(reference.starts_with("mrs_") && reference != OLD_REFERENCE);
+    let ciphertext = stored_secret(reference);
+    assert!(ciphertext["ciphertext"]
+        .as_str()
+        .unwrap()
+        .starts_with("gAAAA"));
+    assert!(!ciphertext.to_string().contains(NEW_KEY));
+    assert!(stored_secret(OLD_REFERENCE).is_null());
+    let mut expected = competing_write;
+    expected["revision"] = json!(3);
+    expected["credentials"][0]["secret_reference"] = json!(reference);
+    expected["credentials"][0]["key_hint"] = after["credentials"][0]["key_hint"].clone();
+    expected["subscription_accounts"][0]["subject_fingerprint"] = json!(
+        tofu_oauth::accounts::credit_subject_fingerprint("codex", NEW_KEY, BASE)
     );
-    assert!(!response.contains(NEW_KEY));
-    assert_eq!(json_response(&response, 200)["data"]["revision"], 2);
+    assert_eq!(after, expected);
+    drop(server);
+
+    let cold = start();
+    let stored = read(&cold);
+    assert_eq!(stored["revision"], 3);
+    assert_eq!(stored["accounts"][0]["account_id"], ACCOUNT);
+    assert_eq!(stored["accounts"][0]["alias"], "Updated concurrently");
+    assert_eq!(stored["accounts"][0]["is_default"], true);
+    assert!(!stored.to_string().contains(reference));
 }

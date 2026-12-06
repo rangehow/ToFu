@@ -59,7 +59,9 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     _pendingLogClean: staleCleanup ? {originalText: 'old pasted logs'} : null,
     document: {getElementById: id => id === 'userInput' ? input : {textContent: ''},
       querySelectorAll: () => [], querySelector: () => null},
-    sessionStorage: {setItem() {}}, runtimeScope: {requestAuthoritativeConversationRender() {},
+    sessionStorage: {setItem() {}, getItem() { return null; }, removeItem() {}},
+    renderConversationList() {}, newChat() { ctx.activeConvId = null; },
+    runtimeScope: {requestAuthoritativeConversationRender() {},
       ConversationTurnStore: {wakeConversation: async () => {}},
       ConversationTurnRead: {ordered: () => Array.from({length: turns}, () => ({}))}},
     getActiveConv: () => ctx.conversations.find(c => c.id === ctx.activeConvId) || null, _purgeEmptyConvs() {}, _swapActiveConvItem: () => true,
@@ -73,7 +75,7 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     normalizeConversationInteractionModes: () => ({agentMode: 'standard', activeFlow: ''}),
     convAutoTranslate: () => false, _scheduleReflow() {},
     _applyModelUI: model => {ctx.config.model = model;},
-    Api: {project: {status: async () => null}},
+    Api: {project: {status: async () => null}, conversations: {get: async () => null}},
     ...typed('conversation-model'), ...typed('conversation-project'),
     ...typed('project-conversation-navigation', 'frontend/src/features'),
   };
@@ -98,7 +100,9 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
     declarations('main.js', ['_GATEWAY_TOOLS', '_normalizeDisabledToolRules',
       '_conversationModelController', 'restoreConversationSettingsToComposer']),
     declarations('main/main_conv_lifecycle.js', ['_conversationLoadFailureText',
-      '_projectConversationNavigation', 'loadConversation']),
+      '_conversationNotFound', '_forgetRestoredConversation',
+      '_recoverRestoredConversation', '_projectConversationNavigation',
+      'loadConversation']),
   ].join('\n'), ctx);
   const listeners = new Map();
   typed('sidebar', 'frontend/src/application-shell/interactions').installSidebarInteractions(
@@ -114,6 +118,43 @@ function harness({cold = false, text = '', attachment = false, staleCleanup = fa
   }, release: () => release?.()};
 }
 const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('a stale cached conversation clears silently when hydration 404s', async () => {
+  const h = harness({cold: true, catalog: [
+    {id: 'apk', title: 'APK', projectPath: '/your-username/apk',
+      _turnSnapshotRequired: true},
+  ]});
+  const toasts = [];
+  h.ctx.showToast = (...args) => toasts.push(args);
+  h.ctx.hydrateConversationRuntime = async () => {
+    const error = new Error('Conversation not found');
+    error.status = 404;
+    throw error;
+  };
+  h.ctx.loadConversation('apk', { restore: true });
+  await settle(); await settle();
+  assert.deepEqual(toasts, []);
+  assert.equal(h.ctx.activeConvId, null);
+});
+
+test('a stale restored conversation clears silently and opens the newest', async () => {
+  const h = harness({catalog: [
+    {id: 'apk', title: 'APK', projectPath: '/your-username/apk',
+      _turnSnapshotRequired: false},
+  ]});
+  const toasts = [];
+  h.ctx.showToast = (...args) => toasts.push(args);
+  h.ctx.Api.conversations.get = async () => {
+    const error = new Error('Conversation not found');
+    error.status = 404;
+    throw error;
+  };
+  h.ctx.loadConversation('deleted', {restore: true});
+  await settle(); await settle();
+  assert.deepEqual(toasts, []);
+  assert.equal(h.ctx.activeConvId, 'apk');
+});
+
 for (const cold of [false, true]) {
   test(`empty composer restores both saved selections despite stale cleanup (cold=${cold})`, async () => {
     const h = harness({cold, staleCleanup: true});

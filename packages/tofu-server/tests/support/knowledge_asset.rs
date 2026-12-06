@@ -65,8 +65,8 @@ fn disables_knowledge_visual_enrichment_through_sqlite() {
         "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "backend":"sqlite","protocol":"storage.v1","ownerId":1,
     });
-    verify_visual_optout(root, connection, |_, payload| {
-        sidecar.seed("knowledge.settings.patch", payload, "saved-visual-consent")
+    verify_visual_optout(root, connection, |_, operation, payload, command| {
+        sidecar.seed(operation, payload, command)
     });
 }
 
@@ -80,11 +80,11 @@ fn disables_knowledge_visual_enrichment_through_tofu_db() {
     let connection = json!({
         "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
     });
-    verify_visual_optout(root, connection, |client, payload| {
+    verify_visual_optout(root, connection, |client, operation, payload, command| {
         client.command(
-            "knowledge.settings.patch",
+            operation,
             payload.as_object(),
-            Some("saved-visual-consent"),
+            Some(command),
             None,
         ).unwrap()
     });
@@ -93,10 +93,11 @@ fn disables_knowledge_visual_enrichment_through_tofu_db() {
 fn verify_visual_optout(
     root: PathBuf,
     connection: Value,
-    seed_consent: impl FnOnce(&StorageV2Client, Value) -> Value,
+    storage_command: impl Fn(&StorageV2Client, &str, Value, &str) -> Value,
 ) {
     let client = fixture_storage(&root.join("owner-storage.json"), &connection);
-    let consent = seed_consent(&client, json!({"user_id":1,"enabled":true,"visual_enrichment":true}));
+    let consent = storage_command(&client, "knowledge.settings.patch",
+        json!({"user_id":1,"enabled":true,"visual_enrichment":true}), "saved-visual-consent");
     assert_eq!(consent["visual_enrichment"], true);
     seed_activity_document(&client, 1, "visual-activity", "library", &["pending", "running", "failed"]);
 
@@ -114,6 +115,13 @@ fn verify_visual_optout(
         assert_eq!(saved["data"]["visual_enrichment"], false);
     }
     drop(server);
+
+    // A worker may already have read the owner from the queue before opt-out.
+    // Its next storage transaction must refuse even a previously running row
+    // old enough for recovery. The opt-out route preserves that row for review.
+    let claim = storage_command(&client, "knowledge.asset.claim", json!({"user_id":1}),
+        "claim-after-visual-consent-revoked");
+    assert!(claim.is_null(), "{claim}");
 
     let reopened = start_server_at_connection(root, connection, |_, _| {});
     let activity = json_response(&get(reopened.address, ACTIVITY), 200);

@@ -576,7 +576,7 @@ export interface NamedServiceOfferSelector {
 
 export type DiscoveredResourceReview =
   | { operation: 'register_workspace'; paired_workspace: { node: string; directory_id: string } }
-  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector }
+  | { operation: 'share_named_service'; service_id: string; paired_nodes?: boolean; offer?: NamedServiceOfferSelector; offer_digest?: string }
   | { operation: 'extend_named_service_access'; service_id: string; consumer: string; grant: string };
 
 export type ServiceAccessReviewRequest = Extract<DiscoveredResourceReview, { grant: string }>;

@@ -142,6 +142,9 @@ impl Binding {
             &mut |staged_identity| {
                 journal.prepare(&stage_name, staged_identity)?;
                 durably_prepared = true;
+                if !live() {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
                 Ok(())
             },
         );

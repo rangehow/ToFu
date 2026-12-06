@@ -16,10 +16,12 @@
 - Native search waves now remember per-engine failure health across calls. An
   engine that failed within the probe window still runs, but the wave stops
   once one engine has a nonempty result and every remaining engine is a probe;
-  unfinished probes report `recovery_pending`. Wikipedia is now a default
-  keyless engine; Hacker News and Stack Overflow remain explicit choices.
-  Live cases keep every expected fact while avoiding recently failed engines.
-  The zero-cost deployment options are recorded in `docs/search-backends.md`.
+  unfinished probes report `recovery_pending`. Discovery defaults to a 4 s
+  wave; the resident evidence pass reads pages under a 4.5 s budget. All six
+  live cases finished under 10 s; HKO is snippet-only at this budget. Wikipedia
+  is now a default keyless engine; Hacker News and Stack Overflow remain
+  explicit choices. The zero-cost deployment options are recorded in
+  `docs/search-backends.md`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section

@@ -1012,6 +1012,35 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 std::fs::read(&local_file).unwrap(),
                 b"the next synthetic edit\n"
             );
+            if confirmation == Confirmation::Redo {
+                let project_undo = "/api/v4/project/undo";
+                let project_redo = "/api/v4/project/redo";
+                let task_request = json!({"taskId":task_id,"projectPath":workspace});
+                let mut elsewhere = task_request.clone();
+                elsewhere["convId"] = json!("unrelated-file-history-conversation");
+                json_response(&post(server.address, project_undo, &elsewhere), 404);
+                elsewhere = task_request.clone();
+                elsewhere["projectPath"] = json!(root);
+                json_response(&post(server.address, project_undo, &elsewhere), 404);
+                let changed = json_response(&post(server.address, project_undo, &task_request), 409);
+                assert_eq!(changed["code"], "file_history_image_changed");
+                assert_eq!(std::fs::read(&local_file).unwrap(), b"the next synthetic edit\n");
+                std::fs::write(&local_file, b"updated fixture line\n").unwrap();
+
+                let undo = json_response(&post(server.address, project_undo, &task_request), 200);
+                assert_eq!(undo["data"]["undone"], 1, "{undo}");
+                assert_eq!(undo["data"]["idempotentReplay"], false, "{undo}");
+                assert_eq!(std::fs::read(&local_file).unwrap(), b"original fixture line\n");
+                let retry = json_response(&post(server.address, project_undo, &task_request), 200);
+                assert_eq!(retry["data"]["idempotentReplay"], true, "{retry}");
+
+                let redo = json_response(&post(server.address, project_redo, &task_request), 200);
+                assert_eq!(redo["data"]["redone"], 1, "{redo}");
+                assert_eq!(redo["data"]["idempotentReplay"], false, "{redo}");
+                assert_eq!(std::fs::read(&local_file).unwrap(), b"updated fixture line\n");
+                let retry = json_response(&post(server.address, project_redo, &task_request), 200);
+                assert_eq!(retry["data"]["idempotentReplay"], true, "{retry}");
+            }
             return;
         }
 

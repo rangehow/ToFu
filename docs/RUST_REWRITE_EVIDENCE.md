@@ -76,6 +76,22 @@ The frozen `ce50e6062` executables also passed 108 supplemental cases, including
 hashes still matched. The earlier frozen legacy-resident and MCP results
 above cover their separate fixture dependencies.
 
+The frozen `82c057fb2` server and standalone TofuDB run passed 313 of 430 cases,
+with 116 opt-in cases ignored and one SQLite knowledge upload failure. The
+multipart fixture reached its 10-second socket read deadline. The isolated
+rerun and a four-case parallel run with nearby knowledge and attachment tests
+passed with the same frozen binaries. Both execution gate cases and all 110
+selected supplemental cases passed. All four executable hashes matched after
+the runs. The five-case follow-up with the corrected SQLite relay passed the
+knowledge upload and nearby tests, including direct idle-close propagation.
+Multipart read failures now include the route, fixture filenames and response
+progress.
+
+The frontend gate on `4babc4c2` passed the runtime and contract checks, type
+checking, the Vite build and the browser bundle canary. The build generated
+248 assets and the main entry compressed to 604.5 KiB within the 628 KiB budget.
+The Rust note registry executable matched its pre-run hash.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

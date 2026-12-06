@@ -28,6 +28,10 @@ missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
 The composed server fixture closes its in-process storage listener at the end
 of each case. Subsequent cases do not inherit those blocked accept threads.
+The paid Research client-tool fixture uses the process fixture deadline
+for durable terminal events. Individual HTTP polls keep their request
+deadline. The workspace cancellation fixture waits for the inherited lock
+to release when the cancelled group finishes exiting.
 The TofuDB background-drain test seeds its 11,999-row backlog in transactions sized by
 the native overlay envelope. It verifies the backlog size, drain progress and retained rows
 with the real storage engine.

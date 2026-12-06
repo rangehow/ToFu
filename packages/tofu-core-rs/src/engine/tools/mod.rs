@@ -1894,7 +1894,18 @@ mod tests {
         assert!(lock.try_lock().is_err(), "The running command lost its migration lease.");
         cancel.cancel("user_stop");
         assert!(matches!(runner.join().unwrap(), ToolRun::Cancelled { entered: true }));
-        lock.try_lock().unwrap();
+        // The command reaps its shell and signals its process group. An
+        // inherited lease remains pinned until the kernel exits a descendant.
+        let release_deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < release_deadline => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("Cancelled command still holds its workspace lease: {error}"),
+            }
+        }
         assert!(!held.join("expected-stop").exists());
         fs::remove_dir_all(home).unwrap();
     }

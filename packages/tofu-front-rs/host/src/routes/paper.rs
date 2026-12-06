@@ -2689,6 +2689,14 @@ fn is_lower_hex_len(value: &str, expected_len: usize) -> bool {
 }
 
 #[allow(clippy::result_large_err)]
+fn paper_document_tenant_matches(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+    principal.and_then(|principal| principal.tenant_id.as_deref())
+        .is_none_or(|tenant| {
+            routes.store.bound_tofudb_tenant()
+                .is_some_and(|bound_tenant| tenant == bound_tenant.to_string())
+        })
+}
+
 fn require_tasks_scope(
     method: &Method,
     path: &str,
@@ -4615,6 +4623,14 @@ async fn handle_document_select(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if !paper_document_tenant_matches(routes, principal) {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        ));
+    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -5092,6 +5108,14 @@ async fn handle_document_discover(
         Ok(id) => id,
         Err(resp) => return Some(resp),
     };
+    if !paper_document_tenant_matches(routes, principal) {
+        return Some(build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper conversation is unavailable"),
+            path,
+            request_id,
+        ));
+    }
     let parsed = match parse_json_body(
         body,
         headers,

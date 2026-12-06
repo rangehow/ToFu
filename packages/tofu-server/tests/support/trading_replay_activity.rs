@@ -50,6 +50,7 @@ fn execute(native: bool) {
                 json!({
                     "user_id":store.owner_id(),"tenant_id":tenant,"task_id":task,
                     "task_kind":kind,"payload":payload,"idempotency_key":task,
+                    "now_ms":1720000000000_u64,
                 })
                 .as_object(),
                 Some(&format!("active-replay-seed:{task}")),

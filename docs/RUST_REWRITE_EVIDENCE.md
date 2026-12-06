@@ -91,6 +91,13 @@ knowledge upload and nearby tests, including direct idle-close propagation.
 Multipart read failures now include the route, fixture filenames and response
 progress.
 
+The native server and standalone TofuDB built from `28203fdab` passed all
+335 default storage-backed cases, with 136 opt-in cases ignored by that
+invocation. A supplemental run enabled 110 of those cases and passed all 110.
+The remaining 26 cases were outside those runs. Both native execution gate
+checks passed. The five frozen executable digests matched after the default
+and supplemental runs.
+
 The frontend gate on `4babc4c2` passed the runtime and contract checks, type
 checking, the Vite build and the browser bundle canary. The build generated
 248 assets and the main entry compressed to 604.5 KiB within the 628 KiB budget.

@@ -42,6 +42,13 @@ has a null profit factor.
 
 
 
+GET `/api/v4/trading/replays/{run_id}/benchmark` compares the accepted
+equity curve with one retained index (default CSI 300). The comparison uses
+only common observation dates and normalizes the index to replay equity on
+the first common date. The latest retained close wins for each index date.
+Fewer than two common dates leave returns and alpha null. The route applies
+the same terminal receipt and owner checks as the performance report.
+
 DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
 selection of holding IDs and versions. A bodyless retry with the same
 `Idempotency-Key` resumes the stored selection. Each accepted sale and

@@ -35,10 +35,21 @@ A retry can resume the verified stage or recognize its completed rename.
 The journal records a successful inverse before settling the Turn. Once
 recorded, retrying the same command returns its outcome without touching a
 later user edit. The original replacement record remains available to verify
-the source change. The live fixtures retained 2,068–2,070 bytes of command
-metadata per completed undo. The temporary inverse write intent is removed
-after its committed outcome is durable. The original file bytes stay in
-the retained write journal.
+the source change. The temporary inverse write intent is removed after its
+committed outcome is durable. The original file bytes stay in the retained
+write journal. An undo also retains the exact post-write bytes observed
+before the inverse. The original write digest and byte count verify
+that image. One immutable image is kept per source write, within the existing
+512 KiB file history limit. Later toggles can share that image. For the live
+21-byte fixture, a completed Undo and Redo retained 4,523 bytes of command
+metadata and image, including the 88-byte image record.
+
+Redo accepts the same completed Attempt and owner workspace and reads the
+image named by the last authoritative Undo receipt. It requires the current
+file to match the original preimage that Undo restored. Redo uses the same
+revision CAS, path lock, staged inode and durable settlement. Redo requires
+both the Undo receipt and its verified image. A historical Undo receipt can
+replay independently of that requirement.
 
 A lost writer confirmation can be retried with the exact storage command.
 SQLite replays its receipt. If TofuDB reports a stale projection after
@@ -50,8 +61,8 @@ reconciliation.
 
 The retained Turn receipt can also be replayed. Wider Turn mutations and the
 Project undo and redo routes return `file_history_mutation_unsupported` when
-a valid request needs a mutation outside the native path. Redo still needs
-a verified task snapshot and durable recovery for its anchored filesystem
+a valid request needs a mutation outside the native path. Wider redo needs a
+verified task snapshot and durable recovery for its anchored filesystem
 changes. The historical modules below document these disk formats.
 
 

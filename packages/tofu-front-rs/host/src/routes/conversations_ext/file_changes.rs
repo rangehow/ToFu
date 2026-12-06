@@ -67,7 +67,7 @@ pub(super) async fn mutate_or_replay(
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
     #[cfg(unix)]
-    if operation == "undo" {
+    if matches!(operation, "undo" | "redo") {
         use super::managed_undo::{apply, UndoError};
         if let Some(principal) = principal {
             match apply(
@@ -77,6 +77,7 @@ pub(super) async fn mutate_or_replay(
                 conversation,
                 turn_id,
                 &turn,
+                operation,
                 request["commandId"].as_str().unwrap(),
                 revision,
             )
@@ -120,7 +121,10 @@ pub(super) async fn mutate_or_replay(
                     );
                 }
                 Err(UndoError::Journal(error)) => {
-                    eprintln!("Managed file undo reconciliation failed: {:?}", error.kind());
+                    eprintln!(
+                        "Managed file history reconciliation failed: {:?}",
+                        error.kind()
+                    );
                     return v4_problem_with_code(
                         method,
                         StatusCode::CONFLICT,

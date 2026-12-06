@@ -7486,5 +7486,11 @@
   "trading.addHolding": "Ajouter une position",
   "trading.assetName": "Nom de l’actif",
   "trading.holdingActions": "Actions",
-  "trading.confirmRemoveHolding": "Retirer cette position et enregistrer une vente dans le journal ?"
+  "trading.confirmRemoveHolding": "Retirer cette position et enregistrer une vente dans le journal ?",
+  "trading.startReplay": "Lancer la simulation historique",
+  "trading.scenarioFile": "Fichier du scénario (JSON)",
+  "trading.refreshReplay": "Actualiser le statut",
+  "trading.replayQueued": "En attente",
+  "trading.replayCancelRequested": "Annulation demandée",
+  "trading.invalidScenarioFile": "Fichier de scénario JSON invalide"
 }

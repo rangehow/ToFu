@@ -7486,5 +7486,11 @@
   "trading.addHolding": "Добавить позицию",
   "trading.assetName": "Название актива",
   "trading.holdingActions": "Действия",
-  "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?"
+  "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?",
+  "trading.startReplay": "Запустить историческую симуляцию",
+  "trading.scenarioFile": "Файл сценария (JSON)",
+  "trading.refreshReplay": "Обновить статус",
+  "trading.replayQueued": "В очереди",
+  "trading.replayCancelRequested": "Отмена запрошена",
+  "trading.invalidScenarioFile": "Некорректный файл сценария JSON"
 }

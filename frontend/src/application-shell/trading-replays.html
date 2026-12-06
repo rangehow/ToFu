@@ -69,6 +69,19 @@
         </table>
       </div>
     </details>
+    <details id="tradingManagedReplay" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.startReplay">运行历史回放</summary>
+      <form id="tradingManagedReplayForm" class="trading-replay-query">
+        <label><span data-i18n="trading.scenarioFile">场景文件（JSON）</span><input type="file" accept=".json,application/json" required></label>
+        <button type="submit" data-i18n="trading.startReplay">运行历史回放</button>
+      </form>
+      <p id="tradingManagedReplayStatus" role="status"></p>
+      <div id="tradingManagedReplayActions" hidden>
+        <button id="tradingManagedReplayRefresh" type="button" data-i18n="trading.refreshReplay">刷新状态</button>
+        <button id="tradingManagedReplayCancel" type="button" data-i18n="editMsg.cancel">取消</button>
+        <a id="tradingManagedReplayOpen" data-i18n="projectCoordination.graph.open" hidden>打开</a>
+      </div>
+    </details>
     <form id="tradingReplayQuery" class="trading-replay-query">
       <label>
         <span data-i18n="swarm.messagesRunId">运行 ID</span>

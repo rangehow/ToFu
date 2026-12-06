@@ -42,6 +42,17 @@ status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
 
+Install the compiled `tofu-trading` executable next to the resident executable
+or on its startup PATH to enable **运行历史回放**. Upload the same scenario JSON
+used by the command line. The server admits an owner-bound job through
+`POST /api/v4/trading/replays` once per run UUID and immutable scenario.
+Use **刷新状态** to read the job or **取消** to request cancellation. The
+job receipt is accessible at `GET /api/v4/trading/replay-jobs/{run_id}`.
+Each accepted job retains the scenario once in the shared worker queue.
+The payload follows the storage worker protocol’s size limit. Accepted days
+are published through the replay receipt endpoints and remain available
+when the job is cancelled.
+
 Open **持仓** on the same page to read saved positions and available cash.
 `GET /api/v4/trading/holdings` projects the owner’s book records in purchase
 date order. The row IDs are decimal strings, and purchase prices are the

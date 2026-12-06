@@ -7486,5 +7486,11 @@
   "trading.addHolding": "Bestand hinzufügen",
   "trading.assetName": "Name der Anlage",
   "trading.holdingActions": "Aktionen",
-  "trading.confirmRemoveHolding": "Diese Position entfernen und einen Verkauf im Journal erfassen?"
+  "trading.confirmRemoveHolding": "Diese Position entfernen und einen Verkauf im Journal erfassen?",
+  "trading.startReplay": "Historische Simulation starten",
+  "trading.scenarioFile": "Szenariodatei (JSON)",
+  "trading.refreshReplay": "Status aktualisieren",
+  "trading.replayQueued": "In der Warteschlange",
+  "trading.replayCancelRequested": "Abbruch angefordert",
+  "trading.invalidScenarioFile": "Ungültige JSON-Szenariodatei"
 }

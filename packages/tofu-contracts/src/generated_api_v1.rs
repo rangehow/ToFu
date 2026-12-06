@@ -12507,6 +12507,54 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/replay-jobs/{run_id}"),
+        rule: "/api/v4/trading/replay-jobs/<run_id>",
+        operation_id: Some("getTradingReplayJob"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/replay-jobs/{run_id}/cancel"),
+        rule: "/api/v4/trading/replay-jobs/<run_id>/cancel",
+        operation_id: Some("cancelTradingReplayJob"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/replays"),
+        rule: "/api/v4/trading/replays",
+        operation_id: Some("submitTradingReplay"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}"),
         rule: "/api/v4/trading/replays/<run_id>",
         operation_id: Some("getTradingReplay"),
@@ -13489,6 +13537,118 @@ pub struct TradingHoldingEdit {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayJob {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: TradingReplayJobStatus,
+    #[serde(rename = "cancel_requested")]
+    pub cancel_requested: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayJobStatus {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "running")]
+    Running,
+    #[serde(rename = "complete")]
+    Complete,
+    #[serde(rename = "failed")]
+    Failed,
+    #[serde(rename = "cancelled")]
+    Cancelled,
+}
+
+pub type TradingReplayScenario = serde_json::Value;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayConfiguration {
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "initial_capital")]
+    pub initial_capital: serde_json::Number,
+    #[serde(rename = "max_positions")]
+    pub max_positions: i64,
+    #[serde(rename = "max_position_pct")]
+    pub max_position_pct: serde_json::Number,
+    #[serde(rename = "min_confidence")]
+    pub min_confidence: serde_json::Number,
+    #[serde(rename = "step_days")]
+    pub step_days: i64,
+    /// A fixed or adaptive risk policy in the native replay scenario format.
+    #[serde(rename = "risk")]
+    pub risk: TradingReplayConfigurationRisk,
+}
+
+/// A fixed or adaptive risk policy in the native replay scenario format.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradingReplayConfigurationRisk {
+    #[serde(rename = "mode")]
+    pub mode: TradingReplayConfigurationRiskMode,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayConfigurationRiskMode {
+    #[serde(rename = "fixed")]
+    Fixed,
+    #[serde(rename = "adaptive")]
+    Adaptive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBar {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "open", default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<serde_json::Number>,
+    #[serde(rename = "close", default, skip_serializing_if = "Option::is_none")]
+    pub close: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayDecision {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "confidence")]
+    pub confidence: serde_json::Number,
+    #[serde(rename = "reason")]
+    pub reason: String,
+    #[serde(rename = "intent")]
+    pub intent: TradingReplayDecisionIntent,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TradingReplayDecisionIntent {
+    #[serde(rename = "action")]
+    pub action: TradingReplayDecisionIntentAction,
+    #[serde(rename = "amount", default, skip_serializing_if = "Option::is_none")]
+    pub amount: Option<serde_json::Number>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayDecisionIntentAction {
+    #[serde(rename = "buy")]
+    Buy,
+    #[serde(rename = "sell")]
+    Sell,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58724,6 +58884,130 @@ pub type GetTradingTransactionsResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/transactions`.
 pub type GetTradingTransactionsResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayRequest = TradingReplayScenario;
+
+/// `202` JSON response of `POST /api/v4/trading/replays`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubmitTradingReplayResponseN202 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayJob,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN403 = Problem;
+
+/// `409` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN409 = Problem;
+
+/// `413` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN413 = Problem;
+
+/// `429` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN500 = Problem;
+
+/// `502` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replay-jobs/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayJobParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayJobResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayJob,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replay-jobs/{run_id}`.
+pub type GetTradingReplayJobResponseN503 = Problem;
+
+/// Path and query parameters of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTradingReplayJobParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+}
+
+/// `200` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelTradingReplayJobResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayJob,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN400 = Problem;
+
+/// `401` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN401 = Problem;
+
+/// `403` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN403 = Problem;
+
+/// `404` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN404 = Problem;
+
+/// `429` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN429 = Problem;
+
+/// `500` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN500 = Problem;
+
+/// `502` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
+pub type CancelTradingReplayJobResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

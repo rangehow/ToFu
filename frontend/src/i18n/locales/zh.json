@@ -7486,5 +7486,11 @@
   "trading.addHolding": "新增持仓",
   "trading.assetName": "标的名称",
   "trading.holdingActions": "操作",
-  "trading.confirmRemoveHolding": "移除此持仓，并在交易记录中记一笔卖出？"
+  "trading.confirmRemoveHolding": "移除此持仓，并在交易记录中记一笔卖出？",
+  "trading.startReplay": "运行历史回放",
+  "trading.scenarioFile": "场景文件（JSON）",
+  "trading.refreshReplay": "刷新状态",
+  "trading.replayQueued": "排队中",
+  "trading.replayCancelRequested": "已请求取消",
+  "trading.invalidScenarioFile": "场景文件不是有效的 JSON 对象"
 }

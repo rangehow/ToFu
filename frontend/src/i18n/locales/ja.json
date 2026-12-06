@@ -7486,5 +7486,11 @@
   "trading.addHolding": "保有銘柄を追加",
   "trading.assetName": "銘柄名",
   "trading.holdingActions": "操作",
-  "trading.confirmRemoveHolding": "この保有銘柄を削除し、取引履歴に売却を記録しますか？"
+  "trading.confirmRemoveHolding": "この保有銘柄を削除し、取引履歴に売却を記録しますか？",
+  "trading.startReplay": "履歴リプレイを実行",
+  "trading.scenarioFile": "シナリオファイル（JSON）",
+  "trading.refreshReplay": "状態を更新",
+  "trading.replayQueued": "待機中",
+  "trading.replayCancelRequested": "キャンセルを要求しました",
+  "trading.invalidScenarioFile": "無効な JSON シナリオファイル"
 }

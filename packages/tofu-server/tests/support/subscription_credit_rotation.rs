@@ -44,6 +44,9 @@ fn sqlite_subscription_credit_rotation() {
     assert!(opened
         .iter()
         .any(|(id, key)| id == "credit-credential" && key == NEW_KEY));
+    assert!(opened
+        .iter()
+        .any(|(id, key)| id != "credit-credential" && key == ADD_KEY));
     let nonce = "a".repeat(32);
     let reference = format!("mrs_{nonce}");
     let rotation = format!(
@@ -277,6 +280,7 @@ fn verify(
             !response.contains(NEW_KEY)
                 && !response.contains(RACE_KEY)
                 && !response.contains(WRONG_WIRE_KEY)
+                && !response.contains(ADD_KEY)
         );
         response
     };
@@ -413,4 +417,30 @@ fn verify(
     assert_eq!(stored["accounts"][0]["is_default"], true);
     assert_eq!(stored["accounts"][1]["account_id"], new_account);
     assert!(!stored.to_string().contains(reference));
+    let mut multiple_wires = attached;
+    let mut unverified_wire = multiple_wires["deployments"][0].clone();
+    unverified_wire["deployment_id"] = json!("unverified-companion-deployment");
+    unverified_wire["wire_model_id"] = json!("unverified-companion-wire");
+    multiple_wires["deployments"]
+        .as_array_mut()
+        .unwrap()
+        .push(unverified_wire);
+    multiple_wires["revision"] = json!(5);
+    let committed = commit(
+        "model_routing.commit",
+        json!({"owner_user_id":1,"tenant_id":tenant,
+        "document":multiple_wires,"expected_revision":4,"updated_at":3.0}),
+        "credit-add-multiple-wires",
+    );
+    assert_eq!(committed["revision"], 5);
+    let refusal = request_with_body(
+        cold.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &attach("credit-add-unverified-synthetic-only", 5).to_string(),
+    );
+    json_response(&refusal, 400);
+    assert_eq!(raw(), multiple_wires);
+    assert_eq!(catalog.calls(), "unrelated\nrace\naccepted\nadded\n");
 }

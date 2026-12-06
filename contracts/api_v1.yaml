@@ -39538,6 +39538,109 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: get_observations
+  /api/v4/resources/network-route:
+    get:
+      operationId: resource_network_route_get
+      tags: [capabilities]
+      summary: Check access to a shared network address from Home or a workspace
+      description: Uses current grants and recorded route evidence. It starts no probes or transfers. Access review selectors require the admin scope.
+      parameters:
+      - name: network
+        in: query
+        required: true
+        description: Exact public HTTP(S) URL or tofu service address
+        schema:
+          type: string
+          minLength: 1
+      - name: workspace
+        in: query
+        description: Optional workspace name, ID, or exact binding URI
+        schema:
+          type: string
+          minLength: 1
+      responses:
+        '200':
+          description: Route placement or required access review
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, network]
+                    properties:
+                      evidence:
+                        type: string
+                        enum: [authorized_resource_placement]
+                      network:
+                        type: object
+                        required: [consumer, target]
+                        properties:
+                          consumer: {type: string}
+                          target: {type: string}
+                          provider: {type: string}
+                          mode: {type: string, enum: [service_relay]}
+                          protocol: {type: string}
+                          state: {type: string, enum: [approval_required]}
+                          reason: {type: string}
+                          review_request: {type: object}
+                          offer_choices:
+                            type: array
+                            items: {type: object}
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid network address or workspace selector
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The caller lacks capabilities access
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: Policy or authorization denies the shared route
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The requested workspace or service does not exist
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: No authorized route is currently available to the consumer
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '501':
+          description: Shared network placement requires a Linux Home
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: Resource inventory unavailable
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/network-route
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Check access to a shared network address from Home or a workspace
+        tags: [capabilities]
+        scope: capabilities
+        public: false
+        requiredScopes: [capabilities]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get_network_route
   /api/v4/resources/colab:
     get:
       operationId: resources_colab_list
@@ -78706,7 +78809,7 @@ paths:
                   data:
                     type: object
                     additionalProperties: false
-                    required: [run_id, status, first_equity, final_equity, total_return_pct, drawdown, total_fees, closed_trades, winning_trades, equity_curve]
+                    required: [run_id, status, first_equity, final_equity, total_return_pct, drawdown, total_fees, closed_trades, winning_trades, equity_curve, risk]
                     properties:
                       run_id: { type: string, format: uuid }
                       status: { type: string, enum: [complete, cancelled] }
@@ -78725,6 +78828,18 @@ paths:
                       total_fees: { type: number }
                       closed_trades: { type: integer, minimum: 0 }
                       winning_trades: { type: integer, minimum: 0 }
+                      risk:
+                        type: [object, 'null']
+                        additionalProperties: false
+                        required: [annualized_return_pct, annualized_volatility_pct, sharpe_ratio, sortino_ratio, calmar_ratio, profit_factor, win_rate_pct]
+                        properties:
+                          annualized_return_pct: { type: [number, 'null'] }
+                          annualized_volatility_pct: { type: number }
+                          sharpe_ratio: { type: number }
+                          sortino_ratio: { type: number }
+                          calmar_ratio: { type: [number, 'null'] }
+                          profit_factor: { type: [number, 'null'] }
+                          win_rate_pct: { type: number }
                       equity_curve:
                         type: array
                         items:
@@ -97915,6 +98030,9 @@ components:
         run_id: { type: string, format: uuid }
         status: { type: string, enum: [queued, running, complete, failed, cancelled] }
         cancel_requested: { type: boolean }
+        report_available:
+          type: boolean
+          description: A terminal replay record exists for this cancelled job. Returned when inspecting a cancelled job.
     TradingReplayScenario:
       type: object
       additionalProperties: false

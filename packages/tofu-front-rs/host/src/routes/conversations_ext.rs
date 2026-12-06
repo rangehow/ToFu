@@ -30,6 +30,8 @@ const PENDING_RESUME_MAX_ITEMS: usize = 50;
 
 mod debug_messages;
 mod file_changes;
+#[cfg(unix)]
+mod managed_undo;
 mod stop;
 mod live_guidance;
 mod plan_execute;
@@ -539,7 +541,7 @@ pub(crate) async fn handle(
             routes, method, path, headers, body, principal, request_id, request_started_at_ms, &conv_id, &turn_id,
         ).await),
         ConvExtRoute::FileChanges { conv_id, turn_id, operation } => Some(
-            file_changes::refuse_or_replay(
+            file_changes::mutate_or_replay(
                 routes, method, path, headers, body, principal, request_id, &conv_id, &turn_id, operation,
             ).await,
         ),

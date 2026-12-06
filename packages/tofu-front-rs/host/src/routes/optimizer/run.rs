@@ -11,7 +11,8 @@ use crate::routes::{
 };
 use http::HeaderMap;
 use serde_json::{json, Map, Value};
-use tofu_contracts::optimizer_run::{RunScope, NAMESPACE};
+use tofu_contracts::direct_model_pricing::usd_rates;
+use tofu_contracts::optimizer_run::{RunScope, DEFAULT_WINDOW_HOURS, NAMESPACE};
 use tofu_knowledge_studio::optimizer::{orchestrator, proposer, storage};
 use tofu_model_routing::{
     native_route::capability_routes_for_authority, selection::CompiledAuthority,
@@ -68,6 +69,24 @@ pub(super) fn scope(
         ),
         None => ("server", random_hex(16).ok()?),
     };
+    run_scope(owner, tenant, account, origin, &key, window_hours, dry_run)
+}
+
+pub(super) fn scheduled_scope(owner: u64, local_date: &str) -> Option<RunScope> {
+    run_scope(
+        owner, String::new(), String::new(), "scheduler", local_date, DEFAULT_WINDOW_HOURS, false,
+    )
+}
+
+fn run_scope(
+    owner: u64,
+    tenant: String,
+    account: String,
+    origin: &str,
+    key: &str,
+    window_hours: u16,
+    dry_run: bool,
+) -> Option<RunScope> {
     let bytes = serde_json::to_vec(&(NAMESPACE, owner, &tenant, &account, origin, key)).ok()?;
     let scope = RunScope {
         owner,
@@ -85,6 +104,29 @@ pub(super) async fn prepare(
     actor: &AuthContext,
     scope: RunScope,
 ) -> Result<OptimizerRunRequest, Failure> {
+    let billing = (!actor.via_open_mode
+        && !actor.account_user_id.is_empty()
+        && super::super::billing::billing_enabled(&routes.data_dir()))
+    .then(|| CompactionBilling {
+        wallet: actor.account_user_id.clone(),
+        margin: super::super::billing::read_default_margin(&routes.data_dir()),
+    });
+    prepare_run(routes, scope, billing, false).await
+}
+
+pub(super) async fn prepare_scheduled(
+    routes: &NativeRoutes,
+    scope: RunScope,
+) -> Result<OptimizerRunRequest, Failure> {
+    prepare_run(routes, scope, None, true).await
+}
+
+async fn prepare_run(
+    routes: &NativeRoutes,
+    scope: RunScope,
+    billing: Option<CompactionBilling>,
+    free_only: bool,
+) -> Result<OptimizerRunRequest, Failure> {
     let key = scope.key().ok_or(Failure::Evidence)?;
     let owner = i64::try_from(scope.owner).map_err(|_| Failure::Evidence)?;
     let row = routes
@@ -93,11 +135,12 @@ pub(super) async fn prepare(
             Map::from_iter([
                 ("namespace".into(), json!(NAMESPACE)),
                 ("key".into(), json!(key)),
+                ("user_id".into(), json!(scope.owner)),
             ]),
         )
         .await?;
     let (model, messages, evidence) = if row.is_null() {
-        let model = select_model(routes, &scope).await?;
+        let model = select_model(routes, &scope, free_only).await?;
         let bundle = evidence::collect(routes, owner, i64::from(scope.window_hours))
             .await
             .map_err(|error| match error {
@@ -122,13 +165,6 @@ pub(super) async fn prepare(
     } else {
         (None, Vec::new(), None)
     };
-    let billing = (!actor.via_open_mode
-        && !actor.account_user_id.is_empty()
-        && super::super::billing::billing_enabled(&routes.data_dir()))
-    .then(|| CompactionBilling {
-        wallet: actor.account_user_id.clone(),
-        margin: super::super::billing::read_default_margin(&routes.data_dir()),
-    });
     Ok(OptimizerRunRequest {
         scope,
         model,
@@ -138,13 +174,18 @@ pub(super) async fn prepare(
     })
 }
 
-async fn select_model(routes: &NativeRoutes, scope: &RunScope) -> Result<OptimizerModel, Failure> {
+async fn select_model(
+    routes: &NativeRoutes,
+    scope: &RunScope,
+    free_only: bool,
+) -> Result<OptimizerModel, Failure> {
     let payload = Map::from_iter([
         ("owner_user_id".into(), json!(scope.owner)),
         ("tenant_id".into(), json!(scope.tenant)),
     ]);
     let mut current = routes.query("model_routing.get", payload).await?;
-    let authority = CompiledAuthority::from_normalized(current["document"].take())
+    let document = current["document"].take();
+    let authority = CompiledAuthority::from_normalized(document)
         .map_err(|_| Failure::ModelUnavailable)?;
     let choices = capability_routes_for_authority(
         &authority,
@@ -157,13 +198,23 @@ async fn select_model(routes: &NativeRoutes, scope: &RunScope) -> Result<Optimiz
         .into_iter()
         .find_map(|choice| {
             let field = |key: &str| choice[key].as_str().filter(|value| !value.is_empty());
+            let offer = field("offering_id")?;
+            if free_only
+                && authority
+                    .offerings
+                    .get(offer)
+                    .and_then(|offering| usd_rates(&offering["actual_pricing"]))
+                    != Some([0.0; 4])
+            {
+                return None;
+            }
             let model = field("model_id")?;
             let model = field("creator_id")
                 .map_or_else(|| model.into(), |creator| format!("{creator}/{model}"));
             Some(OptimizerModel {
                 model,
                 provider: field("provider_id")?.into(),
-                offering: field("offering_id")?.into(),
+                offering: offer.into(),
             })
         })
         .ok_or(Failure::ModelUnavailable)

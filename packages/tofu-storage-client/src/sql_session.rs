@@ -1687,6 +1687,12 @@ impl SessionTransport for SqlSession {
             None
         };
         let scheduler_kind = match operation {
+            "scheduler.task.ensure" if tofu_db::optimizer_run::builtin_ensure(payload) => Some("command"),
+            "scheduler.task.record_result"
+                if payload.get(tofu_db::optimizer_run::BUILTIN_FIELD).and_then(Value::as_bool) == Some(true) =>
+            {
+                Some("command")
+            }
             "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
             "scheduler.task.delete" if payload.get("owner_delete").and_then(Value::as_bool) == Some(true) => Some("command"),
             "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),

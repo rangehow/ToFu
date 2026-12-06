@@ -91,6 +91,8 @@ mod conversation_diagnostic;
 mod optimizer_reads;
 #[path = "support/provider_settings.rs"]
 mod provider_settings;
+#[path = "support/skill_zip.rs"]
+mod skill_zip;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

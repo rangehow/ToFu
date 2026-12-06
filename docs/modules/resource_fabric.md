@@ -924,6 +924,24 @@ workspaces supply the canonical URI for each binding and use the primary
 binding, or the sole binding, for the default chat action. Searching for
 another exact binding URI passes that binding to chat.
 
+**Problem.** A resource card can show a connected provider while its route
+is unavailable to the workspace that needs it. Users opened a chat Turn
+to check the current access and had to restate the target and source.
+
+**Decision.** Check access on a network resource uses the shared read-only
+placement decision for Home or an exact workspace binding. A covering site
+card checks the page entered in search. The result supplies the selected
+provider, the required approval, or the placement failure. With management
+access, a single approval opens the existing owner review. Several offered
+endpoints can be carried into ordinary chat with the same address and source.
+Switching bindings or closing the dialog cancels its previous read. The
+endpoint uses the capabilities scope and returns review selectors only to
+administrators. It starts no model Turn, target probe, or transfer.
+
+**Alternatives considered.** Displaying online providers as usable would
+conflate connection status with reachability and the consumer's grants.
+Running a new probe would perform network activity during a read-only check.
+
 **Problem.** Adding a public web resource from its address used to require
 a chat turn even when the catalog already had the address and could open a review.
 

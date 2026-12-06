@@ -50,6 +50,9 @@ The Python wrappers and parity oracles described below were retired on
 The native DAG HTTP fixture keeps its loopback provider available while it
 observes each Worker completion and the Coordinator wake. It checks two Worker
 requests, one Coordinator request and both durable Worker outcomes.
+The Coordinator Board fixture observes each model round's tool receipt before
+waiting for the next one. If progress stops, the failure names the last
+receipt so a stalled round can be distinguished from several slow rounds.
 When replaying a pinned `storage_backed_route` executable, set
 `TOFU_SERVER_CERTIFICATION_BIN` to the frozen `tofu-server` path alongside the
 existing `TOFUDB_CERTIFICATION_BIN` and `TOFU_MCP_CERTIFICATION_BIN` inputs.

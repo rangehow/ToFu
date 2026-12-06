@@ -341,7 +341,10 @@ impl NativeRoutes {
         if !review.matches(&movement) {
             return Err(FabricError::new(codes::NO_CANDIDATE, "The selected workspace roots changed during the check."));
         }
-        let require_ready = matches!(requirements.selection, WorkspaceMovePlacement::Search(_));
+        let require_ready = match requirements.selection {
+            WorkspaceMovePlacement::Search(_) => true,
+            WorkspaceMovePlacement::Selected(selection) => selection.placement_digest.is_some(),
+        };
         let runtimes = requirements.runtimes.unwrap_or(&review.requirements.runtimes);
         let services = requirements.effective_services(&review.requirements)?;
         let address = binding_uri(&movement.workspace, &movement.after);
@@ -411,6 +414,9 @@ impl NativeRoutes {
         } else {
             MoveReadiness::Ready
         };
+        if matches!(readiness, MoveReadiness::NetworkApproval) {
+            result["recheck"] = requirements.recheck(review.pinned_selection());
+        }
         if require_ready && matches!(readiness, MoveReadiness::NetworkApproval) {
             result["state"] = json!("network_approval_required");
         } else if (!require_ready || matches!(readiness, MoveReadiness::Ready))

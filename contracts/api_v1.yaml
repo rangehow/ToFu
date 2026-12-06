@@ -39894,6 +39894,8 @@ paths:
                           runtimes: {type: object}
                           network: {type: object}
                           review_request: {type: object}
+                          recheck:
+                            $ref: '#/paths/~1api~1v4~1resources~1workspace-move/post/requestBody/content/application~1json/schema'
                   meta: {$ref: '#/components/schemas/ResponseMeta'}
         '400':
           description: Invalid workspace binding or destination selector
@@ -39944,7 +39946,63 @@ paths:
         requiredScopes: [capabilities]
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
-        handler: get_workspace_move
+        handler: workspace_move_preflight
+    post:
+      operationId: resource_workspace_move_recheck
+      tags: [capabilities]
+      summary: Recheck a pinned workspace move
+      description: Uses the same read-only planner with the checked source and destination and the original one-off requirements. It creates no review, grants no access, and copies no files.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [workspace_move]
+              additionalProperties: false
+              properties:
+                workspace_move:
+                  type: object
+                  required: [workspace, destination_node, destination_directory, placement_digest]
+                  additionalProperties: false
+                  properties:
+                    workspace: {type: string, description: Logical workspace binding root URI}
+                    destination_node: {type: string, description: Checked destination node ID}
+                    destination_directory: {type: string, description: Checked destination directory resource ID}
+                    placement_digest: {type: string, pattern: '^[a-f0-9]{64}$'}
+                    workspace_exec: {type: boolean}
+                runtimes:
+                  type: array
+                  items: {type: string}
+                  description: Override toolchains for this check. Omit to use the workspace defaults.
+                services:
+                  type: object
+                  additionalProperties: {type: string}
+                  description: Override service bindings for this check. Omit to use the workspace defaults.
+      responses:
+        '200': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/200'}
+        '400': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/400'}
+        '401': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/401'}
+        '403': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/403'}
+        '404': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/404'}
+        '409': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/409'}
+        '501': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/501'}
+        '503': {$ref: '#/paths/~1api~1v4~1resources~1workspace-move/get/responses/503'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/workspace-move
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Recheck a pinned workspace move
+        tags: [capabilities]
+        scope: capabilities
+        public: false
+        requiredScopes: [capabilities]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: workspace_move_preflight
   /api/v4/resources/colab:
     get:
       operationId: resources_colab_list

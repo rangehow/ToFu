@@ -680,7 +680,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(node_reads.count.load(std::sync::atomic::Ordering::SeqCst) - before_reads, 1);
     assert_eq!(automatic, move_advice);
 
-    let move_with_home_service = json!({"workspace_move":{"workspace":cwd}, "services":home_only});
+    let move_with_home_service = json!({"workspace_move":{"workspace":cwd}, "runtimes":["git"], "services":home_only});
     let awaiting_access = workspace_placement(&directory.0, move_with_home_service.clone()).await.unwrap();
     eprintln!("Workspace migration awaiting service access: {} compact JSON bytes", awaiting_access.to_string().len());
     let pending = &awaiting_access["workspace_move"];
@@ -688,6 +688,21 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(pending["destination"]["node"], "tcp-provider");
     assert_eq!(pending["execution"]["state"], "authorized");
     assert!(pending.get("review_request").is_none());
+    let recheck = &pending["recheck"];
+    assert_eq!(recheck["workspace_move"]["workspace"], cwd);
+    assert_eq!(recheck["workspace_move"]["destination_node"], "tcp-provider");
+    assert_eq!(recheck["runtimes"], json!(["git"]));
+    assert_eq!(recheck["services"], home_only);
+    let recheck_endpoint = "/api/v4/resources/workspace-move";
+    assert_eq!(send_raw(address, "POST", recheck_endpoint, &owner, move_with_home_service.to_string().as_bytes()).await.0, 400);
+    let (status, _, unchanged) = send_raw(address, "POST", recheck_endpoint, &owner, recheck.to_string().as_bytes()).await;
+    assert_eq!(status, 200, "{unchanged}");
+    assert_eq!(unchanged["data"]["workspace_move"], *pending);
+    let (status, _, viewer) = send_raw(address, "POST", recheck_endpoint,
+        &[("Authorization", "Bearer route-viewer-token")], recheck.to_string().as_bytes()).await;
+    assert_eq!(status, 200, "{viewer}");
+    assert!(viewer["data"]["workspace_move"].get("recheck").is_none());
+    assert!(viewer["data"]["workspace_move"]["network"].get("service_reviews").is_none());
     let unavailable = workspace_placement(&directory.0, json!({
         "workspace_move":{"workspace":cwd}, "services":home_only,
         "runtimes":["missing-toolchain-fixture"],
@@ -712,6 +727,15 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert!(!provider_root.join("origin.txt").exists());
 
     fixture_change(address, &owner, pending["network"]["service_reviews"][0]["review_request"].clone()).await;
+    let before_recheck = draft_count();
+    let (status, _, rechecked) = send_raw(address, "POST", recheck_endpoint, &owner, recheck.to_string().as_bytes()).await;
+    assert_eq!(status, 200, "{rechecked}");
+    let resumed_move = &rechecked["data"]["workspace_move"];
+    assert_eq!(resumed_move["network"]["state"], "authorized");
+    assert_eq!(resumed_move["runtimes"]["required"], json!(["git"]));
+    assert_eq!(resumed_move["review_request"]["selection"], recheck["workspace_move"]);
+    assert_eq!(draft_count(), before_recheck);
+    assert!(!provider_root.join("origin.txt").exists());
     let unblocked = workspace_placement(&directory.0, move_with_home_service).await.unwrap();
     let unblocked = &unblocked["workspace_move"];
     assert_eq!(unblocked["destination"]["node"], "tcp-provider");
@@ -745,6 +769,8 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         "workspace_requirements":requirements,
     })).await;
     assert_eq!(store.records.lock().unwrap()[&config].0["grants"], grants_before);
+    let (status, _, changed) = send_raw(address, "POST", recheck_endpoint, &owner, recheck.to_string().as_bytes()).await;
+    assert_eq!(status, 409, "{changed}");
     eprintln!("Saved workspace requirements: {} compact JSON bytes", requirements.to_string().len());
     let by_name = json!({"execution":{"run_command":{"workspace":"Consumer project"}}});
     check_workspace_tcp(&directory.0, &by_name, "tcp-consumer", None).await;

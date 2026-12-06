@@ -11425,7 +11425,25 @@
       ],
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-      "handler": "get_workspace_move"
+      "handler": "workspace_move_preflight"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/resources/workspace-move",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Recheck a pinned workspace move",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "workspace_move_preflight"
     },
     {
       "method": "GET",

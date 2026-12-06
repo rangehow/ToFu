@@ -21,7 +21,11 @@ import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment'
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
 import { readToolView, record, text, type ToolView } from './values';
-import { parseToolResourceReviewRequest, resolveToolResourceOfferReview, toolResourceReviewPresentation, type ToolResourceReviewRequest, type ResourceReviewOrigin } from '../../presentation/resource-review';
+import {
+  parseToolResourceReviewRequest, parseWorkspaceMoveRecheck, resolveToolResourceOfferReview,
+  toolResourceReviewPresentation, type ToolResourceReviewRequest, type ResourceReviewOrigin,
+} from '../../presentation/resource-review';
+import type { WorkspaceMoveRecheck } from '../../../features/devices/model';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
@@ -231,7 +235,8 @@ export function mountToolResourceOfferFields(root: ParentNode): void {
 export function handleToolCardClick(
   event: Event,
   openConversation: (conversationId: string) => void,
-  openResourceReview?: (request: ToolResourceReviewRequest, isCurrent: () => boolean, origin?: ResourceReviewOrigin) => Promise<void>,
+  openResourceReview?: (request: ToolResourceReviewRequest, isCurrent: () => boolean, origin?: ResourceReviewOrigin,
+    recheck?: WorkspaceMoveRecheck) => Promise<void>,
   activeConversationId?: string,
 ): void {
   const target = event.target as Partial<Element> | null;
@@ -258,9 +263,15 @@ export function handleToolCardClick(
     const turnId = review.closest<HTMLElement>('[data-turn-id]')?.dataset.turnId;
     const rawRound = review.closest<HTMLElement>('details[data-rn], [data-tool-resource-offer-choices][data-rn]')?.dataset.rn;
     const round = Number(rawRound);
-    const opening = activeConversationId && turnId && rawRound && Number.isSafeInteger(round) && round >= 0
-      ? openResourceReview(request, isCurrent, { conversation_id: activeConversationId, turn_id: turnId, round })
-      : openResourceReview(request, isCurrent);
+    const origin = activeConversationId && turnId && rawRound && Number.isSafeInteger(round) && round >= 0
+      ? { conversation_id: activeConversationId, turn_id: turnId, round } : undefined;
+    let recheck: WorkspaceMoveRecheck | null = null;
+    if (origin && request.operation !== 'move_workspace' && review.dataset.toolWorkspaceMoveRecheck) {
+      try { recheck = parseWorkspaceMoveRecheck(JSON.parse(review.dataset.toolWorkspaceMoveRecheck)); }
+      catch { /* The ordinary review can still open. */ }
+    }
+    const opening = recheck ? openResourceReview(request, isCurrent, origin, recheck)
+      : origin ? openResourceReview(request, isCurrent, origin) : openResourceReview(request, isCurrent);
     void opening.then(restore, restore);
     return;
   }

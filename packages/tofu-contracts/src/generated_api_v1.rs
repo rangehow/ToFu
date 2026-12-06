@@ -11175,7 +11175,23 @@ pub static OPERATIONS: &[Operation] = &[
         bridge: false,
         documented: true,
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
-        handler: "get_workspace_move",
+        handler: "workspace_move_preflight",
+    },
+    Operation {
+        method: "POST",
+        path: Some("/api/v4/resources/workspace-move"),
+        rule: "/api/v4/resources/workspace-move",
+        operation_id: Some("resource_workspace_move_recheck"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "workspace_move_preflight",
     },
     Operation {
         method: "GET",
@@ -43757,6 +43773,8 @@ pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMove {
         skip_serializing_if = "Option::is_none"
     )]
     pub review_request: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "recheck", default, skip_serializing_if = "Option::is_none")]
+    pub recheck: Option<ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveRecheckSchema>,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -43794,6 +43812,43 @@ pub enum ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveState {
     NetworkApprovalRequired,
 }
 
+/// Schema at `#/paths/~1api~1v4~1resources~1workspace-move/post/requestBody/content/application~1json/schema`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveRecheckSchema {
+    #[serde(rename = "workspace_move")]
+    pub workspace_move:
+        ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveRecheckSchemaWorkspaceMove,
+    /// Override toolchains for this check. Omit to use the workspace defaults.
+    #[serde(rename = "runtimes", default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<Vec<String>>,
+    /// Override service bindings for this check. Omit to use the workspace defaults.
+    #[serde(rename = "services", default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveRecheckSchemaWorkspaceMove {
+    /// Logical workspace binding root URI
+    #[serde(rename = "workspace")]
+    pub workspace: String,
+    /// Checked destination node ID
+    #[serde(rename = "destination_node")]
+    pub destination_node: String,
+    /// Checked destination directory resource ID
+    #[serde(rename = "destination_directory")]
+    pub destination_directory: String,
+    #[serde(rename = "placement_digest")]
+    pub placement_digest: String,
+    #[serde(
+        rename = "workspace_exec",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_exec: Option<bool>,
+}
+
 /// `400` JSON response of `GET /api/v4/resources/workspace-move`.
 pub type ResourceWorkspaceMoveGetResponseN400 = Problem;
 
@@ -43814,6 +43869,42 @@ pub type ResourceWorkspaceMoveGetResponseN501 = Problem;
 
 /// `503` JSON response of `GET /api/v4/resources/workspace-move`.
 pub type ResourceWorkspaceMoveGetResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/resources/workspace-move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceWorkspaceMoveRecheckRequest {
+    #[serde(rename = "workspace_move")]
+    pub workspace_move: ResourceWorkspaceMoveRecheckRequestWorkspaceMove,
+    /// Override toolchains for this check. Omit to use the workspace defaults.
+    #[serde(rename = "runtimes", default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<Vec<String>>,
+    /// Override service bindings for this check. Omit to use the workspace defaults.
+    #[serde(rename = "services", default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceWorkspaceMoveRecheckRequestWorkspaceMove {
+    /// Logical workspace binding root URI
+    #[serde(rename = "workspace")]
+    pub workspace: String,
+    /// Checked destination node ID
+    #[serde(rename = "destination_node")]
+    pub destination_node: String,
+    /// Checked destination directory resource ID
+    #[serde(rename = "destination_directory")]
+    pub destination_directory: String,
+    #[serde(rename = "placement_digest")]
+    pub placement_digest: String,
+    #[serde(
+        rename = "workspace_exec",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_exec: Option<bool>,
+}
 
 /// `200` JSON response of `GET /api/v4/resources/colab`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

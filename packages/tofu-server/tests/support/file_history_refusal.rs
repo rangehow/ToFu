@@ -163,12 +163,12 @@ fn verify(sqlite: bool) {
         400,
     );
     assert_eq!(
-        read_turn_record(&client, 1, conversation, "applied"),
-        Some(applied)
+        read_turn_record(&client, 1, conversation, "applied").unwrap(),
+        applied
     );
     assert_eq!(
-        read_turn_record(&client, 1, conversation, "retained"),
-        Some(retained)
+        read_turn_record(&client, 1, conversation, "retained").unwrap(),
+        retained
     );
     assert_eq!(std::fs::read(notes).unwrap(), b"retained project notes\n");
 }

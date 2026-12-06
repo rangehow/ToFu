@@ -2274,7 +2274,7 @@ async fn handle_turn_read(
             request_id,
         ));
     }
-    let Some(obj) = stored.as_object_mut() else {
+    if !stored.is_object() {
         return Some(native_storage_error_response(
             method,
             &RouteStorageError::new(
@@ -2288,20 +2288,7 @@ async fn handle_turn_read(
             request_id,
         ));
     };
-    if !obj
-        .get("presentationId")
-        .and_then(Value::as_str)
-        .is_some_and(|value| !value.is_empty())
-    {
-        let fallback_id = obj
-            .get("turnId")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        obj.insert("presentationId".to_owned(), Value::String(fallback_id));
-    }
-    adapt_turn_read(&mut stored);
-    if !normalize_public_turn(&mut stored) && !snapshot_projection::normalize_legacy(&mut stored) {
+    if !prepare_public_point_turn(&mut stored) {
         return None;
     }
 
@@ -3986,6 +3973,24 @@ fn sha256_hex_bytes(data: &[u8]) -> String {
 fn delete_receipt_command_id(kind: &str, identities: &[&str]) -> String {
     let joined = identities.join("\0");
     format!("{kind}:{}", sha256_hex_bytes(joined.as_bytes()))
+}
+
+pub(super) fn prepare_public_point_turn(stored: &mut Value) -> bool {
+    let Some(obj) = stored.as_object_mut() else { return false };
+    if !obj
+        .get("presentationId")
+        .and_then(Value::as_str)
+        .is_some_and(|value| !value.is_empty())
+    {
+        let fallback_id = obj
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        obj.insert("presentationId".to_owned(), Value::String(fallback_id));
+    }
+    adapt_turn_read(stored);
+    normalize_public_turn(stored) || snapshot_projection::normalize_legacy(stored)
 }
 
 pub(super) fn raw_v3_ok(method: &Method, val: &Value) -> Response<BoxBody> {

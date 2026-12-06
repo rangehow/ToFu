@@ -77282,6 +77282,106 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_holdings_write.rs
         handler: handle
+  /api/v4/trading/holdings/all:
+    delete:
+      operationId: clearTradingHoldings
+      tags: [trading]
+      summary: Clear the selected portfolio holdings
+      description: Removes the explicitly confirmed holding versions and records each accepted sale at its book price. Use the same Idempotency-Key to continue a saved clear. The first request includes the selection. A later request may omit the body.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: true
+        schema: { type: string, minLength: 1 }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingHoldingClearRequest'
+      responses:
+        '200':
+          description: The number of committed removals and the selections that could not be removed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingHoldingClearResult'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: This key has no retained clear and the request supplied no selection.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Conflict
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/holdings/all
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Clear the selected portfolio holdings
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_holdings_clear.rs
+        handler: handle
   /api/v4/trading/transactions:
     get:
       operationId: getTradingTransactions
@@ -97134,6 +97234,39 @@ components:
         buy_price: { type: number, minimum: 0 }
         buy_date: { type: string }
         note: { type: string }
+    TradingHoldingClearRequest:
+      type: object
+      additionalProperties: false
+      required: [holdings]
+      properties:
+        holdings:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHoldingClearSelection'
+    TradingHoldingClearSelection:
+      type: object
+      additionalProperties: false
+      required: [holding_id, expected_version]
+      properties:
+        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+        expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingHoldingClearResult:
+      type: object
+      additionalProperties: false
+      required: [deleted, conflicts]
+      properties:
+        deleted: { type: integer, format: int64, minimum: 0 }
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingHoldingClearConflict'
+    TradingHoldingClearConflict:
+      type: object
+      additionalProperties: false
+      required: [holding_id, reason]
+      properties:
+        holding_id: { type: string, pattern: '^[1-9][0-9]*$' }
+        reason: { type: string, enum: [missing, version_changed] }
     TradingHoldingEdit:
       type: object
       additionalProperties: false

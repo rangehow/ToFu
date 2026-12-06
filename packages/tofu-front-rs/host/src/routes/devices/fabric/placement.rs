@@ -1,15 +1,16 @@
 //! Owner-scoped command network admission and read-only resource placement.
 
-use super::public_page::{available_web_providers, public_route_requirement, resolve_live_named_service, EgressEvidence};
+use super::public_page::{available_web_providers, live_named_offer_filter, public_route_requirement, EgressEvidence};
 use super::workspace_file::WorkspaceCommandTarget;
 use super::{build_inventory_with_egress, load_config, now_millis, NativeRoutes};
 use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeSet, io};
 use tofu_resource_fabric::{
-    changes::{named_service_offer_digest, ChangeIntent, NamedServiceAccess, NamedServiceRequest},
+    changes::{ChangeIntent, NamedServiceAccess, NamedServiceRequest},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
+    native_workspace::EXEC_SERVICES_NAMED_HTTP_VERSION,
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
     registered::config_list,
     workspace_execution::{CommandServiceReview, NamedServiceReview},
@@ -85,11 +86,30 @@ impl NativeRoutes {
                 offer_digest: None,
                 paired_nodes: consumer != home,
             };
-            let intent = resolve_live_named_service(self, &request, providers, now)
-                .map_err(|_| unapproved())?;
-            let digest = named_service_offer_digest(&intent).ok_or_else(unapproved)?;
-            access.pending_http |= matches!(intent, ChangeIntent::ShareHttpService { .. });
-            access.reviews.push(CommandServiceReview::Named(NamedServiceReview::for_offer(id.clone(), consumer.clone(), digest)));
+            let mut offers = request.selectable_offers(
+                providers.iter().map(|(_, manifest, _)| manifest),
+                now,
+                live_named_offer_filter(self, providers, now),
+            ).map_err(|_| unapproved())?;
+            let is_http = |offer: &tofu_resource_fabric::changes::NamedServiceOffer| {
+                matches!(offer.intent, ChangeIntent::ShareHttpService { .. })
+            };
+            if offers.iter().any(|offer| !is_http(offer)) && link.is_some_and(|link| {
+                !self.desktop_commands.workspace_command_services_available(link, EXEC_SERVICES_NAMED_HTTP_VERSION)
+            }) {
+                offers.retain(|offer| !is_http(offer));
+            }
+            if offers.is_empty() {
+                return Err(unapproved());
+            }
+            access.pending_http |= offers.iter().any(is_http);
+            let review = if offers.len() == 1 {
+                let offer = offers.pop().expect("one usable named service offer");
+                NamedServiceReview::for_offer(id.clone(), consumer.clone(), offer.digest)
+            } else {
+                NamedServiceReview::for_choices(id.clone(), consumer.clone(), offers)
+            };
+            access.reviews.push(CommandServiceReview::Named(review));
         }
         Ok(access)
     }
@@ -123,7 +143,7 @@ impl NativeRoutes {
         inventory: Option<&Inventory>, check_tcp: bool,
         evidence: Option<&EgressEvidence>,
     ) -> io::Result<CommandNetworkAdmission> {
-        use tofu_resource_fabric::native_workspace::{EXEC_SERVICES_NAMED_HTTP_VERSION, EXEC_SERVICES_WEB_VERSION};
+        use tofu_resource_fabric::native_workspace::EXEC_SERVICES_WEB_VERSION;
         use tofu_resource_fabric::network::public_page::PublicPage;
         let home = NodeId::parse("home").expect("stable Home identity");
         if let (Some(view), Some(link)) = (evidence, link) {

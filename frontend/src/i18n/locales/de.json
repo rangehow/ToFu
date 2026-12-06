@@ -5959,6 +5959,7 @@
   "tool.notStarted": "Nicht gestartet",
   "tool.resourcesRequireApproval": "Für Ressourcen ist eine Genehmigung erforderlich.",
   "tool.namedServiceConsumerApprovalRequired": "Dieser gekoppelte Knoten benötigt die Genehmigung zur Nutzung des freigegebenen Dienstes.",
+  "tool.chooseNamedServiceEndpoint": "Endpunkt auswählen",
   "tool.namedServiceShareApprovalRequired": "Die Freigabe dieses Dienstes muss genehmigt werden.",
   "tool.publicWebShareApprovalRequired": "Zum Freigeben dieser öffentlichen Webseite ist eine Genehmigung erforderlich.",
   "tool.publicWebAudienceApprovalRequired": "Das gekoppelte Netzwerk benötigt eine Genehmigung, um diese öffentliche Webseite zu verwenden.",
@@ -7527,5 +7528,9 @@
   "trading.coverageIntel": "Datierte Nachrichten",
   "trading.coverageIntelDays": "Für {covered} von {days} Tagen liegen Nachrichten vor ({percentage} %).",
   "trading.activeReplayJobs": "Aktive Wiedergaben",
-  "trading.activeReplayEmpty": "Keine aktiven Wiedergaben"
+  "trading.activeReplayEmpty": "Keine aktiven Wiedergaben",
+  "trading.clearHoldings": "Angezeigte Positionen entfernen",
+  "trading.resumeClearHoldings": "Entfernung fortsetzen",
+  "trading.confirmClearHoldings": "Diese {count} Buchpositionen entfernen und die Verkäufe erfassen?",
+  "trading.clearHoldingsResult": "Entfernt: {deleted}. Zu prüfen: {conflicts}."
 }

@@ -83,6 +83,7 @@ fn verify(sqlite: bool) {
         server.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"), None,
         &json!({
             "commandId":"request-synthetic-edit","message":"Edit the synthetic note in the managed workspace.",
+            "conversation":{"allowCreate":true,"title":"Synthetic file write"},
             "config":{"model":"fixture"},
         }).to_string(),
     );

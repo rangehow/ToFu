@@ -574,8 +574,9 @@ impl Loop<'_> {
                 .fallback
                 .begin_request(in_refused_tool_loop)
                 .to_string();
+            let planner_text_only = self.ports.tools.planner_text_only();
             let mut request = ProviderRequest {
-                allow_tools: !self.ports.tools.planner_text_only(),
+                allow_tools: !planner_text_only,
                 model,
                 messages: self.trace.messages.clone(),
                 round,
@@ -600,7 +601,6 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let planner_text_only = tools.planner_text_only();
             let enable_spec = !planner_text_only && self.runtime.enable_streaming_tool_exec
                 && attempt == 0
                 && self.tool_limit.is_none();

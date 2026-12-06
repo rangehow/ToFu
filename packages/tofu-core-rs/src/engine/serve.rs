@@ -3712,13 +3712,17 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                             let end = messages.iter().take_while(|message| message.role == Role::System).count();
                             messages.insert(end, material);
                         }
-                        let projection = Arc::new(LiveProjection::new(
-                            base_revision,
-                            1,
-                            String::new(),
-                            String::new(),
-                            Vec::new(),
-                        ).with_planner(planner && turn["actor"] == "planner" && turn["kind"] == "plan"));
+                        let planner_turn = planner && turn["actor"] == "planner" && turn["kind"] == "plan";
+                        let projection = Arc::new(
+                            LiveProjection::new(
+                                base_revision,
+                                1,
+                                String::new(),
+                                String::new(),
+                                Vec::new(),
+                            )
+                            .with_planner(planner_turn),
+                        );
                         match StorageV2DurableStore::new(
                             Arc::clone(&ctx.client),
                             identity.clone(),

@@ -10,18 +10,40 @@ const UNAVAILABLE: &str = "attachment_unavailable";
 const UNKNOWN_PROJECT: &str = "attachment_project_unknown";
 const CHANGED: &str = "attachment_changed";
 
-async fn is_registered(
+#[derive(PartialEq, Eq)]
+enum Registration {
+    Folder,
+    Coordination { revision: i64, coordinator: String },
+}
+
+async fn registration(
     routes: &NativeRoutes,
     owner: i64,
     project: &str,
-) -> Result<bool, &'static str> {
+) -> Result<Option<Registration>, &'static str> {
     let folders = list_owned_folders(routes, owner)
         .await
         .map_err(|_| UNAVAILABLE)?;
-    Ok(folders.iter().any(|folder| {
+    if folders.iter().any(|folder| {
         folder["projectPaths"]
             .as_array()
             .is_some_and(|paths| paths.iter().any(|root| root.as_str() == Some(project)))
+    }) {
+        return Ok(Some(Registration::Folder));
+    }
+    let binding = router::read_coordination_binding(routes, owner, project)
+        .await
+        .map_err(|_| UNAVAILABLE)?;
+    if binding.project_path != project
+        || binding.revision <= 0
+        || binding.availability != "available"
+        || binding.conversation_id.is_empty()
+    {
+        return Ok(None);
+    }
+    Ok(Some(Registration::Coordination {
+        revision: binding.revision,
+        coordinator: binding.conversation_id,
     }))
 }
 
@@ -47,10 +69,12 @@ pub(super) async fn read(
         || root == Path::new("/")
         || root == Path::new(&router::router_home_location(routes, owner))
         || root == Path::new(&router::watchdog_location(routes, owner))
-        || !is_registered(routes, owner, project).await?
     {
         return Err(UNKNOWN_PROJECT);
     }
+    let authorized = registration(routes, owner, project)
+        .await?
+        .ok_or(UNKNOWN_PROJECT)?;
     let file = Path::new(
         source
             .get("path")
@@ -89,7 +113,7 @@ pub(super) async fn read(
     .await
     .map_err(|_| UNAVAILABLE)?
     .map_err(|_| UNAVAILABLE)?;
-    if !is_registered(routes, owner, project).await? {
+    if registration(routes, owner, project).await?.as_ref() != Some(&authorized) {
         return Err(UNKNOWN_PROJECT);
     }
     if record.get("sha256").and_then(Value::as_str) != Some(digest.as_str())

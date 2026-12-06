@@ -75,7 +75,7 @@ pub(crate) fn claims_mutation(method: &Method, path: &str) -> bool {
     !matches!(method, &Method::GET | &Method::HEAD) && match_route(method, path).is_some()
 }
 
-fn is_human_ui_provenance(
+pub(super) fn is_human_ui_provenance(
     principal: &AuthContext,
     headers: &HeaderMap,
     query: Option<&str>,
@@ -430,8 +430,19 @@ pub(crate) async fn handle(
             } else {
                 Vec::new()
             };
-            let local_codex = if provider.is_empty() || provider == "codex" {
-                owned_host_codex_status(routes, owner, auth_ctx).await
+            let local_codex = if (provider.is_empty() || provider == "codex")
+                && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+            {
+                let mut status = owned_host_codex_status(routes, owner, auth_ctx)
+                    .await.unwrap_or_else(|| unauthenticated_provider_status("codex"));
+                if let Some(flow) = is_human_ui_provenance(auth_ctx, headers, query, owner)
+                    .then(|| routes.oauth_device.projection()).flatten()
+                {
+                    for key in ["status", "device", "error"] {
+                        status[key] = flow[key].clone();
+                    }
+                }
+                Some(status)
             } else {
                 None
             };
@@ -466,6 +477,11 @@ pub(crate) async fn handle(
                 }
                 Value::Object(all)
             };
+            if data["device"].is_object() || data["codex"]["device"].is_object() {
+                return Some(super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &data, request_id, Some("no-store"), &[],
+                ));
+            }
             Some(v4_conditional_read_response(
                 method, headers, &data, request_id,
             ))
@@ -501,6 +517,14 @@ pub(crate) async fn handle(
                     "Device login is only available for provider=codex or kimi",
                     path,
                     request_id,
+                ));
+            }
+            let flow = (provider == "codex" && super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                && is_human_ui_provenance(auth_ctx, headers, query, owner))
+                .then(|| routes.oauth_device.projection()).flatten();
+            if let Some(flow) = flow {
+                return Some(super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &flow, request_id, Some("no-store"), &[],
                 ));
             }
             Some(v4_conditional_read_response(
@@ -540,7 +564,25 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            None
+            if provider == "kimi" {
+                return Some(v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
+                    "device_login_unavailable", "Device login unavailable",
+                    "Native Kimi device authorization is unavailable.", path, request_id));
+            }
+            if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
+                || !is_human_ui_provenance(auth_ctx, headers, query, owner)
+            {
+                return Some(v4_forbidden(method, "Start Codex device login from your own Settings page.", path, request_id));
+            }
+            Some(match super::oauth_device::start(routes, owner).await {
+                Ok(started) => super::v4_json_response_with_headers(
+                    method, StatusCode::OK, &started, request_id, Some("no-store"), &[],
+                ),
+                Err(error) => json_bytes_response(method, error.status, serde_json::to_vec(&json!({
+                    "error":error.message,"reason":error.reason,
+                    "status_code":if error.status == StatusCode::SERVICE_UNAVAILABLE { 0 } else { error.status.as_u16() },
+                })).unwrap_or_default(), Some("no-store"), &[]),
+            })
         }
         OAuthExtRoute::ResetOfferConsume => {
             if let Err(msg) = parse_json_body(body, headers, false, false, None) {

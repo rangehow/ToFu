@@ -13002,6 +13002,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/performance",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read terminal historical replay performance",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/search",
       "transport": "http",
       "responseContract": "tofu.api/v4",

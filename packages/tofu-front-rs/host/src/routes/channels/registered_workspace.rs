@@ -1,7 +1,7 @@
 //! Read queued originals from the authenticated owner's registered workspaces.
 
 use crate::routes::{folders::list_owned_folders, router, NativeRoutes};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::{io, path::Path};
 use tofu_channels_router::channels::attachments::{classify, size_below_bytes};
 use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
@@ -65,6 +65,66 @@ pub(super) async fn read(
     if single_root(source)? != project {
         return Err(UNAVAILABLE);
     }
+    read_registered(routes, owner, project, source, record).await
+}
+
+pub(super) fn is_conversation_source(origin: &Value, source: &Map<String, Value>) -> bool {
+    origin["kind"] == "tool" && !source.contains_key("artifact") && single_root(source).is_ok()
+}
+
+pub(super) async fn read_conversation(
+    routes: &NativeRoutes,
+    owner: i64,
+    origin: &Value,
+    source: &Map<String, Value>,
+    record: &Map<String, Value>,
+) -> Result<(Vec<u8>, String), &'static str> {
+    let origin_id = |key: &str| {
+        origin[key]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(UNAVAILABLE)
+    };
+    let conversation = origin_id("conversationId")?;
+    let turn = origin_id("turnId")?;
+    let project = single_root(source)?;
+    authorize_conversation_project(routes, owner, conversation, turn, project).await?;
+    let image = read_registered(routes, owner, project, source, record).await?;
+    authorize_conversation_project(routes, owner, conversation, turn, project).await?;
+    Ok(image)
+}
+
+async fn authorize_conversation_project(
+    routes: &NativeRoutes,
+    owner: i64,
+    conversation: &str,
+    turn: &str,
+    project: &str,
+) -> Result<(), &'static str> {
+    let (metadata, source_turn) = tokio::try_join!(
+        routes.query("conversation.get", payload(json!({
+            "user_id":owner,"conv_id":conversation,"derive_messages":false,
+        }))),
+        routes.query("turn.get", payload(json!({
+            "user_id":owner,"conversation_id":conversation,"turn_id":turn,"include_projection":false,
+        }))),
+    ).map_err(|_| UNAVAILABLE)?;
+    if source_turn["turnId"] != turn || source_turn["conversationId"] != conversation {
+        return Err(UNAVAILABLE);
+    }
+    if metadata["metadata"]["settings"]["projectPath"] != project {
+        return Err(UNKNOWN_PROJECT);
+    }
+    Ok(())
+}
+
+async fn read_registered(
+    routes: &NativeRoutes,
+    owner: i64,
+    project: &str,
+    source: &Map<String, Value>,
+    record: &Map<String, Value>,
+) -> Result<(Vec<u8>, String), &'static str> {
     let root = Path::new(project);
     if !root.is_absolute()
         || root == Path::new("/")
@@ -81,6 +141,13 @@ pub(super) async fn read(
         return Err(UNKNOWN_PROJECT);
     }
     image.verify(record)
+}
+
+fn payload(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(payload) => payload,
+        _ => unreachable!("query payload is an object"),
+    }
 }
 
 fn single_root(source: &Map<String, Value>) -> Result<&str, &'static str> {

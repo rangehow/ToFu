@@ -78682,6 +78682,130 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
         handler: handle
+  /api/v4/trading/replays/{run_id}/performance:
+    get:
+      operationId: getTradingReplayPerformance
+      tags: [trading]
+      summary: Read terminal historical replay performance
+      description: Read the accepted, date-ordered equity curve and cumulative settlement totals after the owned replay completes or is cancelled.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Terminal replay performance.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [run_id, status, first_equity, final_equity, total_return_pct, drawdown, total_fees, closed_trades, winning_trades, equity_curve]
+                    properties:
+                      run_id: { type: string, format: uuid }
+                      status: { type: string, enum: [complete, cancelled] }
+                      first_equity: { type: [number, 'null'] }
+                      final_equity: { type: [number, 'null'] }
+                      total_return_pct: { type: [number, 'null'] }
+                      drawdown:
+                        type: [object, 'null']
+                        additionalProperties: false
+                        required: [percent, peak_date, trough_date, periods_to_trough]
+                        properties:
+                          percent: { type: number }
+                          peak_date: { type: string, format: date }
+                          trough_date: { type: string, format: date }
+                          periods_to_trough: { type: integer, minimum: 0 }
+                      total_fees: { type: number }
+                      closed_trades: { type: integer, minimum: 0 }
+                      winning_trades: { type: integer, minimum: 0 }
+                      equity_curve:
+                        type: array
+                        items:
+                          type: object
+                          additionalProperties: false
+                          required: [date, equity, cash]
+                          properties:
+                            date: { type: string, format: date }
+                            equity: { type: number }
+                            cash: { type: number }
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Replay is still running.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays/<run_id>/performance
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read terminal historical replay performance
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replays.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}/days/{date}:
     get:
       operationId: getTradingReplayDay

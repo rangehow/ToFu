@@ -78,6 +78,8 @@ pub mod myday;
 pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
+mod oauth_codex_store;
+mod oauth_device;
 pub mod oauth_ext;
 pub mod optimizer;
 pub mod orchestrations;
@@ -335,6 +337,7 @@ pub struct NativeRoutes {
     trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
+    oauth_device: oauth_device::Flights,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
     resource_oci_runtime: Option<Arc<dyn resource_oci_runtime::OciRuntime>>,
     last_mcp_activity_ms: AtomicU64,
@@ -465,6 +468,7 @@ impl NativeRoutes {
             trading_provider_history: None,
             colab_transport: None,
             resource_endpoint_probe: None,
+            oauth_device: oauth_device::Flights::default(),
             antigravity_installer: None,
             resource_oci_runtime: None,
             last_mcp_activity_ms: AtomicU64::new(0),

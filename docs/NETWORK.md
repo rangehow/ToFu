@@ -123,7 +123,10 @@ A reviewed `tofu://service/<id>` address selects an exact HTTP endpoint on a
 paired provider, including private addresses declared locally on that node.
 Named reads use the same paired transfer and pre-response connection
 failover, restrict the request to GET without caller credentials, and leave
-redirects unfollowed. For public and named reads, Home also selects another
+redirects unfollowed. Before streaming a new named HTTP service, Home can
+offer an endpoint-pinned review for the requested logical address. Named HTTP
+reads check the current grant without using public archive recovery.
+For public and named reads, Home also selects another
 currently authorized provider after withdrawing a command that no node
 claimed. The desktop queue uses the existing node liveness and command
 deadlines to verify the withdrawal. No extra probe or durable state is

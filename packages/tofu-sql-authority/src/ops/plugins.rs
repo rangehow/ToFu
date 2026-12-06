@@ -446,7 +446,7 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
     let action = python_str(&spec["action"]);
     let coverage = tofu_contracts::trading_market_coverage::Dataset::requested(&namespace, &action, payload)
         .map_err(StorageError::protocol)?;
-    let status_only = tofu_contracts::trading_replay_read::requested(&namespace, &action, payload)
+    let replay = tofu_contracts::trading_replay_read::Projection::requested(&namespace, &action, payload)
         .map_err(|message| crate::error::StorageError::protocol(message))?;
     let table_name = python_str(&table["name"]);
     let primary_key = python_str(&table["primary_key"][0]);
@@ -464,10 +464,10 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
             match row {
                 Some(row) => {
                     let mut receipt = row_document(&row)?;
-                    if status_only {
+                    if let Some(replay) = replay {
                         let document = receipt["document"].as_object_mut()
                             .ok_or_else(|| crate::error::StorageError::protocol("Invalid retained trading replay document"))?;
-                        tofu_contracts::trading_replay_read::project(document)
+                        replay.project(document)
                             .map_err(|message| crate::error::StorageError::protocol(message))?;
                     }
                     Ok(receipt)
@@ -531,6 +531,9 @@ fn plugin_dynamic(session: &Session<'_>, operation: &str, kind: &str, payload: &
                     }
                     if let Some(coverage) = coverage {
                         coverage.project(document_map).map_err(StorageError::protocol)?;
+                    }
+                    if let Some(replay) = replay {
+                        replay.project(document_map).map_err(StorageError::protocol)?;
                     }
                     result.push(json!({
                         "document": document,

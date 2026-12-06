@@ -1,7 +1,10 @@
-//! Owner-scoped HTTP reads of completed trading replay receipts.
+//! Owner-scoped HTTP reads of historical replay receipts.
+
+mod performance;
 
 use super::trading::{
-    manifest_is_missing, require_trading_owner, retained_row, PLUGIN_INCOMPATIBLE,
+    manifest_is_missing, require_trading_owner, retained_row, visit_replay_steps, ReadError,
+    PLUGIN_INCOMPATIBLE,
 };
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -11,6 +14,7 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use tofu_contracts::trading_replay_read::{PERFORMANCE_HEADER, RUN_TABLE, STATUS_ONLY, STEP_TABLE};
 use tofu_storage_client::contract::{canonical_trading_run_id, trading_row_key, TRADING_GET};
 
 use tofu_storage_client::trading_archive::valid_trading_date;
@@ -29,9 +33,10 @@ pub(crate) async fn handle(
     }
     let mut segments = path.strip_prefix(PREFIX)?.split('/');
     let run = segments.next().filter(|run| !run.is_empty())?;
-    let day = match (segments.next(), segments.next(), segments.next()) {
-        (None, None, None) => None,
-        (Some("days"), Some(date), None) if !date.is_empty() => Some(date),
+    let (day, performance) = match (segments.next(), segments.next(), segments.next()) {
+        (None, None, None) => (None, false),
+        (Some("performance"), None, None) => (None, true),
+        (Some("days"), Some(date), None) if !date.is_empty() => (Some(date), false),
         _ => return None,
     };
     let owner = match require_trading_owner(routes, principal, method, path, request_id) {
@@ -62,8 +67,8 @@ pub(crate) async fn handle(
         None => None,
     };
     let (table, primary) = match &day {
-        Some(day) => ("trading_replay_steps", vec![json!(run_id), json!(day)]),
-        None => ("trading_replay_runs", vec![json!(run_id)]),
+        Some(day) => (STEP_TABLE, vec![json!(run_id), json!(day)]),
+        None => (RUN_TABLE, vec![json!(run_id)]),
     };
     let integrity = || {
         v4_problem_with_code(
@@ -80,10 +85,12 @@ pub(crate) async fn handle(
     };
     let mut query = Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]);
     if day.is_none() {
-        query.insert(
-            tofu_contracts::trading_replay_read::STATUS_ONLY.into(),
-            json!(true),
-        );
+        let projection = if performance {
+            PERFORMANCE_HEADER
+        } else {
+            STATUS_ONLY
+        };
+        query.insert(projection.into(), json!(true));
     }
     let receipt = match routes.query(TRADING_GET, query).await {
         Ok(value) => value,
@@ -117,6 +124,30 @@ pub(crate) async fn handle(
     };
     if row["run_id"] != run_id {
         return Some(integrity());
+    }
+    if performance {
+        if row["state"]["status"] == "running" {
+            return Some(v4_problem_with_code(
+                method,
+                StatusCode::CONFLICT,
+                "trading_replay_report_pending",
+                "Replay performance is available after completion or cancellation",
+                path,
+                request_id,
+            ));
+        }
+        let Some(version) = receipt["version"].as_u64() else {
+            return Some(integrity());
+        };
+        return Some(
+            match performance::read(routes, owner, &run_id, row, version).await {
+                Ok(report) => v4_json_response(method, StatusCode::OK, &report, request_id),
+                Err(ReadError::InvalidReceipt) => integrity(),
+                Err(ReadError::Storage(error)) => {
+                    v4_storage_problem(method, &error, path, request_id, true)
+                }
+            },
+        );
     }
     let response = match day.as_deref() {
         Some(day) if row["date"] == day => project_day(&run_id, day, row),

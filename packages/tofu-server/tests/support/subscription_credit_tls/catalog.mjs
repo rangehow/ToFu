@@ -33,8 +33,8 @@ const catalog = serveHttps({key: readFileSync(path('tls-key.pem')), cert: readFi
       return;
     }
     const k = req.headers.authorization;
-    if (k === 'Bearer kimi-plan-first-synthetic-only') {
-      appendFileSync(path('calls'), 'kimi-first\n');
+    if (['Bearer kimi-plan-first-synthetic-only', 'Bearer kimi-plan-followup-synthetic-only'].includes(k)) {
+      appendFileSync(path('calls'), k === 'Bearer kimi-plan-first-synthetic-only' ? 'kimi-first\n' : 'kimi-followup\n');
       res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [
         {id: 'k3.1-pro'}, {id: 'unregistered-kimi-plan-model'}
       ]}));

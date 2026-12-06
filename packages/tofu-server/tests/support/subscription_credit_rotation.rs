@@ -641,6 +641,22 @@ fn verify_first_link(
 #[test]
 #[ignore = "requires Node, OpenSSL, and rustc for offline Kimi Code catalog"]
 fn sqlite_kimi_code_key_enrollment() {
+    sqlite_kimi_code_key_case(None);
+}
+
+#[test]
+#[ignore = "requires Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn sqlite_kimi_code_key_add_second() {
+    sqlite_kimi_code_key_case(Some(KimiFollowup::AddSecond));
+}
+
+#[test]
+#[ignore = "requires Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn sqlite_kimi_code_key_reauth() {
+    sqlite_kimi_code_key_case(Some(KimiFollowup::Reauth));
+}
+
+fn sqlite_kimi_code_key_case(followup: Option<KimiFollowup>) {
     let root = scratch("sqlite-kimi-code-key-enrollment");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     verify_kimi_code_key(
@@ -648,6 +664,7 @@ fn sqlite_kimi_code_key_enrollment() {
         json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
         "",
+        followup,
         |op, payload, id| sidecar.seed(op, payload, id),
         |op, payload| sidecar.query_fixture(op, payload),
     );
@@ -656,6 +673,22 @@ fn sqlite_kimi_code_key_enrollment() {
 #[test]
 #[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for offline Kimi Code catalog"]
 fn tofudb_kimi_code_key_enrollment() {
+    tofudb_kimi_code_key_case(None);
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn tofudb_kimi_code_key_add_second() {
+    tofudb_kimi_code_key_case(Some(KimiFollowup::AddSecond));
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for offline Kimi Code catalog"]
+fn tofudb_kimi_code_key_reauth() {
+    tofudb_kimi_code_key_case(Some(KimiFollowup::Reauth));
+}
+
+fn tofudb_kimi_code_key_case(followup: Option<KimiFollowup>) {
     let root = scratch("tofudb-kimi-code-key-enrollment");
     let authority = start_native_authority(&root, false);
     let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
@@ -665,6 +698,7 @@ fn tofudb_kimi_code_key_enrollment() {
         root,
         connection,
         "1",
+        followup,
         |op, payload, id| {
             client
                 .command(op, payload.as_object(), Some(id), None)
@@ -674,10 +708,16 @@ fn tofudb_kimi_code_key_enrollment() {
     );
 }
 
+enum KimiFollowup {
+    AddSecond,
+    Reauth,
+}
+
 fn verify_kimi_code_key(
     root: PathBuf,
     connection: Value,
     tenant: &str,
+    followup: Option<KimiFollowup>,
     commit: impl Fn(&str, Value, &str) -> Value,
     query: impl Fn(&str, Value) -> Value,
 ) {
@@ -804,5 +844,88 @@ fn verify_kimi_code_key(
         catalog.calls(),
         "kimi-rejected\nkimi-wrong-wire\nkimi-first\n"
     );
-    assert_eq!(query("model_routing.get", scope), snapshot);
+    assert_eq!(query("model_routing.get", scope.clone()), snapshot);
+
+    let Some(followup) = followup else {
+        return;
+    };
+    let mut reference = scope.clone();
+    reference["secret_reference"] = document["credentials"][0]["secret_reference"].clone();
+    let call = |payload: &Value| {
+        request_with_body(
+            restarted.address,
+            "POST",
+            ACTIONS,
+            Some(ADMIN),
+            &payload.to_string(),
+        )
+    };
+    let mut next = duplicate.clone();
+    next["api_key"] = json!("kimi-plan-followup-synthetic-only");
+    next["alias"] = json!("Follow-up key");
+    if matches!(followup, KimiFollowup::Reauth) {
+        next["action"] = json!("reauth");
+        next["account_id"] = added["account_id"].clone();
+    }
+    let new = json_response(&call(&next), 200)["data"].clone();
+    assert_eq!(new["revision"], 2);
+    assert_eq!(
+        catalog.calls(),
+        "kimi-rejected\nkimi-wrong-wire\nkimi-first\nkimi-followup\n"
+    );
+    let updated = query("model_routing.get", scope.clone())["document"].clone();
+    for key in [
+        "creators",
+        "models",
+        "providers",
+        "provider_accesses",
+        "connections",
+        "offerings",
+        "deployments",
+    ] {
+        assert_eq!(updated[key], document[key], "preserved {key}");
+    }
+    match followup {
+        KimiFollowup::AddSecond => {
+            assert_eq!(updated["credentials"][0], document["credentials"][0]);
+            assert_eq!(updated["credentials"].as_array().unwrap().len(), 2);
+            assert_eq!(
+                updated["subscription_accounts"][0],
+                document["subscription_accounts"][0]
+            );
+            assert_eq!(updated["subscription_accounts"][1]["is_default"], false);
+            assert_ne!(new["account_id"], added["account_id"]);
+            assert!(query("model_routing.secret.get", reference)["ciphertext"].is_string());
+        }
+        KimiFollowup::Reauth => {
+            assert_eq!(updated["credentials"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                updated["credentials"][0]["credential_id"],
+                document["credentials"][0]["credential_id"]
+            );
+            assert_ne!(
+                updated["credentials"][0]["secret_reference"],
+                document["credentials"][0]["secret_reference"]
+            );
+            assert_eq!(
+                updated["subscription_accounts"][0]["account_id"],
+                added["account_id"]
+            );
+            assert_eq!(updated["subscription_accounts"][0]["is_default"], true);
+            assert_eq!(
+                updated["subscription_accounts"][0]["alias"],
+                "Follow-up key"
+            );
+            assert_eq!(query("model_routing.secret.get", reference), Value::Null);
+        }
+    }
+    let last = updated["credentials"].as_array().unwrap().last().unwrap();
+    assert_eq!(
+        last["authorization"],
+        document["credentials"][0]["authorization"]
+    );
+    drop(restarted);
+    let reloaded = inventory(&start());
+    assert_eq!(reloaded["revision"], 2);
+    assert_eq!(reloaded["default_account_id"], added["account_id"]);
 }

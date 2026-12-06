@@ -6,6 +6,7 @@ use super::{knowledge_batch_upload::json_response, *};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
+use tofu_storage_client::{ModelRoutingKnownSecrets, OwnerCredentialSource};
 
 const ACTIONS: &str = "/api/v4/oauth/accounts/commands";
 const INVENTORY: &str = "/api/v4/oauth/accounts?provider=codex";
@@ -24,13 +25,60 @@ fn sqlite_subscription_credit_rotation() {
     let root = scratch("sqlite-subscription-credit-rotation");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     verify(
-        root,
+        root.clone(),
         json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
         "",
         |operation, payload, id| sidecar.seed(operation, payload, id),
         |operation, payload| sidecar.query_fixture(operation, payload),
     );
+    let storage = tofu_front_host::storage_auth::open_storage_client(
+        &root.join("storage-connection.json"),
+        1,
+    )
+    .unwrap();
+    let opened = ModelRoutingKnownSecrets::new(&storage, &root.join("data/config"))
+        .owner_credential_keys(1)
+        .unwrap();
+    assert!(opened
+        .iter()
+        .any(|(id, key)| id == "credit-credential" && key == NEW_KEY));
+    let nonce = "a".repeat(32);
+    let reference = format!("mrs_{nonce}");
+    let rotation = format!(
+        "{}{nonce}",
+        tofu_storage_client::CREDIT_ROTATION_STAGE_PREFIX
+    );
+    for (owner, tenant, id, generation) in [
+        (1, "", "generic-stage", reference.as_str()),
+        (
+            1,
+            "",
+            rotation.as_str(),
+            "mrs_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        ),
+        (2, "", rotation.as_str(), reference.as_str()),
+        (1, "foreign-tenant", rotation.as_str(), reference.as_str()),
+    ] {
+        let payload = json!({"owner_user_id":owner,"tenant_id":tenant,"secret_reference":generation,
+            "ciphertext":"synthetic-wrong-scope","updated_at":1.0});
+        let error = storage
+            .command(
+                "model_routing.secret.put",
+                payload.as_object(),
+                Some(id),
+                None,
+            )
+            .unwrap_err();
+        assert_eq!(error.code, "database_forbidden");
+    }
+    assert!(sidecar
+        .query_fixture(
+            "model_routing.secret.get",
+            json!({"owner_user_id":1,"tenant_id":"",
+        "secret_reference":reference})
+        )
+        .is_null());
 }
 
 #[test]

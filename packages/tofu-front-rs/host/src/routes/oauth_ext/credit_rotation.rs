@@ -19,6 +19,7 @@ use tofu_oauth::accounts::{
     accounts_apply_plan_rekey, accounts_check_duplicate_subject, credential_for_account,
     credit_subject_fingerprint, plan_access, secret_payload, validate_alias, ACCOUNT_FIELD,
 };
+use tofu_storage_client::CREDIT_ROTATION_STAGE_PREFIX;
 
 const COMPANION: &str = "sub_credit_codex";
 const BASE: &str = "https://api.openai.com/v1";
@@ -306,7 +307,7 @@ pub(super) async fn handle(
         .command(
             "model_routing.secret.put",
             stage,
-            Some(format!("oauth.credit.stage:{nonce}")),
+            Some(format!("{CREDIT_ROTATION_STAGE_PREFIX}{nonce}")),
         )
         .await
     {

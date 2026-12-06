@@ -2354,16 +2354,19 @@ impl SessionTransport for SqlSession {
                 },
             ));
         }
-        if operation == "model_routing.secret.put"
-            && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
+        if operation == "model_routing.secret.put" {
+            // Match the rotation receipt to this generation after checking the
+            // session's owner and tenant. Other producers keep their existing gate.
+            let receipt_nonce = command_id.and_then(|id| id.strip_prefix(crate::CREDIT_ROTATION_STAGE_PREFIX));
+            let nonce = payload.get("secret_reference").and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("mrs_"));
+            if payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
                 || payload.get("tenant_id").and_then(Value::as_str) != Some("")
-                || !exact_lower_hex(payload.get("secret_reference").and_then(Value::as_str)
-                    .and_then(|reference| reference.strip_prefix("mrs_")), 32))
-        {
-            return Ok(refusal(
-                "database_forbidden",
-                "SQL Sidecar secret stage escaped the configured model-routing owner",
-            ));
+                || !exact_lower_hex(nonce, 32)
+                || receipt_nonce != nonce
+            {
+                return Ok(refusal("database_forbidden", "SQL Sidecar credit rotation stage escaped the configured scope"));
+            }
         }
         let mut body = payload.clone();
         if let Some(scope) = live_guidance {

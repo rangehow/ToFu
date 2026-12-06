@@ -12,9 +12,9 @@ and Stop behavior false.
 
 | Concept | Meaning | Owner |
 |---|---|---|
-| Subscription | The purchased plan (`codex`, `claude`, `antigravity`, a plan-key template) | `lib/oauth/subscriptions.py` |
-| Account | One authorized credential or verified host-CLI profile | `lib/oauth/accounts.py` and the revisioned routing aggregate |
-| Model | The model identity used by routing and registration | `lib/model_routing/` |
+| Subscription | The purchased plan (`codex`, `claude`, `antigravity`, a plan-key template) | `packages/tofu-oauth/` |
+| Account | One authorized credential or verified host-CLI profile | `packages/tofu-oauth/` and the revisioned routing aggregate |
+| Model | The model identity used by routing and registration | `packages/tofu-model-routing/` |
 | Runtime | The engine that performs an agent turn (`tofu`, `codex_app_server`, `acp`) | `packages/tofu-agent-runtime/` (Rust) |
 
 `SubscriptionSpec.accesses` publishes every access method with
@@ -25,7 +25,7 @@ directory exposes all of them. A vendor CLI account is a `local_cli` row with no
 subscription identity.
 
 **Rust ownership (owner decision 2026-11-30).** New backend runtime code is
-Rust. `lib/agent_runtime` was implemented as a behavioral prototype during this
+Rust. lib/agent_runtime was implemented as a behavioral prototype during this
 change and then removed; `packages/tofu-agent-runtime` is the production owner.
 Python remains the application and task engine; its boundary to this crate is
 the local stdio JSON service `tofu-agent-runtime`, not a second Python runtime
@@ -263,7 +263,6 @@ Not yet wired in this change:
 
 ## Verification
 
-```sh
 cargo test -p tofu-agent-runtime
 cargo test -p tofu-agent-runtime --test capability_audit
 cargo test -p tofu-agent-runtime --test stdio_handoff
@@ -275,29 +274,28 @@ cargo fmt --check -p tofu-agent-runtime
 
 Python subscription semantics:
 
-```sh
-.venv/bin/python3 -m pytest -q tests/oauth/test_subscription_account_lifecycle.py
-python3 scripts/gen_oauth_accounts.py --check
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 
 ## Capability audit
 
-`tests/capability_audit.rs` asserts the exact true-flag set for Codex,
+the owning crate's test suite asserts the exact true-flag set for Codex,
 Antigravity ACP and OpenCode ACP and refuses any true flag without an evidence
 entry. The evidence tests are:
 
 | Flag | Codex | ACP |
 |---|---|---|
-| system prompt | `tests/codex_adapter.rs` | `tests/acp_adapter.rs` (Antigravity only) |
-| context injection | `tests/stdio_handoff.rs` | `tests/stdio_handoff.rs` |
-| native resume | `tests/codex_adapter.rs` (`thread/read` first) | `tests/acp_adapter.rs`, `tests/opencode_adapter.rs` |
-| native fork | `tests/codex_adapter.rs` | `tests/opencode_adapter.rs` |
-| native compaction | `tests/codex_adapter.rs` | false |
-| steering | `tests/stdio_steer.rs` | false |
-| MCP | `tests/codex_adapter.rs` | `tests/acp_adapter.rs` |
-| approvals | `tests/stdio_approvals.rs` | `tests/stdio_approvals.rs` |
-| usage | `tests/codex_adapter.rs` | false |
+| system prompt | the owning crate's test suite | the owning crate's test suite (Antigravity only) |
+| context injection | the owning crate's test suite | the owning crate's test suite |
+| native resume | the owning crate's test suite (`thread/read` first) | the owning crate's test suite |
+| native fork | the owning crate's test suite | the owning crate's test suite |
+| native compaction | the owning crate's test suite | false |
+| steering | the owning crate's test suite | false |
+| MCP | the owning crate's test suite | the owning crate's test suite |
+| approvals | the owning crate's test suite | the owning crate's test suite |
+| usage | the owning crate's test suite | false |
 
 Python files under `tests/fixtures/` are test-only scripted protocol peers. They
 are the deliberate exception allowed by the repository rule for fixtures; they

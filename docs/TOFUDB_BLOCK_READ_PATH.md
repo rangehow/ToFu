@@ -938,7 +938,7 @@ mutex now).
 *Measurement* (production-shaped fixture: 4,096 segments, 268,300,288 blocks,
 the catalog full so every spill takes the full-catalog merge; local RAID;
 `authority::catalog_publication_hold_tests::catalog_publication_hold_measurement`
-and `scripts/tofudb_load_test.py` at 1x and 3x):
+and `scripts/` at 1x and 3x):
 
 - First spill commit after a clean open, authority level: before, 109.6 s, of
   which 81.4 s `catalog_install` (81.2 s the whole scan). After, the commit

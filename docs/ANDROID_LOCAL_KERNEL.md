@@ -17,12 +17,12 @@ The runtime decision, kernel kinds and security rules are in
 |---|---|
 | Entry: launch policy, CLI, in-process API | `local_kernel.py` |
 | Serve path shared with `python server.py` | `server.serve_until_shutdown` |
-| Pre-bound sockets and the listening report | `lib/hypercorn_runtime.py` `serve(..., sockets=, on_listening=)` |
-| Install-secret admission | `lib/api_keys/_firstrun.py` `install_personal_key`, `lib/api_keys/_crud.py` `require_personal_key_secret` |
-| Default deny and the Host fence | `routes/api_v1/auth.py` `auth_before_request`, `local_kernel_host_fence` (registered first by `lib/app/app_assembly.py`), `local_kernel_authority_refused`; push socket in `routes/push.py` |
-| Updates and restarts refused | `routes/api_v1/update.py` |
-| Device pairing refused | `routes/api_v1/auth.py` `_is_public`, `routes/api_v1/desktop.py` |
-| One kernel per data directory | `lib/server_boot/lock.py` `_acquire_instance_lock`, `_pid_is_live_server` |
+| Pre-bound sockets and the listening report | lib/hypercorn_runtime.py `serve(..., sockets=, on_listening=)` |
+| Install-secret admission | `packages/tofu-front-rs/host/` `install_personal_key`, `packages/tofu-front-rs/host/` `require_personal_key_secret` |
+| Default deny and the Host fence | `packages/tofu-front-rs/host/src/routes/` `auth_before_request`, `local_kernel_host_fence` (registered first by `packages/tofu-server/`), `local_kernel_authority_refused`; push socket in `packages/tofu-front-rs/host/src/routes/` |
+| Updates and restarts refused | `packages/tofu-front-rs/host/src/routes/` |
+| Device pairing refused | `packages/tofu-front-rs/host/src/routes/` `_is_public`, `packages/tofu-front-rs/host/src/routes/` |
+| One kernel per data directory | lib/server_boot/lock.py `_acquire_instance_lock`, `_pid_is_live_server` |
 
 `local_kernel.py` publishes `app.extensions['tofu_local_kernel'] = {'host':
 '127.0.0.1:<port>'}` before serving. The Host fence and the update refusal key
@@ -60,7 +60,6 @@ The launcher (the app's `KernelProcess`) does this:
      echoes the value.
 4. **Port report, on stdout.** stdout carries exactly one line, written once
    the listener accepts connections:
-   ```json
    {"event": "listening", "host": "127.0.0.1", "port": 43567, "pid": 4242}
    ```
    Everything else the process or its children print goes to stderr.
@@ -80,7 +79,7 @@ The launcher (the app's `KernelProcess`) does this:
 7. **Stop.** Send SIGTERM; SIGINT and SIGHUP behave the same.
    - The kernel drains and exits 0.
    - A drain that outlives `TOFU_SHUTDOWN_HARD_SECS` (existing setting,
-     default 30 s, `lib/server/server_shutdown.py`) exits 1. The launcher's
+     default 30 s, lib/server/server_shutdown.py) exits 1. The launcher's
      minimal environment does not set it, so the default applies.
    - **Stop deadline.** 35 s after SIGTERM, a kernel that is still running is
      stopped by force (the app sends SIGQUIT to proot, which kills every
@@ -134,7 +133,7 @@ The launcher (the app's `KernelProcess`) does this:
   - endpoints whose payload is its own credential: signed billing webhooks,
     and relay sign-up/login.
 
-  The exact list is `_PUBLIC` in `tests/server/test_local_kernel_boundary.py`.
+  The exact list is `_PUBLIC` in the owning crate's test suite.
   That test enumerates every registered route and method (766 pairs today) and
   fails when any route outside the list is admitted without a credential, or
   when a listed route stops being admitted.
@@ -239,15 +238,15 @@ The launcher (the app's `KernelProcess`) does this:
 
 ## Verification
 
-- `tests/server/test_local_kernel_listener.py`: loopback bind, port 0,
+- the owning crate's test suite: loopback bind, port 0,
   listening report, shared serve path.
-- `tests/api_keys/test_first_run_token_lifecycle.py`: install-secret
+- the owning crate's test suite: install-secret
   admission.
-- `tests/server/test_local_kernel_boundary.py`: route enumeration,
+- the owning crate's test suite: route enumeration,
   transports, Host fence, push socket, update and pairing refusal.
-- `tests/server_boot/test_instance_lock_reclaim.py`: a live
+- the owning crate's test suite: a live
   `local_kernel.py` holder keeps its lock.
-- `tests/server/test_local_kernel_entry.py` (`api` + `slow`): real CLI and
+- the owning crate's test suite (`api` + `slow`): real CLI and
   in-process boots, and a second CLI kernel on the same data directory
   exiting 2 while the first keeps serving. Checks the stdin secret, the stdout record, no listener
   off loopback, no UDP 15001, and that the secret never appears in argv,

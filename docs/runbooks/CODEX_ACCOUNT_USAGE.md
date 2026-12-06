@@ -11,7 +11,7 @@ last-used time only when the record carries one. These figures are **Tofu's
 local record of the requests it dispatched**, never provider billing and never
 a reconciliation of upstream usage.
 
-`lib/oauth/account_usage.py` owns the projection. It reads the persisted
+`packages/tofu-oauth/` owns the projection. It reads the persisted
 per-request `apiRounds` ledger through `conversation.turn_usage`; a round is in
 scope only when its stored `subscriptionProvider` marker names the provider.
 The marker and `accountId` are stamped at dispatch from the slot's issued
@@ -39,7 +39,7 @@ requests/tokens/cost/priced-requests/first-last-used fields plus a UTC `days`
 breakdown. The dollar figure is the public-price equivalent the cost engine
 stamped on the round (`lib.cost.compute_cost`), never provider billing; an
 unpriced round contributes tokens and requests but no cost. The contract is
-`contracts/oauth_usage_v1.schema.json`; `scripts/gen_oauth_usage.py` derives
+`contracts/oauth_usage_v1.schema.json`; `scripts/` derives
 the browser client. Storage or routing-authority failure degrades to
 `status: unavailable`, never a failed page.
 
@@ -53,7 +53,7 @@ successful reading while it refreshes, and exposes a retry on failure.
 Both local-record endpoints share one scan. A scan lists conversation metadata once and
 hydrates only conversations whose `(rev, msg_count, updated_at)` witness
 changed since the previous scan for the same owner and storage client — the
-exact-invalidation pattern of `lib/conversations/usage_snapshot.py`. Retained
+exact-invalidation pattern of `packages/tofu-turn-lifecycle/`. Retained
 rows are compacted to the fields the summaries read; the cache is one
 reconstructible slot, replaced wholesale per scan, and an injected repository
 is its own cache identity. Receipt deduplication stays global across the scan,
@@ -73,10 +73,10 @@ Codex exposes two different reset concepts and they must never be conflated:
   account-usage response means the account owns an earned, manually redeemable
   reset credit.
 
-`lib/subscription_quota.py` projects coarse primary/secondary windows from model
+lib/subscription_quota.py projects coarse primary/secondary windows from model
 responses AND from the WHAM `/usage` rate-limit body (recorded via
 `record_codex_usage_snapshot`), so the settings card can show usage before any
-model conversation. `lib/oauth/codex_usage.py` separately reads structured
+model conversation. `packages/tofu-oauth/` separately reads structured
 entitlement from `GET /backend-api/wham/usage`, optionally enriched by bounded
 details.
 Private `/wham/*` paths and parsing stay in that module with pinned fixtures;
@@ -109,7 +109,7 @@ demand without a process count quota; repeated requests for one identity reuse
 its live claim through completion publication. Failed/partial startup releases
 the claim without querying or publishing before activation succeeds. Refresh
 and redemption share the exact opaque owner/account lock in
-`lib/oauth/identity_flight.py`. Network work holds its active file; one persistent
+`packages/tofu-oauth/`. Network work holds its active file; one persistent
 registry guard covers only inode creation/reclamation. Waiters release failed
 nonblocking probes, so completed files can be unlinked without splitting a lock
 between old/new inodes. Crash-orphan active files are reaped by a fresh kernel
@@ -118,7 +118,7 @@ and reset thread-lock pools. POSIX locking failures fail closed; platforms with
 no fcntl retain the existing process-local behavior. All cooperating processes
 must use this lock protocol; legacy stripe files are not unlinked by it.
 Logout remains independent of upstream network waits.
-Logout in `lib/oauth/manager/_exchange.py` clears passive quota and the known
+Logout in `packages/tofu-oauth/` clears passive quota and the known
 account projection only after credential deletion; absent identity never
 broad-clears the cache.
 

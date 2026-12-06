@@ -117,7 +117,7 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
 
     if errors.is_empty() {
         println!(
-            "docs paths fresh: {} tracked Markdown files, {} legacy documents in baseline",
+            "docs paths fresh: {} working-tree Markdown files, {} legacy documents in baseline",
             tracked.iter().filter(|path| path.ends_with(".md")).count(),
             baseline.len()
         );
@@ -133,11 +133,20 @@ pub fn run(root: &Path, check: bool, write_baseline: bool) -> Result<ExitCode, S
     Ok(ExitCode::FAILURE)
 }
 
+// Tracked plus non-ignored untracked files. Ignored Python-era residue under
+// `lib/` must not make a retired path look current, while a new Rust source file
+// referenced by a doc before its first commit is a real working path.
 fn tracked_files(root: &Path) -> Result<BTreeSet<String>, String> {
     let output = Command::new("git")
         .arg("-C")
         .arg(root)
-        .args(["ls-files", "-z"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .output()
         .map_err(|error| format!("git ls-files: {error}"))?;
     if !output.status.success() {
@@ -180,9 +189,13 @@ fn extract_paths(text: &str) -> BTreeSet<String> {
     let mut rest = text;
     while let Some(start) = rest.find('`') {
         let after = &rest[start + 1..];
-        let Some(end) = after.find('`') else {
+        let Some(end) = after.find(|ch| ch == '`' || ch == '\n') else {
             break;
         };
+        if after.as_bytes()[end] == b'\n' {
+            rest = &after[end + 1..];
+            continue;
+        }
         let token = &after[..end];
         for part in token.split(|ch: char| ch.is_whitespace() || ch == ',') {
             if let Some(path) = clean_path(part) {
@@ -376,6 +389,14 @@ mod tests {
         assert!(exists(&tracked, "packages/a/src"));
         assert!(exists(&tracked, "docs/"));
         assert!(!exists(&tracked, "lib/old.py"));
+    }
+
+    #[test]
+    fn fenced_code_blocks_are_not_scanned() {
+        let text = "```bash\npytest -q tests/old.py\n```\n`tests/current`";
+        let paths = extract_paths(text);
+        assert!(!paths.contains("tests/old.py"));
+        assert!(paths.contains("tests/current"));
     }
 
     #[test]

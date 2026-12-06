@@ -1,8 +1,8 @@
 # Research quality and delivery measurement
 
 This is the operational interpretation of the offline comparison owned by
-[`lib/research/quality_comparison.py`](../lib/research/quality_comparison.py)
-and [`benchmarks/research_quality_compare.py`](../benchmarks/research_quality_compare.py).
+`packages/tofu-research/`
+and `benchmarks/`.
 Scientific evidence, execution authority and recovery remain in
 [Research cycle](RESEARCH_CYCLE.md).
 
@@ -96,7 +96,6 @@ Each arm can additionally declare `efficiency` with the format below. The
 admission vocabulary lives in `quality_comparison.py` (`EFFICIENCY_FORMAT`,
 `EFFICIENCY_METRICS` and the shared comparison), not a second statistics engine.
 
-```json
 {
   "format": "tofu.research-efficiency/v1",
   "measurement_protocol_digest": "<64 lowercase SHA-256 characters>",
@@ -145,7 +144,6 @@ so an automated throughput evaluation cannot silently accept legacy quality-only
 inputs. The report records that requirement; ordinary legacy comparisons remain
 available without it.
 
-```sh
 python3 benchmarks/research_quality_compare.py pairs.json \
   --manifest manifest.json --require-efficiency --output report.json
 ```
@@ -202,7 +200,7 @@ must remain visible separately from successful indexed reads.
 
 ## Verification
 
-`tests/research/test_research_efficiency_comparison.py` covers paired units,
+the owning crate's test suite covers paired units,
 explicit zero/missing effort, malformed measurements, cohort separation,
 quality regressions, finite statistics and CLI incomplete-coverage behavior.
 Neighbors are `test_research_quality_comparison.py` and

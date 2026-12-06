@@ -20,7 +20,7 @@ so it introduces no cross-event cache, retention policy or tuning parameter.
 The executable work guard applies 16 sibling-field operations to a 128-round
 history: array copies fall from 16 to 1. Frozen inputs and payloads verify
 rollback after a later invalid operation and independent edits through aliased
-source arrays. `tests/turn_lifecycle/test_projection_patch_browser_parity.py`
+source arrays. the owning crate's test suite
 also generates patches with the real Python producer and requires the compiled
 browser consumer to equal the Python result without modifying either input.
 
@@ -130,9 +130,9 @@ and restyles the node (2026-10-28 owner report of continuous change in an idle
 conversation). Rejected: skipping the re-patch of an unchanged block, because
 its outline state (process edge, action state) follows its siblings. Specs:
 `composer-send-controls.test.ts`, `turn-projection.test.ts`,
-`tests/agent_core/test_agent_mode_selector.py` and
+the owning crate's test suite and
 `test_unchanged_rerender_rewrites_no_block_attribute` in
-`tests/frontend/test_frontend_conversation_surface_vite.py`.
+the owning crate's test suite.
 
 The browser fixture in `tests/support/turn_pipeline_browser.ts` sends valid wire
 events through the actual sync coordinator, TurnRuntime, scheduled controller,
@@ -145,7 +145,7 @@ Network input alone is synthetic; production owner sources are not rewritten.
 The UI shell's catalog/navigation callbacks, backend, network, startup and
 physical pixels are outside this fixture. DOM timing is not paint timing.
 
-Run `pytest -q tests/visual/test_visual_turn_pipeline_performance.py` with a
+Run `the test suite -q tests/` with a
 working Playwright Chromium. `TOFU_TURN_PIPELINE_OUTPUT=/absolute/directory`
 retains raw timings and bundle/style hashes. For paired runs,
 `TOFU_TURN_PIPELINE_BUNDLE=/absolute/fixture.js` loads a compatible fixture built
@@ -292,9 +292,9 @@ twice and keep it; dropped focus returns, moved focus stays).
 
 Problem: after the frame-coalesced sidebar, Tofu script per streamed event
 still grew with the transcript in the isolated stress
-(`tests/visual/test_browser_crash_repro_stress.py`: 200 sidebar rows, a
+(the owning crate's test suite: 200 sidebar rows, a
 180-Turn by 12-round Coordinator transcript, 100 deltas/s, measured by
-`scripts/browser_crash_repro/soak.py` at 6x CPU throttle). Each event of the
+`scripts/` at 6x CPU throttle). Each event of the
 active conversation ran full-transcript work it could not change:
 `updateSendButton` (a busy scan reflecting over the Turn Proxy, Agent-mode lock
 queries), the review, Paper preview, background-evidence, compaction-archive
@@ -465,7 +465,7 @@ authority, switching and disposal in three themes, two languages and two widths.
 
 ## Sidebar conversation switch
 
-`tests/visual/test_visual_conversation_switch_paint.py` drives the shipped app
+the owning crate's test suite drives the shipped app
 and Chromium against isolated storage. It seeds 2 MB, 0.7 MB and 24-Turn
 synthetic histories, clicks each sidebar row cold, changes another conversation
 and revalidates the catalog (as busy agents, tab return and reconnect do), then
@@ -533,11 +533,11 @@ focus/selection. Work-count regressions bound transcript copying and parsing
 independently of mirrored receipt count, without host-sensitive timing gates.
 Specs: `application/swarm-receipt-pressure.test.ts`, the existing message receipt
 and swarm authority tests, and
-`tests/visual/test_visual_swarm_receipt_responsiveness.py`.
+the owning crate's test suite.
 
 ## Complete application delivery
 
-`tests/visual/test_visual_live_pipeline.py` now drives the shipped application,
+the owning crate's test suite now drives the shipped application,
 selected disposable storage, ordinary root FIFO, production text coalescer and
 v4 SSE. Only provider text is synthetic: 40 paced chunks followed by a 20-chunk
 burst, with zero or 256 stored historical Turns. It verifies exact durable and
@@ -546,7 +546,7 @@ refetch. Passive observers record post-ACK notifications, real SSE frames, DOM
 arrival, input-handler-to-animation-frame intervals and supported long tasks.
 Nine round-trip clock bounds before and after the run qualify clock alignment.
 
-Run `TOFU_LIVE_PIPELINE_OUTPUT=/absolute/directory pytest -q
+Run `TOFU_LIVE_PIPELINE_OUTPUT=/absolute/directory the test suite -q
 tests/visual/test_visual_live_pipeline.py` with a verified engine for the configured
 backend. `python -m benchmarks.live_pipeline receipt.json` recomputes summaries;
 its guard refuses incomplete producer/commit/SSE/DOM evidence or clock drift.
@@ -727,8 +727,8 @@ viewport or change application pagination. Use fresh processes and frozen assets
 report storage and producer cohorts separately, and retain failed exploratory
 runs. These diagnostics exclude physical display latency, field INP, real model
 quality, long-task recovery and production-capacity admission. Guard coverage is
-`tests/meta/test_live_pipeline_measure.py`; the actual browser producer remains
-`tests/visual/test_visual_live_pipeline.py`.
+the owning crate's test suite; the actual browser producer remains
+the owning crate's test suite.
 
 Two fresh native-storage application processes passed the default 0/256-history
 cases with eight concurrent Python producers. Each recorded 38 trusted keys;
@@ -855,9 +855,7 @@ Specs: `conversation-viewport.test.ts`, `round-directory-navigation.test.ts`,
 `task-time-presentations.test.ts`, `project-coordination-surface.test.ts`,
 `project-coordination-entry.test.ts`, `world/app.test.ts`,
 `tests/application_interactions.test.cjs`, `tests/markdown-rendering.test.cjs`,
-`tests/frontend/test_settings_load_lifecycle.py`,
-`tests/frontend/test_settings_mcp_reads.py`,
-`tests/model_routing/test_model_catalog_tab.py`, and provider/visual browser
+the owning crate's test suite, and provider/visual browser
 regression suites.
 
 ## Settings sub-page, OAuth accounting and progress validation latency
@@ -900,31 +898,31 @@ coordinator progress board):
 
 Decision: structural concurrency, exact invalidation witnesses, and
 zero-spinner projection (no TTLs, debounce timers, or arbitrary caps):
-- **Stat-witness template/feed caches** (`lib/provider/provider_template_recipes.py`,
-  `lib/provider/provider_template_feed.py`): cache parsed templates/feeds keyed
+- **Stat-witness template/feed caches** (lib/provider/provider_template_recipes.py,
+  lib/provider/provider_template_feed.py): cache parsed templates/feeds keyed
   by exact filesystem `(name, st_mtime_ns, st_size, st_ino)` witnesses and
   return fresh clones (`orjson.loads` with `copy.deepcopy` fallback).
 - **Single-pass indexed OAuth directory & request authority snapshot**
-  (`lib/oauth/accounts.py`, `routes/api_v1/oauth_accounts.py`): pre-index
+  (`packages/tofu-oauth/`, `packages/tofu-front-rs/host/src/routes/`): pre-index
   accounts/accesses/credentials/connections/offerings in one O(N) pass inside
   `token_snapshot()`, derive account namespace directly from the subscription
   spec, and share one `ModelRoutingRepository().get(boundary)` read per
   request via a ContextVar when using the concrete `SubscriptionAccounts`.
 - **Per-conversation compiled usage cache & fast date key**
-  (`lib/oauth/account_usage.py`): hoist `observed_usage_totals`, memoize
+  (`packages/tofu-oauth/`): hoist `observed_usage_totals`, memoize
   UTC day index `(at // 86_400_000)`, compile per-conversation summaries keyed
   by exact conversation metadata witness, and reuse an exact-witness merged
   result (`cache_identity is` check) with a receipt-disjointness fast path and
   exact tuple-level fallback on cross-conversation receipt collisions.
-- **Parallel upstream OAuth/plan probes** (`lib/provider/plan_quota.py`,
-  `lib/provider/opencode_go_usage.py`, `lib/provider/command_code_usage.py`,
-  `lib/provider/subscription_catalog.py`, `lib/oauth/plan_accounts.py`,
-  `routes/api_v1/oauth.py`): wrap `oauth_status()` in `token_snapshot()` and
+- **Parallel upstream OAuth/plan probes** (lib/provider/plan_quota.py,
+  lib/provider/opencode_go_usage.py, lib/provider/command_code_usage.py,
+  lib/provider/subscription_catalog.py, `packages/tofu-oauth/`,
+  `packages/tofu-front-rs/host/src/routes/`): wrap `oauth_status()` in `token_snapshot()` and
   fan out independent provider/account upstream probes via `ThreadPoolExecutor`
   while keeping authority CAS reconciliation sequential and deterministic.
 - **Canonical-digest progress validation fixed point**
-  (`lib/conversations/coordinator_progress.py`,
-  `lib/project_dispatch/repository.py`): memoize valid progress documents by
+  (`packages/tofu-turn-lifecycle/`,
+  `packages/tofu-project/`): memoize valid progress documents by
   canonical `orjson.dumps(..., OPT_SORT_KEYS)` `blake2b` digest (guarded by
   `_is_plain_json_value` when `decoded=False`, `decoded=True` for JSON-decoded
   reads).
@@ -968,16 +966,15 @@ Chromium against live `127.0.0.1:15000` via `readonly_proxy.mjs`):
 | Knowledge chunk download on hover before click | 0 (on click) | 1 (on hover) | preloaded |
 
 Specs: Vitest `frontend/src/features/{settings,skills,memory,voice,world}/`
-(44 files, 314 tests); `tests/frontend/test_settings_load_lifecycle.py`,
+(44 files, 314 tests); the owning crate's test suite,
 `test_settings_tab_activation.py`, `test_settings_mcp_reads.py`,
 `test_settings_import_oauth_lifecycle.py`,
 `test_settings_plan_accounts_browser.py`, `test_frontend_skills_panel_design.py`,
-`test_frontend_tools_panel.py`; `tests/providers/test_provider_template_recipes.py`,
+`test_frontend_tools_panel.py`; the owning crate's test suite,
 `test_provider_template_feed.py`, `test_plan_quota.py`,
 `test_opencode_go_usage.py`, `test_command_code_usage.py`,
 `test_subscription_catalog_baseline.py`, `test_speech_routing_lifecycle.py`;
-`tests/api/test_oauth_accounts_api.py`, `test_oauth_usage_api.py`;
-`tests/oauth/test_account_usage_records.py`,
-`tests/project_mod/test_coordinator_progress.py`.
+the owning crate's test suite, `test_oauth_usage_api.py`;
+the owning crate's test suite.
 
 <!-- Evidence note: former docs/evidence/ artifact snapshots cited here were retired from the tree; cited JSON artifacts remain recoverable from git history. -->

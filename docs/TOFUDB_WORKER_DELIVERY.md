@@ -79,7 +79,7 @@ often cover only timed reads. Their subtraction invents a residual. Build
 features also matter: a System-allocator control does not describe the Linux
 preparation profile, which enables `embedded-mimalloc`.
 
-Decision: `benchmarks/tofudb_point_boundary_measure.py` owns a fresh local
+Decision: `benchmarks/` owns a fresh local
 authority, checks every logical value and captures metrics around only its
 timed requests. Its default 20,000 reads use 128 warm records. Run separate
 processes with `TOFU_DB_REQUEST_PROFILE_EVERY` set to 0/1/1/0 and retain all
@@ -88,7 +88,7 @@ that observer separately. Raw SQLite returns logical values through direct SQL;
 native additionally performs semantic admission and returns record metadata.
 Neither this fixture nor a profile qualifies cold, concurrent or write paths.
 
-`scripts/tofudb_profile_report.py REPORT --window` requires matching caller,
+`scripts/ REPORT --window` requires matching caller,
 seen, selected, operation and queue populations, no drops/errors, monotonic
 counters and reconciled exclusive ledgers. It excludes lifetime maxima, slow
 samples and global edge counters. The producer must exclude concurrent traffic

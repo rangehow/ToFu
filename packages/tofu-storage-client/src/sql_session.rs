@@ -2306,9 +2306,16 @@ impl SessionTransport for SqlSession {
         } else if operation == "knowledge.settings.patch"
             && match payload.get("visual_enrichment") {
                 None => payload.get("enabled").is_some_and(Value::is_boolean),
-                Some(Value::Bool(false)) => payload.get("enabled").is_none_or(Value::is_boolean),
+                Some(Value::Bool(_)) => payload.get("enabled").is_none_or(Value::is_boolean),
                 _ => false,
             }
+        {
+            Some("command")
+        } else if operation == "knowledge.asset.claim" && payload.len() == 1 {
+            Some("command")
+        } else if operation == "knowledge.asset.update"
+            && payload.get("expected_claim_updated_at").and_then(Value::as_f64)
+                .is_some_and(|timestamp| timestamp.is_finite() && timestamp > 0.0)
         {
             Some("command")
         } else if operation == "knowledge.document.replace"

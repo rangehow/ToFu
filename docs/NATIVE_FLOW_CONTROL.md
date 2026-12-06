@@ -2,7 +2,7 @@
 
 `contracts/native_flow_abi_v1.json` defines the feature-gated `flow-abi` runtime
 library interface, status/action/query vocabulary and record layout. Generate
-with `scripts/gen_native_flow_abi.py`; check mode rejects drift. Build the pure
+with `scripts/`; check mode rejects drift. Build the pure
 library with `cargo build -p tofu-runtime --lib --release --features flow-abi`.
 NativeFlowLibrary snapshots a trusted explicit path into sealed code after exact
 SHA-256 verification, validates ABI identity, and borrows no storage driver.
@@ -52,7 +52,7 @@ in Rust: last-tag precedence, worker/planner distinctions, unresolved STOP
 downgrades, virtual-user blocked/completion progress, and feedback cleanup.
 Problem: a native cursor still crossed into Python for every verdict decision.
 Decision: generate patterns, blocklists and Unicode classes from the existing
-`lib/agent_verdict` authority with `scripts/gen_native_verdict_policy.py` under
+lib/agent_verdict authority with `scripts/` under
 project Python 3.12 (Unicode 15.0.0); check mode refuses a different Unicode
 version or stale output. Alternatives: independent Rust regex rules diverge on
 word boundaries/case/decimal digits; a Python callback retains the decision
@@ -109,7 +109,7 @@ feedback ledger remains the run projection and shared-context owner.
 Problem: native verdict parsing alone retained a separate Python loop state
 machine. Decision: native state selects every loop continuation and returns
 effects; directives/constants derive from retained policy through
-`scripts/gen_native_loop_policy.py`. Alternatives: independent hardcoded
+`scripts/`. Alternatives: independent hardcoded
 directives drift; host retries after an ambiguous transition repeat effects;
 moving provider/journal authority into this library creates a second owner.
 Each transition checks operation and iteration against its state. Malformed

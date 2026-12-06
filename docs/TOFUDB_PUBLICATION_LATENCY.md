@@ -564,7 +564,7 @@ prepared packs, full-catalog replacements, source bytes and attempted loose
 writes. Four process-lifetime atomic counters retain 32 bytes and reset at exit;
 preparation counters are not proof that CONTROL publication committed.
 
-`benchmarks/storage_write_pipeline.py` drives the production event FIFO before
+`benchmarks/` drives the production event FIFO before
 real semantic writes, checks push only after ACK, and delegates running/final
 SIGKILL, exact content/event replay and offline integrity to the retained
 conversation harness. Anchors separately measure FIFO delay, storage ACK,
@@ -656,10 +656,10 @@ markers have native ACK/receive/DOM anchors, and reload renders each once.
 Maximum observed ACK-to-SSE was 214 ms; SSE-to-DOM was 19 ms. Providers are
 synthetic; sustained soak and paid-provider capacity remain uncovered.
 
-Reproduction: `benchmarks/task_delivery_waiters.py --reference <frozen-source>`;
+Reproduction: `benchmarks/ --reference <frozen-source>`;
 `benchmarks/storage_write_pipeline.py --submission-mode queued
 --stream-interval-ms 0`; native-backed visual test
-`tests/e2e/test_e2e_storage_stream_pipeline.py`. Exact source identities,
+the owning crate's test suite. Exact source identities,
 measurements, rejected controls and declared coverage live in
 `tofudb_storage_pipeline_deep_20261011.json`.
 
@@ -798,7 +798,7 @@ where existing validation returns immediately. This is why the low-concurrency
 neighbors are retained even though they do not provide precise micro-costs.
 
 Evidence lives under the ignored local directory
-`data/benchmarks/tofudb-parallel-20261019/stream-occ/`: all twelve reports and
+`data/benchmarks/`: all twelve reports and
 resource series, runner, summary, test/build logs, source patch and frozen
 artifacts. Both arms use the ac1df5394 Python client/fixture (benchmark SHA-256
 `2d96fe8c83d53e19ddf270b82821b5592fa16e0c408f0bec5065ccb4aa4e424a`),
@@ -885,7 +885,7 @@ are retained locally in `.tofu/evidence/storage-maintenance-preparation-20261027
 
 ### Application retention commands on the command preparation lane (2026-10-29)
 
-**Problem.** The application's retention owner (`lib/tasks_pkg/event_log.py`)
+**Problem.** The application's retention owner (`packages/tofu-tasks-core/`)
 still sent `turn.sync.prune`, `event.prune` and `turn.events.prune` through the
 exclusive writer path, so their cold index scans and payload decoding ran under
 the authority mutex. Production `authority_hold` lines (holds of at least 1 s)
@@ -1215,7 +1215,7 @@ batches averaged 1.01-1.05 frames under bulk load.
 
 **Verification.** `server::tests::stalled_wal_write_never_holds_the_authority_against_renewals_claims_or_reads`
 (a deterministic gate on the next WAL write) and
-`tests/tofudb/test_wal_stall_liveness.py` (a real Normal daemon under an
+the owning crate's test suite (a real Normal daemon under an
 `LD_PRELOAD` shim that blocks `.wal` writes; its bound is the worker lease
 contract's 40 s renewal window) fail on `bbb20ee8b3` and pass here.
 `wal::buffer_tests` covers queued Normal frames, the unsynced power-loss
@@ -1239,7 +1239,7 @@ production build, source `e899376a`; candidate source `4a2dd35e`):
   interference on both (base 16-438 ms, candidate 77-2,380 ms; median of the
   per-run p99s 265 ms against 267 ms): a response still waits for its own
   write.
-- Production-shaped mix (`scripts/tofudb_load_test.py`, Normal, 120 s per
+- Production-shaped mix (`scripts/`, Normal, 120 s per
   scale, one run each, 0 errors): at 3x, heartbeat p50/p99 48/211 to
   21/164 ms, `worker_job.claim_next` 205/308 to 57/122 ms,
   `worker_job.complete` 209/358 to 61/91 ms, `record.get` p99 38 to 21 ms,

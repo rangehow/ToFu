@@ -1,6 +1,6 @@
 # 按执行域准备不可变状态根
 
-本文拥有 `benchmarks/domain_roots/` 的实验协议、比较边界与验证方法。
+本文拥有 `benchmarks/` 的实验协议、比较边界与验证方法。
 它是 [Harness 数据库研究](TOFUDB_HARNESS_DATABASE.md) 的一个独立组件实验。
 没有接入生产 authority、Turn、任务调度或持久格式迁移。
 
@@ -64,11 +64,8 @@ SQLite ATTACH/WAL 不是跨文件原子协议。本版先完成单文件强对�
 
 在配置好 Cargo 与本地 SQLite 动态链接环境后：
 
-```sh
-cargo test --manifest-path benchmarks/domain_roots/Cargo.toml --test protocol -- --test-threads=1
-python -m pytest benchmarks/domain_roots/tests/test_measure.py
-cargo build --release --manifest-path benchmarks/domain_roots/Cargo.toml --bins
-python benchmarks/domain_roots/measure.py --binary /frozen/measure --runtime /frozen/sqlite-runtime --output /new/results
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 原生故障矩阵覆盖每个实际到达的写/同步调用，包含短写；在旧 Engine 的 Drop 之前，
@@ -137,7 +134,7 @@ workers 回退约 8%；SQLite 同样不能从更多 worker 获得线性提升。
 进一步实验需要拆开提交锁等待、哈希/编码和 I/O 成本，并补上持久私有页准备、孤儿回收
 及跨域原子决定的完整协议。只减少全局记录字节而省略这些成本不构成改进。
 
-证据目录：`data/benchmarks/tofudb-harness-runtime-20261019/domain-validation/`
+证据目录：`data/benchmarks/`
 保留冻结程序、动态库链、源文件、原始失败和修复说明、debug/release 各 10 项协议测试、
 7 项 Python oracle 测试及 diagnostic pilot；`domain-formal/` 保留计时前声明的 scope、
 36 腿逐次原始记录、每腿结果、热点尾延迟和完整身份 manifest。

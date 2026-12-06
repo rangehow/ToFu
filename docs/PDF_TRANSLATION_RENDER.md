@@ -1,7 +1,7 @@
 # PDF translation rendering (artifact layer)
 
-Current-state authority for `lib/pdf_parser/render.py` (painting a solved
-`PagePlan`) and `lib/pdf_parser/layout.py` (the extraction→layout bridge).
+Current-state authority for lib/pdf_parser/render.py (painting a solved
+`PagePlan`) and lib/pdf_parser/layout.py (the extraction→layout bridge).
 It consumes the geometry contract in [`PDF_RELAYOUT.md`](PDF_RELAYOUT.md).
 
 ## Problem and decision
@@ -30,7 +30,6 @@ or line outside its column raises `RenderInvariantError` instead of painting.
 
 ## Pipeline
 
-```
 extract_pdf_structure(bytes)                    # lib.pdf_parser.structure
   → page_layout_from_structure(page)            # lib.pdf_parser.layout
   → solve_page(layout, translations)            # lib.pdf_relayout.solver
@@ -99,10 +98,9 @@ source line breaks.
 
 ## End-to-end entry point
 
-`lib/paper/builds/pdf_translation.py` composes the whole path and is the only
+`packages/tofu-paper-build/` composes the whole path and is the only
 caller that owns the sequence:
 
-```python
 translate_pdf(source_pdf, target_language,
               translate=callable, declared_fonts=..., font_dirs=...)
 ```
@@ -125,7 +123,6 @@ preserved and the page's other blocks are still placed.
 The CLI uses only deterministic fake translators (`identity`, `upper`,
 `overlong`, `raise-first`), so it needs no model or network:
 
-```sh
 python -m lib.paper.builds.pdf_translation \
   --source in.pdf --output out.pdf --target-language zh --translator upper
 ```
@@ -135,11 +132,11 @@ names the page and check), and 2 for unusable input.
 
 ## HTTP entry point
 
-`routes/paper_pkg/_pdf_translation.py` is the only HTTP caller of
+`packages/tofu-front-rs/host/src/routes/` is the only HTTP caller of
 `translate_pdf`. The browser entry is `frontend/src/features/paper/fulltext.ts`.
 
 * `GET /api/v4/paper/translate/pdf/status` answers
-  `{configured, reason}` from `lib/paper/builds/pdf_translation_transport.py`.
+  `{configured, reason}` from `packages/tofu-paper-build/`.
   `configured` is the durable existence of a text route (`has_capable_slots`),
   not transient cooldown. No provider is called.
 * `POST /api/v4/paper/translate/pdf` accepts `{paper_id, paper_hash?,
@@ -162,7 +159,7 @@ server cannot translate and the action stays disabled.
 
 ## Verification and the fidelity gate
 
-`tests/pdf_parser/test_pdf_render_pipeline.py` builds synthetic pages with
+the owning crate's test suite builds synthetic pages with
 PyMuPDF (no real PDFs, model, network or OCR) and runs the whole pipeline:
 
 * Identity translation, one column, two columns and a ruled table: the full
@@ -183,7 +180,7 @@ PyMuPDF (no real PDFs, model, network or OCR) and runs the whole pipeline:
   through the documented fallback stack.
 * A full-width flowable on a two-column page is preserved and reported rather
   than silently dropped.
-* `tests/paper/test_pdf_translation_length_stress.py` measures five synthetic
+* the owning crate's test suite measures five synthetic
   layouts at 0.6x/1.0x/1.5x/2.2x (and an explicit-refusal 6x case) from the
   rendered PDF: page/column overflow, body-block overlap, dropped text and page
   fill are all reported per fixture and stretch factor.

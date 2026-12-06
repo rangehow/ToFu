@@ -7,19 +7,16 @@ Dashboard (**Store listing** tab).
 
 ## Item name (≤ 75 chars)
 
-```
 Tofu Browser Bridge
 ```
 
 ## Summary / short description (≤ 132 chars)
 
-```
 Connect your self-hosted Tofu AI assistant to this browser so it can read, screenshot, and act on the tabs you choose.
 ```
 
 ## Category
 
-```
 Workflow & Planning
 ```
 
@@ -27,7 +24,6 @@ Workflow & Planning
 
 ## Language
 
-```
 English (United States)
 ```
 
@@ -41,7 +37,6 @@ to CN users — the in-app UI is already bilingual.
 > Paste verbatim. Plain text only — the store renders no Markdown. Keep the
 > blank lines; they become paragraph breaks.
 
-```
 Tofu Browser Bridge connects your own self-hosted Tofu AI assistant to your browser.
 
 Tofu is an open-source, self-hosted AI assistant you run on your own machine or server. This extension is the optional "bridge" that lets your Tofu assistant work with the web pages you already have open — instead of opening a separate, blank automated browser.

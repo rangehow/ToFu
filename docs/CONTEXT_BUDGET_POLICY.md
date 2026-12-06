@@ -149,7 +149,7 @@ The previous corrections were tuned knobs that ignored the serving model: a
 round (cold for every task, so for every restart and resumed attempt), and a
 1.5x slack on a down-only provider anchor.
 
-**Decision.** `lib/token_counter/serving_units.py` measures every request in
+**Decision.** `lib/token_counter/` measures every request in
 the serving model's units, and every window comparison uses that measurement:
 
 - `provider_count`: the provider-reported prompt tokens of the owner's previous
@@ -172,8 +172,8 @@ reported reserve for it is added under either bound.
 
 The ratios are maintained facts in `lib/model_info/token_unit_facts.json`
 (range, samples, members, conversations and window per family), derived by
-`scripts/measure_token_units.py` from persisted rounds and validated by
-`lib/model_info/token_units.py`. There is no environment or configuration
+`scripts/` from persisted rounds and validated by
+`lib/model_info/`. There is no environment or configuration
 override; a provider count outside the range logs a request to regenerate them.
 A maximum measured from a sample bounds only the content it saw: on
 2026-11-13 per-request pairs in four conversations reached 2.22x, above the
@@ -220,17 +220,17 @@ under-counted by up to 26.7%. Persisting request ledgers so counts survive a
 restart would change the Turn projection contract; it is left until restart
 cold starts are measured to matter.
 
-Specifications: `tests/compaction/test_serving_token_units.py` (provider count
+Specifications: the owning crate's test suite (provider count
 above the ceiling compacts first, previous-round provider count, cold bound,
 model switch, compaction gate, cross-turn anchoring, full-prompt settlement,
 the 2026-11-13 resumed request switched to Claude with no count or only
-Kimi's), `tests/llm_dispatch/test_fallback_token_units.py` (the exact
+Kimi's), the owning crate's test suite (the exact
 1,075,092 pool rescue and 1,016,533 resumed request, a smaller-window
 fallback, same-model reuse),
-`tests/token_counter/test_serving_units.py` (arithmetic, retention, opaque
-reserve), `tests/token_counter/test_token_measurement_scope.py` (edits,
+the owning crate's test suite (arithmetic, retention, opaque
+reserve), the owning crate's test suite (edits,
 reconstruction and other models never reuse a count) and
-`tests/model_routing/test_token_unit_facts_generator.py`.
+the owning crate's test suite.
 
 ## Native route scope
 
@@ -254,7 +254,7 @@ was incorrectly treated as if it bounded all messages despite cache protection
 and reasoning replay.
 
 **Decision.** Both pooled and request-scoped Slots carry the smaller declared
-Model/Offering window. `lib/llm_dispatch/context_policy.py` resolves only within
+Model/Offering window. `packages/tofu-llm-dispatch/` resolves only within
 an execution pin or explicit owner, conservatively intersecting matching route
 candidates; the selected slot remains authoritative on retry/fallback. Learned
 provider/wire shrink can reduce the declared window, never expand an Offering
@@ -393,7 +393,7 @@ ordinary caps as strict native reservations creates false refusals; reclamping
 native reservations violates their issued accounting ownership. Reimplementing
 the completion margin in compaction would create drifting budget authorities.
 
-Verification: `tests/compaction/test_admission_output_policy.py` exercises real
+Verification: the owning crate's test suite exercises real
 admission/body construction with controlled complete counter results, initial
 and later rounds, changing input, output floors, route/learned caps, native
 isolation and strict reservation refusal, and mandatory compaction failure.
@@ -448,7 +448,7 @@ rechecking strict model presence. Endpoint admission is unchanged. The rejected 
 happens to be visible and treating every failed main join as permission to spend.
 A request-local exact witness exclusion affects only that revision's route;
 credential-source exclusions remain separate and can cover credential aliases.
-Specs: `tests/compaction/test_global_auxiliary_candidates.py`.
+Specs: the owning crate's test suite.
 
 The auxiliary transport allowance is bounded by the existing shared output
 clamp and remaining learned context, but never below the priced summary target;
@@ -497,7 +497,7 @@ Dispatch still revalidates stable identity, quote and resource policy before
 optional spending; route drift or a higher quote refuses and keeps source.
 Decision: preflight and dispatch price one pure composition of the summary
 request (`compose_summary_input` in
-`lib/tasks_pkg/compaction/_layer2/_summary_input.py`, archived prior receipt and
+`packages/tofu-compaction/`, archived prior receipt and
 evidence-ledger policy included), so an unchanged route re-quotes exactly; only
 dispatch logs that input and records the ledger on the task. Problem: an
 approximated preflight (fixed ledger reserve, no archived receipt) under-quoted
@@ -535,8 +535,8 @@ valid authorization is not suppressed by the old failure. No candidate, retry,
 price or time setting is added. Rejected: global slot walks, replacing issuance
 with a fresh profile revision, checking only the chosen credential or price, and
 reusing a failed request identity after its authorization changed. Specifications:
-`tests/compaction/test_issued_parent_summary_route.py` and
-`tests/compaction/test_summary_request_identity.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 **Paid APIs before owner resources (owner decision 2026-11-02).** Problem:
 subscription/local resources ranked first, so summaries spent the owner's
@@ -547,7 +547,7 @@ first (spends personal quota while organization-billed routes exist); requiring
 subscription-main paid alternates to beat the subscription model's list price
 (hands summaries back to the owner's quota whenever every organization-billed
 route is pricier); a per-owner billing-preference setting (a knob without a
-second consumer). Specs: `tests/compaction/test_auxiliary_summary_integration.py`
+second consumer). Specs: the owning crate's test suite
 (`test_paid_main_that_fits_never_borrows_owner_subscription`).
 
 **Model price fallback and no summary cost ceiling (owner decision
@@ -567,11 +567,11 @@ routes unpriced until a rate card is seeded (the subscription keeps serving whil
 settlement already uses the model price); any fixed or configurable dollar
 ceiling (wrong as context grows, and a tuning knob); paid alternates for a
 fitting main whose price stays unknown (nothing would bound them). Specs:
-`tests/compaction/test_auxiliary_summary_integration.py`
+the owning crate's test suite
 (`test_offerings_without_rate_cards_are_priced_and_billed_at_model_price`),
-`tests/compaction/test_global_auxiliary_candidates.py`
+the owning crate's test suite
 (`test_retired_cost_ceiling_never_blocks_a_long_context_paid_summary`),
-`tests/compaction/test_summary_cost_economics.py`
+the owning crate's test suite
 (`test_summary_call_without_provider_rate_card_uses_model_price`).
 
 **Limits and rejected alternatives.** AA is an accepted general-intelligence
@@ -655,8 +655,8 @@ final admission would re-raise a false availability cause); treating it as a
 permanent binding failure that refuses requalification (a login nobody chose for
 summaries then blocks every compaction); leaving it unlearned (the signed-out login
 stayed ranked first, so every later compaction and every proactive quote retried
-it). Specs: `tests/compaction/test_summary_credential_resilience.py`
-(`test_sign_in_required_*`) and `tests/compaction/test_summary_credential_health.py`.
+it). Specs: the owning crate's test suite
+(`test_sign_in_required_*`) and the owning crate's test suite.
 
 **Learned credential outages (2026-10-23).** Problem: request-local exclusions
 end with the summary, so every later compaction ranked the same broken Codex
@@ -665,7 +665,7 @@ unsent outage. Decision: dispatch's credential-outage routing learns the
 proven-unsent `SubscriptionCredentialUnavailableError` or
 `SubscriptionLoginRequiredError` as
 `credential_source_unavailable` in the owner/tenant `owner_health_registry`
-(`lib/model_routing/health.py`, `docs/modules/llm_io.md`); the summary only
+(`packages/tofu-model-routing/`, `docs/modules/llm_io.md`); the summary only
 consumes that fact. One outage is one failure: observations while the
 credential still cools (the three same-source recovery attempts, each
 re-admitting the demoted slot, or concurrent requests) neither escalate nor
@@ -715,7 +715,7 @@ re-try a dead account every cooldown and ignore an explicit re-enable); a
 per-summary 402 retry/fallback ladder (each later compaction would still pay
 one failed attempt first); reading key-stats again at mint (the same race the
 cooldown record rejects, now covered by strict dispatch admission). Spec:
-`tests/compaction/test_summary_billing_stop.py`.
+the owning crate's test suite.
 
 These controls assume host-local source availability can change after discovery;
 remove them only when the common auxiliary dispatch owner provides equivalent
@@ -723,15 +723,7 @@ whole-attempt ingress, exact-source, quote and joined-cleanup guarantees. All
 unavailable routes still preserve live/transient source and refuse overfull main
 dispatch; recovery is not permission to drop history. No live paid-model
 speed/fidelity result is implied. Specs:
-`tests/compaction/test_summary_credential_resilience.py`,
-`tests/compaction/test_summary_credential_health.py`,
-`tests/compaction/test_auxiliary_summary_integration.py`,
-`tests/compaction/test_global_auxiliary_candidates.py`,
-`tests/compaction/test_auxiliary_offering_cost.py`,
-`tests/compaction/test_summary_routing.py`,
-`tests/compaction/test_summary_completion_policy.py`,
-`tests/compaction/test_summary_billing_stop.py`,
-`tests/compaction/test_compaction_receipt_contract.py`.
+the owning crate's test suite.
 
 ## Route-budget model knowledge
 **Astra capacity and pricing (2026-09-30).** The official [Astra model specification](https://developers.openai.com/api/docs/models/gpt-6-astra)
@@ -764,7 +756,7 @@ The dominant early break remains inherent: removing cold tool results starts at
 the first cold result, so most of a long replayed-reasoning prompt is written
 once. Avoiding that break means not compacting above the security target, which
 is the owner-signed `_SUMMARY_TRIGGER_RATIO` policy, not a layout choice.
-Specs: `tests/compaction/test_compaction_pressure_policy.py`.
+Specs: the owning crate's test suite.
 Optional adoption skips the payback test only when the warm prefix is empty.
 Problem (2026-10-22/23): warmth was judged by the previous round's cache read
 alone, so every economic Claude pass that followed a cold full write (76 of 76)
@@ -822,7 +814,7 @@ bounded to eight records. Budget audits include window source, effective window,
 economic target and safety ceiling, separating estimates from provider usage.
 
 **Legacy model-name knowledge (the remaining name-based half).**
-`lib/model_info/_context.py` still resolves windows for models no configured
+`lib/model_info/` still resolves windows for models no configured
 route declares, and the Context Health Bar reads it through
 `per_model`/`resolve_model_context_profile`. Its matching contract is now
 explicit and shared:
@@ -919,7 +911,7 @@ preview (lossy, a second transcript authority).
 Media does not suppress the witness. Image references in the snapshot
 (`/api/images/`, `tofu-media:`, remote URLs) are resolved again at dispatch;
 captured bytes restore only when `retained_images_reproducible`
-(`lib/tasks_pkg/model_images.py`) proves each payload equals one in the fresh
+(`packages/tofu-tasks-core/`) proves each payload equals one in the fresh
 authoritative projection or the bytes a source recorded on the same message
 resolves to now for this owner. A deleted or replaced source refuses as
 `media_unavailable`; unprojected attachment refs and provider-native media
@@ -948,7 +940,7 @@ unconsumed observations. Replaying and summarizing the entire transcript on
 every Continue repeats expensive work; a second resume database would duplicate
 authority. Checked reuse of the existing archive avoids those changes.
 
-Verification: `tests/compaction/test_dispatch_context_recovery.py`, serving-unit
+Verification: the owning crate's test suite, serving-unit
 token/admission tests, archive receipt contracts, Continue wire-parity tests,
 and existing compaction pairing/cancellation/model-replay suites.
 
@@ -979,8 +971,8 @@ variable recovery records. A second truncation pass risks losing original
 evidence and repeating storage writes. Irreducible required metadata remains
 subject to complete-prompt admission rather than being silently discarded.
 
-Verify `tests/tools/test_final_result_budget_facts.py` and
-`tests/tools/test_final_result_budget_backends.py`: exact token boundaries,
+Verify the owning crate's test suite and
+the owning crate's test suite: exact token boundaries,
 failed file identities, original recovery/program references, persistence
 failure, real pipeline delivery and original-source readback after SQLite and
 TofuDB restart.
@@ -1004,7 +996,7 @@ adding the readers to every role regardless of assembly (does not cover the
 catalog drop itself); falling back to source recovery for effectful tools
 (asking again can repeat an effect); dropping retention without a reader (a
 later round that has the reader could no longer read it). Spec:
-`tests/tools/test_partial_result_names_callable_tools.py`.
+the owning crate's test suite.
 
 **Canonical verdict handoff.** Problem: an already-budgeted envelope could
 return its earlier success view after host settlement had rejected, cancelled
@@ -1020,8 +1012,8 @@ An unchanged envelope keeps its bytes and identity without storage acquisition.
 Alternatives rejected: patching only the model message leaves replay evidence
 inconsistent; mutating the original manifest rewrites history; synthesizing an
 error code or source retry invents recovery policy. Verify
-`tests/tools/test_canonical_envelope_verdict.py` and
-`tests/tools/test_canonical_envelope_verdict_backends.py`, including failed
+the owning crate's test suite and
+the owning crate's test suite, including failed
 publication, actual dispatch/cache recovery and both storage authorities.
 
 **Problem.** A second reduction under aggregate pressure can erase a typed
@@ -1045,8 +1037,8 @@ repairing it; dropping failure identities makes unchanged failures appear
 recoverable; replaying the source can repeat effects and cannot recover historical
 evidence. Application JSON never gains authority from resembling an error record.
 
-Verify `tests/tools/test_aggregate_result_recovery.py`, the single-result typed
-error budgets, and `tests/tasks_pkg/test_gateway_failure_recovery.py`. The latter
+Verify the owning crate's test suite, the single-result typed
+error budgets, and the owning crate's test suite. The latter
 drives the real outer tool pipeline and shared root loop under aggregate pressure,
 including changed arguments, successful correction and unchanged-failure stopping.
 

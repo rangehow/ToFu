@@ -91,7 +91,7 @@ zip). Then, instead of the Chrome dashboard:
    Because the boxes are generated from the manifest, the permission trim in
    `manifest.store.json` directly shrinks this form. It is also why a
    permission the code never calls is a liability, not a spare capability —
-   `tests/release/test_chrome_store_manifest_parity.py` enforces that.
+   the owning crate's test suite enforces that.
 6. **Store listings** — reuse `LISTING.md`. Two Edge-specific size rules that
    differ from Chrome (see `ASSETS_CHECKLIST.md`):
    - **Description minimum 250 characters** (Chrome has no floor). The
@@ -112,7 +112,7 @@ zip). Then, instead of the Chrome dashboard:
 
 Same rule as Chrome: a re-upload needs a higher `"version"`, bumped in **both**
 `browser_extension/manifest.json` and `manifest.store.json`. The two are kept
-in lock-step by `tests/release/test_chrome_store_manifest_parity.py`, which fails if
+in lock-step by the owning crate's test suite, which fails if
 they drift — that guard exists because the store manifest once sat at 4.3.0
 while the shipped code was 4.5.0, which would have published newer code under
 an older version label.

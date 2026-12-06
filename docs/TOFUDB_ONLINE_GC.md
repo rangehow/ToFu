@@ -48,7 +48,6 @@ rebuilding the index adds downtime and another publication lifecycle.
 
 ### Epoch state machine
 
-```
 Idle → Snapshot → Segment lane → Mark → Scan → (first epoch: rotate marks, stop)
      → Confirm → Delete(batches…) → rotate marks → Idle
 ```
@@ -345,7 +344,7 @@ read-path builds stop only on the driver's own stop.
 4. Process: daemon serves reads/writes continuously while epochs reclaim
    (assert p99 foreground latency budget unchanged); `system.reclaim`
    reports progress; offline CLI still passes its existing suite.
-5. Differential: `tests/tofudb/test_tofudb_differential.py` stays green;
+5. Differential: the owning crate's test suite stays green;
    `system.reclaim` response shape stays contract-compatible.
 
 ## Compatibility

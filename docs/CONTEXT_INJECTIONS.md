@@ -1,6 +1,6 @@
 # Automatic context injections
 
-Owner: `lib/tasks_pkg/context_composer/`. Domain map: [context engineering](modules/context_engineering.md). The executable inventory is `registry.py`; this contract describes its current semantics, not a point-in-time audit archive.
+Owner: `packages/tofu-tasks-runtime/src/context_composer/`. Domain map: [context engineering](modules/context_engineering.md). The executable inventory is `registry.py`; this contract describes its current semantics, not a point-in-time audit archive.
 
 ## Unified interface
 
@@ -37,7 +37,7 @@ Every engine-authored conversational context addition uses the public `lib.tasks
 | Bootstrap contract | Only registered `worker_policy` may append a system contract, before any dialogue. Runtime events cannot choose a role or elevate authority. Swarm/goal-mode workers are first-class conversational agents: after the objective they go through the same `compose_task_context` boundary as the root agent with the parent's resolved config (same ambient blocks, feature gates and manifest under the child's Inspector ID). A bare `system` carrier is emitted only when the inherited prompt is non-empty — with no inherited prompt `worker_policy` opens the request, so strict providers never see an empty position-0 system message. Checkpoint recovery refreshes every registered injection ID (worker policies and ambient blocks) from the fresh bootstrap before retained dialogue, preserving read-only/tool scope at its original authority and dialogue byte-for-byte. |
 | Telemetry | `record_injection_diagnostic` accepts numeric/boolean metrics only. `context_budget` cannot append a message or intervention card. |
 
-**Per-sibling worker prefix — Problem:** when same-role siblings sent byte-identical tools+system prefixes (per-run identity after the objective, 2026-10-28 07:16), concurrent siblings on the Sankuai Claude route were spread across upstream cache domains and lost their own cached history (54-tool siblings read their previous round's entry on 49.7% of rounds, against 98.6–99.0% with per-sibling prefixes), while no first call read the shared entry. **Decision:** the run binding's team guidance (assignment ID, swarm_run_id, messaging rules) ends the role part of the `worker_policy` system contract; workers without a run binding keep the plain role contract. Evidence and the live A/B are in [Sibling cache affinity](LLM_COST_OPTIMIZATION.md#sibling-cache-affinity). **Alternatives rejected:** a sibling-shared system entry (the measured loss above); a unique system block after the shared ones (no better in the A/B and it reorders composer-owned carriers); staggering launches or capping same-prefix concurrency (delays user work). Spec: `tests/context/test_context_injection_aux.py`.
+**Per-sibling worker prefix — Problem:** when same-role siblings sent byte-identical tools+system prefixes (per-run identity after the objective, 2026-10-28 07:16), concurrent siblings on the Sankuai Claude route were spread across upstream cache domains and lost their own cached history (54-tool siblings read their previous round's entry on 49.7% of rounds, against 98.6–99.0% with per-sibling prefixes), while no first call read the shared entry. **Decision:** the run binding's team guidance (assignment ID, swarm_run_id, messaging rules) ends the role part of the `worker_policy` system contract; workers without a run binding keep the plain role contract. Evidence and the live A/B are in [Sibling cache affinity](LLM_COST_OPTIMIZATION.md#sibling-cache-affinity). **Alternatives rejected:** a sibling-shared system entry (the measured loss above); a unique system block after the shared ones (no better in the A/B and it reorders composer-owned carriers); staggering launches or capping same-prefix concurrency (delays user work). Spec: the owning crate's test suite.
 
 Chat Goal workers are continuing conversation agents, not delegated bootstrap
 workers: they retain the actual model working set, use the ordinary composer,
@@ -64,23 +64,22 @@ Open tool batches defer injection without blocking execution.
 **Alternatives rejected:** A read-only-command exemption still blocks ordinary
 edits; disabling acquisition loses applicable instructions. The scoped blocks own rule bodies during task preparation; session
 `project_rules` retains topology and journal locators. Rule acquisition remains
-bounded and unchanged rounds reuse the blocks without a second rules copy. Tests: `tests/tasks_pkg/test_project_guidance_bootstrap.py`,
-`tests/tasks_pkg/test_project_guidance_delta.py` and `tests/project_mod/test_scoped_instructions.py`.
+bounded and unchanged rounds reuse the blocks without a second rules copy. Tests: the owning crate's test suite and the owning crate's test suite.
 `systemPromptBlocks.disabled` suppresses optional **registry IDs** through the shared interface. Required rules, accepted checklist state, explicit user branch input, human/background/peer delivery and evidence-triggered safety/recovery cannot be suppressed by advisory ablations. Their explicit product modes/permission controls retain their existing owners. Budget diagnostics are not an opt-in model notice.
 
-A task carrying the `THIRD_PARTY_TEXT` execution profile (`lib/tasks_pkg/execution_profile.py`; Feishu third-party senders, [integrations](modules/integrations_api.md#feishu-bridge-authority)) is a profile, not an ablation: `_with_context_policy` acquires it as a request with no project, tools or memory, and the renderer keeps only `platform_static` and `current_date`, withholding required and unregistered blocks too. `append_injection` carriers are outside the renderer and keep their producers. Tests: `tests/feishu/test_feishu_third_party_profile.py`.
+A task carrying the `THIRD_PARTY_TEXT` execution profile (`packages/tofu-tasks-core/`; Feishu third-party senders, [integrations](modules/integrations_api.md#feishu-bridge-authority)) is a profile, not an ablation: `_with_context_policy` acquires it as a request with no project, tools or memory, and the renderer keeps only `platform_static` and `current_date`, withholding required and unregistered blocks too. `append_injection` carriers are outside the renderer and keep their producers. Tests: the owning crate's test suite.
 
 **Private-input discovery — Problem:** A model-visible snapshot directory adds changing context, but availability does not establish adoption or a correct, cheaper answer.
 **Decision:** `context.programmaticInputs` is a request-local boolean experiment, default false; invalid values fail closed (strict validation raises). Explicit true still respects ownership, live catalog and `systemPromptBlocks.disabled`. The callable `tools.inputs()` and `tools.result({ref})` remain available independently.
 **Alternatives considered:** Default-on discovery lacks matched quality/cost evidence; removing the helpers would discard the independently verified exact snapshot boundary. Promoting the directory requires natural reuse and matched answer correctness before cost or latency comparisons.
 
 **First-party deferred capability index (`deferred_capabilities`) — Problem:** Authorized built-in and bundled-plugin workflows (such as `production` and `papers`) are deferred behind `search_tools` to keep wire schemas compact, but models—especially small/fast models—lack a map of which deferred first-party tools are enabled in their task and fall into vague zero-result searches.
-**Decision:** `deferred_capabilities` (`stability='conversation'`, `max_tokens=512`, `silent_absence_reasons=('no_deferred_capabilities', 'discovery_unavailable', 'disabled')`) renders a task-frozen, name-only `<available_capabilities>` list grouped by owning `ToolSpec` solely from `task['_executable_tool_catalog'] - request.tool_names` when `search_tools` and `execute`/`execute_tools` are available. Every MCP-namespaced or MCP-tagged tool is strictly excluded (owner decision 2026-11-13, `tests/mcp_protocol/test_mcp_search_only.py`).
-**Alternatives rejected:** Inlining deferred schemas on the direct wire bloats prompt tokens and breaks lean-wire targets; hardcoding plugin hints in `platform_static` falsely advertises disabled plugins. Tests: `tests/context/test_context_composer.py::test_deferred_capabilities_block_indexes_first_party_deferred_tools_only`, `tests/mcp_protocol/test_mcp_search_only.py`.
+**Decision:** `deferred_capabilities` (`stability='conversation'`, `max_tokens=512`, `silent_absence_reasons=('no_deferred_capabilities', 'discovery_unavailable', 'disabled')`) renders a task-frozen, name-only `<available_capabilities>` list grouped by owning `ToolSpec` solely from `task['_executable_tool_catalog'] - request.tool_names` when `search_tools` and `execute`/`execute_tools` are available. Every MCP-namespaced or MCP-tagged tool is strictly excluded (owner decision 2026-11-13, the owning crate's test suite).
+**Alternatives rejected:** Inlining deferred schemas on the direct wire bloats prompt tokens and breaks lean-wire targets; hardcoding plugin hints in `platform_static` falsely advertises disabled plugins. Tests: `tests/::test_deferred_capabilities_block_indexes_first_party_deferred_tools_only`, the owning crate's test suite.
 
 **Prefix-stable tool catalog delta (`tool_catalog_delta`) — Problem:** Mid-conversation tool disabling, re-enabling, tool addition, or Plan Mode toggles previously mutated top-level wire `tools` (breaking provider KV prompt-cache prefixes) or left the model unaware that a previously declared tool had been revoked.
 **Decision:** `tool_catalog_delta` (`stability='turn'`, `placement='tail'`, `required=true`, `max_tokens=450`, `silent_absence_reasons=('initial_turn', 'no_tool_change')`, `provenance_field='toolCatalogDelta'`) diffs the turn's live `executable_tool_catalog` against the conversation's private `_toolWireBaseline` in Rust (`packages/tofu-tools/src/tool_lifecycle.rs::compute_tool_catalog_delta`) and appends a content-hashed `tool_catalog_delta_<instance>` `<tool_catalog_delta>` block only on genuine turn-to-turn transitions. Top-level wire schemas remain byte-identical across Turn 2+ additions, deletions, and Plan Mode toggles; undisclosed MCP tools never enter the delta (preserving the 2026-11-13 search-only invariant). Layer-2 compaction resets `_toolWireBaseline` so the next turn physically garbage-collects soft-revoked wire schemas.
-**Alternatives rejected:** Mutating top-level `tools` invalidates the entire prompt cache on every toggle; emitting deltas on Turn 1 or unchanged turns wastes tail tokens; broadcasting undisclosed MCP names on wildcard disable leaks unsearched MCP catalogs. Tests: `tests/tools/test_prefix_stable_tool_lifecycle.py`, `packages/tofu-tools/src/tool_lifecycle.rs`.
+**Alternatives rejected:** Mutating top-level `tools` invalidates the entire prompt cache on every toggle; emitting deltas on Turn 1 or unchanged turns wastes tail tokens; broadcasting undisclosed MCP names on wildcard disable leaks unsearched MCP catalogs. Tests: the owning crate's test suite, `packages/tofu-tools/src/tool_lifecycle.rs`.
 
 Context acquisition never reads JOURNAL history, seeds/rotates a journal, writes `.gitignore`, or invents journal-maintenance instructions. Project/user instructions own maintenance; the prompt supplies only a primary-root locator and the historical-evidence boundary.
 
@@ -100,19 +99,19 @@ Background controls and receipts follow the live executable catalog, not stale r
 
 **Alternatives rejected:** Deleting archived dialogue destroys evidence; treating every empty provider result as a withdrawal confuses failure with policy; relevance from full projected prompts launders references; unconditional control reinsertion widens authority; recovered prose is not a terminal success receipt.
 
-Executable specifications: `tests/context/test_context_integrity.py`, `test_context_refresh_failures.py`, `test_full_prompt_integrity.py`, `tests/tasks_pkg/test_background_guidance_authority.py`, and the lifecycle/recovery suites named in the owning domain maps.
+Executable specifications: the owning crate's test suite, `test_context_refresh_failures.py`, `test_full_prompt_integrity.py`, the owning crate's test suite, and the lifecycle/recovery suites named in the owning domain maps.
 
 **Necessity — Problem:** Retrieval misses were presented as knowledge invalidation; an untracked trusted date caused duplicate clock facts; global work feeds distracted ordinary workers and overlapped planned coordination.
 **Decision:** Keep no-match receipts off the model stream, recognize actual trusted clock bytes, and gate optional project pages with the existing coordinator binding before acquiring a cursor. Suppressed, deferred or truncated pages cannot advance the cursor. Existing scoped inbox and file-overlap delivery remain unchanged.
-**Alternatives rejected:** Merely hiding cards still spends prompt tokens; a task watermark cannot prove visibility after compaction; text/LLM relevance filters or a second coordination state machine would duplicate authority. Tests: `tests/context/test_context_necessity.py`, `tests/project_mod/test_project_brain_signal_driven.py`.
+**Alternatives rejected:** Merely hiding cards still spends prompt tokens; a task watermark cannot prove visibility after compaction; text/LLM relevance filters or a second coordination state machine would duplicate authority. Tests: the owning crate's test suite.
 
 **Transition identity — Problem:** `project_path_change` and the `mcpToolsDelta` chip diff against an in-memory per-scope baseline. Compositions with neither a task id nor a conversation (Request Inspector wire snapshots, throwaway tasks) all resolved to the MCP fallback scope `task:anonymous`, so one snapshot's project path surfaced in an unrelated snapshot as a path move, and snapshot mode wrote shared state despite its side-effect-free contract.
 **Decision:** Transition tracking requires an owned identity — a task id, or a conversation of a non-transient task. Anonymous compositions neither read nor write baselines and never emit a transition note or chip.
-**Alternatives rejected:** A snapshot-only flag leaves every other anonymous caller on one shared baseline; clearing the store between tests hides the product-visible leak; keying anonymous calls by path or config invents an identity that has no previous turn. Test: `tests/context/test_context_composer.py::test_anonymous_compositions_never_share_a_transition_baseline`.
+**Alternatives rejected:** A snapshot-only flag leaves every other anonymous caller on one shared baseline; clearing the store between tests hides the product-visible leak; keying anonymous calls by path or config invents an identity that has no previous turn. Test: `tests/::test_anonymous_compositions_never_share_a_transition_baseline`.
 
 **Fetched evidence — Problem:** `all_search_results_text` is the only corpus `fallback_synthesis` gives the model ("Here are fetched contents … Cite sources.") when a turn ends without prose. Every producer decided entry itself: handlers through their third result element (`is_search`), the streaming prefetch by a tool-name check that omitted `fetch_url`, dedup replays by their cached flag, each recording its raw return before the round aggregate budget settled the model's view. The corpus therefore lacked prefetched pages that the Sources footer cites, held a dedup-replayed page twice, and admitted text that is not web evidence: project-handler failures (repo_map returned `not ok`; the read-before-edit and write-freshness refusals returned `True`), a successful `update_search_settings` (it returned its `ok` flag), the server-staging download receipt, blocked/empty/sparse `browser_read_page` reads and all-failed `fetch_url` batches.
 **Decision:** `tool_dispatch._pipeline._record_round_search_evidence` is the only writer. After the round aggregate budget it admits a call's final `toolContent` when the tool is in `SEARCH_EVIDENCE_TOOLS` (`web_search`, `fetch_url`, `browser_read_page`), its producer declared it (the handler's `is_search`, or the prefetch/dedup cache entry that replays it) and the call settled `done`; an identical text moves to the newest position instead of repeating. `is_search` declares web evidence, never success or failure: other handlers return `False`, and `browser_read_page` declares only a read that delivered an accepted page, the URL its row names in the footer. A `web_search` that found nothing still settles `done` with its diagnostic and stays evidence.
-**Alternatives rejected:** per-handler flags alone (five handlers used the slot as an ok/failure flag, and one false negative, the prefetch, dropped the footer's pages); deciding by tool name alone (the pipeline would need browser read modes and receipt states); retiring the handler's third element (every handler changes for no behavioral gain); keeping failed family results in the corpus (the fallback would cite as sources pages the footer omits; a single failed `fetch_url` already returned `False`, so only all-failed batches and late results behind a failure verdict change). Tests: `tests/tasks_pkg/test_noprose_fallback_evidence.py`, `tests/tasks_pkg/test_repo_map_handler.py`, `tests/tasks_pkg/test_write_freshness_handler.py`.
+**Alternatives rejected:** per-handler flags alone (five handlers used the slot as an ok/failure flag, and one false negative, the prefetch, dropped the footer's pages); deciding by tool name alone (the pipeline would need browser read modes and receipt states); retiring the handler's third element (every handler changes for no behavioral gain); keeping failed family results in the corpus (the fallback would cite as sources pages the footer omits; a single failed `fetch_url` already returned `False`, so only all-failed batches and late results behind a failure verdict change). Tests: the owning crate's test suite.
 
 ## Intervention reason presentation
 
@@ -122,7 +121,7 @@ Both conversation render surfaces **derive** this vocabulary from the registry r
 
 - `scripts/gen_system_note_presentation.mjs` reads `registry.note_presentations()` and emits the typed contract `frontend/src/conversation/ui/system-note-presentation.generated.ts`; the typed renderer imports it.
 - The retained JS runtime (`tool_rounds.js`) cannot import the TS contract, so it embeds the same map between `BEGIN/END GENERATED` markers; `scripts/check_note_presentation_parity.mjs` fails if the embed drifts.
-- `tests/context/test_context_injection_presentation.py` pins every registry `label_key` to both locales, every displayable reason to a presentation, and every `tone` to a `.sw-note-reason-{tone}` stylesheet rule; `context-note-presentation.test.ts` resolves every `glyph` in the shared icon set.
+- the owning crate's test suite pins every registry `label_key` to both locales, every displayable reason to a presentation, and every `tone` to a `.sw-note-reason-{tone}` stylesheet rule; `context-note-presentation.test.ts` resolves every `glyph` in the shared icon set.
 
 `npm run generate:note-presentation` regenerates both surfaces; `build:frontend` does the same before composing the retained runtime. `check:frontend` includes `check:note-presentation` (contract staleness + parity), and the published graph's authoring digest includes the backend registry and both generators. Reasons absent from the registry (a newer backend, or a snapshot block with no timeline note) render the neutral `info` chip with the raw reason id, preserving the closed-world fallback. Adding a new intervention reason therefore requires exactly one registry edit plus `generate` — no frontend map edits.
 
@@ -159,7 +158,7 @@ canonical body, but unchanged history is the *same immutable rows* from round
 to round. `build_round_request` settles the canonical messages against the
 task's previous round (`settle_items`: a message interchangeable with the row
 at its position is that row) and ingress detachment does the same for the
-post-cache-marker rows (`lib/llm/request.py` `detach_input`, holder
+post-cache-marker rows (`packages/tofu-llm/` `detach_input`, holder
 `_wire_message_rows`). Each later stage memoizes its pure result on the
 settled row, keyed by every other input it reads: the Request Inspector
 snapshot row, the cache-marker rewrite (marker values in the key), the
@@ -177,7 +176,7 @@ derived from it is computed afresh; immutability makes a stale memo
 unrepresentable rather than detected. Every byte of the sealed payload, both
 request identities, the sealed lineage, the transport fingerprints, the raw
 archive request and the Inspector snapshot equal a full rebuild
-(`tests/llm/test_incremental_request_build.py`, over long histories with
+(the owning crate's test suite, over long histories with
 compaction, mid-history injection, in-place edits, system changes, native
 blocks and respelled IDs on all three wires). The holder dies with the task, so
 the first request of each Turn builds from scratch. **Alternatives rejected:**
@@ -203,20 +202,18 @@ row holding an ID the contract rejects (a respelling depends on every other
 ID); the counts hold running sums of text tokens and images. A replaced row
 ends the match, so an edit, compaction, injection or moved cache marker is
 recomputed from that row on, exactly as above
-(`tests/llm/test_request_prep_scales_with_new_rows.py`: per-round visits are
+(the owning crate's test suite: per-round visits are
 equal at 1, 10 and 100 rows and every round equals a fresh preparation).
 **Alternatives rejected:** a fold memo keyed by row digests (hashing every row
 each round is the walk being removed); keeping the previous request's
 translated list on the task (identity of the leading rows is still the only
 proof it applies, and the row memo lives exactly as long as that proof).
 
-For a conversation ID, start with `debug/inspect_conversation.py <id>`.
+For a conversation ID, start with `tofu inspect-conversation <id>`.
 For already-exported requests, use the read-only JSON investigation entry point:
 
-```sh
-.venv/bin/python3 scripts/inspect_context.py round-1.json
-.venv/bin/python3 scripts/inspect_context.py round-1.json round-2.json
-.venv/bin/python3 scripts/inspect_context.py wire-1.json wire-2.json --wire
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Inputs are complete, unfolded Request Inspector snapshots (`messages` and
@@ -263,7 +260,6 @@ receipts stay unknown; stale hashes cannot suppress observed drift.
 To join a raw archive with its exported evidence, pass this JSON bundle to
 `inspect_context.py --wire` (the same shape works for both comparison inputs):
 
-```json
 {
   "request": {"model": "...", "messages": []},
   "evidence": {"wireProjections": [{"contextLineage": {}}]},
@@ -327,7 +323,7 @@ The toolbar measures last prompt usage / **full** model window, falling back to 
 | Registry ID | Necessity decision and admission | Content-cost policy |
 |---|---|---|
 | `paper_output_repair` | One checkpoint JSON repair after an actual parse failure; shared event writer preserves the existing retry prompt and gives the occurrence provenance | Required; the Paper owner retains its existing one-retry policy |
-| `paper_length_continuation` | Paper report/Q&A/Deepen round ended at the output-token cap, or its stream closed early after answer text; the shared event writer appends the continuation request after the kept partial answer | Required; `lib/paper/length_continuation.py` stops when the model finishes or adds no text (no count cap) |
+| `paper_length_continuation` | Paper report/Q&A/Deepen round ended at the output-token cap, or its stream closed early after answer text; the shared event writer appends the continuation request after the kept partial answer | Required; `packages/tofu-paper/` stops when the model finishes or adds no text (no count cap) |
 | `paper_section_repair` | Adopted Paper report body lacks some (not all) required sections; one request names exactly the missing sections | Required; the report worker owns its single repair round |
 | `platform_static` | Keep platform operating contract as dedicated system prefix; absent in explicit replace-system mode | Required; no advisory clipping; not lossy history |
 | `role_directive` | Keep only for an explicitly specialized role | Required; 5,000 tokens |
@@ -445,13 +441,13 @@ The session witness idempotency watermark advances only after the recorder
 accepts the note, so a display failure does not suppress future emission. See
 docs/RENDER_CONTRACT.md §System interventions → Context-note grouping.
 
-`tests/context/test_context_composer_notes.py` enforces the emission,
+the owning crate's test suite enforces the emission,
 reuse-suppression, disabled-block, and fire-once semantics above.
-`tests/tasks_pkg/test_resume_view_context.py` exercises ordinary dispatch and
+the owning crate's test suite exercises ordinary dispatch and
 admission, real request construction and the model-call wrapper with a
 controlled stream-attempt boundary, unequal tool batches and checkpoint resume.
 Literal expectations independent of the checklist renderer check every row,
-status and explanation in each consuming request, including the resumed request. `tests/frontend/test_checklist_dispatch_resume_dom.py`
+status and explanation in each consuming request, including the resumed request. the owning crate's test suite
 renders that same projection through the retained timeline owner in jsdom:
 prior-round tools precede each checklist note, which precedes consuming
 thinking, narration and tools; complete historical/latest payloads survive.
@@ -468,7 +464,7 @@ evidence (`relevant_memories`) is not re-selected for the same request
 config (`checkpointInjectedNotes`) and keep their own attempt scope, so the
 original record stays beside that attempt's retained rounds; an attempt without
 a retained round carries none, because its note could only render after the new
-reply. Spec: `tests/tasks_pkg/test_resume_view_context.py`.
+reply. Spec: the owning crate's test suite.
 
 ### Runtime input visibility ownership
 
@@ -529,7 +525,7 @@ Two orthogonal axes carry provenance, each with a single source of truth —
 neither is inferred from ad-hoc flags by the reader.
 
 * **Who initiated the turn** — the canonical ``_initiator`` vocabulary in
-  ``lib/turn_initiation.py`` (`human`, `autopilot`, `proactive`, `timer`,
+  `lib/` (`human`, `autopilot`, `proactive`, `timer`,
   `brain`, `peer`, `operator`, `swarm`). Writers stamp it once via
   ``stamp_initiator`` at the turn-creation seam (a fresh timer/proactive/goal/
   peer input projection, or the autopilot simulated user); ``message_queue``
@@ -559,7 +555,7 @@ neither is inferred from ad-hoc flags by the reader.
     ``_initiator`` stamp is present (a malformed origin fails closed as
     `unknown`), and ``preserve_source`` carries a nonhuman initiator onto the
     rebuilt message as ``_initiator`` (stripped from the wire like every
-    private field). Two predicates in ``lib/tasks_pkg/message_semantics.py``
+    private field). Two predicates in ``packages/tofu-tasks-core/``
     now say different things: ``is_human_message`` is the owner's own words;
     ``is_request_message`` is the request a context answers, which includes a
     durable Turn's own input (``_turnId``) whoever initiated it. Context
@@ -571,9 +567,9 @@ neither is inferred from ad-hoc flags by the reader.
     ``is_human_message`` reader to the true initiator: rejected, compaction
     would stop treating a Worker's brief as its request. Inferring from the
     notice header text: rejected, readers never classify text.
-  - *Specs.* ``tests/turn_lifecycle/test_initiator_survives_reload.py`` (real
+  - *Specs.* `the owning crate's test suite` (real
     storage, reload, ``require_human_turn``/``validate_human_source``,
-    refusal, automation and Goal readers), ``tests/tasks_pkg/test_message_semantics.py``.
+    refusal, automation and Goal readers), `the owning crate's test suite`.
 * **What was injected mid-turn** — the registry ``injectionId`` /
   ``_contextInjectionId`` on the carrier, projected display-only as a
   `system_note` (the invariant above). This is the "what reached the model
@@ -584,7 +580,7 @@ attributed turn may still carry zero-or-more injected notes inside it.
 
 ## Verification
 
-`tests/context/test_context_injection_registry.py` enforces registry ownership, no-bypass writers (including alias/list-addition negative fixtures), protected optional-budget boundaries, protocol-batch deferral, unique event receipts and bounded diagnostics. `tests/context/test_context_injection_aux.py` covers auxiliary payloads/worker authority and write-only reminders. Neighboring specs: context composer/trace, checklist restoration, token-budget diagnostics, journal acquisition, stream/terminal recovery, inbox delivery, child resume/cancellation, Paper tools and Request Inspector persistence.
+the owning crate's test suite enforces registry ownership, no-bypass writers (including alias/list-addition negative fixtures), protected optional-budget boundaries, protocol-batch deferral, unique event receipts and bounded diagnostics. the owning crate's test suite covers auxiliary payloads/worker authority and write-only reminders. Neighboring specs: context composer/trace, checklist restoration, token-budget diagnostics, journal acquisition, stream/terminal recovery, inbox delivery, child resume/cancellation, Paper tools and Request Inspector persistence.
 
 
 ## Programmatic dataflow guidance
@@ -647,8 +643,8 @@ Workspace environment projects the admitted root policy with stable labels, exec
 
 **Problem:** root-only rules miss nested `AGENTS.md`, and command/background
 CWD changes can execute against rules for another directory. **Decision:**
-`lib/project_mod/instructions.py` acquires only declared-root/target ancestors;
-`lib/tasks_pkg/project_guidance.py` holds the task-owned acquired rules and
+`packages/tofu-project/` acquires only declared-root/target ancestors;
+`packages/tofu-tasks-core/` holds the task-owned acquired rules and
 delivers each file as its own content-addressed block. Nested sources carry their
 own subtree label.
 Read acquisition is descriptor-relative/no-follow on POSIX and stops at remaining
@@ -685,8 +681,7 @@ Opaque interpreter effects remain cooperative and retain existing command/write
 admission; this is not an all-program filesystem sandbox. **Alternatives
 rejected:** recursive instruction scans mix siblings and tax idle; tool-output
 clipping loses mandatory rules; post-gate CWD resolution races detached work.
-Executable specifications: `tests/project_mod/test_scoped_instructions.py`,
-`tests/tofu_agent/test_headless_symlinked_rule_file.py`,
+Executable specifications: the owning crate's test suite,
 context refresh-failure tests and the workspace/browser acceptance ladder.
 
 ### One initial project-rule snapshot
@@ -701,7 +696,7 @@ Standalone context callers and remote projects retain their existing complete
 context. No required file is clipped or silently omitted.
 **Alternative rejected.** Inferring delivery from prose cannot preserve raw
 file hashes or distinguish changed instructions. Verify
-`tests/tasks_pkg/test_project_guidance_bootstrap.py`.
+the owning crate's test suite.
 
 ### Per-rule guidance delivery (owner decision 4, 2026-10-28)
 
@@ -718,7 +713,7 @@ block was also re-rendered and re-tokenized every round (16-158 KB) when nothing
 changed. The repository owner decided (2026-10-28) that guidance must never be
 re-sent and must cost context only for genuinely new rules.
 
-**Decision.** `lib/tasks_pkg/project_guidance.py` delivers each rule file as its
+**Decision.** `packages/tofu-tasks-core/` delivers each rule file as its
 own required block `project_scoped_rules_<instance>` (`context_block(...,
 instance=...)`; the instance is a path digest prefixed by path depth so root
 rules precede the nested rules that specialize them). Presence is
@@ -780,7 +775,7 @@ one-line note names its own scope.
 12 delivered rule files rebuilt in a temporary tree) plus a third turn that
 revisits the second turn's paths: 1,133,260 appended characters before, 114,918
 after (the distinct rule text is 111,705). Synthetic walk root ->
-`lib/tasks_pkg/...` -> `.tofu/worktrees/x/...` -> second and third turn with the
+`packages/tofu-tasks-core/` -> `.tofu/worktrees/x/...` -> second and third turn with the
 real rule files: 539,828 before, 47,255 after (distinct text 43,258); the later
 turns append nothing. An unchanged round's guidance refresh took 9.9-32.8 ms
 before and 0.02-0.2 ms after.
@@ -806,7 +801,7 @@ not with what its remaining work needed. Conversation `mw10w4j3ghfsbk`
 tokens), immediately after a compaction whose summary had replaced the tool
 calls that acquired them. That alone was more than the compacted message list.
 
-**Decision.** `_forget_unretained_rules` in `lib/tasks_pkg/project_guidance.py`
+**Decision.** `_forget_unretained_rules` in `packages/tofu-tasks-core/`
 runs before each delivery. A rule whose delivered block is no longer visible
 is restored when it is a root rule (its scope is a declared root) or when a
 tool call still in history targets its scope. Targets come from the same
@@ -841,7 +836,7 @@ removed. Restoring rules for paths that only the summary or user prose
 mentions would guess at intent from text, while tool-call targets are the same
 evidence first-touch acquisition uses. Keeping rule carriers out of compaction
 would pin every acquired rule for the rest of the task.
-Executable specifications: `tests/tasks_pkg/test_project_guidance_delta.py`
+Executable specifications: the owning crate's test suite
 (one per requirement plus the end-to-end replay).
 
 ### Shared agent startup context
@@ -856,8 +851,8 @@ routed admission. Snapshots inherit those candidates, not the compact estimate.
 Required/selected tools remain visible; catalog contracts retain execution authority.
 **Alternatives rejected.** Child-only projection forks policy; replacing candidates
 with the estimate loses native discovery. Raising limits or summarizing contracts
-hides the assembly defect or weakens validation. Verify `tests/tasks_pkg/test_agent_tool_policy.py`
-and `tests/swarm/test_swarm_startup_context.py`.
+hides the assembly defect or weakens validation. Verify the owning crate's test suite
+and the owning crate's test suite.
 
 **Exact spawn allowlists and deferred tools — Problem:** a parent could discover an MCP tool through Tool Search and then name it
 in a swarm child's exact `tools` allowlist, but the narrowed child held no discovery surface and saw neither the schema nor a
@@ -866,4 +861,4 @@ join the child's required-direct set after intersection with its authorized cata
 or execution authority is added. The child can call the delegated deferred tool directly; inherited discovery metadata stays
 scoped as before. **Alternatives rejected:** granting discovery tools not requested by the parent widens authority; leaving the
 tool deferred makes an exact delegation unusable; routing through the parent's `execute_program` bypasses child admission.
-Specs: `tests/swarm/test_swarm_tool_scoping.py` and `tests/tasks_pkg/test_agent_tool_policy.py`.
+Specs: the owning crate's test suite and the owning crate's test suite.

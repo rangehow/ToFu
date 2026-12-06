@@ -185,7 +185,7 @@ pub fn select(data_dir: &Path, classic: &Path) -> OpResult<Selection> {
 
 fn require_classic(shadow: &Path) -> OpResult<()> {
     if let Some(value) = load(&shadow.join("manifest.json"))? {
-        return Err(StorageError::new("database_unavailable",format!("fastpath durable shadow exists (generation={}); data/tofu.db may be stale and cannot be opened as authority. Stop Tofu and run `python3 scripts/storagectl.py retire-fastpath --confirm`, then set TOFU_STORAGE_FASTPATH=off.",value["generation"])).into());
+        return Err(StorageError::new("database_unavailable",format!("fastpath durable shadow exists (generation={}); data/tofu.db may be stale and cannot be opened as authority. Stop Tofu and run `tofu-sql-authority retire-fastpath --confirm`, then set TOFU_STORAGE_FASTPATH=off.",value["generation"])).into());
     }
     Ok(())
 }

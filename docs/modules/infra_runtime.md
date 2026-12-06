@@ -177,7 +177,6 @@ but no Python application process runs from this repository.
 
 ## Verification
 
-```sh
 cargo test --locked --offline -p tofu-manager -p tofu-cli
 make test-server
 make test-api-core

@@ -137,7 +137,7 @@ that a previous external effect did not occur.
   interval (a tuning knob); revalidating every carried sender (the cost being
   removed, and it refuses every later round of a lead whose already-consumed
   carrier's sender was rebound). Specs:
-  `tests/tasks_pkg/test_message_input_receipt_history.py`.
+  the owning crate's test suite.
 
 ## Recovery support is explicit, not universal
 
@@ -183,10 +183,8 @@ from a successful process restart.
   step already owns the transient schedule).
 - Tests: `swarm::tests::retained_checkpoints_beyond_one_response_stay_recoverable_in_bounded_reads`
   and `resource_exhaustion` in `packages/tofu-db/src/`,
-  `tests/swarm/test_swarm_resumable_recovery.py`,
-  `tests/storage_authority_sql/test_swarm_agent_pages.py`,
-  `tests/server/test_server_startup_recovery.py` and the swarm script in
-  `tests/tofudb/test_tofudb_differential.py`.
+  the owning crate's test suite and the swarm script in
+  the owning crate's test suite.
 
 ### Swarm results outlive their session
 
@@ -219,7 +217,7 @@ from a successful process restart.
   to TTL without naturally occurring matching run and authority evidence.
   Neither diagnostic changes admission or grants input authority.
 - Decision: the conversation-keyed rows remain resumable state. Every settled
-  outcome is also recorded by `lib/swarm/persistence.py` as a portable record
+  outcome is also recorded by `packages/tofu-swarm/` as a portable record
   keyed by owner, `swarm_run_id` and agent ID (owner, tenant, conversation,
   run, agent, role, objective, status, final answer, errors, usage and record
   time); the master records it before publishing `<swarm-update>`, which now
@@ -248,9 +246,9 @@ from a successful process restart.
   owner-scoped documents in SQL and native TofuDB); recording only at
   teardown (an agent settling after an abort, or a crash, would be missed).
 - Growth and retention: [STORAGE_OPERATIONS.md](STORAGE_OPERATIONS.md#swarm-run-result-retention).
-  Tests: `tests/swarm/test_swarm_run_results.py` (TTL eviction, new-wave
+  Tests: the owning crate's test suite (TTL eviction, new-wave
   replacement, cross-wave fetch, owner and conversation isolation, retained
-  rows on a failed record) and `tests/swarm/test_swarm_absent_tenant_scope.py`
+  rows on a failed record) and the owning crate's test suite
   (restart recovery and pre-tenant rows for a personal owner).
 
 ### Swarm continuation is result-driven
@@ -286,9 +284,9 @@ from a successful process restart.
   autonomous flows, and differs from Coordinator continuation for no
   authority reason: continuations already carry no human authority); waking
   without new results (spurious loops with nothing to act on).
-- Tests: `tests/swarm/test_swarm_failure_continuation.py`, and
+- Tests: the owning crate's test suite, and
   `TestAutoContinueGuardrails` and `TestContinuationWaveChain` in
-  `tests/swarm/test_swarm_async.py`.
+  the owning crate's test suite.
 
 ## Verification and cost boundaries
 

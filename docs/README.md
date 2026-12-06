@@ -14,7 +14,6 @@ resident task owner, `tofu-core-rs` executes one agent round, `tofu-db` is the
 native storage authority, `tofu-sql-authority` is the SQL sidecar, and `tofu`
 (`tofu-cli`) with `tofu-manager` is the operator and lifecycle surface.
 
-```text
 tofu (CLI) ──> tofu-manager ──> tofu-server
                                   ├─ tofu-front-host      HTTP / SSE / WS
                                   ├─ tofu-execution-host   task start/steer/abort
@@ -75,7 +74,7 @@ of enumerating `packages/` by hand.
 ## Source, generated output and retained data
 
 See [`WORKSPACE_HYGIENE.md`](WORKSPACE_HYGIENE.md) for the current source trees,
-retained data under `lib/`, the live `lib/.project_sessions` undo store, local
+retained data under `lib/`, the live lib/.project_sessions undo store, local
 caches and the 2026-12-07 archive location.
 
 - Edit browser behavior in `frontend/src/`; edit styles in
@@ -88,8 +87,8 @@ caches and the 2026-12-07 archive location.
   capability taxonomy, design-system bibles, longform calibration, token
   vocabularies). The untracked Python-era tree around them is not source; see
   "Historical path warning" below.
-- `designs/`, `evaluations/`, `benchmarks/` and `docs/evidence/` are design,
-  evaluation and evidence inputs, not runtime owners.
+- `designs/`, `evaluations/` and `benchmarks/` are design/evaluation inputs, not
+  runtime owners. `docs/evidence/` retains only the retirement ledger.
 - `data/`, `logs/`, `uploads/`, `output/` and `target/` are runtime or build
   state and are never edited as source.
 
@@ -97,7 +96,7 @@ caches and the 2026-12-07 archive location.
 
 The Python application was retired on 2026-12-04. Some deep authority and
 evidence documents still name its files (`lib/**/*.py`, `routes/*.py`,
-`scripts/*.py`, `tests/**/*.py`) or its commands (`pytest`, `make test-deps`).
+`scripts/*.py`, `tests/**/*.py`) or its commands (`the test suite`, `make test-deps`).
 Treat those references as historical unless `git ls-files` lists the exact
 path. Current owners are the crates in `PACKAGE_MAP.md`, the contracts under
 `contracts/`, and the `make` targets above. Migration rationale and retained

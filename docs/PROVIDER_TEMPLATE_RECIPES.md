@@ -1,6 +1,6 @@
 # Provider offering recipes
 
-**Owner:** `lib/provider/provider_template_recipes.py`
+**Owner:** lib/provider/provider_template_recipes.py
 **Machine contract:** `contracts/provider_offering_recipe_v1.schema.json`
 **Bundled sources:** `lib/model_info/data/*.json` (package catalog), then
 `static/provider_templates/*.json` (deployment overrides), then
@@ -34,7 +34,6 @@ profiles. See [Model inheritance](MODEL_REGISTRATION.md#declared-inference-profi
 
 ## Authored shape
 
-```json
 {
   "recipe_version": "tofu.provider-offering-recipe/v1",
   "key": "example-relay",
@@ -159,10 +158,10 @@ replace an already installed managed Codex ProviderAccess either.
 
 ## Dynamic feed
 
-**Owner:** `lib/provider/provider_template_feed.py`
+**Owner:** lib/provider/provider_template_feed.py
 **Cache:** `data/config/provider_template_feed.json` (machine-written; holds
 no secrets and inherits the `data/` export exclusion)
-**Spec:** `tests/providers/test_provider_template_feed.py`
+**Spec:** the owning crate's test suite
 
 `PUBLIC_CATALOGS` is the allowlisted endpoint authority: OpenRouter,
 Cerebras, SambaNova and OVHcloud update only their OWN templates, and only
@@ -227,7 +226,7 @@ Safety and resource bounds:
   ([intake workflow](MODEL_REGISTRATION.md#new-model-intake-workflow)).
 - `retired_model_ids` remains the authored kill-switch. Cross-template
   authored retirement consistency and world-catalog pruning are pinned by
-  `tests/model_routing/test_world_catalog_sync.py`; removing a stale provider seed is not
+  the owning crate's test suite; removing a stale provider seed is not
   itself a global retirement declaration.
 - `TOFU_TEMPLATE_FEED=0` disables both refresh and merging (the test default).
   Bootstrap stays stdlib-only and uses authored seeds without this feed.
@@ -265,7 +264,7 @@ cannot add package files. Decision: bootstrap locates the user tier through
 already places the staged provider draft. Alternative rejected: importing
 `lib.config_dir` into bootstrap, which breaks its stdlib-only repair
 contract. Specification:
-`tests/providers/test_provider_template_recipes.py::test_user_tier_drop_in_reaches_both_pickers`.
+`tests/::test_user_tier_drop_in_reaches_both_pickers`.
 
 ## Bootstrap projection
 
@@ -292,7 +291,7 @@ unselected rows to drop instead of where to cut. Alternative rejected:
 removing the bound, because staged rows are richer than raw `/models` rows
 and an unbounded draft can outgrow the importer's 4 MiB read limit.
 Specification:
-`tests/server/test_bootstrap_model_catalog.py::test_bootstrap_stage_bound_never_drops_the_chosen_models`.
+`tests/::test_bootstrap_stage_bound_never_drops_the_chosen_models`.
 The importer then applies the same ranked part as Settings discovery, keeping
 the staged default and pinned rows
 ([Oversized listings](MODEL_REGISTRATION.md#oversized-listings)).
@@ -324,7 +323,7 @@ repository boundary; it is never included in the public template or bundle.
    resources through bounded CAS; user policy fields survive refresh.
 5. Successful import deletes the stage. A missing credential leaves it intact
    for an idempotent retry.
-6. After setup, `lib/llm_dispatch/provider_catalog_sync.py` keeps the
+6. After setup, `packages/tofu-llm-dispatch/` keeps the
    configured provider current: on a bounded cadence it re-lists the
    provider's authenticated `/models` and CAS-appends NEW wire identities as
    pending offerings. The pass is strictly add-only (existing rows —
@@ -340,7 +339,7 @@ repository boundary; it is never included in the public template or bundle.
    models** (`import_listed_models`) shares the add-only append and ledger
    for one provider, but neither automatic bound applies and it restores
    models the sweep had dismissed; the opt-out does not disable it.
-7. Independently, `lib/model_routing/template_supply.py` converges every
+7. Independently, `packages/tofu-model-routing/` converges every
    INSTALLED access that fingerprint-matches a template toward a fresh
    install of that template, so a card added last month picks up recipes
    shipped in a later template revision (e.g. gemini-3.8-flash on the
@@ -424,7 +423,7 @@ repository boundary; it is never included in the public template or bundle.
    Deployment. Alternative rejected: one access-wide header dictionary cannot
    be right for a gateway whose faces select different serving providers.
    Specification:
-   `tests/model_routing/test_template_supply_sync.py::test_template_probe_sends_each_face_only_its_own_headers`.
+   `tests/::test_template_probe_sends_each_face_only_its_own_headers`.
 
 ## CatPaw Credit-Hub gateway (catpaw.json)
 
@@ -437,11 +436,11 @@ the Claude Code identity line, or whose `X-Working-Dir` header is
 missing/empty (HTTP 400 "Request is not allowed"); `X-Client-Token` /
 `X-Timestamp` and the other CLI headers are NOT validated. Those two
 fingerprints are applied at the wire boundary by
-`lib/llm/catpaw_gateway.py`, keyed on the base-url host — no per-template
+`packages/tofu-llm/`, keyed on the base-url host — no per-template
 `extra_headers` are needed. The roster mirrors the CatPaw whitelist from the
 internal CatPaw doc; probes verified 2026-09-09 for kimi-k3, glm-5.3 and
 deepseek-v4-pro over both streaming and non-streaming paths
-(`tests/llm/test_catpaw_gateway.py`).
+(the owning crate's test suite).
 
 ## DemonRoute relay (demonroute.json)
 
@@ -481,7 +480,7 @@ interchangeable with the same vendor's pay-as-you-go keys and base URLs.
 Problem: an authored subscription roster becomes stale while the provider's
 authenticated `/models` listing is fresh at Connect time. Decision:
 `subscription-plans.ts` probes the plan endpoint with the pasted key before
-staging; `lib/provider/subscription_catalog.py` writes the secret-free
+staging; lib/provider/subscription_catalog.py writes the secret-free
 normalized listing as a same-key JSON drop-in under
 `<config_path>/provider_templates/`. The existing hot-reloaded four-layer
 catalog makes that last-good snapshot the static cold-start list until the next
@@ -490,15 +489,15 @@ account, and the snapshot never carries the key or claims official Model
 facts. A missing or malformed snapshot falls back to the authored template.
 Alternatives rejected: editing tracked package data at runtime, deriving
 wire IDs from another provider's catalog, and adding a TTL or opt-in flag.
-Specification: `tests/providers/test_subscription_catalog_baseline.py` and
-`tests/providers/test_subscription_settings_cards.py`.
+Specification: the owning crate's test suite and
+the owning crate's test suite.
 
 Every subscription template is a multi-account product. Each pasted plan key
 becomes one routing credential and one account of the same template; the
 account card lists aliases, default selection, provider meters and
 Remove/Replace-key actions, and routing rotates across ready keys. A second key
 never creates a second Provider, roster or disconnect identity
-(`lib/oauth/plan_accounts.py`, `contracts/oauth_accounts_v1.schema.json`).
+(`packages/tofu-oauth/`, `contracts/oauth_accounts_v1.schema.json`).
 
 | Template | OpenAI-compatible endpoint | Source |
 |---|---|---|
@@ -535,7 +534,7 @@ plan to answer at all. Cell probes mint a fresh one-request session instead of
 borrowing a live conversation's key. The roster omits free-tier models because
 OpenCode documents those as available only inside OpenCode, while other
 harnesses receive HTTP 403. That omission is enforced at the catalogue
-boundary too: `/models` returns 37 rows, and `lib/model_info/catalog_supply.py`
+boundary too: `/models` returns 37 rows, and `lib/model_info/`
 admits only the 27 paid chat-face rows, so an authenticated probe cannot
 re-introduce the four free-tier, three decision and three embedding entries
 (`docs/MODEL_REGISTRATION.md`, "Chat supply in a provider catalogue"). All 27
@@ -584,8 +583,8 @@ OpenCode Go roster's `qwen4-max`, `muse-spark-1.2`, `MiniMax-M3.1-Flash`,
 documentation, so every model in `opencode_go` now admits as `ready`. Terms per
 plan and the owner's steps live in
 [auth_providers_billing.md](modules/auth_providers_billing.md#coding-plan-subscriptions);
-the specifications are `tests/providers/test_subscription_plan_templates.py`
-and `tests/model_routing/test_opencode_go_model_registration.py`.
+the specifications are the owning crate's test suite
+and the owning crate's test suite.
 
 ## Migration guardrails
 
@@ -595,8 +594,7 @@ and `tests/model_routing/test_opencode_go_model_registration.py`.
   tokens with an explicit USD/CNY authority currency.
 - Preserve the provider protocol and exact wire IDs; they belong to v2
   Connections and Deployments, not the logical model.
-- Verify changes with `tests/providers/test_provider_template_recipes.py`,
-  `tests/model_routing/test_model_routing_contract.py`, `tests/model_routing/test_model_routing_bootstrap.py`
+- Verify changes with the owning crate's test suite
   and the focused provider-feed and browser-picker specifications.
 
 Provider model addition keeps identity and request names separate. An exact

@@ -60,7 +60,10 @@ fn authorized_wires<'a>(document: &'a Value, credential: &Value) -> Vec<&'a str>
     };
     if bound.next().is_some()
         || endpoint["provider_access_id"] != access_id
-        || endpoint["protocol"] != "openai"
+        || !matches!(
+            endpoint["protocol"].as_str(),
+            Some("openai" | "openai_chat")
+        )
         || !endpoint["base_url"].as_str().is_some_and(known_base)
     {
         return Vec::new();
@@ -119,6 +122,16 @@ pub(super) async fn handle(
             request_id,
         )
     };
+    let registration_required = || {
+        v4_problem_with_code(
+            method,
+            StatusCode::BAD_REQUEST,
+            "subscription_account_supply_unavailable",
+            "First link requires one maintained, registered OpenAI text model",
+            path,
+            request_id,
+        )
+    };
     let network_unavailable = || {
         v4_problem_with_code(
             method,
@@ -165,6 +178,9 @@ pub(super) async fn handle(
     let tenant = tenant_id_str(Some(principal));
     let scope = model_routing_boundary(owner, &tenant);
     let stored = match routes.query("model_routing.get", scope.clone()).await {
+        Ok(stored) if stored.is_null() && expected == 0 && account_id.is_none() => {
+            return registration_required()
+        }
         Ok(stored) if stored.is_null() && expected == 0 => return unavailable(),
         Ok(stored) if stored.is_null() => {
             return v4_conflict(method, "Model-routing revision changed", path, request_id)
@@ -178,9 +194,18 @@ pub(super) async fn handle(
     if revision != expected {
         return v4_conflict(method, "Model-routing revision changed", path, request_id);
     }
-    let document = Value::Object(document.clone());
-    let Some(rows) = document[ACCOUNT_FIELD].as_array() else {
-        return unavailable();
+    let mut document = Value::Object(document.clone());
+    if account_id.is_none() && plan_access(&document, COMPANION).is_none() {
+        let Some(registered) = super::credit_registration::prepare_first_link(routes, &document)
+        else {
+            return registration_required();
+        };
+        document = registered;
+    }
+    let rows = match document.get(ACCOUNT_FIELD) {
+        Some(Value::Array(rows)) => rows.as_slice(),
+        None if account_id.is_none() => &[],
+        _ => return unavailable(),
     };
     let (credential, credential_id) = if let Some(account_id) = account_id {
         let mut matching = rows.iter().filter(|row| row["account_id"] == account_id);
@@ -358,7 +383,7 @@ pub(super) async fn handle(
         else {
             return invalid();
         };
-        let mut all_accounts = rows.clone();
+        let mut all_accounts = rows.to_vec();
         all_accounts.push(added.clone());
         candidate[ACCOUNT_FIELD] = json!(all_accounts);
         json!({"revision":next,"account_id":id})

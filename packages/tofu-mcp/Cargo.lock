@@ -2328,6 +2328,7 @@ dependencies = [
  "tofu-db",
  "tofu-knowledge-studio",
  "tofu-memory",
+ "tofu-oauth",
  "tofu-orchestration",
  "tofu-paper",
  "tofu-process-identity",
@@ -2473,6 +2474,23 @@ dependencies = [
  "serde_yaml",
  "sha2 0.10.9",
  "unicode-normalization",
+ "uuid",
+]
+
+[[package]]
+name = "tofu-oauth"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "chrono",
+ "getrandom 0.2.17",
+ "hex",
+ "percent-encoding",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
  "uuid",
 ]
 

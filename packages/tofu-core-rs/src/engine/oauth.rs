@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
+use tofu_oauth::providers::kimi_identity_headers;
 use tofu_storage_client::StorageV2Client;
 
 use super::cancel::CancelToken;
@@ -127,6 +128,40 @@ impl fmt::Debug for OAuthTokenRecord {
 }
 
 impl OAuthTokenRecord {
+    fn identity_headers(&self) -> Vec<(String, String)> {
+        if self.provider != OAuthProviderKind::Kimi {
+            return Vec::new();
+        }
+
+        static HOST: LazyLock<(String, String)> = LazyLock::new(|| {
+            (
+                std::env::var("HOSTNAME").unwrap_or_default(),
+                std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+            )
+        });
+        let model = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
+        kimi_identity_headers(
+            include_str!("../../../../VERSION").trim(),
+            &HOST.0,
+            &model,
+            HOST.1.trim(),
+            &self.device_id,
+        )
+        .into_iter()
+        .filter_map(|(name, value)| value.as_str().map(|value| (name, value.to_owned())))
+        .collect()
+    }
+
+    pub(super) fn model_headers(&self) -> Vec<(String, String)> {
+        let identity = self.identity_headers();
+        let mut headers = self.extra_headers.clone();
+        headers.retain(|(name, _)| {
+            !identity.iter().any(|(field, _)| name.eq_ignore_ascii_case(field))
+        });
+        headers.extend(identity);
+        headers
+    }
+
     pub fn needs_refresh(&self, now_unix_secs: f64) -> bool {
         if self.access_token.trim().is_empty() {
             return true;
@@ -268,6 +303,7 @@ pub trait OAuthRefreshTransport: Send + Sync {
         url: &str,
         content_type: &str,
         body: &[u8],
+        identity_headers: &[(String, String)],
     ) -> Result<OAuthHttpResponse, String>;
 }
 
@@ -283,11 +319,13 @@ impl OAuthRefreshTransport for RustlsOAuthRefreshTransport {
         url: &str,
         content_type: &str,
         body: &[u8],
+        identity_headers: &[(String, String)],
     ) -> Result<OAuthHttpResponse, String> {
-        let headers = vec![
+        let mut headers = vec![
             ("Content-Type".to_owned(), content_type.to_owned()),
             ("Accept".to_owned(), "application/json".to_owned()),
         ];
+        headers.extend_from_slice(identity_headers);
         let resp = http_fetch(
             &self.web_config,
             "POST",
@@ -531,7 +569,12 @@ impl OAuthTokenManager {
         let (content_type, body) = build_refresh_body(&record);
         let response = self
             .transport
-            .post_refresh(&record.token_url, content_type, &body)
+            .post_refresh(
+                &record.token_url,
+                content_type,
+                &body,
+                &record.identity_headers(),
+            )
             .map_err(|err| {
                 RouteResolveError::new(
                     RouteResolveErrorKind::StorageUnavailable,

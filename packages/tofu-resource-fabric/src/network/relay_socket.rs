@@ -4,6 +4,7 @@ use super::public_page::{PublicPage, PublicPageHead, PublicPageReply, PublicWebR
 use crate::changes::PublicWebReview;
 use crate::observations::ObservationRequest;
 use crate::placement_advice::AdviceRequest;
+use crate::workspace::WorkspaceRequirements;
 use crate::workspace_execution::{CommandServiceReview, CommandServiceReviews, NamedServiceReview, WorkspaceExecReply, WorkspaceExecRequest};
 use crate::workspace_file::{FilePrefix, WorkspaceFileRequest, WorkspaceReadRequest};
 use crate::workspace_mutation::{WorkspaceMutationRequest, WorkspaceUploadRequest};
@@ -22,21 +23,50 @@ use std::time::Duration;
 pub struct HomeWorkspaceCommand {
     directory: OwnedFd,
     lease: OwnedFd,
+    metadata: HomeWorkspaceMetadata,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HomeWorkspaceMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     workspace_address: Option<String>,
+    inherited: WorkspaceRequirements,
 }
 
 impl HomeWorkspaceCommand {
     pub fn new(directory: OwnedFd, lease: OwnedFd) -> Self {
-        Self { directory, lease, workspace_address: None }
+        Self { directory, lease, metadata: HomeWorkspaceMetadata::default() }
     }
 
     pub fn with_workspace_address(mut self, address: String) -> Self {
-        self.workspace_address = Some(address);
+        self.metadata.workspace_address = Some(address);
         self
     }
 
     pub fn workspace_address(&self) -> Option<&str> {
-        self.workspace_address.as_deref()
+        self.metadata.workspace_address.as_deref()
+    }
+
+    pub fn with_inherited_requirements(mut self, requirements: WorkspaceRequirements) -> Self {
+        self.metadata.inherited = requirements;
+        self
+    }
+
+    pub fn inherited_requirements(&self) -> &WorkspaceRequirements {
+        &self.metadata.inherited
+    }
+
+    pub fn reply_payload(&self) -> io::Result<Vec<u8>> {
+        let payload = if self.metadata.inherited.is_empty() {
+            self.workspace_address().unwrap_or_default().as_bytes().to_vec()
+        } else {
+            serde_json::to_vec(&self.metadata).map_err(io::Error::other)?
+        };
+        if payload.len() > MAX_REPLY_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "The workspace command reply exceeds the resource frame size."));
+        }
+        Ok(payload)
     }
 
     pub fn directory_path(&self) -> std::path::PathBuf {
@@ -55,7 +85,13 @@ impl HomeWorkspaceCommand {
         let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(2))];
         let mut control = SendAncillaryBuffer::new(&mut space);
         assert!(control.push(SendAncillaryMessage::ScmRights(&fds)));
-        let tag = if self.workspace_address.is_some() { b"W" } else { b"L" };
+        let tag = if !self.metadata.inherited.is_empty() {
+            b"R"
+        } else if self.workspace_address().is_some() {
+            b"W"
+        } else {
+            b"L"
+        };
         match sendmsg(stream, &[IoSlice::new(tag)], &mut control, SendFlags::NOSIGNAL)? {
             1 => Ok(()),
             _ => Err(io::ErrorKind::WriteZero.into()),
@@ -88,7 +124,7 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
         return Err(io::ErrorKind::InvalidData.into());
     }
     match first[0] {
-        b'L' | b'W' => {
+        b'L' | b'W' | b'R' => {
             let [directory, lease] = <[OwnedFd; 2]>::try_from(fds)
                 .map_err(|_| io::ErrorKind::InvalidData)?;
             if rustix::fs::FileType::from_raw_mode(rustix::fs::fstat(&directory)?.st_mode)
@@ -99,13 +135,22 @@ pub fn receive_workspace_dispatch(mut stream: UnixStream) -> io::Result<Workspac
                 return Err(io::ErrorKind::InvalidData.into());
             }
             let mut command = HomeWorkspaceCommand::new(directory, lease);
-            if first[0] == b'W' {
-                let mut address = String::new();
-                stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_string(&mut address)?;
-                if address.len() > MAX_REPLY_BYTES || crate::workspace::parse_workspace_uri(&address).is_err() {
+            if first[0] != b'L' {
+                let mut payload = Vec::new();
+                stream.take(MAX_REPLY_BYTES as u64 + 1).read_to_end(&mut payload)?;
+                if payload.len() > MAX_REPLY_BYTES {
                     return Err(io::ErrorKind::InvalidData.into());
                 }
-                command = command.with_workspace_address(address);
+                if first[0] == b'W' {
+                    let address = String::from_utf8(payload).map_err(io::Error::other)?;
+                    command = command.with_workspace_address(address);
+                } else {
+                    command.metadata = serde_json::from_slice(&payload).map_err(io::Error::other)?;
+                    command.metadata.inherited.validate().map_err(io::Error::other)?;
+                }
+                if command.workspace_address().is_some_and(|address| crate::workspace::parse_workspace_uri(address).is_err()) {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
             }
             Ok(WorkspaceDispatch::Local(command))
         }

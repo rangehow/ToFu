@@ -14,6 +14,8 @@ Authority by API surface:
 - **HTTP surface**: `api_v1.yaml` is canonical for every registered
   first-party HTTP/WebSocket operation (OpenAPI operation plus its
   `x-tofu-route` record). Rust handlers implement the operations.
+  OpenAPI paths use `{parameter}`. Native `x-tofu-route.rule` captures use
+  `<parameter>`, as verified by the generator before it emits either index.
   `make contracts` derives `api_endpoint_index_v1.json` and the Rust wire and
   authorization metadata from `api_v1.yaml`. The `v1` in the file names
   identifies the document schema.

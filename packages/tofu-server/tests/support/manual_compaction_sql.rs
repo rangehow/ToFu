@@ -183,3 +183,47 @@ pub(super) fn read_frame(socket: &mut TcpStream) -> std::io::Result<Vec<u8>> {
     socket.read_exact(&mut bytes[4..])?;
     Ok(bytes)
 }
+
+#[test]
+fn sidecar_relay_propagates_idle_authority_eof() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let sidecar = Sidecar::start(&super::scratch("sidecar-relay-idle-eof"));
+    let open = |port| {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(super::HTTP_RESPONSE_TIMEOUT))
+            .unwrap();
+        let deadline = SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
+            + super::HTTP_RESPONSE_TIMEOUT;
+        let request = serde_json::json!({
+            "protocol": "storage.v1",
+            "auth": TOKEN,
+            "request_id": "sqlite-idle-eof",
+            "deadline_unix_ms": deadline.as_millis() as u64,
+            "kind": "query",
+            "operation": "system.health",
+            "payload": {},
+            "keep_alive": true,
+        });
+        let message = serde_json::to_vec(&request).unwrap();
+        stream.write_all(&(message.len() as u32).to_be_bytes()).unwrap();
+        stream.write_all(&message).unwrap();
+        let response: Value = serde_json::from_slice(&read_frame(&mut stream).unwrap()[4..]).unwrap();
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(
+            response["keep_alive"]["idle_timeout_ms"],
+            tofu_sql_authority::server::FRAME_TIMEOUT.as_millis() as u64,
+            "{response}"
+        );
+        stream
+    };
+    let mut direct = open(sidecar.server_port);
+    let mut relayed = open(sidecar.authority.port);
+    let mut byte = [0];
+    assert_eq!(direct.read(&mut byte).unwrap(), 0);
+    assert_eq!(
+        relayed.read(&mut byte).expect("relay should forward idle authority EOF"),
+        0
+    );
+}

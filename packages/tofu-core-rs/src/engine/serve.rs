@@ -3480,11 +3480,12 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     if deadline_notice {
         attempt_config.insert("tools".into(), json!([]));
     }
-    let no_tools = project_consultation::NoTools;
+    let no_tools = project_consultation::NoTools { planner };
     let tool_port: &dyn ToolPort = match (&file_worker, &automation_mcp) {
+        _ if planner => &no_tools,
         (Some(worker), _) => worker,
         (None, Some(scope)) => scope,
-        (None, None) if planner || consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
+        (None, None) if consultation.is_some() || staged_automation_agent || deadline_notice => &no_tools,
         (None, None) => &tools,
     };
     let file_schemas = file_worker.as_ref().map(|worker| {
@@ -3569,7 +3570,6 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
         enable_tool_input_repair: true,
         tool_schemas: file_schemas.as_ref().or_else(|| consultation.is_none().then_some(&tools.tool_schemas)),
         enable_streaming_tool_exec,
-        planner_text_only: planner,
         emit_round_usage: true,
         approval_gate: approval_gate.as_ref().map(|g| g as &dyn ApprovalGatePort),
     };

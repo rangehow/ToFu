@@ -111,8 +111,6 @@ pub struct RuntimeOptions<'a> {
     /// Speculatively execute safe `EffectClass::ReadOnly` tool calls on OS
     /// threads while the provider response is still streaming (attempt == 0).
     pub enable_streaming_tool_exec: bool,
-    /// Reject provider tool output before announcing or starting any call.
-    pub planner_text_only: bool,
     /// Emit contracted `round_usage` events after each accepted round.
     pub emit_round_usage: bool,
     /// Optional human-approval gate checked before mutating tool entry.
@@ -577,7 +575,7 @@ impl Loop<'_> {
                 .begin_request(in_refused_tool_loop)
                 .to_string();
             let mut request = ProviderRequest {
-                allow_tools: !self.runtime.planner_text_only,
+                allow_tools: !self.ports.tools.planner_text_only(),
                 model,
                 messages: self.trace.messages.clone(),
                 round,
@@ -602,7 +600,7 @@ impl Loop<'_> {
             let provider = self.ports.provider;
             let tools = self.ports.tools;
             let cancel = self.cancel;
-            let planner_text_only = self.runtime.planner_text_only;
+            let planner_text_only = tools.planner_text_only();
             let enable_spec = !planner_text_only && self.runtime.enable_streaming_tool_exec
                 && attempt == 0
                 && self.tool_limit.is_none();

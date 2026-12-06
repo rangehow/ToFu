@@ -1,7 +1,7 @@
 //! Generate a proposal through the public API without admitting any tool.
 use super::checkpoint_continue::wait_for_resident_attempt;
 use super::knowledge_batch_upload::json_response;
-use super::plan_execution::start_plan_resident;
+use super::plan_execution::{start_plan_resident, start_plan_resident_with};
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
 use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_turn_record};
@@ -41,14 +41,26 @@ fn verify(sqlite: bool) {
     let (tx, requests) = mpsc::channel();
     let marker = root.join("model-requested-write");
     let shell = format!("touch -- '{}'", marker.display());
+    let old_resident = std::env::var_os("TOFU_PLANNER_BASELINE_RESIDENT").map(PathBuf::from);
+    let old_resident_expected = old_resident.is_some();
     let provider = thread::spawn(move || {
-        for case in ["propose", "unsolicited", "ordinary", "execute"] {
+        let cases = old_resident_expected
+            .then_some("old-barrier")
+            .into_iter()
+            .chain(["propose", "unsolicited", "ordinary", "execute"]);
+        for case in cases {
             let (wire, _) = listener.accept().unwrap();
             wire.set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT))
                 .unwrap();
             let mut wire = BufReader::new(wire);
             tx.send(read_request(&mut wire)).unwrap();
-            if case == "unsolicited" {
+            if case == "old-barrier" {
+                send(
+                    &mut wire,
+                    json!({"content":"Ordinary Turn from the older resident."}),
+                    "stop",
+                );
+            } else if case == "unsolicited" {
                 send(
                     &mut wire,
                     json!({"content":PROPOSAL,"tool_calls":[{
@@ -69,7 +81,10 @@ fn verify(sqlite: bool) {
             }
         }
     });
-    let (mut resident, log) = start_plan_resident(&root, address);
+    let (mut resident, mut log) = match &old_resident {
+        Some(executable) => start_plan_resident_with(executable, &root, address, "old-resident"),
+        None => start_plan_resident(&root, address),
+    };
     let post = |path: &str, body: Value| {
         let response = request_with_body(server.address, "POST", path, None, &body.to_string());
         assert!(!response.is_empty(), "{}", server.stderr.lock().unwrap());
@@ -105,6 +120,39 @@ fn verify(sqlite: bool) {
     assert_eq!(planned["turn"]["kind"], "plan");
     assert!(planned["turn"]["projection"]["proposedPlan"].is_null());
     let attempt = planned["attempt"]["attemptId"].as_str().unwrap();
+    let task = planned["attempt"]["taskId"].as_str().unwrap();
+    let job = || {
+        client
+            .query(
+                "worker_job.get",
+                json!({"task_id":task,"user_id":1}).as_object(),
+                None,
+                None,
+            )
+            .unwrap()
+    };
+    assert_eq!(job()["taskKind"], "conversation-planner");
+    if old_resident_expected {
+        let barrier = submit("managed-old-barrier", false);
+        let barrier_attempt = barrier["attempt"]["attemptId"].as_str().unwrap();
+        wait_for_resident_attempt(&client, barrier_attempt, &mut resident, &log);
+        let ordinary_wire = requests.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+        assert!(
+            ordinary_wire["messages"]
+                .to_string()
+                .contains("managed-old-barrier"),
+            "{ordinary_wire}"
+        );
+        assert_eq!(
+            read_attempt(&client, 1, attempt, false).unwrap()["status"],
+            "pending"
+        );
+        let waiting = job();
+        assert_eq!(waiting["status"], "queued", "{waiting}");
+        assert_eq!(waiting["claimOwner"], "", "{waiting}");
+        drop(resident);
+        (resident, log) = start_plan_resident(&root, address);
+    }
     let admitted = read_attempt(&client, 1, attempt, true).unwrap();
     assert!(admitted["config"]["_conversationExecutionIdentity"]["capabilities"].is_null());
     wait_for_resident_attempt(&client, attempt, &mut resident, &log);

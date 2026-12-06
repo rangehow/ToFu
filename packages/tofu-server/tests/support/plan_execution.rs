@@ -172,10 +172,19 @@ fn verify(sqlite: bool) {
 }
 
 pub(super) fn start_plan_resident(root: &Path, address: SocketAddr) -> (RunningServer, PathBuf) {
+    start_plan_resident_with(&std::env::current_exe().unwrap(), root, address, "resident")
+}
+
+pub(super) fn start_plan_resident_with(
+    executable: &Path,
+    root: &Path,
+    address: SocketAddr,
+    name: &str,
+) -> (RunningServer, PathBuf) {
     let state = root.join("data/execution-service.json");
-    let log = root.join("resident.stderr");
+    let log = root.join(format!("{name}.stderr"));
     let mut resident = RunningServer {
-        child: Command::new(std::env::current_exe().unwrap())
+        child: Command::new(executable)
             .args([
                 "--ignored",
                 "--exact",

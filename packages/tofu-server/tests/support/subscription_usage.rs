@@ -98,19 +98,21 @@ fn assert_subscription_usage(root: PathBuf, connection: Value) {
     let server = start_server_at_connection(root, connection, |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
-    let data = json_response(&get(server.address, "/api/v4/oauth/usage"), 200);
+    let reply = json_response(&get(server.address, "/api/v4/oauth/usage"), 200);
+    let data = &reply["data"];
     assert_eq!(data["source"], "local_record", "{data}");
     assert_eq!(data["conversationsScanned"], 2, "{data}");
     assert_eq!(data["providers"]["codex"]["requests"], 1, "{data}");
     assert_eq!(data["providers"]["codex"]["tokens"], 17, "{data}");
     assert_eq!(data["providers"]["codex"]["costUsd"], 0.125, "{data}");
-    let inventory = json_response(
+    let reply = json_response(
         &get(
             server.address,
             "/api/v4/oauth/accounts?provider=antigravity",
         ),
         200,
     );
+    let inventory = &reply["data"];
     assert_eq!(inventory["revision"], 1, "{inventory}");
     let account = &inventory["usage"]["accounts"]["oa_fixture"];
     assert_eq!(account["requests"], 1, "{inventory}");

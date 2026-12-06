@@ -440,6 +440,17 @@ dialog.devices-wizard-shell { width: min(640px, calc(100vw - 2 * var(--space-4))
 }
 .resource-catalog__detail p, .resource-catalog__facts { margin: 0; }
 
+.resource-workspace-facts {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--space-2) var(--space-4);
+  align-items: baseline;
+  width: 100%;
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.resource-workspace-facts dd { margin: 0; }
+
 .resource-observations .devices-fabric__kv {
   align-items: baseline;
 }

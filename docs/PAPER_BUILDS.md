@@ -272,7 +272,7 @@ owner and its supported tenant scope. Discovery never creates an identity.
 Selecting a local file registers its exact source through that same scope.
 Re-selecting the source reuses the registered identity and applies the
 selection through the existing conversation settings compare-and-set.
-Discovery and selection require an explicit tenant to match the configured
+When the request names a tenant, discovery and selection require it to match the configured
 TofuDB tenant. Opening a document from a bound TofuDB tenant applies the
 same check before reading the retained record.
 SQLite and default-scope credentials retain their existing owner binding.

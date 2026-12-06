@@ -724,18 +724,57 @@ fn verify_kimi_code_key(
     assert!(!reply.contains(KEY));
     let added = json_response(&reply, 200)["data"].clone();
     assert_eq!(added["revision"], 1);
-    let snapshot = query(
-        "model_routing.get",
-        json!({"owner_user_id":1,"tenant_id":tenant}),
+    let scope = json!({"owner_user_id":1,"tenant_id":tenant});
+    let snapshot = query("model_routing.get", scope.clone());
+    let document = &snapshot["document"];
+    assert_eq!(document["providers"][0]["provider_id"], "kimi_code");
+    assert_eq!(
+        document["connections"][0]["base_url"],
+        "https://api.kimi.com/coding/v1"
+    );
+    assert_eq!(document["models"][0]["registration_state"], "ready");
+    assert_eq!(document["models"][0]["creator_id"], "moonshot");
+    assert_eq!(document["models"][0]["context_window"], 1048576);
+    assert_eq!(document["offerings"][0]["context_window"], 262144);
+    assert_eq!(document["deployments"].as_array().unwrap().len(), 1);
+    assert_eq!(document["deployments"][0]["wire_model_id"], "k3.1-pro");
+    assert_eq!(document["deployments"][0]["probe_status"], "unprobed");
+    assert_eq!(
+        document["credentials"][0]["authorization"]["models"],
+        json!([
+            {"creator_id":"moonshot","model_id":"kimi-k3.1-pro"}
+        ])
     );
     assert_eq!(
-        snapshot["document"]["providers"][0]["provider_id"],
+        document["subscription_accounts"][0]["provider"],
         "kimi_code"
     );
+    let mut reference = scope.clone();
+    reference["secret_reference"] = document["credentials"][0]["secret_reference"].clone();
+    let secret = query("model_routing.secret.get", reference);
+    assert!(secret["ciphertext"].as_str().unwrap().starts_with("gAAAA"));
+    assert!(!secret.to_string().contains(KEY));
     assert_eq!(catalog.calls(), "kimi-first\n");
+
     drop(server);
-    let cold = inventory(&start());
+    let restarted = start();
+    let cold = inventory(&restarted);
     assert_eq!(cold["revision"], 1);
     assert_eq!(cold["accounts"][0]["account_id"], added["account_id"]);
     assert_eq!(cold["accounts"][0]["method"], "api_key");
+    assert_eq!(cold["accounts"][0]["status"], "authorized");
+    let mut duplicate = body.clone();
+    duplicate["expected_revision"] = json!(1);
+    json_response(
+        &request_with_body(
+            restarted.address,
+            "POST",
+            ACTIONS,
+            Some(ADMIN),
+            &duplicate.to_string(),
+        ),
+        409,
+    );
+    assert_eq!(catalog.calls(), "kimi-first\n");
+    assert_eq!(query("model_routing.get", scope), snapshot);
 }

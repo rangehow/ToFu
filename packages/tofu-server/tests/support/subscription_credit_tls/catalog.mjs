@@ -14,7 +14,7 @@ const wrongWireKey = 'credit-rotation-wrong-wire-synthetic-only';
 const wire = 'credit-rotation-fixture-wire';
 const path = name => join(root, name);
 const openssl = (...args) => execFileSync('openssl', args, {cwd: root, stdio: 'ignore'});
-writeFileSync(path('tls.ext'), 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:api.openai.com\nextendedKeyUsage=serverAuth\n');
+writeFileSync(path('tls.ext'), 'basicConstraints=critical,CA:FALSE\nsubjectAltName=DNS:api.openai.com,DNS:api.kimi.com\nextendedKeyUsage=serverAuth\n');
 openssl('req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=ToFu credit fixture',
   '-addext', 'basicConstraints=critical,CA:TRUE', '-keyout', 'ca-key.pem', '-out', 'ca.pem');
 openssl('req', '-new', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=api.openai.com', '-keyout', 'tls-key.pem', '-out', 'tls.csr');
@@ -24,6 +24,24 @@ openssl('x509', '-req', '-in', 'tls.csr', '-CA', 'ca.pem', '-CAkey', 'ca-key.pem
 const catalog = serveHttps({key: readFileSync(path('tls-key.pem')), cert: readFileSync(path('tls-cert.pem'))}, async (req, res) => {
   if (!req.headers.authorization) {
     res.writeHead(401).end();
+    return;
+  }
+  if (req.headers.host === 'api.kimi.com' && req.method === 'GET' && req.url === '/coding/v1/models') {
+    if (req.headers['x-msh-platform'] !== 'tofu' || !req.headers['user-agent']?.startsWith('Tofu/')) {
+      appendFileSync(path('calls'), 'unexpected-kimi-identity\n');
+      res.writeHead(400).end();
+      return;
+    }
+    const k = req.headers.authorization;
+    if (k === 'Bearer kimi-plan-first-synthetic-only') {
+      appendFileSync(path('calls'), 'kimi-first\n');
+      res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [
+        {id: 'k3.1-pro'}, {id: 'unregistered-kimi-plan-model'}
+      ]}));
+    } else {
+      appendFileSync(path('calls'), 'kimi-rejected\n');
+      res.writeHead(401).end();
+    }
     return;
   }
   if (req.method !== 'GET' || req.url !== '/v1/models' || req.headers.host !== 'api.openai.com') {
@@ -64,7 +82,7 @@ const catalog = serveHttps({key: readFileSync(path('tls-key.pem')), cert: readFi
 await new Promise(resolve => catalog.listen(0, '127.0.0.1', resolve));
 const proxy = serveHttp((_, res) => res.writeHead(405).end());
 proxy.on('connect', (req, client, head) => {
-  if (req.url !== 'api.openai.com:443') {
+  if (!['api.openai.com:443', 'api.kimi.com:443'].includes(req.url)) {
     client.end('HTTP/1.1 403 Forbidden\r\n\r\n');
     return;
   }

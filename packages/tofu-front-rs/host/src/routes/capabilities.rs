@@ -236,33 +236,65 @@ pub(crate) fn read_features_flags(routes: &NativeRoutes) -> Map<String, Value> {
     let mut pptx = env_bool("PPTX_TRANSLATE_ENABLED", false);
     let mut cache_ext = env_bool("CACHE_EXTENDED_TTL", false);
     let mut debug_mode = env_bool("DEBUG_MODE", false);
-    let mut optimizer = env_bool("OPTIMIZER_ENABLED", true);
     let artifacts = env_bool("ARTIFACTS_ENABLED", true);
 
     let features_path = routes.config_dir().join("features.json");
-    if let Ok(text) = std::fs::read_to_string(&features_path) {
-        if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&text) {
-            if let Some(v) = saved.get("pptx_translate_enabled").and_then(Value::as_bool) {
-                pptx = v;
-            }
-            if let Some(v) = saved.get("cache_extended_ttl").and_then(Value::as_bool) {
-                cache_ext = v;
-            }
-            if let Some(v) = saved.get("debug_mode").and_then(Value::as_bool) {
-                debug_mode = v;
-            }
-            if let Some(v) = saved.get("optimizer_enabled").and_then(Value::as_bool) {
-                optimizer = v;
-            }
+    let saved = read_features_file(&features_path);
+    if let Some(saved) = &saved {
+        if let Some(v) = saved.get("pptx_translate_enabled").and_then(Value::as_bool) {
+            pptx = v;
+        }
+        if let Some(v) = saved.get("cache_extended_ttl").and_then(Value::as_bool) {
+            cache_ext = v;
+        }
+        if let Some(v) = saved.get("debug_mode").and_then(Value::as_bool) {
+            debug_mode = v;
         }
     }
     let mut out = Map::new();
     out.insert("pptx_translate_enabled".to_owned(), Value::Bool(pptx));
     out.insert("cache_extended_ttl".to_owned(), Value::Bool(cache_ext));
     out.insert("debug_mode".to_owned(), Value::Bool(debug_mode));
-    out.insert("optimizer_enabled".to_owned(), Value::Bool(optimizer));
+    out.insert(
+        "optimizer_enabled".to_owned(),
+        Value::Bool(resolve_optimizer_enabled(routes, saved.as_ref())),
+    );
     out.insert("artifacts_enabled".to_owned(), Value::Bool(artifacts));
     out
+}
+
+pub(crate) fn optimizer_enabled(routes: &NativeRoutes) -> bool {
+    let saved = read_features_file(&routes.config_dir().join("features.json"));
+    resolve_optimizer_enabled(routes, saved.as_ref())
+}
+
+fn read_features_file(path: &Path) -> Option<Map<String, Value>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn resolve_optimizer_enabled(routes: &NativeRoutes, saved: Option<&Map<String, Value>>) -> bool {
+    if let Ok(raw) = std::env::var("TOFU_OPTIMIZER_ENABLED") {
+        let raw = raw.trim().to_ascii_lowercase();
+        if !raw.is_empty() {
+            return !matches!(raw.as_str(), "0" | "false" | "no" | "off");
+        }
+    }
+    if let Ok(raw) = std::env::var("OPTIMIZER_ENABLED") {
+        let raw = raw.trim().to_ascii_lowercase();
+        if !raw.is_empty() {
+            return matches!(raw.as_str(), "1" | "true" | "yes" | "on");
+        }
+    }
+    saved
+        .and_then(|saved| saved.get("optimizer_enabled"))
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            // Older Rust versions read the switch from config.json.
+            let legacy = read_features_file(&routes.config_dir().join("config.json"))?;
+            legacy.get("optimizer_enabled")?.as_bool()
+        })
+        .unwrap_or(true)
 }
 
 fn read_relay_summary(routes: &NativeRoutes) -> Value {

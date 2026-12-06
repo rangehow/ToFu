@@ -7538,5 +7538,10 @@
   "trading.clearHoldingsResult": "제거됨 {deleted}개, 확인 필요 {conflicts}개.",
   "trading.assetSearch": "종목 검색",
   "trading.assetSearchPartial": "시장 검색 서비스 중 하나를 사용할 수 없습니다.",
-  "trading.assetSearchEmpty": "일치하는 종목이 없습니다."
+  "trading.assetSearchEmpty": "일치하는 종목이 없습니다.",
+  "trading.replayPerformance": "리플레이 성과",
+  "trading.replayEquity": "최종 순자산",
+  "trading.replayReturn": "총수익률",
+  "trading.replayDrawdown": "최대 낙폭",
+  "trading.replayDailyEquity": "순자산"
 }

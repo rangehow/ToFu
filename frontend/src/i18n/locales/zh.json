@@ -7538,5 +7538,10 @@
   "trading.clearHoldingsResult": "已移除 {deleted} 项，需核对 {conflicts} 项。",
   "trading.assetSearch": "搜索标的",
   "trading.assetSearchPartial": "部分市场目录暂不可用。",
-  "trading.assetSearchEmpty": "没有找到匹配的标的。"
+  "trading.assetSearchEmpty": "没有找到匹配的标的。",
+  "trading.replayPerformance": "回放表现",
+  "trading.replayEquity": "期末净值",
+  "trading.replayReturn": "总收益率",
+  "trading.replayDrawdown": "最大回撤",
+  "trading.replayDailyEquity": "净值"
 }

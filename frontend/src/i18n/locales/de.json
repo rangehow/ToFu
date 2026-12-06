@@ -7538,5 +7538,10 @@
   "trading.clearHoldingsResult": "Entfernt: {deleted}. Zu prüfen: {conflicts}.",
   "trading.assetSearch": "Wertpapiere suchen",
   "trading.assetSearchPartial": "Ein Marktkatalog ist derzeit nicht verfügbar.",
-  "trading.assetSearchEmpty": "Keine passenden Wertpapiere gefunden."
+  "trading.assetSearchEmpty": "Keine passenden Wertpapiere gefunden.",
+  "trading.replayPerformance": "Wiedergabeergebnis",
+  "trading.replayEquity": "Endwert",
+  "trading.replayReturn": "Gesamtrendite",
+  "trading.replayDrawdown": "Maximaler Rückgang",
+  "trading.replayDailyEquity": "Portfoliowert"
 }

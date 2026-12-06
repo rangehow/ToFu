@@ -7538,5 +7538,10 @@
   "trading.clearHoldingsResult": "削除済み {deleted} 件、確認が必要な項目 {conflicts} 件。",
   "trading.assetSearch": "銘柄を検索",
   "trading.assetSearchPartial": "市場カタログの一部を利用できません。",
-  "trading.assetSearchEmpty": "該当する銘柄が見つかりません。"
+  "trading.assetSearchEmpty": "該当する銘柄が見つかりません。",
+  "trading.replayPerformance": "リプレイ成績",
+  "trading.replayEquity": "終了時の純資産",
+  "trading.replayReturn": "総収益率",
+  "trading.replayDrawdown": "最大ドローダウン",
+  "trading.replayDailyEquity": "純資産"
 }

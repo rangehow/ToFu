@@ -128,7 +128,7 @@ pub(super) async fn visit_owned_rows(
     table: &str,
     visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    visit_owned_projection(routes, owner, table, None, visit).await
+    visit_owned_projection(routes, owner, table, None, None, visit).await
 }
 
 /// Read an archive family with its narrow storage projection. A verified
@@ -139,7 +139,16 @@ pub(super) async fn visit_sim_archive(
     archive: Archive,
     visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
-    match visit_owned_projection(routes, owner, archive.table(), Some(INDEX_ONLY), visit).await {
+    match visit_owned_projection(
+        routes,
+        owner,
+        archive.table(),
+        None,
+        Some((INDEX_ONLY, Value::Bool(true))),
+        visit,
+    )
+    .await
+    {
         Err(ReadError::Storage(error)) if error.code == PLUGIN_INCOMPATIBLE => {
             if manifest_is_missing(routes, owner).await? {
                 Ok(())
@@ -151,17 +160,40 @@ pub(super) async fn visit_sim_archive(
     }
 }
 
+pub(super) async fn visit_replay_steps(
+    routes: &NativeRoutes,
+    owner: u64,
+    run: &str,
+    visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
+) -> Result<(), ReadError> {
+    use tofu_contracts::trading_replay_read::{PERFORMANCE_STEPS, STEP_TABLE};
+    use tofu_storage_client::contract::trading_replay_step_prefix;
+    let prefix = trading_replay_step_prefix(owner, run).ok_or(ReadError::InvalidReceipt)?;
+    visit_owned_projection(
+        routes,
+        owner,
+        STEP_TABLE,
+        Some(prefix),
+        Some((PERFORMANCE_STEPS, json!(run))),
+        visit,
+    )
+    .await
+}
+
 /// Visit verified owned records in storage key order, with an optional
 /// storage-side projection that keeps every field of the primary key.
 async fn visit_owned_projection(
     routes: &NativeRoutes,
     owner: u64,
     table: &str,
-    projection: Option<&'static str>,
+    prefix: Option<String>,
+    projection: Option<(&'static str, Value)>,
     mut visit: impl FnMut(&Value, u64) -> Result<(), ReadError>,
 ) -> Result<(), ReadError> {
     let scope = trading_owned_table(table).ok_or(ReadError::InvalidReceipt)?;
-    let prefix = trading_owner_prefix(owner, table).ok_or(ReadError::InvalidReceipt)?;
+    let prefix = prefix
+        .or_else(|| trading_owner_prefix(owner, table))
+        .ok_or(ReadError::InvalidReceipt)?;
     let limit = trading_list_limit();
     let mut payload = Map::from_iter([
         ("key_prefix".into(), json!(prefix)),
@@ -172,8 +204,8 @@ async fn visit_owned_projection(
         ("limit".into(), json!(limit)),
         ("user_id".into(), json!(owner)),
     ]);
-    if let Some(projection) = projection {
-        payload.insert(projection.into(), Value::Bool(true));
+    if let Some((projection, value)) = projection {
+        payload.insert(projection.into(), value);
     }
     let mut last = String::new();
     loop {
@@ -194,7 +226,7 @@ async fn visit_owned_projection(
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let key = trading_row_key(owner, table, &key_parts).ok_or(ReadError::InvalidReceipt)?;
-            if key <= last {
+            if key <= last || !key.starts_with(&prefix) {
                 return Err(ReadError::InvalidReceipt);
             }
             let data =

@@ -4,10 +4,18 @@ Problem: simulation, backtest and advanced risk reports independently computed
 maximum drawdown. Backtest and risk reporting also repeated adjacent returns
 and sample variance, despite having different surrounding policies.
 
-Decision: Rust `src/metrics.rs` owns the shared arithmetic for the native plugin.
+Decision: Rust `src/metrics.rs` owns return and variance arithmetic for the native plugin. The shared Rust contracts crate owns maximum drawdown.
 This leaf has explicit input series, no I/O, no retained
 state and no mutation. Existing report entry points retain admission, rates,
 annualization, downstream metrics, rounding and output shapes.
+
+The native replay report derives return from the first accepted equity and
+uses the same drawdown function exported by `tofu-contracts::trading_equity`.
+The report runs on completed and cancelled receipts, excludes annualization,
+and checks chronological frontiers against the terminal header version.
+This makes a missing accepted day an integrity error. Financial totals come
+from the last accepted day’s cumulative accounting.
+
 
 | Policy | Historical simulation | Backtest report | Advanced risk report |
 | --- | --- | --- | --- |

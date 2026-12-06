@@ -1809,7 +1809,14 @@ impl SessionTransport for SqlSession {
                 ));
             }
         }
-        let optimizer_read = self.backend == "sqlite"
+        use tofu_db::optimizer_fetch_quality as quality;
+        let native_fetch_quality = payload.contains_key(quality::FLAG);
+        if native_fetch_quality
+            && (self.backend != "sqlite" || !quality::owns_operation(self.owner, operation, payload))
+        {
+            return Ok(refusal("database_forbidden", "Optimizer fetch-quality request escaped its scope"));
+        }
+        let optimizer_read = !native_fetch_quality && self.backend == "sqlite"
             && matches!(
                 operation,
                 "optimizer.proposal.list" | "optimizer.proposal.get" | "optimizer.action.for_proposal"
@@ -2139,6 +2146,8 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
+        } else if native_fetch_quality {
+            Some(if operation == quality::ACTIVE { "query" } else { "command" })
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
             || account_command || optimizer_review || optimizer_rejection || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create
             || settled_edit || live_guidance.is_some() {

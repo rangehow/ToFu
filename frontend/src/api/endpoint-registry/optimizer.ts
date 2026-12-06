@@ -21,9 +21,9 @@ export function createOptimizerEndpoints(ports: EndpointPorts) {
   const optimizer = {
     evidence: () => get<OptimizerEvidence>('/api/v4/optimizer/evidence'),
     proposals: (limit: number)        => get('/api/v4/optimizer/proposals', { query: { limit: limit || 60 } }),
-    approve:   (id: string)           => post(`/api/v4/optimizer/proposals/${encodeURIComponent(id)}/approve`, undefined),
+    approve:   (id: string)           => post(`/api/v4/optimizer/proposals/${encodeURIComponent(id)}/approve`, undefined, { onError: "throw" }),
     reject:    (id: string, reason: string)   => post(`/api/v4/optimizer/proposals/${encodeURIComponent(id)}/reject`, { reason: reason || '' }),
-    revert:    (id: string)           => post(`/api/v4/optimizer/proposals/${encodeURIComponent(id)}/revert`, undefined),
+    revert:    (id: string)           => post(`/api/v4/optimizer/proposals/${encodeURIComponent(id)}/revert`, undefined, { onError: "throw" }),
     newRunKey: ports.newIdempotencyKey,
     runNow: (input?: OptimizerRunInput, key = ports.newIdempotencyKey()) =>
       post<OptimizerRun>('/api/v4/optimizer/run-now', input ?? {}, {

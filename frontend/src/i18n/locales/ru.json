@@ -2092,7 +2092,7 @@
   "optimizer.rejectPrompt": "Причина отклонения предложения (необязательно):",
   "optimizer.rejectTitle": "Отметить как отклоненное",
   "optimizer.revert": "↩ Откатить",
-  "optimizer.revertConfirm": "Откатить это примененное изменение? Базовая конфигурация будет восстановлена, а lib.SKIP_DOMAINS (или аналогичный параметр) будет перезагружен без перезапуска.",
+  "optimizer.revertConfirm": "Отозвать это одобренное правило качества загрузки?",
   "optimizer.revertTitle": "Отменить это изменение",
   "optimizer.revertedToday": "Отменено / истекло сегодня",
   "optimizer.runUnconfirmed": "Не удалось подтвердить ответ оптимизатора.",

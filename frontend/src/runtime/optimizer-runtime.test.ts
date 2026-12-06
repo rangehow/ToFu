@@ -23,6 +23,10 @@ it('renders native proposals and loads scoped evidence only on request', async (
     proposals: vi.fn(async () => ({proposals: [{
       id: 'history-1', title: 'Retained proposal', status: 'pending_review',
       created_at: new Date().toISOString(),
+    }, {
+      id: 'fetch-rule', title: 'Proposed fetch-quality rule', status: 'pending_review',
+      action_type: 'block_search_domain', action_args: {domain: 'example.test', ttl_days: 7},
+      created_at: new Date().toISOString(),
     }]})),
     evidence: vi.fn(async () => ({
       source_coverage: {latest_cost_date: '2026-12-05'},
@@ -48,7 +52,10 @@ it('renders native proposals and loads scoped evidence only on request', async (
 
   await context._refreshOptimizerPanel();
   expect(content.textContent).toContain('Retained proposal');
-  expect(count.textContent).toBe('1');
+  expect(count.textContent).toBe('2');
+  const applyButtons = content.querySelectorAll<HTMLButtonElement>('.opt-btn-approve');
+  expect(applyButtons).toHaveLength(1);
+  expect(applyButtons[0].dataset.proposalId).toBe('fetch-rule');
   expect(optimizer.evidence).not.toHaveBeenCalled();
   const evidenceButton = content.querySelector<HTMLButtonElement>('[data-tofu-action="_optimizerReadEvidence(this)"]')!;
   await context._optimizerReadEvidence(evidenceButton);

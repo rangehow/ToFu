@@ -1982,7 +1982,7 @@
   "optimizer.rejectPrompt": "拒绝此建议的理由（可选）：",
   "optimizer.rejectTitle": "标记为已拒绝",
   "optimizer.revert": "↩ 撤销",
-  "optimizer.revertConfirm": "撤销此次已应用的变更？底层配置将回滚，lib.SKIP_DOMAINS（或类似）会热重载。",
+  "optimizer.revertConfirm": "撤销这条已批准的抓取质量规则？",
   "optimizer.revertTitle": "撤销此次变更",
   "optimizer.revertedToday": "今日已撤销/过期",
   "optimizer.runUnconfirmed": "无法确认优化器的响应。",

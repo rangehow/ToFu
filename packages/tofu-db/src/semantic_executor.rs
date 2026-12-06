@@ -5244,7 +5244,23 @@ fn compile_optimizer(
         Some(Value::Bool(value)) => Ok(*value),
         _ => Err(SemanticExecutionError::InvalidPayload),
     };
+    use tofu_contracts::optimizer_fetch_quality as quality;
+    let native_fetch_quality = payload.contains_key(quality::FLAG);
+    if native_fetch_quality && !quality::owns_operation(owner_user_id, admitted.operation.name, &payload) {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     let request = match admitted.operation.name {
+        quality::APPLY if native_fetch_quality => crate::optimizer::Request::ApplyFetchQuality {
+            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
+            now_unix_ms,
+        },
+        quality::REVERT if native_fetch_quality => crate::optimizer::Request::RevertFetchQuality {
+            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
+            now_unix_ms,
+        },
+        quality::ACTIVE if native_fetch_quality => crate::optimizer::Request::ActiveFetchQuality {
+            now_unix_ms,
+        },
         "optimizer.proposal.create" => crate::optimizer::Request::ProposalCreate {
             proposal: crate::optimizer::Proposal {
                 user_id: owner_user_id,

@@ -2092,7 +2092,7 @@
   "optimizer.rejectPrompt": "この提案を却下する理由（任意）：",
   "optimizer.rejectTitle": "却下済みにする",
   "optimizer.revert": "↩ 取り消し",
-  "optimizer.revertConfirm": "適用済みのこの変更を取り消しますか？基になる設定がロールバックされ、lib.SKIP_DOMAINS（または同等の設定）がホットリロードされます。",
+  "optimizer.revertConfirm": "承認済みの取得品質ルールを取り消しますか？",
   "optimizer.revertTitle": "この変更を元に戻す",
   "optimizer.revertedToday": "本日取り消し済み / 期限切れ",
   "optimizer.runUnconfirmed": "オプティマイザーの応答を確認できませんでした。",

@@ -276,8 +276,10 @@ function _renderOptimizerRow(p) {
 
   let actions = "";
   if (p.status === "pending_review") {
+    const approve = p.action_type === "block_search_domain" ?
+      `<button class="opt-btn opt-btn-approve" data-proposal-id="${id}" data-tofu-action="_optApprove(this.dataset.proposalId)" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>` : "";
     actions = `
-      <button class="opt-btn opt-btn-approve" data-proposal-id="${id}" data-tofu-action="_optApprove(this.dataset.proposalId)" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
+      ${approve}
       <button class="opt-btn opt-btn-reject" data-proposal-id="${id}" data-tofu-action="_optReject(this.dataset.proposalId)" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
     `;
   } else if (p.status === "applied") {
@@ -309,7 +311,7 @@ async function _optApprove(id) {
       debugLog(`🧭 Approve failed: ${(data && data.error) || "unknown"}`, "error");
     }
   } catch (e) {
-    debugLog(`🧭 Approve error: ${e.message}`, "error");
+    showToast(e.message, "error");
   }
   _refreshOptimizerPanel();
 }
@@ -334,7 +336,7 @@ async function _optRevert(id) {
     if (data?.status === "reverted") debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
     else debugLog(`🧭 Revert failed: ${(data && data.error) || "unknown"}`, "error");
   } catch (e) {
-    debugLog(`🧭 Revert error: ${e.message}`, "error");
+    showToast(e.message, "error");
   }
   _refreshOptimizerPanel();
 }

@@ -3,6 +3,7 @@
 use super::knowledge_batch_upload::json_response;
 use super::*;
 use sha2::{Digest, Sha256};
+use tofu_storage_client::StorageV2Client;
 
 const OWNED: &str = "optimizer-owned-proposal";
 const FOREIGN: &str = "optimizer-other-proposal";
@@ -47,7 +48,7 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
     });
     assert_statuses(&server);
     seed_unconfirmed_actions(seed);
-    assert_action_receipts(&server);
+    assert_action_receipts(&server, &reader);
     let cross_tenant = json_response(
         &request_with_body(
             server.address,
@@ -112,7 +113,8 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
                     operation.as_str(),
                     "optimizer.proposal.list"
                         | "optimizer.proposal.get"
-                        | "optimizer.action.for_proposal"
+                        | "optimizer.action.for_proposal" | "optimizer.action.record"
+                        | "optimizer.action.revert" | "optimizer.action.list"
                 )
         }));
     assert_evidence(&server);
@@ -172,7 +174,7 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
             .command(op, data.as_object(), Some(receipt), None)
             .unwrap()
     });
-    assert_action_receipts(&server);
+    assert_action_receipts(&server, &client);
     assert_run_now_admission(&server);
     assert_evidence(&server);
 }
@@ -253,7 +255,11 @@ fn seed_proposal(
         json!({
             "user_id":owner,"proposal_id":id,"title":title,"rationale":"Stored proposal fixture",
             "created_at":"2026-08-14T10:00:00Z","status":status,
-            "action_type":"block_search_domain","action_args":"{\"domain\":\"fixture.example\"}",
+            "action_type":"block_search_domain","action_args":if id == "optimizer-pending" {
+                r#"{"domain":"native.fixture.example","ttl_days":7}"#
+            } else {
+                r#"{"domain":"fixture.example"}"#
+            },
             "severity":"low","confidence":0.9,"evidence":"[\"saved signal\"]",
         }),
         id,
@@ -341,7 +347,7 @@ fn seed_unconfirmed_actions(seed: impl Fn(&str, Value, &str) -> Value) {
     );
 }
 
-fn assert_action_receipts(server: &RunningServer) {
+fn assert_action_receipts(server: &RunningServer, storage: &StorageV2Client) {
     let post = |proposal: &str, verb: &str, token: Option<&str>| {
         request_with_body(
             server.address,
@@ -370,7 +376,6 @@ fn assert_action_receipts(server: &RunningServer) {
         br#"{"search":{"fetch_skip_domains":["fixture.example","manual.fixture.example"]}}"#;
     std::fs::write(&config_file, config).unwrap();
 
-    let pending = get("optimizer-pending");
     let applied = get(OWNED);
     json_response(&post(OWNED, "approve", None), 401);
     json_response(&post(OWNED, "approve", Some(VIEWER_TOKEN)), 403);
@@ -386,12 +391,32 @@ fn assert_action_receipts(server: &RunningServer) {
         let conflict = json_response(&post(proposal, "approve", Some(OWNER_TOKEN)), 409);
         assert_eq!(conflict["code"], "optimizer_action_unconfirmed");
     }
-    for (proposal, verb) in [("optimizer-pending", "approve"), (OWNED, "revert")] {
-        let refusal = json_response(&post(proposal, verb, Some(OWNER_TOKEN)), 501);
-        assert_eq!(refusal["code"], "optimizer_action_unavailable");
-    }
+    use tofu_contracts::optimizer_fetch_quality as quality;
+    let read_domains = || storage.query(
+        quality::ACTIVE, json!({"user_id":1,(quality::FLAG):true}).as_object(), None, None,
+    ).unwrap();
+    assert_eq!(read_domains(), json!([]), "legacy actions do not issue native rules");
+    let refusal = json_response(&post(OWNED, "revert", Some(OWNER_TOKEN)), 409);
+    assert_eq!(refusal["code"], "optimizer_action_unconfirmed");
     json_response(&post("optimizer-pending", "revert", Some(OWNER_TOKEN)), 400);
-    assert_eq!(get("optimizer-pending"), pending);
+
+    let approve = || json_response(&post("optimizer-pending", "approve", Some(OWNER_TOKEN)), 200);
+    let first = approve();
+    assert_eq!(first["data"]["status"], "applied");
+    assert_eq!(first["data"], approve()["data"]);
+    assert_eq!(get("optimizer-pending")["action_log"]["id"], first["data"]["log_id"]);
+    assert_eq!(read_domains(), json!(["native.fixture.example"]));
+    let foreign = json!({"user_id":2,(quality::FLAG):true});
+    assert_eq!(
+        storage.query(quality::ACTIVE, foreign.as_object(), None, None).unwrap_err().code,
+        "database_forbidden",
+    );
+    let revert = || json_response(&post("optimizer-pending", "revert", Some(OWNER_TOKEN)), 200);
+    let first = revert();
+    assert_eq!(first["data"]["status"], "reverted");
+    assert_eq!(first["data"], revert()["data"]);
+    assert_eq!(get("optimizer-pending")["proposal"]["status"], "reverted");
+    assert_eq!(read_domains(), json!([]));
     assert_eq!(get(OWNED), applied);
     assert_eq!(std::fs::read(config_file).unwrap(), config);
 }

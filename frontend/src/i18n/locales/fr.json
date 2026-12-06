@@ -2092,7 +2092,7 @@
   "optimizer.rejectPrompt": "Motif du rejet de cette proposition (facultatif) :",
   "optimizer.rejectTitle": "Marquer comme rejetée",
   "optimizer.revert": "↩ Annuler",
-  "optimizer.revertConfirm": "Annuler cette modification appliquée ? La configuration sous-jacente sera restaurée et lib.SKIP_DOMAINS (ou équivalent) sera rechargé à chaud.",
+  "optimizer.revertConfirm": "Révoquer cette règle de qualité de lecture approuvée ?",
   "optimizer.revertTitle": "Annuler cette modification",
   "optimizer.revertedToday": "Annulées / expirées aujourd’hui",
   "optimizer.runUnconfirmed": "La réponse de l’optimiseur n’a pas pu être confirmée.",

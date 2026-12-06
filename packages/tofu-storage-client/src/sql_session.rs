@@ -747,6 +747,8 @@ fn paper_build_task_kind(
     }
 }
 
+const COORDINATION_BINDINGS_NAMESPACE: &str = "project.coordination.binding.v1";
+
 fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     let text = |field| payload.get(field).and_then(Value::as_str);
     let Some(suffix) = text("key").and_then(|key| key.strip_prefix(&format!("{owner}:"))) else {
@@ -755,7 +757,7 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
     matches!(
         text("namespace"),
         Some(
-            "project.coordination.binding.v1"
+            COORDINATION_BINDINGS_NAMESPACE
                 | "project.dispatch.v1"
                 | "project.dispatch.stop.v1"
                 | "conversation.pending_abort.v1"
@@ -765,6 +767,48 @@ fn owner_keyed_record(owner: u64, payload: &Map<String, Value>) -> bool {
         && suffix
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn initial_coordination_binding(
+    owner: u64,
+    operation: &str,
+    payload: &Map<String, Value>,
+    command_id: Option<&str>,
+) -> Option<()> {
+    if operation != "record.put"
+        || payload.len() != 4
+        || payload.get("namespace")?.as_str()? != COORDINATION_BINDINGS_NAMESPACE
+        || payload.get("expected_version")?.as_u64()? != 0
+    {
+        return None;
+    }
+    let value = payload.get("value")?.as_object()?;
+    let path = value.get("projectPath")?.as_str()?;
+    if value.len() != 3
+        || value.get("user_id")?.as_u64()? != owner
+        || path.is_empty()
+        || path != path.trim()
+        || path.chars().count() > 4096
+        || path.contains('\0')
+    {
+        return None;
+    }
+    let key = format!("{owner}:{:x}", Sha256::digest(path.as_bytes()));
+    // Match the Project Router's initial provision identity and receipt. A
+    // replacement or clear uses a different identity and its own authority.
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(format!("{key}\0{}\0route-to-project", 0).as_bytes())
+    );
+    let identity = &digest[..32];
+    let receipt = format!(
+        "project-coordination:{:x}",
+        Sha256::digest(format!("{key}\0provision:{identity}").as_bytes())
+    );
+    (payload.get("key")?.as_str()? == key
+        && value.get("conversationId")?.as_str()? == format!("coordinator-{identity}")
+        && command_id == Some(receipt.as_str()))
+        .then_some(())
 }
 
 fn channel_outbox_read_scope(
@@ -1552,7 +1596,7 @@ impl SessionTransport for SqlSession {
             return Ok(refusal("database_forbidden", "My Day goal record escaped the configured owner"));
         }
         let coordination_bindings = operation == "record.list"
-            && payload.get("namespace").and_then(Value::as_str) == Some("project.coordination.binding.v1");
+            && payload.get("namespace").and_then(Value::as_str) == Some(COORDINATION_BINDINGS_NAMESPACE);
         if coordination_bindings && !coordination_binding_list(self.owner, payload) {
             return Ok(refusal("database_forbidden", "Coordination binding list escaped the configured owner"));
         }
@@ -1560,6 +1604,7 @@ impl SessionTransport for SqlSession {
         if project_coordination_read == Some(false) {
             return Ok(refusal("database_forbidden", "Project coordination read escaped the configured owner"));
         }
+        let coordination_provision = initial_coordination_binding(self.owner, operation, payload, command_id).is_some();
         let channel_outbox_read = if self.backend == "sqlite" {
             channel_outbox_read_scope(self.owner, operation, payload)
         } else {
@@ -2161,7 +2206,7 @@ impl SessionTransport for SqlSession {
             Some(if operation == quality::ACTIVE { "query" } else { "command" })
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
             || account_command || optimizer_review || optimizer_rejection || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create
-            || settled_edit || live_guidance.is_some() {
+            || settled_edit || live_guidance.is_some() || coordination_provision {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report
@@ -2340,7 +2385,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !optimizer_run && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !deadline_recovery && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !optimizer_run && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !deadline_recovery && !report_read_update && !report_link_create && !coordination_provision)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -2756,6 +2801,40 @@ mod tests {
             ),
             Some(false)
         );
+    }
+
+    #[test]
+    fn initial_project_router_binding_requires_the_exact_owner_path_identity_and_receipt() {
+        let mut request = json!({
+            "namespace": "project.coordination.binding.v1",
+            "key": "7:4c92ce3babb53d978d3b98d59b1368c1724e365237465ff9cda3b5526d80d05d",
+            "value": {
+                "user_id": 7,
+                "projectPath": "/fixture/project",
+                "conversationId": "coordinator-1285b3f292e1afff76b61d8712ad19f1"
+            },
+            "expected_version": 0
+        });
+        let receipt = "project-coordination:9b7d1ed82e5d2cd354095f017c37bb246d662649c3822695df27cc97cf6a8702";
+        let accepts = |owner, operation, value: &Value, command_id| {
+            initial_coordination_binding(owner, operation, value.as_object().unwrap(), command_id).is_some()
+        };
+        assert!(accepts(7, "record.put", &request, Some(receipt)));
+        assert!(!accepts(8, "record.put", &request, Some(receipt)));
+        assert!(!accepts(7, "record.delete", &request, Some(receipt)));
+        assert!(!accepts(7, "record.put", &request, None));
+        assert!(!accepts(7, "record.put", &request, Some("unrelated-receipt")));
+        for (key, alternate) in [
+            ("user_id", json!(8)),
+            ("projectPath", json!("/fixture/unrelated")),
+            ("conversationId", json!("coordinator-unrelated")),
+        ] {
+            let mut invalid = request.clone();
+            invalid["value"][key] = alternate;
+            assert!(!accepts(7, "record.put", &invalid, Some(receipt)));
+        }
+        request["expected_version"] = json!(1);
+        assert!(!accepts(7, "record.put", &request, Some(receipt)));
     }
 
     #[test]

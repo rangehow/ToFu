@@ -207,6 +207,39 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         return;
     }
+    if confirmation == Confirmation::Lost
+        && std::fs::read(&file).unwrap() != b"updated fixture line\n"
+    {
+        let events = read_all_task_events(&client, task_id).unwrap();
+        let prepared = events
+            .iter()
+            .filter(|entry| {
+                entry["event"]["executionEffect"]["state"] == "entered"
+                    && entry["event"]["executionEffect"]["reconciliation"]["kind"]
+                        == "project_file_write"
+            })
+            .collect::<Vec<_>>();
+        let seen = authority.seen.lock().unwrap();
+        let wire = seen
+            .iter()
+            .filter(|(operation, payload)| {
+                operation == "project_file_write.ack"
+                    || (operation == "turn.event.record"
+                        && payload["task_event"]["event"]["executionEffect"]["reconciliation"]
+                            ["kind"]
+                            == "project_file_write")
+            })
+            .map(|(operation, payload)| {
+                json!([
+                    operation,
+                    payload["task_event"]["sequence"],
+                    payload["projection_patch"]["baseRevision"],
+                    payload["reply"]
+                ])
+            })
+            .collect::<Vec<_>>();
+        panic!("The acknowledged write did not reach disk: model={model}; committed prepared rows={}; wire={wire:?}", prepared.len());
+    }
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
     provider.join().unwrap();
     assert_eq!(
@@ -315,9 +348,20 @@ fn relay_native_authority(address: SocketAddr, drop_commit_ack: bool) -> FakeAut
                     let replies = {
                         let lose_reply = lose_reply.clone();
                         let lost_ack = lost_ack.clone();
+                        let seen = seen.clone();
                         thread::spawn(move || {
                             while let Ok(message) = read_frame(&mut upstream_read) {
                                 if let Message::Response(response) = &message {
+                                    if *lose_reply.lock().unwrap() == Some(response.correlation_id)
+                                    {
+                                        let payload: Value =
+                                            serde_json::from_slice(&response.payload)
+                                                .unwrap_or_default();
+                                        seen.lock().unwrap().push(("project_file_write.ack".into(),json!({
+                                            "reply":{"status":response.status,"errorCode":response.error_code,
+                                                "error":response.error_message,"result":payload}
+                                        })));
+                                    }
                                     if response.status == 0
                                         && *lose_reply.lock().unwrap()
                                             == Some(response.correlation_id)

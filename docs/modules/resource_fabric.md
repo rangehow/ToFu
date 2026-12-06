@@ -1120,13 +1120,16 @@ request with the same service ID.
 **Decision.** Read-only placement and command admission choose among offers
 from current paired providers with usable reachability and support for the
 offer's transport. One remaining endpoint produces a `share_named_service`
-review even if another advertised endpoint is unavailable. Several usable
-endpoints require an explicit selection. The advice carries the logical
-address, current command audience and a digest of the exact endpoint selected
-by placement. Opening the review uses that digest to keep the selected
-endpoint, including when another provider serves it. The exact address
-appears in the owner confirmation. A separate `placement.network`
-query for that address can return the same review. Commands with both
+review even if another advertised endpoint is unavailable. The advice
+carries the logical address, current command audience and a digest for that
+endpoint. When several distinct endpoints are usable, owner-scoped placement
+and typed command refusals provide their canonical addresses and pinned
+requests in `offer_choices`. Ordinary chat shows one selector for each
+ambiguous service in the tool result. It requires an explicit selection and
+groups the selected requests with other pending approvals. Multiple providers
+for the same endpoint yield one choice. Opening the review rechecks the
+selected endpoint by digest, and owner confirmation displays the exact
+destination. A separate `placement.network` query can return the same review. Commands with both
 named service and public page dependencies return the pending reviews
 together before opening listeners or launching a command. Current grants,
 provider readiness and paired tool features are checked again on a later
@@ -1135,6 +1138,11 @@ command attempt.
 The digest adds 82 bytes to a compact JSON request that pins a command offer.
 An individual draft may retain that request in its existing selector field.
 A combined draft stores the resolved endpoint in its existing intent.
+Ambiguous results project one endpoint string and pinned request per
+distinct usable destination. A paired TCP choice for the fixture service
+`multi-route` at `tcp://127.0.0.1:12345` occupies 233 bytes in compact JSON.
+The chooser creates a draft only after the owner selects an endpoint and
+opens the review.
 
 **Alternatives considered.** Choosing among several usable endpoints could
 share a different service than the caller expected. Reopening a review for every

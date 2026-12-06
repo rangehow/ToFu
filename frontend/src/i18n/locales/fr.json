@@ -5959,6 +5959,7 @@
   "tool.notStarted": "Non démarré",
   "tool.resourcesRequireApproval": "Des ressources nécessitent une approbation.",
   "tool.namedServiceConsumerApprovalRequired": "Ce nœud associé doit être autorisé à utiliser le service partagé.",
+  "tool.chooseNamedServiceEndpoint": "Choisir un point de terminaison",
   "tool.namedServiceShareApprovalRequired": "Le partage de ce service nécessite une approbation.",
   "tool.publicWebShareApprovalRequired": "Le partage de cette page publique nécessite une approbation.",
   "tool.publicWebAudienceApprovalRequired": "Le réseau associé doit être autorisé à utiliser cette page publique.",

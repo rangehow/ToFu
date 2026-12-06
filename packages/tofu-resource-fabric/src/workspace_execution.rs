@@ -7,7 +7,7 @@ use crate::workspace::{logical_workspace_uri, ResolvedPath, WorkspaceSelector};
 use crate::workspace_mutation::{MutationReceipt, RemoteMutation};
 use crate::{
     capability::{capability, WORKSPACE_EXEC},
-    changes::{ChangeIntent, NamedServiceAccess, PublicWebReview},
+    changes::{ChangeIntent, NamedServiceAccess, NamedServiceOffer, PublicWebReview},
     network::http_service,
     Inventory,
 };
@@ -165,8 +165,15 @@ impl fmt::Display for WorkspaceExecutionApproval {
 
 impl std::error::Error for WorkspaceExecutionApproval {}
 
-/// A review names the logical service and may pin the route's exact endpoint
-/// through an offer digest. The owner dialog resolves the endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NamedServiceChoice {
+    endpoint: String,
+    digest: String,
+}
+
+/// A review names the logical service and pins an exact destination through
+/// its digest. Several ready destinations require an explicit owner choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedServiceReview {
@@ -176,15 +183,27 @@ pub struct NamedServiceReview {
     grant: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     offer_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    choices: Vec<NamedServiceChoice>,
 }
 
 impl NamedServiceReview {
     pub fn new(service_id: crate::ServiceId, consumer: crate::NodeId) -> Self {
-        Self { service_id, consumer, grant: None, offer_digest: None }
+        Self { service_id, consumer, grant: None, offer_digest: None, choices: Vec::new() }
     }
 
     pub fn for_offer(service_id: crate::ServiceId, consumer: crate::NodeId, offer_digest: String) -> Self {
-        Self { service_id, consumer, grant: None, offer_digest: Some(offer_digest) }
+        Self { offer_digest: Some(offer_digest), ..Self::new(service_id, consumer) }
+    }
+
+    pub fn for_choices(service_id: crate::ServiceId, consumer: crate::NodeId, offers: Vec<NamedServiceOffer>) -> Self {
+        Self {
+            choices: offers.into_iter().map(|offer| NamedServiceChoice {
+                endpoint: offer.endpoint().to_owned(),
+                digest: offer.digest,
+            }).collect(),
+            ..Self::new(service_id, consumer)
+        }
     }
 
     pub fn extend_access(plan: &NamedServiceAccess) -> Self {
@@ -193,6 +212,7 @@ impl NamedServiceReview {
             consumer: plan.request.consumer.clone(),
             grant: Some(plan.request.grant.clone()),
             offer_digest: None,
+            choices: Vec::new(),
         }
     }
 
@@ -221,6 +241,21 @@ impl NamedServiceReview {
         }
         if self.consumer.as_str() != "home" {
             request["paired_nodes"] = json!(true);
+        }
+        if !self.choices.is_empty() {
+            let choices: Vec<_> = self.choices.iter().map(|choice| {
+                let mut request = request.clone();
+                request["offer_digest"] = json!(choice.digest);
+                json!({ "endpoint": choice.endpoint, "review_request": request })
+            }).collect();
+            return json!({
+                "state": "approval_required",
+                "reason": "service_offer_choice_required",
+                "consumer": self.consumer,
+                "target": address,
+                "offer_choices": choices,
+                "next_action": "Ask the user to select an endpoint. Open the owner review with the selected offer's review_request.",
+            });
         }
         json!({
             "state": "approval_required",

@@ -11,6 +11,7 @@
  * (`details.ptool-result-block[data-lazy-tool-result]`,
  * `[data-deferred-tool-body]`) consumed by `../renderers/tool-blocks.ts`.
  */
+import { createField } from '../../../ui';
 import type {
   FreeText, ToolCardChrome, ToolPresentationPorts, ToolPresenter, ToolPresenterContext, ToolSummary,
   WorkDirectory, WorkRecord,
@@ -20,7 +21,7 @@ import { createToolCardEnrichment, type ToolCardEnrichment } from './enrichment'
 import { genericFieldsHtml } from './generic';
 import { chipHtml, debugHtml, escape } from './markup';
 import { readToolView, record, text, type ToolView } from './values';
-import { parseToolResourceReviewRequest, toolResourceReviewPresentation, type ToolResourceReviewRequest, type ResourceReviewOrigin } from '../../presentation/resource-review';
+import { parseToolResourceReviewRequest, resolveToolResourceOfferReview, toolResourceReviewPresentation, type ToolResourceReviewRequest, type ResourceReviewOrigin } from '../../presentation/resource-review';
 
 export type { ToolCardChrome, ToolPresentationPorts } from './contracts';
 
@@ -207,6 +208,24 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
   };
 }
 
+export function mountToolResourceOfferFields(root: ParentNode): void {
+  for (const template of root.querySelectorAll<HTMLTemplateElement>('template[data-tool-resource-offer-field]')) {
+    const choices = Array.from(template.content.querySelectorAll('option'), option => ({
+      value: option.value,
+      label: option.text,
+    }));
+    const { el, control } = createField({
+      label: template.dataset.toolResourceOfferField ?? '',
+      size: 'sm',
+      choices,
+      required: true,
+    }, template.ownerDocument);
+    control.dataset.toolResourceOffer = '';
+    control.setAttribute('required', '');
+    template.replaceWith(el);
+  }
+}
+
 /** Delegated click for a tool card's navigation and review controls. */
 export function handleToolCardClick(
   event: Event,
@@ -216,19 +235,27 @@ export function handleToolCardClick(
 ): void {
   const target = event.target as Partial<Element> | null;
   if (!target || typeof target.closest !== 'function') return;
-  const review = (target as Element).closest<HTMLButtonElement>('button[data-tool-resource-review]');
-  const request = parseToolResourceReviewRequest(review?.dataset.toolResourceReview);
-  if (review && request && openResourceReview) {
+  const review = (target as Element).closest<HTMLButtonElement>(
+    'button[data-tool-resource-review], button[data-tool-resource-offer-review]',
+  );
+  if (review && openResourceReview) {
     event.preventDefault();
     event.stopPropagation();
     if (review.disabled) return;
+    const choices = review.closest<HTMLElement>('[data-tool-resource-offer-choices]');
+    const selects = choices ? Array.from(choices.querySelectorAll<HTMLSelectElement>('select[data-tool-resource-offer]')) : [];
+    if (!selects.every(select => select.reportValidity())) return;
+    const request = choices
+      ? resolveToolResourceOfferReview(review.dataset.toolResourceOfferReview, selects.map(select => select.value))
+      : parseToolResourceReviewRequest(review.dataset.toolResourceReview);
+    if (!request) return;
     const location = review.ownerDocument.defaultView?.location;
     const route = location?.hash;
     review.disabled = true;
     const restore = () => { review.disabled = false; };
     const isCurrent = () => location?.hash === route;
     const turnId = review.closest<HTMLElement>('[data-turn-id]')?.dataset.turnId;
-    const rawRound = review.closest<HTMLElement>('details[data-rn]')?.dataset.rn;
+    const rawRound = review.closest<HTMLElement>('details[data-rn], [data-tool-resource-offer-choices][data-rn]')?.dataset.rn;
     const round = Number(rawRound);
     const opening = activeConversationId && turnId && rawRound && Number.isSafeInteger(round) && round >= 0
       ? openResourceReview(request, isCurrent, { conversation_id: activeConversationId, turn_id: turnId, round })

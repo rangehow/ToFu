@@ -5959,6 +5959,7 @@
   "tool.notStarted": "未開始",
   "tool.resourcesRequireApproval": "承認が必要なリソースがあります。",
   "tool.namedServiceConsumerApprovalRequired": "このペアリング済みノードが共有サービスを使うには承認が必要です。",
+  "tool.chooseNamedServiceEndpoint": "接続先を選択",
   "tool.namedServiceShareApprovalRequired": "このサービスを共有するには承認が必要です。",
   "tool.publicWebShareApprovalRequired": "この公開ページを共有するには承認が必要です。",
   "tool.publicWebAudienceApprovalRequired": "ペアリング済みのネットワークでこの公開ページを使うには承認が必要です。",

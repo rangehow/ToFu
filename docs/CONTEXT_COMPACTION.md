@@ -4,6 +4,12 @@ This guide owns the detailed compaction policy referenced by the
 Automatic compaction bounds the request view without rewriting durable Turns. Working-state summaries retain known repository/root attribution for paths as rootname-relative or original absolute paths. A new task worktree is not evidence that every historical path moved. Unknown attribution stays unresolved; fresh environment mappings govern execution.
 Manual compaction of an idle ordinary conversation writes a persistent summary boundary through the conversation command service, guarded against intervening Turns; a protected (coordinator or coordinated-project) conversation, and any conversation whose task is running, schedules a working-view compaction instead and keeps every canonical Turn. They share summarization and token-budget primitives, never persistence semantics.
 
+The native working-view integration tests exercise both storage authorities.
+Retry cases leave room for the production tool catalog. Explicit-compaction
+cases size the old assistant history from the same retention budget used by
+the resident. Window-pressure and schema-floor cases keep their own smaller
+model windows.
+
 ### Unified Rust context ledger (foundation)
 
 **Problem:** the legacy paths split large tool output at two independent

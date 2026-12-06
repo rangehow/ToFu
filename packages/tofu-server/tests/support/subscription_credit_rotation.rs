@@ -15,6 +15,7 @@ const ACCOUNT: &str = "oa_ae5328e9a59e921e664c9ac69d1fa663";
 const OLD_REFERENCE: &str = "mrs_credit_rotation_prior_fixture";
 const NEW_KEY: &str = "credit-rotation-new-synthetic-only";
 const ADD_KEY: &str = "credit-add-new-synthetic-only";
+const FIRST_KEY: &str = "credit-first-link-synthetic-only";
 const RACE_KEY: &str = "credit-rotation-race-synthetic-only";
 const WRONG_WIRE_KEY: &str = "credit-rotation-wrong-wire-synthetic-only";
 const BASE: &str = "https://api.openai.com/v1";
@@ -110,7 +111,7 @@ fn tofudb_subscription_credit_rotation() {
     );
 }
 
-fn seed(tenant: &str, command: impl Fn(&str, Value, &str) -> Value) {
+fn seed_operator(tenant: &str, command: &impl Fn(&str, Value, &str) -> Value) {
     command(
         "credential.create",
         json!({
@@ -121,6 +122,10 @@ fn seed(tenant: &str, command: impl Fn(&str, Value, &str) -> Value) {
         }),
         "credit-rotation-admin",
     );
+}
+
+fn seed(tenant: &str, command: impl Fn(&str, Value, &str) -> Value) {
+    seed_operator(tenant, &command);
     assert_eq!(
         command(
             "model_routing.secret.put",
@@ -443,4 +448,192 @@ fn verify(
     json_response(&refusal, 400);
     assert_eq!(raw(), multiple_wires);
     assert_eq!(catalog.calls(), "unrelated\nrace\naccepted\nadded\n");
+}
+
+#[test]
+#[ignore = "requires Node, OpenSSL, and rustc for the offline loopback TLS catalog"]
+fn sqlite_subscription_credit_first_link() {
+    let root = scratch("sqlite-subscription-credit-first-link");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    verify_first_link(
+        root,
+        json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"}),
+        "",
+        |op, payload, id| sidecar.seed(op, payload, id),
+        |op, payload| sidecar.query_fixture(op, payload),
+    );
+}
+
+#[test]
+#[ignore = "requires TOFUDB_CERTIFICATION_BIN, Node, OpenSSL, and rustc for the offline TLS catalog"]
+fn tofudb_subscription_credit_first_link() {
+    let root = scratch("tofudb-subscription-credit-first-link");
+    let authority = start_native_authority(&root, false);
+    let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
+        "ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify_first_link(
+        root,
+        connection,
+        "1",
+        |op, payload, id| {
+            client
+                .command(op, payload.as_object(), Some(id), None)
+                .unwrap()
+        },
+        |op, payload| client.query(op, payload.as_object(), None, None).unwrap(),
+    );
+}
+
+fn verify_first_link(
+    root: PathBuf,
+    connection: Value,
+    tenant: &str,
+    commit: impl Fn(&str, Value, &str) -> Value,
+    query: impl Fn(&str, Value) -> Value,
+) {
+    seed_operator(tenant, &commit);
+    let mut input = json!({
+        "contract_version":"tofu.model-routing/v2","revision":1,
+        "creators":[{"creator_id":"openai","name":"OpenAI"}],
+        "models":[{"creator_id":"openai","model_id":"gpt-4.1-mini","display_name":"GPT-4.1 mini",
+            "capabilities":["text","vision"],"context_window":1047576,"registration_state":"ready",
+            "inference_profile":{"reasoning":{"support":"unsupported","wire_format":"none"}}}],
+        "providers":[],"provider_accesses":[],"connections":[],"credentials":[],"offerings":[],
+        "deployments":[],"subscription_accounts":[],"revocation_history":[],
+    });
+    assert_eq!(
+        commit(
+            "model_routing.commit",
+            json!({"owner_user_id":1,"tenant_id":tenant,
+        "expected_revision":0,"updated_at":1.0,"document":input}),
+            "credit-first-registration"
+        )["revision"],
+        1
+    );
+    let catalog = LocalCatalog::start(&root);
+    let config = root.join("data/config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("server_config.json"), "{}").unwrap();
+    let start = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            catalog.configure(command);
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env(
+                    "TOFU_PROJECT_PATH",
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .canonicalize()
+                        .unwrap(),
+                );
+        })
+    };
+    let server = start();
+    let inventory = |server: &RunningServer| {
+        json_response(
+            &request_with_token(server.address, "GET", INVENTORY, Some(ADMIN)),
+            200,
+        )["data"]
+            .clone()
+    };
+    assert_eq!(inventory(&server)["accounts"], json!([]));
+    let mut body = json!({"action":"add","provider":"codex","method":"api_credit","api_key":FIRST_KEY,
+        "alias":"First official key","expected_revision":1});
+    let incomplete = request_with_body(
+        server.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    assert_eq!(
+        json_response(&incomplete, 400)["code"],
+        "subscription_account_supply_unavailable"
+    );
+    assert_eq!(catalog.calls(), "");
+    let references = query(
+        "model_routing.secret.list",
+        json!({"owner_user_id":1,"tenant_id":tenant}),
+    );
+    assert_eq!(references, json!([]));
+    input["models"][0]["quality_rank"] = json!(30);
+    input["revision"] = json!(2);
+    assert_eq!(
+        commit(
+            "model_routing.commit",
+            json!({"owner_user_id":1,"tenant_id":tenant,
+        "expected_revision":1,"updated_at":2.0,"document":input}),
+            "credit-first-complete-registration"
+        )["revision"],
+        2
+    );
+    body["expected_revision"] = json!(2);
+    let reply = request_with_body(
+        server.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    assert!(!reply.contains(FIRST_KEY));
+    let added = json_response(&reply, 200)["data"].clone();
+    assert_eq!(added["revision"], 3);
+    assert!(added["account_id"].as_str().is_some());
+    assert_eq!(catalog.calls(), "first-link\n");
+    let snapshot = query(
+        "model_routing.get",
+        json!({"owner_user_id":1,"tenant_id":tenant}),
+    )["document"]
+        .clone();
+    assert_eq!(snapshot["models"], input["models"]);
+    assert_eq!(snapshot["creators"], input["creators"]);
+    assert_eq!(snapshot["providers"][0]["provider_id"], "sub_credit_codex");
+    assert_eq!(snapshot["connections"][0]["base_url"], BASE);
+    assert_eq!(snapshot["connections"][0]["protocol"], "openai_chat");
+    assert_eq!(snapshot["offerings"][0]["identity_state"], "confirmed");
+    assert_eq!(
+        snapshot["offerings"][0]["model"]["model_id"],
+        "gpt-4.1-mini"
+    );
+    assert_eq!(snapshot["deployments"].as_array().unwrap().len(), 1);
+    assert_eq!(snapshot["deployments"][0]["wire_model_id"], "gpt-4.1-mini");
+    assert_eq!(snapshot["deployments"][0]["probe_status"], "unprobed");
+    assert_eq!(
+        snapshot["credentials"][0]["authorization"]["models"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let secret = query(
+        "model_routing.secret.get",
+        json!({"owner_user_id":1,"tenant_id":tenant,
+        "secret_reference":snapshot["credentials"][0]["secret_reference"]}),
+    );
+    assert!(secret["ciphertext"].as_str().unwrap().starts_with("gAAAA"));
+    assert!(!secret.to_string().contains(FIRST_KEY));
+    assert_eq!(
+        snapshot["subscription_accounts"][0]["account_id"],
+        added["account_id"]
+    );
+    assert_eq!(snapshot["subscription_accounts"][0]["is_default"], true);
+    drop(server);
+    let restarted = start();
+    let cold = inventory(&restarted);
+    assert_eq!(cold["revision"], 3);
+    assert_eq!(cold["accounts"][0]["account_id"], added["account_id"]);
+    assert_eq!(cold["accounts"][0]["alias"], "First official key");
+    body["expected_revision"] = json!(3);
+    let duplicate = request_with_body(
+        restarted.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    json_response(&duplicate, 409);
+    assert_eq!(catalog.calls(), "first-link\n");
 }

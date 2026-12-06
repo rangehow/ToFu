@@ -1124,14 +1124,28 @@ pub(super) fn tool_run_command_with_background(
     let check_toolchains = |directory: &CommandDirectory<'_>, environment: &BTreeMap<String, String>| {
         match directory {
             CommandDirectory::Project(_) => Ok(()),
-            CommandDirectory::Approved { runtimes, .. } => tofu_resource_fabric::toolchain_discovery::check_home(
-                runtimes, &cwd, environment.get("PATH").map(String::as_str),
-            ),
+            CommandDirectory::Approved { directory, runtimes } => {
+                let inherited = &directory.inherited_requirements().runtimes;
+                let required = if inherited.is_empty() { runtimes } else { inherited };
+                tofu_resource_fabric::toolchain_discovery::check_home(
+                    required, &cwd, environment.get("PATH").map(String::as_str),
+                )
+            }
         }
     };
 
+    let requested_services = args.get("services");
+    #[cfg(target_os = "linux")]
+    let inherited_services = match &directory {
+        CommandDirectory::Approved { directory, .. } if !directory.inherited_requirements().services.is_empty() => {
+            Some(serde_json::json!(directory.inherited_requirements().services))
+        }
+        _ => None,
+    };
+    #[cfg(target_os = "linux")]
+    let requested_services = requested_services.or(inherited_services.as_ref());
     let services = match super::command_services::bind(
-        args.get("services"), &mut extra_env, home_resources, resource_timeout, cancel,
+        requested_services, &mut extra_env, home_resources, resource_timeout, cancel,
     ) {
         Ok(services) => services,
         Err(_) if cancel.is_cancelled() => return ToolRun::Cancelled { entered: false },

@@ -2098,6 +2098,16 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         assert_eq!(plan["execution"]["node"], "home");
         assert_eq!(plan["execution"]["run_command"]["cwd"], preview["address"]);
         assert_eq!(plan["execution"]["run_command"]["runtimes"], json!(["git"]));
+        let (status, draft) = resource_change_request(&routes, Method::POST, collection, &admin, json!({
+            "operation":"set_workspace_requirements",
+            "workspace":"Project",
+            "workspace_requirements":{"runtimes":["git"]},
+        })).await;
+        assert_eq!(status, StatusCode::CREATED, "{draft}");
+        let confirm = format!("{collection}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        let (status, applied) = resource_change_request(&routes, Method::POST, &confirm, &admin, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{applied}");
+        assert_eq!(applied["data"]["state"], "applied");
         let custom_bin = root.join("fixture-bin");
         std::fs::create_dir(&custom_bin).unwrap();
         let git = custom_bin.join("git");
@@ -2109,13 +2119,14 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         let bad_address = format!("{approved_address}link");
         let chosen = tokio::task::spawn_blocking(move || {
             use tofu_resource_fabric::{network::relay_socket, placement_advice::WorkspaceCandidates,
-                workspace_execution::WorkspaceExecRequest};
+                workspace_execution::{WorkspaceExecRequest, WorkspaceRequirementInheritance}};
             let request = WorkspaceExecRequest {
                 uri: String::new(),
                 selection: None,
                 workspace_candidates: Some(WorkspaceCandidates::Explicit(vec![bad_address, "Project".into()])),
                 home_runtime_path: Some("./fixture-bin".into()),
-                runtimes: ["git".into()].into(),
+                runtimes: Default::default(),
+                inherit: WorkspaceRequirementInheritance { runtimes: true, services: false },
                 command: "pwd".into(),
                 timeout_seconds: Some(15.0),
                 home_only: true,
@@ -2130,6 +2141,7 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
         };
         assert_eq!(chosen.workspace_address(), Some(approved_address.as_str()));
         assert_eq!(chosen.directory_path().canonicalize().unwrap(), root);
+        assert_eq!(chosen.inherited_requirements().runtimes, ["git".to_owned()].into());
         drop(chosen);
         let unavailable = tcp_forward::workspace_placement(&data, json!({
             "workspace":"Project", "execute":true, "runtimes":["absent-fixture-toolchain"]
@@ -2141,6 +2153,7 @@ async fn home_workspace_registration_publishes_a_path_binding_and_explicit_acces
             request_home_workspace_fixture(&data, "Project", Some("subdirectory")).await
         else { panic!("The Home did not hand the approved directory to the runner."); };
         assert_eq!(command.directory_path().canonicalize().unwrap(), subdirectory);
+        assert!(command.inherited_requirements().is_empty());
         let records = store.records.lock().unwrap();
         let config = &records[&("resource_fabric_config".into(), "1".into())].0;
         assert_eq!(config["home_roots"].as_array().unwrap().len(), 1);
@@ -2165,6 +2178,7 @@ async fn request_home_workspace_fixture(
         workspace_candidates: None,
         home_runtime_path: None,
         runtimes: Default::default(),
+        inherit: Default::default(),
         command: "pwd".into(),
         timeout_seconds: Some(15.0),
         home_only: true,

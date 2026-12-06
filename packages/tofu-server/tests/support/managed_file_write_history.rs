@@ -42,11 +42,23 @@ fn tofudb_managed_write_lost_ack_replays_only_confirmation() {
     verify(false, Confirmation::Lost);
 }
 
+#[test]
+fn sqlite_managed_single_file_undo_restores_exact_image() {
+    verify(true, Confirmation::Undo);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_undo_restores_exact_image() {
+    verify(false, Confirmation::Undo);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
     Cancelled,
     Lost,
+    Undo,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -321,6 +333,43 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if confirmation == Confirmation::Undo {
+        let endpoint =
+            format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
+        let request = json!({
+            "commandId":"undo-synthetic-file-write", "expectedProjectionRevision":turn["projectionRevision"],
+        });
+        let post = |request: &Value| {
+            request_with_body(
+                server.address,
+                "POST",
+                &endpoint,
+                Some(token),
+                &request.to_string(),
+            )
+        };
+        let restored = json_response(&post(&request), 200);
+        assert_eq!(restored["effect"]["undone"], 1, "{restored}");
+        assert_eq!(
+            restored["turn"]["projection"]["fileChanges"]["state"], "undone",
+            "{restored}"
+        );
+        let local_file = workspace.join("synthetic-notes.txt");
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"original fixture line\n"
+        );
+
+        // A retry should return the historical outcome without touching a later edit.
+        std::fs::write(&local_file, b"later synthetic user edit\n").unwrap();
+        let replay = json_response(&post(&request), 200);
+        assert_eq!(replay["idempotentReplay"], true, "{replay}");
+        assert_eq!(replay["effect"], restored["effect"], "{replay}");
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"later synthetic user edit\n"
+        );
+    }
     if confirmation == Confirmation::Lost {
         let seen = authority.seen.lock().unwrap();
         let commands = seen

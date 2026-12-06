@@ -204,6 +204,9 @@ mod artifact_pptx_preview;
 mod paper_library_reads;
 #[path = "support/paper_local_discovery.rs"]
 mod paper_local_discovery;
+#[cfg(target_os = "linux")]
+#[path = "support/paper_reading_state.rs"]
+mod paper_reading_state;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]

@@ -660,6 +660,9 @@ requires the authenticated document owner, expected reading revision, writer ID
 and sequence. Within one writer, a newer sequence may arrive first and older
 saves cannot move the reader backwards. Another window must match the current
 revision; stale writers return 409 and another owner's ID returns 404.
+The native v4 route uses the same retained-build and writer CAS on SQLite and
+TofuDB. SQLite admits this write for the configured owner without a tenant
+label. A TofuDB caller's explicit tenant must match the bound authority.
 
 The contract bounds this durable catalog to 128 documents, 512 conversation
 associations and a 1 KiB reading-state shape; admission refuses excess without

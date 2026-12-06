@@ -377,7 +377,13 @@ fn paper_cache_read(operation: &str) -> bool {
 }
 
 fn paper_library_or_document_write(operation: &str) -> bool {
-    matches!(operation, "paper.library.put" | "paper.library.delete" | "paper.document.register")
+    matches!(
+        operation,
+        "paper.library.put"
+            | "paper.library.delete"
+            | "paper.document.register"
+            | "paper.document.reading"
+    )
 }
 
 fn paper_podcast_write(operation: &str) -> bool {

@@ -4370,6 +4370,14 @@ async fn handle_document_reading(
         Ok(id) => id,
         Err(resp) => return resp,
     };
+    if !paper_document_tenant_matches(routes, principal) {
+        return build_failure_response(
+            method,
+            &PaperBuildErr::new("document_not_found", "Paper document is unavailable"),
+            path,
+            request_id,
+        );
+    }
     let parsed = match parse_json_body(
         body,
         headers,
@@ -4451,6 +4459,10 @@ async fn handle_document_reading(
     );
     let mut payload = Map::new();
     payload.insert("user_id".to_owned(), Value::from(owner_id));
+    payload.insert(
+        "tenant_id".to_owned(),
+        Value::String(super::tenant_id_str(principal)),
+    );
     payload.insert(
         "document_id".to_owned(),
         Value::String(document_id.to_owned()),

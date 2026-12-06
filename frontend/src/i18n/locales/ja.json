@@ -7503,5 +7503,13 @@
   "trading.refreshReplay": "状態を更新",
   "trading.replayQueued": "待機中",
   "trading.replayCancelRequested": "キャンセルを要求しました",
-  "trading.invalidScenarioFile": "無効な JSON シナリオファイル"
+  "trading.invalidScenarioFile": "無効な JSON シナリオファイル",
+  "trading.simArchive": "アーカイブ済みシミュレーション",
+  "trading.simSessionId": "シミュレーションセッション ID",
+  "trading.simEmpty": "アーカイブ済みシミュレーションはありません",
+  "trading.simJournal": "シミュレーション記録",
+  "trading.simJournalEmpty": "シミュレーション記録はありません",
+  "trading.simProfit": "損益",
+  "trading.simTrades": "取引件数",
+  "trading.simFees": "手数料"
 }

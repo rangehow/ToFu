@@ -155,8 +155,7 @@ impl NativeRoutes {
         }
         let pages = request.pages.iter().map(|url| PublicPage::parse(url).ok_or(io::ErrorKind::InvalidInput))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        self.check_command_http(owner, source, http.clone()).await?;
-        reviews.extend(self.command_web_reviews(owner, source, pages, config, inventory).await?
+        reviews.extend(self.command_web_service_reviews(owner, source, pages, &http, config, inventory).await?
             .into_iter().map(CommandServiceReview::from));
         if (check_tcp || !reviews.is_empty()) && !tcp.is_empty() {
             self.check_tcp_service_placement(owner, link, node, config, &tcp).await.map_err(io::Error::other)?;
@@ -315,7 +314,7 @@ impl NativeRoutes {
                     return Ok(review.advice());
                 }
                 if access.http.contains(&id) {
-                    let (provider, service) = self.command_http_provider(owner, source, &id)
+                    let (provider, service) = self.command_http_provider(owner, source, &id, config)
                         .await.map_err(route_error)?;
                     (address, provider, service.protocol().to_owned())
                 } else {

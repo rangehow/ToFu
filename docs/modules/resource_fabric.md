@@ -1088,18 +1088,22 @@ For an execution request, Home checks the same workspace and command-service
 permissions as `run_command`. It verifies that each explicitly requested
 named HTTP or TCP service has an eligible route for the selected command node.
 
-**Problem.** Commands with several public URLs repeated live pairing, device
-policy and provider manifest reads for each distinct URL.
+**Problem.** Checking several command destinations independently repeated
+live pairing, device policy and provider manifest reads. Named HTTP admission
+could also read permissions from different configuration revisions within one
+command.
 
-**Decision.** Each command admission projects the requested page and site
-grants into one live provider view and builds its reachability index once.
-URLs covered by the same site share use one projection of that grant. Each URL
-still checks its own permissions and route evidence, and a missing approval
-produces the same page review. The native paired-node fixture checks two
-authorized URLs and two missing scopes with two node registry scans. One scan
-loads workspace placement and one loads web providers. Actual reads and
-later admissions recheck current authorization. The projection creates no
-durable rows and performs no outbound probes.
+**Decision.** Each command admission evaluates approved named HTTP services
+and requested public URLs using the command's configuration snapshot, one
+live web provider view, and one reachability index. URLs covered by the same
+site use one projection of its grant. Each service or URL still checks its own
+permissions and route evidence, and missing access keeps its existing review
+or refusal. The native paired-node fixture places two approved named HTTP
+services and a pending public page with one configuration read. The public
+site fixture checks two authorized URLs and two missing scopes with two node
+registry scans. Actual reads and later admissions recheck current
+authorization. Placement creates no durable rows and performs no outbound
+probes.
 
 **Alternatives considered.** Caching providers across commands would need
 invalidation for pairing, presence, device policy and grants. Treating a whole

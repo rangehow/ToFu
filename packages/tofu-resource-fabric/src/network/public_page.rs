@@ -323,6 +323,10 @@ impl<'a> PublicWebPlacement<'a> {
         })
     }
 
+    pub fn topology(&self) -> &NetworkTopology {
+        &self.topology
+    }
+
     pub fn place_for(
         &self,
         consumer: &NodeId,

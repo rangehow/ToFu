@@ -12948,6 +12948,60 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/sim/journal/<session_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read the retained trading simulation journal",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/session/<session_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read a retained trading simulation",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/sessions",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List retained trading simulations",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/transactions",
       "transport": "http",
       "responseContract": "tofu.api/v4",

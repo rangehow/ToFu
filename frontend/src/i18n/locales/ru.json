@@ -7503,5 +7503,13 @@
   "trading.refreshReplay": "Обновить статус",
   "trading.replayQueued": "В очереди",
   "trading.replayCancelRequested": "Отмена запрошена",
-  "trading.invalidScenarioFile": "Некорректный файл сценария JSON"
+  "trading.invalidScenarioFile": "Некорректный файл сценария JSON",
+  "trading.simArchive": "Архив симуляций",
+  "trading.simSessionId": "Идентификатор сеанса симуляции",
+  "trading.simEmpty": "Нет архивных симуляций",
+  "trading.simJournal": "Журнал симуляции",
+  "trading.simJournalEmpty": "Нет записей в журнале симуляции",
+  "trading.simProfit": "Прибыль или убыток",
+  "trading.simTrades": "Сделки",
+  "trading.simFees": "Комиссии"
 }

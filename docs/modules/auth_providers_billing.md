@@ -83,12 +83,6 @@ the native traversal code; the retired PyO3 re-export modules were removed with
 the Python tree) is the single backend semantic authority for:
 - **Canonical subscription identity & alias folding**: maps `oauth_<id>`, `sub_credit_<id>`, and `kimi_code` onto their canonical subscription ID (`kimi_code` folds into `kimi` as a single subscription supporting OAuth + plan-key + companion API credit).
 - **Companion API credit presets**: every built-in subscription declares its official companion API endpoint, discovery protocol, template key, console link, and optional custom `base_url` override (with custom-endpoint fallback for any future/custom subscription).
-Owned durable OAuth and local CLI account rows support `rename` and `default`
-through `/api/v4/oauth/accounts/commands`. Both commands commit the existing
-owner/tenant’s routing document with the submitted `expected_revision`. The
-response carries the committed revision. Alias and default changes preserve
-other providers, credential references and account generations.
-
 - **Linked `sub_credit_<canonical>` provider lifecycle**: `method: "api_credit"` accounts on `/api/v4/oauth/accounts/commands` verify keys via `discover_models` after `validate_egress_url`, store secrets in the owner-scoped encrypted credential vault (`tofu.credential-secret/v1`), normalize companion offerings to default `priority = 100`, keep independent `api_credit` default-account selection from `primary` accounts (`account_default_scope`), preserve primary seat counts in `subscription_pricing.py`, and remove `sub_credit_<canonical>` cleanly when the last credit key is removed.
 - **Deterministic channel-tier routing**: candidate scoring places `subscription_primary` (tier 0) → `subscription_api_credit` (tier 1) → `standalone` BYO (tier 2) at equal owner priority, and when pinned to a subscription provider overflows to its linked `sub_credit_<canonical>` (`preferred_provider_rank = 1`, reason `subscription_credit_overflow`) before standalone providers. Explicit owner priority overrides (`priority < 100`) still win.
 - **Unified Settings UI**: Models, Providers, and Subscription Login share the theme-aware warm-paper design tokens across Tofu/Light/Dark themes with minimal explanatory prose; every subscription detail mounts the Companion API Credit panel (`frontend/src/features/settings/subscription-api-credit.ts`) sharing the single inventory read; Providers replaces `window.prompt` with a native dialog (`provider-custom-dialog.ts`) and adds source filters/badges (`provider-source.ts`) with one-click navigation to Subscription Login.
@@ -1028,6 +1022,12 @@ their current routing revision. Native usage attributes receipts to exact
 account IDs. Receipts for removed accounts and those without an account ID
 appear under Unknown. Account availability and management fields remain
 readable when tenant scope or storage reads prevent attribution.
+
+Owned durable OAuth and local CLI account rows support `rename` and `default`
+through `/api/v4/oauth/accounts/commands`. Both commands commit the existing
+owner/tenant's routing document with the submitted `expected_revision`. The
+response carries the committed revision. Alias and default changes preserve
+other providers, credential references and account generations.
 
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation

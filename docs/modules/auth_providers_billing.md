@@ -1006,10 +1006,17 @@ cache as the Antigravity composer catalog. A leftover cache has no effect on
 the other subscriptions.
 
 The account inventory projects the owner's durable subscription accounts at
-their current routing revision. The local analytics field reports an empty
-history only when the native reader has checked the complete scope. Account
-availability and management fields remain readable when attribution is
-unavailable.
+their current routing revision. Native usage attributes receipts to exact
+account IDs. Receipts for removed accounts and those without an account ID
+appear under Unknown. Account availability and management fields remain
+readable when tenant scope or storage reads prevent attribution.
+
+The subscription usage endpoint compiles the owner's stored native Turn usage
+and aggregates distinct observed request receipts. It reads the conversation
+projections in a batch and reports unavailable analytics when the scope or
+storage reads cannot establish a result. Subscription pricing combines the
+published catalog with the owner's selected tiers and the recorded exchange
+rate.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 

@@ -2,6 +2,7 @@
 use super::knowledge_batch_upload::json_response;
 use super::swarm_dispatch::connect_authority;
 use super::*;
+use sha2::{Digest, Sha256};
 use tofu_core_rs::engine::storage_v2::read_turn_record;
 
 #[test]
@@ -35,6 +36,9 @@ fn verify(sqlite: bool) {
     std::fs::write(&notes, b"retained project notes\n").unwrap();
 
     let conversation = "file-history-source";
+    let another_conversation = "different-file-history-source";
+    let chat_token = "tofu_live_file_history_fixture_chat";
+    let read_token = "tofu_live_file_history_fixture_read";
     let task = "retained-file-task";
     let stored_command = "finished-undo";
     let effect = json!({"ok":true,"undone":1,"failed":0,"files":["notes.txt"]});
@@ -48,6 +52,26 @@ fn verify(sqlite: bool) {
         "create-file-history-source",
         json!({"conv_id":conversation,"user_id":1,"settings":{"projectPath":project}}),
     );
+    seed(
+        "conversation.create",
+        "create-different-file-history-source",
+        json!({"conv_id":another_conversation,"user_id":1,"settings":{"projectPath":project}}),
+    );
+    for (id, token, scope) in [
+        ("history-chat", chat_token, "chat"),
+        ("history-read", read_token, "conversations"),
+    ] {
+        let payload = json!({
+            "credential_id":id,"owner_user_id":1,"name":id,"prefix":"tofu_live_",
+            "secret_hash":format!("{:x}", Sha256::digest(token)), "scopes":[scope],
+            "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+        });
+        if let Some(sql) = &sql {
+            sql.seed("credential.create", payload, id);
+        } else {
+            seed("credential.create", id, payload);
+        }
+    }
     let file_block = |state| {
         json!({
             "blockId":"file-changes","taskId":task,"count":1,"state":state,
@@ -83,10 +107,17 @@ fn verify(sqlite: bool) {
     let server = start_server_at_connection(root.clone(), connection, |_, command| {
         command
             .env("TOFU_PROCESS_ROLE", "api")
+            .env("TOFU_AUTH_MODE", "private")
             .env_remove("TOFU_PROJECT_PATH");
     });
     let post = |endpoint: &str, payload: &Value| {
-        request_with_body(server.address, "POST", endpoint, None, &payload.to_string())
+        request_with_body(
+            server.address,
+            "POST",
+            endpoint,
+            Some(chat_token),
+            &payload.to_string(),
+        )
     };
     let turn_path = |turn, operation| {
         format!("/api/v4/conversations/{conversation}/turns/{turn}/file-changes/{operation}")
@@ -140,6 +171,21 @@ fn verify(sqlite: bool) {
     ] {
         json_response(&post(&undo, &malformed), 400);
     }
+    for (token, status) in [(None, 401), (Some(read_token), 403)] {
+        json_response(
+            &request_with_body(server.address, "POST", &undo, token, &undo_body.to_string()),
+            status,
+        );
+    }
+    json_response(
+        &post(
+            &format!(
+                "/api/v4/conversations/{another_conversation}/turns/applied/file-changes/undo"
+            ),
+            &undo_body,
+        ),
+        404,
+    );
     let stale = post(
         &undo,
         &json!({"commandId":"stale","expectedProjectionRevision":0}),

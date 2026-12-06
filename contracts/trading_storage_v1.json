@@ -6,6 +6,7 @@
   },
   "marketCoverage": {
     "projection": "trading_shared_coverage_v1",
+    "indexCloseView": "index_closes",
     "datasets": {
       "indices": {
         "table": "trading_sim_indices",

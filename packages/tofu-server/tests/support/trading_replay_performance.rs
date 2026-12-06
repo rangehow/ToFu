@@ -4,12 +4,13 @@ use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect_authority, launch_server};
 use super::*;
+use tofu_contracts::trading_market_coverage as coverage;
 use tofu_contracts::trading_replay_read::{
     PERFORMANCE_HEADER, PERFORMANCE_STEPS, RUN_TABLE, STEP_TABLE,
 };
 use tofu_storage_client::contract::{
-    trading_replay_step_prefix, trading_row_key, trading_storage_manifest, TRADING_BATCH,
-    TRADING_GET, TRADING_LIST, TRADING_PUT,
+    trading_coverage_key, trading_replay_step_prefix, trading_row_key, trading_storage_manifest,
+    TRADING_BATCH, TRADING_GET, TRADING_LIST, TRADING_PUT,
 };
 
 const RUN: &str = "00000000-0000-0000-0000-000000000701";
@@ -55,6 +56,16 @@ fn execute(native: bool) {
         )
     };
 
+    let benchmark = |run: &str, query: &str, status| {
+        json_response(
+            &get(
+                api.address,
+                &format!("/api/v4/trading/replays/{run}/benchmark{query}"),
+            ),
+            status,
+        )
+    };
+    assert_eq!(benchmark(RUN, "", 404)["code"], "not_found");
     assert_eq!(read(RUN, 404)["code"], "not_found");
     store
         .command(
@@ -109,6 +120,17 @@ fn execute(native: bool) {
     };
     put("start", make_header(RUN, "running", 0, None));
     assert_eq!(read(RUN, 409)["code"], "trading_replay_report_pending");
+    assert_eq!(
+        benchmark(RUN, "", 409)["code"],
+        "trading_replay_report_pending"
+    );
+    for query in [
+        "?index=unknown",
+        "?index=1.000300&index=1.000300",
+        "?other=1",
+    ] {
+        assert_eq!(benchmark(RUN, query, 400)["code"], "bad_request");
+    }
     put("empty", make_header(EMPTY_RUN, "running", 0, None));
     put("empty-cancel", make_header(EMPTY_RUN, "cancelled", 1, None));
     let empty_key = trading_row_key(owner, RUN_TABLE, &[json!(EMPTY_RUN)]).unwrap();
@@ -173,6 +195,49 @@ fn execute(native: bool) {
             )
             .unwrap();
     }
+    let dataset = coverage::dataset("indices").unwrap();
+    for row in [
+        json!({"id":1,"secid":"1.000300","date":dates[0],"close":"old bad close"}),
+        json!({"id":2,"secid":"1.000300","date":dates[0],"close":300,"raw":"private market payload"}),
+        json!({"id":3,"secid":"1.000300","date":dates[3],"close":330}),
+        json!({"id":4,"secid":"1.000300","date":"2024-01-03","close":"unobserved bad close"}),
+        json!({"id":5,"secid":"1.000001","date":dates[1],"close":200}),
+    ] {
+        let key = trading_coverage_key(dataset, row["id"].as_i64().unwrap()).unwrap();
+        let cell = json!({
+            "expected_version":0,
+            "document":{
+                "key":key,"logical_table":dataset.table,"owner_user_id":coverage::owner(),
+                "row":row,"source":"legacy-sidecar-import","schema_version":1,
+            },
+        });
+        if let Some(sidecar) = &sidecar {
+            sidecar.seed_shared_market_observation(&cell);
+        } else {
+            put(&key, cell);
+        }
+    }
+    let compared = benchmark(RUN, "", 200);
+    assert!(!compared.to_string().contains("private market payload"));
+    let report = &compared["data"];
+    assert_eq!(report["index_id"], "1.000300");
+    assert_eq!(
+        report["curve"],
+        json!([
+            {"date":dates[0],"equity":100.0,"index_close":300.0,"index_equity":100.0},
+            {"date":dates[3],"equity":108.0,"index_close":330.0,"index_equity":report["curve"][1]["index_equity"]},
+        ])
+    );
+    assert!((report["curve"][1]["index_equity"].as_f64().unwrap() - 110.0).abs() < 1e-10);
+    assert_eq!(report["benchmark_return_pct"], 10.0);
+    assert_eq!(report["replay_return_pct"], 8.0);
+    assert_eq!(report["alpha_pct"], -2.0);
+    let sparse = benchmark(RUN, "?index=1.000001", 200);
+    assert_eq!(sparse["data"]["curve"].as_array().unwrap().len(), 1);
+    assert_eq!(sparse["data"]["benchmark_return_pct"], Value::Null);
+    assert_eq!(sparse["data"]["alpha_pct"], Value::Null);
+    assert_eq!(benchmark(EMPTY_RUN, "", 200)["data"]["curve"], json!([]));
+
     let complete = read(RUN, 200);
     let report = &complete["data"];
     assert_eq!(report["total_return_pct"], 8.0);
@@ -236,6 +301,7 @@ fn execute(native: bool) {
         make_header(RUN, "complete", 5, Some(dates[3])),
     );
     assert_eq!(read(RUN, 502)["code"], "trading_replay_integrity");
+    assert_eq!(benchmark(RUN, "", 502)["code"], "trading_replay_integrity");
 }
 
 fn write(owner: u64, table: &str, parts: &[&str], version: usize, row: Value) -> Value {

@@ -91,6 +91,45 @@
         </table>
       </div>
     </details>
+    <details id="tradingSimArchive" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.simArchive">归档模拟</summary>
+      <form id="tradingSimQuery" class="trading-replay-query">
+        <label>
+          <span data-i18n="trading.simSessionId">模拟会话 ID</span>
+          <input name="session_id" list="tradingSimSessions" type="text" required autocomplete="off" spellcheck="false">
+          <datalist id="tradingSimSessions"></datalist>
+        </label>
+        <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+      </form>
+      <p id="tradingSimCatalogStatus" role="status"></p>
+      <p id="tradingSimStatus" role="status"></p>
+      <section id="tradingSimResult" class="trading-replay-result" hidden>
+        <dl>
+          <dt data-i18n="trading.simProfit">盈亏</dt>
+          <dd id="tradingSimProfit"></dd>
+          <dt data-i18n="trading.simTrades">成交笔数</dt>
+          <dd id="tradingSimTrades"></dd>
+          <dt data-i18n="trading.simFees">费用</dt>
+          <dd id="tradingSimFees"></dd>
+        </dl>
+        <details>
+          <summary class="ui-disclosure" data-i18n="timer.details">详细信息</summary>
+          <pre id="tradingSimReport"></pre>
+        </details>
+        <p id="tradingSimJournalEmpty" data-i18n="trading.simJournalEmpty" hidden>没有模拟流水</p>
+        <div class="trading-table" id="tradingSimJournal" hidden>
+          <table aria-label="模拟流水" data-i18n-aria-label="trading.simJournal">
+            <thead><tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.asset">标的</th>
+              <th scope="col" data-i18n="trading.side">方向</th>
+              <th scope="col" data-i18n="trading.note">备注</th>
+            </tr></thead>
+            <tbody id="tradingSimJournalRows"></tbody>
+          </table>
+        </div>
+      </section>
+    </details>
     <form id="tradingReplayQuery" class="trading-replay-query">
       <label>
         <span data-i18n="swarm.messagesRunId">运行 ID</span>

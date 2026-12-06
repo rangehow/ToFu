@@ -7,6 +7,7 @@ import { createPluginHost, type PluginHostV1 } from './plugins/ports';
 import { mountTradingHoldings } from './trading-holdings';
 import { mountTradingTransactions } from './trading-transactions';
 import { mountTradingMarketHistory } from './trading-market-history';
+import { mountTradingSimArchive } from './trading-sim-archive';
 
 const STATUS_LABEL = {
   running: 'projectCoordination.status.running',
@@ -18,6 +19,7 @@ export function mountTradingReplay(root: HTMLElement, host: PluginHostV1): void 
   const refreshJournal = mountTradingTransactions(root, host);
   mountTradingHoldings(root, host, refreshJournal);
   mountTradingMarketHistory(root, host);
+  mountTradingSimArchive(root, host);
   const form = root.querySelector<HTMLFormElement>('#tradingReplayQuery');
   const run = form?.querySelector<HTMLInputElement>('[name="run"]');
   const date = form?.querySelector<HTMLInputElement>('[name="date"]');

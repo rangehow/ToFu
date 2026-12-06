@@ -7495,5 +7495,13 @@
   "trading.endDate": "End date",
   "trading.navOrClose": "Close or NAV",
   "trading.openPrice": "Open price",
-  "trading.historyEmpty": "No archived market data for this period"
+  "trading.historyEmpty": "No archived market data for this period",
+  "trading.simArchive": "Archived simulations",
+  "trading.simSessionId": "Simulation session ID",
+  "trading.simEmpty": "No archived simulations",
+  "trading.simJournal": "Simulation journal",
+  "trading.simJournalEmpty": "No simulation journal entries",
+  "trading.simProfit": "Profit or loss",
+  "trading.simTrades": "Trades",
+  "trading.simFees": "Fees"
 }

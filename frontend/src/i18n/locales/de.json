@@ -7495,5 +7495,13 @@
   "trading.endDate": "Enddatum",
   "trading.navOrClose": "Schlusskurs oder Nettoinventarwert",
   "trading.openPrice": "Eröffnungskurs",
-  "trading.historyEmpty": "Keine archivierten Kurse in diesem Zeitraum"
+  "trading.historyEmpty": "Keine archivierten Kurse in diesem Zeitraum",
+  "trading.simArchive": "Archivierte Simulationen",
+  "trading.simSessionId": "Simulationssitzungs-ID",
+  "trading.simEmpty": "Keine archivierten Simulationen",
+  "trading.simJournal": "Simulationsjournal",
+  "trading.simJournalEmpty": "Keine Einträge im Simulationsjournal",
+  "trading.simProfit": "Gewinn oder Verlust",
+  "trading.simTrades": "Transaktionen",
+  "trading.simFees": "Gebühren"
 }

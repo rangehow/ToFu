@@ -7495,5 +7495,13 @@
   "trading.endDate": "Дата окончания",
   "trading.navOrClose": "Цена закрытия или СЧА",
   "trading.openPrice": "Цена открытия",
-  "trading.historyEmpty": "За этот период архивных котировок нет"
+  "trading.historyEmpty": "За этот период архивных котировок нет",
+  "trading.simArchive": "Архив симуляций",
+  "trading.simSessionId": "Идентификатор сеанса симуляции",
+  "trading.simEmpty": "Нет архивных симуляций",
+  "trading.simJournal": "Журнал симуляции",
+  "trading.simJournalEmpty": "Нет записей в журнале симуляции",
+  "trading.simProfit": "Прибыль или убыток",
+  "trading.simTrades": "Сделки",
+  "trading.simFees": "Комиссии"
 }

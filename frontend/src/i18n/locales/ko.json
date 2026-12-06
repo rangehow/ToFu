@@ -7495,5 +7495,13 @@
   "trading.endDate": "종료일",
   "trading.navOrClose": "종가 또는 순자산가치",
   "trading.openPrice": "시가",
-  "trading.historyEmpty": "이 기간에 기록된 시세가 없습니다"
+  "trading.historyEmpty": "이 기간에 기록된 시세가 없습니다",
+  "trading.simArchive": "보관된 시뮬레이션",
+  "trading.simSessionId": "시뮬레이션 세션 ID",
+  "trading.simEmpty": "보관된 시뮬레이션이 없습니다",
+  "trading.simJournal": "시뮬레이션 기록",
+  "trading.simJournalEmpty": "시뮬레이션 기록이 없습니다",
+  "trading.simProfit": "손익",
+  "trading.simTrades": "거래 건수",
+  "trading.simFees": "수수료"
 }

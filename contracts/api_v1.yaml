@@ -77438,6 +77438,265 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_nav_history.rs
         handler: handle
+  /api/v4/trading/sim/sessions:
+    get:
+      operationId: listTradingSimSessions
+      tags: [trading]
+      summary: List retained trading simulations
+      description: Returns saved simulation sessions in descending creation order. Requires the trading capability and the authenticated task owner.
+      parameters:
+      - name: limit
+        in: query
+        description: Requested entry count within one trading storage page.
+        schema: { type: integer, minimum: 0, maximum: 1000, default: 20 }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingSimSessions'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/sessions
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List retained trading simulations
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs
+        handler: handle
+  /api/v4/trading/sim/session/{session_id}:
+    get:
+      operationId: getTradingSimSession
+      tags: [trading]
+      summary: Read a retained trading simulation
+      description: Returns the saved result for a simulation belonging to the authenticated task owner. Requires the trading capability.
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingSimStats'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/session/<session_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read a retained trading simulation
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs
+        handler: handle
+  /api/v4/trading/sim/journal/{session_id}:
+    get:
+      operationId: listTradingSimJournal
+      tags: [trading]
+      summary: Read the retained trading simulation journal
+      description: Returns owned journal entries in descending date and ID order. A type filter selects that entry type in ascending date and ID order. Requires the trading capability.
+      parameters:
+      - name: session_id
+        in: path
+        required: true
+        schema: { type: string, minLength: 1 }
+      - name: limit
+        in: query
+        description: Requested entry count within one trading storage page.
+        schema: { type: integer, minimum: 0, maximum: 1000, default: 100 }
+      - name: type
+        in: query
+        schema: { type: string }
+      responses:
+        '200':
+          description: Owner-scoped historical simulation data.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingSimJournal'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Bad Request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Bad Gateway
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service Unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/journal/<session_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the retained trading simulation journal
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}:
     get:
       operationId: getTradingReplay
@@ -96348,6 +96607,76 @@ components:
         buy_date: { type: string }
         note: { type: string }
         expected_version: { type: string, pattern: '^[1-9][0-9]*$' }
+    TradingSimIdentity:
+      type: object
+      additionalProperties: false
+      required: [session_id, status, start_date, end_date, initial_capital]
+      properties:
+        session_id: { type: string, minLength: 1 }
+        status: { type: string }
+        start_date: { type: string }
+        end_date: { type: string }
+        initial_capital: { type: number }
+    TradingSimSummary:
+      type: object
+      additionalProperties: false
+      required: [session, created_at, strategy, config, metrics, benchmark]
+      properties:
+        session:
+          $ref: '#/components/schemas/TradingSimIdentity'
+        created_at: { type: string }
+        strategy: { type: string }
+        config: { type: object, additionalProperties: true }
+        metrics: { type: object, additionalProperties: true }
+        benchmark: { type: object, additionalProperties: true }
+    TradingSimSessions:
+      type: object
+      additionalProperties: false
+      required: [sessions]
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingSimSummary'
+    TradingSimStats:
+      type: object
+      additionalProperties: false
+      required: [session, metrics, benchmark, trade_count, total_trades, winning_trades, total_pnl, total_fees]
+      properties:
+        session:
+          $ref: '#/components/schemas/TradingSimIdentity'
+        metrics: { type: object, additionalProperties: true }
+        benchmark: { type: object, additionalProperties: true }
+        trade_count: { type: integer, minimum: 0, format: int64 }
+        total_trades: { type: integer, minimum: 0, format: int64 }
+        winning_trades: { type: integer, minimum: 0, format: int64 }
+        total_pnl: { type: number }
+        total_fees: { type: number }
+    TradingSimJournalEntry:
+      type: object
+      additionalProperties: false
+      required: [id, session_id, sim_date, entry_type, action, symbol, amount, reasoning, signals, confidence, created_at]
+      properties:
+        id: { type: string, pattern: '^[1-9][0-9]*$' }
+        session_id: { type: string, minLength: 1 }
+        sim_date: { type: string }
+        entry_type: { type: string }
+        action: { type: string }
+        symbol: { type: string }
+        amount: { type: number }
+        reasoning: { type: string }
+        signals: { type: object, additionalProperties: true }
+        confidence: { type: integer, format: int64 }
+        created_at: { type: string }
+    TradingSimJournal:
+      type: object
+      additionalProperties: false
+      required: [journal]
+      properties:
+        journal:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingSimJournalEntry'
     TradingMarketHistory:
       type: object
       additionalProperties: false

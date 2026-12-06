@@ -7495,5 +7495,13 @@
   "trading.endDate": "结束日期",
   "trading.navOrClose": "收盘价或净值",
   "trading.openPrice": "开盘价",
-  "trading.historyEmpty": "这个日期范围内没有归档行情"
+  "trading.historyEmpty": "这个日期范围内没有归档行情",
+  "trading.simArchive": "归档模拟",
+  "trading.simSessionId": "模拟会话 ID",
+  "trading.simEmpty": "没有归档模拟",
+  "trading.simJournal": "模拟流水",
+  "trading.simJournalEmpty": "没有模拟流水",
+  "trading.simProfit": "盈亏",
+  "trading.simTrades": "成交笔数",
+  "trading.simFees": "费用"
 }

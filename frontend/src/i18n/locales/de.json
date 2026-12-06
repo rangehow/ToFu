@@ -7481,7 +7481,6 @@
   "devicesPage.resources.routeUsing": "Über {node} erreichbar",
   "devicesPage.resources.routeApproval": "Freigabe für den Zugriff erforderlich",
   "devicesPage.resources.routeUnavailable": "Gemeinsame Route nicht verfügbar",
-  "devicesPage.resources.chatCheckRoute": "Kann {source} auf die freigegebene Netzwerkressource {address} zugreifen? Prüfe die Route und erkläre, was fehlt.",
   "devicesPage.resources.chatAboutAddress": "Hilf mir, die freigegebene Netzwerkressource {address} zu nutzen.",
   "trading.portfolio": "Bestände",
   "trading.availableCash": "Verfügbares Guthaben",

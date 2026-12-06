@@ -932,9 +932,11 @@ to check the current access and had to restate the target and source.
 placement decision for Home or an exact workspace binding. A covering site
 card checks the page entered in search. The result supplies the selected
 provider, the required approval, or the placement failure. With management
-access, a single approval opens the existing owner review. Several offered
-endpoints can be carried into ordinary chat with the same address and source.
-Switching bindings or closing the dialog cancels its previous read. The
+access, a single approval opens the existing owner review. When several
+distinct endpoints are usable, the dialog requires an explicit address
+selection and passes its pinned offer to the same review. Changing the
+source clears the previous selection. Switching bindings or closing the
+dialog cancels its previous read. The
 endpoint uses the capabilities scope and returns review selectors only to
 administrators. It starts no model Turn, target probe, or transfer.
 

@@ -248,6 +248,14 @@ three themes, Chinese/English, long paths, 390px layout, native focus/Escape,
 name-only creation and directory selection using the existing local HTTP fixture.
 API/store journeys remain in `tests/e2e/test_folder_settings.py`.
 
+Saving a display name or color for a linked folder sends the current project
+roots and read-only selections with `expectedRevision`. The Rust folder owner
+compares that snapshot with the stored links under the folder update lock, then
+saves the metadata and advances the revision. This leaves the stored links
+intact and keeps project provisioning tied to changes to the project roots.
+The `storage_backed_route::folder_metadata` tests cover saving and reopening
+the linked folder with SQLite or TofuDB selected.
+
 ### Shared server-folder browser
 
 Problem: the Co-Pilot pane rendered its browser as HTML strings carrying global

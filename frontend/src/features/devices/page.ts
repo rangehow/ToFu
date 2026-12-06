@@ -21,9 +21,10 @@ import {
 } from './model';
 import { renderTopology } from './topology';
 import {
-  renderResourceCatalog, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
+  renderResourceCatalog, type OpenWorkspaceMoveCheck, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
 } from './resource_catalog';
 import { openResourceRouteCheck, type OpenResourceRouteCheck } from './resource_network_route';
+import { openWorkspaceMoveCheck } from './resource_workspace_move';
 import { openResourceObservations, type OpenResourceObservations } from './resource_observations';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
@@ -156,13 +157,15 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
 
   const focus = (key: string) => {
     const target = page.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`);
-    const search = key.startsWith('review-resource:')
+    const search = (key.startsWith('review-resource:') || key.startsWith('check-workspace-move:'))
       ? page.querySelector<HTMLElement>('[data-focus-key="resource-search"]') : null;
     (target ?? search ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
   };
 
   let closeRouteCheck: (() => void) | undefined;
   const loadNetworkRoute = store.client.resourceNetworkRoute;
+  let closeWorkspaceMove: (() => void) | undefined;
+  const loadWorkspaceMove = store.client.resourceWorkspaceMove;
 
   let closeObservations: (() => void) | undefined;
   const loadObservations = store.client.resourceObservations;
@@ -239,8 +242,21 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
         );
         closeRouteCheck = close;
       });
+      const checkMove: OpenWorkspaceMoveCheck | undefined = loadWorkspaceMove && ((workspace, address, focusKey) => {
+        closeWorkspaceMove?.();
+        const close = openWorkspaceMoveCheck(
+          loadWorkspaceMove, workspace, address, center.nodes,
+          () => {
+            if (closeWorkspaceMove !== close) return;
+            closeWorkspaceMove = undefined;
+            if (!disposed) focus(focusKey);
+          },
+          review ? request => { if (!disposed) review(request, focusKey); } : undefined,
+        );
+        closeWorkspaceMove = close;
+      });
       page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
-        renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute), connections, advanced);
+        renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute, checkMove), connections, advanced);
       if (focusKey) {
         focus(focusKey);
         const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
@@ -583,6 +599,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     dispose() {
       disposed = true;
       closeRouteCheck?.();
+      closeWorkspaceMove?.();
       closeObservations?.();
       closeFilter?.();
       unsubscribe();

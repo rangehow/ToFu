@@ -94,7 +94,7 @@ function isResourceIdentity(id: unknown): id is string {
     && /^[A-Za-z0-9_.-]{1,128}$/u.exec(id)?.[0] === id && id !== '.' && id !== '..';
 }
 
-function moveReviewRequest(value: unknown): WorkspaceMoveReviewRequest | null {
+export function parseWorkspaceMoveReviewRequest(value: unknown): WorkspaceMoveReviewRequest | null {
   if (!value || typeof value !== 'object') return null;
   const { operation, selection } = value as Record<string, unknown>;
   if (operation !== 'move_workspace' || !selection || typeof selection !== 'object') return null;
@@ -120,7 +120,7 @@ export function parseToolResourceReviewRequest(encoded: string | undefined): Too
       if (!changes.every((request: CommandAccessPrerequisiteRequest | null) => request !== null)) return null;
       return { operation: 'approve_command_access', changes };
     }
-    return moveReviewRequest(value) ?? reviewRequest(value);
+    return parseWorkspaceMoveReviewRequest(value) ?? reviewRequest(value);
   } catch {
     return null;
   }
@@ -183,7 +183,7 @@ export function resolveToolResourceOfferReview(
   if (!encoded) return null;
   try {
     const plan: unknown = JSON.parse(encoded);
-    if (!Array.isArray(plan) || !selections.length) return null;
+    if (!Array.isArray(plan)) return null;
     let selected = 0;
     const changes: CommandAccessPrerequisiteRequest[] = [];
     for (const entry of plan) {
@@ -273,7 +273,7 @@ export function toolResourceReviewPresentation(
           || typeof preview.source?.name !== 'string' || !preview.source.name.trim()
           || typeof preview.destination.name !== 'string' || !preview.destination.name.trim()) return { reviews: [] };
       const networkPending = preview.state === 'network_approval_required';
-      const request = moveReviewRequest(preview.review_request);
+      const request = parseWorkspaceMoveReviewRequest(preview.review_request);
       if (networkPending) {
         if ('review_request' in preview || !isResourceIdentity(preview.source.node)
             || preview.source.node === preview.destination.node) return { reviews: [] };

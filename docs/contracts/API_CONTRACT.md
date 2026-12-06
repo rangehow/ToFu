@@ -1209,6 +1209,13 @@ fields also omitted by the browser event stream.
 The corresponding `/turns/history` cursor page applies the same selectors
 before returning the older Turns.
 
+An ordinary submission may carry the composer's bounded `folderId` and the
+conversation's `autoTranslate` preference. Both are presentation metadata:
+the folder is persisted through resolved conversation settings, and
+`autoTranslate` never selects a different execution owner merely because the
+message contains CJK text. Caller-supplied tools, `_explicitToolSchemas` and
+`providerRoute` retain their separate admission rule.
+
 Ordinary text submissions accept `replyQuotes` as an array of strings.
 The submitted Turn keeps the message text and quoted excerpts separately.
 The resident worker renders the excerpts as quote blocks in the model prompt,

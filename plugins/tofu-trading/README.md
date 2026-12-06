@@ -29,6 +29,11 @@ reader requires bars for each symbol within the configured dates. It uses the
 retained NAV for the close and preserves unavailable opens. Archived inputs
 come from the same configured storage authority and enter the run fingerprint.
 
+To fill the code and name of a new holding, open **搜索标的** inside the
+holding editor. Public catalogue results distinguish Shanghai, Shenzhen,
+and open-end funds. Selecting a result fills the holding draft. The usual
+holding form confirms and saves it.
+
 Open **归档行情** on the trading page to read the same historical observations
 used by the replay runner. `GET /api/v4/trading/nav_history` takes a symbol and
 a pair of inclusive dates, or the legacy `days` range ending on the server’s

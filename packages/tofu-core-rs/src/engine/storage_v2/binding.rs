@@ -318,6 +318,16 @@ pub fn retire_attempt_interrupted(
     if identity.owner_user_id == 0 || client.owner_id() != identity.owner_user_id {
         return Err(refused("Storage client owner does not match retire owner"));
     }
+    let mut projection = projection;
+    if cause != "user_abort" {
+        super::super::tool_effect::record_interrupted_file_effects(
+            &mut projection,
+            &identity.conversation_id,
+            &identity.turn_id,
+            &identity.attempt_id,
+            &identity.task_id,
+        );
+    }
     let target_revision = base_revision
         .checked_add(1)
         .ok_or_else(|| refused("Projection revision overflow during retirement"))?;

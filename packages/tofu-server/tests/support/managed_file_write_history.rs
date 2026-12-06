@@ -518,7 +518,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                         assert_eq!(record["state"], "prepared");
                         assert_eq!(record["taskId"], task_id);
                         if interrupt_edit {
-                            assert!(record["original"].is_object(), "{record}");
+                            assert_eq!(
+                                record["original"],
+                                "b3JpZ2luYWwgZml4dHVyZSBsaW5lCg==",
+                                "{record}"
+                            );
                             assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
                             let stage = workspace.join(record["stageName"].as_str().unwrap());
                             assert_eq!(std::fs::read(stage).unwrap(), b"updated fixture line\n");

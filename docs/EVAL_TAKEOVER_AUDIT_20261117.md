@@ -43,7 +43,7 @@ Paths used below:
 | `evaluations/terminal_bench/` (`runner`, `harness`, `relay`, `anthropic_bridge`, `gateway`, `vm_trial`, `report`, `audit`, `source_guard`) | Native TB runner on EnvSandbox 857 VMs; protocols `vendor-6h`, `task-default`, `claude-6h-medium`, `fhe-v1` | tofu, opencode, pi, claude-code, codex | **works on the new host** (§5) |
 | `evaluations/{pi,opencode,claude_code}_contract.py` | Version pins: Pi 1.4.0, OpenCode 1.19.0, Claude Code 2.1.207 | — | pins match the old artifacts |
 | `evaluations/swebench/` (`python -m evaluations harbor …`) | Harbor adapter for SWE-bench Verified (500), TB2.1/3.0/4.0, DeepSWE; rootless-QEMU backend | `--agent` pi/opencode/codex proxy/tofu | **not runnable here**: `harbor doctor` fails (`harbor` not installed, no rootless base disk) |
-| `evaluations/swebench/yourprovider_sandbox/` (`tb21_switch`, `submit`, `watch`, `score`) | Legacy canvas submitter | — | **deprecated** (owner directive 2026-11-05: no canvas). Not run, and excluded from reported numbers |
+| `evaluations/swebench/` (`tb21_switch`, `submit`, `watch`, `score`) | Legacy canvas submitter | — | **deprecated** (owner directive 2026-11-05: no canvas). Not run, and excluded from reported numbers |
 | `evaluations/frontier_harness/` | FHE v1 task export (an early slice from f41521bca6) | — | Missing `multi_attempt.py`, PREREG-2 and the phase-a/em3 changes |
 | `evaluations/edit_file/forced_operation/` | edit_file forced-operation benchmark (committed RESULTS.md) | tofu workers, claude-opus-5 / deepseek / glm-5.3 / kimi-k3 | out of scope here (tool-level, not harness × benchmark) |
 
@@ -79,7 +79,7 @@ No RESULTS file is committed on any eval ref. Measured numbers exist only in the
 | `native-harness-artifacts/effort-probe` | 11-03 | relay effort probe | — | glm-5.3-flash | complete (justifies `max`) |
 | `tool-interface-ablation` | 11-02 | 1-task probes | tofu variants | glm-5.3-flash, deepseek-v4.1-flash | smoke |
 | `pi-comparison-preflight`, `tb21-glm53-opencode-20260906`, `tb21-current-20261015`, `tb21-submit-20261018` | 09-06 → 10-26 | — | — | — | preflight / blocked; no trials |
-| `harness-public-20260908`, `harness-readiness-20261010`, `framework-audit`, `harness-1b-scale-20261112`, `benchmarks/` | — | pytest, infra, synthetic load | — | — | not model evaluations |
+| `harness-public-20260908`, `harness-readiness-20261010`, `framework-audit`, `harness-1b-scale-20261112`, `benchmarks/` | — | the test suite, infra, synthetic load | — | — | not model evaluations |
 | `eval-quota.json` | 11-14 | key/AppId RPM ledger | — | — | byte-identical on old and new paths |
 
 **SWE-bench:** no SWE-bench result data exists anywhere: not on the old `.eval-runs`, not in old `data/` or `output/`, and not on any ref. SWE-bench is code only.
@@ -121,7 +121,7 @@ All Nov token figures are input / cached / output from the run's `relay-requests
 | tb21-native-fix | opencode | **67/89** | 304.2M / 267.8M / 6.21M |
 
 - **Cross-check:** these match `O/tb21-three-way-20261103/report.json` (tofu 72/68, opencode 71, pi 72).
-- **Cost:** none recorded. Using `lib/pricing/_tables.py` (glm-5.3-flash $0.11 in / $0.39 out per M, cache read 0.29×), each 89-task arm costs about $5–10. That is a derived estimate, not a measurement.
+- **Cost:** none recorded. Using lib/pricing/_tables.py (glm-5.3-flash $0.11 in / $0.39 out per M, cache read 0.29×), each 89-task arm costs about $5–10. That is a derived estimate, not a measurement.
 
 ### 2c. EVAL-MATRIX TB2.1 (`matrix-tb21`, 11-12 → 11-14)
 
@@ -260,16 +260,16 @@ Setup:
 | codex 0.148.0 (Responses face) | **pass, 1.0** | 15 | 283,303 / 253,184 / 2,581 |
 
 - **Health:** every request returned 200 (zero 429s), and every session stopped (`unstopped_sessions 0`).
-- **Spend:** about **$0.07** at `lib/pricing` list price, plus two 1-token probes.
+- **Spend:** about **$0.07** at lib/pricing list price, plus two 1-token probes.
 - **Quota ledger caveat:** `eval-quota.json` (11-14) records glm-5.3-flash on …6672 as `cap 0` (429 on the first request, 11-13 21:40). Today it served this smoke cleanly. Re-measure before any allocation.
 - **SWE-bench / Harbor runner:** **not working on this host.** `python -m evaluations harbor doctor` fails on `harbor` (pinned commit `ea2fee78` not installed), on rootless-QEMU (no base disk or image store), and on the artifact location (`/tmp`). No SWE-bench smoke was possible without first building that environment.
 - **Legacy canvas runner** (`yourprovider_sandbox/tb21_switch`): not run, by directive.
 
 Problems found while testing:
 - **Pi model name.** `--model glm-5.3-flash-m17` makes the Pi arm fail before any sandbox call (`pi_contract.catalog_provider`). The run model must be the logical id `glm-5.3-flash`, and the relay pins the wire id. This is a documented-by-example convention (old run.json files), not stated in the README.
-- **Offline suite.** The offline evaluation suites gave 198 passed / 21 skipped / **1 failed**: `tests/evaluations/test_claude_code_native.py::test_frozen_config_requires_the_bridge_and_defaults_old_runs_unguarded`. It builds `run` args without `--branch`, which `cb02a4ea63` (11-15) made required. This is a stale test on HEAD, not reported elsewhere. Fixing it is a one-line test change, which this audit did not make.
+- **Offline suite.** The offline evaluation suites gave 198 passed / 21 skipped / **1 failed**: `tests/::test_frozen_config_requires_the_bridge_and_defaults_old_runs_unguarded`. It builds `run` args without `--branch`, which `cb02a4ea63` (11-15) made required. This is a stale test on HEAD, not reported elsewhere. Fixing it is a one-line test change, which this audit did not make.
 
-## 6. Owner's uncommitted `evaluations/terminal_bench/gateway.py`
+## 6. Owner's uncommitted `evaluations/terminal_bench/`
 
 Read only, not modified: +37/−4 lines. The edit:
 - mints a random per-session `NATIVE_EXEC_TOKEN` / `NATIVE_READ_TOKEN` and passes it in the VM start env;
@@ -308,7 +308,7 @@ How it relates to the other copies:
    - **Context:** cache-affinity carriers recorded per arm.
 5. **Cost accounting.**
    - Record usage on every face; the Anthropic face currently logs `null`.
-   - Compute `cost_usd` per trial from the relay log against one frozen price table (record which: `lib/pricing` list or the FRIDAY template).
+   - Compute `cost_usd` per trial from the relay log against one frozen price table (record which: lib/pricing list or the FRIDAY template).
    - Report cost per pass and tokens per trial (in / cached / out) beside each score.
    - Budget each batch in `eval-quota.json` with per-AppId+model RPM/TPM caps and stop-on-429.
    - The matrix spent $2,388.76 for 6,967 trials (≈ $0.34 per trial, highly model-dependent: deepseek ≈ $0.02, grok × claude-code ≈ $1.50).
@@ -335,12 +335,12 @@ Lane dir `L = N/takeover-matrix-20261117/`.
 | `ec43112721` | EVAL-MATRIX port (`eval/eval-matrix-a10-em3-20261114`): `matrix-tb21`, `--tofu-thinking`, stop/pin files, `--finish-by`, relay ingress key, the six `third_party.py` arms, PREREG A10. Not taken from that line: its `gateway.py`, its `test_tb_native_exec_auth.py` and the runner's `ingress_auth` record (§8.6). `--branch` is now required only for a new run, since a resume reads `run.json`; this fixes the stale `test_claude_code_native.py::test_frozen_config_requires_the_bridge_and_defaults_old_runs_unguarded` and four other CLI tests. |
 | `9a190f4f6b` | FHE PREREG-2 port (`relay-auth/fhe-a7-20261113`, which contains `fhe/multi-attempt-prereg-a7`): `multi_attempt.py`, PREREG-2, the `fhe-v11` / `fhe-v11-hold` protocols, start deadline and allowance, relay token window, budget file and holds. FHE's own lease flags are dropped in favour of HEAD's sandbox-857 lease client. `ingress_not_ready` lives in `runner.py`, so `gateway.py` stays unchanged. The WIP snapshot `recovered/wt/project-worker-3d589822-…-wip` is an earlier state of this line and is superseded. |
 | `6ace56d1ad` | `glm-5.3-flash` as a `matrix-tb21` model. The catalog profile gives effort max, a 1 M window and the Anthropic face. The relay pins the wire id `glm-5.3-flash-m17`; every arm names the logical id `glm-5.3-flash`. |
-| `0807597eff` | `evaluations/terminal_bench/eval_matrix/status_tables.py` regenerates the results tables (§8.4) from raw run data. |
+| `0807597eff` | `evaluations/terminal_bench/eval_matrix/` regenerates the results tables (§8.4) from raw run data. |
 | `3757783f63`, `6eca59d3f6`, `220da0de61`, `22ca974e71` | SWE-bench/Harbor rootless environment fixes (§8.5) |
 
 Tests:
-- `tests/evaluations`, `tests/rootless_vm` and `tests/project_mod/test_swebench_evaluation_framework.py` together give 1249 passed, 45 skipped and 1 failed.
-- The failure is `tests/evaluations/test_owner_memory_benchmark.py::test_export_exclusion_covers_every_mode`. It fails on HEAD without these changes too and lies outside this lane.
+- the owning crate's test suite and the owning crate's test suite together give 1249 passed, 45 skipped and 1 failed.
+- The failure is `tests/::test_export_exclusion_covers_every_mode`. It fails on HEAD without these changes too and lies outside this lane.
 
 The runs use the trial code `L/code-ec43112721` (+ `PATCH-glm53f.diff`). Its trial-side files (`vm_trial`, `harness`, `relay`, `third_party`, `relay_ingress`, `anthropic_bridge`, the pi, claude-code and opencode contracts) are byte-identical to `0250ee0b9a`, which ran the matrix's last trials. Resumed runs therefore keep the same agent-side code.
 
@@ -527,7 +527,7 @@ Reported, not fixed:
 
 ### 8.6 Owner's `gateway.py`: untouched; overlap reported, not resolved
 
-- **No commit of this lane changes `evaluations/terminal_bench/gateway.py`.** `git diff 483d4fc7e9 HEAD -- evaluations/terminal_bench/gateway.py` is empty, so a landing cannot touch the owner's uncommitted draft.
+- **No commit of this lane changes `evaluations/terminal_bench/`.** `git diff 483d4fc7e9 HEAD -- evaluations/terminal_bench/` is empty, so a landing cannot touch the owner's uncommitted draft.
 - **Overlap:** the EVAL-MATRIX line's own `gateway.py` is the HMAC native-exec auth. That is the same change as `parked/native-exec-auth-20261116`, on the same lines as the owner's draft.
 - **Effect of the port:**
   - Its file content was not taken.

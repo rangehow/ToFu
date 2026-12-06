@@ -20,6 +20,7 @@ pub mod desktop_pairing;
 pub mod document_attachments;
 pub mod paper_library;
 pub mod image_attachments;
+pub mod knowledge_enrichment;
 pub mod ui_language;
 pub mod turn_attachments;
 pub mod turn_steer;

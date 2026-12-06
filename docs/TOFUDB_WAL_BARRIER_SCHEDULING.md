@@ -115,7 +115,7 @@ previous engine (the reader saw the erased value) and passes;
 `acknowledgement_publishes_the_newest_covered_root_and_releases_its_pins`,
 `worker_control::tests::a_watch_answers_only_after_the_wal_acknowledges_the_change_it_reports`,
 `server::tests::stalled_wal_write_never_holds_the_authority_against_renewals_claims_or_reads`
-and, against a built engine, `tests/tofudb/test_wal_unacknowledged_visibility.py`
+and, against a built engine, the owning crate's test suite
 (including a SIGKILL during the stall) and `test_wal_stall_liveness.py`.
 
 ## Background writes do not delay the WAL barrier

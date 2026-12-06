@@ -33,7 +33,7 @@ refusal surfaces, so the occurrence settles as the refusal itself (`tool_executi
 imply a possible external side effect. Only a still-`entered`/`unknown` record is corrected; a `returned`
 record already proves the handler finished. An untyped `ValueError` from inside the handler retains `unknown`,
 since it may follow real writes.
-Verify `tests/tasks_pkg/test_tool_admission_refusal_effect.py`,
+Verify the owning crate's test suite,
 `test_pre_execution_admission_refusal_is_typed` and the command-admission refusal suites.
 
 Problem: dependency setup timed out behind a tree writer before a Git inspection could start, but the common
@@ -73,7 +73,7 @@ replaced the command's output in the model replay. Decision: presentation delive
 result to an unknown effect; `EventDeliveryRevoked` still propagates because a revoked lane must not keep
 writing. Alternatives rejected: classifying every delivery cancellation as `not_started` is false for a
 command that ran; settling `unknown` keeps telling the user the harness lost an outcome it already had.
-Verify `tests/tasks_pkg/test_tool_outcome_finality.py::test_refused_presentation_frame_keeps_the_returned_outcome`.
+Verify `tests/::test_refused_presentation_frame_keeps_the_returned_outcome`.
 
 Unknown non-idempotent results carry a canonical non-retryable `tool_effect_unknown` error directing the
 caller to query the destination. Tool/program cards show the warning without opening results; a terminal Turn
@@ -361,7 +361,7 @@ Surface block.
 Problem: retirement left a dispatched file call without model-visible feedback; Continue/checkpoint retention
 then dropped the occurrence and its inspection ID. Decision: `turn.recover` records a canonical non-retryable
 `tool_effect_unknown` observation inside its existing retirement transaction, before deriving resume options.
-SQL calls `lib/tools/effect_interruption.py`; native storage implements the same boundary in
+SQL calls `packages/tofu-tools/`; native storage implements the same boundary in
 `turn_effect_interruption.rs`. Selected-authority tests compare the persisted receipt and subsequent ordinary
 Continue behavior.
 
@@ -388,7 +388,7 @@ not the two-hour demo.
 
 The same declarations decide whether a Turn whose execution process died needs review before it resumes.
 Durable worker recovery classifies every occurrence whose committed `entered`/`unknown` intent has no result
-(`lib/tools/restart_effect_class.py`) and names only those of class `unknown` (`unknownEffects` in the Turn
+(`packages/tofu-tools/`) and names only those of class `unknown` (`unknownEffects` in the Turn
 settlement error); read-only, idempotent and verifiable occurrences (a `run_command` that only reads, or one
 confined to the Worker's isolated worktree without network effect), and calls with no committed intent,
 leave the Turn resumable by itself ([Run continuity](../RUN_CONTINUITY.md), "A restart-cut call is
@@ -421,8 +421,8 @@ Alternatives rejected: checking only the prompt leaves a bypass; accepting a sam
 preplanned append proceed; blanket task suspension blocks independent work; inventing success or equating
 equal arguments with an operation breaks causality. This covers normal tracked local `write_file` targets, not
 shell/remote/provider mutation, native pending invocation settlement or general exactly-once execution. Verify
-unit/actual native gateway cases in `tests/tasks_pkg/test_file_recovery_admission.py`, real selected-store
-tests in `tests/turn_lifecycle/test_file_recovery_admission.py`, and actual application approval in
+unit/actual native gateway cases in the owning crate's test suite, real selected-store
+tests in the owning crate's test suite, and actual application approval in
 `test_visual_file_recovery_approval.py`.
 
 ## Registered child file receipts

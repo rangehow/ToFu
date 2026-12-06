@@ -1,24 +1,4 @@
 {
   "format": "tofu.crate-guides/v1",
-  "missing": [
-    "tofu-agent-core",
-    "tofu-browser",
-    "tofu-business-domains",
-    "tofu-conversation-sync",
-    "tofu-knowledge-studio",
-    "tofu-licensing",
-    "tofu-mcp-and-tooling",
-    "tofu-oauth",
-    "tofu-ops-tools",
-    "tofu-orchestration",
-    "tofu-overleaf-mcp",
-    "tofu-paper-build",
-    "tofu-repository-discovery",
-    "tofu-research",
-    "tofu-runtime-ops",
-    "tofu-scheduler",
-    "tofu-server-platform",
-    "tofu-storage-ops",
-    "tofu-swarm"
-  ]
+  "missing": []
 }

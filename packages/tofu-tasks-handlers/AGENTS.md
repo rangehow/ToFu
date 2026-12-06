@@ -28,3 +28,12 @@ cargo test --locked --offline --manifest-path packages/tofu-tasks-handlers/Cargo
 make test-engine
 make test-contracts
 ```
+
+## Module ownership
+
+Every public module is named here. Task handlers: `handlers`, `executor`,
+`manager`, `manager_events`, `manager_ops`, `pipeline_ops`, `commit_round`,
+`stream_handler`, `llm_fallback`. Projection/message: `segments`,
+`conv_message_builder`, `tool_display`. Compatibility waves:
+`wave3_ops`, `wave4_handlers_a`, `wave4_handlers_b`, `wave4_manager`,
+`wave4_pipeline`, `wave4_stream_llm`. Support: `error`, `rpc`.

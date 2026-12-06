@@ -63,7 +63,7 @@ every command arrives from the server long-poll rather than a user click).
 `management` in particular is a classic rejection trigger, and it was pure
 dead weight. Each remaining permission has a concrete, code-backed
 justification — see the REMOVED table in `PERMISSIONS_JUSTIFICATION.md`, which
-`tests/release/test_chrome_store_manifest_parity.py` keeps in step with the manifest.
+the owning crate's test suite keeps in step with the manifest.
 
 `<all_urls>` + `cookies` + `history` + `bookmarks` together still constitute a
 broad request. The defense is the genuinely general-purpose single purpose

@@ -123,19 +123,7 @@ impl OwnedAttachmentProvider<'_> {
             record["stored_name"].as_str()?,
         )
         .ok()?;
-        if file.metadata().ok()?.len() != size {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(size.checked_add(1)?)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        if u64::try_from(bytes.len()).ok()? != size
-            || format!("{:x}", Sha256::digest(&bytes)) != digest
-        {
-            return None;
-        }
-        Some(bytes)
+        read_verified_bytes(file, size, digest)
     }
 
     #[cfg(unix)]
@@ -189,4 +177,40 @@ impl OwnedAttachmentProvider<'_> {
     ) -> Result<MessageVideo, &'static str> {
         Err("The current execution host cannot read owned videos")
     }
+}
+
+#[cfg(unix)]
+fn read_verified_bytes(file: std::fs::File, size: u64, digest: &str) -> Option<Vec<u8>> {
+    if file.metadata().ok()?.len() != size {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(size.checked_add(1)?).read_to_end(&mut bytes).ok()?;
+    if u64::try_from(bytes.len()).ok()? != size
+        || format!("{:x}", Sha256::digest(&bytes)) != digest
+    {
+        return None;
+    }
+    Some(bytes)
+}
+
+/// Open and verify the image identified by an owner-bound Knowledge claim.
+#[cfg(unix)]
+pub fn load_claimed_knowledge_image(
+    data_dir: &Path,
+    owner: u64,
+    claim: &Value,
+) -> Option<MessageImage> {
+    if claim["enrichment_status"] != "running" {
+        return None;
+    }
+    let reference = ImageReference::from_projection(&json!({
+        "kind":"image", "attachmentId":claim["id"], "imageDigest":claim["sha256"],
+    }))?;
+    let file = tofu_knowledge_studio::knowledge::source_files::open_asset(
+        data_dir, i64::try_from(owner).ok()?, claim["stored_name"].as_str()?,
+    ).ok()?;
+    let bytes = read_verified_bytes(file, claim["size_bytes"].as_u64()?, reference.digest())?;
+    let mime = tofu_tasks_handlers::conv_message_builder::sniff_image_mime_from_bytes(&bytes)?;
+    (claim["mime_type"] == mime).then(|| MessageImage::verified(reference, mime, bytes))
 }

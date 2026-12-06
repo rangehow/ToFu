@@ -1,9 +1,8 @@
 # Desktop devices and remote execution
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 This domain connects owner-authorized desktop devices ("nodes") to Tofu
 servers for desktop tools, remote project work, subscription egress, and local
@@ -15,27 +14,27 @@ the same thing; the tool field keeps the name `device`.
 
 | Concern | Owner |
 |---|---|
-| Wire admission/lifetime policy | `lib/desktop_wire/`, `contracts/desktop_bridge_v3.schema.json` |
-| Node protocol: pairing links, permission tiers, node listing, attachment migration | `lib/desktop_wire/node_protocol.py`, `contracts/desktop_node_v1.schema.json` |
-| Bridge credential resolution | `lib/bridge_auth.py`, `routes/_bridge_caller.py` |
-| Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `routes/non_v4.rs` |
+| Wire admission/lifetime policy | `packages/tofu-runtime-ops/`, `contracts/desktop_bridge_v3.schema.json` |
+| Node protocol: pairing links, permission tiers, node listing, attachment migration | `packages/tofu-runtime-ops/`, `contracts/desktop_node_v1.schema.json` |
+| Bridge credential resolution | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` |
+| Poll HTTP adapter | `packages/tofu-front-rs/host/src/routes/devices/poll.rs` and the `/api/desktop/poll` handler in `packages/tofu-front-rs/host/src/routes/` |
 | Live command queue, claims, streams and TTLs | `packages/tofu-desktop/` (`DesktopEngine`, instantiated by the Rust HTTP host) |
-| Bridge owner across the API/execution split | `lib/desktop/bridge_relay.py` over `lib/runtime/loopback_relay.py` |
-| Node ID and attachments per host (shared home directories) | `lib/desktop_agent/host_identity.py`, `lib/desktop_agent/config.py::node_identity` |
-| Node status/listing/removal, pairing, distribution API | `routes/api_v1/desktop.py` |
+| Bridge owner across the API/execution split | `packages/tofu-runtime-ops/` over `packages/tofu-server-platform/src/runtime/` |
+| Node ID and attachments per host (shared home directories) | `packages/tofu-node/`, `packages/tofu-node/::node_identity` |
+| Node status/listing/removal, pairing, distribution API | `packages/tofu-front-rs/host/src/routes/` |
 | Pairing mint and redemption | `packages/tofu-front-rs/host/src/routes/devices.rs`, `packages/tofu-front-rs/host/src/routes/devices/pairing_redeem.rs`, `contracts/desktop_node_registry_v1.schema.json` |
-| Home node registry: pending/active, confirmation, credential binding, conflicts, revocation | `lib/desktop/node_registry.py`, poll gate `routes/desktop.py::_node_admission` |
-| Node runtime (bridge loop, command execution) | `lib/desktop_agent/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
-| Node links: one loop per joined server + local server | `lib/desktop_agent/links.py` |
-| Joining: redeem a pairing link, persist the attachment | `lib/desktop_agent/attachments.py`, `lib/desktop_agent/config.py` |
-| Agent permission policy | `lib/desktop_agent/_permissions.py` |
-| Remote project binding | `lib/desktop/remote.py`, `lib/conv_config/` |
+| Home node registry: pending/active, confirmation, credential binding, conflicts, revocation | `packages/tofu-runtime-ops/`, poll gate `packages/tofu-front-rs/host/src/routes/::_node_admission` |
+| Node runtime (bridge loop, command execution) | `packages/tofu-node/`; its Rust replacement `tofu node` in `packages/tofu-node/` (same contracts, config and journal; every command, the tray and browser-relay pairing are ported; see its README) |
+| Node links: one loop per joined server + local server | `packages/tofu-node/` |
+| Joining: redeem a pairing link, persist the attachment | `packages/tofu-node/`, `packages/tofu-node/` |
+| Agent permission policy | `packages/tofu-node/` |
+| Remote project binding | `packages/tofu-runtime-ops/`, lib/conv_config/ |
 | Cross-node resource inventory, workspace resolution, placement, service topology, version and receipt decisions | `packages/tofu-resource-fabric/`; [resource fabric](resource_fabric.md) |
-| Thin Python boundary to the resource fabric | `lib/desktop/fabric.py` |
-| Waits for an offline device (`await_device`) | `lib/desktop/device_waits.py`, `contracts/device_waits_v1.schema.json` |
-| Remote project execution | `lib/tasks_pkg/handlers/project.py`, agent `_project.py`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler via agent `_paper.py` |
-| Subscription egress routing | `lib/desktop/egress.py`, `egress_preferences.py`, Sidecar `desktop` domain, agent `_egress.py` |
-| Local subscription adapter / borrowed Codex login | `lib/desktop/adapter.py`, agent `_adapter.py`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
+| Thin Python boundary to the resource fabric | `packages/tofu-runtime-ops/` |
+| Waits for an offline device (`await_device`) | `packages/tofu-runtime-ops/`, `contracts/device_waits_v1.schema.json` |
+| Remote project execution | `packages/tofu-tasks-handlers/`, agent `_project.py`; [paper builds](../PAPER_BUILDS.md#desktop-execution) reuse the bridge and compiler via agent `_paper.py` |
+| Subscription egress routing | `packages/tofu-runtime-ops/`, `egress_preferences.py`, Sidecar `desktop` domain, agent `_egress.py` |
+| Local subscription adapter / borrowed Codex login | `packages/tofu-runtime-ops/`, agent `_adapter.py`; [Codex login owner](../IDENTITY.md#borrowing-an-existing-codex-login) |
 | Desktop app launcher, join dialog, role window | `desktop/launcher.py`, `desktop/connect_ui.py`, `desktop/role_window.py` |
 | Installer manifest, download links and file serving | `packages/tofu-front-rs/host/src/routes/devices.rs`, `devices/distribution.rs` |
 | Browser UI | None since 2026-11-17: computer control left the frontend until the multi-device design places it ([frontend record](../FRONTEND_ARCHITECTURE.md)); the Settings desktop download card (`frontend/src/features/settings/client-downloads.ts`) is a download, not a control |
@@ -65,7 +64,7 @@ cursors stay in that owner's registry partition. The HTTP device list projects
 bridge credential metadata from the selected storage authority.
 
 Remote nodes authenticate with an owner-scoped credential carrying `agents:bridge`, obtained by pairing. The packaged desktop app may
-use the non-persisted process capability from `lib/bridge_auth.py`; it is accepted only by the desktop poll boundary. IP
+use the non-persisted process capability from lib/bridge_auth.py; it is accepted only by the desktop poll boundary. IP
 address, loopback appearance, and a global shared secret grant no authority. Every poll must include a stable `agent_id`
 frame; anonymous/ version-one pollers are rejected. Registration records owner, credential ID, platform, version,
 declared capabilities, share roots and the optional `system` facts (below); status and device lists filter by
@@ -138,7 +137,7 @@ digests are stored.
   and stays in the file; a phase-0 slot keyed without the container ID is
   claimed by the first container that matches it.
 
-Platform coverage: `tests/desktop/test_desktop_node_host_identity.py` exercises
+Platform coverage: the owning crate's test suite exercises
 Windows registry and macOS `ioreg` readers with injected fixtures, rename/restart
 identity retention, missing-machine hostname fallback and distinct-machine
 credential isolation. `test_desktop_node_registry.py` exercises the same
@@ -163,7 +162,7 @@ poll under any node ID.
 
 Decision (design §7, owner decision 5 "confirm on join", 2026-11-17): the Home
 keeps a durable node registry in its selected storage authority
-(`lib/desktop/node_registry.py`, `contracts/desktop_node_registry_v1.schema.json`).
+(`packages/tofu-runtime-ops/`, `contracts/desktop_node_registry_v1.schema.json`).
 
 - **Pairing is durable and one-shot.** `mint_pairing` stores one record per
   pairing with absolute expiry and digests of the 6-digit code and link secret;
@@ -197,7 +196,7 @@ keeps a durable node registry in its selected storage authority
   exact predecessor credential online, it can also confirm a new node ID and
   retain both nodes. This confirmation clears the relation from the new node
   and preserves the live predecessor's credential and device policy.
-- **Credentials are bound to one node.** The poll gate (`routes/desktop.py`
+- **Credentials are bound to one node.** The poll gate (`packages/tofu-front-rs/host/src/routes/`
   `_node_admission`) admits only an active record bound to the presented
   credential. Another node ID presenting it (a copied config) is refused with
   409 `desktop_node_identity_conflict` (`credential_reused`); a credential
@@ -261,7 +260,7 @@ remote-worktree UX but cannot weaken bridge authority.
 
 ## Client execution and connection lifecycle
 
-`lib/desktop_agent/links.py` owns link start/stop/restart: the desktop app and the headless CLI (`python -m lib.desktop_agent [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
+`packages/tofu-node/` owns link start/stop/restart: the desktop app and the headless CLI (`python -m lib.desktop_agent [--join <link>]`) keep one polling worker per joined server, plus a local link with the process capability to the packaged app's own server. Remote links get status, route repair over the attachment's own candidate routes and a per-link browser relay (its origin gate admits only that server, so a signed-in page finds exactly its own relay); the local link never discovers remote destinations. A worker alive after the stop join stays tracked. A Tofu `401` on a remote link means its credential was revoked: the link stops and the attachment is marked `revoked` until the owner joins again.
 
 Rejoining an already-running server replaces only that attachment's worker;
 the join cancellation event belongs to pairing, not link shutdown. If shutdown
@@ -291,7 +290,7 @@ and removal by that ID forgets the renewed attachment rather than leaving a
 second copy behind.
 
 The disposable loopback flow in
-`tests/desktop/test_desktop_node_multi_service.py` exercises the real launcher
+the owning crate's test suite exercises the real launcher
 link owner, pairing HTTP client, production frame construction/polling/status
 interpretation and durable config. Two synthetic services return command-free
 protocol responses. HTTP unavailability and dropped connections recover without
@@ -326,8 +325,8 @@ map in `contracts/desktop_node_v1.schema.json` (`x-command-tiers`,
 `x-command-param-tiers`): the server refuses to enqueue a command whose tier
 the target node did not declare in its latest poll frame (a node declaring
 nothing is read-only; the `desktop.device.permission_refusal` op behind
-`lib/desktop/bridge.py::_tier_enqueue_error`), and the
-device refuses it again before execution (`lib/desktop_agent/_dispatch.py`).
+`packages/tofu-runtime-ops/::_tier_enqueue_error`), and the
+device refuses it again before execution (`packages/tofu-node/`).
 The frame re-declares the live tiers on every poll, so a tray toggle takes
 effect at both ends on the next command. Server-side admission never
 substitutes for the device check. The read-only
@@ -348,12 +347,12 @@ listing/reading on the device itself, on every tier, and move the clipboard
 to the GUI tier. Alternatives rejected: a server-side path check (the device
 must not trust the server); lifting the confinement under the execute tier
 (the execute tier already has `desktop_run_command`; one rule is easier to
-verify). Verify `tests/desktop/test_desktop_agent_read_scope.py`.
+verify). Verify the owning crate's test suite.
 
 ## Remote projects
 
 A conversation stores `remote:<agent_id>:<root>` in its existing project-path
-field; `lib/conv_config` translates this to a `project_remote` binding only when
+field; lib/conv_config translates this to a `project_remote` binding only when
 remote worktrees are enabled. Binding validation requires an online device owned
 by the caller, an exact declared share-root name, and both agent and root fields.
 Project tools keep their public names; the server route selects the remote
@@ -363,7 +362,7 @@ contract as local execution.
 
 ## Subscription egress and adapter
 
-`lib/desktop/egress.py` routes only the exact subscription-host allow-list or a
+`packages/tofu-runtime-ops/` routes only the exact subscription-host allow-list or a
 declared adapter loopback port; the agent repeats the target check before opening
 a socket. Owner-scoped candidates order healthy devices before cooled ones, then by
 explicit pin, recent transport success, and `last_seen`; failover is bounded and
@@ -391,9 +390,9 @@ routes, so a persistent egress block sent the user into a doomed loop
 a blocked outage shows the server diagnosis and stops; a transient outage keeps
 the browser callback-copy fallback, which can complete once routes recover.
 Alternatives rejected: client string-matching on the error text; an
-unconditional fallback. Specs: `tests/desktop/test_desktop_egress.py`
-(reason codes), `tests/oauth/test_oauth_codex_device_flow.py` (propagation),
-`tests/frontend/test_settings_oauth_lifecycle_browser.py` (panel behavior).
+unconditional fallback. Specs: the owning crate's test suite
+(reason codes), the owning crate's test suite (propagation),
+the owning crate's test suite (panel behavior).
 
 **Settings status surface.** `egress_status(host)` is page-load-safe: it reads
 the cached verdict and never probes inline. A missing verdict fires one
@@ -404,7 +403,7 @@ still owned by the shared `RouteManager` circuits, so this adds no retry loop or
 interval. Server-route diagnostics are keyed by the route manager's origin
 (`scheme://host:effective-port`), not the bare host, so a working proxy route
 is named as a proxy rather than defaulting to direct. Specs:
-`tests/desktop/test_oauth_egress_status.py`.
+the owning crate's test suite.
 
 The authenticated owner is captured at each HTTP/task boundary and propagated
 through dispatch, preflight, OAuth callback/device workers, token refresh, and
@@ -535,7 +534,7 @@ upgrades. An installer manifest can record `source='built'` and the commit it
 came from (`git_sha`). VERSION alone cannot distinguish a
 rebuilt installer from an earlier one with the same number, so `tofu.spec`
 freezes `BUILD_REVISION` into the bundle
-(`lib/runtime/build_identity.py`) and the
+(`packages/tofu-server-platform/src/runtime/`) and the
 copyable desktop diagnostics print `build revision:`. Publication
 requires the changelog, complete platform/component assets and size floors;
 each native build runs a frozen-runtime smoke before packaging and the smoke
@@ -571,7 +570,7 @@ the platform of the visitor whose poll started the refresh first.
 ## Bridge owner across the API/execution split
 
 Problem: the managed composition runs an `api` host that terminates node polls
-(`routes/desktop.py`) and a resident `execution` host that runs desktop tools,
+(`packages/tofu-front-rs/host/src/routes/`) and a resident `execution` host that runs desktop tools,
 the environment device listing, `await_device`, desktop egress and the task
 liveness judge. The registry, queue and streams live in the `tofu-desktop`
 Rust `DesktopEngine` reached through the API process's
@@ -583,8 +582,8 @@ Decision: as for the [browser bridge](browser_automation.md#bridge-owner-across-
 the API host stays the single owner. At background-service start it publishes
 `<project>/data/desktop-bridge-relay.json` (mode 0600, per-incarnation bearer
 token, removed on stop) over the shared loopback transport
-(`lib/runtime/loopback_relay.py`); the execution host selects it and the
-public verbs of `lib/desktop/bridge.py` forward there: `list_agents`,
+(`packages/tofu-server-platform/src/runtime/`); the execution host selects it and the
+public verbs of `packages/tofu-runtime-ops/` forward there: `list_agents`,
 `online_agents`, `online_connection`, `is_desktop_agent_connected`,
 `command_active` (liveness judge), `send_desktop_command`,
 `enqueue_desktop_command`, `consume_desktop_command`,
@@ -601,7 +600,7 @@ Alternatives considered: moving the registry into the execution host would
 forward every poll the other way; a durable shared registry would store
 transient liveness.
 
-Verification: `tests/desktop/test_desktop_bridge_relay.py` drives a real
+Verification: the owning crate's test suite drives a real
 separate owner process (owner-scoped listing, name resolution, command round
 trip through the desktop tool handler, owner-side tier refusal, streamed
 frames, liveness and cancellation), missing owner, token refusal and role
@@ -651,29 +650,28 @@ selection.
 
 | Change | Start here | Verify |
 |---|---|---|
-| Poll/auth/identity | `lib/bridge_auth.py`, `routes/desktop.py` | credential and missing-frame tests |
-| Routing/stream settlement | `packages/tofu-desktop/` state authority; `lib/desktop/bridge.py` RPC facade | crate unit tests, cross-owner/device, TTL, async wake |
+| Poll/auth/identity | lib/bridge_auth.py, `packages/tofu-front-rs/host/src/routes/` | credential and missing-frame tests |
+| Routing/stream settlement | `packages/tofu-desktop/` state authority; `packages/tofu-runtime-ops/` RPC facade | crate unit tests, cross-owner/device, TTL, async wake |
 | Device command | agent `_dispatch.py` + focused implementation | permission and wire parity |
 | Remote project operation | server project handler + agent `_project.py` | root, freshness, streaming |
 | Egress host/route | both server and agent egress owners | allow-list, failover, redaction |
 | Adapter lifecycle | both adapter owners | loopback policy, account/catalog sync |
-| Pairing/node protocol | `lib/desktop_wire/node_protocol.py`, pairing service, attachments | expiry, one-use, owner binding, link parsing, migration (`tests/desktop/test_desktop_node_protocol.py`, `test_desktop_pairing.py`) |
-| Device placement / Home ceiling / defaults | `lib/desktop/routing.py`, `lib/desktop/device_policy.py`, `contracts/device_routing_v1.schema.json`, `routes/api_v1/devices.py` | `tests/desktop/test_device_routing.py`, `tests/desktop/test_device_routing_faults_slow.py` (real processes, `-m slow`) |
-| Device-online wake | `lib/desktop/device_waits.py`, `register_agent` epochs | exactly-once wake, owner isolation, restart |
+| Pairing/node protocol | `packages/tofu-runtime-ops/`, pairing service, attachments | expiry, one-use, owner binding, link parsing, migration (the owning crate's test suite, `test_desktop_pairing.py`) |
+| Device placement / Home ceiling / defaults | `packages/tofu-runtime-ops/`, `packages/tofu-runtime-ops/`, `contracts/device_routing_v1.schema.json`, `packages/tofu-front-rs/host/src/routes/` | the owning crate's test suite (real processes, `-m slow`) |
+| Device-online wake | `packages/tofu-runtime-ops/`, `register_agent` epochs | exactly-once wake, owner isolation, restart |
 | Installer download | `packages/tofu-front-rs/host/src/routes/devices/` | `desktop_status_offers_the_latest_downloadable_windows_installer` in `native_routes_wave6.rs` |
 
 ## Test map
-Run focused tests under `tests/desktop/`, desktop distribution and installer
-parity under `tests/desktop_dist/`, remote worktree routing under `tests/tasks_pkg/`
-and `tests/tools/`, and asynchronous polling under `tests/browser/`. Device waits:
-`tests/desktop/test_device_waits.py` and `tests/api/test_api_v4_device_waits.py`.
-Node registry and trust: `tests/desktop/test_desktop_node_registry.py`;
-host-scoped identity: `tests/desktop/test_desktop_node_host_identity.py`,
-`tests/desktop/test_desktop_node_identity.py`. Real-process faults (Home
+Run focused tests under the owning crate's test suite, desktop distribution and installer
+parity under the owning crate's test suite, remote worktree routing under the owning crate's test suite
+and the owning crate's test suite, and asynchronous polling under the owning crate's test suite. Device waits:
+the owning crate's test suite and the owning crate's test suite.
+Node registry and trust: the owning crate's test suite;
+host-scoped identity: the owning crate's test suite. Real-process faults (Home
 restart mid-command, execution host killed, node killed and re-joined,
 partition and heal through a proxy edge, duplicate process, twins on one home,
 recreated container, revoked reconnect, and the routing hooks: revoked default,
-offline ceiling, re-pair keeping policy): `tests/chaos/test_chaos_nodes.py`
+offline ceiling, re-pair keeping policy): the owning crate's test suite
 (`make test-chaos`). The selected-device lifecycle case in that suite drives
 public pairing, policy and Turn APIs against separate API and execution hosts
 with two real node subprocesses and a scripted loopback model endpoint. An
@@ -688,7 +686,7 @@ check, not verification of native macOS/Windows, mobile clients, installers,
 or the browser extension; the SQLite Home run is not native TofuDB evidence.
 
 Hope large-checkpoint publication is owned by the private environment provider's
-[Worker result publication contract](../../bundles/meituan/environment-provider/README.md#worker-result-publication).
+Worker result publication contract.
 Problem: sequential transport prevented a real 25.5 GB research checkpoint from
 being delivered. Decision: admit an optional host-pinned Java6 uploader into the
 source seal, preserving actor/operation destinations, one publication intent,
@@ -720,7 +718,7 @@ Problem: healthy desktop commands were killed by implicit 30/300-second worker t
 
 ## Independent desktop process supervision
 
-Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `lib/paper/builds/process_worker.py` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`lib/runtime/pinned_helper_source.py`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
+Problem: a direct subprocess outlived an abruptly killed agent after private execution deadlines were removed. Decision: synchronous and streamed commands reuse `packages/tofu-paper-build/` through the existing source/frozen worker entry. The worker waits for its private start marker, checks its creator before admission, and owns descendant retirement independently of the agent. Linux subreaper ownership catches descendants that start a separate session; Windows job binding precedes the start marker, with creator birth/liveness checks protecting the pre-binding interval. Separate private stdout/stderr files support windowed frozen executables without stdio handles. The agent tails these files and joins readers before removing its directory and delivering the final result. Explicit timeout/Stop requests ask the worker to retire children and retain the actual signed command exit status. Cleanup failure remains a visible terminal error. Parent death removes the validated desktop IPC files independently on POSIX. Alternatives considered: a thread watchdog dies with its owner; killing only a shell misses escaped descendants; restoring a timer kills healthy work. Verification: real Linux owner SIGKILL with an escaped child and grandchild leaves no live commands, reaps command descendants and removes private output; pre-admission retired ownership causes no side effect. Separate streams, signed exit status, Stop, explicit timeout, startup failure and cleanup failure remain covered. Windows creator identity is contract-tested; native Windows job/crash cleanup is not verified by the Linux tests. Source/frozen dispatch uses the existing worker flag and does not add an agent startup service. A source agent runs the supervisor as its pinned script (`packages/tofu-server-platform/src/runtime/`), like paper builds, instead of `-m lib.paper.builds.process_worker`: the package import cost every command about 0.25 s before it started (measured end to end on the development host: median 0.60 s to 0.35 s for `true`). On Windows both the worker and the command start with `CREATE_NO_WINDOW`, so a windowed agent opens no console window per command.
 
 
 ## Windows command shells
@@ -734,14 +732,14 @@ Alternatives considered:
 - `-File script.ps1` lifts the length limit but is blocked where Group Policy enforces an execution policy; `-Command -` from stdin runs line by line and does not stop on errors.
 - A direct-argv fast path like the POSIX one would skip PowerShell startup for literal commands, but PowerShell aliases (`curl`, `sort`, `where`) resolve differently from the executables, so it needs its own specification first.
 
-Verification: `tests/compat/test_cross_platform.py` (encoding, limit), `tests/desktop/test_desktop_agent.py` (selection on a simulated Windows host), and `tests/desktop/test_desktop_exec_streaming.py`, which runs the real bootstrap through the supervisor under PowerShell 7 when `pwsh` is on PATH (exit statuses, syntax errors, UTF-8, no ANSI), the verbatim cmd command line, and split multibyte output. Windows PowerShell 5.1, cmd.exe and `CREATE_NO_WINDOW` are not executed by the Linux suite; the dangerous-command and delete guards still parse commands with POSIX grammar.
+Verification: the owning crate's test suite (encoding, limit), the owning crate's test suite (selection on a simulated Windows host), and the owning crate's test suite, which runs the real bootstrap through the supervisor under PowerShell 7 when `pwsh` is on PATH (exit statuses, syntax errors, UTF-8, no ANSI), the verbatim cmd command line, and split multibyte output. Windows PowerShell 5.1, cmd.exe and `CREATE_NO_WINDOW` are not executed by the Linux suite; the dangerous-command and delete guards still parse commands with POSIX grammar.
 
 
 ## Desktop shell selection
 
 Problem: the argv builder treated every space, quote and backslash as shell syntax, so each multi-word command, including one simple command whose only metacharacters were quoted data, ran under `/bin/sh -c`. Where `/bin/sh` is dash (Debian/Ubuntu), the shell stays the parent: a command killed by SIGTERM was reported as the shell's status 143 plus a shell-printed `Terminated` line instead of its signed status -15. Bash hosts hid this because bash execs a lone `-c` command. Lone words took the opposite branch and ran without the shell that gives them meaning: builtins (`cd`, `umask`), `NAME=value`, and a trailing carriage return that `shlex` dropped.
 
-Decision: `lib/desktop_agent/_exec.py` tokenizes with POSIX quoting (blanks, backslash, single and double quotes). Exactly one simple command whose words are literal runs as that argv without a shell; quoted metacharacters are data. Unquoted operators, redirections and here-documents, `$`/backtick expansion, patterns, tilde, comments, braces, `!`, newlines and continuations, `NAME=value` prefixes, control characters, unterminated quotes, an empty command name, and reserved words or builtins in command position keep the explicit `/bin/sh -c` path. A direct command reports its own exit status or negative signal. The shell path reports the shell's own status unchanged: POSIX exposes a signalled last command as 128+N, and dash prints the signal name. This POSIX path is the `sh` shell; Windows selects among shells as described in the next section. For parity with the shell, commands receive `PWD` naming their working directory; a relative `cwd` resolves against the agent's directory, not the worker's source root. In desktop mode the supervisor applies the execvp rule that runs a file without a recognized header as a sh script. A direct command that cannot start (not found, permission) reports the supervisor's typed start error and status 125, not the shell's 127/126 message.
+Decision: `packages/tofu-node/` tokenizes with POSIX quoting (blanks, backslash, single and double quotes). Exactly one simple command whose words are literal runs as that argv without a shell; quoted metacharacters are data. Unquoted operators, redirections and here-documents, `$`/backtick expansion, patterns, tilde, comments, braces, `!`, newlines and continuations, `NAME=value` prefixes, control characters, unterminated quotes, an empty command name, and reserved words or builtins in command position keep the explicit `/bin/sh -c` path. A direct command reports its own exit status or negative signal. The shell path reports the shell's own status unchanged: POSIX exposes a signalled last command as 128+N, and dash prints the signal name. This POSIX path is the `sh` shell; Windows selects among shells as described in the next section. For parity with the shell, commands receive `PWD` naming their working directory; a relative `cwd` resolves against the agent's directory, not the worker's source root. In desktop mode the supervisor applies the execvp rule that runs a file without a recognized header as a sh script. A direct command that cannot start (not found, permission) reports the supervisor's typed start error and status 125, not the shell's 127/126 message.
 
 Alternatives considered:
 - Rewriting 128+N as -N is ambiguous, because a program may exit 143 and ksh93 reports 256+N.
@@ -765,7 +763,7 @@ the owner's machines could not both be controlled. The registration frame sent
 only `sys.platform`, so the model could not tell which shell a device runs and
 wrote POSIX commands for Windows devices.
 
-Decision: every desktop tool schema (`lib/desktop_tools.py`) takes an optional
+Decision: every desktop tool schema (`packages/tofu-runtime-ops/`) takes an optional
 `device`: an agent ID or a case-insensitive device name, resolved by
 `lib.desktop.bridge.resolve_device_target` with the rules `await_device` uses
 (`match_devices`: exact agent ID first, else name; several matches are
@@ -801,7 +799,7 @@ Alternatives considered:
 - Reporting only `sys.platform` and deriving shells on the server cannot see
   whether Git for Windows' sh or pwsh is installed on the device.
 
-Verification: `tests/desktop/test_desktop_device_selection.py` (addressed call
+Verification: the owning crate's test suite (addressed call
 with two online devices, by name and ID; unaddressed listing; foreign-owner
 name and ID never resolve; ambiguity; offline refusal; old frame without
 `system`; malformed/oversized facts dropped; agent frame detection on simulated
@@ -828,12 +826,12 @@ caller waiting with no settlement, and the node's in-memory replay set died
 with the process, so a resumed call could run its side effect twice.
 
 Decision:
-- Placement (`lib/desktop/routing.py::route_device_call`), applied by the
+- Placement (`packages/tofu-runtime-ops/::route_device_call`), applied by the
   desktop tool executor before anything is sent: a named device runs there or
   is refused (`device_not_found`, `device_ambiguous`, `device_offline` with the
   listing); an unnamed call runs on the owner-marked default of its kind
   (`computer` for desktop tools, `browser` for unpinned browser tools in
-  `lib/browser/dispatch.py`), else on the only online device, else is refused
+  `packages/tofu-browser/`), else on the only online device, else is refused
   (`device_ambiguous`, `device_none`). An offline default is refused, never
   replaced. Kinds: `computer`, `server` (headless node), `browser`. A node's
   kind is the Home registry's (`NodeKind`, declared at pairing and confirmed
@@ -873,16 +871,16 @@ Decision:
 - SQLite commits default selections at the current policy revision. A new
   computer or server target must have a matching active node witness.
   Clearing a default preserves the remaining defaults and ceilings.
-- Permissions (`lib/desktop/device_policy.py`): one owner-scoped record in
+- Permissions (`packages/tofu-runtime-ops/`): one owner-scoped record in
   portable record CAS (`desktop.device_policy.v1`) holds per-node ceilings and
   per-kind defaults; its version is the `rev`. A node without a stored ceiling
   is read-only, so a newly paired device starts read-only. The one Home
   boundary is `bridge._tier_enqueue_error` (ceiling AND declared tiers, default
   deny, a policy read failure counts as read-only); `take_pending_commands`
   withdraws a queued command whose tier the ceiling no longer allows, and puts
-  the ceiling on the wire (`home_tiers`, `contracts/desktop_bridge_v3`); the
+  the ceiling on the wire (`home_tiers`, contracts/desktop_bridge_v3); the
   node refuses a command outside `home_tiers` or its own switch
-  (`lib/desktop_agent/_dispatch.py::home_tier_refusal`, `permission_refusal`).
+  (`packages/tofu-node/::home_tier_refusal`, `permission_refusal`).
 - Live changes: `PUT /api/v4/devices/<id>/ceiling` and
   `PUT /api/v4/devices/defaults` commit the record, drop the API process's
   cached copy, then send the owner command control `device_policy_reconcile`
@@ -927,15 +925,15 @@ Decision:
   (`call_idempotency_key`: owner, conversation, task, round, tool call id,
   tool). The Home attaches a repeated key to the command already queued; the
   node journals every non-read command id durably beside its config
-  (`lib/desktop_agent/_journal.py`) before it runs and answers a repeated id
+  (`packages/tofu-node/`) before it runs and answers a repeated id
   from the journal (the recorded outcome, or `device_unavailable` when it died
   mid-run) instead of running it again, also after a node restart. Records
   retire after `x-idempotency-journal-retention-seconds` (7 days).
 - Computer-control tools return only through this routing: the owner's own
   attended Turn resolves `desktopEnabled` true server-side (the composer toggle
-  is removed until the Devices page lands, `lib/conv_config/_resolve.py`) and
+  is removed until the Devices page lands, lib/conv_config/_resolve.py) and
   the family is offered only while one of the owner's devices is online
-  (`lib/tools/registry/_build.py::_build_desktop`). Scheduled, delegated and
+  (`packages/tofu-tools/::_build_desktop`). Scheduled, delegated and
   Worker turns keep their explicit `desktopEnabled=false`.
 
 Alternatives considered:
@@ -951,12 +949,12 @@ Alternatives considered:
 - Polling the stored policy on every command: a storage read per device call;
   explicit invalidation through the existing control path costs nothing idle.
 
-Verification: `tests/desktop/test_device_routing.py` (policy, placement,
+Verification: the owning crate's test suite (policy, placement,
 boundary, claim-time withdrawal, node re-check, loss settlement, idempotent
 attach, journal, browser default, shard fan-out, routes),
-`tests/desktop/test_desktop_bridge_relay.py` (identical routing and admission
+the owning crate's test suite (identical routing and admission
 on an `execution` and an `execution_shard` process against a real bridge-owner
-process), and `tests/desktop/test_device_routing_faults_slow.py` (real Home and
+process), and the owning crate's test suite (real Home and
 node processes: Home read-only default, ceiling raise, node-side refusal of a
 smuggled command, SIGKILL of the node's process group mid-command with a second
 node online, return with the same identity and repeated idempotency key; no

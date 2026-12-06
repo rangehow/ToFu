@@ -24,7 +24,6 @@ The design system removes the vacuum instead of policing taste:
 
 ## Architecture
 
-```
 00-design-tokens.css   vocabulary: space/type/color/geometry/motion/z
 30-ui-kit.css          controls, tokens only, .ui-* classes, zero [data-theme]
 frontend/src/ui/       TS factories — the ONLY app-facing entry (index.ts)
@@ -212,7 +211,7 @@ Problem: Settings accumulated explanation instead of controls. Everyday
 switches folded into disclosures left General mostly blank, while other tabs
 repeated one sentence as description, hint and empty state, narrated
 implementation details, and drew diagrams that controlled nothing.
-Decision: every tab passes the same audit (`designs/ui-gallery/settings_audit.py`
+Decision: every tab passes the same audit (`designs/ui-gallery/`
 and its checklist): everyday controls on the first screen, at most one short
 hint per control, no implementation narration or decoration, one visual
 vocabulary, one language per locale. Disclosures hold only rarely used or
@@ -436,7 +435,7 @@ rejected: recolouring the panel's pills (keeps a chip on every row, so a chip
 stops meaning anything); retuning `--chip-info-*` (also skins swarm roles and
 notes outside tool rows); dropping telemetry (token cost is evidence readers
 use); dimming metadata to `--text-tertiary` (3.4–4.0:1 on the light and Tofu
-panels, below text contrast). Spec: `tests/visual/test_visual_tool_row_roles.py`
+panels, below text contrast). Spec: the owning crate's test suite
 (three themes, 1180/390px, including a one-token retune).
 
 **Command labels (2026-11-12).** Problem (owner report): a command call
@@ -449,7 +448,7 @@ pane keeps the exact text. Alternatives rejected: requiring `description` (the
 owner keeps it optional so headless calls never fail on it); skipping only a
 `cd` into the project root (the presenter does not know the root, and any
 leading `cd` is setup). Spec:
-`tests/tools/test_tool_command_execution_presentation.py`.
+the owning crate's test suite.
 
 The context rail uses the same paper/ink palette and readable 12px facts,
 with one section anatomy for every fact (2026-11-01 owner report: each piece
@@ -515,14 +514,14 @@ column. A brand-neutral palette was rejected because Tofu's warmth is a product
 constraint. No duplicated
 transcript, additional timers, transport or animation loop is introduced.
 
-`tests/visual/test_visual_timeline_reading.py` mounts the real selector, Surface,
+the owning crate's test suite mounts the real selector, Surface,
 Markdown and tool presenters, then also places the same Surface in application
 shell markup. It checks chronological boundaries, label alignment, actual-surface
 contrast, 320/390px wrapping, native keyboard disclosure, replay focus and history
 settlement in three themes. Shell captures verify layout only; live-app boot is
 owned by the existing conversation-reading shell test. Reviewed images live in
-`designs/ui-gallery/previews/timeline-*.png`.
-`tests/visual/test_visual_context_rail_reading.py` checks real pointer and keyboard
+`designs/ui-gallery/previews/*.png`.
+the owning crate's test suite checks real pointer and keyboard
 expansion, stationary controls, complete facts, pane containment and narrow-pane
 fallback in three themes and both languages. Its live-shell case checks the
 actual adaptive rail grant, prose width and composer left-edge alignment.
@@ -531,7 +530,7 @@ and program-surface suites own neighboring interaction and lifecycle contracts.
 
 ## Verification
 
-- `python3 designs/ui-gallery/verify.py` — structural checks (height
+- `python3 designs/ui-gallery/` — structural checks (height
   ramp, theme-invariant geometry, 320px overflow, dialog/drawer focus trap
   and dismissal paths, tabs roving tabindex, dropdown keyboard map, toast
   region bounds, alert dismiss, progress, tooltip reveal, field error
@@ -540,14 +539,14 @@ and program-surface suites own neighboring interaction and lifecycle contracts.
   viewport containment clipped its long captures; the check verifies footer
   scrolling and actual footer pixels in the full-page PNG without changing
   production shell styles.
-- `python3 designs/ui-gallery/capture.py` — regenerates
+- `python3 designs/ui-gallery/` — regenerates
   `previews/{desktop,mobile,dialog}-{tofu,dark,light}.png` +
   `contrast-report.json` (feedback text ≥4.5:1 gate; legacy on-accent
   cases WARN), and refreshes `previews/rich-components-*.png` and
   `previews/dynamic-*.png` by running the visual tests that render them.
 - `npm run check:styles` — composed stylesheet stays in sync.
 - `npm run typecheck` — factories type-check under the repo tsconfig.
-- `python3 designs/ui-gallery/settings_audit.py <out>` — screenshots and a
+- `python3 designs/ui-gallery/ <out>` — screenshots and a
   copy inventory for every Settings tab, reviewed with the checklist in
   `designs/ui-gallery/README.md` ("Settings audit").
 
@@ -556,10 +555,10 @@ visual tests screenshotted straight into the tracked `previews/`, so every
 suite run dirtied the checkout and unreviewed rendering drift was later swept
 into unrelated commits. Decision: visual tests write screenshots only to their
 `tmp_path`; `capture.py` is the one writer of the tracked copies, running those
-tests under a temporary pytest root and failing if a preview is missing or
+tests under a temporary the test suite root and failing if a preview is missing or
 produced twice. Alternatives rejected: an environment switch that lets tests
 write `previews/` keeps a test as the writer of shipped files; copying images
-by hand from pytest's temporary directories has no stable, reviewable owner.
+by hand from the test suite's temporary directories has no stable, reviewable owner.
 
 ## Calm editorial chrome & three-theme parity
 

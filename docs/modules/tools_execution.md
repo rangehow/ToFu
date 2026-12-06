@@ -124,7 +124,6 @@ result to satisfy a display budget.
 
 ## Verification
 
-```sh
 make test-mcp
 cargo test --locked --offline --manifest-path packages/tofu-tools/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml

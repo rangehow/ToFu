@@ -27,6 +27,12 @@ impl Stop {
         self.token.is_cancelled()
     }
 
+    pub(crate) async fn cancelled(&self) {
+        if !self.is_cancelled() {
+            self.changed.notified().await;
+        }
+    }
+
     pub(crate) async fn wait(&self, delay: Duration) {
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}

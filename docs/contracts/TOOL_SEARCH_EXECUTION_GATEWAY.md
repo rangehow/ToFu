@@ -9,13 +9,13 @@
 完整目录，以及显式指定工具时仍可直接展示，MCP 工具除外：它们只经 Tool Search 可达
 （[MCP tools are search-only](../modules/tools_execution.md#mcp-boundary)）。`poll`/`kill` 保持可见以控制运行中工作。
 不延后技能读取入口：其定义很小，额外搜索会拖慢技能首次加载。
-规格：`tests/tools/test_tool_registry.py` 的 swarm result recovery 用例。
+规格：the owning crate's test suite 的 swarm result recovery 用例。
 
 ## 三个集合
 
 - `executable_tool_catalog`：当前任务真实可执行的完整服务端目录。默认包含环境、连接、租户和 MCP 策略允许的全部工具；Composer 开关只控制曝光，不从这里删工具。兼容模式 `selected_only` 才沿用“显式开启即授权”。
 - wire tools：本轮实际发给模型的 schema。`eager` 工具直接可见，`searchable` 工具可以被本地或 Provider 原生 Tool Search 延迟发现。
-- MCP 工具只属于 `executable_tool_catalog`，策略恒为 `searchable`，从不进入 wire tools（`lib/tools/mcp_exposure.py`）。候选、必需直连名、pin、显式 `tool_choice` 与检索失败恢复都不能让它直连；只要执行目录里有被隐去的 MCP 工具，`search_tools`/`execute` 就保留在 wire 上。
+- MCP 工具只属于 `executable_tool_catalog`，策略恒为 `searchable`，从不进入 wire tools（`packages/tofu-tools/`）。候选、必需直连名、pin、显式 `tool_choice` 与检索失败恢复都不能让它直连；只要执行目录里有被隐去的 MCP 工具，`search_tools`/`execute` 就保留在 wire 上。
 
 wire tools 只描述“模型当前看见什么”；执行权限始终由任务级 `executable_tool_catalog` 判定。因此 searchable 工具不需要动态加入 wire schema：本地搜索拿到服务端名称和参数 schema 后，通过固定可见的 `execute` 调用。历史模型直接发出原始名称时仍可准入；搜索是教学和检索机制，不是调用凭证。
 
@@ -28,13 +28,12 @@ wire tools 只描述“模型当前看见什么”；执行权限始终由任务
 预算保护。只在预算阶段标记名称不足以保留已在发现阶段隐藏的 schema；现在统一
 复用 direct-wire 的权限交集、恢复和去重机制。已撤销或未授权的名称不会被恢复，
 搜索结果也不能改变权限。规格：
-`tests/tasks_pkg/test_unified_tool_gateway.py::test_named_tool_choice_restores_only_its_live_authorized_schema`。
+`tests/::test_named_tool_choice_restores_only_its_live_authorized_schema`。
 
 **Namespace alias decision:** Models can confuse MCP wire-name prefixes with server IDs. The schema names no server or prefix (default tool descriptions carry no MCP text); it asks for a namespace from an earlier result or omitting an uncertain filter. Search accepts `mcp_llm` and `mcp__llm` as aliases for `llm`, generically for any server present in the task catalog. An exact catalog namespace wins before prefix stripping; an alias must resolve to a matching MCP tool and canonical server namespace. Case/outer whitespace normalization, visibility/disclosure exclusions, ranking and pagination remain unchanged. Unknown prefixes/names retain the empty-result recovery hint. Fuzzy namespace matching or silently dropping an unknown filter was rejected because it can return a different server's tools instead of the requested scope.
 
 本地模式固定增加发现与执行两个工具。搜索形态为：
 
-```json
 {
   "query": "编辑学城文档",
   "namespace": "xuecheng",
@@ -56,7 +55,6 @@ handler 侧还对同一任务内逐字节相同的搜索计数：第二次起结
 
 普通调用使用：
 
-```json
 {
   "calls": [{"name": "read_files", "arguments": {"path": "README.md"}}],
   "execution": "auto"
@@ -75,7 +73,6 @@ JavaScript 在执行端处理循环、分支、筛选和结果组合，仅把有
 
 `tools.call(name, arguments)` 返回回执而非裸业务对象：成功为 `status: "done"` 和 `output`，失败提供 `error`；`output_truncated` 表示内部结果是否不完整。JSON 文本通过 `JSON.parse(receipt.output)` 读取，不对普通文本盲目解析。以下示意使用已知 schema 的两个测试工具，在一次 `execute` 程序中完成两步依赖：
 
-```js
 const first = await tools.call("lookup_record", {key: "example"});
 if (first.status != "done" || first.output_truncated) return first;
 const record = JSON.parse(first.output);
@@ -117,11 +114,11 @@ return JSON.parse(second.output);
 
 ## 浏览器能力可用性
 
-**Problem:** 扩展断线使工具消失，模型无法区分未知名称、暂不可用和任务策略限制。**Decision:** `lib/browser/availability.py` 从 owner-scoped bridge registry 只读投影连接证据，注册器、每轮 `environment`、普通/程序内本地搜索共用此来源。搜索返回 `capability_availability`（`capability`、`namespace`、`available`、`reason_code`、`message`、`recovery_hint`，精确已知工具额外返回 `tool_name`）。原因分别为 `browser_extension_disconnected`、已连接但目录不允许的 `browser_tools_outside_task_catalog`、缺少身份的 `browser_owner_required` 和探测失败的 `browser_extension_status_unknown`；不附可调用 schema、不授予权限、不暴露客户端或其他用户。服务端无法读取未连接扩展的配置地址，只建议检查服务地址和认证，不断言地址填错。独立的服务端页面预览不依赖扩展。目录逐轮更新，连接恢复后下一轮重新判断；重复查询计数按目录名称指纹隔离。精确名（含单个前导 `+`）缺失返回零候选，不拆词推荐；namespace 是否存在按完整目录判定，不受可见/已披露排除影响。前端只展示同一结果的 `tool_catalog_availability` 最小原因/恢复投影，不另查连接真值。**Alternatives:** 仅前端告警无法让模型感知；给未连接工具 schema 混淆权限；查询全局客户端越过用户边界；断言地址填错缺少证据，均不采用。
+**Problem:** 扩展断线使工具消失，模型无法区分未知名称、暂不可用和任务策略限制。**Decision:** `packages/tofu-browser/` 从 owner-scoped bridge registry 只读投影连接证据，注册器、每轮 `environment`、普通/程序内本地搜索共用此来源。搜索返回 `capability_availability`（`capability`、`namespace`、`available`、`reason_code`、`message`、`recovery_hint`，精确已知工具额外返回 `tool_name`）。原因分别为 `browser_extension_disconnected`、已连接但目录不允许的 `browser_tools_outside_task_catalog`、缺少身份的 `browser_owner_required` 和探测失败的 `browser_extension_status_unknown`；不附可调用 schema、不授予权限、不暴露客户端或其他用户。服务端无法读取未连接扩展的配置地址，只建议检查服务地址和认证，不断言地址填错。独立的服务端页面预览不依赖扩展。目录逐轮更新，连接恢复后下一轮重新判断；重复查询计数按目录名称指纹隔离。精确名（含单个前导 `+`）缺失返回零候选，不拆词推荐；namespace 是否存在按完整目录判定，不受可见/已披露排除影响。前端只展示同一结果的 `tool_catalog_availability` 最小原因/恢复投影，不另查连接真值。**Alternatives:** 仅前端告警无法让模型感知；给未连接工具 schema 混淆权限；查询全局客户端越过用户边界；断言地址填错缺少证据，均不采用。
 
 ## 内置可选插件能力可用性
 
-**Problem:** 打包可选插件（`production`/`papers`/`image_generation`/`local_models`）由 allow-list 控制，部署未启用时工具从可执行目录消失，模型搜索 `produce_slides` / PPT 只得到零结果，无法区分“工具名不存在”和“能力未启用”，也不知道应开哪个开关。**Decision:** `lib/tools/optional_plugins.py::bundled_plugin_search_availability` 复用 `resolve_enabled_plugins` 的同一判定，只读投影到 `capability_availability`，按插件聚合（`namespace`=插件名，`reason_code=bundled_plugin_not_enabled`，`tool_name`/`matched_tools` 指向命中的休眠工具，`recovery_hint` 携带该插件声明的 `gate` 与 `TOFU_DEFAULT_TOOL_PLUGINS` / `config.plugins` 启用方式）。namespace 等于插件名或查询含声明的独有工具/产品别名时才触发；插件已启用、工具已在可执行目录或无关查询不产生证据，命中真实休眠名时清除 `missing_name`。普通 `search_tools` 与程序内 `catalog.search` 走同一路径（`task_cfg` 传入请求配置）。**Alternatives rejected:** 默认开启内置插件破坏本契约的 fail-closed 隔离；披露休眠 schema 误导权限；BM25/关键词匹配会在通用能力词上误报。证据不授予执行权限、不启动插件。Verify with `tests/tools/test_bundled_plugin_discovery.py`。
+**Problem:** 打包可选插件（`production`/`papers`/`image_generation`/`local_models`）由 allow-list 控制，部署未启用时工具从可执行目录消失，模型搜索 `produce_slides` / PPT 只得到零结果，无法区分“工具名不存在”和“能力未启用”，也不知道应开哪个开关。**Decision:** `packages/tofu-tools/::bundled_plugin_search_availability` 复用 `resolve_enabled_plugins` 的同一判定，只读投影到 `capability_availability`，按插件聚合（`namespace`=插件名，`reason_code=bundled_plugin_not_enabled`，`tool_name`/`matched_tools` 指向命中的休眠工具，`recovery_hint` 携带该插件声明的 `gate` 与 `TOFU_DEFAULT_TOOL_PLUGINS` / `config.plugins` 启用方式）。namespace 等于插件名或查询含声明的独有工具/产品别名时才触发；插件已启用、工具已在可执行目录或无关查询不产生证据，命中真实休眠名时清除 `missing_name`。普通 `search_tools` 与程序内 `catalog.search` 走同一路径（`task_cfg` 传入请求配置）。**Alternatives rejected:** 默认开启内置插件破坏本契约的 fail-closed 隔离；披露休眠 schema 误导权限；BM25/关键词匹配会在通用能力词上误报。证据不授予执行权限、不启动插件。Verify with the owning crate's test suite。
 
 ## 会话级工具动态增删与前缀保持（2026-12-02）
 
@@ -140,7 +137,7 @@ return JSON.parse(second.output);
 3. **尾部增量通知 `<tool_catalog_delta>`**：Context Composer 仅在相对上一轮发生真实工具集合变化时于对话尾部追加 `tool_catalog_delta_<instance>` 块并输出 `TurnProvenance.toolCatalogDelta` 芯片；首轮与稳态轮次静默不发，严格遵守 2026-11-13 MCP search-only 契约（未向模型披露的 MCP 工具增删或整服停用不向正文泄露未搜索过的 MCP 目录名）。
 4. **前端交互**：Composer 工具栏新增「工具」浮层（`#convToolsTrigger`，亦支持 `/tools` 与 `/mcp` 斜杠命令），支持按会话查看已停用规则、本会话已调用/已发现工具以及完整工具族与 MCP 服务器分组并一键停用/整组停用/恢复；待审批卡片新增「拒绝并停用」，`search_tools` 卡片新增内联「停用/已停用」按钮。
 
-**Alternatives rejected:** 直接增删顶层 `tools` 会使长对话中途每次调整都重算整段前缀 KV 缓存；仅靠 prompt 提醒而不从 `executable_tool_catalog` 硬撤销无法阻止模型误调用；把所有新增/停用的 MCP 工具名广播进 `<tool_catalog_delta>` 会违反 2026-11-13 MCP search-only 零泄露约束；在所有兼容 Responses 路由无条件发送 `allowed_tools` 会被不支持该字段的代理拒绝。规格：`tests/tools/test_prefix_stable_tool_lifecycle.py`、`packages/tofu-tools/src/tool_lifecycle.rs`、`frontend/src/features/conversation-tools/controller.test.ts`。
+**Alternatives rejected:** 直接增删顶层 `tools` 会使长对话中途每次调整都重算整段前缀 KV 缓存；仅靠 prompt 提醒而不从 `executable_tool_catalog` 硬撤销无法阻止模型误调用；把所有新增/停用的 MCP 工具名广播进 `<tool_catalog_delta>` 会违反 2026-11-13 MCP search-only 零泄露约束；在所有兼容 Responses 路由无条件发送 `allowed_tools` 会被不支持该字段的代理拒绝。规格：the owning crate's test suite、`packages/tofu-tools/src/tool_lifecycle.rs`、`frontend/src/features/conversation-tools/controller.test.ts`。
 
 ## 搜索结果展示
 
@@ -158,7 +155,6 @@ Tofu 连接建立时拉取并缓存完整 `tools/list`，后续任务检索只�
 
 索引会读取工具 `_meta` 中的以下字段，但不会把这些私有检索元数据发给模型：
 
-```json
 {
   "bundle": "edit_document",
   "requires": ["prepare_doc_edit"],
@@ -344,7 +340,7 @@ settlements and model handoffs without adding computation.
 for known independent calls. Use the same action with JavaScript for useful
 aggregation or data-dependent workflows. The same steps over several items belong in one program that loops
 over or `Promise.all`s them within the action's per-program call limit
-(`MAX_TOOL_CALLS` in `lib/tools/program_contract.py`, stated by the action
+(`MAX_TOOL_CALLS` in `packages/tofu-tools/`, stated by the action
 description), never one program per item. `tools.invoke` stops the program at a
 failed child; a program that continues past failed items checks each
 `tools.call` receipt's `status` before `tools.value`. The tail-context guide
@@ -382,8 +378,8 @@ retry ladder, and model-specific routing are unnecessary for these fixes.
 Restating the call limit in the guide, or the fan-out rule in every schema,
 duplicates a number that can drift and spends tokens on every request.
 No claim of measured end-to-end model improvement follows from runtime tests.
-Executable coverage: `tests/context/test_programmatic_guidance.py` (guide and
-limit wording) and `tests/tools/test_javascript_program.py` (one receipt
+Executable coverage: the owning crate's test suite (guide and
+limit wording) and the owning crate's test suite (one receipt
 fan-out continuing past a failed item; `tools.invoke` handing off).
 
 ## Program reasoning boundaries
@@ -444,7 +440,7 @@ and [Cloudflare's composition and control flow guidance](https://developers.clou
 ## Isolated full JavaScript adapter
 **Problem:** Additive exposure can remain unused or receive copied literals; complete API documents cannot fit large catalogs. Model observation and exact schema discovery must remain available without a predetermined call sequence. **Decision:** `tools.programmaticExposure='code_api'` is an explicit local experiment, frozen with the task's first orchestration decision. Its program description carries `tools.invoke` overloads and exact argument/declared decoded-result schemas for small wire catalogs. Only equal descriptions, arguments and results share one definition with every exact name retained; parameters and constraints are never merged. Large catalogs carry a bounded exact-name/purpose index, with explicit listed/total counts; unlisted methods remain searchable. `catalog.search` full-name lookups preserve complete schemas or return `arguments_schema_too_large`. Discovery and invocation may share one program. Both keep controls; execution still uses the complete task-owned catalog and its ordinary permission/schema/ approval gates. Optional `ToolContractV2.decoded_result_schema` describes successful local `tools.invoke` values; exact discovery preserves it and direct wire projects it into description text. It is producer documentation, not validation, freshness or coverage; absent outputs stay unknown. MCP structured-content schemas and hosted text envelopes are never inferred as decoded contracts. The compiler adds no cache or worker; full documents allow 64 methods/32 KiB metadata. Decoded-result schemas allow 32 KiB each within existing catalog bounds. One 1,200-token inline target (`CODE_API_INLINE_TARGET_TOKENS`) chooses complete documentation versus discovery and sizes the discovery index; it is not a schema limit, so fixed action text above it still compiles discovery with an empty index instead of reverting to additive exposure, which would carry the same text plus every direct schema. Index summaries use at most 120 characters per entry and 32 KiB of encoded metadata. Invalid/hosted/ambiguous catalogs, undiscoverably large schemas and required native schemas (`tool_choice`) retain additive exposure, with explicit reasons and effective exposure. Batch tier retains its recovery surface; default exposure remains additive. **Alternatives considered:** guessing fields from samples or MCP envelopes invents return guarantees; more prose left dataflow unchanged; aliases weaken identities; changing exposure breaks cache stability. Generated documents change no authority or call sequence; grouping avoids duplicate definitions. The projection records documentation mode, schema groups, index coverage and tokens. Code-only adoption is constrained and cannot be reported as a voluntary choice. Compare complete answers/source reads, child calls, model rounds, total tokens and latency; a program invocation alone is not a win. This follows the API pattern in the [Cloudflare Code Mode documentation](https://developers.cloudflare.com/agents/model-context-protocol/codemode/).
 
-**Problem:** The retired hand-written ToolScript subset rejected familiar JavaScript syntax and adds authoring friction before any measured program benefit. **Decision:** `lib/tools/javascript.execute_javascript_program` supplies a separately verified async-function-body engine in a fresh Wasmtime Store and pinned QuickJS-NG WASM reactor. `tools.invoke(name,args)` yields decoded complete evidence; `tools.call` yields receipts, `tools.value` unwraps them, and `Promise.all` sibling calls enter one existing parallel batch callback after the VM yields. The callback ports must still be bound to the owning task gateway; the engine grants no independent catalog or execution authority. Batch preflight rejects the entire group before dispatch if any name, schema, or authority check fails. It returns one receipt per input in the original order: invalid inputs keep their typed error; valid siblings receive `batch_rejected` with the first rejection as `cause`. Attempts count toward the program quota, successes remain zero, and unwrapping hands the actual rejection and progress back to the model. A shortened error-only list is not a valid callback result. Independently settled execution failures still retain any successful sibling receipts; preflight rejection never dispatches those siblings. **Alternative considered:** executing valid siblings despite a preflight error would change existing effect authority; reporting `invalid_result` hides the repairable name/schema error. Both are rejected. `program_contract.py` is the shared evidence, handoff, search-input and bounds owner for the JavaScript runtime. Host terminal signals belong to one instance and escape guest `try/catch/finally` after returning from WASM; they never pass through Wasmtime's process-global callback-exception slot. The private guest bridge preserves original receipt identity and mutations for gateway witness checks; spread/JSON copies do not gain canonical provenance. Guest dynamic evaluation has only the same bounded JS capabilities. There is no module loader, filesystem, process, inherited descriptor, environment, timer or direct network capability.
+**Problem:** The retired hand-written ToolScript subset rejected familiar JavaScript syntax and adds authoring friction before any measured program benefit. **Decision:** `packages/tofu-tools/` supplies a separately verified async-function-body engine in a fresh Wasmtime Store and pinned QuickJS-NG WASM reactor. `tools.invoke(name,args)` yields decoded complete evidence; `tools.call` yields receipts, `tools.value` unwraps them, and `Promise.all` sibling calls enter one existing parallel batch callback after the VM yields. The callback ports must still be bound to the owning task gateway; the engine grants no independent catalog or execution authority. Batch preflight rejects the entire group before dispatch if any name, schema, or authority check fails. It returns one receipt per input in the original order: invalid inputs keep their typed error; valid siblings receive `batch_rejected` with the first rejection as `cause`. Attempts count toward the program quota, successes remain zero, and unwrapping hands the actual rejection and progress back to the model. A shortened error-only list is not a valid callback result. Independently settled execution failures still retain any successful sibling receipts; preflight rejection never dispatches those siblings. **Alternative considered:** executing valid siblings despite a preflight error would change existing effect authority; reporting `invalid_result` hides the repairable name/schema error. Both are rejected. `program_contract.py` is the shared evidence, handoff, search-input and bounds owner for the JavaScript runtime. Host terminal signals belong to one instance and escape guest `try/catch/finally` after returning from WASM; they never pass through Wasmtime's process-global callback-exception slot. The private guest bridge preserves original receipt identity and mutations for gateway witness checks; spread/JSON copies do not gain canonical provenance. Guest dynamic evaluation has only the same bounded JS capabilities. There is no module loader, filesystem, process, inherited descriptor, environment, timer or direct network capability.
 
 This adapter is the sole local JavaScript runtime for the `execute` program lane
 and already-admitted `execute_program.code` / `execute_tools.program` calls. The model-facing
@@ -463,7 +459,7 @@ repairs every guest string it decodes (values, object keys and error messages)
 with `lib.tools.result_value.well_formed_text` before host code sees it:
 `tools.keep` values, returned values and child-call arguments stay encodable,
 and a thrown message holding a split pair is an ordinary `javascript_error`.
-Verify `tests/tools/test_well_formed_result_text.py`.
+Verify the owning crate's test suite.
 
 New runs declare `backend=local_javascript`; historical ledgers without this
 field preserve `local_toolscript`. `program_backend` is the shared projection
@@ -497,7 +493,7 @@ inspection is bounded by the frozen encoding size. Clone consumers still receive
 independent objects. Alternatives rejected: removing metadata validation changes
 refusal, and a shared schema cache adds mutable ownership and retention. Exact
 serialized text, late-metadata withdrawal and producer mutation are tested in
-`tests/tools/test_decoded_result_schema_serialization.py`.
+the owning crate's test suite.
 
 
 ## Explicit turn inputs and working values
@@ -528,7 +524,7 @@ defaults filled, scalars coerced, bounds clamped, aliases resolved) while
 `tools.result(name,args)` keyed the model's own spelling, so a lookup that
 omitted a defaulted argument missed the call a program had just invoked with
 `not_retained_in_this_turn`. **Decision:** retention, lookup and replay share
-one call binding in `lib/tools/program_results.py`: the tool name and arguments
+one call binding in `packages/tofu-tools/`: the tool name and arguments
 after `normalize_gateway_call` over the task's executable catalog, namespaces
 and contract documents, encoded as sorted-key JSON. Spellings the gateway
 executes identically select one entry; a different argument value, an unknown

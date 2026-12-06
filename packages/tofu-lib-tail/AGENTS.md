@@ -24,3 +24,12 @@ cargo test --locked --offline --manifest-path packages/tofu-lib-tail/Cargo.toml
 make test-engine
 make test-contracts
 ```
+
+## Module ownership
+
+Every public module is named here; extraction is demand-driven:
+`agent_exec`, `api_sites`, `docs_pdf`, `error`, `limits_auth`, `media_lang`,
+`pycompat`, `replay_chat`, `rpc`, `runtime_infra`.
+
+A module with a clear domain owner moves there with a compatibility re-export
+only while callers migrate.

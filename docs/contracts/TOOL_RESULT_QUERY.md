@@ -242,7 +242,7 @@ Afterward each issued 16 queries and returned the requested 128 body bytes;
 model responses used 5,529–6,361 tokens within the unchanged 7,000-token ceiling.
 This measures eliminated false refusals and redundant queries, not whole-task
 latency or throughput. Full pages and retained originals are verified by
-`tests/tools/test_artifact_model_budget.py` and the real backend query suite.
+the owning crate's test suite and the real backend query suite.
 
 Model-view replay cursor decision: **Problem:** opaque cursors can dominate short
 results even after empty defaults are removed. **Decision:** the declared
@@ -326,10 +326,10 @@ preserved the exact projected content, including all grouped offsets and
 distinct sources; no provider request was sent. These are fixed-sample payload
 savings, not whole-task cost or latency claims.
 
-Verify both selected authorities with `tests/tools/test_tool_result_query_backends.py`,
-SQL cursor budgets with `tests/tools/test_tool_result_query_canonical.py`, and native
+Verify both selected authorities with the owning crate's test suite,
+SQL cursor budgets with the owning crate's test suite, and native
 artifact/migration neighbors. Task quote admission additionally verifies
-`tests/memory/test_working_tool_sources.py`; [Working facts](WORKING_FACTS.md) owns
+the owning crate's test suite; [Working facts](WORKING_FACTS.md) owns
 the historical-observation seal and user correction semantics.
 
 A three-repetition local SQLite measurement over a 1,200-byte Unicode body with

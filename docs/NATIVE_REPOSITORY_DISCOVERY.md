@@ -29,7 +29,7 @@ The shared renderer quotes non-printable, backslash and quote-bearing filenames 
 
 `system_repository_byte_paths_20261015.json` retains both discovered failures, corrected domain/installed/native HTTP results, source-matched artifacts and the remaining performance/default limitations.
 
-Repository runtime measurement now has a retained worker at `benchmarks/repository_index/native_extraction_runtime_worker.py`. Problem: diagnostic profiles could carry hardcoded clean-clock flags. Decision: report actual legacy hooks, thread defaults, CPython monitoring registrations/events and tracemalloc state at both cohort boundaries; reject instrumented clocks through the unchanged collector. Checking only `sys.getprofile()` misses modern monitoring-based cProfile; global event masks alone miss code-local tools. `system_repository_runtime_diagnostics_20261015.json` records real rejected profile/allocation cohorts, exact source/output identity, joined cleanup and three current 100-sample Python workload pairs. These pass the scoped warm guards but do not explain the retained historical failure or qualify complete cold, memory, application or default admission.
+Repository runtime measurement now has a retained worker at `benchmarks/`. Problem: diagnostic profiles could carry hardcoded clean-clock flags. Decision: report actual legacy hooks, thread defaults, CPython monitoring registrations/events and tracemalloc state at both cohort boundaries; reject instrumented clocks through the unchanged collector. Checking only `sys.getprofile()` misses modern monitoring-based cProfile; global event masks alone miss code-local tools. `system_repository_runtime_diagnostics_20261015.json` records real rejected profile/allocation cohorts, exact source/output identity, joined cleanup and three current 100-sample Python workload pairs. These pass the scoped warm guards but do not explain the retained historical failure or qualify complete cold, memory, application or default admission.
 
 The retained `native_extraction_runtime_measure.py` collector covers all five repository fixtures with three 100-operation timing/memory pairs and 100 fresh cold pairs per fixture. Source metadata Git runs outside observed workers; workers validate the frozen commit's actual source/artifact bytes. Independent exit observations must match each memory worker's child journal before RSS qualification. Timing and memory remain separate, and the RSS sum is conservative, not physical peak PSS. Checked runtime/test sources may be reused only across reviewed collector/guide-only changes; fresh checks reject skips and failures. Problem: incomplete or instrumented observations cannot establish migration gains. Decision: retain every raw observation and report unchanged standard guards. Warming activation, reusing timing processes for memory, and dropping failed pairs are rejected alternatives. `system_repository_owned_full_20261015.json` records complete repository coverage, retained cold CPU/tail failures and matched output/cleanup evidence. Coverage is five of the system contract's thirty cases; neither the remaining domains nor application/default admission follows from it.
 
@@ -44,8 +44,8 @@ that slot remains `is_search=False`; finalizer/event `status` is the outcome
 authority, including cancellation and artifact refusal. The offline port checks
 run in the regular test ladder as well as before measurements. **Alternative
 rejected:** returning `True` on failure would publish an error as search evidence.
-Verify `tests/repo_map/test_tool_port_checks.py`, native application/owned scanner
-tests, and `tests/tasks_pkg/test_repo_map_handler.py`.
+Verify the owning crate's test suite, native application/owned scanner
+tests, and the owning crate's test suite.
 
 The recording repository adapters share one invocation owner. **Problem:**
 component and task adapters rewrote Python source and cloned the repository API

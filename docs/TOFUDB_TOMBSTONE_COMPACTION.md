@@ -197,7 +197,7 @@ coverage remains separate. The reclamation default remains off.
 |---|---|---|
 | 1 | L1 `reclaim_below` through `apply_batch`/`apply_page`/`append_merged_leaf_entries` on both production write paths (commit + overlay merge), batch-tombstone delete-as-absence, empty-subtree collapse, Option root | `entity_tombstone_tests.rs`: watermark respected, no-resurrect, collapse, OCC conflict+recover, pin protection; `leaf_repack_reclaims_tombstones_below_the_watermark`; full `cargo test` |
 | 2 | L2 dead-leaf counting in scans → bounded advisory hint registry (replica-shared) → `reclaim_tombstones_in_range` (bounded, resumable, crash-atomic) → maintenance `TombstoneCompacted` round + metrics | hint channel/coalesce tests, bounded+resumable sweep tests, `compaction_round_vacuums_a_reported_dense_window`, foreign-scope requeue test |
-| 3 | Feature gate (`TOFU_DB_TOMBSTONE_RECLAIM`, `_DAEMON_ENV_PASSTHROUGH` registered) + release | `tests/tofudb/test_tofudb_differential.py` 181/181; deployment passthrough test; production metrics above |
+| 3 | Feature gate (`TOFU_DB_TOMBSTONE_RECLAIM`, `_DAEMON_ENV_PASSTHROUGH` registered) + release | the owning crate's test suite 181/181; deployment passthrough test; production metrics above |
 | 4 | L3 offline backlog vacuum (operator runbook) | pending (certified backup first; post-vacuum integrity `verify`; retention/search differential) |
 
 Rollback: L1/L2 are ordinary COW commits (no format change) and the flag

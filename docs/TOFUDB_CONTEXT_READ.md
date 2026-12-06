@@ -2,7 +2,7 @@
 
 This contract owns native `turn.context.read` materialization in
 `packages/tofu-db/src/turn/model_context.rs` and its measurement entrypoint,
-`benchmarks/tofudb_context_read.py`. Context semantics and continuation
+`benchmarks/`. Context semantics and continuation
 invalidation remain in [context compaction](CONTEXT_COMPACTION.md) and
 [`model_context_v1.schema.json`](../contracts/model_context_v1.schema.json).
 
@@ -213,7 +213,7 @@ uncovered read re-proves the prefix, so paging N uncovered Turns in P pages
 walks N·P headers. No worker, cache, persisted record, setting or new tuning
 constant is added; the certificate keeps its size.
 
-Measured 2026-11-01 with `benchmarks/tofudb_context_read.py`, which now also
+Measured 2026-11-01 with `benchmarks/`, which now also
 times `reopened_continuation`: replay reads after `restart_cycle`, when the
 new epoch declines the certificate and each read proves the anchor with one
 full walk. Fixture: 512-byte escaped evidence per Turn, authority on tmpfs
@@ -247,7 +247,6 @@ These are storage-operation clocks, not task-speed claims. Engine sources:
 old `13c5ce98624bd53283d3357bcce3d236f00b69dade10d8f7073649737eb20061`, new
 `68d92742a2fd1e644c0be14a09f415a0f45e6777df5ccd6aa1a9c4deb49bcb27`. Reproduce:
 
-```sh
 # tmpfs is the measured medium: a private directory, removed at exit
 # (docs/RESOURCE_CONTROL.md, "Local scratch disk").
 d=$(mktemp -d /dev/shm/tofu-context-XXXXXX) && trap 'rm -rf "$d"' EXIT
@@ -386,13 +385,13 @@ checksums. Record the interpreter with any native read latency.
 
 - `response_json::tests` compares byte lengths, floats, Unicode, reserved
   markers and depth acceptance with the original serde_json round trip.
-- `tests/model_routing/test_model_context_read.py` checks native/SQL parity,
+- the owning crate's test suite checks native/SQL parity,
   complete multi-page histories, owner denial and changed-proof restart; with
   a Turn above one projection page on SQLite, native and PostgreSQL it checks
   the `pagedTurn` head, byte-identical messages, witnesses and proofs against
   the whole-Turn read, a checkpoint minted from the paged Turn, a revision that
   moves mid-read and a Turn deleted mid-read.
-- `tests/storage/test_model_context_paging.py` scripts head replacement and
+- the owning crate's test suite scripts head replacement and
   every restart cause; `turn::model_context::tests` checks the native head row,
   its cursor and media fence, and that a read encodes each single-page Turn
   once (no counting or planning pass; fails on the previous engine).
@@ -403,22 +402,21 @@ checksums. Record the interpreter with any native read latency.
   reads a live Turn on the writer, a read replica and the published lane
   without a head decode and byte-identical to a cold read (fails on the
   previous engine).
-- `tests/tofudb/test_context_semantic_revision.py` covers display/model edits,
+- the owning crate's test suite covers display/model edits,
   terminal witnesses, continuation invalidation and reopen on real authorities.
-- `tests/tofudb/test_context_read_measure.py` rejects wrong content, incomplete
+- the owning crate's test suite rejects wrong content, incomplete
   pages, changed coverage and invalid proof evidence in measurement results.
 - `packages/tofu-db/src/turn/model_context/tests.rs` crosses the former ceiling
   with a 10,050-Turn lane (certification, certified suffix, reopened cold read,
   recertification, old-header edit) and checks cursor selection on certified,
   anchored, stale-anchor and uncovered paths with exact header-walk counts.
-- `tests/storage/test_model_context_long_history.py` does the same on the SQL
+- the owning crate's test suite does the same on the SQL
   authority, proves the keyset page size never changes a response, and pages
   client assemblies past 10,000 Turns.
 
 Run fresh processes in old/native/SQLite/SQLite/native/old order, using matching
 release executable/library pairs and the same fixture and measurement script:
 
-```sh
 python3 benchmarks/tofudb_context_read.py --engine tofudb \
   --binary /pinned/build/tofu-db --history 64 --payload-bytes 65536 \
   --count 200 --output /scratch/native.json
@@ -528,7 +526,7 @@ rejected candidate source was
 The base commit `093a3e6cbdb6798f12f7f30ccdf808448a66cf15` was independently
 verified to contain the same engine inputs as the frozen baseline. Raw samples,
 artifact manifests, the candidate patch, exact reproduction driver and validation
-logs are retained locally under `data/benchmarks/tofudb-json-size-20261019/`.
+logs are retained locally under `data/benchmarks/`.
 
 ## Adverse observations and remaining gates
 
@@ -555,7 +553,7 @@ In these runs, `--native-client application` selects the production
 `client.command('turn.event.record')`. This is simulated-provider pressure
 through the production executor, Turn and storage path. It does not exercise
 the complete manager delivery coordinator, progress coalescing or independent
-`StorageEventBatcher`. In `lib/tasks_pkg/manager/_events.py`, the standalone
+`StorageEventBatcher`. In `packages/tofu-tasks-handlers/`, the standalone
 append is intentionally guarded by the `carried`/`logged` outcomes; mechanically adding
 a batcher would not establish equivalent delivery semantics. The measured
 `phase` event is outside the progress-coalescing set (`delta`, `program_output`,

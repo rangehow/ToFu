@@ -93,12 +93,18 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
     let lifecycle = Arc::clone(&composition.lifecycle);
     let stop_timer_recovery = Arc::new(crate::timer_schedule::Stop::default());
     let stop_optimizer = Arc::new(crate::timer_schedule::Stop::default());
+    #[cfg(unix)]
+    let stop_knowledge = Arc::new(crate::timer_schedule::Stop::default());
     let stopping = Arc::clone(&stop_timer_recovery);
     let stopping_optimizer = Arc::clone(&stop_optimizer);
+    #[cfg(unix)]
+    let stopping_knowledge = Arc::clone(&stop_knowledge);
     tokio::spawn(async move {
         shutdown_signal().await;
         stopping.cancel();
         stopping_optimizer.cancel();
+        #[cfg(unix)]
+        stopping_knowledge.cancel();
         lifecycle.transition(LifecycleState::Draining);
         let _ = shutdown_tx.send(());
     });
@@ -123,11 +129,23 @@ pub async fn run_serve(config: ServerConfig, logger: Arc<Logger>) -> Result<(), 
         .map(|owner| tofu_front_host::project_dispatch_service::spawn_sweeper(
             Arc::clone(&composition.native_routes), owner,
         ));
+    #[cfg(unix)]
+    let knowledge_worker = composition.knowledge_enrichment.clone().map(|(worker, execution)| {
+        let stopping = Arc::clone(&stop_knowledge);
+        let logger = Arc::clone(&logger);
+        tokio::spawn(worker.run(stopping, logger, move || execution.compaction_transport()))
+    });
     let served = tofu_front_host::serve(listener, host, shutdown_rx).await;
     stop_timer_recovery.cancel();
     stop_optimizer.cancel();
+    #[cfg(unix)]
+    stop_knowledge.cancel();
     let _ = timer_recovery.await;
     let _ = optimizer_schedule.await;
+    #[cfg(unix)]
+    if let Some(worker) = knowledge_worker {
+        let _ = worker.await;
+    }
     if let Some(sweeper) = dispatch_sweeper {
         sweeper.abort();
         let _ = sweeper.await;

@@ -1,6 +1,6 @@
 # PDF translation re-layout (geometry layer)
 
-Current-state authority for `lib/pdf_relayout/`. This layer sits between PDF
+Current-state authority for lib/pdf_relayout/. This layer sits between PDF
 extraction (a separate owner) and a later renderer. It is pure CPU: no model,
 network, PDF parsing, or pixel output.
 
@@ -142,7 +142,7 @@ Neither is silently ignored.
 The renderer consumes this plan; see
 [`PDF_TRANSLATION_RENDER.md`](PDF_TRANSLATION_RENDER.md).
 
-`tests/pdf_relayout/test_pdf_relayout_solver.py` covers: 30% single-column
+the owning crate's test suite covers: 30% single-column
 growth extending within the column at the original font size; two-column text
 not bleeding across the gutter; refusal rather than overlap of a figure;
 refusal of a caption that would detach from its table; and a mixed CJK/Latin
@@ -150,7 +150,7 @@ case that exercises the Noto Sans SC → DejaVu Sans fallback. Accepted and
 refused cases both assert unchanged column assignment and no flowable/figure
 intersection.
 
-`tests/paper/test_pdf_translation_length_stress.py` drives the full
+the owning crate's test suite drives the full
 pipeline on five synthetic born-digital layouts at 0.6x/1.0x/1.5x/2.2x with
 deterministic fake translators and measures page/column overflow, body-block
 overlap, dropped text and page fill on the rendered PDF. A 6x run asserts the
@@ -159,5 +159,5 @@ explicit-refusal path. Nothing in that suite uses a model, network or OCR.
 ## Non-goals
 
 No PDF reading, glyph rasterization, PDF writing, hyphenation dictionaries,
-model calls, or network access. Rendering lives in `lib/pdf_parser/render.py`
+model calls, or network access. Rendering lives in lib/pdf_parser/render.py
 and consumes the plan's `PlacedLine`/`TextRun` data.

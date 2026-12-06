@@ -7495,5 +7495,11 @@
   "trading.endDate": "Date de fin",
   "trading.navOrClose": "Clôture ou valeur liquidative",
   "trading.openPrice": "Cours d’ouverture",
-  "trading.historyEmpty": "Aucune donnée de marché archivée sur cette période"
+  "trading.historyEmpty": "Aucune donnée de marché archivée sur cette période",
+  "trading.startReplay": "Lancer la simulation historique",
+  "trading.scenarioFile": "Fichier du scénario (JSON)",
+  "trading.refreshReplay": "Actualiser le statut",
+  "trading.replayQueued": "En attente",
+  "trading.replayCancelRequested": "Annulation demandée",
+  "trading.invalidScenarioFile": "Fichier de scénario JSON invalide"
 }

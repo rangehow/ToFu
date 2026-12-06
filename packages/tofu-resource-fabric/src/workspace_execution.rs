@@ -165,8 +165,8 @@ impl fmt::Display for WorkspaceExecutionApproval {
 
 impl std::error::Error for WorkspaceExecutionApproval {}
 
-/// A review names a logical service. The owner dialog resolves its exact
-/// destination through the existing named-service draft authority.
+/// A review names the logical service and may pin the route's exact endpoint
+/// through an offer digest. The owner dialog resolves the endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NamedServiceReview {
@@ -174,11 +174,17 @@ pub struct NamedServiceReview {
     consumer: crate::NodeId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    offer_digest: Option<String>,
 }
 
 impl NamedServiceReview {
     pub fn new(service_id: crate::ServiceId, consumer: crate::NodeId) -> Self {
-        Self { service_id, consumer, grant: None }
+        Self { service_id, consumer, grant: None, offer_digest: None }
+    }
+
+    pub fn for_offer(service_id: crate::ServiceId, consumer: crate::NodeId, offer_digest: String) -> Self {
+        Self { service_id, consumer, grant: None, offer_digest: Some(offer_digest) }
     }
 
     pub fn extend_access(plan: &NamedServiceAccess) -> Self {
@@ -186,6 +192,7 @@ impl NamedServiceReview {
             service_id: plan.service_id().clone(),
             consumer: plan.request.consumer.clone(),
             grant: Some(plan.request.grant.clone()),
+            offer_digest: None,
         }
     }
 
@@ -209,6 +216,9 @@ impl NamedServiceReview {
             });
         }
         let mut request = json!({"operation": "share_named_service", "service_id": address});
+        if let Some(offer_digest) = &self.offer_digest {
+            request["offer_digest"] = json!(offer_digest);
+        }
         if self.consumer.as_str() != "home" {
             request["paired_nodes"] = json!(true);
         }

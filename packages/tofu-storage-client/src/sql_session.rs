@@ -114,6 +114,7 @@ impl SessionConnector for SqlConnector {
             router_report_notice: false,
             automation_execution: false,
             turn_event_owner_scope: false,
+            settled_turn_edit: false,
             conversation_attempt_bounds: false,
             conversation_attempt_events: false,
             conversation_attempt_round_receipts: false,
@@ -203,6 +204,8 @@ impl SessionConnector for SqlConnector {
             && health[router_report_notice::CAPABILITY] == 1;
         session.turn_event_owner_scope =
             session.worker_owner_scope && health["ownerScopedTurnEvents"] == 1;
+        session.settled_turn_edit = self.backend == "sqlite" && session.worker_owner_scope
+            && health[tofu_db::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] == 1;
         session.automation_execution = self.backend == "sqlite" && session.turn_event_owner_scope
             && health[automation::CAPABILITY] == 1;
         session.conversation_attempt_bounds = self.backend == "sqlite"
@@ -299,6 +302,7 @@ struct SqlSession {
     router_report_notice: bool,
     automation_execution: bool,
     turn_event_owner_scope: bool,
+    settled_turn_edit: bool,
     conversation_attempt_bounds: bool,
     conversation_attempt_events: bool,
     conversation_attempt_round_receipts: bool,
@@ -530,6 +534,20 @@ fn coordinator_checkpoint_attempt(owner: u64, payload: &Map<String, Value>) -> b
                 && scope.binding_revision > 0
                 && payload.get("conversation_id").and_then(Value::as_str) == Some(scope.coordinator_id.as_str())
         })
+}
+
+fn owned_settled_projection_edit(owner: u64, payload: &Map<String, Value>) -> bool {
+    payload.len() == 6
+        && payload.get("user_id").and_then(Value::as_u64) == Some(owner)
+        && [("conversation_id", 256), ("turn_id", 128)].into_iter().all(|(key, max_chars)| {
+            payload.get(key).and_then(Value::as_str).is_some_and(|id| {
+                !id.trim().is_empty() && id.chars().count() <= max_chars
+            })
+        })
+        && payload.get("expected_projection_revision").and_then(Value::as_i64)
+            .is_some_and(|revision| revision >= 0)
+        && payload.get("projection").is_some_and(Value::is_object)
+        && payload.get("preserve_activity") == Some(&Value::Bool(false))
 }
 
 fn attended_live_guidance(owner: u64, payload: &Map<String, Value>) -> bool {
@@ -1893,6 +1911,8 @@ impl SessionTransport for SqlSession {
                 "integration.workspace.claim_next" => payload.get("assignment_progress").is_some_and(Value::is_object),
                 _ => false,
             };
+        let settled_edit = self.settled_turn_edit && operation == "turn.projection.update"
+            && owned_settled_projection_edit(self.owner, payload);
         let live_guidance = (operation == "turn.projection.update"
             && attended_live_guidance(self.owner, payload))
             .then(|| match (self.managed_live_guidance, self.coordinator_live_guidance) {
@@ -1972,7 +1992,8 @@ impl SessionTransport for SqlSession {
         } else if mailbox_transport.is_some() {
             mailbox_transport
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_command || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create || live_guidance.is_some() {
+            || account_command || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create
+            || settled_edit || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
             || conversation_wire_read || conversation_result_list || owned_task_replay || cost_experiment_report

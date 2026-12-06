@@ -33,7 +33,7 @@ pub(super) async fn resolve(
                     None => providers
                         .insert(public_page::available_web_providers(routes, owner, tenant, None).await?),
                 };
-                request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
+                public_page::resolve_named_service_review(routes, &request, providers, now)
             }
             DraftRequest::ExtendNamedServiceAccess(request) => {
                 if let Err(message) =

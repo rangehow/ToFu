@@ -158,6 +158,16 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
             String::from_utf8_lossy(&offer.stderr)
         );
     }
+    // Hold the port without listening. The offer remains visible but cannot
+    // serve a connection, even if another fixture allocates ports concurrently.
+    let unavailable = tokio::net::TcpSocket::new_v4().unwrap();
+    unavailable.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let unavailable_endpoint = format!("tcp://{}", unavailable.local_addr().unwrap());
+    let competing_offer = Command::new(&binary)
+        .args(["config", "share-tcp", "unshared", &unavailable_endpoint, "--json"])
+        .env("TOFU_DESKTOP_CONFIG", &provider_config)
+        .output().await.unwrap();
+    assert!(competing_offer.status.success(), "{}", String::from_utf8_lossy(&competing_offer.stderr));
     let delegation = Command::new(&binary)
         .args(["config", "delegate-public-web", "fixture-provider", "--json"])
         .env("TOFU_DESKTOP_CONFIG", &provider_config)
@@ -381,14 +391,28 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
 
     let cwd = format!("tofu://workspace/{workspace}/files/");
     let services = json!({"SERVICE_ADDR":"tofu://service/unshared", "ASSET_URL":"https://unshared.example.test/file"});
+    let observation_key = ("desktop.resource_manifest.v1".into(), "1:tcp-provider".into());
+    let network = store.records.lock().unwrap()[&observation_key].0["manifest"]["network"].clone();
+    let offers = network["exported_services"].as_array().unwrap();
+    assert_eq!(offers.iter().filter(|offer| offer["service_id"] == "unshared").count(), 2);
+    let unavailable_target = format!("tcp-service:unshared:{unavailable_endpoint}");
+    assert!(offers.iter().any(|offer| offer["target"] == unavailable_target));
+    assert!(!network["reachability"].as_array().unwrap().iter().any(|observation| {
+        observation["target"] == unavailable_target
+            && matches!(observation["state"].as_str(), Some("reachable" | "degraded"))
+    }));
     let plan = workspace_placement(&directory.0, json!({
         "workspace":"Consumer project", "execute":true, "services":services
     })).await.unwrap();
     let pending_reviews = plan["execution"]["service_reviews"].as_array().unwrap();
     assert_eq!(pending_reviews.len(), 2);
+    let digest = pending_reviews[0]["review_request"]["offer_digest"].as_str().unwrap();
+    assert_eq!(digest.len(), 64);
     assert_eq!(pending_reviews[0]["review_request"], json!({
-        "operation":"share_named_service", "service_id":"tofu://service/unshared", "paired_nodes":true
+        "operation":"share_named_service", "service_id":"tofu://service/unshared", "paired_nodes":true, "offer_digest":digest
     }));
+    assert!(!pending_reviews[0].to_string().contains(&endpoint));
+    assert!(!pending_reviews[0].to_string().contains(&unavailable_endpoint));
     assert_eq!(pending_reviews[0]["consumer"], "tcp-consumer");
     assert!(plan["execution"].get("run_command").is_none());
     let refused = workspace_command(&directory.0, &json!({
@@ -408,6 +432,12 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let draft_count = || store.records.lock().unwrap().keys().filter(|(namespace, _)|
         namespace == tofu_resource_fabric::changes::NAMESPACE).count();
     let before = draft_count();
+    let mut stale = group.clone();
+    stale["changes"][2]["offer_digest"] = json!("0".repeat(64));
+    let (status, _, response) = send_raw(address, "POST", reviews, &owner, stale.to_string().as_bytes()).await;
+    assert_eq!(status, 400, "{response}");
+    assert!(response["detail"].as_str().unwrap_or_default().contains("selected by placement"));
+    assert_eq!(draft_count(), before);
     let (status, _, draft) = send_raw(address, "POST", reviews, &owner, group_bytes.as_bytes()).await;
     assert_eq!(status, 201, "{draft}");
     assert_eq!(draft_count(), before + 1);

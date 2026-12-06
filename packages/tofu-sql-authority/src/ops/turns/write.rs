@@ -2640,11 +2640,14 @@ pub fn turn_projection_update(session: &Session<'_>, payload: &Payload) -> OpRes
     if row.int("projection_revision")? != expected {
         return fail("turn_projection_stale", "The turn changed since editing began.");
     }
-    let projection = match projection {
+    let mut projection = match projection {
         Value::Object(map) => map,
         other => as_obj(&json!({"content": text(&other)})),
     };
     let previous = projection_map(session, &row)?;
+    tofu_contracts::conversation_dispatch::retain_usage_recovery_confirmation(
+        &previous, &mut projection,
+    );
     let mut display_offset = row.opt_int("model_context_display_offset").unwrap_or(0);
     if same_json(
         &Value::Object(model_projection_for_context(&previous)),

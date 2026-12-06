@@ -97,6 +97,8 @@ mod skill_zip;
 mod log_digest;
 #[path = "support/client_log_relay.rs"]
 mod client_log_relay;
+#[path = "support/mcp_settings_save.rs"]
+mod mcp_settings_save;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

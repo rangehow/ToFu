@@ -252,12 +252,19 @@ fn verify(
     let deleted_shared = remove(FIRST, "codex", 4);
     assert_eq!(json_response(&deleted_shared, 200)["data"]["revision"], 5);
     assert_eq!(read_secret(FIRST_SECRET), first_generation);
+    let authority = read_document();
+    assert!(
+        tofu_oauth::accounts::issued_for_account_row(&authority, "codex", "codex", FIRST).is_err()
+    );
+    assert!(
+        tofu_oauth::accounts::issued_for_account_row(&authority, "codex", "codex", SECOND).is_err()
+    );
     let expected_rows = expected_document["subscription_accounts"]
         .as_array_mut()
         .unwrap();
     expected_rows.retain(|row| row["provider"] != "codex");
     expected_document["revision"] = json!(5);
-    assert_eq!(read_document(), expected_document);
+    assert_eq!(authority, expected_document);
     drop(cold);
 
     let restarted = start_server_at_connection(root, connection, |_, command| {

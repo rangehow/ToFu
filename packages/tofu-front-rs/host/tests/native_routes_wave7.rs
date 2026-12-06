@@ -93,7 +93,13 @@ impl ApiStoragePort for Wave7MockStore {
                         items.push(json!({ "key": rkey, "value": val, "version": ver }));
                     }
                 }
-                if ns == "project.coordination.binding.v1" {
+                if matches!(
+                    ns,
+                    "project.coordination.binding.v1"
+                        | "router.instruction.v1"
+                        | "router.instruction.application.v1"
+                        | "router.portfolio.opportunity.v1"
+                ) {
                     let after_key = payload["after_key"].as_str().unwrap_or_default();
                     items.retain(|item| item["key"].as_str().is_some_and(|key| key > after_key));
                     items.sort_by(|a, b| a["key"].as_str().cmp(&b["key"].as_str()));
@@ -150,6 +156,7 @@ impl ApiStoragePort for Wave7MockStore {
             "turn.get"
             | "attempt.get"
             | "turn.attempt.get"
+            | "scheduler.task.get"
             | "task_result.get"
             | "orch_run.get"
             | "orchestration.run.get"
@@ -632,10 +639,15 @@ async fn audit_mock_lists_desktop_waits_in_the_native_array_shape() {
 }
 
 #[tokio::test]
-async fn audit_mock_lists_coordination_bindings_in_the_native_array_shape() {
+async fn audit_mock_lists_router_records_in_the_native_array_shape() {
     let routes = NativeRoutes::with_store(Wave7MockStore::new());
     let admin = make_principal(1, "audit-key", &["admin"], false);
-    for path in ["/api/v4/router/projects", "/api/v4/router/office"] {
+    for path in [
+        "/api/v4/router/projects",
+        "/api/v4/router/office",
+        "/api/v4/router/instructions",
+        "/api/v4/router/portfolio",
+    ] {
         let response = routes
             .handle(
                 &Method::GET,

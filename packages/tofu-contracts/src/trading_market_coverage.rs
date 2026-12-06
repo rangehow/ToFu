@@ -1,4 +1,4 @@
-//! Date-only reads of the shared historical simulation data families.
+//! Compact reads of shared historical observations. Only the index view exposes closes.
 //! The retained trading storage catalog binds the wire flag and each table.
 
 use serde::Deserialize;
@@ -23,8 +23,10 @@ struct MarketArchive {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Coverage {
     projection: String,
+    index_close_view: String,
     datasets: BTreeMap<String, Dataset>,
 }
 
@@ -51,6 +53,10 @@ pub fn projection() -> &'static str {
     &contract().market_coverage.projection
 }
 
+pub fn index_close_view() -> &'static str {
+    &contract().market_coverage.index_close_view
+}
+
 pub fn dataset(name: &str) -> Option<&'static Dataset> {
     contract().market_coverage.datasets.get(name)
 }
@@ -64,12 +70,12 @@ impl Dataset {
         namespace: &str,
         action: &str,
         payload: &Map<String, Value>,
-    ) -> Result<Option<&'static Self>, &'static str> {
+    ) -> Result<Option<Projection>, &'static str> {
         const INVALID: &str = "Invalid trading coverage projection";
         if !payload.contains_key(projection()) {
             return Ok(None);
         }
-        if namespace != "tofu.trading" || action != "list" || payload[projection()] != true {
+        if namespace != "tofu.trading" || action != "list" {
             return Err(INVALID);
         }
         let filters = payload
@@ -93,7 +99,24 @@ impl Dataset {
         {
             return Err(INVALID);
         }
-        Ok(Some(dataset))
+        let index_close = match payload.get(projection()) {
+            Some(Value::Bool(true)) => false,
+            Some(Value::String(view))
+                if view == index_close_view()
+                    && contract()
+                        .market_coverage
+                        .datasets
+                        .get("indices")
+                        .is_some_and(|indices| indices.table == dataset.table) =>
+            {
+                true
+            }
+            _ => return Err(INVALID),
+        };
+        Ok(Some(Projection {
+            dataset,
+            index_close,
+        }))
     }
 
     fn cursor_allowed(&self, after: Option<&Value>) -> bool {
@@ -109,9 +132,16 @@ impl Dataset {
             })
         })
     }
+}
 
-    /// Keep only the original row key evidence, observation date, and optional
-    /// group code. This query never needs intelligence text or provenance URLs.
+#[derive(Clone, Copy)]
+pub struct Projection {
+    dataset: &'static Dataset,
+    index_close: bool,
+}
+
+impl Projection {
+    /// Preserve key evidence and close values only for the shared index archive.
     pub fn project(&self, document: &mut Map<String, Value>) -> Result<(), &'static str> {
         let row = document
             .get_mut("row")
@@ -120,8 +150,9 @@ impl Dataset {
         row.retain(|field, _| {
             field == "id"
                 || field == "user_id"
-                || field == &self.date_field
-                || self.group_field.as_ref() == Some(field)
+                || field == &self.dataset.date_field
+                || self.dataset.group_field.as_ref() == Some(field)
+                || (self.index_close && field == "close")
         });
         Ok(())
     }

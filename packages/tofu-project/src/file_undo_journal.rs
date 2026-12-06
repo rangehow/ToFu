@@ -1,4 +1,4 @@
-//! Undo evidence for a managed file replacement in the existing project journal.
+//! Undo and redo evidence for a managed replacement in the existing project journal.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -31,6 +31,8 @@ pub struct UndoQuote {
     pub write_id: String,
     pub command: String,
     pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redo_of: Option<String>,
 }
 
 impl UndoQuote {
@@ -43,7 +45,8 @@ impl UndoQuote {
 pub struct UndoJournal {
     pub quote: UndoQuote,
     pub operation: String,
-    pub preimage: Vec<u8>,
+    pub replacement: Vec<u8>,
+    pub source_undo_command: Option<String>,
     pub superseded: bool,
     written_digest: String,
     written_bytes: u64,
@@ -55,7 +58,8 @@ pub struct UndoJournal {
 impl UndoJournal {
     pub fn open(data_root: &Path, quote: UndoQuote, reference: &Value) -> io::Result<Option<Self>> {
         wi_validate_relative_path(&json!(quote.path)).map_err(io::Error::other)?;
-        if reference["changeId"] != quote.write_id
+        if !operation_id(&quote.write_id)
+            || reference["changeId"] != quote.write_id
             || reference["path"] != quote.path
             || reference["basePath"] != quote.workspace
             || reference["rootIdentity"] != json!(quote.root_identity)
@@ -123,10 +127,28 @@ impl UndoJournal {
         }
         let operation = quote.id()?;
         let commands = history_directory(&session, "undo-commands-v1", true)?;
+        let (replacement, written_digest, written_bytes, source_undo_command) =
+            if let Some(redo_of) = quote.redo_of.as_deref() {
+                let Some((source, image)) =
+                    redo_witness(&commands, &quote, redo_of, &written_digest, written_bytes)?
+                else {
+                    return Ok(None);
+                };
+                (
+                    image,
+                    blake2b_256_hex(&preimage),
+                    preimage.len() as u64,
+                    Some(source.command),
+                )
+            } else {
+                (preimage, written_digest, written_bytes, None)
+            };
+
         Ok(Some(Self {
             quote,
             operation,
-            preimage,
+            replacement,
+            source_undo_command,
             superseded: original["journalKey"] != latest_key,
             written_digest,
             written_bytes,
@@ -169,7 +191,7 @@ impl UndoJournal {
             return Ok(None);
         };
         if record["quote"] != serde_json::to_value(&self.quote)?
-            || record["effect"] != self.effect()
+            || record["effect"] != self.effect(record.get("redoWitness").is_some())
         {
             return Err(invalid());
         }
@@ -192,8 +214,8 @@ impl UndoJournal {
             || record["rootIdentity"] != json!(self.quote.root_identity)
             || record["convId"] != self.quote.conversation
             || record["taskId"] != self.quote.task
-            || record["postDigest"] != blake2b_256_hex(&self.preimage)
-            || record["postBytes"] != self.preimage.len()
+            || record["postDigest"] != blake2b_256_hex(&self.replacement)
+            || record["postBytes"] != self.replacement.len()
         {
             return Err(invalid());
         }
@@ -214,8 +236,8 @@ impl UndoJournal {
             "version":1,"state":"prepared","changeId":self.operation,
             "basePath":quote.workspace,"rootPath":quote.workspace,"path":quote.path,
             "stageName":stage,"rootIdentity":quote.root_identity,"stagedIdentity":identity,
-            "original":STANDARD.encode(previous),"postBytes":self.preimage.len(),
-            "postDigest":blake2b_256_hex(&self.preimage),"convId":quote.conversation,"taskId":quote.task,
+            "original":STANDARD.encode(previous),"postBytes":self.replacement.len(),
+            "postDigest":blake2b_256_hex(&self.replacement),"convId":quote.conversation,"taskId":quote.task,
         });
         wi_validate_record(&intent).map_err(io::Error::other)?;
         let name = format!("{}.json", self.operation);
@@ -226,21 +248,35 @@ impl UndoJournal {
         if let Some(effect) = self.applied()? {
             return Ok(effect);
         }
+        let Some(intent) = self.intent()? else {
+            return Err(invalid());
+        };
         if self.reservation()?.is_none()
-            || current != self.preimage
-            || !self
-                .intent()?
-                .is_some_and(|intent| intent["stagedIdentity"] == json!(identity))
+            || current != self.replacement
+            || intent["stagedIdentity"] != json!(identity)
         {
             return Err(invalid());
         }
-        let effect = self.effect();
+        let retaining_redo = self.quote.redo_of.is_none();
+        let effect = self.effect(retaining_redo);
+        let mut record = json!({"quote":self.quote,"effect":effect});
+        if retaining_redo {
+            let encoded = intent["original"].as_str().ok_or_else(invalid)?;
+            let bytes = STANDARD.decode(encoded).map_err(io::Error::other)?;
+            if !self.current_matches(&bytes) {
+                return Err(invalid());
+            }
+            let name = redo_image_name(&self.quote.write_id);
+            let witness = json!({"writeId":self.quote.write_id,"content":encoded});
+            match read_json(&self.commands, &name)? {
+                Some(old) if old == witness => {}
+                Some(_) => return Err(invalid()),
+                None => self.publish(&self.commands, &name, &witness)?,
+            }
+            record["redoWitness"] = json!(self.quote.write_id);
+        }
         let name = format!("{}.applied.json", self.operation);
-        self.publish(
-            &self.commands,
-            &name,
-            &json!({"quote":self.quote,"effect":effect}),
-        )?;
+        self.publish(&self.commands, &name, &record)?;
         self.clear_applied_intent()?;
         Ok(effect)
     }
@@ -287,9 +323,73 @@ impl UndoJournal {
         publish_json(directory, name, &self.operation, record)
     }
 
-    fn effect(&self) -> Value {
-        json!({"ok":true,"undone":1,"failed":0,"files":[self.quote.path]})
+    fn effect(&self, retaining_redo: bool) -> Value {
+        if let Some(source) = &self.quote.redo_of {
+            return json!({"ok":true,"redone":1,"failed":0,"files":[self.quote.path],"undoReceipt":source});
+        }
+        let mut effect = json!({"ok":true,"undone":1,"failed":0,"files":[self.quote.path]});
+        if retaining_redo {
+            effect["undoReceipt"] = json!(self.operation);
+        }
+        effect
     }
+}
+
+/// Read the exact previous inverse from the same per-path journal. The
+/// original writer's digest authenticates the bytes retained by that inverse.
+fn redo_witness(
+    commands: &File,
+    quote: &UndoQuote,
+    source: &str,
+    digest: &str,
+    length: u64,
+) -> io::Result<Option<(UndoQuote, Vec<u8>)>> {
+    if !operation_id(source) {
+        return Ok(None);
+    }
+    let Some(record) = read_json(commands, &format!("{source}.applied.json"))? else {
+        return Ok(None);
+    };
+    let owner: UndoQuote = serde_json::from_value(record["quote"].clone())?;
+    let mut expected = quote.clone();
+    expected.command.clone_from(&owner.command);
+    expected.revision = owner.revision;
+    expected.redo_of = None;
+    if owner != expected
+        || owner.id()? != source
+        || record["effect"]
+            != json!({"ok":true,"undone":1,"failed":0,"files":[quote.path],"undoReceipt":source})
+    {
+        return Ok(None);
+    }
+    if record["redoWitness"] != quote.write_id {
+        return Ok(None);
+    }
+    let Some(witness) = read_json(commands, &redo_image_name(&quote.write_id))? else {
+        return Ok(None);
+    };
+    let Some(encoded) = witness["content"]
+        .as_str()
+        .filter(|_| witness["writeId"] == quote.write_id)
+    else {
+        return Ok(None);
+    };
+    let bytes = STANDARD.decode(encoded).map_err(io::Error::other)?;
+    if bytes.len() as u64 != length || blake2b_256_hex(&bytes) != digest {
+        return Ok(None);
+    }
+    Ok(Some((owner, bytes)))
+}
+
+fn operation_id(value: &str) -> bool {
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn redo_image_name(write_id: &str) -> String {
+    format!("{write_id}.redo-image.json")
 }
 
 fn read_json(directory: &File, name: &str) -> io::Result<Option<Value>> {

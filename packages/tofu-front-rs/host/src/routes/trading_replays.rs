@@ -1,5 +1,6 @@
 //! Owner-scoped HTTP reads of historical replay receipts.
 
+mod benchmark;
 mod performance;
 
 use super::trading::{
@@ -8,8 +9,8 @@ use super::trading::{
 };
 use crate::auth::AuthContext;
 use crate::routes::{
-    percent_decode_segment, v4_bad_request, v4_json_response, v4_not_found, v4_problem_with_code,
-    v4_storage_problem, NativeRoutes,
+    parse_query_pairs, percent_decode_segment, v4_bad_request, v4_json_response, v4_not_found,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
@@ -25,6 +26,7 @@ pub(crate) async fn handle(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
+    query: Option<&str>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Option<Response<BoxBody>> {
@@ -33,10 +35,17 @@ pub(crate) async fn handle(
     }
     let mut segments = path.strip_prefix(PREFIX)?.split('/');
     let run = segments.next().filter(|run| !run.is_empty())?;
-    let (day, performance) = match (segments.next(), segments.next(), segments.next()) {
-        (None, None, None) => (None, false),
-        (Some("performance"), None, None) => (None, true),
-        (Some("days"), Some(date), None) if !date.is_empty() => (Some(date), false),
+    enum View<'a> {
+        Status,
+        Day(&'a str),
+        Performance,
+        Benchmark,
+    }
+    let view = match (segments.next(), segments.next(), segments.next()) {
+        (None, None, None) => View::Status,
+        (Some("performance"), None, None) => View::Performance,
+        (Some("benchmark"), None, None) => View::Benchmark,
+        (Some("days"), Some(date), None) if !date.is_empty() => View::Day(date),
         _ => return None,
     };
     let owner = match require_trading_owner(routes, principal, method, path, request_id) {
@@ -52,8 +61,9 @@ pub(crate) async fn handle(
             request_id,
         ));
     };
-    let day = match day {
-        Some(day) => match percent_decode_segment(day).filter(|date| valid_trading_date(date)) {
+    let day = match view {
+        View::Day(day) => match percent_decode_segment(day).filter(|date| valid_trading_date(date))
+        {
             Some(day) => Some(day),
             None => {
                 return Some(v4_bad_request(
@@ -64,7 +74,7 @@ pub(crate) async fn handle(
                 ))
             }
         },
-        None => None,
+        _ => None,
     };
     let (table, primary) = match &day {
         Some(day) => (STEP_TABLE, vec![json!(run_id), json!(day)]),
@@ -80,6 +90,23 @@ pub(crate) async fn handle(
             request_id,
         )
     };
+    let index_terms = matches!(view, View::Benchmark).then(|| parse_query_pairs(query));
+    let index = match index_terms.as_deref() {
+        None => None,
+        Some([]) => Some(benchmark::DEFAULT_INDEX),
+        Some([(field, index)]) if field == "index" && benchmark::index_name(index).is_some() => {
+            Some(index.as_str())
+        }
+        _ => {
+            return Some(v4_bad_request(
+                method,
+                "Select a supported benchmark index",
+                path,
+                request_id,
+            ))
+        }
+    };
+    let performance = matches!(view, View::Performance | View::Benchmark);
     let projection = day.is_none().then_some(if performance {
         PERFORMANCE_HEADER
     } else {
@@ -112,15 +139,19 @@ pub(crate) async fn handle(
                 request_id,
             ));
         }
-        return Some(
-            match performance::read(routes, owner, &run_id, row, record.version).await {
-                Ok(report) => v4_json_response(method, StatusCode::OK, &report, request_id),
-                Err(ReadError::InvalidReceipt) => integrity(),
-                Err(ReadError::Storage(error)) => {
-                    v4_storage_problem(method, &error, path, request_id, true)
-                }
-            },
-        );
+        let report = match index {
+            Some(code) => benchmark::read(routes, owner, &run_id, row, record.version, code)
+                .await
+                .map(|report| json!(report)),
+            None => performance::read(routes, owner, &run_id, row, record.version).await,
+        };
+        return Some(match report {
+            Ok(report) => v4_json_response(method, StatusCode::OK, &report, request_id),
+            Err(ReadError::InvalidReceipt) => integrity(),
+            Err(ReadError::Storage(error)) => {
+                v4_storage_problem(method, &error, path, request_id, true)
+            }
+        });
     }
     let response = match day.as_deref() {
         Some(day) if row["date"] == day => project_day(&run_id, day, row),

@@ -97,6 +97,8 @@ mod skill_zip;
 mod database_backend;
 #[path = "support/swarm_status.rs"]
 mod swarm_status;
+#[path = "support/subscription_usage.rs"]
+mod subscription_usage;
 #[path = "support/swarm_dispatch.rs"]
 mod swarm_dispatch;
 #[path = "support/swarm_dependency.rs"]
@@ -181,6 +183,8 @@ mod response_surfaces;
 mod artifact_owner_reads;
 #[path = "support/channel_outbox_images.rs"]
 mod channel_outbox_images;
+#[path = "support/channel_outbox_reads.rs"]
+mod channel_outbox_reads;
 #[path = "support/channel_outbox_workspace.rs"]
 mod channel_outbox_workspace;
 #[path = "support/artifact_pptx_preview.rs"]

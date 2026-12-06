@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::auth::AuthContext;
-use crate::routes::execution::{LocalPaperBuildControl, PaperBuildExecutionRequest};
+use crate::routes::execution::{PaperBuildControl, PaperBuildExecutionRequest};
 use crate::routes::{
     is_strict_int, now_millis, parse_json_body, percent_decode_segment, require_owner_id,
     v4_bad_request, v4_forbidden, v4_json_response, v4_not_found, v4_problem_with_code,
@@ -85,32 +85,32 @@ enum BuildExecution {
     Local(crate::routes::execution::LocalPaperBuildExecutionRequest),
 }
 
-type LocalBuildKey = (i64, String);
+type PaperBuildKey = (i64, String);
 
 #[derive(Clone, Default)]
-pub(crate) struct ActiveLocalBuilds(Arc<Mutex<BTreeMap<LocalBuildKey, Arc<LocalPaperBuildControl>>>>);
+pub(crate) struct ActivePaperBuilds(Arc<Mutex<BTreeMap<PaperBuildKey, Arc<PaperBuildControl>>>>);
 
-struct RegisteredLocalBuild {
-    registry: ActiveLocalBuilds,
-    key: LocalBuildKey,
-    control: Arc<LocalPaperBuildControl>,
+struct RegisteredPaperBuild {
+    registry: ActivePaperBuilds,
+    key: PaperBuildKey,
+    control: Arc<PaperBuildControl>,
 }
 
-impl Drop for RegisteredLocalBuild {
+impl Drop for RegisteredPaperBuild {
     fn drop(&mut self) {
         self.registry.0.lock().unwrap().remove(&self.key);
     }
 }
 
-impl ActiveLocalBuilds {
-    fn register(&self, owner: i64, task_id: &str, expiry: i64) -> RegisteredLocalBuild {
+impl ActivePaperBuilds {
+    fn register(&self, owner: i64, task_id: &str, expiry: i64) -> RegisteredPaperBuild {
         let key = (owner, task_id.to_owned());
-        let control = Arc::new(LocalPaperBuildControl::new(task_id.to_owned(), expiry));
+        let control = Arc::new(PaperBuildControl::new(task_id.to_owned(), expiry));
         self.0.lock().unwrap().insert(key.clone(), Arc::clone(&control));
-        RegisteredLocalBuild { registry: self.clone(), key, control }
+        RegisteredPaperBuild { registry: self.clone(), key, control }
     }
 
-    fn control(&self, owner: i64, task_id: &str) -> Option<Arc<LocalPaperBuildControl>> {
+    fn control(&self, owner: i64, task_id: &str) -> Option<Arc<PaperBuildControl>> {
         self.0.lock().unwrap().get(&(owner, task_id.to_owned())).cloned()
     }
 }
@@ -238,6 +238,7 @@ async fn schedule_build(
         "build_id": Value::Null,
         "error": Value::Null,
     });
+    let registered = routes.active_paper_builds.register(owner, &task_id, expires_at_ms);
     routes
         .command("record.put", task_write(owner, &task_id, 0, initial), None)
         .await
@@ -245,16 +246,11 @@ async fn schedule_build(
     let store = routes.store_arc();
     let settlements = routes.paper_build_settlements();
     let task = task_id.clone();
-    let local = matches!(&execution, BuildExecution::Local(_)).then(|| {
-        routes.local_paper_builds.register(owner, &task_id, expires_at_ms)
-    });
     let worker = std::thread::Builder::new().spawn(move || {
+        let control = &registered.control;
         let result = match execution {
-            BuildExecution::Overleaf(request) => port.run_paper_build(&request),
-            BuildExecution::Local(request) => {
-                let control = &local.as_ref().expect("local build registered").control;
-                port.run_local_paper_build(&request, control)
-            }
+            BuildExecution::Overleaf(request) => port.run_paper_build(&request, control),
+            BuildExecution::Local(request) => port.run_local_paper_build(&request, control),
         };
         if let Err(error) = revise_task(store.as_ref(), owner, &task, |record| {
             if !matches!(record["status"].as_str(), Some("queued" | "running")) {
@@ -924,11 +920,11 @@ pub(crate) async fn handle(
             let store = routes.store_arc();
             let instance = routes.paper_build_instance.clone();
             let updated_task = task_id.clone();
-            let local = routes.local_paper_builds.control(owner, &task_id);
+            let control = routes.active_paper_builds.control(owner, &task_id);
             let result = tokio::task::spawn_blocking(move || {
                 // Hold the local lease only across this subscriber edit. A
                 // final publication already in progress commits before it.
-                let mut lease = local.as_ref().map(|control| control.state.lock().unwrap());
+                let mut lease = control.as_ref().map(|control| control.state.lock().unwrap());
                 let result = revise_task(store.as_ref(), owner, &updated_task, |value| {
                     if value["subscriber_id"] != subscriber || value["detached"] == true {
                         return false;
@@ -946,7 +942,7 @@ pub(crate) async fn handle(
                     }
                     true
                 });
-                if let Some(lease) = &mut lease {
+                if let Some((control, lease)) = control.as_ref().zip(lease.as_mut()) {
                     // A lost write receipt can still leave the subscription
                     // changed. Confirm it from the same owner-bound record.
                     let recovered;
@@ -966,6 +962,7 @@ pub(crate) async fn handle(
                             lease.expires_at_ms = expiry;
                         }
                         lease.detached |= value["detached"] == true;
+                        control.changed.notify_all();
                     }
                 }
                 result

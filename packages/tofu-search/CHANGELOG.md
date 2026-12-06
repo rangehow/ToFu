@@ -2,12 +2,24 @@
 
 ## Unreleased
 
+- `web_fetch` now supports `outline: true` and `sections: [n]` for
+  heading-addressed page reads. Section text stays exact and shares the output
+  budget; no extra network or model call is made.
+- Add `tofu-search-gateway`, a self-hosted zero-key HTTP gateway over the native
+  search runtime. It exposes `/search` and `/health` for a deployment running
+  SearXNG/Mwmbl/Marginalia/Wikipedia; no hosted search fee or member key.
+- Add the frozen `free-depth-cases-v1` manifest and
+  `free-depth-compare.mjs`, which reads one JSONL result set per arm and reports
+  literal fact coverage, authority-host hints, latency, errors and declared
+  cost. It is a delivery diagnostic, not a leaderboard.
+
 - Native search waves now remember per-engine failure health across calls. An
   engine that failed within the probe window still runs, but the wave stops
-  waiting for it once another engine has returned a nonempty result; unfinished
-  probes report `recovery_pending`. A six-case live run dropped from 230 s total
-  to 84 s after the first warm case while keeping every expected fact. The
-  zero-cost deployment options are recorded in `docs/search-backends.md`.
+  once one engine has a nonempty result and every remaining engine is a probe;
+  unfinished probes report `recovery_pending`. Wikipedia is now a default
+  keyless engine; Hacker News and Stack Overflow remain explicit choices.
+  Live cases keep every expected fact while avoiding recently failed engines.
+  The zero-cost deployment options are recorded in `docs/search-backends.md`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section

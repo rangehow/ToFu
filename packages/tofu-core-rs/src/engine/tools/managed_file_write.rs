@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tofu_project::file_write_journal::{Replacement, MAX_IMAGE_BYTES};
-use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
+use tofu_resource_fabric::migration::{FileAccess, FileCreationConflict, ScopedFilesystem};
 
 use super::super::ports::{ToolEventPublisher, FILE_WRITE_PREPARED};
 use super::super::storage_v2::{
@@ -16,6 +16,7 @@ use super::{CancelToken, ProductionToolPort, ToolCall};
 
 pub(in crate::engine) struct Binding {
     pub data_root: PathBuf,
+    pub turn_id: String,
     pub claim: WorkerClaim,
 }
 
@@ -46,7 +47,6 @@ impl Binding {
             .or_else(|| args["Overwrite"].as_bool())
             .unwrap_or(true);
         if append
-            || !overwrite
             || content.len() > MAX_IMAGE_BYTES
             || Path::new(path).is_absolute()
             || tofu_project::undo_intents_core::wi_validate_relative_path(&Value::from(path))
@@ -78,7 +78,7 @@ impl Binding {
         let opened = (|| -> io::Result<_> {
             let fs = ScopedFilesystem::open(&tools.workspace, &authorize)?;
             let identity = fs.root_identity()?;
-            let previous = fs.read_edit_preimage_bounded(path, MAX_IMAGE_BYTES)?;
+            let previous = fs.read_write_preimage_bounded(path, MAX_IMAGE_BYTES)?;
             Ok((fs, identity, previous))
         })();
         let (fs, root_identity, previous) = match opened {
@@ -93,7 +93,10 @@ impl Binding {
             }
             Err(error) => return Some(refused(error)),
         };
-        if previous == content.as_bytes() {
+        if previous.is_some() && !overwrite {
+            return None;
+        }
+        if previous.as_deref() == Some(content.as_bytes()) {
             return Some(ToolRun::Finished {
                 output: "The file already contains the requested content.".into(),
                 is_error: false,
@@ -111,13 +114,11 @@ impl Binding {
             path,
             conversation: &tools.conversation_id,
             task: &tools.task_id,
-            previous: &previous,
+            previous: previous.as_deref(),
             content: content.as_bytes(),
         };
-        if !live()
-            || !acknowledged(publish, FILE_WRITE_PREPARED, replacement.reference())
-            || !live()
-        {
+        let reference = replacement.reference();
+        if !live() || !acknowledged(publish, FILE_WRITE_PREPARED, reference.clone()) || !live() {
             return Some(refused(io::Error::other(
                 "The project write intent was not acknowledged",
             )));
@@ -133,22 +134,47 @@ impl Binding {
         }
         let stage_name = format!(".tofu_atomic_{operation_id}");
         let mut durably_prepared = false;
-        let result = fs.replace_journaled_file(
-            path,
-            &previous,
-            content.as_bytes(),
-            root_identity,
-            &stage_name,
-            &mut |staged_identity| {
-                journal.prepare(&stage_name, staged_identity)?;
-                durably_prepared = true;
-                if !live() {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                Ok(())
-            },
-        );
+        let mut prepare = |staged_identity| {
+            journal.prepare(&stage_name, staged_identity)?;
+            durably_prepared = true;
+            if !live() {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            Ok(())
+        };
+        let result = if let Some(previous) = previous.as_deref() {
+            fs.replace_journaled_file(
+                path,
+                previous,
+                content.as_bytes(),
+                root_identity,
+                &stage_name,
+                &mut prepare,
+            )
+        } else {
+            fs.create_journaled_file(
+                path,
+                content.as_bytes(),
+                root_identity,
+                &stage_name,
+                &mut prepare,
+            )
+        };
         if let Err(error) = result {
+            if durably_prepared
+                && error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<FileCreationConflict>())
+            {
+                return match journal.archive_unpublished_creation() {
+                    Ok(()) => Some(refused(error)),
+                    Err(archive_error) => Some(ToolRun::LostAfterEntry {
+                        detail: format!(
+                            "{error}. Could not archive the write intent: {archive_error}"
+                        ),
+                    }),
+                };
+            }
             if durably_prepared
                 || error.get_ref().is_some_and(|error| {
                     error.is::<tofu_resource_fabric::migration::FileDurabilityError>()
@@ -165,8 +191,14 @@ impl Binding {
                 detail: error.to_string(),
             });
         }
+        let mut output = format!("wrote {} bytes to {path}", content.len());
+        if previous.is_none() {
+            output =
+                tofu_project::modifications_cmd_core::created_file_receipt(&reference, &output)
+                    .to_string();
+        }
         Some(ToolRun::Finished {
-            output: format!("wrote {} bytes to {path}", content.len()),
+            output,
             is_error: false,
         })
     }

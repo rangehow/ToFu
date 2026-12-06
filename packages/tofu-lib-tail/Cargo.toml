@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust standalone domain engine for the final 35 lib/* subpackages (agent_loop, task_replay, pdf_relayout, image_gen, doc_parser, agent_verdict, transcription, openapi, pdf_translate, context_limits, rate_limit, conv_config, agent_inbox, log_clean, api_keys, turn_verdict, byo, chat, site_doctor, site_packs, file_reader, text_lang, app, presence, cross_dc, mt_provider, tts, model_profiles, server_boot, resource_control, acceptance, proof, desktop_wire, site_knowledge, response_surfaces) with CLI & persistent JSONL daemon for Tofu (Phase 5 Wave 13F)"
+description = "First-party mixed-domain modules: agent loop, task replay, PDF relayout/translate, image generation, document parsing, transcription, chat, site packs, model profiles, acceptance, proof and desktop wire."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

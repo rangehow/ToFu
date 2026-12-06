@@ -1100,7 +1100,16 @@ fn verify_guidance_http(late: bool, fixture: GuidanceFixture) {
         assert!(wrong_question_response.starts_with("HTTP/1.1 404 "), "{wrong_question_response}");
         assert!(stale_response.starts_with("HTTP/1.1 409 ") && stale_response.contains("turn_projection_stale"), "{stale_response}");
         assert_eq!(accepted["data"]["attempt"]["attemptId"], attempt_id);
-        assert_eq!(accepted["data"]["idempotentReplay"], false);
+        // The first response can recover the accepted command from storage if
+        // the resident's acknowledgement misses the control deadline.
+        assert!(accepted["data"]["idempotentReplay"].is_boolean(), "{accepted}");
+        let stored = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        let question = stored["projection"]["toolRounds"].as_array().unwrap().iter()
+            .find(|round| round["guidanceId"] == guidance_id)
+            .expect("the original question retains the accepted answer");
+        assert_eq!(question["guidanceAnswerCommandId"], command_id);
+        assert_eq!(question["guidanceAnswerAttemptId"], attempt_id);
+        assert_eq!(question["guidanceResponse"], " Keep my exact answer ");
         let replay = post(&server, &route, &request, 200);
         assert_eq!(replay["data"]["attempt"]["attemptId"], attempt_id);
         assert_eq!(replay["data"]["idempotentReplay"], true);

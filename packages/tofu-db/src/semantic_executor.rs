@@ -4221,6 +4221,11 @@ fn compile_record(
         return compile_device_policy_commit(admitted, &payload, now_unix_ms);
     }
     let namespace = required_text(&payload, "namespace", 128)?.to_owned();
+    if namespace == tofu_contracts::optimizer_run::NAMESPACE
+        && !tofu_contracts::optimizer_run::owns_record(admitted.request.owner_id, admitted.operation.name, &payload)
+    {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     let namespace_for_guard = namespace.clone();
     if namespace == facts::CONSUMERS
         && admitted.operation.name == "record.put"
@@ -5239,7 +5244,23 @@ fn compile_optimizer(
         Some(Value::Bool(value)) => Ok(*value),
         _ => Err(SemanticExecutionError::InvalidPayload),
     };
+    use tofu_contracts::optimizer_fetch_quality as quality;
+    let native_fetch_quality = payload.contains_key(quality::FLAG);
+    if native_fetch_quality && !quality::owns_operation(owner_user_id, admitted.operation.name, &payload) {
+        return Err(SemanticExecutionError::AuthorityScopeMismatch);
+    }
     let request = match admitted.operation.name {
+        quality::APPLY if native_fetch_quality => crate::optimizer::Request::ApplyFetchQuality {
+            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
+            now_unix_ms,
+        },
+        quality::REVERT if native_fetch_quality => crate::optimizer::Request::RevertFetchQuality {
+            proposal_id: required_text(&payload, "proposal_id", 128)?.to_owned(),
+            now_unix_ms,
+        },
+        quality::ACTIVE if native_fetch_quality => crate::optimizer::Request::ActiveFetchQuality {
+            now_unix_ms,
+        },
         "optimizer.proposal.create" => crate::optimizer::Request::ProposalCreate {
             proposal: crate::optimizer::Proposal {
                 user_id: owner_user_id,
@@ -5264,6 +5285,9 @@ fn compile_optimizer(
         "optimizer.proposal.update" => crate::optimizer::Request::ProposalUpdate {
             id: required_text(&payload, "proposal_id", 128)?.to_owned(),
             status: required_text(&payload, "status", 64)?.to_owned(),
+            expected_status: payload.get("expected_status")
+                .map(|_| required_text(&payload, "expected_status", 64).map(str::to_owned))
+                .transpose()?,
             reason: optional("reason", usize::MAX)?,
             updated_at_ms: now_unix_ms,
         },
@@ -7143,7 +7167,12 @@ fn compile_scheduler(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
+    use tofu_contracts::optimizer_run::{builtin_ensure, BUILTIN_FIELD};
     let payload = payload_object(&admitted.request.payload)?;
+    let optimizer_builtin = payload.contains_key(BUILTIN_FIELD);
+    if optimizer_builtin && payload[BUILTIN_FIELD].as_bool() != Some(true) {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
     let owner_user_id = if admitted.operation.name == "scheduler.task.list_all" {
         admitted.request.owner_id
     } else {
@@ -7167,6 +7196,9 @@ fn compile_scheduler(
             }
         }
         "scheduler.task.ensure" => {
+            if optimizer_builtin && !builtin_ensure(&payload) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
             let task_id = scheduler_task_id(&payload)?;
             let system_key = required_text(
                 &payload,
@@ -7229,6 +7261,7 @@ fn compile_scheduler(
             crate::scheduler::Request::Ensure {
                 task_id,
                 system_key,
+                optimizer_builtin,
                 create_document,
                 definition,
                 updated_at: scheduler_optional_text(&payload, "updated_at", 20_000)?,
@@ -7328,6 +7361,7 @@ fn compile_scheduler(
         },
         "scheduler.task.record_result" => crate::scheduler::Request::RecordResult {
             task_id: scheduler_task_id(&payload)?,
+            optimizer_builtin,
             now: required_text(&payload, "now", 64)?.to_owned(),
             result: scheduler_truncated_text(&payload, "result", 10_000)?,
             success: python_truthy(payload.get("success")),

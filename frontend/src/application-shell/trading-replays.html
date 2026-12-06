@@ -122,6 +122,7 @@
       </details>
       <form id="tradingManagedReplayForm" class="trading-replay-query">
         <label><span data-i18n="trading.scenarioFile">场景文件（JSON）</span><input type="file" accept=".json,application/json" aria-describedby="tradingReplayProviderHint" required></label>
+        <label><input type="checkbox" name="save_prices"><span data-i18n="trading.saveProviderPrices">保存行情快照供复用</span></label>
         <button type="submit" data-i18n="trading.startReplay">运行历史回放</button>
       </form>
       <p id="tradingReplayProviderHint" data-i18n="trading.replayProviderHint">按所选日期下载行情时，在场景的 provider_assets 中填写交易所和证券代码。决策中的标的使用 SH.600000 这样的代码。</p>

@@ -254,7 +254,9 @@ legacy engine breaker's queued-probe `recovery_cancelled` label or its
 background settlement of a dropped probe. The first search after a host start
 still waits for the full wave; later searches on the same long-lived host stop
 waiting for recently failed engines. The probe test is
-`failed_engine_becomes_a_probe_and_does_not_hold_the_wave`.
+`failed_engine_becomes_a_probe_and_does_not_hold_the_wave`. Wikipedia is now a
+default keyless engine; Hacker News and Stack Overflow remain explicit engine
+choices so they do not add latency to every general query.
 
 Race-to-N previously waited for twice the requested result count of any fetched
 page, adjusted by a pool-size heuristic. Fast off-topic pages could satisfy it
@@ -754,6 +756,24 @@ standard, deep and scan against a local fixture, plus the managed-host
 structured-result path. No live comparison is claimed by these tests. The
 existing paired holdout remains the discovery measure; an answer-level
 comparison must additionally grade the exact passages in the delivered dossier.
+
+## Section-map page reads (2026-12-06)
+
+**Problem:** a long page returned 18-20k characters even when only one section
+answered the question, and the model had to scan the whole dump or ask again.
+
+**Decision:** `web_fetch` accepts `outline: true` for a numbered section map
+(`index`, heading, character count, short preview) and `sections: [n, ...]` to
+return only those sections. Sections come from the extracted Markdown headings;
+the preamble is section 1 and a page with no headings is one `Document`
+section. Section text is returned verbatim from the extracted source, not
+regenerated, and shares the existing `max_chars` bound. The outline is a reading
+map, not a claim that the section contains the answer.
+
+**Alternatives rejected:** sending the full text and asking the model to find
+the section; splitting on fixed character counts, which cuts headings and
+tables; generating section summaries, which would invent a second evidence
+owner. The operation adds no network request, model call or persistent state.
 
 ## Compounding archive, archival fallback and official-source routing (2026-12-05)
 

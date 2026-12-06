@@ -10,6 +10,7 @@ import { ApiError, request as transportRequest, type RequestOptions } from '../.
 import type {
   DefaultKind, DefaultsView, DefaultsWriteResponse, DevicePermissions, FabricOwnerConfig, FabricSnapshot,
   HomeFacts, PermissionsView, ResourceChange, ResourceChangeDraftRequest, ResourceNetworkRouteAdvice, ResourceNetworkRouteScope, ResourceObservations, ResourceObservationScope, Source, Tiers, WireBrowserClient, WireNode, WireWait,
+  ResourceWorkspaceMoveAdvice, ResourceWorkspaceMoveScope,
 } from './model';
 
 import type { ColabInventory } from './colab';
@@ -34,6 +35,7 @@ export interface DevicesClient {
   home(signal: AbortSignal): Promise<Source<HomeFacts>>;
   fabric?(signal: AbortSignal): Promise<Source<FabricSnapshot>>;
   resourceNetworkRoute?(scope: ResourceNetworkRouteScope, signal: AbortSignal): Promise<ResourceNetworkRouteAdvice>;
+  resourceWorkspaceMove?(scope: ResourceWorkspaceMoveScope, signal: AbortSignal): Promise<ResourceWorkspaceMoveAdvice>;
   resourceObservations?(scope: ResourceObservationScope, signal: AbortSignal): Promise<ResourceObservations>;
   pairCode(base: string): Promise<PairCode>;
   confirm(nodeId: string, name: string): Promise<unknown>;
@@ -46,7 +48,7 @@ export interface DevicesClient {
   createResourceChange?(intent: ResourceChangeDraftRequest): Promise<ResourceChange>;
   resourceChange?(id: string, signal: AbortSignal): Promise<ResourceChange>;
   prepareResourceChange?(id: string): Promise<ResourceChange>;
-  confirmResourceChange?(id: string, followDelegatedProviders?: boolean): Promise<ResourceChange>;
+  confirmResourceChange?(id: string, approval?: boolean | { workspace_exec: true }): Promise<ResourceChange>;
   colabInventory?(signal: AbortSignal): Promise<ColabInventory>;
   authorizeColab?(): Promise<{ authorization_url: string }>;
   disconnectColab?(): Promise<{ connected: boolean }>;
@@ -121,15 +123,16 @@ export function createDevicesClient(request: Request = transportRequest): Device
     fabric: signal => read(async () => get<FabricSnapshot>('/api/v4/devices/fabric', signal)),
     resourceObservations: (scope, signal) => get('/api/v4/resources/observations', signal, scope),
     resourceNetworkRoute: (scope, signal) => get('/api/v4/resources/network-route', signal, { ...scope }),
+    resourceWorkspaceMove: (scope, signal) => get('/api/v4/resources/workspace-move', signal, { ...scope }),
     colabInventory: signal => get('/api/v4/resources/colab', signal),
     authorizeColab: () => send('/api/v4/resources/colab/oauth/authorize', 'POST'),
     disconnectColab: () => send('/api/v4/resources/colab', 'DELETE'),
     createResourceChange: intent => send('/api/v4/resources/changes', 'POST', intent),
     resourceChange: (id, signal) => get(`/api/v4/resources/changes/${path(id)}`, signal),
     prepareResourceChange: id => send(`/api/v4/resources/changes/${path(id)}/prepare`, 'POST'),
-    confirmResourceChange: (id, followDelegatedProviders) => send(
+    confirmResourceChange: (id, approval) => send(
       `/api/v4/resources/changes/${path(id)}/confirm`, 'POST',
-      followDelegatedProviders ? { follow_delegated_providers: true } : undefined,
+      approval === true ? { follow_delegated_providers: true } : approval || undefined,
     ),
     // The mint route ignores a body kind: the redeeming node declares its own kind.
     pairCode: base => request<PairCode>('/api/v4/desktop/pair-code', {

@@ -32,7 +32,9 @@ use serde_json::{json, Value};
 use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
 use tofu_resource_fabric::{network::public_page::PublicWebRead, workspace_execution::CommandServiceReview};
 pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
-use tofu_search_native::evidence::EvidencePage;
+use tofu_search_native::evidence::{
+    document_sections, select_document_sections, DocumentSection, EvidencePage,
+};
 use tofu_search_native::passages::select_relevant_passages;
 use tofu_search_native::readability::{
     decode_html_bytes, extract_readable_document, parse_charset_from_ct,
@@ -89,6 +91,8 @@ pub(crate) fn fetch_parameters() -> Value {
         "url":{"type":"string"},
         "urls":{"type":"array","minItems":1,"items":{"type":"string"}},
         "query":{"type":"string","description":"Focus the returned original passages on this question or fact."},
+        "outline":{"type":"boolean","description":"Return a numbered section outline instead of the full text. Read a section with sections:[n]."},
+        "sections":{"type":"array","items":{"type":"integer","minimum":1},"description":"Read only these 1-based section numbers from the outline."},
         "max_chars":{"type":"integer","description":"Character budget for returned excerpts."}
     },"anyOf":[{"required":["url"]},{"required":["urls"]}]})
 }
@@ -124,7 +128,7 @@ pub fn advertise_fetch(specs: &mut Vec<Value>) {
     }) {
         specs.push(json!({"type":"function","function":{
             "name":"web_fetch",
-            "description":"Read original public pages or an approved HTTP resource at its tofu://service/<id> address. Batch distinct URLs and focus query on missing evidence. Previously read pages are revalidated from the owner archive. Blocked pages may be read through the paired browser or a public Internet Archive snapshot; keep the returned Source/Archived labels. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
+            "description":"Read original public pages or an approved HTTP resource at its tofu://service/<id> address. Batch distinct URLs and focus query on missing evidence. For long pages use outline to map sections, then sections:[n] to read only the needed sections. Previously read pages are revalidated from the owner archive. Blocked pages may be read through the paired browser or a public Internet Archive snapshot; keep the returned Source/Archived labels. Once the requested facts have primary support and material conflicts are addressed, answer from the evidence already read. Re-read a source when a specific requested fact is still missing. Report access failures and label excerpts accurately.",
             "parameters":fetch_parameters()
         }}));
     }
@@ -196,6 +200,10 @@ pub struct WebToolConfig {
     pub max_body_bytes: usize,
     pub max_output_chars: usize,
     pub home_resources: Option<HomeResourceEndpoint>,
+    /// Owner Settings used for the public reader's fetch-quality policy.
+    pub fetch_quality_settings: Option<PathBuf>,
+    /// Selected storage authority for this owner's approved fetch-quality rules.
+    pub fetch_quality_storage: Option<Arc<tofu_storage_client::StorageV2Client>>,
     /// Keyless Internet Archive availability endpoint, overridable by the
     /// operator or a test fixture.
     pub wayback_endpoint: String,
@@ -229,6 +237,8 @@ impl Default for WebToolConfig {
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_output_chars: DEFAULT_MAX_OUTPUT_CHARS,
             home_resources: None,
+            fetch_quality_settings: None,
+            fetch_quality_storage: None,
             wayback_endpoint: "https://archive.org/wayback/available".into(),
             wayback_cdx_endpoint: "https://web.archive.org/cdx/search/cdx".into(),
             wayback_web_base: "https://web.archive.org/web".into(),
@@ -319,6 +329,7 @@ fn resolve_checked_addrs(
 pub enum HttpFetchError {
     /// Refused before entering network I/O (bad scheme, malformed URL, SSRF block).
     Refused(String),
+    FetchQuality { rule: String, redirected: bool },
     Cancelled,
     Network(String),
     SharedRouteApproval { direct_failure: String, review: CommandServiceReview },
@@ -328,6 +339,7 @@ impl fmt::Display for HttpFetchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Refused(msg) => write!(f, "refused: {msg}"),
+            Self::FetchQuality { rule, .. } => write!(f, "fetch_skip: the saved fetch-quality rule skips {rule}"),
             Self::Cancelled => write!(f, "cancelled"),
             Self::Network(msg) => write!(f, "network error: {msg}"),
             Self::SharedRouteApproval { direct_failure, .. } => write!(f, "network error: {direct_failure}"),
@@ -811,9 +823,24 @@ pub fn http_fetch(
     allow_private_override: bool,
     cancel: &CancelToken,
 ) -> Result<HttpResponse, HttpFetchError> {
+    read_http_response(
+        config,
+        FetchRequest {
+            method, url, extra_headers, body, allow_private_override, download: false,
+            fetch_quality_skip: &[],
+        },
+        cancel,
+    )
+}
+
+fn read_http_response(
+    config: &WebToolConfig,
+    request: FetchRequest<'_>,
+    cancel: &CancelToken,
+) -> Result<HttpResponse, HttpFetchError> {
     let (final_url, headers, (body, truncated)) = fetch_body(
         config,
-        FetchRequest { method, url, extra_headers, body, allow_private_override, download: false },
+        request,
         cancel,
         |headers, body, relay_truncated| {
             if relay_truncated || headers.content_encoding.is_empty() {
@@ -847,6 +874,7 @@ struct FetchRequest<'a> {
     body: Option<&'a [u8]>,
     allow_private_override: bool,
     download: bool,
+    fetch_quality_skip: &'a [String],
 }
 
 fn fetch_body<T>(
@@ -855,7 +883,7 @@ fn fetch_body<T>(
     cancel: &CancelToken,
     mut receive: impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
 ) -> Result<(String, ResponseHeaders, T), HttpFetchError> {
-    let FetchRequest { method, url, extra_headers, body, allow_private_override, download } = request;
+    let FetchRequest { method, url, extra_headers, body, allow_private_override, download, fetch_quality_skip } = request;
     if cancel.is_cancelled() {
         return Err(HttpFetchError::Cancelled);
     }
@@ -896,6 +924,9 @@ fn fetch_body<T>(
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|err| {
             HttpFetchError::Refused(format!("invalid URL {current_url:?}: {err:?}"))
         })?;
+        if let Some(rule) = tofu_search_native::safety::blocked_url(&current_url, fetch_quality_skip) {
+            return Err(HttpFetchError::FetchQuality { rule, redirected: hop > 0 });
+        }
         let connection = connect_http_hop(
             &parsed,
             proxy.as_ref().map(|proxy| &proxy.parsed),
@@ -927,9 +958,17 @@ fn fetch_body<T>(
                 let mut wire = Vec::with_capacity(256 + current_body.as_ref().map_or(0, Vec::len));
                 let _ = write!(
                     wire,
-                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nUser-Agent: TofuEngine/1.0\r\nAccept: text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n",
+                    "{current_method} {request_target} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: {encoding}\r\nConnection: close\r\n",
                     parsed.host_header()
                 );
+                for (name, default) in [
+                    ("User-Agent", "TofuEngine/1.0"),
+                    ("Accept", "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.5"),
+                ] {
+                    if !extra_headers.iter().any(|(key, _)| key.eq_ignore_ascii_case(name)) {
+                        let _ = write!(wire, "{name}: {default}\r\n");
+                    }
+                }
                 for (k, v) in extra_headers {
                     if k.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
                         || v.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
@@ -1048,7 +1087,10 @@ pub(super) fn download_to(
 ) -> Result<(String, u64), HttpFetchError> {
     let (url, _, count) = fetch_body(
         config,
-        FetchRequest { method: "GET", url, extra_headers: &[], body: None, allow_private_override: false, download: true },
+        FetchRequest {
+            method: "GET", url, extra_headers: &[], body: None,
+            allow_private_override: false, download: true, fetch_quality_skip: &[],
+        },
         cancel,
         |headers, body, truncated| {
             if !(200..300).contains(&headers.status) || headers.status == 206 {
@@ -1813,15 +1855,29 @@ fn project_published_posting(
     }
 }
 
+struct WebPageRead<'a> {
+    query: Option<&'a str>,
+    max_chars: usize,
+    fetch_quality_skip: &'a [String],
+    outline: bool,
+    sections: &'a [usize],
+}
+
 fn fetch_single_url(
     config: &WebToolConfig,
     url: &str,
-    query: Option<&str>,
-    max_chars: usize,
+    options: WebPageRead<'_>,
     cancel: &CancelToken,
     feeds: Option<&HashMap<String, PublicFeed>>,
     pending_review: &mut Option<CommandServiceReview>,
 ) -> ToolRun {
+    let WebPageRead {
+        query,
+        max_chars,
+        fetch_quality_skip,
+        outline,
+        sections,
+    } = options;
     if let Some(posting) = AshbyPosting::from_url(url) {
         let local = PublicFeed::new();
         let feed = feeds
@@ -1849,13 +1905,20 @@ fn fetch_single_url(
         if is_named_service { return None; }
         super::web_evidence::fallback_page(config, url, "", "", cancel)
     };
-    let resp = match http_fetch(config, "GET", url, &headers, None, false, cancel) {
+    let resp = match read_http_response(
+        config,
+        FetchRequest {
+            method: "GET", url, extra_headers: &headers, body: None,
+            allow_private_override: false, download: false, fetch_quality_skip,
+        },
+        cancel,
+    ) {
         Ok(r) if r.status == 304 => {
             if let Some(cached) = cached {
                 if let Some(archive) = archive.as_ref() {
                     archive.touch(url);
                 }
-                return project_cached_page(cached, query, max_chars, cancel);
+                return project_cached_page(cached, query, max_chars, cancel, outline, sections);
             }
             return ToolRun::Finished {
                 output: format!("Error fetching {url}: cached response had no body"),
@@ -1864,13 +1927,19 @@ fn fetch_single_url(
         }
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
+        Err(error @ HttpFetchError::FetchQuality { redirected: false, .. }) => {
+            return ToolRun::RefusedBeforeEntry { reason: error.to_string() };
+        }
+        Err(error @ HttpFetchError::FetchQuality { redirected: true, .. }) => {
+            return ToolRun::Finished { output: error.to_string(), is_error: true };
+        }
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(error) => {
             if let Some(cached) = cached {
                 if let Some(archive) = archive.as_ref() {
                     archive.touch(url);
                 }
-                return project_cached_page(cached, query, max_chars, cancel);
+                return project_cached_page(cached, query, max_chars, cancel, outline, sections);
             }
             if let Some(page) = recover_public_page() {
                 return project_evidence_page(&page, query, max_chars, cancel);
@@ -1892,7 +1961,7 @@ fn fetch_single_url(
             };
         }
     };
-    let run = project_web_response(resp, query, max_chars, cancel);
+    let run = project_web_response(resp, query, max_chars, cancel, outline, sections);
     if let ToolRun::Finished {
         output,
         is_error: true,
@@ -1970,9 +2039,32 @@ fn project_cached_page(
     query: Option<&str>,
     max_chars: usize,
     cancel: &CancelToken,
+    outline: bool,
+    sections: &[usize],
 ) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
+    }
+    if outline || !sections.is_empty() {
+        let mut header = format!(
+            "URL: {}\nStatus: cached\n",
+            if cached.meta.final_url.is_empty() {
+                cached.meta.url
+            } else {
+                cached.meta.final_url
+            }
+        );
+        if !cached.meta.title.is_empty() {
+            header.push_str(&format!("Title: {}\n", cached.meta.title));
+        }
+        if !cached.meta.published.is_empty() {
+            header.push_str(&format!("Published: {}\n", cached.meta.published));
+        }
+        if !cached.meta.archived.is_empty() {
+            header.push_str(&format!("Archived: {}\n", cached.meta.archived));
+        }
+        header.push_str(&format!("Source: cache ({})\n", cached.meta.source));
+        return project_section_read(header, &cached.text, max_chars, outline, sections);
     }
     let mut text = cached.text;
     let mut excerpted = false;
@@ -2112,11 +2204,95 @@ pub(super) fn readable_page(
     })
 }
 
+fn project_section_read(
+    mut header: String,
+    text: &str,
+    max_chars: usize,
+    outline: bool,
+    sections: &[usize],
+) -> ToolRun {
+    let map = document_sections(text);
+    if map.is_empty() {
+        header.push_str("No addressable sections were extracted.");
+        return ToolRun::Finished {
+            output: header,
+            is_error: true,
+        };
+    }
+    if !sections.is_empty() {
+        let Some(selected) = select_document_sections(text, sections) else {
+            header.push_str(&format!(
+                "Sections: {}\nError: no requested section exists. Available sections: 1..{}.",
+                map.len(),
+                map.len()
+            ));
+            return ToolRun::Finished {
+                output: header,
+                is_error: true,
+            };
+        };
+        let (bounded, clipped) = truncate_chars(&selected, max_chars);
+        header.push_str(&format!(
+            "Sections: {} selected of {}.\n\n",
+            sections.len(),
+            map.len()
+        ));
+        header.push_str(&bounded);
+        if clipped {
+            header.push_str("\n\n[Content truncated]");
+        }
+        return ToolRun::Finished {
+            output: header,
+            is_error: false,
+        };
+    }
+    if outline || sections.is_empty() {
+        let outline_text = format_section_outline(&map);
+        let (bounded, clipped) = truncate_chars(&outline_text, max_chars);
+        header.push('\n');
+        header.push_str(&bounded);
+        if clipped {
+            header.push_str("\n\n[Content truncated]");
+        }
+        return ToolRun::Finished {
+            output: header,
+            is_error: false,
+        };
+    }
+    ToolRun::Finished {
+        output: header,
+        is_error: false,
+    }
+}
+
+fn format_section_outline(sections: &[DocumentSection]) -> String {
+    let mut out = format!("Sections: {}\n", sections.len());
+    for section in sections {
+        let heading = if section.heading.is_empty() {
+            "(untitled)"
+        } else {
+            section.heading.as_str()
+        };
+        out.push_str(&format!(
+            "[{}] {} — {} chars",
+            section.index, heading, section.chars
+        ));
+        if !section.preview.is_empty() {
+            out.push_str(&format!(" — {}", section.preview));
+        }
+        out.push('\n');
+    }
+    out.push_str("\nUse web_fetch with sections:[1,3] to read selected sections.");
+    out
+}
+
 fn project_web_response(
     resp: HttpResponse,
     query: Option<&str>,
     max_chars: usize,
     cancel: &CancelToken,
+    outline: bool,
+    sections: &[usize],
 ) -> ToolRun {
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
@@ -2158,6 +2334,17 @@ fn project_web_response(
         is_html,
         ..
     } = page;
+
+    if outline || !sections.is_empty() {
+        let mut header = format!("URL: {}\nStatus: {}\n", resp.final_url, resp.status);
+        if let Some(title) = title.as_deref().filter(|title| !title.is_empty()) {
+            header.push_str(&format!("Title: {title}\n"));
+        }
+        if !resp.content_type.is_empty() {
+            header.push_str(&format!("Content-Type: {}\n", resp.content_type));
+        }
+        return project_section_read(header, &extracted, max_chars, outline, sections);
+    }
 
     let mut excerpted = false;
     if let Some(q) = query.filter(|q| !q.trim().is_empty()) {
@@ -2222,12 +2409,84 @@ mod evidence_tests {
     }
 
     #[test]
+    fn public_reader_reloads_fetch_quality_without_changing_other_http_clients() {
+        let directory = archive_root("quality-reload");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("server_config.json");
+        std::fs::write(&path, r#"{"search":{"fetch_skip_domains":["127.0.0.1"]}}"#).unwrap();
+        let config = WebToolConfig {
+            fetch_quality_settings: Some(path.clone()),
+            allow_private_ips: true,
+            ..WebToolConfig::default()
+        };
+        let (address, server) = spawn_search_fixture(
+            |_, _| ("text/plain".into(), "Verified local page".into()),
+            2,
+        );
+        let cancel = CancelToken::new();
+        let arguments = json!({"url":address});
+        assert!(matches!(
+            tool_web_fetch(&config, &arguments, &cancel, false),
+            ToolRun::RefusedBeforeEntry { reason } if reason.contains("fetch_skip")
+        ));
+        let api = http_fetch(&config, "GET", &address, &[], None, false, &cancel).unwrap();
+        assert_eq!(api.body, b"Verified local page");
+        std::fs::write(path, "{}").unwrap();
+        assert!(matches!(
+            tool_web_fetch(&config, &arguments, &cancel, false),
+            ToolRun::Finished { output, is_error: false } if output.contains("Verified local page")
+        ));
+        server.join().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn public_reader_checks_fetch_quality_before_following_a_redirect() {
+        let directory = archive_root("quality-redirect");
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("server_config.json");
+        std::fs::write(&path, r#"{"search":{"fetch_skip_domains":["localhost"]}}"#).unwrap();
+        let config = WebToolConfig {
+            fetch_quality_settings: Some(path),
+            allow_private_ips: true,
+            ..WebToolConfig::default()
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (target, thread) = spawn_search_fixture(
+            |_, _| ("text/plain".into(), "Redirect landed unexpectedly".into()),
+            1,
+        );
+        // Keep the unused redirected server entirely local. Its test-only
+        // shutdown request below also makes an unexpected fetch observable.
+        let redirected = target.replace("127.0.0.1", "localhost");
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = socket.read(&mut request).unwrap();
+            write!(socket, "HTTP/1.1 302 Found\r\nLocation: {redirected}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let cancel = CancelToken::new();
+        let run = tool_web_fetch(&config, &json!({"url":format!("http://{address}")}), &cancel, false);
+        server.join().unwrap();
+        assert!(matches!(
+            run, ToolRun::Finished { output, is_error: true }
+                if output.contains("fetch_skip") && !output.contains("Redirect landed unexpectedly")
+        ));
+        http_fetch(&config, "GET", &target, &[], None, false, &cancel).unwrap();
+        thread.join().unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
     fn binary_pdf_bytes_are_not_presented_as_original_text() {
         let result = project_web_response(
             response("application/pdf", b"%PDF-1.7\nunreadable-stream"),
             Some("translation results"),
             20_000,
             &CancelToken::new(),
+            false,
+            &[],
         );
         assert!(
             matches!(result, ToolRun::Finished { is_error: true, output }
@@ -3119,6 +3378,49 @@ mod evidence_tests {
     }
 
     #[test]
+    fn fetch_outline_and_section_reads_are_addressable() {
+        let body = b"Lead paragraph.\n\n# Alpha\n\nAlpha body.\n\n## Beta\n\nBeta body.\n\n# Gamma\n\nGamma body.";
+        let outline = project_web_response(
+            response("text/plain", body),
+            None,
+            4_000,
+            &CancelToken::new(),
+            true,
+            &[],
+        );
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = outline
+        else {
+            panic!("{outline:?}");
+        };
+        assert!(output.contains("Sections: 4"), "{output}");
+        assert!(output.contains("[2] Alpha"), "{output}");
+        assert!(output.contains("[3] Beta"), "{output}");
+        assert!(output.contains("Use web_fetch with sections"), "{output}");
+
+        let selected = project_web_response(
+            response("text/plain", body),
+            None,
+            4_000,
+            &CancelToken::new(),
+            false,
+            &[3],
+        );
+        let ToolRun::Finished {
+            output,
+            is_error: false,
+        } = selected
+        else {
+            panic!("{selected:?}");
+        };
+        assert!(output.contains("Beta body."), "{output}");
+        assert!(!output.contains("Alpha body."), "{output}");
+        assert!(!output.contains("Gamma body."), "{output}");
+    }
+
+    #[test]
     fn focused_excerpts_disclose_that_original_passages_were_omitted() {
         let body = format!(
             "{}\n\nThe controlling evidence is Article 113 in the original journal.\n\n{}",
@@ -3130,12 +3432,34 @@ mod evidence_tests {
             Some("Article 113 original journal"),
             350,
             &CancelToken::new(),
+            false,
+            &[],
         );
         assert!(
             matches!(result, ToolRun::Finished { is_error: false, output }
             if output.contains("query-focused excerpts") && output.contains("Article 113"))
         );
     }
+}
+
+fn fetch_quality_rules(config: &WebToolConfig) -> Option<Vec<String>> {
+    use tofu_contracts::optimizer_fetch_quality as quality;
+
+    let mut rules = config.fetch_quality_settings.as_ref()
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|source| tofu_search_native::json_lite::parse(&source).ok())
+        .map(|settings| tofu_search_native::host_search::saved_fetch_skip_domains(settings.get("search")))
+        .unwrap_or_default();
+    if let Some(storage) = &config.fetch_quality_storage {
+        let payload = json!({"user_id":storage.owner_id(),(quality::FLAG):true});
+        let stored = storage.query(quality::ACTIVE, payload.as_object(), None, None).ok()?;
+        for domain in stored.as_array()? {
+            rules.push(domain.as_str()?.to_owned());
+        }
+        rules.sort_unstable();
+        rules.dedup();
+    }
+    Some(rules)
 }
 
 /// Built-in `web_fetch` / `fetch_url` handler. Supports single `url` or
@@ -3156,6 +3480,27 @@ pub fn tool_web_fetch(
         .get("query")
         .or_else(|| args.get("prompt"))
         .and_then(Value::as_str);
+    let outline = args
+        .get("outline")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sections: Vec<usize> = args
+        .get("sections")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_u64)
+                .filter(|value| *value >= 1)
+                .map(|value| value as usize)
+                .collect()
+        })
+        .unwrap_or_default();
+    let Some(fetch_quality_skip) = fetch_quality_rules(config) else {
+        return ToolRun::RefusedBeforeEntry {
+            reason: "The owner's approved fetch-quality rules could not be verified.".into(),
+        };
+    };
 
     if let Some(urls) = args.get("urls").and_then(Value::as_array) {
         if urls.is_empty() {
@@ -3185,18 +3530,25 @@ pub fn tool_web_fetch(
             .filter_map(|target| AshbyPosting::from_url(target))
             .map(|posting| (posting.feed, PublicFeed::new()))
             .collect();
+        let sections_ref = &sections;
         let results = thread::scope(|scope| {
             let handles: Vec<_> = targets
                 .iter()
                 .map(|target| {
                     let feeds = &feeds;
+                    let fetch_quality_skip = &fetch_quality_skip;
                     scope.spawn(move || {
                         let mut review = None;
                         let run = fetch_single_url(
                             config,
                             target,
-                            query,
-                            per_budget,
+                            WebPageRead {
+                                query,
+                                max_chars: per_budget,
+                                fetch_quality_skip,
+                                outline,
+                                sections: sections_ref,
+                            },
                             cancel,
                             Some(feeds),
                             &mut review,
@@ -3262,7 +3614,20 @@ pub fn tool_web_fetch(
         };
     };
     let mut review = None;
-    let run = fetch_single_url(config, url, query, max_chars, cancel, None, &mut review);
+    let run = fetch_single_url(
+        config,
+        url,
+        WebPageRead {
+            query,
+            max_chars,
+            fetch_quality_skip: &fetch_quality_skip,
+            outline,
+            sections: &sections,
+        },
+        cancel,
+        None,
+        &mut review,
+    );
     match run {
         ToolRun::Finished { output, is_error } if exposes_reviews => web_read_result(output, is_error, review),
         other => other,
@@ -3494,6 +3859,9 @@ fn execute_single_search(
     ) {
         Ok(r) => r,
         Err(HttpFetchError::Refused(reason)) => return ToolRun::RefusedBeforeEntry { reason },
+        Err(error @ HttpFetchError::FetchQuality { .. }) => {
+            return ToolRun::Finished { output: error.to_string(), is_error: true };
+        }
         Err(HttpFetchError::Cancelled) => return ToolRun::Cancelled { entered: true },
         Err(HttpFetchError::Network(msg) | HttpFetchError::SharedRouteApproval { direct_failure: msg, .. }) => {
             return ToolRun::Finished {

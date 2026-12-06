@@ -1,5 +1,10 @@
 # Module map — proof
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 ## Responsibility and entry points
 
 `lib/proof/` owns proof-carrying deliverables: read-only assembly of a

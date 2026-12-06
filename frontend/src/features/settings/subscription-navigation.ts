@@ -272,16 +272,22 @@ function mount(surface: Surface, signal: AbortSignal): void {
     const icon = card.querySelector<HTMLElement>('[data-subscription-detail-icon]');
     if (icon) icon.innerHTML = brandIconHtml(card.dataset.subscriptionBrand, 20);
   }
-  signInTiles.replaceChildren(...staticCards.map(card => tile(card, open, staticBadges)));
+  const staticPlanCards = staticCards.filter(card => card.dataset.subscriptionMethod === 'plan_key');
+  const signInCards = staticCards.filter(card => card.dataset.subscriptionMethod !== 'plan_key');
+  signInTiles.replaceChildren(...signInCards.map(card => tile(card, open, staticBadges)));
 
   function syncPlans() {
-    const cards = [...planCards.querySelectorAll<HTMLElement>(':scope > [data-subscription-brand]')];
+    const cards = [
+      ...staticPlanCards,
+      ...planCards.querySelectorAll<HTMLElement>(':scope > [data-subscription-brand]'),
+    ];
     const oldTile = document.activeElement;
     const focusedPlan = oldTile && planTiles.contains(oldTile) ? oldTile.getAttribute('aria-controls') : null;
     planBadges.disconnect();
     const buttons = cards.map(card => tile(card, open, planBadges));
     planTiles.replaceChildren(...buttons);
     const replacement = buttons.find(button => button.getAttribute('aria-controls') === (selected?.id ?? focusedPlan));
+    if (selected && replacement) returnTo = replacement;
     if (selected && !selected.isConnected) {
       selected = cards.find(card => card.id === selected?.id) ?? null;
       returnTo = replacement ?? null;

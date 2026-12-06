@@ -27,15 +27,16 @@ const settlementLabel = {
   colab_failed: 'devicesPage.colab.failed',
 } as const;
 
-interface ConversationReviewActions {
-  replaceReview: (id: string) => Promise<ResourceChange>;
+interface ResourceReviewActions {
+  replaceReview?: (id: string) => Promise<ResourceChange>;
   draftFollowup?: (review: ResourceChange) => () => void;
+  returnToPreflight?: true;
 }
 
 export function openResourceChange(
-  store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
+  store: DevicesStore, id: string, closed: (applied?: true) => void, openColabInChat?: (allocationId: string) => void,
   initial?: ResourceChange,
-  actions?: ConversationReviewActions,
+  actions?: ResourceReviewActions,
 ): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
@@ -65,9 +66,26 @@ export function openResourceChange(
       renderApproval(current);
       return;
     }
+    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
+      renderWorkspaceMigration(current);
+      return;
+    }
     const access = renderAccessDetails(current);
     if (access !== undefined) {
       if (access !== null) renderApproval(current, access);
+      return;
+    }
+    if (intent.operation === 'set_workspace_requirements') {
+      const { runtimes = [], services = {} } = intent.workspace_requirements;
+      const serviceRows = Object.entries(services);
+      body.append(el('h3', '', t('devicesPage.change.workspaceRequirements')));
+      renderFacts([
+        [t('devicesPage.resources.workspace'), intent.workspace],
+        ...(runtimes.length ? [[t('devicesPage.fabric.runtimes'), runtimes.join(', ')] as [string, string]] : []),
+        ...serviceRows.map(([name, address]): [string, string] => [name, address]),
+      ]);
+      renderApproval(current, t(runtimes.length || serviceRows.length
+        ? 'devicesPage.change.workspaceRequirementsReview' : 'devicesPage.change.workspaceRequirementsClear'));
       return;
     }
     if (intent.operation === 'register_workspace') {
@@ -96,10 +114,6 @@ export function openResourceChange(
     }
     if (intent.operation === 'prepare_colab') {
       renderColab(current);
-      return;
-    }
-    if (intent.operation === 'move_workspace' || intent.operation === 'rollback_workspace') {
-      renderWorkspaceMigration(current);
       return;
     }
     if (intent.operation === 'move_model_endpoint' || intent.operation === 'rollback_model_endpoint') {
@@ -179,9 +193,12 @@ export function openResourceChange(
     renderFacts(rows);
     if (migration?.reason) body.append(createAlert({ variant: 'warning', title: migration.reason }).el);
     const description = t(moving ? 'devicesPage.change.workspaceMoveReview' : 'devicesPage.change.workspaceRollbackReview');
-    renderApproval(change, review?.register_destination
-      ? `${description} ${t('devicesPage.change.workspaceMoveRegisterDestination')}`
-      : description);
+    const execution = change.workspace_execution_review ? renderAccessDetails(change) : undefined;
+    renderApproval(change, [
+      description,
+      review?.register_destination ? t('devicesPage.change.workspaceMoveRegisterDestination') : undefined,
+      execution,
+    ].filter(Boolean).join(' '));
   }
 
   function renderServiceEndpoint(change: ResourceChange): void {
@@ -390,7 +407,7 @@ export function openResourceChange(
       }));
       return;
     }
-    if (change.state === 'revision_changed' && actions) {
+    if (change.state === 'revision_changed' && actions?.replaceReview) {
       body.append(createButton({
         label: t('devicesPage.retry'), variant: 'primary', disabled: busy,
         onClick: () => void refreshReview(change.id),
@@ -467,12 +484,13 @@ export function openResourceChange(
   }
 
   async function refreshReview(previousId: string): Promise<void> {
-    if (busy || !actions || current?.id !== previousId) return;
+    const replaceReview = actions?.replaceReview;
+    if (busy || !replaceReview || current?.id !== previousId) return;
     busy = true;
     error = '';
     render();
     try {
-      const replacement = await actions.replaceReview(previousId);
+      const replacement = await replaceReview(previousId);
       if (!disposed) current = replacement;
     } catch (failure) {
       if (!disposed) error = failure instanceof Error ? failure.message : String(failure);
@@ -493,10 +511,17 @@ export function openResourceChange(
       const followsDelegation = (intent?.operation === 'share_public_page' || intent?.operation === 'share_public_site'
         || intent?.operation === 'share_public_page_from_site'
         || intent?.operation === 'approve_command_access') && intent.follow_delegated_providers;
-      current = await (followsDelegation
-        ? store.client.confirmResourceChange(reviewedId, true)
-        : store.client.confirmResourceChange(reviewedId));
-      if (current.state === 'applied') void store.refresh();
+      if (intent.operation === 'move_workspace' && current.workspace_execution_review) {
+        current = await store.client.confirmResourceChange(reviewedId, { workspace_exec: true });
+      } else if (followsDelegation) {
+        current = await store.client.confirmResourceChange(reviewedId, true);
+      } else {
+        current = await store.client.confirmResourceChange(reviewedId);
+      }
+      if (current.state === 'applied') {
+        void store.refresh();
+        if (!disposed && current.id === reviewedId && actions?.returnToPreflight) dialog.close('applied');
+      }
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
@@ -509,7 +534,11 @@ export function openResourceChange(
     }
   }
 
-  void dialog.open().then(() => { if (!disposed) closed(); });
+  void dialog.open().then(result => {
+    if (disposed) return;
+    if (result === 'applied') closed(true);
+    else closed();
+  });
   if (initial) render();
   else void load();
   return () => {

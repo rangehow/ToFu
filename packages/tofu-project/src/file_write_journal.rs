@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustix::fs::{
-    flock, linkat, mkdirat, open, openat, statat, unlinkat, AtFlags, Dir, FlockOperation, Mode,
-    OFlags,
+    flock, linkat, mkdirat, open, openat, renameat_with, statat, unlinkat, AtFlags, Dir,
+    FlockOperation, Mode, OFlags, RenameFlags,
 };
 use rustix::io::Errno;
 use serde_json::{json, Value};
@@ -36,7 +36,7 @@ pub struct Replacement<'a> {
     pub path: &'a str,
     pub conversation: &'a str,
     pub task: &'a str,
-    pub previous: &'a [u8],
+    pub previous: Option<&'a [u8]>,
     pub content: &'a [u8],
 }
 
@@ -52,7 +52,11 @@ impl<'a> Replacement<'a> {
 
     pub fn lock(self, data_root: &Path) -> io::Result<LockedReplacement<'a>> {
         wi_validate_relative_path(&json!(self.path)).map_err(io::Error::other)?;
-        if self.previous.len() > MAX_IMAGE_BYTES || self.content.len() > MAX_IMAGE_BYTES {
+        if self
+            .previous
+            .is_some_and(|bytes| bytes.len() > MAX_IMAGE_BYTES)
+            || self.content.len() > MAX_IMAGE_BYTES
+        {
             return Err(invalid("File exceeds the project history byte limit"));
         }
         if self.change_id.len() != 32
@@ -67,6 +71,12 @@ impl<'a> Replacement<'a> {
         let intents = child_directory(&session, "write-intents-v1")?;
         let records = child_directory(&session, "records")?;
         let intent_name = format!("{}.json", self.change_id);
+        let unpublished = format!("{}.unpublished", self.change_id);
+        match statat(&intents, unpublished.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(invalid("The creation operation was already refused")),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
         let suffix = format!("-{}", intent_name);
         let mut rows = Dir::read_from(&records)?;
         while let Some(row) = rows.read() {
@@ -125,11 +135,27 @@ impl LockedReplacement<'_> {
             "version":1,"state":"prepared","changeId":write.change_id,
             "basePath":write.root,"rootPath":write.root,"path":write.path,
             "stageName":stage_name,"rootIdentity":write.root_identity,"stagedIdentity":staged_identity,
-            "original":STANDARD.encode(write.previous),"postBytes":write.content.len(),
+            "original":write.previous.map(|bytes| STANDARD.encode(bytes)),"postBytes":write.content.len(),
             "postDigest":blake2b_256_hex(write.content),"convId":write.conversation,"taskId":write.task,
         });
         wi_validate_record(&intent).map_err(io::Error::other)?;
         publish_json(&self.intents, &self.intent_name, write.change_id, &intent)
+    }
+
+    /// Preserve the prepared record of a creation the kernel refused to link.
+    pub fn archive_unpublished_creation(&self) -> io::Result<()> {
+        if self.replacement.previous.is_some() {
+            return Err(invalid("Only an unpublished creation can be archived here"));
+        }
+        let unpublished = format!("{}.unpublished", self.replacement.change_id);
+        renameat_with(
+            &self.intents,
+            self.intent_name.as_str(),
+            &self.intents,
+            unpublished.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        self.intents.sync_all()
     }
 
     pub fn commit(mut self) -> io::Result<()> {
@@ -152,11 +178,12 @@ impl LockedReplacement<'_> {
         let key = next["key"]
             .as_str()
             .ok_or_else(|| invalid("Invalid project journal key"))?;
+        let existed = write.previous.is_some();
         let record = json!({
             "type":"write_file","path":write.path,"basePath":write.root,"changeId":write.change_id,
             "journalKey":key,"timestamp":now.as_secs_f64(),"convId":write.conversation,
-            "taskId":write.task,"existed":true,"action":"written",
-            "originalContent":STANDARD.encode(write.previous),"originalContentB64":true,
+            "taskId":write.task,"existed":existed,"action":if existed {"written"} else {"created"},
+            "originalContent":write.previous.map(|bytes| STANDARD.encode(bytes)),"originalContentB64":existed,
             "postImage":{"kind":"content","bytes":write.content.len(),"digest":blake2b_256_hex(write.content),"root":write.root_identity},
         });
         mc_validate_records(std::slice::from_ref(&record)).map_err(io::Error::other)?;
@@ -167,16 +194,151 @@ impl LockedReplacement<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationEvidence {
+    Committed,
+    UnpublishedCreation,
+}
+
+/// Inspect the journal for an exact, already authorized writer reference.
+fn retained_publication(
+    data_root: &Path,
+    conversation: &str,
+    reference: &Value,
+) -> io::Result<Option<PublicationEvidence>> {
+    let (Some(change), Some(workspace), Some(relative), Some(task), Some(digest), Some(bytes)) = (
+        reference["changeId"].as_str(),
+        reference["basePath"].as_str(),
+        reference["path"].as_str(),
+        reference["taskId"].as_str(),
+        reference["postDigest"].as_str(),
+        reference["postBytes"].as_u64(),
+    ) else {
+        return Err(invalid("Invalid project write reference"));
+    };
+    let root = &reference["rootIdentity"];
+    let hex = |value: &str, length| {
+        value.len() == length
+            && value
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    };
+    if reference["kind"] != "project_file_write"
+        || !hex(change, 32)
+        || !hex(digest, 64)
+        || bytes > MAX_IMAGE_BYTES as u64
+        || !root
+            .as_array()
+            .is_some_and(|pair| pair.len() == 2 && pair.iter().all(Value::is_u64))
+    {
+        return Err(invalid("Invalid project write reference"));
+    }
+    wi_validate_relative_path(&json!(relative)).map_err(|error| invalid(&error.to_string()))?;
+
+    let (session, _lock) = lock_history_path(data_root, workspace, relative, false)?;
+    let records = history_directory(&session, "records", false)?;
+    let intents = history_directory(&session, "write-intents-v1", false)?;
+    let matches = |record: &Value| {
+        record["changeId"] == change
+            && record["convId"] == conversation
+            && record["taskId"] == task
+            && record["basePath"] == workspace
+            && record["path"] == relative
+    };
+    let suffix = format!("-{change}.json");
+    let mut committed = false;
+    let mut entries = Dir::read_from(&records)?;
+    while let Some(entry) = entries.read() {
+        let entry = entry?;
+        if !entry.file_name().to_bytes().ends_with(suffix.as_bytes()) {
+            continue;
+        }
+        let name = entry.file_name().to_str().map_err(io::Error::other)?;
+        let Some(record) = read_json(&records, name)? else {
+            continue;
+        };
+        if committed
+            || !matches(&record)
+            || record["type"] != "write_file"
+            || !name
+                .strip_suffix(suffix.as_str())
+                .is_some_and(|key| !key.is_empty() && record["journalKey"] == key)
+            || record["postImage"]["kind"] != "content"
+            || record["postImage"]["bytes"] != bytes
+            || record["postImage"]["digest"] != digest
+            || record["postImage"]["root"] != *root
+        {
+            return Err(invalid("Conflicting project write journal record"));
+        }
+        committed = true;
+    }
+    if let Some(intent) = read_json(&intents, &format!("{change}.unpublished"))? {
+        wi_validate_record(&intent).map_err(|error| invalid(&error.to_string()))?;
+        if committed
+            || read_json(&intents, &format!("{change}.json"))?.is_some()
+            || !matches(&intent)
+            || intent["state"] != "prepared"
+            || intent.get("original") != Some(&Value::Null)
+            || intent["stageName"] != format!(".tofu_atomic_{change}")
+            || intent["rootPath"] != workspace
+            || intent["rootIdentity"] != *root
+            || intent["postBytes"] != bytes
+            || intent["postDigest"] != digest
+        {
+            return Err(invalid("Conflicting unpublished creation evidence"));
+        }
+        return Ok(Some(PublicationEvidence::UnpublishedCreation));
+    }
+    Ok(committed.then_some(PublicationEvidence::Committed))
+}
+
+/// Canonical inspection outcome for the exact writer reference authenticated by the caller.
+pub fn observe_retained_publication(
+    data_root: &Path,
+    conversation: &str,
+    reference: &Value,
+) -> (&'static str, &'static str) {
+    match retained_publication(data_root, conversation, reference) {
+        Ok(Some(PublicationEvidence::Committed)) => ("file_published", "undo_committed"),
+        Ok(Some(PublicationEvidence::UnpublishedCreation)) => {
+            ("file_not_published", "prepared_file_unpublished")
+        }
+        Ok(None) => ("unknown", "missing_evidence"),
+        Err(error) => match error.kind() {
+            io::ErrorKind::WouldBlock => ("unknown", "writer_active"),
+            io::ErrorKind::NotFound => ("unknown", "missing_evidence"),
+            io::ErrorKind::InvalidData => ("unknown", "evidence_conflict"),
+            _ => ("unknown", "evidence_unavailable"),
+        },
+    }
+}
+
+pub(super) fn read_json(directory: &File, name: &str) -> io::Result<Option<Value>> {
+    let file = match openat(
+        directory,
+        name,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => File::from(file),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(invalid("Project history entry is not a regular file"));
+    }
+    serde_json::from_reader(file.take((MAX_IMAGE_BYTES * 2) as u64))
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
 pub(super) fn lock_history_path(
     data_root: &Path,
     workspace: &str,
     path: &str,
     create: bool,
 ) -> io::Result<(File, File)> {
-    let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
-    let sessions = history_directory(&root, "project_sessions", create)?;
-    let id = md5_hex(workspace.as_bytes());
-    let session = history_directory(&sessions, &id[..12], create)?;
+    let session = history_session(data_root, workspace, create)?;
     let locks = history_directory(&session, "file-locks", create)?;
     let name = format!("{:x}.lock", Sha256::digest(path.as_bytes()));
     let lock = File::from(openat(
@@ -205,6 +367,13 @@ pub(super) fn lock_history_path(
         },
     )?;
     Ok((session, lock))
+}
+
+pub(super) fn history_session(data_root: &Path, workspace: &str, create: bool) -> io::Result<File> {
+    let root = File::from(open(data_root, DIRECTORY, Mode::empty())?);
+    let sessions = history_directory(&root, "project_sessions", create)?;
+    let id = md5_hex(workspace.as_bytes());
+    history_directory(&sessions, &id[..12], create)
 }
 
 pub(super) fn history_directory(parent: &File, name: &str, create: bool) -> io::Result<File> {

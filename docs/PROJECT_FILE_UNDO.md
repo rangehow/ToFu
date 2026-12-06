@@ -27,14 +27,42 @@ the file's lock. The journal commits the modification receipt after the
 filesystem rename and directory sync. The Turn file change uses the same
 change ID and root.
 
+Within an existing managed directory, the native writer can also record a
+new file. It confirms the target has no directory entry, obtains the normal
+journal acknowledgment and records verified absence in the prepared
+intent. The existing descriptor boundary publishes the staged inode with
+an exclusive link. An intervening entry causes a conflict. If the atomic link reports a name
+collision after preparation, the writer archives the original intent bytes
+under the same path lock and syncs the journal directory. The refusal then
+leaves later writes eligible, while the original command identity stays
+reserved. The completed
+journal records explicit creation and the Turn displays the existing
+structured file receipt. The live fixture records 795 bytes for one created
+file with no previous image. Creation receipts keep file removal unavailable
+until the specific inverse has an anchored authority.
+
 An undo command first records its owner, tenant, Turn, Attempt, workspace,
 change ID and requested projection revision in the same per-path journal.
 The Turn revision CAS then admits the exact pending command. The file's
 replacement uses the existing no-follow descriptor and staged-inode intent.
 A retry can resume the verified stage or recognize its completed rename.
+A newly admitted pending Turn exposes the original command ID and source
+projection revision in `fileChanges.effect.resumeRequest`. Refreshing the
+conversation makes that exact request available for an explicit Resume click.
+For older pending commands, the owned snapshot, Turn and history reads can recover this
+request when the complete persisted pending block matches the exact private
+reservation and original write proof. This recovery only affects the returned
+projection. A changed request or projection needs another refresh. The server still
+validates the original private reservation and current workspace before
+performing any reconciliation. The public pending request disappears when the
+Turn settles. The journal keeps the original quote with its existing reservation.
+For the live fixture, projecting the request adds 101 bytes to the Undo
+reservation and 90 bytes to the Redo reservation.
 The journal records a successful inverse before settling the Turn. Once
-recorded, retrying the same command returns its outcome without touching a
-later user edit. The original replacement record remains available to verify
+settled, retrying the same command reads the immutable receipt against the
+authorized Turn projection. The receipt remains available while a later
+operation holds the path lock. A pending or new command still needs that lock
+to reconcile or touch the file. The original replacement record remains available to verify
 the source change. The temporary inverse write intent is removed after its
 committed outcome is durable. The original file bytes stay in the retained
 write journal. An undo also retains the exact post-write bytes observed
@@ -59,9 +87,15 @@ before proceeding. File publication still requires a live worker claim.
 A prepared but unsettled file intent preserves its original evidence for
 reconciliation.
 
-The retained Turn receipt can also be replayed. Wider Turn mutations and the
-Project undo and redo routes return `file_history_mutation_unsupported` when
-a valid request needs a mutation outside the native path. Wider redo needs a
+The retained Turn receipt can also be replayed. Given an exact native `taskId`,
+the Project undo and redo routes resolve the owner's completed Attempt and
+use the same managed file operation as the Turn route. A supplied `projectPath`
+must equal the recorded managed root. A supplied `convId` must identify the
+same conversation. Project requests replay a settled command while its effect
+remains current and can resume its pending reservation. Conversation-wide and
+project-wide requests still require a journal that can settle all selected
+changes. Wider Turn mutations return `file_history_mutation_unsupported`.
+Wider redo needs a
 verified task snapshot and durable recovery for its anchored filesystem
 changes. The historical modules below document these disk formats.
 

@@ -99,6 +99,8 @@ pub struct WorkspaceSummary {
     pub id: crate::ids::WorkspaceId,
     pub name: String,
     pub bindings: Vec<WorkspaceBindingSummary>,
+    #[serde(default, skip_serializing_if = "crate::workspace::WorkspaceRequirements::is_empty")]
+    pub requirements: crate::workspace::WorkspaceRequirements,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,6 +284,7 @@ pub fn resource_center_with_graph(
         .map(|workspace| WorkspaceSummary {
             id: workspace.id.clone(),
             name: workspace.name.clone(),
+            requirements: workspace.requirements.clone(),
             bindings: workspace
                 .bindings
                 .iter()

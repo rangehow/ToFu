@@ -890,13 +890,13 @@ async function _removeNativeQueueItem(conv, queueId) {
   }
 }
 
-async function _mutateNativeTurnFiles(conv, turnId, operation) {
+async function _mutateNativeTurnFiles(conv, turnId, operation, resumeRequest) {
   const service = runtimeScope.ConversationTurnStore;
   if (!conv || !turnId || !service?.mutateConversationFileChanges) return;
   const current = service.ensureRuntimeStore(conv.id)
     .getState().turnsById[turnId];
   const count = current?.projection?.fileChanges?.count || 0;
-  if (operation === 'undo' && typeof showConfirm === 'function') {
+  if (operation === 'undo' && !resumeRequest && typeof showConfirm === 'function') {
     const confirmed = await showConfirm(
       typeof t === 'function'
         ? t('project.undoTurnConfirm', { count })
@@ -907,7 +907,7 @@ async function _mutateNativeTurnFiles(conv, turnId, operation) {
   }
   try {
     const response = await service.mutateConversationFileChanges(
-      conv, turnId, operation,
+      conv, turnId, operation, resumeRequest,
     );
     const effect = response?.effect || {};
     if (typeof showToast === 'function') {
@@ -1514,6 +1514,17 @@ const _conversationSurfaceController = createConversationSurfaceController({
       return;
     }
     if (!intent.turnId) return;
+    if (intent.type === 'resume-file-undo' || intent.type === 'resume-file-redo') {
+      if (intent.fileChangesRequest) {
+        void _mutateNativeTurnFiles(
+          conv,
+          intent.turnId,
+          intent.type === 'resume-file-undo' ? 'undo' : 'redo',
+          intent.fileChangesRequest,
+        );
+      }
+      return;
+    }
     if (intent.type === 'undo-turn-files' || intent.type === 'redo-turn-files') {
       void _mutateNativeTurnFiles(
         conv,

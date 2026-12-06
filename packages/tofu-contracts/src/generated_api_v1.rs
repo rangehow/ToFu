@@ -7190,8 +7190,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "approve_proposal",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_approve_proposal",
     },
     Operation {
         method: "POST",
@@ -7206,8 +7206,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "reject_proposal",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_reject_proposal",
     },
     Operation {
         method: "POST",
@@ -7222,8 +7222,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "revert_proposal",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_revert_proposal",
     },
     Operation {
         method: "POST",
@@ -7238,8 +7238,8 @@ pub static OPERATIONS: &[Operation] = &[
         required_scopes: Some(&["admin"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/optimizer.py",
-        handler: "run_now",
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_run_now",
     },
     Operation {
         method: "GET",
@@ -10193,13 +10193,13 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
-        handler: "project_redo",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+        handler: "handle",
     },
     Operation {
         method: "POST",
@@ -10273,13 +10273,13 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
-        handler: "project_undo",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+        handler: "handle",
     },
     Operation {
         method: "POST",
@@ -11160,6 +11160,22 @@ pub static OPERATIONS: &[Operation] = &[
         documented: true,
         owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
         handler: "get_observations",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/resources/workspace-move"),
+        rule: "/api/v4/resources/workspace-move",
+        operation_id: Some("resource_workspace_move_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get_workspace_move",
     },
     Operation {
         method: "GET",
@@ -12746,6 +12762,38 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "handle",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/sim/fetch-data"),
+        rule: "/api/v4/trading/sim/fetch-data",
+        operation_id: Some("acquireTradingPriceSnapshot"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/fetch-progress/{snapshot_id}"),
+        rule: "/api/v4/trading/sim/fetch-progress/<snapshot_id>",
+        operation_id: Some("getTradingPriceSnapshotProgress"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/trading/sim/journal/{session_id}"),
         rule: "/api/v4/trading/sim/journal/<session_id>",
@@ -14264,6 +14312,61 @@ pub enum TradingReplayProviderAssetMarket {
     SH,
     #[serde(rename = "SZ")]
     SZ,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotRequest {
+    #[serde(rename = "snapshot_id")]
+    pub snapshot_id: String,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "assets")]
+    pub assets: Vec<TradingReplayProviderAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotProgress {
+    #[serde(rename = "snapshot_id")]
+    pub snapshot_id: String,
+    #[serde(rename = "status")]
+    pub status: TradingPriceSnapshotProgressStatus,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "assets")]
+    pub assets: Vec<TradingPriceSnapshotAssetProgress>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingPriceSnapshotProgressStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "ready")]
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotAssetProgress {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    /// Null until validated prices have been committed for this symbol.
+    #[serde(rename = "bar_count")]
+    pub bar_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotEnvelope {
+    #[serde(rename = "data")]
+    pub data: TradingPriceSnapshotProgress,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41088,12 +41191,20 @@ pub struct ApiV1OptimizerV4ApproveProposal2PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4ApproveProposal2PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "log_id", default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
+    #[serde(
+        rename = "expires_at",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub expires_at: Option<String>,
+    #[serde(rename = "detail", default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// `400` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
@@ -41107,6 +41218,9 @@ pub type ApiV1OptimizerV4ApproveProposal2PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
 pub type ApiV1OptimizerV4ApproveProposal2PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
+pub type ApiV1OptimizerV4ApproveProposal2PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/approve`.
 pub type ApiV1OptimizerV4ApproveProposal2PostResponseN429 = Problem;
@@ -41136,12 +41250,10 @@ pub struct ApiV1OptimizerV4RejectProposal3PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RejectProposal3PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "status")]
+    pub status: String,
 }
 
 /// `400` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
@@ -41155,6 +41267,9 @@ pub type ApiV1OptimizerV4RejectProposal3PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
 pub type ApiV1OptimizerV4RejectProposal3PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
+pub type ApiV1OptimizerV4RejectProposal3PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/reject`.
 pub type ApiV1OptimizerV4RejectProposal3PostResponseN429 = Problem;
@@ -41184,12 +41299,12 @@ pub struct ApiV1OptimizerV4RevertProposal4PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RevertProposal4PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
-    /// Properties the schema does not name; kept for lossless round trips.
-    #[serde(flatten)]
-    pub extra: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "log_id", default, skip_serializing_if = "Option::is_none")]
+    pub log_id: Option<String>,
 }
 
 /// `400` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
@@ -41203,6 +41318,9 @@ pub type ApiV1OptimizerV4RevertProposal4PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN404 = Problem;
+
+/// `409` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
+pub type ApiV1OptimizerV4RevertProposal4PostResponseN409 = Problem;
 
 /// `429` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN429 = Problem;
@@ -41326,9 +41444,24 @@ pub struct ApiV1OptimizerV4RunNow5PostResponseN200 {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ApiV1OptimizerV4RunNow5PostResponseN200Data {
-    #[serde(rename = "ok", default, skip_serializing_if = "Option::is_none")]
-    pub ok: Option<bool>,
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "summary")]
+    pub summary: ApiV1OptimizerV4RunNow5PostResponseN200DataSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiV1OptimizerV4RunNow5PostResponseN200DataSummary {
+    #[serde(rename = "dry_run")]
+    pub dry_run: bool,
+    #[serde(rename = "evidence_summary")]
+    pub evidence_summary: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "proposals")]
+    pub proposals: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "pending_review")]
+    pub pending_review: Vec<serde_json::Map<String, serde_json::Value>>,
     /// Properties the schema does not name; kept for lossless round trips.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
@@ -41340,17 +41473,35 @@ pub type ApiV1OptimizerV4RunNow5PostResponseN400 = Problem;
 /// `401` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN401 = Problem;
 
+/// `402` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN402 = Problem;
+
 /// `403` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN403 = Problem;
 
 /// `404` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN409 = Problem;
+
+/// `422` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN422 = Problem;
+
 /// `429` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/optimizer/run-now`.
 pub type ApiV1OptimizerV4RunNow5PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN501 = Problem;
+
+/// `502` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN502 = Problem;
+
+/// `503` JSON response of `POST /api/v4/optimizer/run-now`.
+pub type ApiV1OptimizerV4RunNow5PostResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/scheduler/tasks`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43613,6 +43764,143 @@ pub type ResourceNetworkRouteGetResponseN501 = Problem;
 
 /// `503` JSON response of `GET /api/v4/resources/network-route`.
 pub type ResourceNetworkRouteGetResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/workspace-move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceWorkspaceMoveGetParams {
+    #[serde(rename = "workspace")]
+    pub workspace: String,
+    #[serde(
+        rename = "destination_node",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destination_node: Option<String>,
+    #[serde(
+        rename = "workspace_exec",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_exec: Option<bool>,
+}
+
+/// `200` JSON response of `GET /api/v4/resources/workspace-move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourceWorkspaceMoveGetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200Data {
+    #[serde(rename = "evidence")]
+    pub evidence: ResourceWorkspaceMoveGetResponseN200DataEvidence,
+    #[serde(rename = "workspace_move")]
+    pub workspace_move: ResourceWorkspaceMoveGetResponseN200DataWorkspaceMove,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceWorkspaceMoveGetResponseN200DataEvidence {
+    #[serde(rename = "proposed_workspace_move")]
+    ProposedWorkspaceMove,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMove {
+    #[serde(rename = "address")]
+    pub address: String,
+    #[serde(rename = "workspace_name")]
+    pub workspace_name: String,
+    #[serde(rename = "source")]
+    pub source: ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveSource,
+    #[serde(rename = "destination")]
+    pub destination: ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveDestination,
+    #[serde(rename = "state", default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveState>,
+    #[serde(
+        rename = "register_destination",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub register_destination: Option<bool>,
+    #[serde(rename = "execution")]
+    pub execution: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "runtimes", default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "network", default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(
+        rename = "review_request",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_request: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveSource {
+    #[serde(rename = "node")]
+    pub node: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "path")]
+    pub path: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveDestination {
+    #[serde(rename = "node")]
+    pub node: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "path")]
+    pub path: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveState {
+    #[serde(rename = "network_approval_required")]
+    NetworkApprovalRequired,
+}
+
+/// `400` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN409 = Problem;
+
+/// `501` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN501 = Problem;
+
+/// `503` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/resources/colab`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50353,11 +50641,17 @@ pub type ApiV1ProjectV4ProjectUndo11PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/project/undo`.
+pub type ApiV1ProjectV4ProjectUndo11PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/project/undo`.
+pub type ApiV1ProjectV4ProjectUndo11PostResponseN501 = Problem;
 
 /// JSON request body of `POST /api/v4/project/undo-all`.
 pub type ApiV1ProjectV4ProjectUndoAll12PostRequest = serde_json::Map<String, serde_json::Value>;
@@ -50433,11 +50727,17 @@ pub type ApiV1ProjectV4ProjectRedo13PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/project/redo`.
+pub type ApiV1ProjectV4ProjectRedo13PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/project/redo`.
+pub type ApiV1ProjectV4ProjectRedo13PostResponseN501 = Problem;
 
 /// JSON request body of `POST /api/v4/project/rescan`.
 pub type ApiV1ProjectV4ProjectRescan14PostRequest = serde_json::Map<String, serde_json::Value>;
@@ -60013,6 +60313,9 @@ pub type SubmitTradingReplayResponseN401 = Problem;
 /// `403` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN403 = Problem;
 
+/// `404` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN404 = Problem;
+
 /// `409` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN409 = Problem;
 
@@ -60186,6 +60489,23 @@ pub type GetTradingSimStrategiesResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/sim/strategies`.
 pub type GetTradingSimStrategiesResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/trading/sim/fetch-data`.
+pub type AcquireTradingPriceSnapshotRequest = TradingPriceSnapshotRequest;
+
+/// `200` JSON response of `POST /api/v4/trading/sim/fetch-data`.
+pub type AcquireTradingPriceSnapshotResponseN200 = TradingPriceSnapshotEnvelope;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/fetch-progress/{snapshot_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingPriceSnapshotProgressParams {
+    #[serde(rename = "snapshot_id")]
+    pub snapshot_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/fetch-progress/{snapshot_id}`.
+pub type GetTradingPriceSnapshotProgressResponseN200 = TradingPriceSnapshotEnvelope;
 
 /// Path and query parameters of `GET /api/v4/trading/sim/coverage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

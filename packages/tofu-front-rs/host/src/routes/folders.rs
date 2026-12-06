@@ -6,14 +6,10 @@
 //! - `DELETE` `/api/v4/folders/{folder_id}`
 //! - `POST` `/api/v4/folders/reorder`
 //!
-//! Dynamic proxy fallthrough:
-//! - `POST /api/v4/folders` and `PUT /api/v4/folders/{folder_id}` carrying a
-//!   non-empty `projectPath` / `projectPaths` root fall through cleanly to
-//!   Python after input validation so `ProjectLifecycle._ensure_project_router`
-//!   provisions the primary root's Project Router identically. All pure folder
-//!   CRUD (create/rename/color/collapse/order/delete/reorder without project
-//!   root binding) runs natively with atomic writes and live `PushHub`
-//!   `folders_changed` broadcast.
+//! Folder metadata updates run under the existing atomic owner and revision
+//! guard, including when the browser echoes the retained project links.
+//! A new preset can reference one registered project with an available Router.
+//! Project Router provisioning owns new project roots and root changes.
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
@@ -235,7 +231,6 @@ struct ValidatedFolderFields {
     expected_revision: Option<i64>,
     project_paths: Option<Vec<String>>,
     read_only_paths: Option<Vec<String>>,
-    mentions_project_path: bool,
 }
 
 fn validate_folder_updates(
@@ -289,8 +284,6 @@ fn validate_folder_updates(
         collapsed = Some(val);
     }
 
-    let mentions_project_path =
-        body.contains_key("projectPaths") || body.contains_key("projectPath");
     let project_paths = if let Some(raw_paths) = body.get("projectPaths") {
         let cleaned = clean_project_paths(raw_paths, "projectPaths")?;
         if let Some(raw_single) = body.get("projectPath") {
@@ -335,7 +328,6 @@ fn validate_folder_updates(
         expected_revision,
         project_paths,
         read_only_paths,
-        mentions_project_path,
     })
 }
 
@@ -423,10 +415,32 @@ async fn handle_create_folder(
             request_id,
         ));
     }
-    // Non-empty project root requires ProjectLifecycle._ensure_project_router in Python.
-    if !project_paths.is_empty() {
-        return None;
-    }
+    let primary_project = match project_paths.as_slice() {
+        [] => String::new(),
+        [project] => {
+            if principal
+                .and_then(|auth| auth.tenant_id.as_deref())
+                .is_some_and(|tenant| {
+                    routes
+                        .store
+                        .bound_tofudb_tenant()
+                        .is_none_or(|bound| tenant != bound.to_string())
+                })
+            {
+                return None;
+            }
+            match super::projects::registered_folder_project(routes, owner_id, project).await {
+                Ok(true) => project.clone(),
+                Ok(false) => return None,
+                Err(error) => {
+                    return Some(super::projects::project_error_response(
+                        method, path, request_id, error,
+                    ));
+                }
+            }
+        }
+        _ => return None,
+    };
 
     let id_hex = match random_hex(12) {
         Ok(hex) => hex,
@@ -462,9 +476,15 @@ async fn handle_create_folder(
                 created.insert("color".to_owned(), Value::String(color));
                 created.insert("collapsed".to_owned(), Value::Bool(false));
                 created.insert("order".to_owned(), Value::from(order));
-                created.insert("projectPaths".to_owned(), Value::Array(Vec::new()));
-                created.insert("projectPath".to_owned(), Value::String(String::new()));
-                created.insert("readOnlyPaths".to_owned(), Value::Array(Vec::new()));
+                created.insert(
+                    "projectPaths".to_owned(),
+                    Value::Array(project_paths.into_iter().map(Value::String).collect()),
+                );
+                created.insert("projectPath".to_owned(), Value::String(primary_project));
+                created.insert(
+                    "readOnlyPaths".to_owned(),
+                    Value::Array(read_only_paths.into_iter().map(Value::String).collect()),
+                );
                 created.insert("revision".to_owned(), Value::from(1));
                 created.insert("ownerUserId".to_owned(), Value::from(owner_id));
                 created.insert("createdAt".to_owned(), Value::from(created_at));
@@ -518,19 +538,15 @@ async fn handle_update_folder(
         Ok(fields) => fields,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    // Updating project roots to a non-empty path invokes ProjectLifecycle._ensure_project_router.
-    if fields.mentions_project_path
-        && fields
-            .project_paths
-            .as_ref()
-            .is_some_and(|paths| !paths.is_empty())
-    {
-        return None;
-    }
+    let includes_project_links = fields
+        .project_paths
+        .as_ref()
+        .is_some_and(|paths| !paths.is_empty());
 
     enum UpdateErr {
         Corrupt,
         Conflict,
+        ProjectLinksChanged,
         BadRequest(String),
     }
 
@@ -558,6 +574,24 @@ async fn handle_update_folder(
                         }
                     }
                     let view = project_folder_view(row);
+                    let retains_project_links = includes_project_links && {
+                        let same_paths = view["projectPaths"] == json!(fields.project_paths);
+                        let same_read_only = fields.read_only_paths.as_ref().is_none_or(|paths| {
+                            let saved = view["readOnlyPaths"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect::<BTreeSet<_>>();
+                            let submitted =
+                                paths.iter().map(String::as_str).collect::<BTreeSet<_>>();
+                            saved == submitted
+                        });
+                        same_paths && same_read_only
+                    };
+                    if includes_project_links && !retains_project_links {
+                        return Err(UpdateErr::ProjectLinksChanged);
+                    }
                     let existing_paths: Vec<String> = view
                         .get("projectPaths")
                         .and_then(Value::as_array)
@@ -602,16 +636,18 @@ async fn handle_update_folder(
                     }
                     row.insert("ownerUserId".to_owned(), Value::from(owner_id));
                     row.insert("revision".to_owned(), Value::from(revision + 1));
-                    let primary = paths.first().cloned().unwrap_or_default();
-                    row.insert(
-                        "projectPaths".to_owned(),
-                        Value::Array(paths.into_iter().map(Value::String).collect()),
-                    );
-                    row.insert("projectPath".to_owned(), Value::String(primary));
-                    row.insert(
-                        "readOnlyPaths".to_owned(),
-                        Value::Array(readonly.into_iter().map(Value::String).collect()),
-                    );
+                    if !retains_project_links {
+                        let primary = paths.first().cloned().unwrap_or_default();
+                        row.insert(
+                            "projectPaths".to_owned(),
+                            Value::Array(paths.into_iter().map(Value::String).collect()),
+                        );
+                        row.insert("projectPath".to_owned(), Value::String(primary));
+                        row.insert(
+                            "readOnlyPaths".to_owned(),
+                            Value::Array(readonly.into_iter().map(Value::String).collect()),
+                        );
+                    }
                     found_view = Some(project_folder_view(row));
                     break;
                 }
@@ -638,6 +674,7 @@ async fn handle_update_folder(
             path,
             request_id,
         )),
+        Ok(Err(JsonFileError::Mutator(UpdateErr::ProjectLinksChanged))) => None,
         Ok(Err(JsonFileError::Mutator(UpdateErr::BadRequest(detail)))) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }

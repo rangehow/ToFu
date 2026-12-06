@@ -1,10 +1,10 @@
-//! Tofu-DB pre-authority engine.
+//! Native TofuDB storage authority.
 //!
-//! The crate currently proves the durability envelope only: an alternating
-//! checksummed control file, a bounded hash-chained active commit log, bounded
-//! durability groups, a bounded single-writer sequencer, and exclusive process
-//! ownership. It is intentionally not wired into Tofu's
-//! storage supervisor until semantic and operational certification is complete.
+//! The engine owns semantic operations, WAL recovery, B+Tree entities, turn and
+//! search projections, online GC/backup, verification and exclusive process
+//! ownership. `docs/STORAGE_TOFUDB.md` owns backend selection and certification;
+//! `tofu-manager` supervises the daemon and `tofu-server` reaches it through
+//! `tofu-storage-client`.
 
 // The embedded allocator is an explicit build choice; rlib consumers may
 // continue defining their own allocator when this feature is disabled.
@@ -55,6 +55,7 @@ mod compaction_archive;
 pub mod control;
 pub mod control_ops;
 mod conversation_header;
+pub use tofu_contracts::paper_build_viewer;
 pub use tofu_contracts::coordinator_board as coordinator_board_contract;
 mod coordinator_board;
 mod coordinator_deadline;
@@ -79,6 +80,7 @@ pub use tofu_contracts::project_dispatch::RESPONSIBILITIES_NAMESPACE;
 pub use tofu_contracts::desktop_device_waits;
 pub use tofu_contracts::scheduled_compaction;
 pub use tofu_contracts::{headless_client_sqlite, headless_completion_sqlite};
+pub use tofu_contracts::{optimizer_fetch_quality, optimizer_run};
 pub use tofu_contracts::research_protocol_draft;
 pub use tofu_contracts::trading_market_coverage as trading_market_coverage_contract;
 pub use tofu_contracts::trading_replay_read;

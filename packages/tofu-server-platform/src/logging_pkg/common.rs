@@ -15,6 +15,20 @@ pub const LOG_DIRECTORY_MODE: u32 = 0o700;
 pub const MAX_SAFE_EPOCH: f64 = 253_402_300_799.0;
 
 #[cfg(unix)]
+/// Admit a regular file opened without following links to a private log sink.
+pub fn secure_private_log_file(file: &fs::File) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(io::Error::other("Diagnostic target is not a regular file"));
+    }
+    if (info.permissions().mode() & 0o7777) != LOG_FILE_MODE {
+        file.set_permissions(fs::Permissions::from_mode(LOG_FILE_MODE))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 pub const fn o_nofollow_flag() -> i32 {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {

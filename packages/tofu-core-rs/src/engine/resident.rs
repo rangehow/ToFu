@@ -18,7 +18,8 @@
 //! - Thread-per-connection (`std::thread::spawn`): no fixed pool or hardware
 //!   capacity cap ("Hardware never limits work").
 //! - Closing withdraws admission and joins every entered control callback
-//!   before returning; dropping a network client never abandons physical work.
+//!   before returning. For a browser paper build the request's write half
+//!   also carries the viewer lifetime.
 
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, VecDeque};
 use std::fmt;
@@ -2157,6 +2158,14 @@ impl fmt::Debug for ControlRequest {
 /// Control execution port injected into [`CommandControlServer`].
 pub trait ControlHandler: Send + Sync + 'static {
     fn handle(&self, request: &ControlRequest, closing: bool) -> Result<Value, String>;
+
+    fn handle_paper_build(
+        &self,
+        request: &ControlRequest,
+        _cancel: &CancelToken,
+    ) -> Result<Value, String> {
+        self.handle(request, false)
+    }
 }
 
 /// Optional source pin metadata for `retained_source_fingerprint`.
@@ -2840,51 +2849,43 @@ impl ControlHandler for ResidentControlHandler {
                 if closing {
                     return Err("control_unavailable".into());
                 }
-                let Some(storage) = self.storage_client.get() else {
-                    return Err("control_unavailable".into());
-                };
-                if storage.owner_id() != request.owner_id {
-                    return Err("control_refused".into());
-                }
-                let Some(mcp) = self.mcp_catalog.get() else {
-                    return Err("control_unavailable".into());
-                };
-                let project = request
-                    .params
-                    .get("project_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let server = request
-                    .params
-                    .get("mcp_server")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let main = request
-                    .params
-                    .get("main_file")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let conversation = request
-                    .params
-                    .get("conversation_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let cancel = CancelToken::new();
-                crate::engine::tools::paper_build::run_for_owner(
-                    mcp,
-                    storage,
-                    request.owner_id,
-                    conversation,
-                    "control",
-                    project,
-                    server,
-                    main,
-                    &cancel,
-                )
-                .map_err(|error| format!("paper_build: {error}"))
+                self.handle_paper_build(request, &CancelToken::new())
             }
             _ => Err("control_refused".into()),
         }
+    }
+
+    fn handle_paper_build(
+        &self,
+        request: &ControlRequest,
+        cancel: &CancelToken,
+    ) -> Result<Value, String> {
+        let storage = self.storage_client.get().ok_or("control_unavailable")?;
+        if storage.owner_id() != request.owner_id {
+            return Err("control_refused".into());
+        }
+        let mcp = self.mcp_catalog.get().ok_or("control_unavailable")?;
+        let get = |field: &str| request.params[field].as_str().ok_or("control_refused");
+        let viewer = get("viewer_task_id")?;
+        crate::engine::tools::paper_build::run_for_owner(
+            mcp,
+            storage,
+            request.owner_id,
+            get("conversation_id")?,
+            viewer,
+            get("project_id")?,
+            get("mcp_server")?,
+            get("main_file")?,
+            cancel,
+            Some(viewer),
+        )
+        .map_err(|error| {
+            if error.code.as_deref() == Some(tofu_contracts::paper_build_viewer::CANCELLED_CODE) {
+                tofu_contracts::paper_build_viewer::CANCELLED_CODE.to_owned()
+            } else {
+                format!("paper_build: {error}")
+            }
+        })
     }
 }
 
@@ -3027,7 +3028,9 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                 })
         }
         "paper_build" => {
-            params.len() == 4
+            params.len() == 5
+                && params.get("viewer_task_id").and_then(Value::as_str)
+                    .is_some_and(tofu_contracts::paper_build_viewer::valid_task_id)
                 && params
                     .get("project_id")
                     .and_then(Value::as_str)
@@ -3344,6 +3347,33 @@ impl Drop for CommandControlServer {
     }
 }
 
+fn run_paper_control(
+    stream: &TcpStream,
+    request: &ControlRequest,
+    handler: &dyn ControlHandler,
+) -> Result<Value, String> {
+    let mut peer = stream.try_clone().map_err(|_| "control_unavailable")?;
+    peer.set_read_timeout(None).map_err(|_| "control_unavailable")?;
+    let cancel = CancelToken::new();
+    thread::scope(|scope| {
+        thread::Builder::new()
+            .spawn_scoped(scope, || {
+                let mut byte = [0];
+                while peer
+                    .read(&mut byte)
+                    .is_err_and(|error| error.kind() == io::ErrorKind::Interrupted)
+                {}
+                cancel.cancel("paper viewer released the request");
+            })
+            .map_err(|_| "control_unavailable")?;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handler.handle_paper_build(request, &cancel)
+        }));
+        let _ = stream.shutdown(Shutdown::Read);
+        result.unwrap_or_else(|_| Err("control_failed".into()))
+    })
+}
+
 fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn ControlHandler) {
     let ack_timeout = Duration::from_millis(ACKNOWLEDGEMENT_MS);
     let _ = stream.set_read_timeout(Some(ack_timeout));
@@ -3365,7 +3395,11 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                         (Value::Null, Some("control_unavailable".to_owned()))
                     } else {
                         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            handler.handle(&req, closing)
+                            if req.method == "paper_build" {
+                                run_paper_control(&stream, &req, handler)
+                            } else {
+                                handler.handle(&req, closing)
+                            }
                         })) {
                             Ok(Ok(value)) => (value, None),
                             Ok(Err(code))
@@ -3373,7 +3407,8 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                                     code.as_str(),
                                     "control_refused" | "control_unavailable" | "control_failed"
                                         | "invalid_browser_poll" | "browser_upgrade_required" | "browser_bridge_unavailable"
-                                ) =>
+                                ) || (req.method == "paper_build"
+                                    && code == tofu_contracts::paper_build_viewer::CANCELLED_CODE) =>
                             {
                                 (Value::Null, Some(code))
                             }
@@ -3480,6 +3515,29 @@ impl CommandControlClient {
         params: Value,
         deadline_unix_ms: Option<u64>,
     ) -> Result<Value, ControlClientError> {
+        Self::call_inner(
+            endpoint, method, task_id, owner_id, params, deadline_unix_ms, None,
+        )
+    }
+
+    pub fn call_paper_build(
+        endpoint: &ControlEndpoint,
+        owner_id: u64,
+        params: Value,
+        cancel: &CancelToken,
+    ) -> Result<Value, ControlClientError> {
+        Self::call_inner(endpoint, "paper_build", "", owner_id, params, None, Some(cancel))
+    }
+
+    fn call_inner(
+        endpoint: &ControlEndpoint,
+        method: &str,
+        task_id: &str,
+        owner_id: u64,
+        params: Value,
+        deadline_unix_ms: Option<u64>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Value, ControlClientError> {
         if endpoint.format != FORMAT || endpoint.host != "127.0.0.1" || endpoint.port == 0 {
             return Err(ControlClientError {
                 code: "control_unavailable".into(),
@@ -3515,7 +3573,7 @@ impl CommandControlClient {
             "params": params,
             "deadlineUnixMs": deadline,
         });
-        let response = Self::send_raw_json(endpoint, &payload)?;
+        let response = Self::send_json(endpoint, &payload, cancel)?;
         let obj = response.as_object().ok_or_else(|| ControlClientError {
             code: "control_unavailable".into(),
             detail: "response is not a JSON object".into(),
@@ -3542,6 +3600,14 @@ impl CommandControlClient {
     pub fn send_raw_json(
         endpoint: &ControlEndpoint,
         payload: &Value,
+    ) -> Result<Value, ControlClientError> {
+        Self::send_json(endpoint, payload, None)
+    }
+
+    fn send_json(
+        endpoint: &ControlEndpoint,
+        payload: &Value,
+        cancel: Option<&CancelToken>,
     ) -> Result<Value, ControlClientError> {
         let addr: SocketAddr = format!("{}:{}", endpoint.host, endpoint.port)
             .parse()
@@ -3587,6 +3653,18 @@ impl CommandControlClient {
                 code: "control_unavailable".into(),
                 detail: format!("write failed: {err}"),
             })?;
+        let _release = if let Some(cancel) = cancel {
+            let peer = stream.try_clone().map_err(|error| ControlClientError {
+                code: "control_unavailable".into(),
+                detail: format!("could not own the viewer control socket: {error}"),
+            })?;
+            Some(cancel.on_cancel(move || {
+                // Leave the response half open for the resident's settlement.
+                let _ = peer.shutdown(Shutdown::Write);
+            }))
+        } else {
+            None
+        };
         read_frame(&mut stream).map_err(|err| ControlClientError {
             code: "control_unavailable".into(),
             detail: format!("read response failed: {err}"),

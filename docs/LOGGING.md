@@ -888,6 +888,9 @@ top-level fields and non-string session/URL values are rejected before any
 entry is logged. The page URL is accepted for wire compatibility but is not
 written to the log; session labels and messages collapse CR/LF so neither can
 forge a second record. The sink retains the newest 200 entries of a burst.
+The Rust sink redacts credential shapes before bounding each line. It
+acknowledges accepted entries after syncing the private frontend log and
+its directory. An unavailable sink returns a failed receipt.
 
 Browser recovered-stall evidence is owned by
 `frontend/src/core/browser-responsiveness-monitor.ts`. A visible page passively

@@ -62,6 +62,9 @@ subsystems (`onboarding`, `log-clean`, `artifacts`, `cost-popover`,
 Problem: optional pages depended on deleted classic API/vendor assets and
 implicit global initialization. Decision: `frontend/authoring-inputs.json`
 declares host entries once for Vite, publication and server rendering.
+Its authoring digest covers bundle inputs only: test and spec sources
+(`*.test.*`, `*.spec.*`) under `frontend/src` are excluded because Vite never
+imports them, so test-only commits do not force a full graph rebuild.
 `plugin.ts` loads shared fonts and hands `PluginHostV1` ports to the same-mount
 module declared by the page. `plugins/ports.ts` composes the existing endpoint
 registry/transport and locked Markdown parser/sanitizer; `plugins/page.ts`
@@ -244,6 +247,20 @@ Browser specification: `tests/visual/test_visual_folder_settings.py` covers
 three themes, Chinese/English, long paths, 390px layout, native focus/Escape,
 name-only creation and directory selection using the existing local HTTP fixture.
 API/store journeys remain in `tests/e2e/test_folder_settings.py`.
+
+Saving a display name or color for a linked folder sends the current project
+roots and read-only selections with `expectedRevision`. The Rust folder owner
+compares that snapshot with the stored links under the folder update lock, then
+saves the metadata and advances the revision. This leaves the stored links
+intact and keeps project provisioning tied to changes to the project roots.
+The `storage_backed_route::folder_metadata` tests cover saving and reopening
+the linked folder with SQLite or TofuDB selected.
+
+Creating a folder with one existing project uses the selected storage
+authority's owner-scoped Project Router binding. The binding must still
+resolve to an available Router for that same path. The normal folder creation
+receipt stores the linked root and its read-only selection. The same tests
+verify the saved links after restart and the preserved Router revision.
 
 ### Shared server-folder browser
 

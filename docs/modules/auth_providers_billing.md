@@ -1,5 +1,10 @@
 # Authentication, providers, and billing
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 ## Tofu-DB wallet and ledger authority
 
 The seven wallet/ledger operations compile through Tofu-DB Transaction IR. Native continuation settles only fresh apiRounds.taskId credits while inherited quotes still cover cumulative tokens; verify native cost/settlement and v4 billed resume tests, with authority/evidence in [DEVELOPER_RUNTIME.md](../DEVELOPER_RUNTIME.md). Billing subjects remain explicit opaque IDs inside a narrowly enumerated tenant-global scope. Every applied amount atomically publishes the immutable ledger entry, exact global ID and nonempty reference claims, wallet balance, constant-time user sum/count, descending list index, active-reserve projection, receipt, and encrypted outbox record. Checked signed arithmetic rejects overflow, insufficient debit writes nothing, and filtered lists fail closed after 10,000 candidates or 8 MiB. Additional billing operations follow the admitted storage operation catalog. Payment record/find/list/settle run on this authority as well as the SQL Sidecar; the application parity tests below exercise both native transports.
@@ -60,7 +65,7 @@ saved snapshot intact. The read does not start or rerun a probe.
 | Caller-controlled egress policy | `lib/byo/byo_egress.py` |
 | Subscription OAuth | `lib/oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
-| Kimi Code device sign-in and refresh | `lib/oauth/kimi.py` |
+| Kimi Code plan-key connection and retained OAuth status | `frontend/src/features/settings/oauth-accounts.ts`, `packages/tofu-core-rs/src/engine/oauth.rs` |
 | Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
 | Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
 | Codex account usage / earned resets | `lib/oauth/codex_usage.py` |
@@ -1023,12 +1028,50 @@ account IDs. Receipts for removed accounts and those without an account ID
 appear under Unknown. Account availability and management fields remain
 readable when tenant scope or storage reads prevent attribution.
 
+Owned durable OAuth and local CLI account rows support `rename` and `default`
+through `/api/v4/oauth/accounts/commands`. Both commands commit the existing
+owner/tenant's routing document with the submitted `expected_revision`. The
+response carries the committed revision. Alias and default changes preserve
+other providers, credential references and account generations.
+
+`remove` retires the exact owned OAuth or local CLI account at the submitted
+revision and leaves the default unset when that account was selected. New
+dispatches cannot resolve the retired account. After commit, the storage
+authority attempts to reclaim its encrypted OAuth generation and retains it
+if another account or routing credential still references it.
+
+Existing Codex companion credit links with one bound OpenAI first-party
+connection support API key rotation. Before staging the replacement, the
+shared network authority verifies that the key lists an already authorized
+wire model at the official catalog. The routing CAS retains the account ID,
+default, connection and model grants. It reclaims the old encrypted key only
+after confirming the commit and rechecking current references. An unconfirmed
+commit keeps its staged generation available to the storage authority.
+
+Settings can add another key to an existing Codex companion credit registration
+with one approved OpenAI connection and one registered model and wire. The
+catalog check must confirm that wire for the new key. Adding preserves the
+provider registration, authorized models and existing account defaults. It
+returns the new account ID and committed revision.
+
+The first Codex companion link can use one maintained OpenAI text model already
+registered as ready in the owner's routing document. Rust uses the existing
+registration admission to validate the new official connection and deployment,
+then verifies that exact wire through the OpenAI model catalog. The same
+revision commit publishes the new supply and its first account. The owner's
+existing model records stay intact, and catalog entries without matching
+maintained registration do not gain a credential grant.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or
 storage reads cannot establish a result. Subscription pricing combines the
 published catalog with the owner's selected tiers and the recorded exchange
-rate.
+rate. Selecting or clearing a published tier uses the owner's routing revision.
+A revision conflict leaves prior selections intact. Repeating the current
+selection at its current revision leaves that revision intact. A clear is
+stored explicitly so the pricing projection can distinguish it from a plan
+that has never been selected.
 
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 
@@ -1095,21 +1138,39 @@ Settings → 订阅登录 also connects coding plans. Mechanisms and terms were
 checked against each vendor's official documentation on 2026-11-06; the
 OpenCode Go and Bailian Token Plan facts were checked on 2026-11-24.
 
-**Kimi Code membership sign-in.** `lib/oauth/kimi.py` runs the RFC 8628 device
-grant of the open-source Kimi Code CLI (MIT, design note KLIP-14) against
-`auth.kimi.com` with that CLI's public client; there is no client secret. The
-manager's one device loop (`lib/oauth/manager/_device.py`) runs each provider's
-protocol, so Kimi shares the Codex status, logout and reconciliation path. The
-login lives in the common token store. Refresh is a cross-process singleflight
-once under five minutes remain, a 401 forces one refresh for that request, and a
-rejected refresh token is cleared and never replayed; an expired login raises
-the typed `oauth_reauth` failure. Provider `oauth_kimi`
-(`https://api.kimi.com/coding/v1`) takes its roster from the `kimi_code`
-template, so sign-in and a pasted Kimi Code console key expose the same supply.
-Requests carry Tofu's own client identity, never the CLI's
-([IDENTITY.md](../IDENTITY.md#kimi-code-sign-in)). Kimi's 5-hour, weekly and
-monthly usage-limit 429s enter the existing subscription-quota channel; an
-exhausted credit balance is billing quota.
+**Kimi Code membership connection.** Settings uses the shared plan-key account
+inventory for new Kimi Code connections, following the
+[Kimi Code membership guide](https://www.kimi.com/en/help/kimi-code/membership-guide#api-access).
+Existing sealed OAuth credentials still have status and sign-out controls. The
+native engine sends the saved device identity and identifies itself as Tofu when
+using those credentials. [Kimi Code OAuth identity](../IDENTITY.md#kimi-code-sign-in)
+
+The account inventory can rename, choose the default, and remove Kimi Code plan
+keys through the shared revisioned account command. Removing the last key retires
+its plan connection and grants while keeping the catalog model and other accounts.
+The storage authority deletes retired secret generations that have no remaining
+reference after the account change commits.
+
+The Kimi tile reads primary account readiness from the subscription directory
+when Settings opens. Account edits update it through the existing inventory
+refresh, which takes precedence over a directory response at the same or an
+older revision. Retained OAuth sessions keep their own status and sign-out
+control.
+
+Native Settings enrollment accepts the first Kimi Code console key as
+`provider=kimi`, `method=api_key` through the account command API. It
+uses the maintained Kimi Code membership endpoint and confirms the exact
+`k3.1-pro` wire via an authenticated catalogue read with Tofu identity.
+The standard Model registration check admits its Moonshot Model from the
+maintained creator recipe, release, pricing, context and reasoning evidence.
+The membership Offering retains the plan's 262,144-token context limit.
+The owner/tenant routing CAS publishes the Model, ProviderAccess, credential
+and Settings account together, retaining the encrypted key in the routing
+vault. Adding a second key and rotating a known account require that same
+maintained membership supply, verify the new key, and leave its roster intact.
+Rotation preserves account identity and grants while retiring the previous
+encrypted generation after the commit. Other plan rosters require separate
+admission evidence.
 
 **Plan-key templates.** A template of category `subscription` is a vendor's own
 plan-bound coding endpoint reached with a plan API key
@@ -1232,11 +1293,8 @@ third-party API); web-chat reversers (cookie scraping, against vendor terms).
 
 Owner steps:
 
-- Kimi Code (membership Plus or above): Settings → 订阅登录 → Kimi Code →
-  设备码登录; open the page shown on any device, sign in and confirm the code;
-  the card then shows the connected model count.
-- Bailian Token Plan or Coding Plan, Tencent, Ark, MiniMax, OpenCode Go, or a
-  Kimi Code console key:
+- Kimi Code uses Settings → 订阅登录 → Kimi Code → 套餐 Key → 添加账号.
+- Bailian Token Plan or Coding Plan, Tencent, Ark, MiniMax, and OpenCode Go:
   open the card's 获取 Key link and create the plan key; paste it into the card
   and press 连接; pick a plan model in the composer for interactive work.
 
@@ -1245,12 +1303,10 @@ link opens the OpenDesign Cloud API-key page or Command Code's API-keys page;
 paste the plan key and press 连接. Command Code's facts were checked on
 2026-11-26.
 
-Specifications: `tests/oauth/test_kimi_oauth.py` (device grant, refresh and
-expiry against a fake `auth.kimi.com`), `tests/oauth/test_kimi_subscription.py`
-(status, logout, routing, identity headers, 401 refresh, quota),
-`tests/providers/test_subscription_plan_templates.py`,
-`tests/providers/test_subscription_settings_cards.py` and the Kimi device
-scenarios of `tests/frontend/test_settings_import_oauth_lifecycle.py`.
+The Kimi card and revisioned key submission are covered by
+`frontend/src/features/settings/kimi-code-login.test.ts`. Native refresh and
+inference identity are covered by the loopback test in
+`packages/tofu-core-rs/tests/engine_phase4_full_runtime.rs`.
 
 ## Failure semantics
 - Missing/invalid credentials: `401`.

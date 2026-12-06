@@ -6,6 +6,7 @@ import type { DevicesClient } from './client';
 import { el } from './dom';
 import type { FabricResourceCenter } from './model';
 import type { ResourceCatalogReview, ResourceCatalogSelection } from './resource_catalog';
+import { renderResourceAccessReview } from './resource_access_review';
 
 export type OpenResourceRouteCheck = (resource: ResourceCatalogSelection, focusKey: string) => void;
 
@@ -14,7 +15,8 @@ export function openResourceRouteCheck(
   center: Pick<FabricResourceCenter, 'nodes' | 'workspaces'>,
   resource: ResourceCatalogSelection & { address: string },
   closed: () => void,
-  review?: (request: ResourceCatalogReview) => void,
+  review?: (request: ResourceCatalogReview, workspace?: string) => void,
+  initialWorkspace?: string,
 ): () => void {
   const names = new Map(center.nodes.map(node => [node.id, node.name]));
   const sources = [{ value: '', label: names.get('home') ?? 'Home' }];
@@ -27,7 +29,7 @@ export function openResourceRouteCheck(
       });
     }
   }
-  const source = createField({ label: t('devicesPage.resources.routeFrom'), choices: sources });
+  const source = createField({ label: t('devicesPage.resources.routeFrom'), choices: sources, value: initialWorkspace });
   const control = source.control as HTMLSelectElement;
   const result = el('div', 'ui-stack');
   result.setAttribute('aria-live', 'polite');
@@ -64,32 +66,11 @@ export function openResourceRouteCheck(
         result.replaceChildren(createAlert({ variant: 'warning', title: t('devicesPage.resources.routeApproval') }).el);
         const access = parseNetworkResourceReview(route);
         if (access && review) {
-          const openReview = (selected: () => ResourceCatalogReview | undefined) => createButton({
-            label: t('devicesPage.change.review'), variant: 'primary',
-            onClick: () => {
-              if (run.signal.aborted) return;
-              const request = selected();
-              if (!request) return;
-              afterClose = () => review(request);
-              dialog.close();
-            },
-          });
-          if ('request' in access) {
-            result.append(openReview(() => access.request));
-          } else if (access.prompt === 'tool.chooseNamedServiceEndpoint') {
-            const target = createField({
-              label: t('devicesPage.change.serviceUrl'),
-              choices: [
-                { value: '', label: t(access.prompt) },
-                ...access.choices.map((choice, index) => ({ value: String(index + 1), label: choice.endpoint })),
-              ],
-            });
-            const endpoint = target.control as HTMLSelectElement;
-            const action = openReview(() => access.choices[endpoint.selectedIndex - 1]?.request);
-            action.disabled = true;
-            endpoint.addEventListener('change', () => { action.disabled = !endpoint.value; });
-            result.append(target.el, action);
-          }
+          result.append(renderResourceAccessReview([access], request => {
+            if (run.signal.aborted) return;
+            afterClose = () => workspace ? review(request, workspace) : review(request);
+            dialog.close();
+          }));
         }
       } else {
         throw new Error(t('devicesPage.resources.unavailable'));
@@ -108,5 +89,8 @@ export function openResourceRouteCheck(
     afterClose?.();
   });
   void check();
-  return () => dialog.close();
+  return () => {
+    afterClose = undefined;
+    dialog.close();
+  };
 }

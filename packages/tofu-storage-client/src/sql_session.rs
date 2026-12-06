@@ -366,11 +366,18 @@ fn paper_library_read(operation: &str) -> bool {
 }
 
 fn paper_cache_read(operation: &str) -> bool {
-    matches!(operation, "paper.report.reopen" | "paper.library.identity" | "paper.podcast.get")
+    matches!(
+        operation,
+        "paper.report.reopen"
+            | "paper.library.identity"
+            | "paper.podcast.get"
+            | "paper.document.resolve"
+            | "paper.document.get"
+    )
 }
 
-fn paper_library_write(operation: &str) -> bool {
-    matches!(operation, "paper.library.put" | "paper.library.delete")
+fn paper_library_or_document_write(operation: &str) -> bool {
+    matches!(operation, "paper.library.put" | "paper.library.delete" | "paper.document.register")
 }
 
 fn paper_podcast_write(operation: &str) -> bool {
@@ -426,7 +433,7 @@ fn supported_kind(
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
         operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
-        operation if paper_library_write(operation) || paper_podcast_write(operation) => Some("command"),
+        operation if paper_library_or_document_write(operation) || paper_podcast_write(operation) => Some("command"),
         operation if conversation_lifecycle_write(operation) => Some("command"),
         "system.schema_version"
         | "credential.exists"
@@ -477,6 +484,7 @@ fn supported_kind(
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
         | "model_routing.commit"
+        | "model_routing.secret.put"
         | "model_routing.secret.delete"
         | "turn.append_settled"
         | "turn.create_pair"
@@ -1220,6 +1228,16 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        if operation == "paper.document.register"
+            && payload.get("source").and_then(Value::as_object)
+                .and_then(|source| source.get("source"))
+                .and_then(Value::as_str) != Some("local")
+        {
+            return Ok(refusal(
+                "database_unsupported",
+                "SQL Sidecar can register an owned local paper source only",
+            ));
+        }
         use tofu_db::account_patch::{
             AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
             ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
@@ -1669,6 +1687,12 @@ impl SessionTransport for SqlSession {
             None
         };
         let scheduler_kind = match operation {
+            "scheduler.task.ensure" if tofu_db::optimizer_run::builtin_ensure(payload) => Some("command"),
+            "scheduler.task.record_result"
+                if payload.get(tofu_db::optimizer_run::BUILTIN_FIELD).and_then(Value::as_bool) == Some(true) =>
+            {
+                Some("command")
+            }
             "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
             "scheduler.task.delete" if payload.get("owner_delete").and_then(Value::as_bool) == Some(true) => Some("command"),
             "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),
@@ -1754,7 +1778,56 @@ impl SessionTransport for SqlSession {
         {
             return Ok(refusal("database_forbidden", "Conversation diagnostic escaped the configured owner"));
         }
-        let optimizer_read = self.backend == "sqlite"
+        let optimizer_run = payload.get("namespace").and_then(Value::as_str)
+            == Some(tofu_db::optimizer_run::NAMESPACE);
+        if payload.contains_key(tofu_db::optimizer_run::SQLITE_SCOPE)
+            || (optimizer_run && (self.backend != "sqlite"
+                || !tofu_db::optimizer_run::owns_record(self.owner, operation, payload)))
+        {
+            return Ok(refusal("database_forbidden", "Optimizer run escaped the configured owner"));
+        }
+        let optimizer_review = self.backend == "sqlite" && operation == "optimizer.proposal.create";
+        let optimizer_rejection = self.backend == "sqlite" && operation == "optimizer.proposal.update";
+        if optimizer_rejection {
+            let fields = ["user_id", "proposal_id", "status", "expected_status", "reason"];
+            if payload.len() != fields.len()
+                || !fields.iter().all(|field| payload.contains_key(*field))
+                || payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("status").and_then(Value::as_str) != Some("rejected")
+                || payload.get("expected_status").and_then(Value::as_str) != Some("pending_review")
+            {
+                return Ok(refusal(
+                    "database_forbidden",
+                    "Optimizer rejection escaped the native review scope",
+                ));
+            }
+        }
+        if optimizer_review {
+            let fields = [
+                "user_id", "proposal_id", "created_at", "title", "rationale", "action_type",
+                "action_args", "severity", "confidence", "evidence", "status", "status_reason",
+            ];
+            if payload.len() != fields.len()
+                || !fields.iter().all(|field| payload.contains_key(*field))
+                || payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
+                || !payload.get("proposal_id").and_then(Value::as_str)
+                    .is_some_and(tofu_db::optimizer_run::native_proposal_id)
+                || payload.get("status").and_then(Value::as_str) != Some("pending_review")
+            {
+                return Ok(refusal(
+                    "database_forbidden",
+                    "Optimizer proposal escaped the native review scope",
+                ));
+            }
+        }
+        use tofu_db::optimizer_fetch_quality as quality;
+        let native_fetch_quality = payload.contains_key(quality::FLAG);
+        if native_fetch_quality
+            && (self.backend != "sqlite" || !quality::owns_operation(self.owner, operation, payload))
+        {
+            return Ok(refusal("database_forbidden", "Optimizer fetch-quality request escaped its scope"));
+        }
+        let optimizer_read = !native_fetch_quality && self.backend == "sqlite"
             && matches!(
                 operation,
                 "optimizer.proposal.list" | "optimizer.proposal.get" | "optimizer.action.for_proposal"
@@ -2084,8 +2157,10 @@ impl SessionTransport for SqlSession {
             acceptance_kind
         } else if mailbox_transport.is_some() {
             mailbox_transport
+        } else if native_fetch_quality {
+            Some(if operation == quality::ACTIVE { "query" } else { "command" })
         } else if integration_command || assignment_publication || coordinator_report_publication || router_report_delivery
-            || account_command || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create
+            || account_command || optimizer_review || optimizer_rejection || board_write || deadline_delivery || deadline_recovery || report_read_update || report_link_create
             || settled_edit || live_guidance.is_some() {
             Some("command")
         } else if scoped_read || password_authentication || timer_watch || conversation_watch || worker_watch || swarm_watch || conversation_attempt_scope.is_some() || conversation_attempt_timing_list
@@ -2102,7 +2177,7 @@ impl SessionTransport for SqlSession {
             Some("command")
         } else if desktop_record {
             Some(if matches!(operation, "record.get" | "record.list") { "query" } else { "command" })
-        } else if myday_record || ui_language_record {
+        } else if myday_record || ui_language_record || optimizer_run {
             Some(if operation == "record.put" { "command" } else { "query" })
         } else if scheduler_kind.is_some() {
             scheduler_kind
@@ -2132,8 +2207,11 @@ impl SessionTransport for SqlSession {
         {
             Some("command")
         } else if operation == "knowledge.settings.patch"
-            && payload.get("enabled").is_some_and(Value::is_boolean)
-            && !payload.contains_key("visual_enrichment")
+            && match payload.get("visual_enrichment") {
+                None => payload.get("enabled").is_some_and(Value::is_boolean),
+                Some(Value::Bool(false)) => payload.get("enabled").is_none_or(Value::is_boolean),
+                _ => false,
+            }
         {
             Some("command")
         } else if operation == "knowledge.document.replace"
@@ -2262,7 +2340,7 @@ impl SessionTransport for SqlSession {
             None
         };
         if (manual_record && !self.manual_compaction)
-            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !deadline_recovery && !report_read_update && !report_link_create)
+            || (operation == "record.put" && scheduled_compaction.is_none() && mailbox_transport.is_none() && device_wait_kind.is_none() && resource_kind.is_none() && paper_build_task.is_none() && !manual_record && !draft_record && !optimizer_run && !desktop_record && !desktop_replacement && !desktop_defaults && !myday_record && !ui_language_record && working_facts_kind.is_none() && acceptance_kind.is_none() && !discovery_publication && !discovery_review && !cached_discovery && !survey_map && !tool_archive && !board_write && !deadline_delivery && !deadline_recovery && !report_read_update && !report_link_create)
             || (operation == "turn.compact"
                 && !payload.get("manual_archive").is_some_and(Value::is_object))
         {
@@ -2298,12 +2376,12 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || ((paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation))
+            || ((paper_library_or_document_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation))
                 && payload.get("user_id").and_then(Value::as_u64) != Some(self.owner))
             || (conversation_lifecycle_write(operation)
                 && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                     || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
-            || ((paper_library_read(operation) || paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
+            || ((paper_library_read(operation) || paper_library_or_document_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && scheduled_compaction.is_none()
@@ -2317,6 +2395,7 @@ impl SessionTransport for SqlSession {
                 && !desktop_record
                 && !manual_record
                 && !draft_record
+                && !optimizer_run
                 && !ui_language_record
                 && working_facts_kind.is_none()
                 && !tool_archive
@@ -2337,7 +2416,7 @@ impl SessionTransport for SqlSession {
         }
         let model_routing = matches!(
             operation,
-            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get" | "model_routing.secret.delete"
+            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get" | "model_routing.secret.put" | "model_routing.secret.delete"
         );
         if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
@@ -2352,6 +2431,20 @@ impl SessionTransport for SqlSession {
                     "SQL Sidecar orchestration request escaped the owner-only session"
                 },
             ));
+        }
+        if operation == "model_routing.secret.put" {
+            // Match the rotation receipt to this generation after checking the
+            // session's owner and tenant. Other producers keep their existing gate.
+            let receipt_nonce = command_id.and_then(|id| id.strip_prefix(crate::CREDIT_ROTATION_STAGE_PREFIX));
+            let nonce = payload.get("secret_reference").and_then(Value::as_str)
+                .and_then(|reference| reference.strip_prefix("mrs_"));
+            if payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").and_then(Value::as_str) != Some("")
+                || !exact_lower_hex(nonce, 32)
+                || receipt_nonce != nonce
+            {
+                return Ok(refusal("database_forbidden", "SQL Sidecar credit rotation stage escaped the configured scope"));
+            }
         }
         let mut body = payload.clone();
         if let Some(scope) = live_guidance {
@@ -2399,6 +2492,9 @@ impl SessionTransport for SqlSession {
         }
         if role_operation.is_some() && operation == "task_results.checkpoint" {
             body.insert("_nativeRoleCheckpoint".into(), Value::Bool(true));
+        }
+        if optimizer_run {
+            body.insert(tofu_db::optimizer_run::SQLITE_SCOPE.into(), json!(self.owner));
         }
         if draft_record {
             body.insert("_nativeManualCompaction".into(), Value::Bool(true));

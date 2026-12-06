@@ -7345,8 +7345,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "approve_proposal"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_approve_proposal"
     },
     {
       "method": "POST",
@@ -7363,8 +7363,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "reject_proposal"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_reject_proposal"
     },
     {
       "method": "POST",
@@ -7381,15 +7381,15 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "revert_proposal"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_revert_proposal"
     },
     {
       "method": "POST",
       "path": "/api/v4/optimizer/run-now",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Run the optimizer pipeline now",
+      "summary": "Run the Daily Optimizer for review",
       "tags": [
         "optimizer"
       ],
@@ -7399,8 +7399,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "run_now"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_run_now"
     },
     {
       "method": "GET",
@@ -10376,12 +10376,14 @@
       "tags": [
         "project"
       ],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/api_v1/project.py",
-      "handler": "project_redo"
+      "owner": "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",
@@ -10456,12 +10458,14 @@
       "tags": [
         "project"
       ],
-      "scope": "",
+      "scope": "chat",
       "public": false,
-      "requiredScopes": null,
+      "requiredScopes": [
+        "chat"
+      ],
       "documented": true,
-      "owner": "routes/api_v1/project.py",
-      "handler": "project_undo"
+      "owner": "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+      "handler": "handle"
     },
     {
       "method": "POST",
@@ -11408,6 +11412,24 @@
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
       "handler": "get_observations"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/resources/workspace-move",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Check a workspace move against its saved dependencies",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "get_workspace_move"
     },
     {
       "method": "GET",
@@ -13106,6 +13128,42 @@
       "public": false,
       "documented": true,
       "owner": "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "POST",
+      "path": "/api/v4/trading/sim/fetch-data",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Acquire a reusable snapshot of listed trading prices",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/sim/fetch-progress/<snapshot_id>",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read progress for a trading price snapshot",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
       "handler": "handle"
     },
     {

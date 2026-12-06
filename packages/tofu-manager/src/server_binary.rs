@@ -6,9 +6,9 @@
 //! then installed binaries. Explicit source restarts prepare a fenced Cargo
 //! build before the manager stops the current worker.
 
-use crate::certification::sha256_file;
 use crate::child::{self, Spec};
 use crate::envpolicy::Env;
+use crate::fingerprint::{cached_binary_sha256, BinaryFingerprints, BINARY_FINGERPRINTS_FILE};
 use crate::preparation::{ARTIFACT_PREPARATION_SECONDS, PREFLIGHT_TERMINATION_GRACE};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -86,12 +86,14 @@ pub struct PreparedServer {
     pub binary: PathBuf,
     pub sha256: String,
     pub source_revision: Option<String>,
+    pub(crate) fingerprints_path: PathBuf,
 }
 
 impl PreparedServer {
     pub fn verify(&self) -> Result<(), String> {
+        let mut fingerprints = BinaryFingerprints::load(self.fingerprints_path.clone());
         if is_executable_file(&self.binary)
-            && sha256_file(&self.binary).ok().as_ref() == Some(&self.sha256)
+            && fingerprints.sha256(&self.binary).ok().as_ref() == Some(&self.sha256)
         {
             Ok(())
         } else {
@@ -218,12 +220,13 @@ pub fn prepare_restart(
             binary.display()
         ));
     }
-    let sha256 = sha256_file(&binary)
-        .map_err(|error| format!("Cannot fingerprint {}: {error}", binary.display()))?;
+    let fingerprints_path = project.join("data").join(BINARY_FINGERPRINTS_FILE);
+    let sha256 = cached_binary_sha256(project, &binary)?;
     Ok(PreparedServer {
         binary,
         sha256,
         source_revision,
+        fingerprints_path,
     })
 }
 
@@ -231,7 +234,10 @@ pub fn prepare_restart(
 /// Cargo builds never write to this recovery slot.
 pub fn retain_ready(project: &Path, pid: i64, candidate: &PreparedServer) -> Result<(), String> {
     candidate.verify()?;
-    if sha256_file(&PathBuf::from(format!("/proc/{pid}/exe")))
+    let mut fingerprints =
+        BinaryFingerprints::load(project.join("data").join(BINARY_FINGERPRINTS_FILE));
+    if fingerprints
+        .sha256(&PathBuf::from(format!("/proc/{pid}/exe")))
         .ok()
         .as_ref()
         != Some(&candidate.sha256)

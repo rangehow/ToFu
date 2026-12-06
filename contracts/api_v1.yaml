@@ -34517,9 +34517,8 @@ paths:
       tags:
       - optimizer
       summary: Approve and apply a proposal
-      description: Synchronously applies the proposal's action. Only ``action_type``s whitelisted for
-        auto-apply (see ``lib/optimizer/actions/``) can be approved this way; non-whitelisted action_types
-        are auto-rejected with a reason.
+      description: Approves a reviewed fetch-quality rule and records its expiry atomically. A matching
+        saved approval can be replayed. Proposal kinds lacking an executor return an error.
       parameters:
       - name: proposal_id
         in: path
@@ -34540,16 +34539,21 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - status
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      status:
+                        type: string
+                        const: applied
+                      log_id:
+                        type: string
+                      expires_at:
+                        type: string
+                      detail:
+                        type: string
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34570,6 +34574,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Proposal state or retained action proof conflicts with this operation
           content:
             application/problem+json:
               schema:
@@ -34616,15 +34626,15 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: approve_proposal
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_approve_proposal
   /api/v4/optimizer/proposals/{proposal_id}/reject:
     post:
       operationId: api_v1_optimizer_v4_reject_proposal_3_post
       tags:
       - optimizer
       summary: Reject a proposal
-      description: Marks the proposal as rejected with an optional reason.
+      description: Rejects a proposal awaiting review. Repeating a settled rejection preserves the original reason.
       parameters:
       - name: proposal_id
         in: path
@@ -34645,16 +34655,15 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - status
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      status:
+                        type: string
+                        const: rejected
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34675,6 +34684,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Proposal state or retained action proof conflicts with this operation
           content:
             application/problem+json:
               schema:
@@ -34721,15 +34736,16 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: reject_proposal
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_reject_proposal
   /api/v4/optimizer/proposals/{proposal_id}/revert:
     post:
       operationId: api_v1_optimizer_v4_revert_proposal_4_post
       tags:
       - optimizer
       summary: Revert an applied proposal
-      description: Calls the action's ``revert`` handler; only valid in ``applied`` state.
+      description: Revokes the fetch-quality rule issued by a native approval. The action receipt must
+        confirm the owned rule. Repeating a settled revoke returns its original status.
       parameters:
       - name: proposal_id
         in: path
@@ -34750,16 +34766,17 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - status
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      status:
+                        type: string
+                        const: reverted
+                      log_id:
+                        type: string
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34780,6 +34797,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Proposal state or retained action proof conflicts with this operation
           content:
             application/problem+json:
               schema:
@@ -34826,8 +34849,8 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: revert_proposal
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_revert_proposal
   /api/v4/optimizer/evidence:
     get:
       operationId: getOptimizerEvidence
@@ -34941,10 +34964,16 @@ paths:
       operationId: api_v1_optimizer_v4_run_now_5_post
       tags:
       - optimizer
-      summary: Run the optimizer pipeline now
-      description: 'Synchronously runs analyser → proposer → applier. Body fields: ``dry_run`` (bool,
-        default false), ``window_hours`` (int 1..336, default 24).'
-      parameters: []
+      summary: Run the Daily Optimizer for review
+      description: Runs the metered Rust proposer against the administrator’s saved evidence. A
+        dry run returns proposed actions without creating review rows. Reuse an Idempotency-Key
+        with the same inputs after an unconfirmed response.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           description: OK
@@ -34959,16 +34988,36 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - run_id
+                    - summary
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      run_id:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                      summary:
+                        type: object
+                        required:
+                        - dry_run
+                        - evidence_summary
+                        - proposals
+                        - pending_review
+                        properties:
+                          dry_run:
+                            type: boolean
+                          evidence_summary:
+                            type: object
+                          proposals:
+                            type: array
+                            items:
+                              type: object
+                          pending_review:
+                            type: array
+                            items:
+                              type: object
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34981,6 +35030,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '402':
+          description: Wallet authorization or funds required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '403':
           description: Forbidden
           content:
@@ -34989,6 +35044,18 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: This request identity already binds different inputs
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Evidence exceeds the verified model context
           content:
             application/problem+json:
               schema:
@@ -35008,6 +35075,24 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '501':
+          description: Native execution was not bound to this host
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Evidence or model result could not be validated
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Model or execution unavailable, or the run outcome is still unconfirmed
           content:
             application/problem+json:
               schema:
@@ -35035,7 +35120,7 @@ paths:
         rule: /api/v4/optimizer/run-now
         transport: http
         responseContract: tofu.api/v4
-        summary: Run the optimizer pipeline now
+        summary: Run the Daily Optimizer for review
         tags:
         - optimizer
         scope: admin
@@ -35043,8 +35128,8 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: run_now
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_run_now
   /api/v4/scheduler/tasks:
     get:
       operationId: api_v1_scheduler_v4_list_tasks_0_get
@@ -39749,6 +39834,117 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: get_network_route
+  /api/v4/resources/workspace-move:
+    get:
+      operationId: resource_workspace_move_get
+      tags: [capabilities]
+      summary: Check a workspace move against its saved dependencies
+      description: Uses the saved requirements and the same read-only planner as chat. The returned review selectors require admin access.
+      parameters:
+      - name: workspace
+        in: query
+        required: true
+        description: Exact logical workspace binding root URI
+        schema: {type: string, minLength: 1}
+      - name: destination_node
+        in: query
+        description: Node ID or name. Omit to find an eligible destination.
+        schema: {type: string, minLength: 1}
+      - name: workspace_exec
+        in: query
+        description: Include explicit destination execution approval when available.
+        schema: {type: boolean}
+      responses:
+        '200':
+          description: Proposed binding, execution access, runtime and network readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, workspace_move]
+                    properties:
+                      evidence: {type: string, enum: [proposed_workspace_move]}
+                      workspace_move:
+                        type: object
+                        required: [address, workspace_name, source, destination, execution]
+                        properties:
+                          address: {type: string}
+                          workspace_name: {type: string}
+                          source:
+                            type: object
+                            required: [node, name, path]
+                            properties:
+                              node: {type: string}
+                              name: {type: string}
+                              path: {type: string}
+                          destination:
+                            type: object
+                            required: [node, name, path]
+                            properties:
+                              node: {type: string}
+                              name: {type: string}
+                              path: {type: string}
+                          state: {type: string, enum: [network_approval_required]}
+                          register_destination: {type: boolean}
+                          execution: {type: object}
+                          runtimes: {type: object}
+                          network: {type: object}
+                          review_request: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+        '400':
+          description: Invalid workspace binding or destination selector
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The caller lacks capabilities access
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: The caller or move is denied by policy
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The requested binding or destination does not exist
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: No eligible destination is currently available
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '501':
+          description: Workspace move placement requires a Linux Home
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: The workspace placement decision is unavailable
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/workspace-move
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Check a workspace move against its saved dependencies
+        tags: [capabilities]
+        scope: capabilities
+        public: false
+        requiredScopes: [capabilities]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get_workspace_move
   /api/v4/resources/colab:
     get:
       operationId: resources_colab_list
@@ -55602,8 +55798,7 @@ paths:
       tags:
       - project
       summary: Undo file modifications
-      description: 'Body: ``{taskId|convId, projectPath?}``. ``taskId`` undoes only that round; ``convId``
-        undoes the entire conversation''s changes.'
+      description: Undo an exact native task's retained managed file operation. An optional projectPath must match the recorded root.
       parameters: []
       responses:
         '200':
@@ -55653,6 +55848,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: The file, projection or active operation conflicts with the request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           headers:
@@ -55672,6 +55873,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '501':
+          description: The requested operation has no supported managed file evidence.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
       requestBody:
         required: false
         content:
@@ -55680,7 +55887,7 @@ paths:
               type: object
               additionalProperties: true
       security:
-      - bearerAuth: []
+      - bearerAuth: [chat]
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
         rule: /api/v4/project/undo
@@ -55689,12 +55896,12 @@ paths:
         summary: Undo file modifications
         tags:
         - project
-        scope: ''
+        scope: chat
         public: false
-        requiredScopes: null
+        requiredScopes: [chat]
         documented: true
-        owner: routes/api_v1/project.py
-        handler: project_undo
+        owner: packages/tofu-front-rs/host/src/routes/project_workspace.rs
+        handler: handle
   /api/v4/project/undo-all:
     post:
       operationId: api_v1_project_v4_project_undo_all_12_post
@@ -55802,7 +56009,7 @@ paths:
       tags:
       - project
       summary: Re-apply a previously-undone round
-      description: 'Body: ``{taskId, projectPath?}``.'
+      description: Redo an exact native task's retained managed file operation. An optional projectPath must match the recorded root.
       parameters: []
       responses:
         '200':
@@ -55852,6 +56059,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '409':
+          description: The file, projection or active operation conflicts with the request.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '429':
           description: Too Many Requests
           headers:
@@ -55871,6 +56084,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '501':
+          description: The requested operation has no supported managed file evidence.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
       requestBody:
         required: false
         content:
@@ -55879,7 +56098,7 @@ paths:
               type: object
               additionalProperties: true
       security:
-      - bearerAuth: []
+      - bearerAuth: [chat]
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
         rule: /api/v4/project/redo
@@ -55888,12 +56107,12 @@ paths:
         summary: Re-apply a previously-undone round
         tags:
         - project
-        scope: ''
+        scope: chat
         public: false
-        requiredScopes: null
+        requiredScopes: [chat]
         documented: true
-        owner: routes/api_v1/project.py
-        handler: project_redo
+        owner: packages/tofu-front-rs/host/src/routes/project_workspace.rs
+        handler: handle
   /api/v4/project/rescan:
     post:
       operationId: api_v1_project_v4_project_rescan_14_post
@@ -78023,7 +78242,7 @@ paths:
       operationId: submitTradingReplay
       tags: [trading]
       summary: Submit a scripted historical replay
-      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. A provider source verifies the exchange instrument, then snapshots listed securities and their fee classes before admission. Requires the trading capability.
+      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. A provider source verifies the exchange instrument and freezes the prices and fee classes before admission. An acquired snapshot can be reused with its exact dates. Requires the trading capability.
       requestBody:
         required: true
         content:
@@ -78062,8 +78281,14 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '404':
+          description: The price snapshot is absent from the authenticated owner's records.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '409':
-          description: Replay ID already has different inputs
+          description: Replay ID already has different inputs or the price snapshot still has pending series.
           content:
             application/problem+json:
               schema:
@@ -78075,7 +78300,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
         '422':
-          description: A selected security is unsupported or has no bars in the requested period.
+          description: An instrument is unsupported, has no bars in the requested period, or the price snapshot dates do not match.
           content:
             application/problem+json:
               schema:
@@ -78455,6 +78680,83 @@ paths:
         public: false
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs
+        handler: handle
+  /api/v4/trading/sim/fetch-data:
+    post:
+      operationId: acquireTradingPriceSnapshot
+      tags: [trading]
+      summary: Acquire a reusable snapshot of listed trading prices
+      description: Persists exact unadjusted open and close prices for the authenticated trading owner. A retry with the same snapshot ID and selection resumes from committed series. A change to the selection requires a new ID.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TradingPriceSnapshotRequest' }
+      responses:
+        '200':
+          description: The requested snapshot is ready for replay.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TradingPriceSnapshotEnvelope' }
+        '400': { description: Invalid snapshot ID, listed assets or date range. }
+        '401': { description: Unauthorized. }
+        '403': { description: The trading capability is required. }
+        '409': { description: The ID already identifies a different selection. }
+        '422': { description: A requested instrument is unsupported or has no bars in the range. }
+        '502': { description: The provider or the storage authority returned invalid data. }
+        '503': { description: Acquisition is unavailable. A retry can use the same ID. }
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/fetch-data
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Acquire a reusable snapshot of listed trading prices
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs
+        handler: handle
+  /api/v4/trading/sim/fetch-progress/{snapshot_id}:
+    get:
+      operationId: getTradingPriceSnapshotProgress
+      tags: [trading]
+      summary: Read progress for a trading price snapshot
+      description: Reports the published series for the authenticated trading owner. Missing series can be resumed through fetch-data with the original selection.
+      parameters:
+      - name: snapshot_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Owner-scoped snapshot progress.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TradingPriceSnapshotEnvelope' }
+        '400': { description: Invalid snapshot ID. }
+        '401': { description: Unauthorized. }
+        '403': { description: The trading capability is required. }
+        '404': { description: No snapshot with this ID belongs to the owner. }
+        '502': { description: The storage authority returned invalid data. }
+        '503': { description: Storage unavailable. }
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/sim/fetch-progress/<snapshot_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read progress for a trading price snapshot
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs
         handler: handle
   /api/v4/trading/sim/coverage:
     get:
@@ -98285,6 +98587,9 @@ components:
       - required: [provider_assets]
         properties:
           provider_assets: { type: array }
+      - required: [price_snapshot_id]
+        properties:
+          price_snapshot_id: { type: string }
       properties:
         run_id: { type: string, format: uuid }
         config:
@@ -98303,6 +98608,10 @@ components:
           description: Listed securities whose unadjusted open and close are fetched and frozen by the server. Decisions and fees use the qualified symbol MARKET.CODE.
           items:
             $ref: '#/components/schemas/TradingReplayProviderAsset'
+        price_snapshot_id:
+          type: [string, 'null']
+          format: uuid
+          description: An acquired owner snapshot whose date range exactly matches this scenario. Decisions and fees use the qualified symbol MARKET.CODE.
         decisions:
           type: object
           description: Explicit decisions indexed by the ISO calendar date of a decision step.
@@ -98322,6 +98631,48 @@ components:
       properties:
         market: { type: string, enum: [SH, SZ] }
         code: { type: string, pattern: '^[0-9]{6}$' }
+    TradingPriceSnapshotRequest:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, start_date, end_date, assets]
+      properties:
+        snapshot_id: { type: string, format: uuid }
+        start_date: { type: string, format: date }
+        end_date: { type: string, format: date }
+        assets:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items: { $ref: '#/components/schemas/TradingReplayProviderAsset' }
+    TradingPriceSnapshotProgress:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, status, start_date, end_date, assets]
+      properties:
+        snapshot_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, ready] }
+        start_date: { type: string, format: date }
+        end_date: { type: string, format: date }
+        assets:
+          type: array
+          items: { $ref: '#/components/schemas/TradingPriceSnapshotAssetProgress' }
+    TradingPriceSnapshotAssetProgress:
+      type: object
+      additionalProperties: false
+      required: [symbol, bar_count]
+      properties:
+        symbol: { type: string, pattern: '^(SH|SZ)\.[0-9]{6}$' }
+        bar_count:
+          type: [integer, 'null']
+          minimum: 1
+          description: Null until validated prices have been committed for this symbol.
+    TradingPriceSnapshotEnvelope:
+      type: object
+      additionalProperties: false
+      required: [data, meta]
+      properties:
+        data: { $ref: '#/components/schemas/TradingPriceSnapshotProgress' }
+        meta: { $ref: '#/components/schemas/ResponseMeta' }
     TradingReplayConfiguration:
       type: object
       additionalProperties: false

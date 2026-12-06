@@ -10,6 +10,7 @@ import type {
   ConversationViewModel,
   PlanDecisionViewModel,
 } from '../presentation/conversation-view-model';
+import type { FileChangesCommandRequest } from '../../api/conversation-sync.generated';
 import type { RoundOutlineTranslator } from './round-outline';
 
 export interface ConversationIntent {
@@ -20,6 +21,7 @@ export interface ConversationIntent {
   laneId?: string;
   queueId?: string;
   operation?: string;
+  fileChangesRequest?: FileChangesCommandRequest;
   beforeOrdinal?: number;
   limit?: number;
   /** Direct source for Markdown/injection images without a positional index. */

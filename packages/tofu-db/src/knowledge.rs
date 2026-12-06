@@ -2841,6 +2841,9 @@ fn asset_claim(
     transaction: &mut AuthorityTransaction,
     now_unix_ms: u64,
 ) -> io::Result<Option<Vec<u8>>> {
+    if !read_settings(database, transaction)?.is_some_and(|settings| settings.visual_enrichment) {
+        return Ok(None);
+    }
     let now = seconds(now_unix_ms);
     let stale_before = now - CLAIM_STALE_SECONDS;
     let entries = scan_prefix(

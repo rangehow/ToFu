@@ -65,6 +65,7 @@ pub struct ToolDescriptor {
 /// Unknown tools default fail-closed to `EffectClass::Mutating`.
 pub fn effect_class_for_tool(name: &str) -> EffectClass {
     match name {
+        super::file_effect_inspection::NAME => EffectClass::ReadOnly,
         // Filesystem & search read-only
         "read_file"
         | "read_files"
@@ -142,6 +143,7 @@ pub fn effect_class_for_tool(name: &str) -> EffectClass {
 /// Resolve the dispatch route for any registered ToFu tool name.
 pub fn route_for_tool(name: &str) -> Option<ToolRoute> {
     match name {
+        super::file_effect_inspection::NAME => Some(ToolRoute::Storage),
         // ── Native filesystem, search, shell, patch, git ──────────────────────
         "read_file" | "read_files" | "write_file" | "edit_file" | "multi_edit" | "delete_file"
         | "move_file" | "apply_patch" | "list_dir" | "list_files" | "glob" | "grep_search"
@@ -533,8 +535,8 @@ pub fn builtin_tool_schemas() -> HashMap<String, Value> {
                 "workspace_candidates": tofu_resource_fabric::placement_advice::WorkspaceCandidates::schema(
                     "Select a workspace before dispatching the command. Omit workspace and cwd."
                 ),
-                "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains the registered workspace node must report before starting the command, for example cargo."},
-                "services": {"type": "object", "description": "Map shell names to approved tofu://service addresses or public HTTP(S) URLs. ToFu supplies a local GET URL for HTTP or local host:port for TCP. Use the variable in the command, for example curl --fail \"$DOWNLOAD_URL\".", "additionalProperties": {"type": "string"}},
+                "runtimes": {"type": "array", "items": {"type":"string"}, "description": "Toolchains required to start a registered workspace command, for example cargo. Omit to use the workspace's saved runtimes. An empty list overrides them for this command."},
+                "services": {"type": "object", "description": "Map shell names to approved tofu://service addresses or public HTTP(S) URLs. Omit to use a registered workspace's saved bindings, or pass {} to override them with none. Use the variable in the command, for example curl --fail \"$DOWNLOAD_URL\". ToFu supplies a local GET URL for HTTP or local host:port for TCP.", "additionalProperties": {"type": "string"}},
                 "timeout_seconds": {"type": "number"},
                 "background": {"type":"boolean", "description":"Start a local command without waiting for exit. Requires a saved owner conversation and completion storage."}
             },

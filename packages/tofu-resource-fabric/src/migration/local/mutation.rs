@@ -39,6 +39,18 @@ impl std::fmt::Display for FileDurabilityError {
 
 impl std::error::Error for FileDurabilityError {}
 
+/// The atomic no-replace link did not publish a staged creation.
+#[derive(Debug)]
+pub struct FileCreationConflict;
+
+impl std::fmt::Display for FileCreationConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The file was created by another writer")
+    }
+}
+
+impl std::error::Error for FileCreationConflict {}
+
 pub(super) fn same_entry(before: &Stat, after: &Stat) -> bool {
     before.st_dev == after.st_dev
         && before.st_ino == after.st_ino
@@ -170,7 +182,7 @@ pub(super) fn replace_scoped_edit(
 pub(super) fn replace_journaled_file(
     scope: &ScopedFilesystem<'_>,
     relative: &str,
-    previous: &[u8],
+    previous: Option<&[u8]>,
     content: &[u8],
     stage_name: &str,
     before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
@@ -181,7 +193,9 @@ pub(super) fn replace_journaled_file(
     publish_at(
         directory,
         name,
-        FileSource::ScopedEdit { previous, content },
+        previous.map_or(FileSource::ScopedCreate { content }, |previous| {
+            FileSource::ScopedEdit { previous, content }
+        }),
         Some((scope, relative)),
         Some((stage_name, before_publish)),
     )
@@ -249,6 +263,7 @@ fn matches_image(file: &File, expected: &[u8]) -> io::Result<bool> {
 enum FileSource<'a> {
     Mutation(FileMutation),
     Upload(FileUpload, &'a mut dyn Read),
+    ScopedCreate { content: &'a [u8] },
     ScopedEdit {
         previous: &'a [u8],
         content: &'a [u8],
@@ -285,6 +300,10 @@ fn publish_at(
         Err(Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
+    let journaled_creation = matches!(source, FileSource::ScopedCreate { .. });
+    if journaled_creation && entry.is_some() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
     let open_current = || -> io::Result<File> {
         let initial = entry.as_ref().ok_or(io::ErrorKind::NotFound)?;
         let file = File::from(openat(
@@ -355,6 +374,10 @@ fn publish_at(
             }
             format!("wrote {bytes} bytes")
         }
+        FileSource::ScopedCreate { content } => {
+            output.write_all(content)?;
+            format!("wrote {} bytes", content.len())
+        }
         FileSource::ScopedEdit { previous, content } => {
             use sha2::{Digest, Sha256};
             let expected: [u8; 32] = Sha256::digest(previous).into();
@@ -401,7 +424,13 @@ fn publish_at(
             &directory,
             filename,
             AtFlags::empty(),
-        )?;
+        ).map_err(|error| {
+            if journaled_creation && error == Errno::EXIST {
+                io::Error::new(io::ErrorKind::AlreadyExists, FileCreationConflict)
+            } else {
+                error.into()
+            }
+        })?;
     }
     drop(staged);
     let synced = File::from(directory).sync_all();

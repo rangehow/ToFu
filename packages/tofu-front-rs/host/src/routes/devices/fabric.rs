@@ -406,8 +406,41 @@ async fn build_inventory_with_egress(
     routes: &NativeRoutes,
     owner: i64,
     config: &Map<String, Value>,
-    mut egress: Option<&mut public_page::EgressEvidence>,
+    egress: Option<&mut public_page::EgressEvidence>,
 ) -> Result<Result<Inventory, String>, RouteStorageError> {
+    Ok(capture_inventory(routes, owner, config, egress).await?
+        .and_then(|observed| observed.project(config)))
+}
+
+/// Credential-bound evidence reused when a move provisionally registers a root.
+#[derive(Clone)]
+struct InventoryEvidence {
+    now: f64,
+    native_nodes: Vec<inventory::NativeNodeProjection>,
+    native_manifests: Vec<NodeManifest>,
+    ssh_observations: Vec<SshObservation>,
+    delegated_exports: Vec<tofu_resource_fabric::network::NetworkServiceExport>,
+}
+
+impl InventoryEvidence {
+    fn project(self, config: &Map<String, Value>) -> Result<Inventory, String> {
+        let mut inventory = registered::project_with_ssh_observations(
+            config, self.native_nodes, self.native_manifests, self.ssh_observations, self.now,
+        )?;
+        if !self.delegated_exports.is_empty() {
+            inventory.network_exports.extend(self.delegated_exports);
+            inventory.validate().map_err(|error| error.message)?;
+        }
+        Ok(inventory)
+    }
+}
+
+async fn capture_inventory(
+    routes: &NativeRoutes,
+    owner: i64,
+    config: &Map<String, Value>,
+    mut egress: Option<&mut public_page::EgressEvidence>,
+) -> Result<Result<InventoryEvidence, String>, RouteStorageError> {
     let (records, policy, ssh_observations) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),
@@ -501,19 +534,7 @@ async fn build_inventory_with_egress(
             read_write: false,
         });
     }
-    Ok(registered::project_with_ssh_observations(
-        config,
-        native_nodes,
-        native_manifests,
-        ssh_observations,
-        now,
-    ).and_then(|mut inventory| {
-        if !delegated_exports.is_empty() {
-            inventory.network_exports.extend(delegated_exports);
-            inventory.validate().map_err(|error| error.message)?;
-        }
-        Ok(inventory)
-    }))
+    Ok(Ok(InventoryEvidence { now, native_nodes, native_manifests, ssh_observations, delegated_exports }))
 }
 
 impl NativeRoutes {
@@ -661,6 +682,88 @@ pub(super) async fn get_network_route(
                     _ => StatusCode::BAD_REQUEST,
                 };
                 v4_problem_with_code(method, status, &error.code, &error.message, path, request_id)
+            }
+        }
+    }
+}
+
+/// Check the saved dependencies against a proposed workspace destination.
+pub(super) async fn get_workspace_move(
+    routes: &NativeRoutes,
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+    principal: Option<&AuthContext>,
+    request_id: &str,
+) -> Response<BoxBody> {
+    let Some(owner) = require_owner_id(principal.filter(|p| p.has_scope("capabilities"))) else {
+        return v4_unauthorized(method, path, request_id);
+    };
+    if !tenant_id_str(principal).is_empty() {
+        return v4_problem_with_code(method, StatusCode::FORBIDDEN, "no_access_path",
+            "Workspace move checks require a personal Home.", path, request_id);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (routes, owner, query);
+        v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED, "no_access_path",
+            "Workspace move checks require a Linux Home.", path, request_id)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use tofu_resource_fabric::{error::codes, placement_advice::AdviceRequest, workspace::parse_workspace_uri};
+        let invalid = || v4_bad_request(method, "Provide one workspace binding address and optional destination.",
+            path, request_id);
+        let mut selector = Map::new();
+        for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+            let value = match (key.as_ref(), value.trim()) {
+                ("workspace", uri) if parse_workspace_uri(uri).is_ok_and(|(_, _, relative)| relative.is_empty()) => json!(uri),
+                ("destination_node", node) if !node.is_empty() => json!(node),
+                ("workspace_exec", "true") => json!(true),
+                ("workspace_exec", "false") => json!(false),
+                _ => return invalid(),
+            };
+            if selector.insert(key.into_owned(), value).is_some() {
+                return invalid();
+            }
+        }
+        if !selector.contains_key("workspace") {
+            return invalid();
+        }
+        let Ok(request) = AdviceRequest::parse(&json!({"workspace_move": selector})) else {
+            return invalid();
+        };
+        match routes.advise_resource_placement(owner, request).await {
+            Ok(mut result) => {
+                let Some(movement) = result.get_mut("workspace_move").and_then(Value::as_object_mut) else {
+                    return v4_problem_with_code(method, StatusCode::SERVICE_UNAVAILABLE, codes::CONTRACT,
+                        "The workspace placement decision is unavailable.", path, request_id);
+                };
+                if !principal.is_some_and(|p| p.has_scope("admin")) {
+                    movement.remove("review_request");
+                    if let Some(network) = movement.get_mut("network").and_then(Value::as_object_mut) {
+                        network.remove("service_reviews");
+                    }
+                }
+                crate::routes::v4_json_response_with_headers(
+                    method, StatusCode::OK, &result, request_id, Some("no-store"), &[],
+                )
+            }
+            Err(error) => {
+                let status = match error.code.as_str() {
+                    codes::UNKNOWN_WORKSPACE | codes::UNKNOWN_ALIAS | codes::UNKNOWN_NODE | codes::UNKNOWN_RESOURCE =>
+                        StatusCode::NOT_FOUND,
+                    codes::POLICY_DENIED | codes::AUTH_REQUIRED | codes::UNAUTHORIZED => StatusCode::FORBIDDEN,
+                    codes::NO_CANDIDATE | codes::NO_ACCESS_PATH | codes::NODE_OFFLINE => StatusCode::CONFLICT,
+                    codes::CONTRACT => StatusCode::SERVICE_UNAVAILABLE,
+                    _ => StatusCode::BAD_REQUEST,
+                };
+                let detail = if error.reasons.is_empty() {
+                    error.message
+                } else {
+                    format!("{} {}", error.message, error.reasons.join(" "))
+                };
+                v4_problem_with_code(method, status, &error.code, &detail, path, request_id)
             }
         }
     }

@@ -2,6 +2,7 @@
 /** Semantic latest navigation and commit membership, independent of DOM paging. */
 import { expect, it } from 'vitest';
 import { createTurnState } from '../domain/turn-store';
+import { createClassicConversationRenderers } from './classic-conversation-renderers';
 import { selectConversationViewModel } from '../presentation/conversation-view-model';
 import {
   createConversationSurface,
@@ -744,4 +745,51 @@ it('re-renders an unchanged graph without a DOM write and keeps a streamed delta
       .map(record => `${(record.target as Element).nodeName}@${record.attributeName}`)).toEqual([]);
     expect(answer.textContent).toContain('the streamed rest');
   } finally { observer.disconnect(); surface.dispose(); container.remove(); }
+});
+
+it.each([
+  ['undo', 'undoing'],
+  ['redo', 'redoing'],
+] as const)('emits only the persisted %s request after refreshing a pending Turn', (operation, stateName) => {
+  const container = document.createElement('main');
+  document.body.append(container);
+  const state = createTurnState('conv');
+  const request = { commandId: `previous-${operation}`, expectedProjectionRevision: 7 };
+  state.turnsById.turn = {
+    turnId: 'turn', presentationId: 'turn', conversationId: 'conv', laneId: 'main', runId: '',
+    actor: 'assistant', kind: 'reply', ordinal: 1, status: 'completed', currentAttemptId: 'attempt',
+    projectionRevision: 8, createdAt: 1, updatedAt: 2, settlement: {}, projection: {
+      fileChanges: {
+        blockId: 'files', count: 1, taskId: 'conversation-attempt:attempt',
+        state: stateName, commandId: request.commandId, undoAvailable: false,
+        effect: { resumeRequest: request }, files: [{ path: 'test.txt' }],
+      },
+    },
+  };
+  state.laneOrder.main = ['turn'];
+  const intents: unknown[] = [];
+  const surface = createConversationSurface(container, {
+    ...createClassicConversationRenderers({ renderSafeMarkdownHtml: () => '' }),
+    onIntent: intent => { intents.push(intent); },
+  });
+  const findResume = () => container.querySelector<HTMLButtonElement>(
+    `button[data-conversation-action="resume-file-${operation}"]`,
+  );
+  try {
+    surface.render(selectConversationViewModel(state));
+    expect(intents).toHaveLength(0);
+    const button = findResume();
+    expect(button?.disabled).toBe(false);
+    button!.click();
+    expect(intents).toEqual([expect.objectContaining({
+      type: `resume-file-${operation}`, conversationId: 'conv', turnId: 'turn', fileChangesRequest: request,
+    })]);
+    const turn = state.turnsById.turn!;
+    const invalid = { ...turn, projection: {
+      fileChanges: { ...turn.projection.fileChanges!, effect: {} },
+    } };
+    surface.render(selectConversationViewModel({ ...state, turnsById: { turn: invalid } }));
+    expect(findResume()).toBeNull();
+    expect(intents).toHaveLength(1);
+  } finally { surface.dispose(); container.remove(); }
 });

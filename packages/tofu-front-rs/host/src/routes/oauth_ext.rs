@@ -13,7 +13,7 @@
 //! - `POST` `/api/v4/oauth/accounts/commands`
 
 use crate::auth::AuthContext;
-use crate::routes::http_client::request_bytes;
+use super::oauth_reachability::{self, OAuthEndpoint};
 use crate::routes::{
     is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, require_owner_id,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
@@ -26,9 +26,17 @@ use std::collections::HashSet;
 use tofu_oauth::flow_manager::project_oauth_status;
 use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
+mod account_key_storage;
+mod account_metadata;
+mod credit_registration;
+mod credit_rotation;
+mod kimi_plan_key;
+
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
 const ANTIGRAVITY_PROMPT_MAX_CHARS: usize = 16_384;
+
+mod tier;
 
 enum OAuthExtRoute {
     Status,
@@ -354,42 +362,13 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let probe = |url: &'static str| async move {
-                match request_bytes("GET", url, &[], None, 8, false, 64 * 1024).await {
-                    Ok(r) => {
-                        let location = r.headers.get("location").cloned().unwrap_or_default();
-                        let body_prefix: String =
-                            String::from_utf8_lossy(&r.body).chars().take(500).collect();
-                        let blocked = (r.status == 302
-                            && location.contains("unavailable-in-region"))
-                            || body_prefix.contains("unsupported_country_region_territory");
-                        let detail: String = if r.status == 302 {
-                            location.chars().take(200).collect()
-                        } else {
-                            body_prefix.chars().take(200).collect()
-                        };
-                        json!({
-                            "url": url,
-                            "status": r.status,
-                            "reachable": !blocked,
-                            "blocked": blocked,
-                            "detail": detail,
-                        })
-                    }
-                    Err(e) => json!({
-                        "url": url,
-                        "status": Value::Null,
-                        "reachable": false,
-                        "blocked": false,
-                        "error": e.detail,
-                    }),
-                }
-            };
+            let network = routes.oauth_reachability.as_deref();
+            let owner = u64::try_from(owner).expect("repository owner is positive");
             let (ct, ca, xt, xa) = tokio::join!(
-                probe("https://platform.claude.com/v1/oauth/token"),
-                probe("https://claude.ai/"),
-                probe("https://auth.openai.com/oauth/token"),
-                probe("https://auth.openai.com/"),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::ClaudeToken),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::ClaudeAuth),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::CodexToken),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::CodexAuth),
             );
             let mut results = Map::new();
             results.insert("claude_token".to_owned(), ct);
@@ -567,7 +546,7 @@ pub(crate) async fn handle(
             if provider == "kimi" {
                 return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
                     "device_login_unavailable",
-                    "Native Kimi device authorization is unavailable.", path, request_id));
+                    "Add a Kimi Code API key under Kimi Code in Settings → Subscriptions.", path, request_id));
             }
             if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
                 || !is_human_ui_provenance(auth_ctx, headers, query, owner)
@@ -794,7 +773,10 @@ pub(crate) async fn handle(
                 ));
             }
             let provider = parsed.get("provider").and_then(Value::as_str).unwrap_or("");
-            if !SUBSCRIPTION_PROVIDERS.contains(&provider) {
+            let tier_command = matches!(action, "select_tier" | "clear_tier");
+            if !SUBSCRIPTION_PROVIDERS.contains(&provider)
+                && !(tier_command && super::oauth_accounts::find_spec(provider).is_some())
+            {
                 return Some(v4_bad_request(
                     method,
                     "Unknown subscription",
@@ -822,17 +804,33 @@ pub(crate) async fn handle(
                 }
                 return None;
             }
-            if parsed
+            let Some(expected_revision) = parsed
                 .get("expected_revision")
                 .and_then(is_strict_int)
-                .is_none_or(|v| v < 0)
-            {
+                .filter(|revision| *revision >= 0)
+            else {
                 return Some(v4_bad_request(
                     method,
                     "Expected a nonnegative JSON integer",
                     path,
                     request_id,
                 ));
+            };
+            if tier_command {
+                return Some(tier::commit(
+                    routes,
+                    method,
+                    path,
+                    request_id,
+                    tier::Selection {
+                        owner,
+                        tenant: &super::tenant_id_str(principal),
+                        provider,
+                        expected: expected_revision,
+                        tier: parsed.get("tier").and_then(Value::as_str),
+                        clear: action == "clear_tier",
+                    },
+                ).await);
             }
             if required.contains(&"account_id") {
                 let aid = parsed
@@ -855,6 +853,16 @@ pub(crate) async fn handle(
                     path,
                     request_id,
                 ));
+            }
+            if matches!(action, "rename" | "default" | "remove") {
+                return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
+                    .await;
+            }
+            if matches!(action, "add" | "reauth") && provider == "kimi" && parsed["method"] == "api_key" {
+                return Some(kimi_plan_key::manage(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
+            }
+            if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
+                return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
             None
         }

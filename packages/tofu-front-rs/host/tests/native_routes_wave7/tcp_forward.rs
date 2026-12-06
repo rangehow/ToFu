@@ -80,7 +80,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
-    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&directory.0);
+    let node_reads = Arc::new(super::public_page::NodeListReads {
+        store: store.clone(), count: Default::default(), config_reads: Default::default(),
+    });
+    let routes = NativeRoutes::with_store(node_reads.clone()).with_data_dir(&directory.0);
     let _resource_listener =
         tofu_front_host::resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
             pid == std::process::id()
@@ -610,7 +613,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(plan["storage"]["address"], cwd);
     assert_eq!(plan["execution"]["node"], "tcp-consumer");
     assert_eq!(plan["execution"]["run_command"], json!({
-        "cwd":cwd, "services":{"SERVICE_ADDR":"tofu://service/fixture"}
+        "cwd":cwd, "services":{"SERVICE_ADDR":"tofu://service/fixture"}, "runtimes":[]
     }));
     let alternative = workspace_placement(&directory.0, json!({
         "workspace_candidates":["Home project", "Consumer project", cwd],
@@ -668,6 +671,30 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(proposed["runtimes"]["state"], "available");
     assert_eq!(proposed["network"]["state"], "authorized");
 
+    let before_reads = node_reads.count.load(std::sync::atomic::Ordering::SeqCst);
+    let automatic = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":cwd},
+        "runtimes":["git"],
+        "services":{"SERVICE_ADDR":"tofu://service/fixture"},
+    })).await.unwrap();
+    assert_eq!(node_reads.count.load(std::sync::atomic::Ordering::SeqCst) - before_reads, 1);
+    assert_eq!(automatic, move_advice);
+
+    let move_with_home_service = json!({"workspace_move":{"workspace":cwd}, "services":home_only});
+    let awaiting_access = workspace_placement(&directory.0, move_with_home_service.clone()).await.unwrap();
+    eprintln!("Workspace migration awaiting service access: {} compact JSON bytes", awaiting_access.to_string().len());
+    let pending = &awaiting_access["workspace_move"];
+    assert_eq!(pending["state"], "network_approval_required");
+    assert_eq!(pending["destination"]["node"], "tcp-provider");
+    assert_eq!(pending["execution"]["state"], "authorized");
+    assert!(pending.get("review_request").is_none());
+    let unavailable = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":cwd}, "services":home_only,
+        "runtimes":["missing-toolchain-fixture"],
+    })).await.unwrap_err();
+    assert_eq!(unavailable.code, tofu_resource_fabric::error::codes::NO_CANDIDATE);
+    assert!(unavailable.reasons.iter().any(|reason| reason.contains("missing-toolchain-fixture")));
+
     let blocked = workspace_placement(&directory.0, json!({
         "workspace_move":move_selection,
         "runtimes":["missing-toolchain-fixture"],
@@ -679,18 +706,91 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let review = &proposed["network"]["service_reviews"][0];
     assert_eq!(review["consumer"], "tcp-provider");
     assert_eq!(review["review_request"]["operation"], "extend_named_service_access");
+    assert_eq!(pending["network"]["service_reviews"], proposed["network"]["service_reviews"]);
     assert_eq!(draft_count(), before);
     assert_eq!(store.records.lock().unwrap()[&config], before_config);
     assert!(!provider_root.join("origin.txt").exists());
 
-    fixture_change(
-        address,
-        &owner,
-        json!({
-            "operation":"move_workspace", "workspace_id":workspace, "target_resource_id":resource,
-        }),
-    )
-    .await;
+    fixture_change(address, &owner, pending["network"]["service_reviews"][0]["review_request"].clone()).await;
+    let unblocked = workspace_placement(&directory.0, move_with_home_service).await.unwrap();
+    let unblocked = &unblocked["workspace_move"];
+    assert_eq!(unblocked["destination"]["node"], "tcp-provider");
+    assert_eq!(unblocked["network"]["state"], "authorized");
+    assert!(unblocked.get("state").is_none());
+    assert_eq!(unblocked["review_request"]["selection"]["destination_directory"], resource);
+
+    fixture_change(address, &owner, json!({
+        "operation":"share_tcp_service","service_id":"multi-route","endpoint":endpoint,"audience":"home_commands",
+    })).await;
+    let provider_review = workspace_placement(&directory.0, json!({
+        "workspace":"Provider project","network":"tofu://service/multi-route"
+    })).await.unwrap();
+    fixture_change(address, &owner, provider_review["network"]["review_request"].clone()).await;
+    let consumer_review = workspace_placement(&directory.0, json!({
+        "workspace":"Consumer project","network":"tofu://service/multi-route"
+    })).await.unwrap();
+    assert_eq!(consumer_review["network"]["state"], "approval_required");
+    let preferred_ready = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":"Home project"},
+        "services":{"SERVICE_ADDR":"tofu://service/multi-route"},
+    })).await.unwrap();
+    assert_eq!(preferred_ready["workspace_move"]["destination"]["node"], "tcp-provider");
+    assert!(preferred_ready["workspace_move"]["review_request"].is_object());
+
+    let grants_before = store.records.lock().unwrap()[&config].0["grants"].clone();
+    let requirements = json!({"runtimes":["git"],"services":home_only});
+    fixture_change(address, &owner, json!({
+        "operation":"set_workspace_requirements",
+        "workspace":"Consumer project",
+        "workspace_requirements":requirements,
+    })).await;
+    assert_eq!(store.records.lock().unwrap()[&config].0["grants"], grants_before);
+    eprintln!("Saved workspace requirements: {} compact JSON bytes", requirements.to_string().len());
+    let by_name = json!({"execution":{"run_command":{"workspace":"Consumer project"}}});
+    check_workspace_tcp(&directory.0, &by_name, "tcp-consumer", None).await;
+    let (status, _, stale) = send_raw(address, "POST", reviews, &owner,
+        unblocked["review_request"].to_string().as_bytes()).await;
+    assert_eq!(status, 400, "{stale}");
+
+    let inherited = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":cwd}
+    })).await.unwrap();
+    let inherited = &inherited["workspace_move"];
+    assert_eq!(inherited["destination"]["node"], "tcp-provider");
+    assert_eq!(inherited["runtimes"]["required"], json!(["git"]));
+    assert_eq!(inherited["network"]["state"], "authorized");
+    let (status, _, catalog) = send_raw(address, "GET", "/api/v4/resources", &owner, b"").await;
+    assert_eq!(status, 200, "{catalog}");
+    let workspace = catalog["data"]["resource_center"]["workspaces"].as_array().unwrap().iter()
+        .find(|workspace| workspace["name"] == "Consumer project").unwrap();
+    assert_eq!(workspace["requirements"], requirements);
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("workspace", &cwd).finish();
+    let route = format!("/api/v4/resources/workspace-move?{query}");
+    let before = draft_count();
+    let before_config = store.records.lock().unwrap()[&config].clone();
+    let (status, headers, catalog_preview) = send_raw(address, "GET", &route, &owner, b"").await;
+    assert_eq!(status, 200, "{catalog_preview}");
+    assert_eq!(headers.get("cache-control").map(String::as_str), Some("no-store"));
+    assert_eq!(catalog_preview["data"]["workspace_move"], *inherited);
+    let (status, _, viewer) = send_raw(address, "GET", &route,
+        &[("Authorization", "Bearer route-viewer-token")], b"").await;
+    assert_eq!(status, 200, "{viewer}");
+    assert_eq!(viewer["data"]["workspace_move"]["network"]["state"], "authorized");
+    assert!(viewer["data"]["workspace_move"].get("review_request").is_none());
+    assert_eq!(send_raw(address, "GET", &format!("{route}&workspace_exec=1"), &owner, b"").await.0, 400);
+    assert_eq!(draft_count(), before);
+    assert_eq!(store.records.lock().unwrap()[&config], before_config);
+    assert!(!provider_root.join("origin.txt").exists());
+    fixture_change(address, &owner, catalog_preview["data"]["workspace_move"]["review_request"].clone()).await;
+    let remembered = workspace_placement(&directory.0, json!({"workspace":cwd,"execute":true})).await.unwrap();
+    assert_eq!(remembered["execution"]["run_command"], json!({
+        "cwd":cwd, "runtimes":["git"],"services":home_only,
+    }));
+    check_workspace_tcp(&directory.0, &by_name, "tcp-provider", None).await;
+    let empty_services = workspace_command(&directory.0, &json!({"cwd":cwd,"services":{}}),
+        r#"test -z "${SERVICE_ADDR+x}""#).await;
+    assert!(matches!(&empty_services, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Finished { node, output, .. }
+        if node.as_str() == "tcp-provider" && output.exit_code == Some(0)), "{empty_services:?}");
     assert_eq!(
         std::fs::read(provider_root.join("origin.txt")).unwrap(),
         b"paired workspace"
@@ -817,6 +917,14 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
         home_binding().await.unwrap().unwrap_err().kind(),
         std::io::ErrorKind::PermissionDenied
     );
+    fixture_change(address, &owner, json!({
+        "operation":"revoke_tcp_service", "service_id":"home-only",
+    })).await;
+    let refused = workspace_command(&directory.0, &by_name["execution"]["run_command"],
+        "touch should-not-run-after-revoke").await;
+    assert!(matches!(&refused, tofu_resource_fabric::workspace_execution::WorkspaceExecReply::Refused { .. }),
+        "{refused:?}");
+    assert!(!provider_root.join("should-not-run-after-revoke").exists());
     consumer.kill().await.unwrap();
     provider.kill().await.unwrap();
     replacement.kill().await.unwrap();
@@ -866,7 +974,7 @@ pub(super) async fn workspace_command(
     use tofu_resource_fabric::{
         command_services::CommandServices, network::relay_socket,
         workspace::WorkspaceSelector,
-        workspace_execution::WorkspaceExecRequest,
+        workspace_execution::{WorkspaceExecRequest, WorkspaceRequirementInheritance},
     };
     let services = CommandServices::from_tool(inputs.get("services")).unwrap();
     let request = WorkspaceExecRequest {
@@ -876,6 +984,10 @@ pub(super) async fn workspace_command(
         home_runtime_path: inputs["home_runtime_path"].as_str().map(str::to_owned),
         runtimes: inputs.get("runtimes")
             .map(|value| serde_json::from_value(value.clone())).transpose().unwrap().unwrap_or_default(),
+        inherit: WorkspaceRequirementInheritance {
+            runtimes: inputs.get("runtimes").is_none(),
+            services: inputs.get("services").is_none(),
+        },
         command: command.into(),
         timeout_seconds: Some(15.0),
         home_only: false,
@@ -929,6 +1041,7 @@ async fn stop_workspace_tcp(data: &std::path::Path, cwd: &str, workspace_root: &
         workspace_candidates: None,
         home_runtime_path: None,
         runtimes: Default::default(),
+        inherit: Default::default(),
         command: script.into(),
         timeout_seconds: Some(45.0),
         home_only: false,

@@ -81,6 +81,10 @@ Trading catalogue and provider-history requests use the authenticated
 owner’s exact resource network client. The API accepts search terms, markets,
 security codes and dates. The market adapter owns the fixed Eastmoney origins,
 read-only request format and source-page validation.
+The admin OAuth reachability check uses the same authenticated owner route
+authority with subscription scope. Its four fixed OAuth targets carry no
+credentials, preserve redirect status for region-block detection, and use
+the existing eight-second request timeout and 64 KiB response-body limit.
 
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.

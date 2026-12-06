@@ -182,6 +182,40 @@ export interface ResourceNetworkRouteAdvice {
   };
 }
 
+export interface ResourceWorkspaceMoveScope {
+  workspace: string;
+  destination_node?: string;
+  workspace_exec?: true;
+}
+
+interface WorkspaceMoveRoot {
+  node: string;
+  name: string;
+  path: string;
+}
+
+interface WorkspaceMoveCheck {
+  message?: string;
+  error?: { message: string };
+}
+
+export interface ResourceWorkspaceMoveAdvice {
+  evidence: 'proposed_workspace_move';
+  workspace_move: {
+    address: string;
+    workspace_name: string;
+    source: WorkspaceMoveRoot;
+    destination: WorkspaceMoveRoot;
+    execution: WorkspaceMoveCheck & { state: 'authorized' | 'approval_required' | 'unavailable' };
+    runtimes?: WorkspaceMoveCheck & { state: 'available' | 'unavailable'; required: string[] };
+    network?: WorkspaceMoveCheck & {
+      state: 'authorized' | 'approval_required' | 'unavailable' | 'unchecked';
+      service_reviews?: unknown[];
+    };
+    review_request?: unknown;
+  };
+}
+
 export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
 
 export interface FabricNetworkResourceProvider {
@@ -231,6 +265,7 @@ export interface FabricNodeSummary {
 export interface FabricWorkspaceSummary {
   id: string;
   name: string;
+  requirements?: { runtimes?: string[]; services?: Record<string, string> };
   bindings: Array<{
     alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write';
     uri?: string; primary?: boolean;
@@ -575,6 +610,8 @@ type SingleResourceChangeIntent =
   | { operation: 'register_workspace'; name: string; workspace_root: string; workspace_write?: boolean;
       workspace_exec?: boolean;
       native?: { node_id: string; root_id: string; filesystem_id: string } }
+  | { operation: 'set_workspace_requirements'; workspace: string;
+      workspace_requirements: { runtimes?: string[]; services?: Record<string, string> } }
   | { operation: 'enable_workspace_execution'; workspace: string; alias?: string }
   | { operation: 'move_workspace'; workspace_id: string; target_resource_id: string; alias?: string }
   | { operation: 'rollback_workspace'; change_id: string }
@@ -602,6 +639,17 @@ export type CommandAccessPrerequisiteRequest = Extract<SingleResourceChangeInten
   { operation: 'enable_workspace_execution' | 'share_public_page' | 'share_public_page_from_site' | 'share_named_service' }>
   | ServiceAccessReviewRequest
   | { operation: 'set_public_web_audience'; endpoint: string; scope: 'page' | 'site'; paired_nodes: true };
+
+export interface WorkspaceMoveReviewRequest {
+  operation: 'move_workspace';
+  selection: {
+    workspace: string;
+    destination_node: string;
+    destination_directory: string;
+    placement_digest: string;
+    workspace_exec?: true;
+  };
+}
 
 export type CommandAccessReviewRequest = {
   operation: 'approve_command_access';
@@ -633,7 +681,8 @@ export type ResourceChangeIntent = SingleResourceChangeIntent | {
   follow_delegated_providers: boolean;
 };
 
-export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview | CommandAccessReviewRequest;
+export type ResourceChangeRequest = SingleResourceChangeIntent | DiscoveredResourceReview
+  | CommandAccessReviewRequest | WorkspaceMoveReviewRequest;
 
 export interface ResourceReviewOrigin {
   conversation_id: string;

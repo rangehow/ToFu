@@ -6,6 +6,7 @@ type OptimizerRuntime = {
   _refreshOptimizerPanel(): Promise<void>;
   _optimizerReadEvidence(button: HTMLButtonElement): Promise<void>;
   _optReject(id: string): Promise<void>;
+  _optimizerRunNow(button?: HTMLButtonElement): Promise<void>;
 };
 const vm = await vi.importActual<{
   createContext(globals: object): OptimizerRuntime;
@@ -21,6 +22,10 @@ it('renders native proposals and loads scoped evidence only on request', async (
   const optimizer = {
     proposals: vi.fn(async () => ({proposals: [{
       id: 'history-1', title: 'Retained proposal', status: 'pending_review',
+      created_at: new Date().toISOString(),
+    }, {
+      id: 'fetch-rule', title: 'Proposed fetch-quality rule', status: 'pending_review',
+      action_type: 'block_search_domain', action_args: {domain: 'example.test', ttl_days: 7},
       created_at: new Date().toISOString(),
     }]})),
     evidence: vi.fn(async () => ({
@@ -47,7 +52,10 @@ it('renders native proposals and loads scoped evidence only on request', async (
 
   await context._refreshOptimizerPanel();
   expect(content.textContent).toContain('Retained proposal');
-  expect(count.textContent).toBe('1');
+  expect(count.textContent).toBe('2');
+  const applyButtons = content.querySelectorAll<HTMLButtonElement>('.opt-btn-approve');
+  expect(applyButtons).toHaveLength(1);
+  expect(applyButtons[0].dataset.proposalId).toBe('fetch-rule');
   expect(optimizer.evidence).not.toHaveBeenCalled();
   const evidenceButton = content.querySelector<HTMLButtonElement>('[data-tofu-action="_optimizerReadEvidence(this)"]')!;
   await context._optimizerReadEvidence(evidenceButton);
@@ -60,4 +68,29 @@ it('renders native proposals and loads scoped evidence only on request', async (
   await context._optReject('history-1');
   expect(optimizer.reject).toHaveBeenCalledWith('history-1', 'reviewed');
   expect(debugLog).toHaveBeenCalledWith(expect.stringContaining('rejected'), 'info');
+});
+
+
+it('reuses the optimizer request identity after an unconfirmed response', async () => {
+  const optimizer = {
+    proposals: vi.fn(async () => ({proposals: []})),
+    newRunKey: vi.fn().mockReturnValueOnce('first-run').mockReturnValueOnce('next-run'),
+    runNow: vi.fn()
+      .mockRejectedValueOnce(Object.assign(new Error('Model result is unconfirmed'), {status: 503}))
+      .mockResolvedValue({run_id: 'stored-run', summary: {proposals: [], pending_review: []}}),
+  };
+  const showToast = vi.fn();
+  document.body.replaceChildren();
+  const context = vm.createContext({
+    document, window, runtimeScope: {}, Api: {optimizer},
+    setTimeout: vi.fn(), setInterval: vi.fn(), debugLog: vi.fn(), showToast, console,
+  });
+  vm.runInContext(source, context);
+
+  await Promise.all([context._optimizerRunNow(), context._optimizerRunNow()]);
+  expect(showToast).toHaveBeenCalledWith('Model result is unconfirmed', 'error');
+  expect(optimizer.runNow).toHaveBeenCalledTimes(1);
+  await context._optimizerRunNow();
+  await context._optimizerRunNow();
+  expect(optimizer.runNow.mock.calls.map(([, key]) => key)).toEqual(['first-run', 'first-run', 'next-run']);
 });

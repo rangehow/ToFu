@@ -100,6 +100,10 @@ mod provider_settings;
 mod skill_zip;
 #[path = "support/log_digest.rs"]
 mod log_digest;
+#[path = "support/client_log_relay.rs"]
+mod client_log_relay;
+#[path = "support/mcp_settings_save.rs"]
+mod mcp_settings_save;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]
@@ -198,6 +202,8 @@ mod channel_outbox_workspace;
 mod artifact_pptx_preview;
 #[path = "support/paper_library_reads.rs"]
 mod paper_library_reads;
+#[path = "support/paper_local_discovery.rs"]
+mod paper_local_discovery;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]
@@ -230,6 +236,10 @@ mod antigravity_status;
 #[cfg(unix)]
 #[path = "support/legacy_subscription_directory.rs"]
 mod legacy_subscription_directory;
+#[path = "support/oauth_account_metadata.rs"]
+mod oauth_account_metadata;
+#[path = "support/subscription_credit_rotation.rs"]
+mod subscription_credit_rotation;
 #[path = "support/antigravity_conversation.rs"]
 mod antigravity_conversation;
 #[cfg(unix)]
@@ -267,6 +277,9 @@ mod research_protocol_draft;
 mod research_direction_reads;
 #[path = "support/research_mcp_capabilities.rs"]
 mod research_mcp_capabilities;
+#[cfg(target_os = "linux")]
+#[path = "support/paper_cached_overleaf.rs"]
+mod paper_cached_overleaf;
 #[path = "support/timer_recovery.rs"]
 mod timer_recovery;
 #[path = "support/timer_evaluation.rs"]
@@ -275,6 +288,8 @@ mod timer_evaluation;
 mod timer_model_payer;
 #[path = "support/ui_language.rs"]
 mod ui_language;
+#[path = "support/folder_metadata.rs"]
+mod folder_metadata;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
 #[path = "support/timer_due.rs"]
@@ -573,10 +588,19 @@ fn start_server_at_connection(
     storage_connection: Value,
     configure: impl FnOnce(&Path, &mut Command),
 ) -> RunningServer {
+    start_server_at_connection_using(binary(), root, storage_connection, configure)
+}
+
+fn start_server_at_connection_using(
+    executable: PathBuf,
+    root: PathBuf,
+    storage_connection: Value,
+    configure: impl FnOnce(&Path, &mut Command),
+) -> RunningServer {
     let connection = root.join("storage-connection.json");
     std::fs::write(&connection, storage_connection.to_string()).expect("write connection document");
     let data_dir = root.join("data");
-    let mut command = Command::new(binary());
+    let mut command = Command::new(executable);
     command
         .arg("serve")
         .env_remove("TOFU_INTEGRATION_CHECKOUT")

@@ -705,12 +705,13 @@ impl ApiStoragePort for Wave4MockStore {
                     .to_owned();
                 let mut guard = self.optimizer_proposals.lock().unwrap();
                 let Some(entry) = guard.get_mut(&(owner, pid)) else {
-                    return Ok(Value::Null);
+                    return Ok(json!({"changed":false}));
                 };
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("status".to_owned(), Value::String(status));
+                if payload.get("expected_status").is_some_and(|status| entry["status"] != *status) {
+                    return Ok(json!({"changed":false}));
                 }
-                Ok(entry.clone())
+                entry["status"] = json!(status);
+                Ok(json!({"changed":true}))
             }
             "conversation.settings.update" => {
                 let conv_id = payload
@@ -2109,8 +2110,7 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Knowledge visual_enrichment dynamically falls through.
-    let ks_ft = send_req(
+    let enable_vision = send_req(
         server.addr,
         "POST",
         "/api/v4/knowledge/settings",
@@ -2118,9 +2118,9 @@ async fn billing_knowledge_devices_channels_optimizer_and_myday_expansions() {
         br#"{"visual_enrichment":true}"#,
     )
     .await;
-    assert_eq!(ks_ft.status, 200);
-    assert_eq!(ks_ft.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(enable_vision.status, 501);
+    assert_eq!(enable_vision.json()["code"], "visual_enrichment_unavailable");
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 // ── Test 6: Orchestrations, Paper, Router & Conversations Wave 4 ─────

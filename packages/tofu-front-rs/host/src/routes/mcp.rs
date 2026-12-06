@@ -2,8 +2,8 @@
 //! introspection routes (mirrors `routes/api_v1/mcp.py` + `lib/mcp/{config,transport}.py`):
 //! - `GET` / `HEAD` `/api/v4/mcp/servers` (when 0 servers configured or all
 //!   configured servers are disabled and no recent bridge activity)
-//! - `POST` `/api/v4/mcp/servers` (config upsert; `overleaf`/`xuecheng` fall
-//!   through to clear Python's in-process display-name cache)
+//! - `POST` `/api/v4/mcp/servers` (owner config upsert; the live bridge must
+//!   own Overleaf and Xuecheng settings)
 //! - `DELETE` `/api/v4/mcp/servers/{name}` (when non-split and server is absent
 //!   or disabled with no recent bridge activity)
 //! - `PUT` `/api/v4/mcp/servers/{name}/tools` (when non-split and server is
@@ -83,6 +83,17 @@ fn settings_unavailable(method: &Method, path: &str, request_id: &str) -> Respon
     crate::routes::v4_problem_with_code(
         method, StatusCode::SERVICE_UNAVAILABLE, "mcp_runtime_unavailable",
         "The owner MCP Settings snapshot is unavailable.", path, request_id,
+    )
+}
+
+fn live_settings_required(method: &Method, path: &str, request_id: &str) -> Response<BoxBody> {
+    crate::routes::v4_problem_with_code(
+        method,
+        StatusCode::CONFLICT,
+        "mcp_live_state_unavailable",
+        "The native MCP owner cannot save Overleaf or Xuecheng settings.",
+        path,
+        request_id,
     )
 }
 
@@ -859,7 +870,12 @@ pub async fn handle(
             }
         }
         if is_overleaf_or_xuecheng(&name, &data) {
-            return None;
+            return Some(live_settings_required(method, path, request_id));
+        }
+
+        enum SaveError {
+            BadConfig,
+            NeedsLiveState,
         }
         let cpath = config_path(routes, owner);
         let name_clone = name.clone();
@@ -867,11 +883,17 @@ pub async fn handle(
             &cpath,
             Value::Object(Map::new()),
             true,
-            move |current| -> Result<(Option<Value>, ()), String> {
-                let mut map = match current {
-                    Value::Object(m) => m,
-                    _ => return Err("MCP config is not a JSON object".to_owned()),
+            move |current| -> Result<(Option<Value>, ()), SaveError> {
+                let Value::Object(mut map) = current else {
+                    return Err(SaveError::BadConfig);
                 };
+                if map
+                    .get(&name_clone)
+                    .and_then(Value::as_object)
+                    .is_some_and(|existing| is_overleaf_or_xuecheng(&name_clone, existing))
+                {
+                    return Err(SaveError::NeedsLiveState);
+                }
                 map.insert(name_clone, Value::Object(data));
                 Ok((Some(Value::Object(map)), ()))
             },
@@ -884,8 +906,11 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            Err(JsonFileError::Mutator(msg)) => {
-                return Some(v4_bad_request(method, &msg, path, request_id));
+            Err(JsonFileError::Mutator(SaveError::NeedsLiveState)) => {
+                return Some(live_settings_required(method, path, request_id));
+            }
+            Err(JsonFileError::Mutator(SaveError::BadConfig)) => {
+                return Some(v4_bad_request(method, "MCP config is not a JSON object", path, request_id));
             }
             Err(_) => {
                 return Some(v4_internal_error(

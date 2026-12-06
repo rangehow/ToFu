@@ -1989,7 +1989,7 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
         );
     }
 
-    let optimizer = routes
+    let foreign = routes
         .handle(
             &Method::POST,
             "/api/v4/optimizer/run-now",
@@ -1997,6 +1997,22 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
             &json_hdr,
             Bytes::from_static(b"{}"),
             Some(&admin),
+            "optimizer-foreign",
+        )
+        .await
+        .expect("native optimizer route");
+    assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
+
+    let mut personal_admin = admin.clone();
+    personal_admin.tenant_id = None;
+    let optimizer = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/optimizer/run-now",
+            None,
+            &json_hdr,
+            Bytes::from_static(b"{}"),
+            Some(&personal_admin),
             "optimizer-unbound",
         )
         .await

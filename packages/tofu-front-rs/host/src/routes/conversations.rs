@@ -2274,6 +2274,13 @@ async fn handle_turn_read(
             request_id,
         ));
     }
+    #[cfg(unix)]
+    if let Some(principal) = principal {
+        super::conversations_ext::attach_legacy_file_history_resume(
+            routes, principal, user_id, conv_id, &mut stored,
+        )
+        .await;
+    }
     let Some(obj) = stored.as_object_mut() else {
         return Some(native_storage_error_response(
             method,
@@ -2802,6 +2809,13 @@ async fn handle_turn_history_page(
         .cloned()
         .unwrap_or_default();
     for turn in &mut turns {
+        #[cfg(unix)]
+        if let Some(principal) = principal {
+            super::conversations_ext::attach_legacy_file_history_resume(
+                routes, principal, user_id, conv_id, turn,
+            )
+            .await;
+        }
         adapt_turn_read(turn);
         if !normalize_public_turn(turn) && !snapshot_projection::normalize_legacy(turn) {
             return None;
@@ -7202,6 +7216,26 @@ async fn handle_turn_tool_effect(
             let ref_obj = reference?;
             if row.get("taskId") != ref_obj.get("taskId") {
                 ("unknown", "evidence_conflict")
+            } else if ref_obj.get("kind").and_then(Value::as_str) == Some("project_file_write")
+                && effect.get("recovery").and_then(Value::as_str) == Some("reconcile")
+            {
+                #[cfg(unix)]
+                if let Some(principal) = principal {
+                    super::conversations_ext::inspect_managed_file_effect(
+                        routes,
+                        principal,
+                        user_id,
+                        conv_id,
+                        turn_id,
+                        operation_id,
+                        &Value::Object(ref_obj.clone()),
+                    )
+                    .await
+                } else {
+                    ("unknown", "unsupported")
+                }
+                #[cfg(not(unix))]
+                ("unknown", "unsupported")
             } else {
                 // Prepared filesystem write inspection stays in Python (`inspect_prepared_write`).
                 return None;
@@ -8180,6 +8214,13 @@ async fn handle_sync_snapshot(
         .cloned()
         .unwrap_or_default();
     for turn in &mut turns {
+        #[cfg(unix)]
+        if let Some(principal) = principal {
+            super::conversations_ext::attach_legacy_file_history_resume(
+                routes, principal, user_id, conv_id, turn,
+            )
+            .await;
+        }
         if let Some(tobj) = turn.as_object_mut() {
             let needs_pres = tobj
                 .get("presentationId")

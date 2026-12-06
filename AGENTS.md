@@ -24,71 +24,34 @@ verification.
 
 - A platform Worker, or any task bound to its own task worktree (its start
   directory), works and commits there and saves with `integration_checkpoint`:
-  workspace isolation refuses its writes to every other checkout, a lane
-  included, and `scripts/lane.py` new/restore/use/save refuse inside it. Before
+  workspace isolation refuses its writes to every other checkout. Before
   editing, and again before saving, it merges the shared checkout's branch into
-  that worktree when `git merge-base --is-ancestor <branch> HEAD` fails. The
-  lane and `git_land.py` workflow below serves agents working in the shared
-  checkout; `python3 scripts/lane.py remove <branch>` deletes a lane created by
-  mistake that holds no work.
-- Use isolated worktrees for sustained changes in a shared checkout. Never
-  reset, clean, or replace the shared tree to prepare a task. When other
-  (uncommitted or in-flight) work exists in the workspace, NEVER run
-  workspace-destroying commands such as `git checkout --`, `git checkout
-  <branch>`, `git switch`, `git restore`, `git stash`, `git reset --hard`,
-  or `git clean`: they can silently discard concurrent edits. Create each worktree
-  with `python3 scripts/lane.py new <branch>`: it creates the
-  branch on a fast local disk, recycles a landed lane's checkout, and binds
-  this conversation's project tools to the lane. Relative paths, the default
-  search/find root and `run_command`'s start directory resolve there from the
-  next tool call on; the shared checkout stays a read-only extra root, so an
-  explicit absolute canonical path is mapped to the lane (use `ToFu:path` to
-  read the shared copy). `python3 scripts/lane.py release` returns to the shared
-  checkout, `lane.py use <branch>` binds an existing lane, and `lane.py status`
-  shows the binding. A landing and every `lane.py new` sweep lanes whose branch
-  is already on trunk: a clean checkout is recycled and its branch deleted;
-  unmerged commits keep their checkout and are reported; unmerged working-tree
-  bytes are saved at `refs/tofu/lanes/<branch>` and the checkout is kept for
-  its writer (only `lane.py cleanup --force` recycles it after the save).
-  `lane.py list` shows saved work and `python3 scripts/lane.py restore
-  <branch>` recovers it. `lane.py cleanup` runs the sweep explicitly; the
-  current checkout and a lane bound to a conversation are not swept
-  automatically, so an active writer is never yanked. After every task round
-  that wrote in a lane, its working tree is committed to the lane branch and
-  the shared branch is merged forward; a sync conflict leaves the checkpoint
-  and appears as a next-round `[Trunk sync]` advisory.
-  Commits made in an isolated worktree
+  that worktree when `git merge-base --is-ancestor <branch> HEAD` fails.
+- Use an ordinary Git worktree for sustained changes in a shared checkout
+  (`git worktree add <dir> -b <branch>`). Never reset, clean, or replace the
+  shared tree to prepare a task. When other (uncommitted or in-flight) work
+  exists in the workspace, NEVER run workspace-destroying commands such as
+  `git checkout --`, `git checkout <branch>`, `git switch`, `git restore`,
+  `git stash`, `git reset --hard`, or `git clean`: they can silently discard
+  concurrent edits. After every task round that wrote in a worktree, commit its
+  working tree to the worktree branch; merge the shared branch forward when it
+  moved. Commits made in an isolated worktree
   never reach the current branch by themselves: the
   executing agent (the model — never the human user) must land them itself,
   immediately once the worktree work is finished and verified, not later and
-  never as a hand-off: run `python3 scripts/git_land.py <branch>` from the
-  shared checkout. Unlike `git merge`, it does not refuse when other writers
-  have uncommitted edits in the same files; it carries those edits forward
-  with a three-way merge, recycles a lane's clean checkout for the next lane
-  and deletes the branch. It also sweeps every other lane whose branch is
-  already on trunk (see the lane lifecycle above). Known generated outputs are rebuilt from merged
-  sources; uncommitted sources and their outputs stay uncommitted. Do not
-  reset generated files to unblock it. If it refuses, nothing was changed;
-  follow its printed instruction (merge the current branch into the worktree
-  branch to resolve a real conflict, or rerun after another writer's
-  overlapping lines are committed). Landing uses fast in-memory ORT merge +
-  sub-second structural checks + atomic delta publication (`protected_step` is
-  held only during ~50ms publication, never during test runs; owner decision
-  2026-11-30). Merged-result verification runs asynchronously in the
-  Rust-backed Green Spine (`packages/tofu-workspace` `tofu-land`,
-  `refs/tofu/verified`, inspectable via `python3 scripts/lane.py green`): it
-  batches landed commits, CAS-advances `refs/tofu/verified` when green, and on
-  a reproduced regression bisects in O(log N) over failing nodeids,
-  auto-reverts only the culprit merge (`mainline=1`) while keeping siblings and
-  live uncommitted edits intact, creates `repair/<branch>-<sha>`, and
-  dispatches one repair Turn to the culprit's owner. Pass `--verify` only when
-  explicitly requesting synchronous pre-publication verification. A retriable
-  refusal — branch or generated-output conflict, overlapping uncommitted
-  checkout bytes, index lock, or operation in progress — is recorded by the
-  durable merge queue: the command prints `Queued ...` and exits 0. The queue
-  retries when the branch or shared branch moves and sends the lane's
-  conversation one automatic repair Turn with the printed steps. A permanent
-  refusal changes nothing and exits 1.
+  never as a hand-off. From the target checkout run
+  `tofu-project-cli land <branch> --into <checkout>`
+  (Rust binary: `packages/tofu-project/target/release/tofu-project-cli`;
+  build it with `cargo build --release --manifest-path
+  packages/tofu-project/Cargo.toml` when absent). Preview blockers with
+  `tofu-land --repo <checkout> preview-landing --branch <branch>`
+  (`packages/tofu-workspace/target/release/tofu-land`), and resume an
+  interrupted publication with `tofu-project-cli recover-landing`.
+  The publisher carries concurrent uncommitted edits forward, retains the
+  source branch, and rebuilds generated outputs from merged sources; do not
+  reset generated files to unblock it. The authoritative workflow, refusal
+  codes, durable queue, and Green Spine verification are in
+  `docs/modules/project_integration.md`, "Landing worktree branches".
   A `[Concurrent change]` notice means another conversation's unlanded work
   or a landing touches your files: read their change (the notice prints the
   command) and merge the current branch before verifying. A task is not
@@ -103,22 +66,12 @@ verification.
   `grep -r`: deep `find` walks intermittently return empty.
 - Worktree environment: symlink `node_modules` from the shared checkout (it is
   gitignored); never run `npm install` in a worktree or under `data/`, which
-  re-resolves the shared tree. Run Python tests with the project
-  `.venv/bin/python3` explicitly whenever another environment (e.g. conda for
-  `node`) is on `PATH`; its `python3` makes results invalid evidence. A task
-  worktree's `.venv` is a bridge that resolves the shared checkout's packages;
-  when `make test` reports missing declared `test` dependencies, run
-  `make test-deps` (installs the `pyproject.toml` `test` extra into the shared
-  environment), never an ad-hoc `pip install`. The
-  command environment exports `PYTHONPATH=<shared checkout>`, so in a worktree
-  a `/tmp` probe (or any script that does not put the worktree first on
-  `sys.path`) imports the shared `lib`: prefix `PYTHONPATH=$PWD` and print
-  `lib.__file__` before trusting the result. Put command scratch under
-  `$TMPDIR` (`mktemp -d`), never at a fixed `/tmp/<name>` or beside the
-  checkout: in a task checkout `$TMPDIR` is that checkout's own scratch,
-  removed when its assignment is delivered or discarded. Under
-  heavy host load, fixed test deadlines (test bundling, bundle canary) can
-  expire: rerun those failures serially before attributing them to a change.
+  re-resolves the shared tree. Put command scratch under `$TMPDIR`
+  (`mktemp -d`), never at a fixed `/tmp/<name>` or beside the checkout: in a
+  task checkout `$TMPDIR` is that checkout's own scratch, removed when its
+  assignment is delivered or discarded. Under heavy host load, fixed test
+  deadlines can expire: rerun those failures serially before attributing them
+  to a change.
 - Run Rust Cargo build/test/check/clippy locally in the owning crate. Owner
   decision 2026-11-27: “我们Rust不要采用远端构建了，以后就本地构建就好了。”
   This supersedes the old Hope/DolphinFS requirement and remote rerun rule.
@@ -168,23 +121,19 @@ verification.
 - Add or update the smallest executable specification for the behavior, then
   use a test ladder: smallest relevant tests first, then neighboring contracts,
   then broad gates once the worktree is stable. Do not rerun an unchanged suite.
-  Default Python development checks use `make test TESTS="tests/<owner>/..."`
-  (or `.venv/bin/python3 scripts/verify.py run <paths>`); bare `make test` selects current changes
-  and `make test-plan` explains them. Use direct pytest for case-level debugging
-  or specialized markers; domain, coverage and release gates remain required.
-  In a clean, committed lane, run final test files through
-  `python3 -m lib.project_mod.landing_verification record <test files>` from
-  that lane; it checks the committed revision and records the runs, so later
-  verification of unchanged inputs reuses them.
-  With concurrent writers, report that a full-suite result is a moving target.
+  Run `cargo test --manifest-path packages/<owner>/Cargo.toml [<test>]` for a
+  focused Rust case, or the matching `make test-*` target for a composed path.
+  `make test` runs the root workspace; `make test-full` adds the standalone
+  runtime owners. Use direct `cargo test` for case-level debugging; domain and
+  release gates remain required. With concurrent writers, report that a
+  full-suite result is a moving target.
 - Update the owning current-state document with the change; delete superseded
   plans instead of leaving an archive beside authoritative documentation.
 - Batch mechanical edits, but inspect and test semantic boundaries separately.
   Preserve fault injection, rollback, authority, and user-visible error behavior.
-- Before finishing a tool-heavy task, run
-  `python3 audit_codex_session.py <rollout.jsonl>` when a session path is
-  available. Treat fewer calls as a win only when the same correctness checks
-  and required evidence still pass.
+- Before finishing a tool-heavy task, review the session's tool calls and the
+  required evidence. Treat fewer calls as a win only when the same correctness
+  checks and required evidence still pass.
 
 # High-value entry points
 
@@ -242,9 +191,9 @@ Runtime facts that shortcut diagnosis:
   execution host (`tofu-execution-host`). Process-local state
   (steers, background-command registries, idle checks, swarm sessions) does
   not cross them; an API route that must reach it uses the private execution
-  control (`lib/tasks_pkg/command_control_runtime.py`). Locate a task's
-  process (`py-spy dump --nonblocking <pid>`) and read both processes' logs
-  before blaming a tool. Search logs with `rg -a`.
+  control in `packages/tofu-core-rs/src/engine/serve.rs`, reached through
+  `packages/tofu-server/src/execution.rs`. Locate a task's process and read
+  both processes' logs before blaming a tool. Search logs with `rg -a`.
 - Logs name a shell command by `cmd_bytes`/`cmd_sha256` and its `conv=`/
   `call=` ids, never its text (docs/LOGGING.md, "Commands are logged by
   identity"): grep the call id, and read the text in the transcript
@@ -252,9 +201,9 @@ Runtime facts that shortcut diagnosis:
 - Restart and lifecycle outcomes are recorded only in
   `logs/server-manager.log`; a browser-initiated restart cannot report them.
 - A merged fix is live only after the owning process restarts; storage also
-  needs a matching engine build (`serverctl_pkg.native_engine.source_fingerprint`).
-  Compare the running build with the merged source before concluding a fix
-  failed.
+  needs a matching engine build (`tofu-manager` source fingerprint and the
+  engine's `--build-info`). Compare the running build with the merged source
+  before concluding a fix failed.
 
 - A project's persistent toolchains (TeX Live, a Python/conda env, a CLI) live in
   its root `tofu.toolchains.json`: location on persistent storage (never `/tmp`),
@@ -362,9 +311,10 @@ Five long-term product constraints govern every change in this repo.
      so they never tax startup or idle.
    - A change that affects persistent growth or retention includes a
      measurement and updates the owning operations contract.
-   - `tests/meta/test_hardware_never_limits_work.py` is the executable form of
-     this rule. Changing it requires a new explicit owner decision recorded in
-     the authority doc, never an agent's judgment.
+   - `contracts/resource_policy_v1.json` and
+     `packages/tofu-manager/src/resource_policy.rs` are the executable form of
+     this rule. Changing them requires a new explicit owner decision recorded
+     in the authority doc, never an agent's judgment.
 
 4. **Find commonality before adding machinery.** Chat, Goal and
    specialized deliverables reuse the existing invocation, coordination, Turn

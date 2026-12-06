@@ -8,6 +8,8 @@
 let _optimizerPanelOpen = false;
 let _optimizerPollTimer = null;
 let _optimizerLastRefresh = 0;
+let _optimizerRunKey = null;
+let _optimizerRunInFlight = false;
 
 function toggleOptimizerPanel(e) {
   const panel = document.getElementById("optimizerPanel");
@@ -235,8 +237,10 @@ function _renderOptimizerRow(p) {
 
   let actions = "";
   if (p.status === "pending_review") {
+    const approve = p.action_type === "block_search_domain" ?
+      `<button class="opt-btn opt-btn-approve" data-proposal-id="${id}" data-tofu-action="_optApprove(this.dataset.proposalId)" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>` : "";
     actions = `
-      <button class="opt-btn opt-btn-approve" data-proposal-id="${id}" data-tofu-action="_optApprove(this.dataset.proposalId)" title="${t('optimizer.approveTitle')}">${t('optimizer.approve')}</button>
+      ${approve}
       <button class="opt-btn opt-btn-reject" data-proposal-id="${id}" data-tofu-action="_optReject(this.dataset.proposalId)" title="${t('optimizer.rejectTitle')}">${t('optimizer.reject')}</button>
     `;
   } else if (p.status === "applied") {
@@ -268,7 +272,7 @@ async function _optApprove(id) {
       debugLog(`🧭 Approve failed: ${(data && data.error) || "unknown"}`, "error");
     }
   } catch (e) {
-    debugLog(`🧭 Approve error: ${e.message}`, "error");
+    showToast(e.message, "error");
   }
   _refreshOptimizerPanel();
 }
@@ -293,29 +297,31 @@ async function _optRevert(id) {
     if (data?.status === "reverted") debugLog(`🧭 Optimizer: proposal ${id.slice(0, 12)} reverted`, "success");
     else debugLog(`🧭 Revert failed: ${(data && data.error) || "unknown"}`, "error");
   } catch (e) {
-    debugLog(`🧭 Revert error: ${e.message}`, "error");
+    showToast(e.message, "error");
   }
   _refreshOptimizerPanel();
 }
 
 async function _optimizerRunNow(btn) {
+  if (_optimizerRunInFlight) return;
+  _optimizerRunInFlight = true;
   if (btn) { btn.disabled = true; btn.textContent = t('optimizer.running'); }
   try {
-    const data = await Api.optimizer.runNow({ dry_run: false, window_hours: 24 });
-    if (data?.summary) {
-      const s = data.summary;
-      debugLog(
-        `🧭 Optimizer: produced=${(s.proposals || []).length} applied=${(s.applied || []).length} pending=${(s.pending_review || []).length} reverts=${(s.reverts || []).length}`,
-        "success"
-      );
-    } else {
-      debugLog(`🧭 Run failed: ${(data && data.error) || "unknown"}`, "error");
+    _optimizerRunKey ??= Api.optimizer.newRunKey();
+    const data = await Api.optimizer.runNow({}, _optimizerRunKey);
+    if (!data?.run_id || !data.summary) throw new Error(t('optimizer.runUnconfirmed'));
+    _optimizerRunKey = null;
+    const summary = data.summary;
+    debugLog(`🧭 Optimizer: produced=${summary.proposals.length} pending=${summary.pending_review.length}`, "success");
+  } catch (error) {
+    if ((error.status >= 400 && error.status < 500 && error.status !== 429) || error.code === "optimizer_proposal_invalid") {
+      _optimizerRunKey = null;
     }
-  } catch (e) {
-    debugLog(`🧭 Run error: ${e.message}`, "error");
+    showToast(error.message, "error");
   } finally {
+    _optimizerRunInFlight = false;
     if (btn) { btn.disabled = false; btn.textContent = t('optimizer.runNow'); }
-    _refreshOptimizerPanel();
+    await _refreshOptimizerPanel();
   }
 }
 

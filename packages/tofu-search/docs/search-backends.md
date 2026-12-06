@@ -54,7 +54,17 @@ Firecrawl, Parallel, Tavily or TinyFish (or Claude Agent's model-backed search).
 The provider returns ranked results and LLM-ready excerpts/content; a separate
 `webfetch` tool reads a chosen page. Rate-limit, quota and provider errors fail
 over to another available provider and start a cooldown. No free multi-engine
-fan-out or automatic page-read pass is part of the search call. Parallel's own
+fan-out or automatic page-read pass is part of the search call.
+
+OpenCode Console additionally offers **hosted web search** to a connected
+workspace. A workspace owner enables it once; members need no search API key.
+The workspace is charged **$0.01 per successful search** (failed and rate-limited
+searches are not charged), the provider returns up to eight results with zero
+data retention, and the workspace balance/member spending limits apply. That is
+why an OpenCode client with no personal search key can still search: the
+workspace, not the individual user, is paying. The hosted provider itself is
+proprietary and cannot be self-hosted. Source:
+[Console web search](https://opencode.ai/docs/console/websearch/). Parallel's own
 Search API documents `turbo`/`fast`/`basic`/`advanced` presets, with `fast`
 targeting a one-second budget, cached index content by default, and live fetch
 as a latency-increasing opt-in. Its response is URLs plus compressed excerpts.
@@ -89,12 +99,12 @@ provenance would collapse retrieval and evidence into one unreviewable step.
 
 ## Self-hosted zero-cost stack (2026-12-06)
 
-OpenCode does not necessarily pay for its search providers: the operator
-connects a provider account or sets the provider's API key, and Claude Agent's
-search uses the user's Claude plan. The Exa, Tavily, Parallel, Firecrawl and
-TinyFish indexes are proprietary hosted services; their indexes and ranking
-cannot be self-hosted. No adapter can reproduce their coverage from a local
-process.
+OpenCode has two funding modes: a workspace can enable Console hosted search
+and be charged per successful search, or the operator can connect a provider
+account/API key (Claude Agent search uses the user's Claude plan). The Console
+provider and the Exa, Tavily, Parallel, Firecrawl and TinyFish indexes are
+proprietary hosted services; their indexes and ranking cannot be self-hosted.
+No adapter can reproduce their coverage from a local process.
 
 What can be self-hosted or used without a search bill:
 
@@ -113,10 +123,32 @@ What can be self-hosted or used without a search bill:
   and the vertical domains already registered in Tofu.
 
 The zero-cost Tofu deployment should therefore be: local SearXNG + Mwmbl +
-Marginalia + keyless official APIs + the owner evidence archive + browser /
-Wayback acquisition. Native engine health/probe settlement keeps this stack
-from waiting on dead public engines after the first failure. A hosted Excerpt
-API remains an optional BYOK fast lane, never a product requirement.
+Marginalia + Wikipedia + keyless official APIs + the owner evidence archive +
+browser / Wayback acquisition. Native engine health/probe settlement keeps this
+stack from waiting on dead public engines after the first failure. A hosted
+Excerpt API remains an optional BYOK fast lane, never a product requirement.
+
+### Self-hosted gateway binary
+
+`packages/tofu-search/rust/src/bin/tofu_search_gateway.rs` exposes that stack as
+one local HTTP endpoint:
+
+```sh
+cargo build --release --manifest-path packages/tofu-search/rust/Cargo.toml \
+  --bin tofu-search-gateway
+TOFU_SEARCH_GATEWAY_LISTEN=127.0.0.1:18080 \
+  packages/tofu-search/rust/target/release/tofu-search-gateway
+```
+
+`GET /search?q=...&max_results=6&freshness=week` returns ranked discovery rows
+(`title`, `url`, `snippet`, `source`, `published_date`); `GET /health` reports
+readiness. The process reads the same `TOFU_SEARCH_SEARXNG_URL`, proxy and
+provider environment as the library. It returns discovery rows, not quotation
+evidence: the agent still reads and verifies original pages through the common
+fetch path. A deployment can point the resident `searchEndpoint` at this local
+gateway, so users need no search key and no per-search hosted fee. The
+resident `searchEndpoint` should be the gateway's `/search` URL; an explicit
+endpoint is allowed to be loopback.
 
 **Alternatives rejected:** claiming a self-hosted clone of Exa/Tavily/Parallel
 would reproduce their index; scraping commercial result pages as a free

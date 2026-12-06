@@ -1168,12 +1168,14 @@ export function createToolResultPresentation(
     }
 
     const awaitScopeBadgeHtml = renderAwaitScopeBadgeHtml(round, translate);
-    const queryHtml = renderRepoMapHeaderHtml(round, translate) || header.queryHtml;
     const effectOutcome = toolEffectOutcome(round.executionEffect, stringField(round, 'status'));
-    const { reviews, resultText } = isDeferred ? { reviews: [] } : toolResourceReviewPresentation(
+    const { reviews, resultText, move } = isDeferred ? { reviews: [] } : toolResourceReviewPresentation(
       round.toolName, stringField(round, 'status'), round.executionEffect, round.toolContent,
     );
     if (resultText !== undefined) authoritative = { ...authoritative, text: resultText };
+    const queryHtml = move
+      ? escapeHtmlText(`${move.workspace} · ${move.source} → ${move.destination}`)
+      : renderRepoMapHeaderHtml(round, translate) || header.queryHtml;
     const [review] = reviews;
     const grouped = reviews.length > 1;
     // An unknown effect is named by the header chip and explained by the
@@ -1191,9 +1193,10 @@ export function createToolResultPresentation(
     const hasChoices = reviews.some(item => 'choices' in item);
     const reviewPlan = reviews.map(item => 'request' in item ? item.request : null);
     const fixedReviews = reviewPlan.filter(item => item !== null);
-    const reviewButton = (request: ToolResourceReviewRequest | null, accessibleLabel?: string) => {
+    const reviewButton = (request: ToolResourceReviewRequest | null, accessibleLabel?: string,
+      label = translate('devicesPage.change.review')) => {
       const attribute = request ? 'data-tool-resource-review' : 'data-tool-resource-offer-review';
-      return `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" ${attribute}="${escapeHtmlText(JSON.stringify(request ?? reviewPlan))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(translate('devicesPage.change.review'))}</button>`;
+      return `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" ${attribute}="${escapeHtmlText(JSON.stringify(request ?? reviewPlan))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(label)}</button>`;
     };
     const groupedLabel = grouped ? translate('tool.resourcesRequireApproval') : undefined;
     const reviewHtml = hasChoices || !fixedReviews.length ? '' : grouped
@@ -1235,6 +1238,7 @@ export function createToolResultPresentation(
          ${header.badgeHtml}
          ${awaitScopeBadgeHtml}
          ${reviewHtml}
+         ${move?.request ? reviewButton(move.request, undefined, translate('devicesPage.change.moveWorkspace')) : ''}
          ${header.rightControlsHtml || ''}
        </summary>${requestHtml}`;
     // The mounted renderer requests a summary-only first paint. Avoid JSON

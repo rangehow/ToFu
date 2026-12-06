@@ -272,9 +272,11 @@ occurrence is admissible. Its producing task, conversation, change ID, root, pat
 match the file authority.
 
 A matching committed undo receipt proves **historical file publication**, even if a later user edit, undo or
-root replacement changed current content. With only a prepared intent, the existing root/inode/content
-classifier decides whether publication is proved or an unchanged original plus intact stage proves it has not
-happened. Missing, malformed, ambiguous, conflicting or busy evidence remains unknown. A query tries the
+root replacement changed current content. The native managed Turn endpoint can report this retained receipt
+and the archived intent for a creation that the kernel refused to publish. It reports an unresolved prepared
+intent without either receipt as unknown. The historical prepared-only classifier could use a matching root,
+inode and content or a verified unchanged original and intact stage. Missing, malformed, ambiguous,
+conflicting or busy evidence remains unknown. A query tries the
 inspected file's journal lock without waiting: held means that file's writer is live (`unknown`/`writer_active`;
 writers of other files never make it busy); free, it holds the lock while reading, so the evidence cannot change
 under it. Queries never execute recovery, acknowledge an intent, repeat an append, or modify user files. No
@@ -322,9 +324,9 @@ acceptance; the user checks again. No timer, polling loop or durable browser sta
 
 `inspect_tool_effect` is eagerly callable for durable conversation tasks and absent from storage-free
 assembly. It accepts the exact operation ID and an optional producing Turn (defaulting to the current task's
-Turn); conversation and user come only from task context. It is uncached and uses the same query
-service as HTTP. Its one write is the acknowledgement below, which a repeat leaves unchanged, so its
-declaration is idempotent. Captured write errors and unknown-effect exceptions carry a callable instruction with the
+Turn); conversation and user come only from task context. The native managed resident uses the same
+private journal outcomes as HTTP and verifies the original Attempt's workspace. This native tool is
+read-only. Dispatch acknowledgement below belongs to the historical broader tool. Captured write errors and unknown-effect exceptions carry a callable instruction with the
 producing IDs. A failed inspection is a tool error; a successful query returning `unknown` is an honest
 observation. String patterns declared by tool contracts are enforced at the common argument validator with
 JSON Schema search semantics, rather than copied into this tool.

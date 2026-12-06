@@ -78,6 +78,7 @@ pub mod myday;
 pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
+pub mod oauth_reachability;
 pub mod plan_quota_network;
 mod oauth_codex_store;
 mod oauth_device;
@@ -96,6 +97,7 @@ mod trading_holdings_clear;
 mod trading_holdings_write;
 mod trading_market_coverage;
 mod trading_nav_history;
+mod trading_price_snapshots;
 pub mod trading_provider_history;
 mod trading_replay_jobs;
 mod trading_replays;
@@ -364,6 +366,7 @@ pub struct NativeRoutes {
     trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
     trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
     plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
@@ -399,7 +402,7 @@ pub struct NativeRoutes {
     orchestration_replay: orchestrations_ext::CompletedReplays,
     task_execution: Option<execution::SharedTaskExecutionPort>,
     paper_build_instance: String,
-    local_paper_builds: paper_builds_ext::ActiveLocalBuilds,
+    active_paper_builds: paper_builds_ext::ActivePaperBuilds,
     /// Wake hint for paper-build task settlement. The durable task record in
     /// `paper.build.task.v1` remains the source of truth; this only lets a
     /// caller wait for "something changed" instead of polling a fixed count.
@@ -496,6 +499,7 @@ impl NativeRoutes {
             trading_asset_search: None,
             trading_provider_history: None,
             colab_transport: None,
+            oauth_reachability: None,
             plan_quota_network: None,
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
@@ -531,7 +535,7 @@ impl NativeRoutes {
             orchestration_replay: orchestrations_ext::CompletedReplays::default(),
             task_execution: None,
             paper_build_instance: paper_build_instance(),
-            local_paper_builds: paper_builds_ext::ActiveLocalBuilds::default(),
+            active_paper_builds: paper_builds_ext::ActivePaperBuilds::default(),
             paper_build_settlements: Arc::new(tokio::sync::Notify::new()),
             dispatch_effects: None,
             license_store: OnceLock::new(),
@@ -659,6 +663,16 @@ impl NativeRoutes {
     pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
+        self
+    }
+
+    pub fn with_oauth_reachability(
+        mut self: Arc<Self>,
+        network: Arc<dyn oauth_reachability::OAuthReachability>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("native routes are configured before serving")
+            .oauth_reachability = Some(network);
         self
     }
 
@@ -1270,6 +1284,7 @@ impl NativeRoutes {
             || credentials::claims_mutation(method, path)
             || folders::claims_mutation(method, path)
             || trading_replay_jobs::claims_mutation(method, path)
+            || trading_price_snapshots::claims_mutation(method, path)
             || trading_cash::claims_mutation(method, path)
             || trading_holdings_clear::claims_mutation(method, path)
             || trading_holdings_write::claims_mutation(method, path)
@@ -1614,6 +1629,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_replay_jobs::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_price_snapshots::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }

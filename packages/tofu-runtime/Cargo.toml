@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Native runtime foundation for the Rust-primary Tofu migration"
+description = "Native runtime primitives shared by the server and engine: agent loop contracts, provider wire, SSE, tool assembly, token counting, checkpoints, pricing and process supervision."
 
 [lib]
 path = "src/lib.rs"

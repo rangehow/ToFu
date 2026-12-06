@@ -7,6 +7,7 @@ import {t} from '../../i18n';
 import {subscriptionUsage} from './subscription-usage';
 import {createLifecycleScope} from '../../lifecycle';
 import {currentSettingsReadSession} from './panel-read-session';
+import {kimiCodeLogin} from './kimi-code-login';
 import {
   createSubscriptionAccountView, type AccountCopyKey, type AccountQuota,
   type AccountTextParams,
@@ -324,6 +325,9 @@ export function setKimiAccountDetailActive(active: boolean): void {
     provider: 'kimi', method: 'api_key',
     multiAccount: true, manage: true,
     headingOverride: t('settings.subscriptionAccountMethodKey'),
+    onInventory({revision, total, ready}) {
+      kimiCodeLogin.renderAccounts({revision, total, ready, source: 'inventory'});
+    },
     onInventorySnapshot(snapshot) {
       creditHandle?.syncSnapshot(snapshot);
     },

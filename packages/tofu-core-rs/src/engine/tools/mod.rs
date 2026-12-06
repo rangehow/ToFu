@@ -20,6 +20,7 @@ pub mod browser;
 pub mod command;
 #[cfg(unix)]
 pub(in crate::engine) mod managed_file_write;
+pub(in crate::engine) mod file_effect_inspection;
 pub(super) mod command_background;
 #[cfg(target_os = "linux")]
 pub(super) mod command_background_records;
@@ -1021,6 +1022,15 @@ impl ProductionToolPort {
                 },
             },
             ToolRoute::Storage => match call.name.as_str() {
+                #[cfg(unix)]
+                file_effect_inspection::NAME => match &self.managed_file_write {
+                    Some(binding) => self.run_storage_tool(call, |context| {
+                        file_effect_inspection::run(context, binding, &args, cancel)
+                    }),
+                    None => ToolRun::RefusedBeforeEntry {
+                        reason: "File publication inspection requires an owned managed conversation Turn".into(),
+                    },
+                },
                 "produce_research" => match self.research_discovery_model.as_deref() {
                     Some(model) => self.run_storage_tool(call, |ctx| research_discovery::produce(ctx, model, &args)),
                     None => ToolRun::RefusedBeforeEntry { reason: "Research discovery requires a resident owner-scoped Turn".into() },
@@ -1932,7 +1942,8 @@ mod tests {
         use std::io::{Read, Write};
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            network::relay_socket::{socket_address, HomeWorkspaceCommand, WORKSPACE_EXEC_FRAME},
+            network::relay_socket::{socket_address, HomeWorkspaceCommand, COMMAND_NETWORK_FRAME, WORKSPACE_EXEC_FRAME},
+            workspace::WorkspaceRequirements,
             workspace_execution::WorkspaceExecRequest,
         };
 
@@ -1956,17 +1967,37 @@ mod tests {
             assert!(request.uri.is_empty() && request.selection.is_none());
             assert_eq!(serde_json::to_value(&request.workspace_candidates).unwrap(), json!("registered"));
             assert_eq!(request.home_runtime_path.as_deref(), Some("/usr/bin:/bin"));
-            HomeWorkspaceCommand::new(directory.into(), lease.into())
-                .with_workspace_address(address.into()).send(&stream).unwrap();
-            stream.write_all(address.as_bytes()).unwrap();
+            assert!(request.inherit.runtimes && request.inherit.services);
+            let requirements = WorkspaceRequirements {
+                runtimes: ["git".into()].into(),
+                services: [("DATABASE_ADDR".into(), "tofu://service/db".into())].into(),
+            };
+            let command = HomeWorkspaceCommand::new(directory.into(), lease.into())
+                .with_workspace_address(address.into()).with_inherited_requirements(requirements);
+            command.send(&stream).unwrap();
+            stream.write_all(&command.reply_payload().unwrap()).unwrap();
+            drop(stream);
+
+            let (mut stream, _) = relay.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.read_exact(&mut header).unwrap();
+            let mut payload = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+            stream.read_exact(&mut payload).unwrap();
+            assert_eq!(payload[0], COMMAND_NETWORK_FRAME);
+            assert_eq!(serde_json::from_slice::<Value>(&payload[1..]).unwrap(),
+                json!({"ids":["db"],"pages":[]}));
+            let reply = br#"{"http":[],"tcp":{"db":4321}}"#;
+            stream.write_all(&[0]).unwrap();
+            stream.write_all(&(reply.len() as u16).to_be_bytes()).unwrap();
+            stream.write_all(reply).unwrap();
         });
         let mut port = ProductionToolPort::new(root.clone(), 7, "turn", None, None);
         port.web_config.home_resources = Some(web::HomeResourceEndpoint { data_dir: root.clone(), owner: 7 });
         let call = ToolCall {
             id: "choose".into(), name: "run_command".into(),
             arguments: json!({
-                "workspace_candidates":"registered", "runtimes":["git"], "env":{"PATH":"/usr/bin:/bin"},
-                "command":"printf selected > output",
+                "workspace_candidates":"registered", "env":{"PATH":"/usr/bin:/bin"},
+                "command":"test \"$DATABASE_ADDR\" = 127.0.0.1:4321 && printf selected > output",
             }).to_string(),
         };
         let result = port.run(&call, &CancelToken::new());

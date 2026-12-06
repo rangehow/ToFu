@@ -553,6 +553,24 @@ Spec: `tests/desktop/test_device_waits.py::test_tools_sha_is_identical_across_at
 
 ## Daily Optimizer proposal history
 
+The Rust server evaluates the built-in Daily Optimizer at 03:30 in the host's
+local timezone. The storage authority adopts a single legacy built-in
+in place and preserves its history and pause state. A date identifies one
+model invocation and one scheduler result. The schedule uses a verified
+zero-priced route from the owner's low-cost catalog. Wallet-backed models
+remain available through the administrator's Run now command. Nightly
+proposals enter the same review queue and require approval before taking
+effect. Missed nights leave the last completed run visible. The fixture
+records one 145-byte JSON scheduler result for the successful occurrence on
+each authority, before storage overhead. Replaying the occurrence leaves its
+history count unchanged.
+
+Settings saves the Daily Optimizer switch in `config/features.json`. Feature
+discovery and optimizer write routes resolve the same setting on each request.
+`TOFU_OPTIMIZER_ENABLED` and the historical `OPTIMIZER_ENABLED` are deployment
+overrides. A saved value in `config/features.json` takes precedence over the
+legacy Rust setting in `config/config.json`.
+
 Settings reads saved proposals through `GET /api/v4/optimizer/proposals` and
 `GET /api/v4/optimizer/proposals/{id}` on SQLite and TofuDB. The list keeps the
 status filter and limit. Details include the latest saved action receipt, when
@@ -566,24 +584,36 @@ the most recent receipts available to the proposer. The response identifies
 which rolling-window signals have no native collection binding. Scheduler
 commands and saved action payloads stay outside the evidence response.
 
-`POST /api/v4/optimizer/run-now` requires an administrator and validates the
-requested window and dry-run mode. It returns `optimizer_execution_unavailable`
-until the Rust runtime can collect the evidence, run the proposer and record
-the action outcomes.
-Approval can replay a saved application with its matching, unreverted action
-receipt. An applied status with missing or reverted evidence yields
-`optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
-`optimizer_action_unavailable` until the native configuration executor can
-prove who owns the change and record its effect. Existing receipts do not bind
-the host config revision or establish whether the domain came from the user or
-from the Optimizer. The config-file lock and the database transaction
-protect different writes. A native action owner needs durable intent and
-recovery that tie the exact config delta to its receipt and proposal outcome.
-It also needs a resident search consumer for that committed delta. The
-Optimizer’s Rust evidence, proposal and summary helpers are pure functions.
-The native run still needs owner-scoped evidence collection, a metered
-proposer call and recovery for expired actions that the old runner handled
-before proposing new work, including in dry-run mode.
+`POST /api/v4/optimizer/run-now` accepts administrator requests on the
+selected Rust storage authority. It freezes the evidence and sends a
+tool-free request to the owner's verified low-cost chat model. A paid run
+reserves funds before provider entry and settles once against verified usage.
+Dry runs cover the same model usage and leave the proposal history untouched.
+Other runs save validated proposals for explicit review.
+
+A client-supplied `Idempotency-Key` binds the run to the signed owner, tenant
+and account. Reuse it with the same window and dry-run inputs after an
+unconfirmed response. The saved outcome and wallet settlement can be replayed
+across API restarts. Changing either input under the same key yields a
+conflict. Unconfirmed provider usage remains a pending run and does not
+trigger another model call under that key. Each saved review has a
+deterministic proposal ID, so a retry after an interrupted projection fills
+gaps without creating duplicates. Rejecting a pending proposal is an atomic
+review transition. Retrying the rejection preserves the original review reason.
+
+A confirmed approval of `block_search_domain` stores an owned, expiring
+fetch-quality rule in the optimizer action receipt. The selected storage
+authority writes the receipt and proposal status in one transaction. The
+resident public-page reader combines live rules with the saved Settings list
+and checks it at each public HTTP hop. The store filters expired rules using
+its clock. Search listings, explicit browser navigation and configured
+provider calls keep their own policies.
+
+Repeated approval returns the same receipt and expiry. Reverting uses the
+exact native action receipt and atomically records the reversal. Historical
+application receipts still replay, and reversing a historical rule requires
+its native ownership evidence. This keeps user-managed Settings entries and
+historical actions outside a new proposal's write set.
 
 ## Claude effort and prompt cache
 

@@ -1,5 +1,10 @@
 # Infrastructure and process runtime
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 ## Rust browser restart
 
 The browser registers and decides a lifecycle approval before requesting a
@@ -30,6 +35,21 @@ slot retains one additional executable. The supervisor watchdog recognizes
 the Rust manager manifest as its checkout sentinel. Manager reload compares
 the executable on disk with the running image and re-executes the recorded
 launch path when a new image has been installed.
+
+Restart preparation reports one `restart preparation:` log line with the
+seconds spent in server preparation, storage-engine preflight, frontend
+preflight, resident-service preparation, storage probe, executable verify and
+state persistence, plus one `restart drain:` line for worker shutdown. These
+are the authoritative stage timings when a restart is slow.
+
+Binary SHA-256 values are cached in
+`data/manager-binary-fingerprints.json`, keyed by canonical path and the
+complete file identity (device, inode, size, mtime, ctime). Any replacement or
+write invalidates the entry, so a hit cannot describe different bytes. The
+file is a reconstructible manager cache containing digests only, is rewritten
+atomically and is created with mode 0600. A serve process that logged
+`server.stopped` bounds its Tokio runtime join to two seconds before exiting;
+a blocked task cannot hold the worker until the manager's SIGKILL deadline.
 
 ## Published server releases and application readiness
 

@@ -367,6 +367,7 @@ pub fn resolve_execution_runtime(
     ))
 }
 
+#[cfg(test)]
 fn sha256_file(path: &Path) -> Result<String, String> {
     use std::io::Read;
     let mut file = File::open(path)
@@ -419,7 +420,7 @@ fn prepare_rust_execution_plan(
     binary: &Path,
     environment: &Env,
 ) -> Result<Value, String> {
-    let binary_sha256 = sha256_file(binary)?;
+    let binary_sha256 = crate::fingerprint::cached_binary_sha256(project, binary)?;
     let data_root = datapaths::runtime_base(project, environment).join("data");
     let storage_config = environment
         .get("TOFU_STORAGE_CONNECTION_FILE")
@@ -467,7 +468,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
             "implementation": "rust",
             "backend": backend,
             "binary": binary,
-            "binarySha256": sha256_file(&binary)?,
+            "binarySha256": crate::fingerprint::cached_binary_sha256(&project, &binary)?,
             "dataRoot": data_root,
             "dataDirectory": data_root,
             "storageConfig": storage_config,
@@ -494,7 +495,7 @@ fn prepare_rust_storage_plan(project: &Path, environment: &Env) -> Result<Option
             binary.display()
         ));
     }
-    let binary_sha256 = sha256_file(&binary)?;
+    let binary_sha256 = crate::fingerprint::cached_binary_sha256(&project, &binary)?;
     let tenant_id = match environment
         .get("TOFUDB_TENANT_ID")
         .map(|value| value.trim())

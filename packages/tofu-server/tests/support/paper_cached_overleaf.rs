@@ -11,7 +11,9 @@ use tofu_paper::overleaf_ops::{normalize_mcp_schema_shape, resolve_overleaf_enab
 
 const DISCOVER: &str = "/api/v4/paper/documents/discover";
 const OPEN: &str = "/api/v4/paper/documents/open";
+const SELECT: &str = "/api/v4/paper/documents/select";
 const PROJECT: &str = "91b2d3207f1f24d2bd0af343";
+const ALTERNATE_PROJECT: &str = "ca9fe44d27ac9a9d8bc3a06a";
 const BEARER: &str = "tofu_live_paper_cached_overleaf_fixture";
 const FOREIGN_TENANT_BEARER: &str = "tofu_live_paper_cached_overleaf_wrong_tenant";
 
@@ -115,6 +117,16 @@ fn verify(sqlite: bool) {
         "register-overleaf-fixture",
     );
     let document_id = registered["document_id"].as_str().unwrap();
+    let alternate_source = json!({
+        "source":"overleaf","mcp_server":"paper","project_id":ALTERNATE_PROJECT,
+        "main_file":null,"label":"paper / ca9fe44d",
+    });
+    let alternate = seed(
+        "paper.document.register",
+        json!({"user_id":1,"source":alternate_source}),
+        "register-overleaf-alternate",
+    );
+    let alternate_selected = alternate["source"].clone();
     let (tools, capabilities) = paper_tools();
     let grant = json!({"mcp_server":"paper","project_id":PROJECT,
         "main_file":"sections/main.tex","capabilities":capabilities});
@@ -122,6 +134,9 @@ fn verify(sqlite: bool) {
     other_grant["project_id"] = json!("bbbbbbbbbbbbbbbbbbbbbbbb");
     let mut stale_grant = grant.clone();
     stale_grant["capabilities"]["build"]["contract_hash"] = json!("0".repeat(64));
+    let alternate_grant = json!({"mcp_server":"paper","project_id":ALTERNATE_PROJECT,
+        "main_file":null,"capabilities":capabilities});
+    let switch_grants = json!([grant, alternate_grant]);
     let mut selected = source.clone();
     selected["document_id"] = json!(document_id);
     let mut unresolved = selected.clone();
@@ -152,6 +167,10 @@ fn verify(sqlite: bool) {
         (
             "overleaf-unresolved",
             json!({"paperDocument":unresolved,"paperOverleafSources":[other_grant]}),
+        ),
+        (
+            "overleaf-switch",
+            json!({"paperDocument":selected,"paperOverleafSources":switch_grants}),
         ),
     ] {
         client
@@ -248,6 +267,99 @@ fn verify(sqlite: bool) {
     );
     assert_eq!(opened["document"]["source"], selected);
     assert_eq!(opened["document"]["can_compile"], false);
+    let choices_before = discover("overleaf-switch");
+    let switch = json!({
+        "conv_id":"overleaf-switch","source":"overleaf","mcp_server":"paper",
+        "project_id":ALTERNATE_PROJECT,"main_file":null,
+    });
+    for _ in 0..2 {
+        assert_eq!(post(SELECT, switch.clone())["selected"], alternate_selected);
+    }
+    assert_eq!(
+        choices_before["documents"],
+        json!([selected, alternate_selected])
+    );
+    assert_eq!(choices_before["selected"], selected);
+    let reopened = discover("overleaf-switch");
+    assert_eq!(reopened["documents"], json!([selected, alternate_selected]));
+    assert_eq!(reopened["selected"], alternate_selected);
+    assert_eq!(reopened["overleaf_servers"], json!([]));
+    let opened = post(
+        OPEN,
+        json!({"conv_id":"overleaf-switch","source":reopened["selected"]}),
+    );
+    assert_eq!(opened["document"]["source"], alternate_selected);
+    let settings = client
+        .query(
+            "conversation.get",
+            json!({"conv_id":"overleaf-switch","user_id":1}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let settings = &settings.get("metadata").unwrap_or(&settings)["settings"];
+    assert_eq!(settings["paperDocument"], alternate_selected);
+    assert_eq!(settings["paperOverleafSources"], switch_grants);
+    for (conv, project, main_file, status, code) in [
+        (
+            "overleaf-switch",
+            ALTERNATE_PROJECT,
+            json!("injected.tex"),
+            404,
+            "document_not_found",
+        ),
+        (
+            "overleaf-no-choice",
+            ALTERNATE_PROJECT,
+            Value::Null,
+            404,
+            "document_not_found",
+        ),
+        (
+            "overleaf-disabled",
+            PROJECT,
+            json!("sections/main.tex"),
+            503,
+            "overleaf_unavailable",
+        ),
+        (
+            "overleaf-stale",
+            PROJECT,
+            json!("sections/main.tex"),
+            404,
+            "document_not_found",
+        ),
+        (
+            "overleaf-unresolved",
+            "bbbbbbbbbbbbbbbbbbbbbbbb",
+            json!("sections/main.tex"),
+            404,
+            "document_not_found",
+        ),
+    ] {
+        let rejected = request_with_body(
+            server.address,
+            "POST",
+            SELECT,
+            Some(BEARER),
+            &json!({"conv_id":conv,"source":"overleaf","mcp_server":"paper",
+                "project_id":project,"main_file":main_file})
+            .to_string(),
+        );
+        assert_eq!(json_response(&rejected, status)["code"], code);
+    }
+    let foreign_select = request_with_body(
+        server.address,
+        "POST",
+        SELECT,
+        Some(FOREIGN_TENANT_BEARER),
+        &switch.to_string(),
+    );
+    assert_eq!(
+        json_response(&foreign_select, 404)["code"],
+        "document_not_found"
+    );
+    assert_eq!(discover("overleaf-switch")["selected"], alternate_selected);
     let foreign_discovery = request_with_body(
         server.address,
         "POST",
@@ -304,7 +416,12 @@ fn verify(sqlite: bool) {
     ] {
         let result = discover(conv);
         assert!(result["selected"].is_null(), "{result}");
-        assert_eq!(result["documents"], json!([]));
+        let offered = if conv == "overleaf-no-choice" {
+            json!([selected])
+        } else {
+            json!([])
+        };
+        assert_eq!(result["documents"], offered);
         assert_eq!(result["overleaf_servers"], json!([]));
         if conv != "overleaf-no-choice" {
             assert!(
@@ -320,6 +437,6 @@ fn verify(sqlite: bool) {
     assert_eq!(
         std::fs::read(&wire).unwrap(),
         cached_wire,
-        "no MCP call or list may be made by discovery/open"
+        "discovery, selection and reopen use only the cached MCP catalog"
     );
 }

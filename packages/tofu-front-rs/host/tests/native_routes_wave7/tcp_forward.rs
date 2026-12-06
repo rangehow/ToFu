@@ -764,7 +764,7 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let workspace = catalog["data"]["resource_center"]["workspaces"].as_array().unwrap().iter()
         .find(|workspace| workspace["name"] == "Consumer project").unwrap();
     assert_eq!(workspace["requirements"], requirements);
-    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("workspace", cwd).finish();
+    let query = url::form_urlencoded::Serializer::new(String::new()).append_pair("workspace", &cwd).finish();
     let route = format!("/api/v4/resources/workspace-move?{query}");
     let before = draft_count();
     let before_config = store.records.lock().unwrap()[&config].clone();

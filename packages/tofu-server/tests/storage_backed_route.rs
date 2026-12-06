@@ -85,6 +85,8 @@ mod trading_holdings_clear;
 mod trading_sim_archive;
 #[path = "support/conversation_diagnostic.rs"]
 mod conversation_diagnostic;
+#[path = "support/optimizer_reads.rs"]
+mod optimizer_reads;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

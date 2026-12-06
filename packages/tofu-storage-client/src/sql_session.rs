@@ -477,6 +477,7 @@ fn supported_kind(
         | "compaction_archive.create"
         | "compaction_archive.update_summary"
         | "model_routing.commit"
+        | "model_routing.secret.put"
         | "model_routing.secret.delete"
         | "turn.append_settled"
         | "turn.create_pair"
@@ -2337,7 +2338,7 @@ impl SessionTransport for SqlSession {
         }
         let model_routing = matches!(
             operation,
-            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get" | "model_routing.secret.delete"
+            "model_routing.get" | "model_routing.commit" | "model_routing.secret.get" | "model_routing.secret.put" | "model_routing.secret.delete"
         );
         if (model_routing || role_admission || role_operation.is_some() || discovery_review)
             && payload.get("tenant_id").is_some_and(|tenant| tenant != "")
@@ -2351,6 +2352,17 @@ impl SessionTransport for SqlSession {
                 } else {
                     "SQL Sidecar orchestration request escaped the owner-only session"
                 },
+            ));
+        }
+        if operation == "model_routing.secret.put"
+            && (payload.get("owner_user_id").and_then(Value::as_u64) != Some(self.owner)
+                || payload.get("tenant_id").and_then(Value::as_str) != Some("")
+                || !exact_lower_hex(payload.get("secret_reference").and_then(Value::as_str)
+                    .and_then(|reference| reference.strip_prefix("mrs_")), 32))
+        {
+            return Ok(refusal(
+                "database_forbidden",
+                "SQL Sidecar secret stage escaped the configured model-routing owner",
             ));
         }
         let mut body = payload.clone();

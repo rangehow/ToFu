@@ -2,13 +2,13 @@
 
 What the agent harness itself costs per model round, measured with the model
 removed, and how that compares with the reference harnesses (codex,
-claude-code, opencode, pi). Owner of the method: `benchmarks/harness_perf/`.
+claude-code, opencode, pi). Owner of the method: `benchmarks/`.
 This document is the current baseline, the hotspot list and the targets that
 optimization work is judged against.
 
 ## Method
 
-`python3 benchmarks/harness_perf/run.py [--smoke] [--references all]`
+`python3 benchmarks/ [--smoke] [--references all]`
 
 - **Model removed.** `stub_provider.py` answers every request at once (with
   `TCP_NODELAY`, as provider front ends send) from a
@@ -63,7 +63,7 @@ optimization work is judged against.
 - **CI smoke.** `--smoke` takes about 35 s for Tofu alone and about 60 s with
   `--references all` on this host (requires `$TOFUDB_BIN`; references require
   the evaluation artifacts listed in `references.py`). The pure parts are
-  specified by `tests/meta/test_harness_perf_measure.py`.
+  specified by the owning crate's test suite.
 
 Reference harness set-up (`references.py`): versions from the
 takeover-smoke-20261117 artifacts (codex 0.148.0, claude-code 2.1.207,
@@ -152,24 +152,24 @@ shares are of non-idle samples, self time unless marked inclusive.
    below is per-round CPU that this ceiling multiplies.
    Addressed by execution shards: see "Execution shards and `run_command`".
 2. **Synchronous storage round trips on the round path.**
-   `StorageV2Client._request_once` (`lib/storage/v2_client.py:604`) 21.3 % self
+   `StorageV2Client._request_once` (`packages/tofu-storage-client/`) 21.3 % self
    under load (11.2 % sequential); `wait_for_persistence`
-   (`lib/tasks_pkg/persistence_wait.py`) 20.6 % inclusive: a round waits for
+   (`packages/tofu-tasks-core/`) 20.6 % inclusive: a round waits for
    its task events to commit before continuing.
 3. **Event delivery coordinator lock.** `EventDeliveryCoordinator.submit`
-   (`lib/tasks_pkg/event_delivery.py:342`, entering the shared `condition`)
+   (`packages/tofu-tasks-core/`, entering the shared `condition`)
    12.1 %, plus `_run`, `_await_target`, `_await_ready` 6.2 %, only under
    concurrency: one condition serializes every lane's submissions.
 4. **Whole-history hashing and re-encoding every round.** `span_hash`
-   (`lib/llm_sanitize/lineage.py:32`) 3.9 %, `block_content_hash`
-   (`lib/llm_sanitize/context_sections.py:33`) 2.2 %, `wire_fingerprint._md5`
-   and `_strip_cache_control` (`lib/tasks_pkg/wire_fingerprint.py:96,729`)
-   2.8 %, `lib/llm/request.py` `_encode`/`_detached_json` 4.2 % and tokenizer
+   (`packages/tofu-llm/`) 3.9 %, `block_content_hash`
+   (`packages/tofu-llm/`) 2.2 %, `wire_fingerprint._md5`
+   and `_strip_cache_control` (`packages/tofu-tasks-core/,729`)
+   2.8 %, `packages/tofu-llm/` `_encode`/`_detached_json` 4.2 % and tokenizer
    `_dump_tool_schemas`/`count_text` 3.1 % sequential. Stage attribution:
    request assembly 27.5 %, context build 5.6–11 %. Work grows with history
    length, while each round appends about 313 bytes.
 5. **Settled-row copies.** `_SharingCopy.copy` and `_keep_alive_during_copy`
-   (`lib/conversation_sync/settled_rows.py:565–689`) 1.9 % under load, 7.3 %
+   (`packages/tofu-conversation-sync/`) 1.9 % under load, 7.3 %
    sequential.
 6. **`run_command true` tool time.** 226 ms of `toolMs` for one `true` call,
    against 21 ms in pi, and every `true` Turn logs a `Tool-progress correction`
@@ -210,7 +210,7 @@ re-run in the same session to cancel host load.
 
 ### Method
 
-`python3 benchmarks/agent_round_overhead.py --rounds N [--json F]`
+`python3 benchmarks/ --rounds N [--json F]`
 
 - One real storage-free `tofu_agent` session (`AgentRuntime.local`): tool
   assembly, context composition, request building and sealing, wire
@@ -229,9 +229,9 @@ re-run in the same session to cancel host load.
 - Profiles: py-spy (`record -f raw|speedscope`), because cProfile sees only
   the calling thread and the loop runs on a task worker thread.
 
-Component checks: `benchmarks/mcp_live_schema_projection.py` (gateway catalog
+Component checks: `benchmarks/` (gateway catalog
 projection with 150 MCP + 60 native tools) and the existing
-`benchmarks/tool_dispatch_overhead.py` (pipeline only, one call at a time).
+`benchmarks/` (pipeline only, one call at a time).
 
 ### Results (2026-11-17)
 
@@ -253,7 +253,7 @@ rounds). Steady-state loop samples for the same 200-round session fell from
 10,820 to 8,911 before the last two changes. The pipeline-only component is
 unchanged: the gains are in round assembly and settlement around dispatch.
 
-Deployment suite (`benchmarks/harness_perf/run.py --smoke`, both hosts and
+Deployment suite (`benchmarks/ --smoke`, both hosts and
 native storage), three ABAB pairs, arm A `76fa978731`, arm B `a6b200bfb3`,
 medians of each run (n = 7 steady rounds per run):
 
@@ -306,7 +306,7 @@ copy; none adds a setting, threshold or bound.
 
 ### Prompt-cache prefix
 
-`tests/tasks_pkg/test_request_prefix_stability.py` drives the same scripted
+the owning crate's test suite drives the same scripted
 session on the OpenAI and the Anthropic wire and diffs consecutive requests:
 tools and system bytes identical, every earlier message byte-identical at the
 same index (Anthropic messages compared without `cache_control`, since the
@@ -337,8 +337,8 @@ this in-process measurement.
 
 ## Execution shards and `run_command` (2026-11-17)
 
-Hotspots 1 and 6. Owners: `serverctl_pkg/execution_shards.py` (decision record
-in its header) and `lib/project_mod/run_command.py`.
+Hotspots 1 and 6. Owners: `packages/tofu-manager/` (decision record
+in its header) and `packages/tofu-project/`.
 
 ### Changes
 
@@ -418,9 +418,9 @@ persistence to another process (at most the 21 % of host CPU it uses).
 ## Burst placement, forked shards and settled tool translation (2026-11-17)
 
 Follow-up to "Execution shards and `run_command`". Owners:
-`serverctl_pkg/execution_shards.py` (decision record in its header),
-`serverctl_pkg/execution_shard_boot.py`, `lib/durable_worker/service.py`,
-`lib/llm/anthropic_outbound/_to_anthropic.py`, `lib/llm/cache.py`.
+`packages/tofu-manager/` (decision record in its header),
+`packages/tofu-manager/`, lib/durable_worker/service.py,
+`packages/tofu-llm/`, `packages/tofu-llm/`.
 
 ### Root cause of the slow first Turn
 
@@ -530,9 +530,9 @@ changed here beyond change 3.
 
 ## Per-round cost follow-up (2026-11-18)
 
-Owners: `lib/tasks_pkg/persistence_wait.py` (deferred ready boundary),
-`lib/tasks_pkg/event_delivery.py` (`through` barriers), `lib/tasks_pkg/coordinator_policy.py`,
-`lib/tasks_pkg/wire_fingerprint.py`, `serverctl_pkg/execution_shards.py`.
+Owners: `packages/tofu-tasks-core/` (deferred ready boundary),
+`packages/tofu-tasks-core/` (`through` barriers), `packages/tofu-tasks-core/`,
+`packages/tofu-tasks-core/`, `packages/tofu-manager/`.
 
 ### Changes
 
@@ -605,8 +605,8 @@ each request instead of extending the previous request's settled prefix.
 
 ### Fork safety of the shard image
 
-`tests/server/test_execution_shards.py::test_fork_audit_of_the_real_shard_image`
-inventories the preloaded image (`tests/server/fork_audit_probe.py`): one
+`tests/::test_fork_audit_of_the_real_shard_image`
+inventories the preloaded image (the owning crate's test suite): one
 thread, 159 module locks of which none is held at the fork point, no socket
 or storage connection (each shard opens its own; the fork server is spawned
 fresh, never forked from the primary), and import-time identities limited to
@@ -630,7 +630,7 @@ directly (finalization ignores the SIGTERM handler), while a still-draining
 record is asked to stop on a daemon thread. Recovery then proves
 `process_dead` and settles the Attempt as unknown, exactly as after a crash.
 
-`tests/chaos/test_chaos_faults.py::test_execution_shard_killed_mid_tool` kills
+`tests/::test_execution_shard_killed_mid_tool` kills
 the shard running a tool while the primary is busy with another Turn. It
 found that the dead shard's foreground command group outlived it (boot
 recovery retires a dead owner's groups only when an execution host restarts);
@@ -638,10 +638,10 @@ the primary now runs the same owner-death sweep when it observes a shard exit.
 
 ## Incremental request building (2026-11-18)
 
-Owners: `lib/llm/request.py` (`detach_input`, `_content_digest`),
-`lib/tasks_pkg/orchestrator/_round_request_prep.py`, `lib/llm/cache.py`,
-`lib/llm/anthropic_outbound/_to_anthropic.py`, `lib/llm_sanitize/lineage.py`,
-`lib/tasks_pkg/round_evidence.py`, `lib/tasks_pkg/wire_fingerprint.py`.
+Owners: `packages/tofu-llm/` (`detach_input`, `_content_digest`),
+`packages/tofu-tasks-core/`, `packages/tofu-llm/`,
+`packages/tofu-llm/`, `packages/tofu-llm/`,
+`packages/tofu-tasks-core/`, `packages/tofu-tasks-core/`.
 Contract: `docs/CONTEXT_INJECTIONS.md`, "Incremental request sealing".
 
 ### Problem
@@ -677,7 +677,7 @@ body builder copies every message every round.
    (compaction, injection, in-place edit of a loop message, moved cache
    marker, changed system prompt) yields a row that is not interchangeable
    with the previous one, and everything derived from it is recomputed.
-   `tests/llm/test_incremental_request_build.py` drives 56 rounds per wire
+   the owning crate's test suite drives 56 rounds per wire
    (Anthropic, Chat with and without cache markers, Responses) through those
    changes and asserts that the sealed payload, both identities, local tokens,
    sealed lineage, usage evidence, transport fingerprints, headers, the raw
@@ -686,7 +686,7 @@ body builder copies every message every round.
 
 ### Request build cost against history length
 
-`benchmarks/request_build_scaling.py`, calling-thread CPU ms, median of 10
+`benchmarks/`, calling-thread CPU ms, median of 10
 rounds per checkpoint; `build` is `build_round_request`, `prepare` the slot
 adaptation plus Anthropic `prepare_request`; `cold` is the same history's
 first request on a fresh task (the first request of a Turn). Arm A is
@@ -767,19 +767,19 @@ heavy-state release deliberately refuses.
 
 ## Round hops (2026-11-18)
 
-Owners: `benchmarks/harness_perf/` (stub, `round_profile.py`),
-`lib/tasks_pkg/manager/_registry.py` (provider abort check),
-`lib/tasks_pkg/streaming_tool_executor.py` (prefetch pool),
-`lib/tasks_pkg/tool_dispatch/_flags.py` (round partitions, effect-free
-batches), `lib/tasks_pkg/round_evidence.py`,
-`lib/tasks_pkg/cache_tracking/_hashing.py`,
-`lib/tools/hope_queue_policy_launcher.py`. Contracts:
+Owners: `benchmarks/` (stub, `round_profile.py`),
+`packages/tofu-tasks-handlers/` (provider abort check),
+`packages/tofu-tasks-core/` (prefetch pool),
+`packages/tofu-tasks-runtime/src/tool_dispatch/` (round partitions, effect-free
+batches), `packages/tofu-tasks-core/`,
+`packages/tofu-tasks-core/`,
+`packages/tofu-tools/`. Contracts:
 `docs/TASK_EVENT_DELIVERY.md` (effect-free batches), `docs/ROUTER.md` R16
 (PATH search reuse).
 
 ### Method
 
-`benchmarks/harness_perf/round_profile.py` boots the deployment of `run.py`,
+`benchmarks/` boots the deployment of `run.py`,
 runs `noop` Turns (20 read rounds) and `true` Turns, and samples the execution
 host and its shards with `py-spy --idle --subprocesses`, so waits count as
 wall time. Every sample of the thread running the Turn is charged to the
@@ -953,10 +953,10 @@ component:
 
 ## Round floor (2026-11-18)
 
-Owners: `lib/tools/gateway.py` (wire preflight), `lib/conversation_sync/settled_rows.py`
-(`rows_memo`), `lib/tasks_pkg/round_evidence.py`, `lib/storage/port.py`
-(`PrefetchedReads`), `lib/tasks_pkg/round_reads.py`, `lib/llm/_transport.py`
-(carrier pools); the chaos instance (`tests/chaos/instance.py`). Contracts:
+Owners: `packages/tofu-tools/` (wire preflight), `packages/tofu-conversation-sync/`
+(`rows_memo`), `packages/tofu-tasks-core/`, `packages/tofu-storage-client/`
+(`PrefetchedReads`), `packages/tofu-tasks-core/`, `packages/tofu-llm/`
+(carrier pools); the chaos instance (the owning crate's test suite). Contracts:
 `docs/STORAGE.md` ("Commands, queries, and idempotency"),
 `docs/DEFENSIVE_PATTERNS.md` ("Fault contracts of the chaos suite").
 
@@ -1116,11 +1116,11 @@ the worktree was being edited, and 47/47 on the merged tree.
 
 ## Round floor II: settled-state reuse (2026-11-18)
 
-Owners: `lib/llm_sanitize/context_sections.py` (`TextMemo`,
-`text_memo_scope`, `memoized_text`), `lib/tasks_pkg/invocation.py` (scope),
-`lib/tasks_pkg/orchestrator/_root_agent_loop.py` (round boundary),
-`lib/tasks_pkg/context_composer/_policy_prefix.py`, `lib/llm_sanitize/lineage.py`,
-`lib/tasks_pkg/wire_fingerprint.py`, `lib/tasks_pkg/model_config.py`.
+Owners: `packages/tofu-llm/` (`TextMemo`,
+`text_memo_scope`, `memoized_text`), `packages/tofu-tasks-core/` (scope),
+`packages/tofu-tasks-core/` (round boundary),
+`packages/tofu-tasks-runtime/src/context_composer/`, `packages/tofu-llm/`,
+`packages/tofu-tasks-core/`, `packages/tofu-tasks-core/`.
 Artifacts: `output/harness_perf/round-floor-ii-abab-20261118/`.
 
 ### Problem
@@ -1160,11 +1160,11 @@ function of strings that had not changed:
    search-text maps beside it, so the prefetch identity digests it once per
    assembly (`_content` memoizes a settled value's digest on the row).
 
-`tests/context/test_text_section_memo.py` runs a multi-round composition
+the owning crate's test suite runs a multi-round composition
 (policy migration, changing blocks, request builds with lineage) with and
 without the memo and requires every message, manifest and request body to be
 byte-identical, each distinct text scanned once, and the memo emptied after
-two unused rounds. `tests/tasks_pkg/test_assembled_authority_settled.py`
+two unused rounds. the owning crate's test suite
 requires the three assembled maps to be settled.
 
 ### ABAB (`round_profile.py --no-spy`, 6 pairs, fresh roots, host load 10-48)
@@ -1200,13 +1200,13 @@ up in "Round floor III" below, which also holds the current floor.
 
 ## Round floor III: the itemized remainder (2026-11-18)
 
-Owners: `lib/tasks_pkg/persistence_wait.py` (`mark_state_evidence_tail`),
-`lib/tasks_pkg/event_delivery.py` (`starts_run`), `lib/tasks_pkg/round_reads.py`,
-`lib/storage/port.py` (`PrefetchedReads.send_now`), `lib/storage/v2_client.py`
-(`send_query_many`), `tofu_db/wire.py` (`send_many`),
-`lib/tasks_pkg/committed_steers.py`, `lib/runtime/loopback_relay.py`
-(`relay_session`, session verbs), `lib/project_mod/instructions.py`
-(`resolved_scoped_guidance`), `lib/experiments/registry.py`.
+Owners: `packages/tofu-tasks-core/` (`mark_state_evidence_tail`),
+`packages/tofu-tasks-core/` (`starts_run`), `packages/tofu-tasks-core/`,
+`packages/tofu-storage-client/` (`PrefetchedReads.send_now`), `packages/tofu-storage-client/`
+(`send_query_many`), `packages/tofu-db/` (`send_many`),
+`packages/tofu-tasks-core/`, `packages/tofu-server-platform/src/runtime/`
+(`relay_session`, session verbs), `packages/tofu-project/`
+(`resolved_scoped_guidance`), lib/experiments/registry.py.
 Artifacts: `output/harness_perf/round-floor-iii-20261118/` (`abab/` the
 final comparison, `abab-pre-drain/` the run before change 3's drain,
 `profiles/` py-spy after each step).
@@ -1263,14 +1263,12 @@ each shard's first Turn.
    prelude's context-cost spec is pinned to built-ins: the scan left the
    profile entirely (65 samples before, 0 after).
 
-Specs: `tests/tasks_pkg/test_pre_request_checkpoint.py` (trailing snapshot,
-receipt after it), `tests/tasks_pkg/test_task_event_batch_delivery.py`
-(`starts_run`), `tests/tasks_pkg/test_round_reads_prefetch.py`,
-`tests/tasks_pkg/test_committed_steers_revision.py`, the `send_many` /
-`send_query_many` cases of `tests/tofudb/test_tofudb_v2_client.py` and
-`tests/storage/test_storage_v2_client.py`,
-`tests/server/test_loopback_relay_session.py`, and the discovery cases of
-`tests/experiments/test_experiment_framework.py`. Each new behavioral spec
+Specs: the owning crate's test suite (trailing snapshot,
+receipt after it), the owning crate's test suite
+(`starts_run`), the owning crate's test suite, the `send_many` /
+`send_query_many` cases of the owning crate's test suite and
+the owning crate's test suite, and the discovery cases of
+the owning crate's test suite. Each new behavioral spec
 fails on the previous code.
 
 ### ABAB (`round_profile.py --no-spy`, 10 pairs, fresh roots, host load 7-48)
@@ -1338,14 +1336,14 @@ which holds the current floor.
 
 ## Round floor IV: fewer Python passes per round (2026-11-18)
 
-Owners: `lib/llm_sanitize/lineage.py` (`range_hash`), `lib/llm/request.py`
-(`AdmittedRequest.tool_names`, `wire_tool_names`), `lib/llm/_sse_core.py`
-(`_sent_tool_names`), `lib/tasks_pkg/wire_fingerprint.py`,
-`lib/tasks_pkg/cache_tracking/_hashing.py`, `lib/utils.py`
-(`md5_holding_gil`), `lib/tasks_pkg/round_reads.py`,
-`lib/conversations/repository.py` (`conversation_read_request`),
-`lib/conversations/project_messages.py` (`scope(reads=)`),
-`lib/project_mod/integration_radar.py` (`take_notices`).
+Owners: `packages/tofu-llm/` (`range_hash`), `packages/tofu-llm/`
+(`AdmittedRequest.tool_names`, `wire_tool_names`), `packages/tofu-llm/`
+(`_sent_tool_names`), `packages/tofu-tasks-core/`,
+`packages/tofu-tasks-core/`, lib/utils.py
+(`md5_holding_gil`), `packages/tofu-tasks-core/`,
+`packages/tofu-turn-lifecycle/` (`conversation_read_request`),
+`packages/tofu-turn-lifecycle/` (`scope(reads=)`),
+`packages/tofu-project/` (`take_notices`).
 Artifacts: `output/harness_perf/round-floor-iv-20261118/` (`abab/` the
 comparison, `profiles/p0` before and `p1` after, `byte-identity/`,
 `chaos-drain/`).
@@ -1371,8 +1369,8 @@ work repeated every round over inputs that had not changed.
 2. **The sealed body's digest and the round fingerprints keep the GIL.** The
    lineage `wireBodyHash` (0.9 %) and the static-prefix / cache-tracking MD5s
    (0.4 %) hashed whole bodies with plain hashlib, handing the GIL away per
-   call (`lib/utils.py`); they now use the GIL-held helpers (identical
-   digests, `tests/utils/test_gil_held_digest.py`).
+   call (lib/utils.py); they now use the GIL-held helpers (identical
+   digests, the owning crate's test suite).
 3. **Offered tool names are bound at sealing.** The stream's
    hallucinated-tool check read `body['tools']` from the `AdmittedRequest`,
    which decodes the tool schemas back out of the sealed payload every round
@@ -1388,16 +1386,16 @@ work repeated every round over inputs that had not changed.
 
 `prepare_request` fell from 12.2 % to 9.6 % of the Turn thread.
 
-Specs: `tests/context/test_context_lineage.py` (emission and sealing never
+Specs: the owning crate's test suite (emission and sealing never
 re-hash a known range, all three faces; fails on the previous code),
-`tests/llm/test_admitted_request_snapshot.py` (tool names without decoding),
-`tests/tasks_pkg/test_round_reads_prefetch.py` (inbox scope from the
-exchange), `tests/project_mod/test_integration_radar.py` (one lookup per
+the owning crate's test suite (tool names without decoding),
+the owning crate's test suite (inbox scope from the
+exchange), the owning crate's test suite (one lookup per
 Turn).
 
 ### Byte identity
 
-`benchmarks/harness_perf/byte_identity.py` replays every recorded request of
+`benchmarks/` replays every recorded request of
 the LLM replay corpus (25 requests) through `build_body` and
 `prepare_request` on the Chat, Anthropic and Responses faces as one Turn
 would (text-memo scope, settled-row holder, managed section and event
@@ -1405,7 +1403,7 @@ injection so lineage is sealed) and writes per request the sealed payload's
 SHA-256, headers, lineage evidence, identities and tool names. The 75 lines
 are byte-identical between `2a2c17e24f` and this tree, and between the
 shared branch at merge time and the merged tree (`byte-identity/`).
-`tests/meta/test_byte_identity_measure.py` covers the supported wire faces
+the owning crate's test suite covers the supported wire faces
 with generated synthetic requests, without reading the replay corpus.
 The benchmark verifies complete field digests with the replay owner's
 `json_digest` and uses its `stored_request_path`; field names and full lowercase
@@ -1444,7 +1442,7 @@ request preparation 9.6 % (Anthropic translation 1.9 %, the final recount
 barrier (the tool receipts' own commit, a durability contract), tool
 pipeline 7.6 %, the post-tool snapshot 6 %, and the dispatcher's
 `key_stats` freshness `stat` of two files per pick (2.3 %; the cross-process
-freshness contract of `lib/key_stats`, not a repeated pass). None of the
+freshness contract of lib/key_stats, not a repeated pass). None of the
 remaining items is a repeated pass over unchanged input of the kind removed
 here; the next step is a cheaper per-round representation (translation and
 recount over settled rows only), not another memo. "Round floor V" below
@@ -1463,14 +1461,14 @@ takes up translation and recount and records the current floor.
 
 ## Round floor V: translation and recount resume after unchanged rows (2026-11-18)
 
-Owners: `lib/conversation_sync/settled_rows.py` (`settled_prefix`,
+Owners: `packages/tofu-conversation-sync/` (`settled_prefix`,
 `store_settled_prefix`, `settled_run_length`),
-`lib/llm/anthropic_outbound/_to_anthropic.py` (`_PrefixState`,
-`_resumed_report`), `lib/llm/conversion.py` (`validate_request(
+`packages/tofu-llm/` (`_PrefixState`,
+`_resumed_report`), `packages/tofu-llm/` (`validate_request(
 validated_messages=)`, `reasoning_omitted`, `message_losses`),
-`lib/llm/tool_call_ids.py` (`wire_tool_call_ids(accepted_prefix=)`,
-`rejects_an_id`), `lib/llm/request.py` (`recount_anthropic_input`),
-`lib/token_counter/tiktoken_counter.py` (`_count_request_with_view`,
+`packages/tofu-llm/` (`wire_tool_call_ids(accepted_prefix=)`,
+`rejects_an_id`), `packages/tofu-llm/` (`recount_anthropic_input`),
+`lib/token_counter/` (`_count_request_with_view`,
 `_hold_count_prefix`). Contract: `docs/CONTEXT_INJECTIONS.md`, "Prefix
 resumption". Artifacts: `output/harness_perf/round-floor-v-20261118/`.
 
@@ -1499,7 +1497,7 @@ Settled rows are immutable, so identity is content: an edit, compaction,
 injection or moved cache marker is a new row and ends the match.
 
 Per-round work now depends only on new or replaced rows
-(`tests/llm/test_request_prep_scales_with_new_rows.py`, which fails on the
+(the owning crate's test suite, which fails on the
 previous tree): with two rows appended per round, a round visits 3 rows in
 translation, 3 in the recount projection and 12 row-steps in the two counts
 at 1, 10 and 100 history rows alike (previously 5 / 14 / 112 translated at
@@ -1512,7 +1510,7 @@ more (72.4 vs 75.9 ms at 1,000 rows), repaid from the second round on.
 
 ### Byte identity
 
-`benchmarks/harness_perf/byte_identity.py` now also takes the task-owned memo
+`benchmarks/` now also takes the task-owned memo
 path (settled canonical rows, the text-count view, the tool-input memo), so the
 resumed counts are on its lines. All 75 lines are identical between the
 f8b942a2 tree (`335cfcd534`) and this tree, with both the previous and the
@@ -1582,7 +1580,7 @@ above is the structure to remove each of them next.
 
 - **Stub `lib.llm.stream_chat` in process.** Rejected: it removes request
   encoding, transport and stream parsing, which are harness work.
-- **Reuse `scripts/agent_loop_load_test.py`.** Its fake model is paced like
+- **Reuse `scripts/`.** Its fake model is paced like
   production and speaks only Anthropic; this suite needs zero latency and all
   three wire faces, and it reuses that script's storage, route and
   execution-host bring-up by import instead.
@@ -1598,12 +1596,12 @@ above is the structure to remove each of them next.
 ## Startup, idle and dispatch
 
 Owner: process start-up, idle cost and the submit-to-provider handoff of the
-API host (`server.py`), the execution host (`serverctl_pkg/execution_host.py`)
+API host (`server.py`), the execution host (`packages/tofu-manager/`)
 and the manager's preparation for them (`serverctl.py start`).
 
 ### Method
 
-- **Manager-composed instance.** `benchmarks/startup_idle_dispatch.py` runs
+- **Manager-composed instance.** `benchmarks/` runs
   the real `serverctl.py start` composition of the checkout it lives in
   (manager, API host, execution host, SQL Sidecar) with a scrubbed
   environment, private manager/API ports, a private `TOFU_HEARTBEAT_DIR` and
@@ -1613,7 +1611,7 @@ and the manager's preparation for them (`serverctl.py start`).
   involuntary context switches of every thread as wakeups, threads named via
   py-spy), `dispatch` measures `POST /turns` to the first request byte at a
   loopback provider (20 Turns, plus the first Turn after ready).
-- **Suite.** `benchmarks/harness_perf/run.py --smoke` (TofuDB engine, fresh
+- **Suite.** `benchmarks/ --smoke` (TofuDB engine, fresh
   private root per run, so the storage-boundary cache starts cold) for the
   execution-host cold start and idle RSS, 3 alternating pairs.
 - **Arms.** Before is `08e08feec55f` exported to a private directory, after is
@@ -1653,7 +1651,7 @@ spending 33 s between "starting up" and phase 1.
 
 Where the remaining time goes. API host: `import server` about 1.2 s
 cumulative, of which route assembly and werkzeug rule compilation are 0.45 s,
-`lib/__init__` 85 ms (plugin flag entry points), `lib.pricing._provider` 75 ms
+lib/__init__ 85 ms (plugin flag entry points), `lib.pricing._provider` 75 ms
 (bundle entry points), the Chromium fontconfig probe 0.27 s. Execution host:
 the same import, pinning the frozen generation 1.4 s, the cold boundary scan
 2.45 s once per data root. Idle: the storage liveness probe (6.4 wakeups/s in
@@ -1669,12 +1667,12 @@ token encoder.
 ### Decisions
 
 1. **The test suite is not execution source.** Problem: the resident
-   execution generation listed, read and zlib-pinned the whole `tests/` tree
+   execution generation listed, read and zlib-pinned the whole the owning crate's test suite tree
    (4,988 of 8,098 files, 51 of 89 MiB) in every plan pass and in freeze, and a
    test-only edit replaced the execution host. Decision:
    `pinned_import_source.NON_APPLICATION_PACKAGES` names it once;
    `application_sources()` applies it to plan preparation, pin sweeps, freeze
-   and frozen lookup; `tests/server/test_execution_plan.py` asserts that no
+   and frozen lookup; the owning crate's test suite asserts that no
    generation member imports it. Alternatives: reuse `pyproject.toml`'s wheel
    package list (it also excludes `routes` and storage authorities the server
    runs); a per-package allow list (a second inventory to keep in step).
@@ -1684,13 +1682,13 @@ token encoder.
    `unchanged_since_freeze()` compares one listing and one stat per pin and
    byte-compares only files whose size or mtime moved; only a changed checkout
    pays the exact `prepare_plan`. Alternative: drop the recheck (loses the
-   source-refresh authorization `serverctl_pkg/AGENTS.md` grants to a
+   source-refresh authorization `packages/tofu-manager/` grants to a
    construction-time change).
 3. **One application per execution host.** `import server` already assembles
    the application `server.py` serves; the host adopts it instead of a second
    `create_app()`.
 4. **The storage boundary caches every file.** Problem: each of the three to
-   four boundary checks per boot ran `rg` over all of `lib/` and `routes/`
+   four boundary checks per boot ran `rg` over all of `lib/` and `packages/tofu-front-rs/host/src/routes/`
    before consulting a cache that held only marker-bearing files; the scanner
    walked each AST three times. Decision: every listed file is cached by stat
    signature (markerless files with no violations), only changed files are
@@ -1730,7 +1728,7 @@ token encoder.
 
 ### Second pass (2026-11-17): safety, boot recovery, first Turn
 
-Method additions. **Boot recovery:** `benchmarks/startup_recovery_batch.py`
+Method additions. **Boot recovery:** `benchmarks/`
 runs `recover_active_work_items` against a disposable **TofuDB on DolphinFS**
 (`.eval-runs/`), 32 restart-paused work items over 4 Git checkouts on the
 same volume (the live shape of 2026-11-17 00:15), 5 passes per process, arms
@@ -1780,7 +1778,7 @@ the next execution-host restart.
    rule already rejected deny lists: the exported identity grows over time);
    keeping the shared heartbeat and requiring `TOFU_HEARTBEAT_DIR` (an
    unenforced ritual that every new launcher forgets). Specification:
-   `tests/server/test_start_never_acts_on_another_instance.py`.
+   the owning crate's test suite.
 7. **A recovery page reads its tasks in one exchange and each checkout
    once.** Problem: boot recovery read each active work item's task result
    and resolved each item's checkout identity one item at a time.
@@ -1816,7 +1814,7 @@ Considered and not taken in this pass:
 Method. **Dispatch recovery:** a private authority restored with `tofu-db
 restore` from the live store's closed backup (`data/backups/tofudb/closed`,
 durable sequence 1,005,251, 02:04 that day) into `.eval-runs/` on DolphinFS,
-opened by an engine built from this source; `benchmarks/startup_dispatch_recovery.py`
+opened by an engine built from this source; `benchmarks/`
 runs one `recover_persisted_dispatch` pass per fresh process (the boot shape:
 4 project scopes, 188 assignments, 5.4 MB of rows), arms alternating on the
 same converged copy after one warm-up pass, storage exchanges counted by
@@ -1825,7 +1823,7 @@ cost. **Per-Turn preparation:** `[TaskStartupTiming]` stages of harness Turns,
 `ModelRoutingRepository.get` against TofuDB with the 91-model aggregate (60
 reads per process, 3 alternating pairs), and the harness suite
 (`harness_perf/run.py --smoke`, 5 alternating pairs, chat and `true` TTFR
-pooled, n = 30 per arm). `scripts/agent_loop_load_test.py` now installs the
+pooled, n = 30 per arm). `scripts/` now installs the
 live catalog size (91 Models): every Turn reads and validates the whole owner
 aggregate, so the former one-model document hid that cost. The shared host
 ran at load average 170–310 (58 CPUs) throughout; clocks are observations,
@@ -1888,7 +1886,7 @@ births (the two 6 s gaps of the live log) are not in the reproduced pass.
 12. **A model-routing read skips the walk only for content proven canonical.**
     Problem: `ModelRoutingRepository.get` ran `normalize_document` over the
     whole owner aggregate on every read, twice per Turn (5–7 ms each at 91
-    Models). `lib/model_routing/AGENTS.md` forbids a global authority cache
+    Models). `packages/tofu-model-routing/` forbids a global authority cache
     because every request must read and validate its own owner revision.
     Decision: every read still fetches and decodes its own revision; per owner
     boundary the repository keeps only the canonical digest of the last stored
@@ -1902,7 +1900,7 @@ births (the two 6 s gaps of the live log) are not in the reproduced pass.
     restore); validating only at write time (rows written by other versions or
     restored from backup would never be checked); reading once per Turn
     (two owners read independently by design). Specification:
-    `tests/model_routing/test_repository_read_validation.py`.
+    the owning crate's test suite.
 13. **Worker entry asks Git for a checkout's identity once.** Problem: the
     isolated-work signal at worker entry spawned `git rev-parse
     --show-toplevel` on every Turn with a project, right after binding had
@@ -1911,7 +1909,7 @@ births (the two 6 s gaps of the live log) are not in the reproduced pass.
     child). Decision: binding records each writable root's top level, or that
     it has none (`admitted_checkout_root`); the signal passes it to
     `has_active_workspace_for_work(checkout_root=)` or returns at once.
-    Specification: `tests/project_mod/test_worker_entry_checkout_identity.py`
+    Specification: the owning crate's test suite
     (the recorded top level equals Git's for a checkout, a subdirectory, a
     symlink alias and a linked worktree).
 
@@ -1941,7 +1939,7 @@ tool. No cache, invalidation lifetime, policy control or result evidence changes
 **Alternative rejected:** caching the whole catalog adds state without evidence
 of repeated calls in the application entry (currently one call per execution).
 
-`benchmarks/native_catalog_processing.py --parent 15b9ff6ee5 --samples 200`
+`benchmarks/ --parent 15b9ff6ee5 --samples 200`
 loads the exact parent's two catalog functions from Git; without `--parent` it
 loads the candidate functions. Both borrow the same current dependencies and
 12 synthetic declaration fixtures, never execute tools or call storage/providers.
@@ -1963,7 +1961,7 @@ complete output hashes:
 `870e6f34312fceb62144fe0ac2c2024f1c20e30973bdad3626f4e206fdb9d4b3`.
 
 Per-fixture deterministic evaluation in
-`tests/tasks_pkg/test_native_catalog_processing.py` (parent/candidate output
+the owning crate's test suite (parent/candidate output
 parity, no human intervention, no executed tool calls/retries/tokens in either
 arm; processing counts are the measured difference):
 
@@ -1986,7 +1984,7 @@ The count specification failed with 2 instead of 1 on all 12 parent cases
 before implementation. Focused contracts also pin strict invalid/oversized
 metadata refusal even outside the permission subset, multi-defect error order,
 source/result isolation and continued wire-schema refusal. The benchmark
-self-check is `tests/meta/test_native_catalog_processing_measure.py`.
+self-check is the owning crate's test suite.
 
 ## Settled Responses function preparation
 
@@ -2007,7 +2005,7 @@ a replaced row recomputes and a withdrawn tool cannot be selected from it.
 No route, policy, permission, visibility or retention control is cached.
 
 The executable measurement is
-`tests/llm/test_responses_tool_preparation_reuse.py`. It feeds seven ordinary
+the owning crate's test suite. It feeds seven ordinary
 request preparations through `prepare_request`, appending a distinct synthetic
 assistant function call and tool return between requests. The matched fresh arm
 uses the same synthetic catalog, rules, messages and config without retained

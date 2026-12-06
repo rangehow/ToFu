@@ -24,7 +24,7 @@ use the read-only `search_knowledge` tool.
 
 ## Ingestion pipeline
 
-`lib/knowledge/ingest.py` orchestrates parsing strategies:
+`packages/tofu-knowledge-studio/` orchestrates parsing strategies:
 
 1. Inspect bytes before trusting the filename suffix.
 2. Reject unsafe ZIP/Office packages by member count, expanded size, and

@@ -178,7 +178,6 @@ corrupt receipt is a typed refusal, not an empty input.
 
 ## Verification
 
-```sh
 make test-project
 make test-server
 cargo test --locked --offline --manifest-path packages/tofu-turn-lifecycle/Cargo.toml

@@ -140,9 +140,9 @@ These are component timings, not production sidebar or warm-up latency.
 
 ## Measured (2026-09-19, this checkout)
 
-`scripts/tofudb_perf_compare.py --scale small --retry-backpressure`,
+`scripts/ --scale small --retry-backpressure`,
 `TOFU_DB_WRITE_OVERLAY=1`, same binary on both volume classes. Reports:
-`data/benchmarks/recency-s3-2026-09-19-fuse-on.json` (+ local twin).
+`data/benchmarks/` (+ local twin).
 
 | workload | before (read-all+sort) | after (directory) | SQLite sidecar |
 |---|---|---|---|

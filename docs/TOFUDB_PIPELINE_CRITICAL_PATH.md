@@ -3,7 +3,7 @@
 Owner: `packages/tofu-db/src/turn_search_worker.rs`,
 `packages/tofu-db/src/listener.rs`,
 `packages/tofu-db/src/semantic_search_backfill.rs`,
-`benchmarks/conversation_concurrency.py` and `scripts/tofudb_profile_report.py`.
+`benchmarks/` and `scripts/`.
 Publication still depends on the existing source activation and WAL witness;
 benchmark interpretation depends on process identity and completed populations.
 
@@ -27,7 +27,7 @@ barrier metrics RPC remains inside this event interval. Existing phase names
 retain their historical meanings. That terminal snapshot is explicitly nonquiescent.
 The pipeline source witness includes both authority and concurrency harness files.
 
-Run `scripts/tofudb_profile_report.py REPORT.json --pipeline-window` only for
+Run `scripts/ REPORT.json --pipeline-window` only for
 profile-on attribution. It refuses missing/mismatched provenance, nonquiescent
 boundaries, sampling other than every request, dropped samples, decreasing or
 inconsistent counters and unmatched completed populations. Each endpoint must
@@ -290,7 +290,7 @@ would ignore settlement regressions. Continue targeting measured serial commit
 work while preserving fresh-head OCC, strict durability and recovery behavior.
 
 Reproduction evidence is retained locally under
-`data/benchmarks/tofudb-parallel-20261019/stream-tail/`: all eight raw reports,
+`data/benchmarks/`: all eight raw reports,
 per-process samples, original runner failure, continuation, diagnostic profile,
 focused test/build logs, source patch and both build manifests. `summary.json`
 binds these records and the interference window. Baseline native source is

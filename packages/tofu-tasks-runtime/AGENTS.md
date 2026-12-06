@@ -32,3 +32,10 @@ cargo test --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.
 make test-engine
 make test-contracts
 ```
+
+## Module ownership
+
+Every public module is named here: `cache_tracking`, `context_composer`,
+`crypto`, `orchestrator`, `rpc`, `tool_dispatch`. A new runtime domain needs a
+named submodule owner and a focused test; do not add a second provider or task
+loop.

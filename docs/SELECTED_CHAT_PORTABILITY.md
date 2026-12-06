@@ -19,7 +19,7 @@ base64 values keyed by their raw-byte SHA-256. There are no archive paths,
 extraction rules or link types. Hashes detect corruption; they do not authenticate
 the sender. Use a trusted transfer channel when this becomes available to users.
 
-[`lib/conv_ref/portable.py`](../lib/conv_ref/portable.py) is the checkpoint's
+lib/conv_ref/portable.py is the checkpoint's
 executable format authority. It retains conversation ID, source namespace and
 revision, title, ordered user and assistant string messages, available message
 and Turn IDs, an explicitly supplied project display label, and approved durable
@@ -46,11 +46,8 @@ current locally edited message content. No package can request an overwrite.
 
 From the isolated worktree, run:
 
-```sh
-PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q \
-  tests/conversation/test_portable_chat_package.py \
-  tests/conversation/test_conversation_transcript_export.py \
-  tests/attachments/test_attachment_resolve.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 `restore_selected(raw, user_id=...)` in `lib.conv_ref.portable_import` validates
@@ -80,15 +77,8 @@ resolver work `72433` is not included.
 
 Additional verification from the isolated worktree:
 
-```sh
-PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q \
-  tests/storage/test_storage_authority_sql_contract.py -k portable
-PYTHONPATH=$PWD .venv/bin/python3 scripts/gen_storage_operation_catalog.py
-PYTHONPATH=$PWD .venv/bin/python3 scripts/gen_tofudb_ir_contract.py --check
-TOFUDB_TEST_BINARY=/path/to/scratch/tofu-db \
-TOFUDB_TEST_LIBRARY=/path/to/scratch/libtofu_db.so \
-  PYTHONPATH=$PWD .venv/bin/python3 -m pytest -q \
-  tests/conversation/test_portable_chat_native.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Use an offline, source-matched release build with `embedded-mimalloc` on Linux

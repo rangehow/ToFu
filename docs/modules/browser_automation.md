@@ -1,10 +1,8 @@
 # Browser automation
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
-This domain lets an authenticated owner use one connected Chromium extension for page reads and approved mutations. It owns devices, protocol, routing, leases, consent, adapters and redacted audit. Server fetching/rendering are adjacent transports, not alternate browser authorities.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 ## Ownership
 
@@ -12,21 +10,21 @@ This domain lets an authenticated owner use one connected Chromium extension for
 |---|---|
 | Server poll/result bridge | `packages/tofu-browser/src/bridge.rs`, `packages/tofu-front-rs/host/src/routes/browser.rs` |
 | Worker transport, receipts and command lifecycle | `browser_extension/worker/`, composed by `background.js` |
-| Authenticated browser-to-server file transfer | `lib/browser/file_transfer.py`, bridge transfer routes, extension `fetch_file_to_server` |
+| Authenticated browser-to-server file transfer | `packages/tofu-browser/`, bridge transfer routes, extension `fetch_file_to_server` |
 | Protocol and capability contract | `packages/tofu-browser/src/protocol.rs`, extension manifest/background |
 | Native page commands and tool dispatch | `packages/tofu-browser/src/page.rs`, `packages/tofu-core-rs/src/engine/tools/browser.rs` |
-| Read-deny and write-grant policy | `lib/browser/access.py`, Sidecar browser operations |
-| Browser diagnostics and bounded logs | `lib/browser/log_safety.py`, durable-sink `lib/logging_pkg/log_record_values.py` |
-| Content target/receipt authority | `lib/browser/content_contract.py`, `lib/browser/content.py` |
-| Page media inventory (`browser_read_page(mode="media")`) and media download targets | `lib/browser/media.py`, `lib/browser/download_target.py` |
-| Embedded page data islands (JSON scripts, RSC flight streams, inline-assigned globals) | `lib/browser/data_islands.py` |
-| Captured API policy, redaction and inventory | extension `background.js`, `lib/browser/network_evidence.py` |
-| Interactive-element collection (read_page elements, text=/selector click/fill targets) | extension `background.js` `_getInteractiveElements`, `lib/browser/_resolve.py` |
-| Generic deep research | extension `research_url`, `lib/browser/research.py` |
-| DevTools Bridge | extension CDP broker, `lib/browser/handlers/_devtools.py`, `browser_devtools` |
-| Native site discovery/execution, pacing and declarative site packs | `lib/browser/site_tool.py`, `lib/browser/adapters.py`, `lib/browser/site_pacing.py`, `lib/site_packs/` ([`../SITE_PACKS.md`](../SITE_PACKS.md)) |
-| Site observations, verified knowledge and health | `lib/browser/site_observations.py`, `lib/site_knowledge/`, `lib/site_doctor/` |
-| Model-facing browser tools | `lib/tools/browser.py`, `lib/browser/dispatch.py` |
+| Read-deny and write-grant policy | `packages/tofu-browser/`, Sidecar browser operations |
+| Browser diagnostics and bounded logs | `packages/tofu-browser/`, durable-sink `packages/tofu-server-platform/src/logging_pkg/` |
+| Content target/receipt authority | `packages/tofu-browser/`, `packages/tofu-browser/` |
+| Page media inventory (`browser_read_page(mode="media")`) and media download targets | `packages/tofu-browser/`, `packages/tofu-browser/` |
+| Embedded page data islands (JSON scripts, RSC flight streams, inline-assigned globals) | `packages/tofu-browser/` |
+| Captured API policy, redaction and inventory | extension `background.js`, `packages/tofu-browser/` |
+| Interactive-element collection (read_page elements, text=/selector click/fill targets) | extension `background.js` `_getInteractiveElements`, `packages/tofu-browser/` |
+| Generic deep research | extension `research_url`, `packages/tofu-browser/` |
+| DevTools Bridge | extension CDP broker, `packages/tofu-browser/`, `browser_devtools` |
+| Native site discovery/execution, pacing and declarative site packs | `packages/tofu-browser/`, `packages/tofu-browser/`, `packages/tofu-browser/`, `lib/site_packs/` ([`../SITE_PACKS.md`](../SITE_PACKS.md)) |
+| Site observations, verified knowledge and health | `packages/tofu-browser/`, lib/site_knowledge/, lib/site_doctor/ |
+| Model-facing browser tools | `packages/tofu-tools/`, `packages/tofu-browser/` |
 | Settings/status UI | browser settings (`frontend/src/features/settings/browser-access.ts`) and the browser extension dialog (`frontend/src/runtime/sections/browser-extension.js`) |
 | First-use install recommendation | welcome CTA (`index.html`, `frontend/src/runtime/sections/main/main_conv_lifecycle.js`), hidden from the shared devices projection by `frontend/src/features/devices-pill.ts` |
 | Extension installation/release | `browser_extension/`, extension release scripts |
@@ -49,7 +47,7 @@ kind; its install note is a direct button.
 Alternatives rejected: a composer button (recreates the removed Local Control
 surface), a second browser-status poll (duplicates the store's authority),
 and a flag-hidden CTA that keeps shipping dead code.
-Verify `tests/frontend/test_frontend_browser_extension_dialog.py`,
+Verify the owning crate's test suite,
 `frontend/src/features/devices-pill.test.ts` and `npm run check:i18n`.
 
 The extension uses a minimal two-color **T** monogram rather than a detailed
@@ -113,7 +111,7 @@ rejects explicit subframe or document-pinning requests rather than ignoring
 them. The page metadata is an execution-time sample, not a promise that the
 URL/title cannot subsequently change within the same document.
 
-`lib/browser/element_receipt.py` is the single result acceptance owner, called
+`packages/tofu-browser/` is the single result acceptance owner, called
 at the public local/relay command boundary for all consumers, including element
 reads, text resolution and compound operations. It checks the requested tab,
 main frame, document ID and result shape, then applies the exact owner's live
@@ -237,7 +235,7 @@ keyword makes every caller state on whose behalf it borrows the browser.
 Providers capture the selected owner, device, profile and refusal before
 fan-out. Browser and site-search providers without an explicit binding are
 inert.
-`lib/search/browser_scope.py` owns selection, context restoration and unclaimed
+`packages/tofu-search/rust/` owns selection, context restoration and unclaimed
 file-transfer cleanup; provider wiring in `search_bridge.py` re-exports the
 existing entry points. It uses the shared exact owner parser before any device
 lookup. An absent owner is inert and never queries the operator's global view.
@@ -261,7 +259,7 @@ network throughput or model latency.
 Alternatives rejected: a globally registered current-request callback would
 retain the implicit dependency; binding every HTTP request would load the
 optional search runtime for unrelated routes. Verify
-`tests/search/test_search_request_identity.py`, `test_search_browser_scope.py`, browser provider contracts and
+the owning crate's test suite, `test_search_browser_scope.py`, browser provider contracts and
 the existing authenticated file-transfer/task suites.
 
 ### Owner browser authority for task execution
@@ -272,7 +270,7 @@ silently loaded arbitrary pages in the owner's real, logged-in browser whenever
 server HTTP failed (401/403/429/5xx, timeouts, network errors, login walls,
 SSRF-refused hosts) or every search engine failed.
 
-Decision: `owner_browser_refusal(task)` in `lib/search/browser_scope.py` lets
+Decision: `owner_browser_refusal(task)` in `packages/tofu-search/rust/` lets
 task execution borrow the owner's browser only for the owner's own attended,
 human-authored Turn: an owner user principal, an attended attempt, no child
 invocation or project-dispatch grant, and a reply Turn whose input passes
@@ -302,7 +300,7 @@ one recreates the defect); attendance alone (attended Turns also answer timers,
 channel events and swarm continuations). Known limits: an owner Turn that merged
 a steered third-party channel message still qualifies, and explicit `browser_*`
 tools stay governed by `browserEnabled` and the domain access policy. Verify
-`tests/search/test_owner_browser_authority.py` with the scope and identity
+the owning crate's test suite with the scope and identity
 suites above.
 
 Problem: XHS's process-wide compatibility cache and backoff ran before native
@@ -624,8 +622,8 @@ or credential storage failure return an HTTP error. HEAD verifies the package
 without provisioning a credential. The ZIP response is private and uses
 `Cache-Control: no-store`. Both native authorities are exercised by the
 composed server's `browser_extension_download` integration test.
-Tests: `tests/browser/test_browser_server_url.py` and the packaged Chromium
-popup contract in `tests/browser/test_browser_extension_worker_package.py`.
+Tests: the owning crate's test suite and the packaged Chromium
+popup contract in the owning crate's test suite.
 The server-URL suite also joins the shipped popup's save handler, synthetic
 Chrome storage, startup restore and the next device/profile-scoped poll in a
 JSDOM/worker seam with controlled worker timers and an explicitly driven
@@ -707,7 +705,7 @@ no extension permission or request route changes. A command already delivered
 when settings change cannot be retroactively revoked by this containment; see
 the [operator-ban policy](../contracts/TOOL_EXECUTION_POLICY.md). Controlled
 capability observations and unverified lifecycle cases are documented in the
-[selective browser-admission evidence](../evidence/browser-operator-policy-20261127/README.md).
+selective browser-admission evidence.
 The legacy `fetch_url_via_browser` text-only API returns text only
 for proven 2xx and returns `None` for non-2xx or unknown: this temporarily makes
 older extensions unable to supply that legacy text-only fallback. A consumer
@@ -724,8 +722,8 @@ Alternatives rejected: guessing from JSON/error words; selecting the last networ
 row or any response with a matching URL; treating the file-probe response as the
 navigation; guessing 200 for an old extension or a detached debugger; replaying
 or routing a second independent request. Deterministic tests in
-`tests/browser/test_browser_main_document_status.py` and
-`tests/browser/test_browser_fetch_outcome.py` cover the protocol. The opt-in
+the owning crate's test suite and
+the owning crate's test suite cover the protocol. The opt-in
 `test_browser_main_document_chromium.py` exercises a packaged worker against a
 controlled loopback site when a local Chromium installation is available.
 The extension's files must be updated and its worker reloaded; the server process
@@ -834,10 +832,8 @@ opaque path, provider-specific signature, or unknown value in an ordinary field.
 `content.observed_url` independently decides whether observed links are admitted
 as navigable; this display policy does not expand that authority. Verify the
 synthetic registered-handler, canonical and network-evidence cases in
-`tests/browser/test_browser_url_display_security.py`,
-`tests/browser/test_browser_url_rework_security.py`,
-`tests/browser/test_browser_js_display_metadata.py` and the display-label
-compatibility cases in `tests/tools/test_tool_display_readability.py`.
+the owning crate's test suite and the display-label
+compatibility cases in the owning crate's test suite.
 
 ## Adapter contract
 
@@ -941,7 +937,7 @@ Components flight streams pushed through `self.<name>.push([n, "..."])`
 `window.__NFES_DATA__ = {...}`. `browser_read_page` never read them, and
 research read six fixed globals plus JSON-LD.
 
-Decision: `lib/browser/data_islands.py` owns one fixed, server-authored,
+Decision: `packages/tofu-browser/` owns one fixed, server-authored,
 read-only page script (`data_islands_script()`) sent through the existing
 `execute_js` command, like the media inventory, so the deployed extension needs
 no update. It collects three kinds and evaluates no page text (JSON.parse only):
@@ -1051,7 +1047,7 @@ model rows are dropped rather than inlined; Nuxt 3
 `__NUXT_DATA__` is devalue-flattened JSON (containers hold indices into one
 array) and is accepted only as that opaque array until a devalue `unflatten`
 decoder with spec coverage is added. Verify
-`tests/browser/test_browser_data_islands.py`, which also executes the page
+the owning crate's test suite, which also executes the page
 script in an independent jsdom realm, with the content and read_page suites.
 ### Model output budgets
 `browser_read_page`, `browser_research_page` and site workflows expose no `max_chars` presentation parameter. Accepted, policy-filtered results enter canonical capture before shared L0 sizes the model projection. Workflows do not pop completed results, clear steps or discard metrics to satisfy a caller text budget. Acquisition limits (pages, scrolls, captured bytes/nodes, leases, timeouts) and credential redaction stay authoritative: complete output means complete **accepted evidence**, not an unbounded or exhaustive website crawl.
@@ -1063,9 +1059,9 @@ File location is a typed outcome, never an implication of “download”:
 | `device_downloads` | Chrome saved the file on the device running the extension | explicit legacy `download` / `wait_download` commands using `chrome.downloads` |
 | `server_staging` | The Tofu server atomically committed a verified file under `data/fetched/` | server-direct fetch or negotiated `file_export` streaming |
 
-`fetch_url` tries server HTTP first. If its authenticated browser text fallback discovers an extensionless attachment/non-text response, the extension streams that exact `fetch()` Response instead of issuing a second GET; a typed host handoff then stops the legacy text provider before cookie replay or anonymous HTTP can issue another request. Signed/one-time URLs therefore remain valid, including the post-login retry. Known binary suffixes skip tab navigation. Only a positively textual probe may open a rendered tab; missing metadata or probe failure stays on the byte path or fails explicitly. The server does not dispatch `fetch_url` to workers lacking `file_export`, because they predate this guard and could guess their way into a client download. `browser_download_url_to_server` is the explicit model contract when the requested outcome is a server file. Its browser namespace is intentional: the same contract can use a logged-in browser even though bounded server HTTP remains the first transport. It accepts an exact URL or resolves `text`/`selector` on one explicitly owned tab to the full link before acquisition, avoiding the 200-character interactive-element projection for signed URLs. Element resolution is a fixed, read-only DOM attribute projection; it never clicks, submits a form, interprets page JavaScript, or reads cookies. `text`/`selector` must name a real `<a href>` / `data-download-url` link or an `<img>`/`<video>`/`<audio>` element (see Page media inventory and acquisition) — action buttons (submit, menu items) have no URL to recover and the tool description points the model at `browser_click` for those; this is the conv-mubjnnu5k9jhfx lesson (128 `browser_download_target_ambiguous` failures on '新建容器' / '挂起' / etc.). When no explicit `tab_id` is given and the remembered working tab has died since the last call, resolution re-seeds from a live automation tab and retries once before surfacing `browser_download_target_ambiguous`, matching the self-heal `browser_click`/`browser_type` already had (`lib/browser/handlers/_interact.py:_retarget_if_tab_gone`); the access-policy grant is re-checked against the replacement tab. An explicit `tab_id` is a deliberate target and is never silently rerouted. The tool then uses one acquisition owner: bounded server HTTP first, followed by the selected owner/device's `file_export` transport when the direct response is unavailable or is an HTML/login page. Success always returns `server_staging`, absolute path, size, SHA-256 and transport; the model never chooses or reconstructs the authentication transport. The pre-migration name `download_url_to_server` is an execution/search alias only and never a second wire schema. A narrow pre-subprocess guard recognizes single-URL cookie-bearing `curl`/`wget` file-download commands and routes them through this same owner. Ambiguous shell expansion/pipelines are blocked rather than allowed to replay credentials. The guard does not rewrite ordinary API inspection (output to stdout or `/dev/null`), uploads, non-GET requests, cookie-free shell commands or a compound command's own cookie-jar session, and a redirected `-o` destination remains unwritten until a separate authorized filesystem action copies the staged file.
+`fetch_url` tries server HTTP first. If its authenticated browser text fallback discovers an extensionless attachment/non-text response, the extension streams that exact `fetch()` Response instead of issuing a second GET; a typed host handoff then stops the legacy text provider before cookie replay or anonymous HTTP can issue another request. Signed/one-time URLs therefore remain valid, including the post-login retry. Known binary suffixes skip tab navigation. Only a positively textual probe may open a rendered tab; missing metadata or probe failure stays on the byte path or fails explicitly. The server does not dispatch `fetch_url` to workers lacking `file_export`, because they predate this guard and could guess their way into a client download. `browser_download_url_to_server` is the explicit model contract when the requested outcome is a server file. Its browser namespace is intentional: the same contract can use a logged-in browser even though bounded server HTTP remains the first transport. It accepts an exact URL or resolves `text`/`selector` on one explicitly owned tab to the full link before acquisition, avoiding the 200-character interactive-element projection for signed URLs. Element resolution is a fixed, read-only DOM attribute projection; it never clicks, submits a form, interprets page JavaScript, or reads cookies. `text`/`selector` must name a real `<a href>` / `data-download-url` link or an `<img>`/`<video>`/`<audio>` element (see Page media inventory and acquisition) — action buttons (submit, menu items) have no URL to recover and the tool description points the model at `browser_click` for those; this is the conv-mubjnnu5k9jhfx lesson (128 `browser_download_target_ambiguous` failures on '新建容器' / '挂起' / etc.). When no explicit `tab_id` is given and the remembered working tab has died since the last call, resolution re-seeds from a live automation tab and retries once before surfacing `browser_download_target_ambiguous`, matching the self-heal `browser_click`/`browser_type` already had (`packages/tofu-browser/`); the access-policy grant is re-checked against the replacement tab. An explicit `tab_id` is a deliberate target and is never silently rerouted. The tool then uses one acquisition owner: bounded server HTTP first, followed by the selected owner/device's `file_export` transport when the direct response is unavailable or is an HTML/login page. Success always returns `server_staging`, absolute path, size, SHA-256 and transport; the model never chooses or reconstructs the authentication transport. The pre-migration name `download_url_to_server` is an execution/search alias only and never a second wire schema. A narrow pre-subprocess guard recognizes single-URL cookie-bearing `curl`/`wget` file-download commands and routes them through this same owner. Ambiguous shell expansion/pipelines are blocked rather than allowed to replay credentials. The guard does not rewrite ordinary API inspection (output to stdout or `/dev/null`), uploads, non-GET requests, cookie-free shell commands or a compound command's own cookie-jar session, and a redirected `-o` destination remains unwritten until a separate authorized filesystem action copies the staged file.
 
-The shell interception owner is `lib/project_mod/download_intent.py`. **Problem:** whole-source keyword matching can combine a downloader example in a Python heredoc with Git's `-B2` and an unrelated `>` into a nonexistent cookie download. **Decision:** identify executable heads with the shared shell word/segment owners and bind cookie, output and method evidence to that invocation only. Quoted utility/program arguments, comments and proven literal Python/node/cat stdin are data; explicit shell `-c`/`eval` and live substitutions are separate executable sources. Static unquoted heredocs use expansion semantics even when their bodies contain quote bytes, and literal cat stdin directly piped into a shell is analyzed as executable shell source. Parsed file-output targets distinguish named destinations from descriptor aliases and `/dev/null`. Shell stdin classification separates redirects from argv and distinguishes command-string options from long options, option values and script operands. Command substitution boundaries ignore comment bytes, so a comment's `)` cannot hide later executable source; an embedded URL fragment is not a shell comment. Only the original standalone supported downloader can be redirected; matching wrapped downloads are refused before any subprocess or acquisition. One fact crosses invocations of a source: a cookie file that an earlier downloader wrote as its jar (curl `-c`, wget `--save-cookies`) while loading no other cookies is that command's own session, not browser material, because curl rewrites a `-c` jar from its in-memory store even when it holds no cookies; `curl -c jar … && curl -b jar -o out …` therefore runs. A writer that loads other cookies, or whose segment holds a substitution placeholder, withdraws the jars it may write. Source order states intent; control flow, concurrency and cwd changes between the two invocations are not modeled. The literal-stdin owner retains proven prefix evidence for intent analysis, while writer admission remains all-or-original and refuses physical-line continuations that alter header boundaries. **Alternatives rejected:** disabling interception loses credential safety; masking all quoted text hides executable shell payloads; a whole-command regex fallback recreates the false association; treating every cookie file as browser material blocks the anonymous sessions a command starts itself, while trusting any file a command names with `-c` would admit `curl -b exported.txt -c exported.txt`. This narrow recognizer is not a shell sandbox or authorization for arbitrary programs/unknown grammar. Verify `tests/project_mod/test_authenticated_download_boundaries.py`, `test_shell_data_write_admission.py`, `tests/tasks_pkg/test_authenticated_download_pipeline.py` and `tests/server/test_server_download_semantics.py`.
+The shell interception owner is `packages/tofu-project/`. **Problem:** whole-source keyword matching can combine a downloader example in a Python heredoc with Git's `-B2` and an unrelated `>` into a nonexistent cookie download. **Decision:** identify executable heads with the shared shell word/segment owners and bind cookie, output and method evidence to that invocation only. Quoted utility/program arguments, comments and proven literal Python/node/cat stdin are data; explicit shell `-c`/`eval` and live substitutions are separate executable sources. Static unquoted heredocs use expansion semantics even when their bodies contain quote bytes, and literal cat stdin directly piped into a shell is analyzed as executable shell source. Parsed file-output targets distinguish named destinations from descriptor aliases and `/dev/null`. Shell stdin classification separates redirects from argv and distinguishes command-string options from long options, option values and script operands. Command substitution boundaries ignore comment bytes, so a comment's `)` cannot hide later executable source; an embedded URL fragment is not a shell comment. Only the original standalone supported downloader can be redirected; matching wrapped downloads are refused before any subprocess or acquisition. One fact crosses invocations of a source: a cookie file that an earlier downloader wrote as its jar (curl `-c`, wget `--save-cookies`) while loading no other cookies is that command's own session, not browser material, because curl rewrites a `-c` jar from its in-memory store even when it holds no cookies; `curl -c jar … && curl -b jar -o out …` therefore runs. A writer that loads other cookies, or whose segment holds a substitution placeholder, withdraws the jars it may write. Source order states intent; control flow, concurrency and cwd changes between the two invocations are not modeled. The literal-stdin owner retains proven prefix evidence for intent analysis, while writer admission remains all-or-original and refuses physical-line continuations that alter header boundaries. **Alternatives rejected:** disabling interception loses credential safety; masking all quoted text hides executable shell payloads; a whole-command regex fallback recreates the false association; treating every cookie file as browser material blocks the anonymous sessions a command starts itself, while trusting any file a command names with `-c` would admit `curl -b exported.txt -c exported.txt`. This narrow recognizer is not a shell sandbox or authorization for arbitrary programs/unknown grammar. Verify the owning crate's test suite, `test_shell_data_write_admission.py`, the owning crate's test suite and the owning crate's test suite.
 
 Explicit file intent has a distinct streaming budget. Its command deadline is likewise independent of the search-page `FETCH_TIMEOUT`: explicit downloads use the existing 120-second command ceiling, issuing a 110-second browser stream budget and reserving five seconds for failure cleanup plus five seconds for settlement. The direct HTTP attempt retains its existing bounded search transport. A low search timeout must not silently reduce explicit streaming to 30 seconds.
 
@@ -1073,7 +1069,7 @@ Problem: applying the default 20 MiB search-body limit to explicit downloads rej
 
 Extension 5.8.1 transfer deadline failures retain `browser_file_transfer_timeout`, the current stage (upstream response, server start, upstream body, chunk upload, or server commit), and read/staged byte counts without source URLs or tokens. An already-aborted request is not retried. Older workers' exact unexplained abort response becomes `browser_file_transfer_aborted` with an explicitly unknown cause, never a fabricated timeout diagnosis; recovery asks for the served worker's diagnostics and connection checks instead of an unchanged blind retry. Every failed transfer aborts the source response, cancels the reader or unlocked body, and uses a fresh, separately bounded signal for server cleanup. Raising the global search timeout or merely replacing the abort text was rejected: neither fixes file-budget ownership or identifies a stalled stage.
 
-The service-worker request uses `credentials: include` plus the extension's host permission, so Chrome applies its normal Cookie, SameSite and third-party-cookie policy. The bridge never extracts, copies or replays site cookies and cannot bypass a browser policy that withholds them. Model-facing `browser_get_cookies` exposes names, scopes and flags only; values are redacted. Internal verified login capture may inspect domain-scoped values inside the browser/auth-source owner, but values never enter tool results, task metadata or logs. The MCP bridge reads bound values under the same rules: only the cookies an MCP server's stored credential copies, only after that copy was rejected, saved only in the owner's MCP configuration (`lib/mcp/browser_credentials.py`; see `tools_execution.md`, "MCP credentials that copy a browser session renew from it"). To learn which cookies a stored credential copies, the internal `match_cookies` command (capability `cookie_match`, never model-facing) compares HMAC-SHA-256 digests under a one-time server key with the extension's own cookie store and returns only matching cookies' name, domain, path and flags; no cookie value and no stored credential crosses the bridge.
+The service-worker request uses `credentials: include` plus the extension's host permission, so Chrome applies its normal Cookie, SameSite and third-party-cookie policy. The bridge never extracts, copies or replays site cookies and cannot bypass a browser policy that withholds them. Model-facing `browser_get_cookies` exposes names, scopes and flags only; values are redacted. Internal verified login capture may inspect domain-scoped values inside the browser/auth-source owner, but values never enter tool results, task metadata or logs. The MCP bridge reads bound values under the same rules: only the cookies an MCP server's stored credential copies, only after that copy was rejected, saved only in the owner's MCP configuration (`packages/tofu-mcp/`; see `tools_execution.md`, "MCP credentials that copy a browser session renew from it"). To learn which cookies a stored credential copies, the internal `match_cookies` command (capability `cookie_match`, never model-facing) compares HMAC-SHA-256 digests under a one-time server key with the extension's own cookie store and returns only matching cookies' name, domain, path and flags; no cookie value and no stored credential crosses the bridge.
 
 Before dispatch the server binds owner, device, source URL, profile, random transfer ID and one-time token. It accepts status/headers then ordered chunks, checks redirect policy at start and source/final policy again at commit, verifies declared length, hashes, fsyncs and atomically renames. The extension receives a path-free receipt; the exact originating task context—not a URL/global recency scan—claims the transfer ID and consumes the server-authored path. Unclaimed task handoffs are deleted when that binding closes.
 
@@ -1091,13 +1087,13 @@ Research runs in the serial browser lane for at most 65 seconds, 5 same-origin p
 ### Page media inventory and acquisition
 Problem: page reads only reported `coverage.media_unread: true`. To get an image the agent hand-wrote `browser_execute_js` (a write-classified arbitrary script) to scrape URLs and then fetched them: site-specific work per page, and signed CDN URLs passed through model context. A "rendered elements only" listing rule hides timed media: players keep the playing `<video>` `display:none` with a 0x0 box behind their own chrome (Douyin: https `<source>` children, `currentSrc` set; 23 images and no video listed, although staging the video by selector worked), and the UA stylesheet hides every `<audio>` without `controls`. Per-element output with full `nth-of-type` paths is also too large: a Ctrip hotel list rendered 75 items in about 25,600 characters, mostly `div:nth-of-type(1) > …` chains, with one 48x42 button icon listed 10 times.
 
-Decision: `browser_read_page(mode="media")` runs one fixed, server-authored, read-only page script (`lib/browser/media.py::media_inventory_script`) through the existing `execute_js` command on the already-resolved, read-policy-checked working tab — the same transport as `download_target._link_reader_script`, so the deployed extension needs no update. The script is a pure DOM projection (no clicks, navigation, DOM writes, network or page-JavaScript interpretation). It walks `<img>`/`<video>`/`<audio>` in document order, including open shadow roots (`<picture>` resolves through its `<img>`). `MEDIA_ELEMENT_JS` defines once, for both page scripts, when an element is LISTED: an image while rendered (non-zero bounding rect, not `display:none`/`visibility:hidden`; no size cutoff), or a video/audio that is rendered or has a displayed resource (`currentSrc`, reflected `src`, first `<source src>`, or `srcObject`). A hidden timed medium is reported with width/height 0 and `hidden: true`; a pre-created player without any source is not listed. Order: video/audio first (rendered area descending, so hidden ones follow rendered ones, then document order), then images by rendered area, ties by document order. Items with the same kind and the same raw displayed-resource string collapse in the page, before the item bound, into the first after ordering with an occurrence `count`; `stream` and `none` items have no resource string and never collapse. The result reports `total` (all listed elements) and `distinct` (entries after collapsing). Each entry carries kind; a CSS selector computed and verified in the page (bottom-up, `tag` steps take `:nth-of-type(k)` only when a sibling shares the tag, and the walk stops at the shortest suffix that `querySelectorAll` finds unique in the document or at a uniquely identified `#id` ancestor via `CSS.escape`, else `:root`; the final `length === 1` plus identity check stays, and the selector is empty when not addressable, e.g. inside a shadow root); rendered and intrinsic size; finite duration; a label from alt/title/aria-label/enclosing figcaption; in-viewport; and the source class `http`, `blob`, `data`, `stream` (srcObject) or `none` of the displayed resource. data:, blob: and stream handles never leave the page; the raw string only compares resources inside it.
+Decision: `browser_read_page(mode="media")` runs one fixed, server-authored, read-only page script (`packages/tofu-browser/::media_inventory_script`) through the existing `execute_js` command on the already-resolved, read-policy-checked working tab — the same transport as `download_target._link_reader_script`, so the deployed extension needs no update. The script is a pure DOM projection (no clicks, navigation, DOM writes, network or page-JavaScript interpretation). It walks `<img>`/`<video>`/`<audio>` in document order, including open shadow roots (`<picture>` resolves through its `<img>`). `MEDIA_ELEMENT_JS` defines once, for both page scripts, when an element is LISTED: an image while rendered (non-zero bounding rect, not `display:none`/`visibility:hidden`; no size cutoff), or a video/audio that is rendered or has a displayed resource (`currentSrc`, reflected `src`, first `<source src>`, or `srcObject`). A hidden timed medium is reported with width/height 0 and `hidden: true`; a pre-created player without any source is not listed. Order: video/audio first (rendered area descending, so hidden ones follow rendered ones, then document order), then images by rendered area, ties by document order. Items with the same kind and the same raw displayed-resource string collapse in the page, before the item bound, into the first after ordering with an occurrence `count`; `stream` and `none` items have no resource string and never collapse. The result reports `total` (all listed elements) and `distinct` (entries after collapsing). Each entry carries kind; a CSS selector computed and verified in the page (bottom-up, `tag` steps take `:nth-of-type(k)` only when a sibling shares the tag, and the walk stops at the shortest suffix that `querySelectorAll` finds unique in the document or at a uniquely identified `#id` ancestor via `CSS.escape`, else `:root`; the final `length === 1` plus identity check stays, and the selector is empty when not addressable, e.g. inside a shadow root); rendered and intrinsic size; finite duration; a label from alt/title/aria-label/enclosing figcaption; in-viewport; and the source class `http`, `blob`, `data`, `stream` (srcObject) or `none` of the displayed resource. data:, blob: and stream handles never leave the page; the raw string only compares resources inside it.
 
 Server acceptance reuses existing owners. The reported page URL must pass `_result_url_allowed`. A resource or poster URL is shown only when `content.observed_url` admits it; otherwise the item says `withheld_signed` (an HTTP URL that is credential/signature-bearing or read-denied) or `not_http`. `observed_url` treats vendor-prefixed signature keys (`X-Amz-Signature`, `x-signature`, `q-signature`, `upsig`, a bare `sign`) like `sig`/`signature`. Labels and the title pass `content.clean_text`; a selector is kept only when it is single-line and unchanged by that cleaner. Only video/audio may be `hidden`, which forces size 0 and not in-viewport. `MEDIA_INVENTORY_MAX_ITEMS` is the receipt's record `maxItems` (an entry is one record), so the bound covers distinct resources, and truncation reports shown versus distinct. Rendering is one line per entry, with `hidden` in place of a size and `x<N>` for a collapsed count. An entry whose URL is shown prints the URL and no selector, because the URL stages it. An entry whose URL is withheld prints its selector, and an unfetchable one prints only its reason. The footer routes `browser_download_url_to_server(url=…)` for shown URLs and `(selector=…, tab_id=…)` for withheld ones, and `browser_screenshot` for unfetchable ones.
 
 Acquisition stays one contract: `browser_download_url_to_server(url=…)` or `(selector=…)`, after which `inspect_image` (image) or `inspect_video` (video or audio) reads the staged path; fetch_url names the same reader for a staged `video/*` or `audio/*` file. The reader script shares the in-page definitions (`MEDIA_ELEMENT_JS`). An explicit `selector` must match exactly one element when the download runs: none is `element_not_found`, and several give `browser_download_target_ambiguous` with the count, so a page that gained a second match since the inventory (a feed inserting the next player) is refused instead of staging a different element. A `text` target resolves through element discovery, whose concise selectors are not unique by construction and name their first match, so that path keeps first-match resolution; requiring uniqueness there would refuse ordinary file tables whose links all share one concise selector. A media root (img, video, audio, source, picture → img) yields its displayed resource. Other roots keep link semantics: the root is, is inside, or contains `a[href]`/`area[href]`, then `data-download-url`/`data-href`/`data-url`. A container with neither uses its single LISTED media descendant, so a container whose only listed medium is a hidden player resolves to it; several give `browser_download_target_ambiguous` with the listed count. A button is never a media container, because its icon is not the file. blob:, data:, stream and source-less media fail with non-retryable `browser_download_media_not_addressable`, which points at `browser_screenshot`. The full signed URL is resolved and fetched server-side, and the staging receipt never echoes it.
 
-Alternatives considered: returning every media URL to the model is simplest but leaks signed/credential CDN URLs into transcripts and invites curl/cookie replay. A new extension command would require every user to reload the extension and a protocol/capability bump for a projection that `execute_js` already carries. A minimum-size filter for "real" images, or a size threshold to drop icons from the output, is a tuned knob that hides small but relevant media; area ordering, collapsing identical resources and the receipt bound shrink the output without a cutoff. Listing every hidden element would add hidden images, sprites and source-less pre-created players, none of which shows or stages a resource; only a timed medium plays while hidden, so only video/audio with a displayed resource are listed hidden. Collapsing on the server after the bound would let repeated icons use up the receipt bound, and the server cannot compare blob/data resources it never receives. Keeping a selector on every item duplicates the shown URL, which already stages the item; the selector stays the only handle for a withheld URL. Fixed-depth or anchored-only selectors either fail uniqueness or keep long chains, while the shortest verified unique suffix needs no depth knob. CSS background images, `<canvas>`, SVG `<image>`, iframe documents and closed shadow roots each need a different, non-element acquisition path; the empty inventory names them and `browser_screenshot` remains the visual fallback. Known gaps: lazy placeholders report the placeholder (often `data`) until scrolled into view; a selector whose element was replaced by exactly one new match still resolves to the replacement, and a `text` target can resolve to an earlier element sharing its concise selector (shown URLs avoid both by staging by url); preloaded hidden players with sources are listed after the rendered media; `observed_url` still admits signature schemes without a signature-named key (e.g. Alibaba CDN `auth_key`). Verify `tests/browser/test_browser_media.py`, which also executes both page scripts in an independent jsdom realm.
+Alternatives considered: returning every media URL to the model is simplest but leaks signed/credential CDN URLs into transcripts and invites curl/cookie replay. A new extension command would require every user to reload the extension and a protocol/capability bump for a projection that `execute_js` already carries. A minimum-size filter for "real" images, or a size threshold to drop icons from the output, is a tuned knob that hides small but relevant media; area ordering, collapsing identical resources and the receipt bound shrink the output without a cutoff. Listing every hidden element would add hidden images, sprites and source-less pre-created players, none of which shows or stages a resource; only a timed medium plays while hidden, so only video/audio with a displayed resource are listed hidden. Collapsing on the server after the bound would let repeated icons use up the receipt bound, and the server cannot compare blob/data resources it never receives. Keeping a selector on every item duplicates the shown URL, which already stages the item; the selector stays the only handle for a withheld URL. Fixed-depth or anchored-only selectors either fail uniqueness or keep long chains, while the shortest verified unique suffix needs no depth knob. CSS background images, `<canvas>`, SVG `<image>`, iframe documents and closed shadow roots each need a different, non-element acquisition path; the empty inventory names them and `browser_screenshot` remains the visual fallback. Known gaps: lazy placeholders report the placeholder (often `data`) until scrolled into view; a selector whose element was replaced by exactly one new match still resolves to the replacement, and a `text` target can resolve to an earlier element sharing its concise selector (shown URLs avoid both by staging by url); preloaded hidden players with sources are listed after the rendered media; `observed_url` still admits signature schemes without a signature-named key (e.g. Alibaba CDN `auth_key`). Verify the owning crate's test suite, which also executes both page scripts in an independent jsdom realm.
 ## DevTools Bridge
 `browser_devtools` is one model tool over `chrome.debugger`, not a DevTools page and not a Developer-mode toggle. Developer mode is used only to install the unpacked build; runtime attaches CDP to an ordinary HTTP(S) tab. It needs no OpenCLI/Node daemon, Playwright, or `tofu-search` install.
 
@@ -1119,16 +1115,16 @@ Extension 5.7.0 turns the custom-control sweep (5.6.0, discovery) into *actionab
 ## Tool-Search discoverability
 The browser family is `discovery_policy='searchable'`: its schemas surface to the model through Tool Search, ranked by field-weighted BM25 over `name` (×3) + `description` (×2) + private `search_hints` (×3) + property names (×1). **Problem (conv-mubjnnu5k9jhfx-adjacent):** the family had no `search_hints`, so discoverability rode entirely on terse wire descriptions, and the ranker mis-served core intents — "click a button on the page" → `browser_get_cookies`, "read what is on the page" → `browser_list_tabs`, "go to a url" → `browser_list_tabs`, "upload a file to a form" → `browser_get_cookies`. **Decision:**
 
-- `lib/tools/registry/_build.py` — added ranking-only `search_hints` to the browser `ToolSpec` (never serialized into the wire schema, so zero prompt cost; verified via the `_spec.py` projection). Each action verb is pinned to its tool; `browser_fill_form` deliberately yields click/button terms to `browser_click` so its long field-type description cannot outrank the primitive.
-- `lib/tools/discovery_vocabulary.py` — added a `browser_action` capability concept (click/type/fill/navigate/etc.). Every browser tool name carries the `browser_` prefix, so the concept resolves to a name-weighted token (`@browser_action` ∈ `_NAME_WEIGHTED_CONCEPTS`) that lifts the whole family above generic list/read tools for interaction phrasing.
+- `packages/tofu-tools/` — added ranking-only `search_hints` to the browser `ToolSpec` (never serialized into the wire schema, so zero prompt cost; verified via the `_spec.py` projection). Each action verb is pinned to its tool; `browser_fill_form` deliberately yields click/button terms to `browser_click` so its long field-type description cannot outrank the primitive.
+- `packages/tofu-tools/` — added a `browser_action` capability concept (click/type/fill/navigate/etc.). Every browser tool name carries the `browser_` prefix, so the concept resolves to a name-weighted token (`@browser_action` ∈ `_NAME_WEIGHTED_CONCEPTS`) that lifts the whole family above generic list/read tools for interaction phrasing.
 
 **Alternatives considered:** renaming tools to bare verbs (`click`, `type`, `scroll` à la browser-use / Playwright MCP) — rejected: 18 renames break prompt-cache prefixes, dispatch, display, and the eval corpus for marginal gain, since the BM25 ranking layer (not the names) was the actual defect. Expanding wire descriptions — rejected: wire bytes cost prompt every request whereas `search_hints` cost nothing.
 
-**Verified:** `tests/browser/test_browser_v2_surface.py::test_core_action_intents_rank_their_primitive_first` pins 15 core intents → their primitive via the real ranker. The market-research briefs (foundation models: Anthropic/OpenAI/Gemini computer-use; OSS: browser-use, Playwright MCP, Stagehand, Skyvern, Chrome DevTools MCP) confirmed our intent-first text/selector targeting + post-action receipts already match the dominant design; the gaps were discoverability and a missing `browser_scroll` primitive.
+**Verified:** `tests/::test_core_action_intents_rank_their_primitive_first` pins 15 core intents → their primitive via the real ranker. The market-research briefs (foundation models: Anthropic/OpenAI/Gemini computer-use; OSS: browser-use, Playwright MCP, Stagehand, Skyvern, Chrome DevTools MCP) confirmed our intent-first text/selector targeting + post-action receipts already match the dominant design; the gaps were discoverability and a missing `browser_scroll` primitive.
 
 **`browser_scroll` (added):** the scroll primitive every market toolset ships. The extension already had the `scroll_page` command (used internally by the scrape provider); this only exposes it as a model-facing tool. Down/up by an amount (default ~75% viewport), to top/bottom, or a CSS selector into view; the handler reports the new `scrollY`/`scrollPercent` plus the top/bottom boundary so the model knows when to stop. **Read-only** — only the viewport changes, never page state — so it joins `provides`/`search_hints`/`_WORKING_TAB_TOOLS` but NOT `write_tools` (no approval, stays parallel-safe), matching every market toolset where scroll is unrestricted.
 
-**Registry specs have one source.** `lib/tools/registry/_build.py::build_builtin_specs` seeds the live registry; `_builtin_specs.py` only re-exports it, so no test-only mirror can drift. (A former mirror once carried browser `search_hints` the live registry lacked, which is why the discoverability test reads the live `all_specs()`.)
+**Registry specs have one source.** `packages/tofu-tools/::build_builtin_specs` seeds the live registry; `_builtin_specs.py` only re-exports it, so no test-only mirror can drift. (A former mirror once carried browser `search_hints` the live registry lacked, which is why the discoverability test reads the live `all_specs()`.)
 
 ### Always on, deferred by default
 
@@ -1170,10 +1166,8 @@ already-issued command. **Alternatives rejected:** a per-assessment kill switch
 (a tuned knob, principle 5); keeping visibility on the route window (the
 churn); dropping the family on the first missed poll (loses the capability on
 reconnect-only jitter). Verify
-`tests/tools/test_browser_capability_visibility.py`,
-`tests/tools/test_browser_capability_discovery.py`,
-`tests/conversation/test_conv_config.py` and
-`tests/frontend/test_frontend_browser_extension_dialog.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 ## Server-side page-preview operator bans
 
 **Problem.** A server preview is a custom Playwright pool task, not the
@@ -1182,7 +1176,7 @@ service-worker traffic, or every other browser network channel. Checking only
 its input URL or filtering its final URL cannot enforce an operator ban before
 network delivery.
 
-**Decision.** `lib/browser/preview.py` reads the canonical saved
+**Decision.** `packages/tofu-browser/` reads the canonical saved
 `search.skip_domains` setting through `lib.search.saved_domain_lists`
 (including its schema migration), the host's in-memory override, and any
 call-bound `SearchConfig` before starting the pool, again after startup, and
@@ -1213,8 +1207,8 @@ This admission protects this preview entry point, not arbitrary custom pool
 handlers. It checks the live setting at admission but does not revoke already
 running previews when a setting changes. Neither an old extension nor an
 already-running server is changed by a source update. The isolated loopback
-browser tests in `tests/browser/test_browser_page_preview_policy_browser.py`
-and unit tests in `tests/browser/test_browser_page_preview.py` cover this
+browser tests in the owning crate's test suite
+and unit tests in the owning crate's test suite cover this
 local boundary.
 
 Preview is the one browser tool whose task Stop reaches its renderer. Dispatch
@@ -1229,7 +1223,7 @@ queue's existing plain-`Event` cadence. Either path calls the owned
 presentation settles an aborted receipt without imageDataUris; a completed
 failure keeps its real error. The pool's ordinary timeout still owns its 15 s
 readiness and 45 s caller deadlines, and a timeout is not a task Stop.
-`tests/browser/test_preview_stop_inflight.py`,
+the owning crate's test suite,
 `test_preview_ready_port.py`, `test_preview_stop_publication.py` and
 `test_preview_task_cancellation.py` cover these fake, offline boundaries.
 
@@ -1272,17 +1266,8 @@ policy; disabling all pool custom handlers would also break unrelated work.
 ## Change routing and tests
 Use the ownership table above to locate the source. Policy/protocol changes require owner/device, redirect and upgrade tests; transport changes require byte/concurrency/cleanup tests; content changes require target, redaction, coverage and observation tests. `test_browser_temporary_tabs.py` covers stalled capture/extraction, timeout, late create, concurrency and restart cleanup.
 
-```bash
-pytest -q tests/browser/test_browser_async_poll.py tests/browser/test_browser_v2_surface.py
-pytest -q tests/browser/test_browser_access_api.py tests/browser/test_browser_native_runtime.py tests/agent_core/test_agent_terminal_failure_breaker.py
-pytest -q tests/browser/test_browser_file_transfer.py tests/browser/test_bridge_auth.py tests/browser/test_browser_media.py
-pytest -q tests/browser/test_browser_network_evidence.py tests/browser/test_browser_read_payload.py
-pytest -q tests/browser/test_browser_research.py tests/browser/test_browser_content.py tests/browser/test_browser_content_snapshot.py tests/browser/test_browser_site_tool.py tests/browser/test_browser_read_unification.py tests/browser/test_browser_data_islands.py
-pytest -q tests/browser/test_browser_devtools.py
-
-TOFU_REQUIRE_FRONTEND=1 pytest -q tests/browser/test_browser_js_display_metadata.py tests/tools/test_tool_browser_execution_presentation.py
-pytest -q -m visual tests/visual/test_visual_browser_js_card.py
-pytest -q tests/browser/test_browser_adapter_upgrade_ui.py tests/auth/test_auth_sources_xhs.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Site workflows admit independent owner/device requests on demand. Foreach expands all source results unless the caller explicitly supplies a result limit; it has no fixed step/item quota or two-worker waves. Independent reads use owned pages and demand-driven workers by default. Explicit caller concurrency/serial choices and declared site pacing remain. Cancellation/deadline failure fences remaining work, joins started workers and closes every owned page while preserving completed result receipts. Login capture deduplicates each owner/device/domain during its probe and worker lifetime, with no global or owner count quota. Cooldowns expire by time rather than evicting still-live routes when another request arrives.

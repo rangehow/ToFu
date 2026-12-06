@@ -180,9 +180,13 @@ fn extract_paths(text: &str) -> BTreeSet<String> {
     let mut rest = text;
     while let Some(start) = rest.find('`') {
         let after = &rest[start + 1..];
-        let Some(end) = after.find('`') else {
+        let Some(end) = after.find(|ch| ch == '`' || ch == '\n') else {
             break;
         };
+        if after.as_bytes()[end] == b'\n' {
+            rest = &after[end + 1..];
+            continue;
+        }
         let token = &after[..end];
         for part in token.split(|ch: char| ch.is_whitespace() || ch == ',') {
             if let Some(path) = clean_path(part) {
@@ -376,6 +380,14 @@ mod tests {
         assert!(exists(&tracked, "packages/a/src"));
         assert!(exists(&tracked, "docs/"));
         assert!(!exists(&tracked, "lib/old.py"));
+    }
+
+    #[test]
+    fn fenced_code_blocks_are_not_scanned() {
+        let text = "```bash\npytest -q tests/old.py\n```\n`tests/current`";
+        let paths = extract_paths(text);
+        assert!(!paths.contains("tests/old.py"));
+        assert!(paths.contains("tests/current"));
     }
 
     #[test]

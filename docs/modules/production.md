@@ -1,9 +1,8 @@
 # Production substrate
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 This domain is the shared execution layer for long-running “prompt to deliverable” capabilities. It owns job lifecycle, deterministic stage graphs, checkpoint recovery, deduplication, and shared content/research contracts. Motion video, slides, long-form reports, research, and paper podcast remain separate recipes with their own quality rules.
 
@@ -11,19 +10,19 @@ This domain is the shared execution layer for long-running “prompt to delivera
 
 | Concern | Owner |
 |---|---|
-| Fixed agent-tool definitions, typed nodes and stage compilation | `lib/production/workflows.py`, `contracts/agent_tool_workflow_v1.schema.json` |
-| Stage graph and checkpoint file | `lib/production/stages.py` |
-| Demand workers and joined pool observations | `lib/production/concurrency.py` |
-| Long-job registry, deduplication, retention | `lib/production/runtime.py` |
-| Crash-resume manifest and rescan | `lib/production/jobs.py` |
-| Media-neutral narrative/source contracts | `lib/production/contracts.py` |
-| Time-aware research evidence and gates | `lib/production/research.py` |
-| Finite background model/image transport budgets | `lib/production/llm_policy.py`, `lib/production/image_policy.py` |
-| Generic task discovery and streaming | `routes/api_v1/tasks.py`, task runtime |
-| Shared candidate critic and blind A/B (slides, film, documents) | `lib/production/critic.py` |
-| Capability recipes | `lib/motion_video/`, `lib/slides/`, `lib/longform/` (reports; staged papers/resumes in `lib/longform/documents/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `lib/research/`, `lib/paper/podcast_engine/` |
+| Fixed agent-tool definitions, typed nodes and stage compilation | `packages/tofu-server-platform/src/production/`, `contracts/agent_tool_workflow_v1.schema.json` |
+| Stage graph and checkpoint file | `packages/tofu-server-platform/src/production/` |
+| Demand workers and joined pool observations | `packages/tofu-server-platform/src/production/` |
+| Long-job registry, deduplication, retention | `packages/tofu-server-platform/src/production/` |
+| Crash-resume manifest and rescan | `packages/tofu-server-platform/src/production/` |
+| Media-neutral narrative/source contracts | `packages/tofu-server-platform/src/production/` |
+| Time-aware research evidence and gates | `packages/tofu-server-platform/src/production/` |
+| Finite background model/image transport budgets | `packages/tofu-server-platform/src/production/`, `packages/tofu-server-platform/src/production/` |
+| Generic task discovery and streaming | `packages/tofu-front-rs/host/src/routes/`, task runtime |
+| Shared candidate critic and blind A/B (slides, film, documents) | `packages/tofu-server-platform/src/production/` |
+| Capability recipes | `lib/motion_video/`, `lib/slides/`, `lib/longform/` (reports; staged papers/resumes in `lib/longform/documents/`, [`DOCUMENT_PIPELINE.md`](../DOCUMENT_PIPELINE.md)), `packages/tofu-research/`, `packages/tofu-paper/` |
 | Binary publication | each capability’s artifact/deliverable service |
-| Headless launch contract, model-free preflight, run outcome taxonomy | `lib/production/deliverable_launch.py`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/document_pipeline.py run` ([below](#headless-deliverable-launch-contract)) |
+| Headless launch contract, model-free preflight, run outcome taxonomy | `packages/tofu-server-platform/src/production/`, `contracts/deliverable_launch_v1.schema.json`, CLI `scripts/ run` ([below](#headless-deliverable-launch-contract)) |
 
 `lib.production` is the only public Python entry point for shared production contracts. A capability imports the specific owner module when it needs a narrow dependency. Historical capability-local copies and import shims are not part of the architecture.
 
@@ -38,8 +37,8 @@ and the separate artifact-quality axis remain unchanged. A selected row's
 projection failure still propagates. **Alternatives rejected:** an early scan
 cutoff loses the exact total and newest rows; another cache adds identity and
 invalidation owners; a heap is unnecessary to remove the dominant projection work.
-Specs: `tests/tasks_pkg/test_task_list_workspace_filter.py` and the shared
-WorkUnit/quality-axis tests. `benchmarks/owned_inventory_reads.py` compares frozen
+Specs: the owning crate's test suite and the shared
+WorkUnit/quality-axis tests. `benchmarks/` compares frozen
 trees with identical response and fixture digests; its counts and warm CPU clocks
 exclude storage, HTTP encoding and startup.
 Three alternating fresh-process pairs on the same seeded 1,000/10,000-task
@@ -67,7 +66,7 @@ Specs: `test_motion_video_identity.py`, asset-revision and work-unit contracts.
 **Initial-film admission — Problem:** HTTP, paper abstracts and Chat tools each
 minted tasks, prepared job files, mutated live task fields and submitted workers;
 HTTP check/create could race, and preparation failures left pending tasks.
-**Decision:** `lib/motion_video/service.py::start_motion_video` owns that sequence
+**Decision:** `packages/tofu-media-studio/::start_motion_video` owns that sequence
 through the existing production claim and TaskRuntime. It scopes dedup keys to
 the explicit owner, supplies the complete engine parameters to the claim,
 writes sources only for a winning claim and settles preparation/submission
@@ -99,7 +98,7 @@ would hide a missing quality gate or leave the irrelevant browser dependency.
 audio-selection path and wrote into the published film before checking success
 or cancellation. A partial codec write could therefore replace a valid film;
 an `ok` result without a new file could falsely reuse the previous deliverable.
-**Decision:** `lib/motion_video/media_publication.py` owns copy/mux/mix selection,
+**Decision:** `packages/tofu-media-studio/` owns copy/mux/mix selection,
 byte receipts, media observation and atomic replacement for initial films and
 revisions. `revision_media.py` owns one private candidate directory per active
 revision. The shared timeline/media gates check dimensions, finite frame rate
@@ -227,7 +226,7 @@ imperative function after the declared storyboard workflow. Scene-level media
 checks did not validate the final muxed film, and assembly could overwrite an
 existing published file before a failure or cancellation was observed.
 
-**Decision:** `lib/motion_video/_film_workflow.py` declares eleven typed nodes
+**Decision:** `packages/tofu-media-studio/` declares eleven typed nodes
 over the same stage executor. `engine.py` retains job settlement and revision
 entry points. Model calls, browser/codec subprocesses, joined scene workers,
 human approvals, quality degradation and no-regression scene commits retain
@@ -283,12 +282,12 @@ artifact checks; checking after replacing the published file cannot preserve the
 previous deliverable on failure. Video-specific validation belongs in nodes,
 not in a separate agent execution mechanism.
 
-Verification: `tests/motion_video/test_motion_video_workflow.py` exercises the
+Verification: the owning crate's test suite exercises the
 real worker and stage executor with codec/TTS seams, including invalid final
 media, lost audio, missing output, checkpoint-write failure, cancellation,
 post-verification byte changes, and reuse of validated narration/scene renders.
 
-Verification: `tests/production/test_agent_tool_workflows.py`, checkpoint
+Verification: the owning crate's test suite, checkpoint
 revalidation and consumer recipe suites. The `agent_tool_continuation` transport
 replay drives real Chat, tool dispatch, producer admission, a later file-write
 round and terminal settlement; expensive rendering/worker launch are isolated.
@@ -310,7 +309,7 @@ Heavy media is referenced by path/artifact identity, never embedded in stage JSO
 Long-form report starts atomically join identical live work. Their depth profile fixes 3/5/8 unique headings; a start naming any other `depth` (or a non-string `lang`) is refused as a field-named `BadRequest` before a task exists, as are the slide starter's unsupported `size`, over-long `topic`/`style`/`model` and unknown `creative_mode`. Research checkpoints expire after six hours; section checkpoints bind every prompt input, and assembly checkpoints bind every Markdown input. One section batch constructs its immutable report/evidence/instruction prefix once and appends only the heading-specific task; the prompt-layout revision invalidates older section checkpoints. This preserves independent quality gates and resume while exposing the full research packet as a provider-cache prefix instead of diverging before it. A conversation-scoped report settles only after its artifact ID is confirmed. Independent judge/section calls use the launch-probed 1..2 personal per-job fan-out (distributed 4, hard ceiling 8); task admission bounds the process-wide multiplier. Section calls overlap without increasing their logical count, so N sequential model waits become a work-conserving bounded batch. Reconstructible enrichment uses strict billing-stop admission, a launch-probed finite 429 allowance, and immediate yield to known shared contention; durable background production instead caps actual upstream 429s at 4..8 on personal machines (distributed 16, hard ceiling 64) with two hard-error slot attempts, while interactive chat retains its separate retry policy. Slide outlines, page authors, and QA repairs use it. Independent pages overlap behind the 1..2 personal LLM fan-out and checkpoint immediately by exact prompt/model/round policy plus bounded YAML hash and zero-LLM validation; only authored pages are reusable, so a restart or one corrupt/changed page does not repay for the rest of the deck and a transient fallback gets another chance.
 Slide publication is strict at semantic boundaries: every page must pass the author contract after one missing-page retry, every page must render a preview, and deterministic layout QA must clear all remaining overflow/collision findings. Fallback YAML remains only as a valid retry diagnostic; it cannot produce a successful PPTX. Visible text rejects internal planning phrases and research IDs, while chart values absent from the page evidence are returned to the author instead of shipping invented benchmark scores. Generated-asset or optional VLM outages remain explicit `artifact_quality` degradation evidence. Page-author prompts place the immutable deck/theme/text-style/grounding/design-bible/PPTD contract before page number, brief, assets, and sources. Each page remains independently hashed, cached, repaired, and checkpointed; an input version change invalidates pages authored under an older prompt layout. One frozen batch context reads and formats the theme, bible, and cheatsheet once; cache preflight and owned page workers share it without retaining full prompts.
 
-Slides accept an optional `material` input, taken whole (no character cap; see "Source coverage at the outline and authoring stage"), alongside the short `topic`. Problem: a deck that must reflect the user's own work (an interview/work retrospective, a project report) could only be driven by a ≤4000-char `topic` plus public web research, so a full curated evidence brief was rejected by `normalise_slide_topic` and the pipeline would have invented or web-substituted the numbers. Decision: `normalise_slide_material` normalises the new input, `start_slides_job` persists it in the manifest and includes it in the dedup key, `build_deck_from_topic` carries it into the recipe context, the research stage attaches it as `supplied_material`, and `_build_outline_prompt` injects it as an AUTHORITATIVE block before the audience/evidence guidance, instructing the author to reproduce its facts, figures, dates and attributions faithfully, never to replace them with web-card or remembered values, and to keep team-result attribution. Omitting `material` leaves the previous topic-only behavior byte-identical. Alternatives rejected: raising the `topic` limit (would change its short-title semantics and dedup identity for every existing deck) and letting callers paste a long brief into `topic` (rejected by the existing bound). Verify with `tests/slides/test_slides_material_input.py`.
+Slides accept an optional `material` input, taken whole (no character cap; see "Source coverage at the outline and authoring stage"), alongside the short `topic`. Problem: a deck that must reflect the user's own work (an interview/work retrospective, a project report) could only be driven by a ≤4000-char `topic` plus public web research, so a full curated evidence brief was rejected by `normalise_slide_topic` and the pipeline would have invented or web-substituted the numbers. Decision: `normalise_slide_material` normalises the new input, `start_slides_job` persists it in the manifest and includes it in the dedup key, `build_deck_from_topic` carries it into the recipe context, the research stage attaches it as `supplied_material`, and `_build_outline_prompt` injects it as an AUTHORITATIVE block before the audience/evidence guidance, instructing the author to reproduce its facts, figures, dates and attributions faithfully, never to replace them with web-card or remembered values, and to keep team-result attribution. Omitting `material` leaves the previous topic-only behavior byte-identical. Alternatives rejected: raising the `topic` limit (would change its short-title semantics and dedup identity for every existing deck) and letting callers paste a long brief into `topic` (rejected by the existing bound). Verify with the owning crate's test suite.
 
 Slides and topic-driven motion video accept `creative_mode=director|standard`. `standard` is the one-plan A/B control. `director` sequentially drafts two contrasting plans, screens each through the existing deterministic fact/current-state gate, then spends at most one bounded critic call to select the stronger valid candidate. The selected plan records candidate count, winning lens, reason, fallback scores, critic scores, and usage; failed critics fall back to a deterministic richness/diversity score. Creative mode is part of dedup and outline/script checkpoint identity, so switching an experiment arm cannot reuse the other arm's plan. Direct legacy/internal calls that omit the field retain one-plan behavior, while public production defaults to `director`.
 
@@ -381,7 +380,7 @@ default near-black labels vanished on dark decks while the HTML preview
 PowerPoint's reserve, so that size is the fitted size: the exporter writes
 `noAutofit` by default, an explicit `fit: shrink` writes `normAutofit` with
 its measured `fontScale` (100%), and table cells honour `fit`. Package QA
-rejects a bare `normAutofit`. `evaluations/slides_bench/native_fit.py` renders
+rejects a bare `normAutofit`. `evaluations/slides_bench/` renders
 a forced-`noAutofit` copy with LibreOffice (PowerPoint's open-time view) and
 reports text spans that leave their frame. Chart text colours come from
 `pptd.readable_text_colors`, shared by preview and export: `$ink`/`$muted`
@@ -484,7 +483,7 @@ scenario. Supplied template requirements outrank aesthetic defaults.
 Research/interview body-page evidence imagery must be supplied; absent originals
 use native explanatory diagrams rather than generated research/work artifacts.
 The shared reviewer receives a transient projection from
-`lib/slides/review_context.py`: effective owner-approved plan, user request and
+`packages/tofu-media-studio/`: effective owner-approved plan, user request and
 page-local cited excerpts. Plan text is labeled as intent, not corroboration.
 Deck contact-sheet review receives the story sequence. Original and repaired
 pages use identical evidence context. The shared QA prompt, input digest and
@@ -604,7 +603,7 @@ content purpose: `reveal` (ordered element or component targets, one click
 per step, and one click per paragraph for a multi-paragraph text box),
 `emphasize` (one element or component; a `metric` resolves to its value),
 and `continues` (Morph from the previous page; an elementId shared by both
-pages is the same object). `lib/slides/motion.py` owns validation and the only
+pages is the same object). `packages/tofu-media-studio/` owns validation and the only
 OOXML mapping. The fixed effects are Fade entrance (preset 10), Pulse emphasis
 (preset 26), the default fade transition, and Morph `byObject` inside
 `mc:AlternateContent` with a fade Fallback. Shared objects are renamed
@@ -624,7 +623,7 @@ content purpose); duplicating slides to fake builds (breaks speaker notes,
 editability and page counts); Morph without a Fallback (readers without
 `p159`, such as LibreOffice and PowerPoint 2016 MSI, would get no transition).
 Research, viewer behaviour and evidence: [`SLIDE_MOTION.md`](../SLIDE_MOTION.md).
-Verify with `tests/slides/test_slides_motion.py`; its LibreOffice import test
+Verify with the owning crate's test suite; its LibreOffice import test
 runs when `soffice` is on `PATH`. Keynote, WPS and real PowerPoint
 playback are unverified.
 
@@ -658,9 +657,8 @@ also hides real overflow); dropping the zero-finding gate (ships clipped
 text); keeping web research beside the material (dilutes the authority with
 unsourced cards); keeping the variety rule (judges penalised decorative
 figures with no data).
-Verify with `tests/slides/test_slides_content_grounding.py`,
-`tests/slides/test_slides_material_input.py` and
-`tests/slides/test_chart_preview_portability.py`.
+Verify with the owning crate's test suite and
+the owning crate's test suite.
 
 ### Layout repair to a fixed point
 
@@ -701,12 +699,12 @@ because measured tightening cleared every overfull page it was given on the
 benchmark, see [`SLIDES_BENCHMARK.md`](../SLIDES_BENCHMARK.md)). A reply cut off
 by the output budget (`finish_reason == 'length'`) is an author finding: it
 can still parse and would ship a page missing its last elements.
-Verify with `tests/slides/test_slides_layout_repair.py`.
+Verify with the owning crate's test suite.
 
 ### Visual review on reasoning models
 
 **Problem:** with layout repaired, the shared visual review
-(`lib/design_sys/visual_qa.py`, also motion video's) was the main delivery
+(lib/design_sys/visual_qa.py, also motion video's) was the main delivery
 loss: 5-10 of its replies per gpt-5.5 deck were empty. It asked for a fixed
 1,500 output tokens while the model reasons at its declared default effort
 (medium), and that allowance covers reasoning plus reply: one page spent all
@@ -771,7 +769,7 @@ bugs and one missing repair:
 - `muted` (the 14px caption colour) was below WCAG AA 4.5:1 against the
   background in ten themes (swiss-lab 3.16:1), a recurring contrast
   refusal. Each failing `muted` moves toward its theme's ink just far
-  enough; `tests/design_sys/test_design_sys.py` pins 4.5:1 for `ink` and
+  enough; the owning crate's test suite pins 4.5:1 for `ink` and
   `muted` in every theme. Themes are shared, so motion video captions
   improve too.
 
@@ -788,11 +786,9 @@ without a dictionary cannot all be repaired by geometry); CSS
 the review would judge a page the user never receives); requiring two
 reviews to agree before any finding is acted on (halves the findings that
 drive repairs; the reproduction rule below applies only to a refusal).
-Verify with `tests/visual/test_visual_qa.py::TestReasoningOutputAllowance`,
-`tests/llm_dispatch/test_dispatch_logical_identity.py`,
-`tests/slides/test_slides_evidence_review.py`,
-`tests/slides/test_slides_visual_repair.py` and
-`tests/slides/test_slides_layout_repair.py` (widow cases run real Chromium).
+Verify with `tests/::TestReasoningOutputAllowance`,
+the owning crate's test suite and
+the owning crate's test suite (widow cases run real Chromium).
 
 ### Drawn geometry, fact-keeping repairs and reproducible refusals
 
@@ -863,8 +859,8 @@ made every rule placed beside a line a hit, and it was dropped.
 
 Results: [`SLIDES_BENCHMARK.md`](../SLIDES_BENCHMARK.md), "Drawn geometry
 and reproducible refusals". Verify with
-`tests/slides/test_slides_layout_repair.py` and
-`tests/slides/test_slides_visual_repair.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 ### Source coverage at the outline and authoring stage
 
@@ -939,10 +935,8 @@ the page author had nothing to show but a description.
   write-ups without an abstract.
 - A fixed cap on inventory entries: a knob. The bound used is the deck's
   own content-page count, which the request sets.
-Verify with `tests/slides/test_slides_source_coverage.py`,
-`tests/slides/test_slides_material_input.py`,
-`tests/slides/test_chart_preview_portability.py` and
-`tests/slides/test_slides_layout_repair.py`.
+Verify with the owning crate's test suite and
+the owning crate's test suite.
 
 ## Headless deliverable launch contract
 
@@ -951,10 +945,10 @@ and failure semantics. Audit (2026-11-18):
 
 | Deliverable | Launch path before | Shared with |
 |---|---|---|
-| Slides (PPT) | `evaluations/slides_bench/run_tofu.py` + `run_arm_all.sh`; renderer proven only at the render stage | `llm_bridge` endpoint route |
-| Paper / resume | `scripts/document_pipeline.py run`; missing toolchain surfaced mid-run as a traceback (exit 1) | `llm_bridge` endpoint route |
-| Motion video | Chat tool / HTTP → `lib/motion_video/service.py::start_motion_video` (owner-bound TaskRuntime job in a server process) | production runtime |
-| Research | Chat/HTTP → `lib/research/action.py::start_research_action` (owner-bound TaskRuntime, versioned program CAS) | production runtime |
+| Slides (PPT) | `evaluations/slides_bench/` + `run_arm_all.sh`; renderer proven only at the render stage | `llm_bridge` endpoint route |
+| Paper / resume | `scripts/ run`; missing toolchain surfaced mid-run as a traceback (exit 1) | `llm_bridge` endpoint route |
+| Motion video | Chat tool / HTTP → `packages/tofu-media-studio/::start_motion_video` (owner-bound TaskRuntime job in a server process) | production runtime |
+| Research | Chat/HTTP → `packages/tofu-research/::start_research_action` (owner-bound TaskRuntime, versioned program CAS) | production runtime |
 
 No path checked input presence, output writability on the real filesystem or
 renderer availability before spending model calls, and none reported
@@ -962,7 +956,7 @@ setup/infra failures distinctly from a gate refusal.
 
 **Decision.** One declared contract (`contracts/deliverable_launch_v1.schema.json`)
 and one entry point, `deliverable_launch.launch`, used by
-`scripts/document_pipeline.py run` and `run_tofu.py`. The documented
+`scripts/ run` and `run_tofu.py`. The documented
 deliverable-run wrapper script is not present in this checkout; callers use
 `deliverable_launch.launch` directly. The contract declares kind, input files, output directory,
 model name and routing endpoint, budget (`deadline_s`), owner and extra
@@ -972,7 +966,7 @@ required tools. `load_contract` requires an exact integer `schema_version: 1`
 raise the existing field-specific `ContractError` (`ValueError`), which the
 CLI's validation catch reports as `setup_error` before preflight or execution.
 The inert public JSON regression suite is
-`tests/production/test_deliverable_contract_validation.py`; it can run directly
+the owning crate's test suite; it can run directly
 with `python -m unittest` using a disposable `TOFU_DATA_DIR`, without invoking
 preflight, recipes or the CLI. Each kind calls its recipe's existing public entry point
 (`build_deck_from_topic`, `run_document_pipeline`); no model loop, stage graph
@@ -981,8 +975,8 @@ readable, non-empty; for documents also the brief, dossier/draft and files the
 brief names), a write probe on every output folder (create, fsync, rename,
 unlink on the target filesystem; documents also probe the brief's
 `output_dir` beside the inputs), declared tools, and the kind's renderer probe
-from its owner (`lib/slides/readiness.py` Chromium smoke launch;
-`lib/paper/latex_layout.latex_toolchain`). The model route is a caller port
+from its owner (`packages/tofu-media-studio/` Chromium smoke launch;
+`packages/tofu-paper/`). The model route is a caller port
 installed only after preflight passes, so a failing preflight makes no model
 request. `budget.deadline_s` is a caller-declared deadline that sets the
 recipe's abort event; it is observed at the recipe's abort checks.
@@ -1041,7 +1035,7 @@ model-free failure fixtures remain runnable without them. PPTX export is
 exercised by `test_slides_normal_path_delivers_through_the_launcher` (browser
 preview and model replies substituted, native PPTX export real).
 
-Specification: `tests/production/test_deliverable_launch.py` (injected
+Specification: the owning crate's test suite (injected
 missing-artifact, empty-artifact, unwritable-path, storage-fault,
 missing-renderer and missing-tool fixtures with no model request; slides and
 document normal paths through the real stage graphs; timeout, endpoint-outage
@@ -1078,7 +1072,7 @@ checkpoint and reports unavailable verification without replaying its producer.
 Alternatives: trusting cached success loses artifact evidence; treating an I/O
 failure as invalid content can duplicate expensive or external work. This adds
 no checkpoint fields or durable rows. Fault specifications:
-`tests/production/test_checkpoint_revalidation.py`.
+the owning crate's test suite.
 
 Problem: a worker-count window queued independent sections and made progress
 depend on unrelated siblings. Decision: reuse the shared demand executor,
@@ -1192,29 +1186,18 @@ This measures UI residency and request counts, not provider throughput or RSS.
 
 | Change | Start here | Verify |
 |---|---|---|
-| Stage/recovery semantics | `lib/production/stages.py` | resume, suffix invalidation, gate, abort |
-| Dedup/retention/task lifecycle | `lib/production/runtime.py` | concurrent claim, terminal pruning, restored identity and owner checks |
-| Restart behavior | `lib/production/jobs.py` | corrupt manifest, idempotent rescan, respawn failure |
+| Stage/recovery semantics | `packages/tofu-server-platform/src/production/` | resume, suffix invalidation, gate, abort |
+| Dedup/retention/task lifecycle | `packages/tofu-server-platform/src/production/` | concurrent claim, terminal pruning, restored identity and owner checks |
+| Restart behavior | `packages/tofu-server-platform/src/production/` | corrupt manifest, idempotent rescan, respawn failure |
 | Shared content contracts | `contracts.py`, `research.py` | every consuming recipe and finite validation |
 | One media recipe | its capability package | quality gate, artifact publication, task settlement |
-| Generic task projection | `routes/api_v1/tasks.py` | discovery, events, stream, abort |
+| Generic task projection | `packages/tofu-front-rs/host/src/routes/` | discovery, events, stream, abort |
 | Deliverable card and revision intents | `frontend/src/conversation/ui/work-unit/` | draft retention, authoritative settlement, owner fencing, mounted teardown, browser layouts |
 
 ## Test map
 
-```bash
-pytest -q tests/production/test_production_substrate.py tests/production/test_production_runtime.py tests/server/test_task_registry_discovery.py
-pytest -q tests/app_factory/test_production_lifecycle.py tests/startup/test_production_startup_boundary.py
-pytest -q tests/motion_video/test_motion_video_p4.py tests/motion_video/test_motion_video_p5.py tests/paper/test_paper_podcast_api.py tests/longform/test_longform_p7.py
-pytest -q tests/motion_video/test_motion_video_edit.py tests/production/test_work_unit_projection.py
-node --test tests/work-unit.test.cjs tests/motion-card.test.cjs tests/slides-editor.test.cjs
-pytest -q tests/visual/test_visual_work_unit_cards.py tests/visual/test_visual_multimedia_receipts.py
-pytest -q tests/slides/test_slides.py tests/slides/test_slides_creative_foundation.py tests/slides/test_slides_research_foundation.py tests/visual/test_visual_qa.py tests/slides/test_slides_semantic_components.py
-pytest -q tests/slides/test_slides_patch.py tests/slides/test_slides_theme_ops.py tests/slides/test_slides_batch_edit.py tests/slides/test_slides_versions.py tests/slides/test_slides_templates.py tests/slides/test_slides_outline_gate.py tests/slides/test_slides_editor_api.py
-pytest -q tests/production/test_production_creative_director.py
-pytest -q tests/production/test_deliverable_launch.py
-pytest -q tests/slides/test_slides_visual_repair.py tests/slides/test_visual_repair_recovery.py tests/slides/test_pptx_package_qa.py tests/motion_video/test_temporal_qa_bounds.py
-pytest -q tests/visual/test_motion_temporal_capture.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Stage runners accept caller-declared `abort_exceptions` and propagate them
@@ -1225,7 +1208,7 @@ stop serial retries and queued sibling admission on a typed abort, retaining
 completed checkpoints and joining already admitted siblings. Alternative
 rejected: treating policy refusal as a transient provider error. Ordinary
 exceptions and quality-gate failures keep their bounded retry policy. Verify
-`tests/production/test_stage_budget_abort.py` and the substrate suite.
+the owning crate's test suite and the substrate suite.
 
 Restored job claims use the same atomic identity lock as ordinary starts. A live
 job with that identity joins only for its exact owner; unrelated live registry

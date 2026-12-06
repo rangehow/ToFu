@@ -132,7 +132,6 @@ unconsumed tool batch is protected until a model response proves consumption.
 
 ## Verification
 
-```sh
 cargo test --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-compaction/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-memory/Cargo.toml

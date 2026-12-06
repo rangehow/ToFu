@@ -33,14 +33,15 @@ describes the system that runs now; Git history is the archive.
 `docs/PACKAGE_MAP.md` is generated from `packages/**/Cargo.toml`; after adding,
 renaming, moving or re-describing a crate, run `make package-map` and
 `make package-map-check`. The check also fails a new first-party crate without
-an `AGENTS.md`/`README.md` owner guide. The remaining legacy gaps live in
-`docs/crate_guides_baseline.json`; remove an entry when its guide is added, or
-accept a deliberate legacy gap with `make package-map-baseline`.
+an `AGENTS.md`/`README.md` owner guide, and a mixed-tail crate whose guide does
+not name every public module fails. `docs/crate_guides_baseline.json` is empty;
+keep it empty. `make package-map-baseline` is only a recovery tool after a
+deliberate owner decision, not a way to accept new debt.
 
-`docs/stale_paths_baseline.json` is the burn-down baseline for retired paths in
-legacy documents. Run `make docs-paths` for the report, `make docs-paths-check`
-in a gate, and `make docs-paths-baseline` after deliberately tightening a
-document. A new document must contain no stale repository paths.
+`docs/stale_paths_baseline.json` is empty: every tracked document must contain
+only live repository paths. Run `make docs-paths` for the report and
+`make docs-paths-check` in a gate. `make docs-paths-baseline` is only a recovery
+tool after a deliberate owner decision; do not accept new stale paths.
 
 When architecture ownership changes, run the owning crate's focused tests named
 by its `AGENTS.md` and `make contracts-check` when a wire contract changed.

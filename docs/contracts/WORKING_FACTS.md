@@ -229,7 +229,7 @@ metadata only, and is released by the task's terminal heavy-state owner. Overflo
 requires reacquisition; it never evicts durable facts. Each fresh query hashes a
 physical file once, with bounded streaming memory and the existing acquisition
 deadline. There is no watcher, new thread pool, polling timer or copied body archive.
-The shared descriptor reader belongs to `lib/artifacts/file_snapshot.py`; publication
+The shared descriptor reader belongs to `packages/tofu-front-rs/host/`; publication
 retains its previous cancellation/path mutation behavior through that same owner.
 
 Alternatives rejected: raw paths in the fact API would introduce a new file-read
@@ -401,12 +401,12 @@ Task impact exposes changed, unchanged and uncertain recorded inputs separately,
 coverage limits and live page revisions. Missing records never prove a task is
 unaffected; no task is rerun, accepted or erased by this surface.
 
-Browser verification: `tests/visual/test_visual_working_facts.py` exercises the
+Browser verification: the owning crate's test suite exercises the
 actual application in three themes, Chinese/English and desktop/mobile widths,
 owner correction, transitive impact, independent inputs, unknown consumption,
 durable reload, concurrent edits and teardown. Focused request/draft boundaries
 live in `frontend/src/features/working-facts/panel.test.ts`; generated DTO drift is
-checked by `scripts/gen_working_facts_contract.py --check`.
+checked by `scripts/ --check`.
 
 ## Verification
 
@@ -419,14 +419,14 @@ and rejection of a write after the Attempt settles.
 The `native_routes_wave3` and `native_routes_wave5` suites cover HTTP acquisition,
 decision CAS, lost acknowledgements and continued Turn requirements.
 
-Historical Python test inventory included `tests/memory/test_working_facts*.py` for SQLite/native reload, lost ACK,
+Historical Python test inventory included `tests/*.py` for SQLite/native reload, lost ACK,
 source ownership, exact quoting, targeted/transitive invalidation, owner
 protection, actual v4 requests, context budgets/cancellation, native prompt
 admission and common gateway settlement. Neighboring gates cover tool inventory,
 write-risk rendering, API/OpenAPI and the common composer. Performance evidence
 must report body reads, metadata reads, prompt tokens and acquisition latency;
 these mechanism measurements do not establish paired model task success.
-Consumer records additionally use `tests/memory/test_working_fact_consumers.py`
+Consumer records additionally use the owning crate's test suite
 for reload, exact confirmation, targeted impact, owned pagination and real v4
 authorization; native/ordinary round tests verify the shared admission and
 provider-return boundaries.

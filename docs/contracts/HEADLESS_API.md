@@ -69,7 +69,6 @@ API keys are issued by the admin (Settings → API Keys, or the CLI
 
 ### 2.1 Issuing a key (admin)
 
-```bash
 curl -X POST https://your-tofu/api/v4/keys \
   -H "Authorization: Bearer tofu_admin_…" \
   -H "Content-Type: application/json" \
@@ -112,7 +111,6 @@ once.** After that, only its SHA-256 hash is stored.
 
 Every authenticated response carries:
 
-```
 X-RateLimit-Limit-Requests:      60
 X-RateLimit-Remaining-Requests:  58
 X-RateLimit-Limit-Tokens:        1000000
@@ -161,7 +159,6 @@ storage support.
 
 **Body**
 
-```jsonc
 {
   // Required native identity. Provider preference is separate from identity.
   "model": {"creator_id": "anthropic", "model_id": "claude-opus-4-7"},
@@ -259,7 +256,7 @@ Decision record. Problem: the task ran under a label that is never created,
 yet commands were handed to the background after 60 s and the model was told
 their completion "will be shown in the conversation"; the completion settled
 as undeliverable and the model lost the result. Decision: one marker, written
-only at task creation and read through `lib/tasks_pkg/conversation_delivery.py`
+only at task creation and read through `packages/tofu-tasks-core/`
 by the handoff gate, the tool handlers and tool assembly. Swarm workers inside
 a saved conversation and ordinary conversations are unchanged. Alternatives
 rejected: keying on `_inline_messages` (swarm workers carry it inside a real
@@ -270,7 +267,7 @@ retrieval as for empty-conversation tasks (the response ends when the model
 stops calling tools, orphaning the process and its result). Direct relays
 (`/api/v1/chat/stream-direct`, and compatible requests that declare `tools`)
 execute no server tool, so they never reach a deferred lane. Specs:
-`tests/api/test_headless_no_saved_conversation.py`.
+the owning crate's test suite.
 
 The native v4 direct relay requires a completed upstream transport, a successful
 HTTP status and a provider terminal event. A refusal or truncated stream emits a JSON error event before
@@ -306,7 +303,7 @@ the model detaches on purpose is meant to outlive the response. Alternatives
 rejected: keeping the foreground (the problem above); a per-command timeout
 (destroys running work; models cannot predict durations); publishing into a
 synthetic conversation row (the label owns no row, and inventing one weakens
-ownership). Specs: `tests/api/test_headless_no_saved_conversation.py`.
+ownership). Specs: the owning crate's test suite.
 
 Sub-agent decision record. Problem: `spawn_agents` stayed offered, so the
 request received a launch receipt promising that completions "arrive
@@ -369,7 +366,6 @@ with an effective `responses_profile` of `openai`. See
 
 **Sync response** (`stream:false`):
 
-```jsonc
 {
   "ok": true,
   "id": "chatcmpl-…",
@@ -427,7 +423,7 @@ to `pause_turn`, other output/budget truncation (`length`, `max_tokens`,
 Unknown reasons cannot default to `end_turn`. Existing explicit interruption
 projection remains unchanged. These are adapter mappings of Tofu's verified
 evidence; they do not alter provider retry, continuation or settlement policy.
-Specifications: `tests/compat/test_terminal_projection_parity.py` and neighboring
+Specifications: the owning crate's test suite and neighboring
 OpenAI/Anthropic compatibility tests.
 
 ### 3.2 Generic task lifecycle — `/api/v4/tasks/*`
@@ -435,7 +431,6 @@ OpenAI/Anthropic compatibility tests.
 Once you have a `task_id` (from chat completions, paper, translate,
 swarm, etc.), you can drive it uniformly:
 
-```
 GET    /api/v4/tasks                 — list (filter by kind, status)
 GET    /api/v4/tasks/{id}            — current state (event cursor summary only)
 GET    /api/v4/tasks/{id}/events?cursor=N — bounded long-poll cursor replay
@@ -492,7 +487,7 @@ content. Once a resume has superseded that attempt, its row is read as stored.
 A running checkpoint therefore never decides what a reader sees, and the
 response shape is unchanged. Tasks their own attempt settled and tasks without
 a conversation are read from their committed row as before
-(`tests/tasks_pkg/test_durable_chat_task_turn_view.py`). A task without a
+(the owning crate's test suite). A task without a
 conversation writes that row once per round, at the round end: a crash between
 a round's provider return and its round end drops that round's narration from
 its cold row, and `code_exec`'s fenced boundary still writes before code runs
@@ -518,7 +513,6 @@ Runtime-derived registry of **this** deployment's models, tools,
 agents, presets, backends, and config schema. Public; no auth needed.
 Use it for client auto-config.
 
-```jsonc
 {
   "ok": true,
   "tofu_version": "1.x.x",
@@ -563,7 +557,6 @@ confirmed in the owner-scoped artifact repository.
 Subscribe a URL to event delivery from the same `PushHub` that powers
 the WebSocket channel.
 
-```bash
 curl -X POST /api/v4/webhooks \
   -H "Authorization: Bearer …" \
   -d '{"url":"https://my.app/hook","channel":"chat","event_types":["done"]}'
@@ -571,7 +564,6 @@ curl -X POST /api/v4/webhooks \
 ```
 
 Every delivered POST includes:
-```
 X-Tofu-Timestamp: 1701000000
 X-Tofu-Signature: v1=<hex hmac-sha256 of "{timestamp}.{body}">
 X-Tofu-Subscription-Id: wh_…
@@ -595,7 +587,7 @@ recovery.
 If you want a single WebSocket multiplexing every channel/task, this
 is the same socket the UI uses. Send `{"action":"subscribe", "channel":"chat", "taskId":"…"}`
 and the server pushes every event for that task. See
-[`lib/agent_core/push.py`](../../lib/agent_core/push.py) for the full protocol
+`packages/tofu-agent-core/` for the full protocol
 (`lib.agent_core.push` is the sole PushHub owner).
 
 ### 3.6.1 Streaming event contract — the frontend↔backend sync interface
@@ -606,7 +598,7 @@ and the server pushes every event for that task. See
 > the same events, regardless of transport.
 
 The vocabulary is **declared, versioned, and machine-discoverable**. The
-single source of truth is [`lib/agent_core/events.py`](../../lib/agent_core/events.py);
+single source of truth is `packages/tofu-agent-core/`;
 it is served as the `events` block of `GET /api/v4/capabilities`, so a client
 can auto-configure without hardcoding:
 
@@ -615,7 +607,6 @@ can auto-configure without hardcoding:
 > discipline, how to add a new event type, and the drift guards. Raw
 > `{'type': ...}` dict literals are forbidden.
 
-```jsonc
 GET /api/v4/capabilities
 → { …, "events": {
     "contract_version": 1,
@@ -655,7 +646,6 @@ its spec. The categories and the most important events:
 
 **Minimal consumer** — the only events a basic frontend MUST handle:
 
-```
 state      → render the snapshot (messages, tool rounds)
 delta      → append .content / .thinking to the current assistant message
 phase      → optional: show a status spinner
@@ -735,7 +725,7 @@ your vocabulary — informational types (`phase`, `tool_progress`, `presence`,
 `sse_timeout`, `ping`) may be ignored, but a reconstruction that skipped
 durable types must not be presented as authoritative: resync from the
 snapshot instead (see docs/contracts/EVENTS.md §Versioning). A server-side drift test
-(`tests/events/test_event_registry.py`) guarantees the registry stays in lockstep with
+(the owning crate's test suite) guarantees the registry stays in lockstep with
 what the runtime actually emits and what the bundled frontend consumes.
 
 ### 3.7 Model routing and ProviderAccess
@@ -781,7 +771,6 @@ an unavailable v2 route cannot fall back to process-global environment keys.
 Submit a headless request against a configured provider. Omit `model` to use
 the owner's configured default, or supply an exact model identity.
 
-```json
 {
   "messages": [{"role": "user", "content": "Summarize these notes"}],
   "model": {"provider_id": "example-provider", "offering_id": "example-offering"},
@@ -873,7 +862,7 @@ durable authority; the task-local record makes the export complete even where
 the conversation store is not readable (headless runtime). `final_metrics`
 accepts canonical `prompt_tokens/completion_tokens` as well as historical
 `input_tokens/output_tokens` names. Spec:
-`tests/trajectory/test_atif_compacted_export.py`.
+the owning crate's test suite.
 
 **Gateway child calls are steps too.** `execute_tools` and `execute_program`
 run child tool calls that the working transcript never holds as assistant
@@ -887,7 +876,7 @@ issued one gateway call, else the parent receipt that lists the child's call
 ID does; an unproven parent is `null` with `candidate_parent_call_ids`, never
 a guess. Program presentation rows (`_programSynthetic`) are not calls, so
 `n_tool_rounds` exceeds the exported call count by one per program run.
-Spec: `tests/trajectory/test_atif_gateway_children.py`.
+Spec: the owning crate's test suite.
 
 The embeddable SDK and CLI terminal-success/diagnostic contract is documented in
 [DEVELOPER_RUNTIME.md](../DEVELOPER_RUNTIME.md#terminal-success-and-diagnostics).
@@ -902,7 +891,6 @@ A settled run may contain valid partial work and an error at the same time.
 
 A typical model-routing + trajectory key is created with:
 
-```bash
 curl -X POST /api/v4/keys \
   -H "Authorization: Bearer tofu_admin_…" \
   -d '{"name":"trajectory-pipeline",
@@ -921,7 +909,6 @@ unambiguous only when one creator owns that `model_id`; otherwise compatible
 clients add `tofu.creator_id`. Provider preference is carried separately as
 `tofu.preferred_provider_id`, never as a model suffix:
 
-```jsonc
 GET /v1/models
 Authorization: Bearer tofu_live_…
 → {
@@ -945,7 +932,6 @@ When a route returns 403 the response body has top-level
 `missing_scope` / `required_scopes` / `granted_scopes` fields a
 client can branch on:
 
-```jsonc
 HTTP/1.1 403 Forbidden
 {
   "ok": false,
@@ -987,7 +973,6 @@ as a **typed error envelope** — on `task['error']`, in the terminal
 `done` event's `error` field (SSE / WebSocket), and in
 `GET /api/v4/tasks/{id}`. The envelope is the discoverable contract:
 
-```jsonc
 {
   "kind":      "ratelimit",     // closed enum — classify on THIS
   "severity":  "warning",        // "warning" | "error"
@@ -1036,7 +1021,7 @@ values:
 > treating a 200 as success.
 
 The enum is the single source of truth in
-[`lib/error_envelope/__init__.py`](../../lib/error_envelope/__init__.py) (`KINDS`); a drift
+lib/error_envelope/__init__.py (`KINDS`); a drift
 test keeps it honest.
 
 > The envelope's `context` field is a free-form diagnostic tag (not a
@@ -1055,7 +1040,6 @@ Start a topic, SRT, or pre-authored storyboard with
 poll/abort routes and also appears in the generic task registry. Important
 discovery and delivery endpoints:
 
-```text
 GET  /api/v4/motion/status
 GET  /api/v4/motion/shot-recipes
 GET  /api/v4/motion/audio-contract
@@ -1093,7 +1077,6 @@ phone on the same network installs the exact local build — no GitHub
 round-trip, no remote/local divergence. The APK path defaults to the
 in-repo Gradle output; point it elsewhere with `TOFU_ANDROID_APK_PATH`.
 
-```text
 GET /api/v4/mobile/android        — scan-me HTML page (QR + status)
 GET /api/v4/mobile/android/link   — {available, url, tokenEmbedded, qr,
                                     sizeBytes?, modifiedMs?}; ?base=<root>
@@ -1102,7 +1085,7 @@ GET /api/v4/mobile/android/apk    — the APK attachment
 ```
 
 All three require auth. The URL returned by `link` (and encoded in the QR)
-names `api/v4/mobile/android/apk` under this request's root, and carries the
+names `api/v4/mobile/android/` under this request's root, and carries the
 caller's own credential via the `?token=` first-link transport when one was
 presented (the session cookie stores the raw token, so a normal browser
 session always embeds one); the phone's first hit installs its own session
@@ -1120,7 +1103,6 @@ means no local build exists yet — run `./gradlew assembleRelease` in
 
 ### 4.1 OpenAI SDK
 
-```python
 from openai import OpenAI
 client = OpenAI(api_key="tofu_live_…",
                 base_url="https://your-tofu/v1")
@@ -1200,7 +1182,6 @@ loop duplicates routing, retry and settlement ownership. Verification lives in
 
 ### 4.2 Anthropic SDK
 
-```python
 from anthropic import Anthropic
 client = Anthropic(api_key="tofu_live_…",
                    base_url="https://your-tofu")
@@ -1237,7 +1218,7 @@ webhooks):
 
 | Language    | Path                  | Notes                              |
 |-------------|-----------------------|-------------------------------------|
-| Python      | `clients/python/`     | `pip install -e clients/python[cli]`. Provides the `tofu` CLI. |
+| Python      | clients/python/     | `pip install -e clients/[cli]`. Provides the `tofu` CLI. |
 | TypeScript  | `clients/typescript/` | Works in Node 18+, browsers, Cloudflare Workers, Vercel Edge, Deno, Bun. |
 
 ### 4.5 In-process façade (`import tofu`)
@@ -1254,7 +1235,6 @@ top-level `tofu` façade instead of the HTTP API — no socket, no SSE
 re-parsing, and crucially **no vendoring of `lib/` internals**. It calls the
 exact same orchestrator the HTTP route does.
 
-```python
 import tofu
 
 # Blocking turn — mirrors POST /api/v4/chat/completions (stream=false).
@@ -1290,7 +1270,7 @@ caps = tofu.capabilities()   # same payload as GET /api/v4/capabilities
   providers** are HTTP-key-scoped and remain `/api/v4/*`-only. The in-process
   façade is for trusted same-process embedders. Use the HTTP API / `tofu-sdk`
   when you need those.
-* The kernel both surfaces share lives in `lib/tasks_pkg/entry.py`
+* The kernel both surfaces share lives in `packages/tofu-tasks-core/`
   (`build_chat_config` / `run_chat_sync` / `run_chat_stream`), so the HTTP
   route and `import tofu` can never drift on how a request becomes a task.
 
@@ -1311,7 +1291,6 @@ API keys cannot collide.
 
 ### 6.1 Generate a code change with the project tools
 
-```bash
 curl -X POST https://your-tofu/api/v4/chat/completions \
   -H "Authorization: Bearer tofu_live_…" \
   -H "Content-Type: application/json" \
@@ -1328,7 +1307,6 @@ curl -X POST https://your-tofu/api/v4/chat/completions \
 
 ### 6.2 Stream a paper report
 
-```bash
 TASK=$(curl -s -X POST /api/v4/agents/paper/report \
   -H "Authorization: Bearer …" \
   -d '{"paper_text":"…","lang":"zh"}' | jq -r .task_id)
@@ -1338,7 +1316,6 @@ curl -N "/api/v4/tasks/$TASK/stream"
 
 ### 6.3 Delegate to a webhook (serverless)
 
-```bash
 # 1. Subscribe
 SUB=$(curl -X POST /api/v4/webhooks \
   -H "Authorization: Bearer …" \
@@ -1354,7 +1331,6 @@ curl -X POST /api/v4/chat/completions \
 
 ### 6.4 Verify a webhook signature (Python)
 
-```python
 import hashlib, hmac
 def verify(secret: str, body: bytes, ts: str, signature: str) -> bool:
     expected = 'v1=' + hmac.new(secret.encode(), f'{ts}.{body.decode()}'.encode(),
@@ -1368,7 +1344,6 @@ def verify(secret: str, body: bytes, ts: str, signature: str) -> bool:
 
 ### 7.1 Per-key usage analytics
 
-```bash
 # Your own usage
 curl -H "Authorization: Bearer tofu_live_…" \
   https://your-tofu/api/v4/usage?days=30

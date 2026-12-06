@@ -1,9 +1,9 @@
 # Paper quality gate and review dossier
 
-Authority record for the Track D paper tooling: `lib/paper/checks.py`
-(source/PDF quality gate), `lib/paper/review_dossier.py` (review dossier +
-scaffold builders), `lib/tools/paper_quality.py` (schemas), and
-`lib/tasks_pkg/handlers/paper_quality.py` (agent handler: `paper_check`,
+Authority record for the Track D paper tooling: `packages/tofu-paper/`
+(source/PDF quality gate), `packages/tofu-paper/` (review dossier +
+scaffold builders), `packages/tofu-tools/` (schemas), and
+`packages/tofu-tasks-handlers/` (agent handler: `paper_check`,
 `paper_review`, `paper_scaffold`). The build-side authority stays in
 [`PAPER_BUILDS.md`](PAPER_BUILDS.md); this document owns everything that
 answers "is the paper ready to submit" rather than "does it compile".
@@ -50,10 +50,10 @@ that is rigorous instead of a vibe check.
   `Overfull \hbox`/`\vbox` record only past the document's own tolerance
   (`\hfuzz`/`\vfuzz`, 0.1pt in the LaTeX kernel), so every record is an
   overflow by the document's own contract and is reported with no further
-  threshold: `lib/paper/builds/badboxes.py` parses the final log once;
+  threshold: `packages/tofu-paper-build/` parses the final log once;
   `paper_build` diagnostics carry each box as an `overfull_hbox`/
   `overfull_vbox` warning, and the document pipeline's render gate refuses
-  any. The venue registry (`lib/longform/documents/venues.py`) records no
+  any. The venue registry (`packages/tofu-research/`) records no
   overfull tolerance for any venue, so none is invented here.
   The source rule `_check_length_specs` explains likely causes in width
   arguments (tabular `p/m/b` columns, `tabular*`/`tabularx` widths,
@@ -69,7 +69,7 @@ that is rigorous instead of a vibe check.
   number formatter rewrote `p{0.05\textwidth}` as `p{5\textwidth}` (a
   2,400pt overflow) and every gate passed.
 - **Papers built outside the build service** (a project Makefile) run
-  `scripts/document_pipeline.py tex-check <main.tex> --log <build/main.log>`
+  `scripts/ tex-check <main.tex> --log <build/main.log>`
   (`run_tex_checks`): the length rows plus one row per overfull box and any
   TeX error in the log. A missing log or a log that stopped on an error is
   an error row, never a pass; exit 2 on any error or warning row. File
@@ -119,12 +119,12 @@ that is rigorous instead of a vibe check.
 
 ## Verification
 
-`python3 -m pytest tests/paper/test_paper_quality.py -x -q` covers every rule
+`python3 -m the test suite tests/ -x -q` covers every rule
 (fires + stays quiet), graphics resolution, poppler parsing and absence,
 report shape, dossier budget/content, scaffold slugs, and the handler
-against a tmp project root. `tests/paper/test_tex_layout_gate.py` covers the
+against a tmp project root. the owning crate's test suite covers the
 length rule (corrupted, malformed, valid and unjudgeable widths, scaled
 floats), the overfull parser, build diagnostics, `run_tex_checks`, and real
 pdfTeX compiles of a corrupted column and of valid wide layouts (skipped
 without `pdflatex` on PATH). Regression neighbors:
-`tests/paper/test_paper_citation_audit.py`, `tests/paper/test_paper_build_tool.py`.
+the owning crate's test suite.

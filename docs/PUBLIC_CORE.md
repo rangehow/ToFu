@@ -2,12 +2,12 @@
 
 Authority for how Tofu splits into a public core that runs with nothing
 company-specific installed and private overlays that add company integrations.
-Executable specifications: `tests/meta/test_public_core_boundary.py`
+Executable specifications: the owning crate's test suite
 (no core → overlay imports; shrink-only ledgers for what remains),
-`tests/meta/test_public_core_boots_without_overlay.py` (the real application
+the owning crate's test suite (the real application
 assembles and serves with every overlay module refused and no bundle installed),
-`tests/providers/test_gateway_profiles.py` (the extension mechanism) and
-`bundles/yourprovider/tests/test_yourprovider_gateway_profiles.py` (the overlay restores
+the owning crate's test suite (the extension mechanism) and
+`bundles/yourprovider/tests/` (the overlay restores
 the owner's exact behavior).
 
 ## Problem
@@ -39,14 +39,14 @@ subtract them by rewriting. Measured on 2026-11-15 (before this change):
 
 | Company-specific code | Location | Core modules that reached it |
 |---|---|---|
-| FRIDAY gateway quirks: Claude tool-name budget, keyword (HTTP 450) sanitizer, Claude cache billing, proprietary image API | literals `your-llm-gateway.example.com`, provider id prefix `example-corp`, `('yourprovider','example-corp')` | `lib/llm/tool_wire.py`, `lib/llm/body/_build.py`, `lib/tasks_pkg/wire_messages.py`, `lib/pricing/_tables.py` + `_provider.py`, `lib/image_gen/_slots.py` |
-| Release bundles (provider templates, site packs, search gateways, skills) | `bundles/yourprovider/` | five separate `<repo>/bundles` directory scanners: `bootstrap_pkg/providers.py`, `lib/provider/provider_template_recipes.py`, `lib/search/search_gateway.py`, `lib/site_packs/_loader.py`, `routes/api_v1/site_packs.py`; plus a hard-coded row in `lib/skills/paths.py` |
-| 大象 / DX messaging adapter | `lib/channels/dx/` | `lib/channels/{ingress,policy,service}.py`, `lib/router/owner_settings.py`, `lib/router/watchdog/snapshot.py`, `lib/scheduler/manager.py`, `lib/server/server_background_services.py`, `serverctl_pkg/oob_alert.py`; frontend `features/settings/dx-robot.ts` |
-| CatPaw gateway (`mcli.internal.example.com`) and local key import | `lib/llm/catpaw_gateway.py`, `lib/catpaw_local_import.py` | `lib/llm/_sse_core.py`, `lib/llm/chat.py`, `lib/provider/provider_probe.py`, `lib/llm/stream.py`, `routes/api_v1/providers.py` |
-| Internal MCP servers (hope, llm, xuecheng) | sibling repos, launched through `lib/mcp/vendored.py` rows | `lib/mcp/vendored.py`, `lib/mcp/registry.py` (catalog/icon), `lib/mcp/project_names.py` (`km.internal.example.com` default), `lib/search/search_bridge.py` (学城 doc reader) |
-| YourProvider SSO | `packages/tofu-mtsso-auth/` (separate distribution) | no core import (only `extra_sources` rows in `lib/mcp/vendored.py`) |
+| FRIDAY gateway quirks: Claude tool-name budget, keyword (HTTP 450) sanitizer, Claude cache billing, proprietary image API | literals `your-llm-gateway.example.com`, provider id prefix `example-corp`, `('yourprovider','example-corp')` | `packages/tofu-llm/`, `packages/tofu-llm/`, `packages/tofu-tasks-core/`, lib/pricing/_tables.py + `_provider.py`, lib/image_gen/_slots.py |
+| Release bundles (provider templates, site packs, search gateways, skills) | `bundles/yourprovider/` | five separate `<repo>/bundles` directory scanners: `packages/tofu-cli/`, lib/provider/provider_template_recipes.py, `packages/tofu-search/rust/`, `lib/site_packs/`, `packages/tofu-front-rs/host/src/routes/`; plus a hard-coded row in `lib/skills/` |
+| 大象 / DX messaging adapter | `packages/tofu-channels-router/src/channels/` | `lib/{ingress,policy,service}.py`, `packages/tofu-channels-router/src/router/`, `packages/tofu-channels-router/src/router/`, `packages/tofu-scheduler/`, lib/server/server_background_services.py, `packages/tofu-manager/`; frontend `features/settings/dx-robot.ts` |
+| CatPaw gateway (`mcli.internal.example.com`) and local key import | `packages/tofu-llm/`, lib/catpaw_local_import.py | `packages/tofu-llm/`, `packages/tofu-llm/`, lib/provider/provider_probe.py, `packages/tofu-llm/`, `packages/tofu-front-rs/host/src/routes/` |
+| Internal MCP servers (hope, llm, xuecheng) | sibling repos, launched through `packages/tofu-mcp/` rows | `packages/tofu-mcp/`, `packages/tofu-mcp/` (catalog/icon), `packages/tofu-mcp/` (`km.internal.example.com` default), `packages/tofu-search/rust/` (学城 doc reader) |
+| YourProvider SSO | packages/tofu-mtsso-auth/ (separate distribution) | no core import (only `extra_sources` rows in `packages/tofu-mcp/`) |
 | MLP / CodeLab / Hope environment providers | `bundles/yourprovider/environment-provider/` (entry points `tofu.environment_providers`, `tofu.compute_providers`) | none — already a plugin |
-| Repair relay upstream and DolphinFS placement | `serverctl_pkg/oob_relay.py` (`your-llm-gateway.example.com`, provider `example-corp`), `rootless_vm/host_paths.py` (formerly a hard DolphinFS mount guard, now the generic `/mnt/<volume>` rule) | — |
+| Repair relay upstream and DolphinFS placement | `packages/tofu-manager/` (`your-llm-gateway.example.com`, provider `example-corp`), `rootless_vm/host_paths.py` (formerly a hard DolphinFS mount guard, now the generic `/mnt/<volume>` rule) | — |
 
 Note that 企业微信 (WeCom), QQ, 微信, GitHub and Feishu adapters are public
 platforms and stay in core. DolphinFS mentions elsewhere are comments that
@@ -59,8 +59,8 @@ They describe a filesystem class, not a dependency.
 
 | Tree | Holds | Repository |
 |---|---|---|
-| Public core | everything except the rows below: `lib/`, `routes/`, `frontend/`, `serverctl_pkg/`, `bootstrap_pkg/`, `packages/` except `tofu-mtsso-auth`, `plugins/`, `tofu_extensions.py`, `docs/`, `tests/` | public GitHub `ToFu`, the source authority |
-| Private overlay `tofu-yourprovider` | `bundles/yourprovider/**` (bundle data, `environment-provider`, its tests), `packages/tofu-mtsso-auth`, the vendored internal-MCP launcher rows, and, once moved, the 大象 adapter, CatPaw adapter and 学城 reader | private repo on dev.internal.example.com |
+| Public core | everything except the rows below: `lib/`, `packages/tofu-front-rs/host/src/routes/`, `frontend/`, `packages/tofu-manager/`, `packages/tofu-cli/`, `packages/` except `tofu-mtsso-auth`, `plugins/`, `tofu_extensions.py`, `docs/`, the owning crate's test suite | public GitHub `ToFu`, the source authority |
+| Private overlay `tofu-yourprovider` | `bundles/yourprovider/**` (bundle data, `environment-provider`, its tests), packages/tofu-mtsso-auth, the vendored internal-MCP launcher rows, and, once moved, the 大象 adapter, CatPaw adapter and 学城 reader | private repo on dev.internal.example.com |
 | Private toolchain | `export_pkg/`, `export.py`, `JOURNAL.md`, root `scripts/` that carry hosts | owner-only |
 
 Dependency direction is one-way: the overlay depends on a core version range;
@@ -86,13 +86,13 @@ stdlib bootstrap shares it):
   counts once.
 - `bundle_directories(kind)` and `is_bundle_path(path)` replaced the five
   private scanners. Current kinds and their single core reader:
-  `provider_templates/` (`lib/provider/provider_template_recipes.py`, bootstrap
-  twin), `site_packs/` (`lib/site_packs/_loader.py`), `search_gateways/`
-  (`lib/search/search_gateway.py`), `gateway_profiles/`
-  (`lib/provider/gateway_profiles.py`), `local_credentials/`
-  (`lib/provider/local_credentials.py`), `mcp_catalog/` (`lib/mcp/registry.py`),
-  `mcp_launchers/` (`lib/mcp/vendored.py`) and `router_home/` (the owner
-  resource registry seed `RESOURCES.md`, `lib/router/home.py`; the last
+  `provider_templates/` (lib/provider/provider_template_recipes.py, bootstrap
+  twin), `site_packs/` (`lib/site_packs/`), `search_gateways/`
+  (`packages/tofu-search/rust/`), `gateway_profiles/`
+  (lib/provider/gateway_profiles.py), `local_credentials/`
+  (lib/provider/local_credentials.py), `mcp_catalog/` (`packages/tofu-mcp/`),
+  `mcp_launchers/` (`packages/tofu-mcp/`) and `router_home/` (the owner
+  resource registry seed `RESOURCES.md`, `packages/tofu-channels-router/src/router/`; the last
   bundle's file wins). Later layers still win by key in
   each consumer (`docs/SITE_PACKS.md` §4); core rows win over bundle rows for
   the MCP catalog and launchers.
@@ -105,18 +105,18 @@ overlay without installing it behaves as if it had (loading such an entry puts
 the bundle root on `sys.path`; an installed distribution of the same name
 wins). Groups:
 
-- `tofu.channel_adapters` (`lib/channels/adapters.py`): a contract channel the
+- `tofu.channel_adapters` (`packages/tofu-channels-router/src/channels/`): a contract channel the
   core does not ship. The port is the account commands, the command-chat robot,
   the owner-message binding, the supervisor lifecycle, the Router's login
   preconditions and the alert sender's robot. Without the adapter the channel
   answers `channel_unavailable`. The YourProvider overlay registers `dx`
   (`tofu_yourprovider.dx.plugin:ADAPTER`);
 - `tofu.blueprints`, `tofu.startup`, `tofu.shutdown` and `tofu.task_runtimes`
-  (`lib/app/plugin_registry.py`);
-- `tofu.storage` (`lib/storage/plugin_registry.py`);
-- `tofu.flags` (`lib/feature_registry.py`) and `tofu.tools`
-  (`lib/tools/registry/_plugins.py`, `docs/contracts/TOOL_PLUGINS.md`);
-- `tofu.providers` (`lib/llm_dispatch/provider_registry.py`);
+  (`packages/tofu-server/`);
+- `tofu.storage` (`packages/tofu-storage-client/`);
+- `tofu.flags` (lib/feature_registry.py) and `tofu.tools`
+  (`packages/tofu-tools/`, `docs/contracts/TOOL_PLUGINS.md`);
+- `tofu.providers` (`packages/tofu-llm-dispatch/`);
 - `tofu.experiments`;
 - `tofu.environment_providers` and `tofu.compute_providers`
   (`docs/ENVIRONMENT_PROVIDERS.md`).
@@ -125,7 +125,7 @@ MCP servers stay configuration: an overlay ships catalog entries and launcher
 rows as bundle data, and core's MCP client runs them. A catalog entry's
 `document_reader` (hosts, path pattern, tool, argument names, link base) lets
 the fetch reader read that connector's document links under the user's
-identity (`lib/search/search_bridge.py`, `_ChatuiMcpDocumentReader`); 学城 is
+identity (`packages/tofu-search/rust/`, `_ChatuiMcpDocumentReader`); 学城 is
 the overlay's one declaration. `plugins/tofu-trading` is the reference shape
 for a separately installed code plugin.
 
@@ -135,7 +135,7 @@ for a separately installed code plugin.
 them as hostname and provider-id literals, so a public core either carried the
 company host or had it rewritten away. **Decision:** a bundle declares
 `gateway_profiles/*.json` (`tofu.gateway-profile/v1`, owner
-`lib/provider/gateway_profiles.py`). A profile has:
+lib/provider/gateway_profiles.py). A profile has:
 
 - `hosts`: exact, or a leading `.` for a dot-boundary domain;
 - `provider_ids`: exact, or a trailing `*` for a prefix;
@@ -146,12 +146,12 @@ company host or had it rewritten away. **Decision:** a bundle declares
 `gateway_trait(name, base_url=, provider_id=)` returns the first matching
 declaration. With no profile installed, every lookup is `None`, so requests
 take the plain provider path. Traits today:
-`anthropic_claude_tool_name_budget_bytes` (`lib/llm/tool_wire.py`),
+`anthropic_claude_tool_name_budget_bytes` (`packages/tofu-llm/`),
 `blocked_term_sanitize` (`lib.llm_sanitize.gateway_blocked_term_sanitize`,
 shared by `build_body` and the wire preview), `claude_cache_multipliers`
-(`lib/pricing/_provider.py`, exact provider ids only) and
-`image_generation_api` (`lib/image_gen/_slots.py`), `anthropic_system_identity`
-and `working_directory_header` (`lib/llm/gateway_shape.py`, the Anthropic
+(lib/pricing/_provider.py, exact provider ids only) and
+`image_generation_api` (lib/image_gen/_slots.py), `anthropic_system_identity`
+and `working_directory_header` (`packages/tofu-llm/`, the Anthropic
 request fingerprint some gateways require). The YourProvider bundle declares
 `friday.json`, `friday_keyword_filter.json` and `catpaw.json` with the exact
 legacy gates.
@@ -211,7 +211,7 @@ surface needs a settings slot in the plugin host (increment 10).
 - Core keeps `VERSION` and SemVer release tags on the public repository. Before
   1.0, a minor bump marks a plugin-interface break: entry-point groups, bundle
   kinds and the profile contract version.
-- `lib/self_update` already follows either the newest public release tag or a
+- lib/self_update already follows either the newest public release tag or a
   configured git upstream. Colleagues therefore install the public core by
   `git clone` (updates through the topbar "Update" / `git pull --ff-only`) or
   by `pip install tofu-agent`.
@@ -263,24 +263,23 @@ the already-public sanitized mirror, becomes public. Choosing MIT vs Apache-2.0
 - **Overlay code.** The 大象 adapter (`tofu_yourprovider.dx`: bridge, SSO login,
   robot, supervisor, account commands and its contract facts `facts.json`)
   lives in `bundles/yourprovider/tofu_yourprovider/`. Core reaches it only through
-  `lib/channels/adapters.py`; process start, shutdown and the scheduler tick
+  `packages/tofu-channels-router/src/channels/`; process start, shutdown and the scheduler tick
   iterate installed adapters. CatPaw, FRIDAY, 学城 and the internal MCP servers
   are bundle declarations read by generic core owners.
 - **Boundary.** Core imports no overlay or retired company module, and
   `INTERNAL_IMPORT_DEBT` is empty. `HOST_LITERAL_DEBT` holds one row
-  (`serverctl_pkg/oob_relay.py`'s default upstream, increment 5b) and
+  (`packages/tofu-manager/`'s default upstream, increment 5b) and
   `FRONTEND_HOST_LINE_DEBT` is empty
-  (`tests/meta/test_public_core_boundary.py`).
+  (the owning crate's test suite).
 - **Boot.** With every overlay module refused and no bundle installed, the
   application assembles and serves; every gateway trait is absent; no company
   template, site pack, search gateway, MCP catalog entry or launcher is offered;
   the 大象 account answers `channel_unavailable`
-  (`tests/meta/test_public_core_boots_without_overlay.py`).
+  (the owning crate's test suite).
 - **Tests.** 大象, CatPaw, FRIDAY and 学城 specifications live in
   `bundles/yourprovider/tests/` (the 大象 conformance baseline in
-  `bundles/yourprovider/tests/channels/dx_conformance_baseline.json`). Core tests that use 大象 as a
-  fixture skip without the overlay (`tests/support/dx_overlay.py`,
-  `tests/channels/conftest.py` `requires_dx`). Gateway behavior tests declare
+  `bundles/yourprovider/tests/channels/`). Core tests that use 大象 as a
+  fixture skip without the overlay (the owning crate's test suite `requires_dx`). Gateway behavior tests declare
   synthetic profiles on `*.example.test` hosts.
 
 ## Remaining increments
@@ -288,11 +287,11 @@ the already-public sanitized mirror, becomes public. Choosing MIT vs Apache-2.0
 | # | Increment | Owner | Ledger / effect |
 |---|---|---|---|
 | 5b | The repair relay's default upstream comes from the watcher's `repairAgent` configuration (written when the owner enables it), not `your-llm-gateway.example.com`. It cannot read routing: it runs while Tofu may be down | serverctl/self-repair owner | last `HOST_LITERAL_DEBT` row |
-| 6b | The `bundles/yourprovider/skills` row of `lib/skills/paths.py` becomes the bundle kind `skills/`; its export-visibility contract test moves with it | public-core Worker with the skills owner | removes the last company path from a core table |
+| 6b | The `bundles/yourprovider/skills` row of `lib/skills/` becomes the bundle kind `skills/`; its export-visibility contract test moves with it | public-core Worker with the skills owner | removes the last company path from a core table |
 | 9b | Core tests still naming company hosts or products as fixture data (`git grep -l -i example-corp -- tests` lists ~100 files, mostly provider-face, cache and visual fixtures) switch to `*.example.test` or move to the overlay; run the core suite in CI with the overlay absent | public-core Worker | public CI passes on the bare core |
-| 10 | Plugin settings slot in the frontend plugin host; the 大象 panels (`frontend/src/features/settings/dx-*.ts`) and the CatPaw card move to the overlay | frontend owner | removes company UI from the core bundle |
-| 11 | Remaining company integrations named by the audit: Hope queue policy (`lib/tools/hope_queue_policy.py`, its contract), `scripts/hope_patrol/`, internal eval infrastructure (`evaluations/{swebench/yourprovider_sandbox,terminal_bench,owner_memory}`), MLP host recognition (Android `ServerUrl.kt`), `lib/private_hosts.py` defaults, model-brand and canvas-link tables, the browser extension's Credit-Hub telemetry | their domain owners, through the same registries | extends the boundary test's scanned roots to `evaluations/`, `scripts/`, `browser_extension/`, `android/` |
-| 7 | Physical split: move `bundles/yourprovider/` and `packages/tofu-mtsso-auth/` to the `tofu-yourprovider` repo and install it (`pip install -e`); its `pyproject.toml` already declares the entry points | owner approves; public-core Worker executes | `OVERLAY_PATHS` leave the tree |
+| 10 | Plugin settings slot in the frontend plugin host; the 大象 panels (`frontend/src/features/settings/*.ts`) and the CatPaw card move to the overlay | frontend owner | removes company UI from the core bundle |
+| 11 | Remaining company integrations named by the audit: Hope queue policy (`packages/tofu-tools/`, its contract), `scripts/`, internal eval infrastructure (`evaluations/{swebench/yourprovider_sandbox,terminal_bench,owner_memory}`), MLP host recognition (Android `ServerUrl.kt`), lib/private_hosts.py defaults, model-brand and canvas-link tables, the browser extension's Credit-Hub telemetry | their domain owners, through the same registries | extends the boundary test's scanned roots to `evaluations/`, `scripts/`, `browser_extension/`, `android/` |
+| 7 | Physical split: move `bundles/yourprovider/` and packages/tofu-mtsso-auth/ to the `tofu-yourprovider` repo and install it (`pip install -e`); its `pyproject.toml` already declares the entry points | owner approves; public-core Worker executes | `OVERLAY_PATHS` leave the tree |
 | 8 | Publication becomes verification (D6); delete the rewrite patterns once the ledgers are empty; publish a fresh-history export after the audit's rotation and ref clean-up | owner (visibility, license review, audit §7); export owner | removes `export_pkg` rewriting |
 
 ## Open questions

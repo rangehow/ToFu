@@ -92,8 +92,8 @@ lines on the stderr progress stream; the manager reads the decision there.
 storage admission. Alternatives rejected: forcing a locale in the probe's
 environment (fixes one source only), filtering known warnings (an open-ended
 list), and scanning merged text for the last JSON object (stray output can
-still parse as an identity). Verify `tests/server/test_native_engine_update.py`
-(identity specs) and `tests/server/test_native_engine_preparation_process.py`.
+still parse as an identity). Verify the owning crate's test suite
+(identity specs) and the owning crate's test suite.
 
 The host's own relaunches run a private copy of the admitted bytes, so a staged
 deployment never refuses them; an attachment detaches at once when the
@@ -191,14 +191,14 @@ planner runs in the resident host at every daemon launch, but its modules and
 placement roots were outside the identity. A restart after changing only them
 kept the old host, and a later daemon relaunch could import new planner code
 under the old supervisor. Decision: any module or setting the host acts on at
-daemon launch belongs in the identity; `tests/server/test_native_storage_host_plan.py`
+daemon launch belongs in the identity; the owning crate's test suite
 varies each one. Alternatives rejected: hashing the whole repository replaces
 the host, and pays a full authority reopen, on every application-only change;
 importing the planner eagerly at host start removes skew within one host
 lifetime but still leaves a stale host serving after the files change.
 
 The manager's process lifecycle is shared through
-`serverctl_pkg/resident_service.py`: PID/start identity, inherited exclusive
+`packages/tofu-manager/`: PID/start identity, inherited exclusive
 lease, private record publication and verified shutdown have one owner.
 `NativeStorageService` supplies storage preparation, connection-file identity
 and authority-lease recognition. The common lifecycle's source bytes also
@@ -222,7 +222,7 @@ application cleanup. Problem: reporting only `failed` hid the cause of an
 executor outage behind a live API. Decision: reuse the runner's diagnostic
 snapshot; a second boot-error state or log-parsing recovery path is unnecessary.
 Without a recorded phase error the original status remains the diagnostic.
-Verify `tests/server/test_execution_lifespan.py`.
+Verify the owning crate's test suite.
 Its generation covers Python application sources, the
 planned interpreter's installed packages and launch policy; it excludes frontend
 artifacts and reveals no secret values. Preparation
@@ -242,7 +242,7 @@ only checkout sources. Reinstalling a stale provider package (or upgrading any
 dependency without a source change) therefore left the old host, with the old
 modules already imported, serving across restarts. Decision: the plan also
 records the runtime replica's environment fingerprint of the planned interpreter
-(`describe_environment` plus `fingerprint` in `serverctl_pkg/runtime_replica.py`),
+(`describe_environment` plus `fingerprint` in `packages/tofu-manager/`),
 so installs, upgrades and removals replace the host at the next restart while
 bytecode writes do not; a layout that cannot be described records none.
 Alternatives rejected: hashing every installed file reads the whole environment
@@ -250,7 +250,7 @@ Alternatives rejected: hashing every installed file reads the whole environment
 the replica's install detector; requiring a full stop after installs keeps the
 stale host as the default outcome. Measured on this FUSE host: 0.15 s to describe
 the interpreter plus 0.46 s to fingerprint it per preparation.
-Verify `tests/server/test_execution_plan.py`.
+Verify the owning crate's test suite.
 
 Problem: every launch composition (`managed_worker_environment`) runs
 `install_process_resource_defaults`, which re-probes free memory and project-disk
@@ -272,8 +272,8 @@ reusing one recorded observation per generation needs persisted manager state at
 four composition sites and still re-probes at API restarts; quantizing the probe
 only moves the boundary at which the same refusal happens. The first deploy
 with this identity definition replaces storage once.
-Verify `tests/server/test_execution_plan.py` and
-`tests/server/test_native_storage_host_plan.py`.
+Verify the owning crate's test suite and
+the owning crate's test suite.
 
 Problem: a manager started in an older environment prepared and launched the
 executor with its own interpreter, while importing the application activated
@@ -289,9 +289,7 @@ the existing generation fence. Refusals identify changed plan fields without
 printing their values. Alternatives rejected: disabling environment activation
 runs with stale dependencies; ignoring interpreter mismatches admits another
 executable policy; removing the recovery fence can replay tasks under new code.
-Verify `tests/server/test_execution_preparation.py`,
-`tests/server/test_execution_service.py`, and
-`tests/bootstrap/test_module_env_reexec.py`.
+Verify the owning crate's test suite.
 
 The personal Linux manager now composes the selected storage, a headless execution
 host and an API host. An automatic native transport resolves to the shared daemon;
@@ -324,8 +322,8 @@ returns. No second poller, recovery budget or persistent task state is added.
 Alternatives rejected: storage readiness alone let every conversation wait
 forever; blocking reads hides saved conversations during recovery; restarting
 inside the request gate bypasses the lifecycle owner. Specifications:
-`tests/app_factory/test_boot_gate.py` and
-`tests/tasks_pkg/test_command_control_runtime.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 Problem: a healthy API can hide a dead executor. Decision: execution host exits
 consume the manager's existing windowed failure budget once per service identity.
@@ -411,7 +409,7 @@ evidence for that incarnation's unsettled Attempts and is not pruned. A host
 that vanished without a joined stop (crash, killed container) still leaves
 its Attempts unknown. Verify
 `test_joined_stop_records_the_exit_a_successor_host_reads_as_dead` (real
-hosts), `tests/test_process_owner.py` and
+hosts), the owning crate's test suite and
 `test_a_moved_host_settles_the_attempt_its_retired_host_recorded_as_exited`.
 
 A host that hands over the data root retires itself even without that record.
@@ -480,7 +478,7 @@ exceeds any finite deadline); recording `stopped` for a failed close (hides
 the failure the restart outcome now reports). Verify
 `test_unconfirmed_storage_close_still_ends_with_a_serving_server`,
 `test_storage_host_past_its_stop_budget_is_killed_and_replaced`
-(`tests/server/test_restart_always_serves.py`, real hosts) and
+(the owning crate's test suite, real hosts) and
 `test_only_an_explicit_replacement_may_retire_a_failed_storage_close`. The
 manager side of the contract is in
 [infra runtime](modules/infra_runtime.md#assembly-and-lifecycle).
@@ -498,7 +496,7 @@ names the owner still stopping in the timeout it raises
 says which drain was slow. Replacing a host whose close failed is the explicit
 replacement's `retire_failed_close` above. Alternative rejected:
 a longer drain budget still ends in the same refusal on a slower volume.
-Verify `tests/server/test_execution_shutdown_failure.py`.
+Verify the owning crate's test suite.
 Restart activity protection now reads durable root jobs as well as local
 carriers. Storage errors do not certify idle or consume an ordinary restart
 approval; explicit force retains the existing approval boundary.
@@ -554,7 +552,7 @@ pass per WAL window, `docs/TOFUDB_WRITE_PATH_OVERLAY.md`). Verify
 and `stopping_the_adoption_driver_abandons_a_full_catalog_merge_before_publication`.
 
 Before a planned restart the operator runs the read-only pre-stop check
-`python3 scripts/tofudb_prestop_check.py` once ahead and again immediately
+`python3 scripts/` once ahead and again immediately
 before restarting, and restarts only when both runs pass (exit 0; 1 fails, 2
 cannot decide; `--json` for tooling, `--data-dir` for another authority).
 It passes when the newest active WAL window, and its predecessor generation
@@ -571,7 +569,7 @@ holds, so a lagging rotation is waited out rather than killed. Alternatives
 rejected: a larger budget only moves the kill; a fixed wait before stopping
 is a tuned interval with no contract behind it; decoding CONTROL in Python
 would duplicate the engine's slot format. Verify
-`tests/tofudb/test_tofudb_prestop_check.py`.
+the owning crate's test suite.
 
 Problem (2026-11-06): on a saturated FUSE authority the daemon's SIGKILL
 backstop was not reaped within its confirmation window. The
@@ -693,7 +691,7 @@ uses; a deterministic refusal is published as a refusal. A runtime without
 automatic restart keeps raising. Alternatives rejected: a retry loop in the
 host (a second budget), a longer first health deadline alone (helps a slow
 listener, not a component that is briefly unhealthy). Specification:
-`tests/storage/test_storage_runtime_first_start.py`.
+the owning crate's test suite.
 
 A child that passes the pre-spawn lease probe and then loses the flock race
 still counts as a crash. LIVENESS proposed a fix: the launcher reports a typed
@@ -713,7 +711,7 @@ Decision: the lifecycle manager restores service itself.
   reconstructible copy) and records it as `knownGood`.
 - When a worker this manager spawned is live but has never been ready and its
   storage host publishes `failed`, `_recover_generation_that_never_served`
-  redeploys the known-good engine through `scripts/deploy_tofudb_engine.py`
+  redeploys the known-good engine through `scripts/`
   (same pins, `build.json` receipt and store-feature check) if this generation
   changed the engine and the known-good engine is bound to the current storage
   contract. It then replaces the failed host and the unready worker as an
@@ -736,7 +734,7 @@ Decision: the lifecycle manager restores service itself.
 
 Before the old worker is drained, `restart()` also starts a changed engine on a
 disposable authority (`NativeStorageService.probe_generation`, via
-`scripts/check_tofudb_engine_drift.py`). A new engine that cannot start or
+`scripts/`). A new engine that cannot start or
 answer its health handshake is refused at stage `storage probe`, and the old
 server keeps serving.
 
@@ -748,13 +746,13 @@ Alternatives rejected:
   contract.
 - A separate rollback retry budget: that would be a second, tuned budget.
 
-Specification: `tests/server/test_restart_storage_rollback.py` (a real manager,
+Specification: the owning crate's test suite (a real manager,
 worker and resident host).
 
-Verification: `tests/storage/test_storage_restart_breaker.py`, which covers
+Verification: the owning crate's test suite, which covers
 the post-trip recovery, the backoff, the crash-storm worker and the hook
-failure. Also `tests/server/test_native_storage_host_state.py` and the
-verdict cases in `tests/server/test_server_manager.py`.
+failure. Also the owning crate's test suite and the
+verdict cases in the owning crate's test suite.
 
 ## A shutdown closes the storage runtime
 
@@ -781,11 +779,11 @@ event in the boot loop alone (a start can still pass the check and attach
 after the stop), and a shorter attach budget or extra timeout (a tuning knob
 that leaves the race).
 
-Specification: `tests/server/test_execution_drain_during_storage_boot.py` (a
+Specification: the owning crate's test suite (a
 real execution host stopped during its storage boot drains within the
-manager's budget without a kill) and `tests/storage/test_storage_runtime_close.py`.
+manager's budget without a kill) and the owning crate's test suite.
 The drain of a host that is serving work is covered by
-`tests/chaos/test_chaos_faults.py` (graceful restart mid-tool, and a
+the owning crate's test suite (graceful restart mid-tool, and a
 background command handed to the next generation).
 
 ## Verification and measurement
@@ -797,13 +795,13 @@ keeping its files inside the fixture's lifetime. The embedded regression
 requests backups from two independent authorities and verifies the published
 manifests in both fixture directories.
 
-`tests/server/test_native_storage_service.py` exercises real native clients and
+the owning crate's test suite exercises real native clients and
 manager transitions on disposable data. It verifies exact conversation recovery,
 three detach/attach cycles with unchanged PID, native SIGKILL/token rotation,
 manager exec retention, manager-only SIGKILL cleanup, warm worker restarts,
 configuration replacement and full-stop lease release. Use a source-certified
 `TOFU_TEST_TOFUDB_BIN`; tests never build an engine or open production storage.
-`tests/storage/test_native_storage_connection.py` covers rejected identities,
+the owning crate's test suite covers rejected identities,
 failed-handshake client cleanup, reconnection after deployment artifact changes,
 and cancellation winning a late handshake. The resident-service tests also
 replace the executable by rename on disposable storage, then verify runtime
@@ -863,14 +861,14 @@ Alternatives rejected: skipping preparation silently on every restart would
 leave engine changes unadmitted with no record; letting the worker adopt any
 published digest drops the drained-replacement fence for engine upgrades;
 moving engine builds into the background resolves nothing when the build is
-broken. Verify `tests/server/test_execution_composition.py` (retention specs)
-and `tests/storage/test_native_storage_connection.py` (retained attachment).
+broken. Verify the owning crate's test suite (retention specs)
+and the owning crate's test suite (retained attachment).
 
 ## Engine certification gate
 
 **Current state (2026-12-05).** The Python certification writer
-(`scripts/engine_certify.py`, `serverctl_pkg/engine_certification.py` and the
-pytest gate lanes) was removed with the Python tree. Rust still reads and
+(`scripts/`, `packages/tofu-manager/` and the
+the test suite gate lanes) was removed with the Python tree. Rust still reads and
 byte-verifies existing records, but nothing writes a new one. Provisioning a
 changed engine is therefore the owner-decided native path below: restart
 preparation compiles that exact source, identity-checks it, smoke-probes it on a
@@ -902,7 +900,7 @@ worker ran it, including crash recovery. Engine-input commits land several times
 a night from different sessions; each silently became the engine of the next
 restart. The 00:28 restart compiled HEAD a017af788b and deployed it into
 `target/certified/` although the manual gate (build, certify with and without
-online background work, cargo specs, the native pytest subset, load and the
+online background work, cargo specs, the native the test suite subset, load and the
 rollback drill) had certified other sources; its `build.json` even carried an
 earlier deployment's evidence.
 
@@ -921,7 +919,7 @@ checkout was rejected because unrelated runtime configuration and credentials
 must not become certification inputs.
 
 - **Record (historical).** The retired Python gate
-  (`scripts/engine_certify.py`, owner `scripts/engine_certification/gate.py`)
+  (`scripts/`, owner `scripts/`)
   was the only writer. For one commit, in a private detached checkout, it ran
   every check in `serverctl_pkg.engine_certification.REQUIRED_CHECKS` and, only
   when all passed, published `packages/tofu-db/target/engine-certifications/
@@ -987,7 +985,7 @@ must not become certification inputs.
   an IR-only contract change must not leave `serverctl start`/`restart` or
   `migrate_host.py --start` refusing). Before serverctl asks the manager for
   anything, `native_engine.certify_head_before_start` checked the same decision;
-  when preparation would refuse, it ran `scripts/engine_certify.py` for HEAD's
+  when preparation would refuse, it ran `scripts/` for HEAD's
   commit itself (retired with the Python tree; now preparation refuses or the
   audited override deploys once; outside the 1,200 s preparation budget: the gate took 1-2 h;
   measured 2026-11-16 on this host: build 166 s, both isolated certifications
@@ -997,7 +995,7 @@ must not become certification inputs.
   (a stopped server), else the newest record's fixture whose `CONTROL` still
   matches. Problem: a recorded fixture can be on a different filesystem from
   the checkout, while snapshots require hard links. Decision: use
-  `packages/tofu-db/target/engine-certify-work` on the same device, otherwise
+  packages/tofu-db/target/engine-certify-work on the same device, otherwise
   create a private work root beside the fixture (outside the authority).
   The gate retains failed work for diagnosis; empty private wrappers are
   removed. Compiler caches (release builds and Cargo tests) use the existing
@@ -1075,12 +1073,12 @@ cargo runs pass (a completed Rust failure summary may be resolved by one exact,
 serial rerun of each named failed test; every rerun must report exactly one
 passed test and zero failures, with its command, exit and log digest retained
 beside the original failure; compiler errors, aborted/incomplete runs and
-unaccounted failures remain failures); the native pytest subset passes, where only files with failures
+unaccounted failures remain failures); the native the test suite subset passes, where only files with failures
 or errors are rerun once serially and both results are kept. A partial rerun may
 resolve the first failure only when its JUnit report accounts for every failure
 and error and maps each unambiguously to a lexical file in the original selection;
 malformed, missing, out-of-scope, ambiguous or incomplete reports, symlinked
-test identities and interrupted pytest sessions retain the first failure. This avoids mistaking one recovered testcase for a recovered
+test identities and interrupted the test suite sessions retain the first failure. This avoids mistaking one recovered testcase for a recovered
 collection or module error; blindly retrying only the mapped files was rejected.
 The serial JUnit must also account for its cases and show every original failed
 testcase actually passed, not disappeared or skipped; a collection error needs
@@ -1123,7 +1121,7 @@ without a pause (two strict commits can outlast a 0.4 s build); a large-catalog
 fixture only (the start-path gate uses whatever store the host has). Verify
 `the_build_pause_failpoint_holds_every_catalog_size_inside_the_build`
 (386 and 4,096 segments) and, opt-in against a real engine and drill source,
-`tests/deploy/test_engine_certify_crash_probe.py`.
+the owning crate's test suite.
 
 Operating it was `.venv/bin/python3 scripts/engine_certify.py --fixture <authority>
 [--commit REV] [--work-root DIR]` before the Python tree was retired; the command
@@ -1151,7 +1149,6 @@ catalog changes independently); a runtime-handshake digest (itself an engine
 change); the override as an environment or dotenv setting (a delegable knob);
 retention on an incompatible contract; making `deploy_tofudb_engine.py` refuse
 uncertified bytes (it is also the pin-repair tool). Verify
-`tests/server/test_engine_certification_gate.py`,
-`tests/deploy/test_engine_certify.py`, the retention specs in
-`tests/server/test_execution_composition.py` and
-`tests/server/test_native_engine_update.py` (the override's build pipeline).
+the owning crate's test suite, the retention specs in
+the owning crate's test suite and
+the owning crate's test suite (the override's build pipeline).

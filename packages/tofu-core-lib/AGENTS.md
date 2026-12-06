@@ -24,3 +24,13 @@ cargo test --locked --offline --manifest-path packages/tofu-core-lib/Cargo.toml
 make test-engine
 make test-contracts
 ```
+
+## Module ownership
+
+Every public module is named here; extraction is demand-driven, not a
+big-bang rename: `cost_engine`, `error`, `git_benchmark`, `network_auth`,
+`ops_state`, `pycompat`, `rpc`, `telemetry_traj`, `turn_contracts`,
+`turn_projection`, `turn_timeline`, `vault_api_utils`.
+
+A module that gains its own durable state, process lifecycle or provider
+transport moves to a named crate with this guide updated in the same change.

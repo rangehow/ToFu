@@ -6,11 +6,20 @@ const COMMANDS: &str = "/api/v4/oauth/accounts/commands";
 const ACCOUNTS: &str = "/api/v4/oauth/accounts?provider=codex";
 const FIRST: &str = "oa_11111111111111111111111111111111";
 const SECOND: &str = "oa_22222222222222222222222222222222";
+const FOREIGN: &str = "oa_44444444444444444444444444444444";
 
 #[test]
 fn sqlite_oauth_account_metadata_commands() {
     let root = scratch("sqlite-oauth-account-metadata");
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    assert_eq!(
+        sidecar.seed(
+            "model_routing.commit",
+            foreign_routing(),
+            "foreign-oauth-metadata"
+        )["revision"],
+        1
+    );
     let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
     verify(
@@ -32,7 +41,21 @@ fn sqlite_oauth_account_metadata_commands() {
 #[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
 fn tofudb_oauth_account_metadata_commands() {
     let root = scratch("tofudb-oauth-account-metadata");
-    let authority = start_native_authority(&root, false);
+    {
+        let foreign = start_native_authority_for_owner(&root, 2, false);
+        let config = json!({"host":"127.0.0.1", "port":foreign.address.port(), "token":TOKEN, "ownerId":2, "tenantId":1});
+        let client = swarm_dispatch::connect_authority(&root, &config);
+        let committed = client
+            .command(
+                "model_routing.commit",
+                foreign_routing().as_object(),
+                Some("foreign-oauth-metadata"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(committed["revision"], 1);
+    }
+    let authority = serve_native_authority_for_owner(&root, 1, false);
     let connection = json!({"host":"127.0.0.1","port":authority.address.port(),"token":TOKEN,
         "ownerId":1,"tenantId":1});
     let client = swarm_dispatch::connect_authority(&root, &connection);
@@ -52,6 +75,17 @@ fn tofudb_oauth_account_metadata_commands() {
                 .clone()
         },
     );
+}
+
+fn foreign_routing() -> Value {
+    let mut routing = paper_podcast_reads::routing(SocketAddr::from(([127, 0, 0, 1], 9)), false, 1);
+    routing["owner_user_id"] = json!(2);
+    routing["document"]["subscription_accounts"] = json!([{
+        "provider":"antigravity", "account_id":FOREIGN, "subject_fingerprint":"d".repeat(64),
+        "method":"local_cli", "alias":"Foreign", "expires_at":4_102_444_800u64,
+        "is_default":true, "secret_reference":"", "credential_id":"",
+    }]);
+    routing
 }
 
 fn verify(
@@ -152,6 +186,13 @@ fn verify(
         "expected_revision":3, "alias":null}),
         ),
         400,
+    );
+    json_response(
+        &command(
+            json!({"action":"rename", "provider":"antigravity", "account_id":FOREIGN,
+        "expected_revision":3, "alias":"Foreign mutation"}),
+        ),
+        404,
     );
     assert_eq!(read(ACCOUNTS), final_inventory);
     drop(server);

@@ -66,6 +66,11 @@ On `02a43bf34`, the six route audit cases passed for 772 indexed v4
 operations (324 reads and 448 writes) and two separate streams. The dispatch
 fixture returned 11 HTTP 500, seven HTTP 502 and four HTTP 503 responses.
 
+On `2aefd9fd4`, the six audit cases passed for 779 indexed v4 operations
+(330 reads and 449 writes) and two separately mounted streams. The dispatch
+fixture recorded no unclaimed operations and returned 11 HTTP 500, seven
+HTTP 502, four HTTP 503 and one typed HTTP 501 response.
+
 The combined server and standalone TofuDB suite on `ce50e6062` used the tree
 published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
 and one failure among 424 cases. Both execution gate tests passed. All four
@@ -97,6 +102,14 @@ invocation. A supplemental run enabled 110 of those cases and passed all 110.
 The remaining 26 cases were outside those runs. Both native execution gate
 checks passed. The five frozen executable digests matched after the default
 and supplemental runs.
+
+The Rust workspace test run on `16e215f96` passed 984 cases and ignored eight.
+An earlier run received `WouldBlock` when it tried to reacquire a transferred
+workspace lease. The same executable passed four subsequent package runs.
+An independent local fork fixture demonstrated that a close-on-exec lease
+can remain open in a child before exec. The isolated Linux integration test
+keeps unrelated test subprocesses from inheriting the descriptor during
+the lifetime check.
 
 The frontend gate on `4babc4c2` passed the runtime and contract checks, type
 checking, the Vite build and the browser bundle canary. The build generated

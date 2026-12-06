@@ -8,6 +8,8 @@ pub const INDEX_ONLY: &str = "trading_sim_index_v1";
 pub enum Archive {
     Sessions,
     Journal,
+    Strategies,
+    Performance,
 }
 
 impl Archive {
@@ -15,6 +17,8 @@ impl Archive {
         match self {
             Self::Sessions => "trading_sim_sessions",
             Self::Journal => "trading_sim_journal",
+            Self::Strategies => "trading_strategies",
+            Self::Performance => "trading_strategy_performance",
         }
     }
 
@@ -37,6 +41,8 @@ impl Archive {
                 let archive = match filters["logical_table"].as_str() {
                     Some(table) if table == Self::Sessions.table() => Self::Sessions,
                     Some(table) if table == Self::Journal.table() => Self::Journal,
+                    Some(table) if table == Self::Strategies.table() => Self::Strategies,
+                    Some(table) if table == Self::Performance.table() => Self::Performance,
                     _ => return Err(INVALID),
                 };
                 Ok(Some(archive))
@@ -54,10 +60,20 @@ impl Archive {
             .and_then(Value::as_object_mut)
             .ok_or(INVALID)?;
         row.retain(|field, _| {
-            matches!(field.as_str(), "user_id" | "id" | "session_id")
+            matches!(field.as_str(), "user_id" | "id")
                 || match self {
-                    Self::Sessions => field == "created_at",
-                    Self::Journal => matches!(field.as_str(), "sim_date" | "entry_type"),
+                    Self::Sessions => matches!(field.as_str(), "session_id" | "created_at"),
+                    Self::Journal => {
+                        matches!(field.as_str(), "session_id" | "sim_date" | "entry_type")
+                    }
+                    Self::Strategies => matches!(
+                        field.as_str(),
+                        "name" | "type" | "logic" | "scenario" | "status" | "source" | "created_at"
+                    ),
+                    Self::Performance => matches!(
+                        field.as_str(),
+                        "strategy_id" | "return_pct" | "source" | "created_at"
+                    ),
                 }
         });
         Ok(())

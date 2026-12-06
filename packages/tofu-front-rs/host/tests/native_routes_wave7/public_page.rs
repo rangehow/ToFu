@@ -7,7 +7,7 @@ use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tofu_front_host::{resource_egress, routes::{ApiStoragePort, NativeRoutes, RouteStorageError}};
 use tofu_resource_fabric::network::public_page::{
-    PublicPage, PublicWebScope, PublicWebShare, PEER_PAGE_PATH, STREAM_COMMAND, STREAM_FEATURE,
+    PublicPage, PublicWebRead, PublicWebScope, PublicWebShare, PEER_PAGE_PATH, STREAM_COMMAND, STREAM_FEATURE,
     STREAM_MEDIA_TYPE,
 };
 use tofu_resource_fabric::network::relay_socket;
@@ -911,6 +911,16 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
             error.get_ref().unwrap().downcast_ref::<CommandServiceReviews>().unwrap().refusal()
         }).await.unwrap();
         assert_eq!(admission["service_reviews"], json!([network]));
+        let home_data = directory.0.clone();
+        let read_id = id.clone();
+        let read_review = tokio::task::spawn_blocking(move || {
+            let stream = relay_socket::connect(&home_data, Duration::from_secs(5)).unwrap();
+            let reply = relay_socket::request_http_service_with_review(stream, 1, &read_id).unwrap();
+            let PublicWebRead::ApprovalRequired { review } = reply
+                else { panic!("Home opened an unapproved named HTTP stream"); };
+            review.advice()
+        }).await.unwrap();
+        assert_eq!(read_review, *network);
         assert_eq!(gets.load(Ordering::SeqCst), 0);
         assert!(!store.records.lock().unwrap().keys().any(|(namespace, _)| namespace == "resource_fabric.change.v1"));
 
@@ -966,7 +976,6 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert!(serde_json::from_str::<Value>(&config).unwrap().get("resource_fabric").is_none());
     }
     if follows_delegation {
-        use tofu_resource_fabric::network::public_page::PublicWebRead;
         let (_, _, snapshot) = send_raw(address, "GET", "/api/v4/resources", &admin, b"").await;
         assert_eq!(snapshot["data"]["resource_center"]["delegated_public_web"], json!([
             {"target":format!("public-site:{site}"), "paired_nodes":true}

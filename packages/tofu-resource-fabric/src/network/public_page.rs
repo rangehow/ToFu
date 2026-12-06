@@ -485,13 +485,21 @@ pub struct PublicPageReply {
 /// receipts and cannot supply an approval request.
 #[derive(Serialize, Deserialize)]
 #[serde(untagged)]
-pub enum PublicWebRead<T> {
+pub enum PublicWebRead<T, R = crate::changes::PublicWebReview> {
     Response(T),
-    ApprovalRequired { review: crate::changes::PublicWebReview },
+    ApprovalRequired { review: R },
     Unavailable,
 }
 
-impl<T> PublicWebRead<T> {
+impl<T, R> PublicWebRead<T, R> {
+    pub fn map_review<U>(self, map: impl FnOnce(R) -> U) -> PublicWebRead<T, U> {
+        match self {
+            Self::Response(response) => PublicWebRead::Response(response),
+            Self::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review: map(review) },
+            Self::Unavailable => PublicWebRead::Unavailable,
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn response(self) -> Option<T> {
         match self {
@@ -501,7 +509,7 @@ impl<T> PublicWebRead<T> {
     }
 }
 
-impl<T> From<Option<T>> for PublicWebRead<T> {
+impl<T, R> From<Option<T>> for PublicWebRead<T, R> {
     fn from(value: Option<T>) -> Self {
         value.map(Self::Response).unwrap_or(Self::Unavailable)
     }

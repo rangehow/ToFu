@@ -1695,7 +1695,10 @@ categories inherited and explicit empty lists or maps as overrides.
 The digest covers both root identities, the execution choice and saved
 workspace requirements. If any of those change, Home asks for a new
 preflight. The recheck object is retained in the existing tool result.
-It creates no resource change record before the owner opens a review.
+The chat-card fixture adds 316 compact JSON bytes to the pending
+result, including the field name, the empty toolchain override and one
+service binding. It creates no resource change record before the owner
+opens a review.
 
 **Alternatives considered.** Checking current placement would use the wrong
 consumer identity. Running a command against the proposed binding would

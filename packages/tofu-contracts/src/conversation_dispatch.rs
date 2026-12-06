@@ -12,8 +12,9 @@ pub fn managed_planner(plan_mode: &Value, actor: &str, kind: &str) -> bool {
     plan_mode == &Value::Bool(true) && actor == "planner" && kind == "plan"
 }
 
-pub fn attempt_job_kind(plan_mode: &Value, actor: &str, kind: &str) -> (&'static str, &'static str) {
-    if managed_planner(plan_mode, actor, kind) {
+/// The durable Turn actor determines the worker kind, including on retries.
+pub fn attempt_job_kind(actor: &str) -> (&'static str, &'static str) {
+    if actor == "planner" {
         (PLANNER_JOB_KIND, PLANNER_JOB_CONTRACT)
     } else {
         (CONVERSATION_JOB_KIND, CONVERSATION_JOB_CONTRACT)

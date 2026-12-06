@@ -359,9 +359,7 @@ pub fn turn_attempt_dispatch_worker(session: &Session<'_>, payload: &Payload) ->
             &column_str(attempt.get("turn_id")), &attempt_id), &config,
         &principal.to_payload(), automation_agent.as_ref(),
     )?;
-    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(
-        &config["planMode"], &turn.text("actor"), &turn.text("kind"),
-    );
+    let (job_kind, job_contract) = tofu_contracts::conversation_dispatch::attempt_job_kind(&turn.text("actor"));
     let job_payload = json!({
         "contract": job_contract,
         "conversationId": column_str(attempt.get("conversation_id")),

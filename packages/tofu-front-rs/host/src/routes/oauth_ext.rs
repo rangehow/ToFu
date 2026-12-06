@@ -15,15 +15,16 @@
 use crate::auth::AuthContext;
 use crate::routes::http_client::request_bytes;
 use crate::routes::{
-    is_strict_int, json_bytes_response, parse_json_body, query_param, require_owner_id,
+    is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, require_owner_id,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
-    v4_unauthorized,
-    NativeRoutes,
+    v4_unauthorized, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use tofu_oauth::flow_manager::project_oauth_status;
+use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];
 const SUBSCRIPTION_PROVIDERS: [&str; 5] = ["claude", "codex", "kimi", "kimi_code", "antigravity"];
@@ -291,6 +292,41 @@ fn unauthenticated_provider_status(provider: &str) -> Value {
     Value::Object(obj)
 }
 
+async fn owned_host_codex_status(
+    routes: &NativeRoutes,
+    owner: i64,
+    ctx: &AuthContext,
+) -> Option<Value> {
+    if !super::oauth::can_use_host_oauth_files(routes, ctx) {
+        return None;
+    }
+    let config = routes.config_dir();
+    tokio::task::spawn_blocking(move || {
+        let (mut stored, proof) = read_owned_codex_record(&config, owner, "", Some(owner))?;
+        let expiry = codex_snapshot_expiry(&stored, &proof)?;
+        if expiry <= 0.0 {
+            return None;
+        }
+        let stored = stored.as_object_mut()?;
+        stored.insert("expire".to_owned(), json!(expiry));
+        let provider_fields = Map::from_iter([
+            ("logged_in".to_owned(), Value::Bool(true)),
+            ("expires_at".to_owned(), json!(expiry)),
+        ]);
+        let mut status = unauthenticated_provider_status("codex");
+        let Value::Object(projection) =
+            project_oauth_status("codex", None, Some(stored), &provider_fields, now_seconds())
+        else {
+            return None;
+        };
+        status.as_object_mut()?.extend(projection);
+        Some(status)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
     routes: &NativeRoutes,
@@ -394,6 +430,11 @@ pub(crate) async fn handle(
             } else {
                 Vec::new()
             };
+            let local_codex = if provider.is_empty() || provider == "codex" {
+                owned_host_codex_status(routes, owner, auth_ctx).await
+            } else {
+                None
+            };
             let status_for = |p: &str| -> Value {
                 if let Some(row) = stored_rows
                     .iter()
@@ -410,6 +451,8 @@ pub(crate) async fn handle(
                         }
                     }
                     st
+                } else if let Some(status) = local_codex.as_ref().filter(|_| p == "codex") {
+                    status.clone()
                 } else {
                     unauthenticated_provider_status(p)
                 }

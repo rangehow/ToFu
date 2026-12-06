@@ -8,6 +8,9 @@ use tofu_storage_client::{read_connection_file, KnownCredentialRedactor, Storage
 const OWNER_KEY: &str = "tofu_live_compaction_working_view";
 const CONVERSATION: &str = "owned-compaction-working-view";
 const AUTOMATIC_FIXTURE_CONTEXT_WINDOW: u64 = 16_000;
+// These cases exercise explicit compaction or stream retries with room for the
+// evolving production tool catalog. The window-pressure cases set their own limit.
+const ORDINARY_FIXTURE_CONTEXT_WINDOW: u64 = 128_000;
 
 enum ModelQuote {
     AutomaticRestart,
@@ -207,7 +210,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
     } else if ordinary_automatic || matches!(model_quote, ModelQuote::AutomaticRestart) {
         AUTOMATIC_FIXTURE_CONTEXT_WINDOW
     } else {
-        24000
+        ORDINARY_FIXTURE_CONTEXT_WINDOW
     };
     let model = "registered-reply";
     let sqlite_authority = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
@@ -270,7 +273,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
             "contract_version":"tofu.model-routing/v2","revision":1,
             "creators":[{"creator_id":"local","name":"Local"}],
             "models":[{"creator_id":"local","model_id":model,"display_name":"Local reply",
-                "capabilities":["text"],"context_window":32000}],
+                "capabilities":["text"],"context_window":ORDINARY_FIXTURE_CONTEXT_WINDOW}],
             "providers":[{"provider_id":"ollama","name":"Ollama","scope":"local"}],
             "provider_accesses":[{"provider_access_id":"local","provider_id":"ollama","enabled":true,"quota_policy":{}}],
             "connections":[{"connection_id":"local","provider_access_id":"local",
@@ -303,6 +306,16 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         }),
         "create-working-view-conversation",
     );
+    let assistant_history = if marker_requested && !ordinary_automatic && !tool_schema_floor {
+        // Give the scheduled request a real oldest Turn to fold under the
+        // same retention budget as the resident, while the reply still fits.
+        let preserve = tofu_compaction::manual::manual_preserve_budget(registered_capacity) as u64;
+        let fragment = "settled evidence    ";
+        let fragment_tokens = tofu_core_rs::engine::context::estimate_text_tokens(fragment);
+        fragment.repeat(usize::try_from(preserve / fragment_tokens + 1).unwrap())
+    } else {
+        "settled evidence ".repeat(1800)
+    };
     for (index, actor) in ["human", "assistant", "human", "assistant"]
         .into_iter()
         .enumerate()
@@ -316,7 +329,7 @@ fn exercise_compaction_view(sqlite: bool, model_quote: ModelQuote, drop_retireme
         // Keep the human sentinel small enough to survive verbatim. The
         // assistant history supplies the window pressure that compaction can reduce.
         let content = if index == 1 {
-            format!("Old assistant detail: {}", "settled evidence ".repeat(1800))
+            format!("Old assistant detail: {assistant_history}")
         } else {
             format!("{source} {index}")
         };

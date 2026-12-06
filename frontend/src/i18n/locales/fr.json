@@ -7532,5 +7532,8 @@
   "trading.clearHoldings": "Clôturer les positions affichées",
   "trading.resumeClearHoldings": "Reprendre la clôture",
   "trading.confirmClearHoldings": "Clôturer ces {count} positions comptables et enregistrer les ventes ?",
-  "trading.clearHoldingsResult": "Positions clôturées : {deleted}. À vérifier : {conflicts}."
+  "trading.clearHoldingsResult": "Positions clôturées : {deleted}. À vérifier : {conflicts}.",
+  "trading.assetSearch": "Rechercher des titres",
+  "trading.assetSearchPartial": "Un catalogue de marché est indisponible.",
+  "trading.assetSearchEmpty": "Aucun titre correspondant."
 }

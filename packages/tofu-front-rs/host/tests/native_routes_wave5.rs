@@ -1084,6 +1084,14 @@ async fn start_wave5_server_in_mode(
     store: Arc<Wave5MockStore>,
     mode: AuthMode,
 ) -> (TestServer, PathBuf, PathBuf) {
+    start_wave5_server_with_execution(store, mode, None).await
+}
+
+async fn start_wave5_server_with_execution(
+    store: Arc<Wave5MockStore>,
+    mode: AuthMode,
+    execution: Option<tofu_front_host::routes::execution::SharedTaskExecutionPort>,
+) -> (TestServer, PathBuf, PathBuf) {
     let upstream_hits = Arc::new(AtomicUsize::new(0));
     let hits_clone = Arc::clone(&upstream_hits);
     let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1121,9 +1129,12 @@ async fn start_wave5_server_in_mode(
         mode,
         false,
     ));
-    let routes = NativeRoutes::with_store(store)
+    let mut routes = NativeRoutes::with_store(store)
         .with_auth_mode_provider(mode_provider)
         .with_data_dir(&data_dir);
+    if let Some(execution) = execution {
+        routes = routes.with_task_execution(execution);
+    }
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1235,6 +1246,102 @@ async fn send(addr: SocketAddr, method: &str, path: &str, headers: &[(&str, &str
 const AUTH1: (&str, &str) = ("Authorization", "Bearer tofu_live_owner1");
 const AUTH2: (&str, &str) = ("Authorization", "Bearer tofu_live_owner2");
 const ADMIN: (&str, &str) = ("Authorization", "Bearer tofu_admin_root");
+
+#[tokio::test]
+async fn codex_device_login_publishes_only_the_owned_private_credential() {
+    use tofu_front_host::routes::execution::{CodexDeviceRequest, CodexRefreshFuture, TaskExecutionPort};
+
+    const TOKEN: &str =
+        "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
+    #[derive(Default)]
+    struct Provider(AtomicUsize, tokio::sync::Notify);
+    impl TaskExecutionPort for Provider {
+        fn start_task(&self, _: i64, _: &Value) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            unreachable!("unexpected task request during device sign-in")
+        }
+
+        fn abort_task(&self, _: i64, _: &str) -> Result<Value, tofu_front_host::routes::execution::TaskExecutionFailure> {
+            unreachable!("unexpected task cancellation during device sign-in")
+        }
+
+        fn codex_device_request(&self, owner: i64, request: CodexDeviceRequest) -> CodexRefreshFuture<'_> {
+            Box::pin(async move {
+                assert_eq!(owner, 1);
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let payload = match request {
+                    CodexDeviceRequest::Start => json!({
+                        "user_code":"device-code","device_auth_id":"private-device-id","interval":1,
+                    }),
+                    CodexDeviceRequest::Poll { device_auth_id, user_code } => {
+                        assert_eq!(device_auth_id, "private-device-id");
+                        assert_eq!(user_code, "device-code");
+                        self.1.notified().await;
+                        json!({"authorization_code":"fixture-code","code_verifier":"fixture-verifier"})
+                    }
+                    CodexDeviceRequest::Exchange { form } => {
+                        let fields = url::form_urlencoded::parse(&form).collect::<HashMap<_, _>>();
+                        assert_eq!(fields["redirect_uri"], "https://auth.openai.com/deviceauth/callback");
+                        assert_eq!(fields["grant_type"], "authorization_code");
+                        assert_eq!(fields["code"], "fixture-code");
+                        assert_eq!(fields["code_verifier"], "fixture-verifier");
+                        json!({"access_token":TOKEN,"id_token":TOKEN,"refresh_token":"fixture-refresh","expires_in":3600})
+                    }
+                };
+                Ok((http::StatusCode::OK, payload))
+            })
+        }
+    }
+    let provider = Arc::new(Provider::default());
+    let (server, data, _) = start_wave5_server_with_execution(
+        Wave5MockStore::new(), AuthMode::Open, Some(provider.clone()),
+    ).await;
+    let post_headers = [("Content-Type", "application/json"), ("Sec-Fetch-Site", "same-origin")];
+    let browser = [("Sec-Fetch-Site", "same-origin")];
+    let post_path = "/api/v4/oauth/device-login";
+    let read_path = "/api/v4/oauth/device-login?provider=codex";
+    let body = br#"{"provider":"codex"}"#;
+    let foreign = send_body(server.addr, "POST", post_path, &[post_headers[0], post_headers[1], AUTH2], body).await;
+    assert_eq!(foreign.status, 403);
+    let tenant = send_body(server.addr, "POST", post_path, &[
+        post_headers[0], post_headers[1], ("Authorization", "Bearer tofu_admin_tenant"),
+    ], body).await;
+    assert_eq!(tenant.status, 403);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 0);
+    let started = send_body(server.addr, "POST", post_path, &post_headers, body).await;
+    assert_eq!(started.status, 200, "{}", started.text());
+    assert_eq!(started.json()["data"]["user_code"], "device-code");
+    assert_eq!(started.headers["cache-control"], "no-store");
+    assert!(!started.text().contains("private-device-id"));
+    let foreign = send_body(server.addr, "GET", read_path, &[browser[0], AUTH2], &[]).await;
+    assert_eq!(foreign.json()["data"]["status"], "idle");
+    let waiting = send_body(server.addr, "GET", read_path, &browser, &[]).await;
+    assert_eq!(waiting.json()["data"]["status"], "waiting_callback");
+    assert!(!waiting.text().contains("private-device-id"));
+    assert_eq!(waiting.headers["cache-control"], "no-store");
+    provider.1.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let status = send_body(server.addr, "GET", read_path, &browser, &[]).await;
+            if status.json()["data"]["status"] == "success" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }).await.expect("Codex device confirmation");
+    let path = data.join("config/oauth/codex.json");
+    let stored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(stored["owner_user_id"], 1);
+    assert_eq!(stored["account_id"], "acct-test");
+    assert_eq!(stored["access_token"], TOKEN);
+    assert_eq!(provider.0.load(Ordering::SeqCst), 3);
+    let status = send_body(server.addr, "GET", "/api/v4/oauth/status?provider=codex", &browser, &[]).await;
+    assert_eq!(status.json()["data"]["authenticated"], true);
+    assert!(!status.text().contains(TOKEN));
+    let logout = send_body(server.addr, "POST", "/api/oauth/logout", &post_headers, body).await;
+    assert_eq!(logout.status, 200, "{}", logout.text());
+    assert!(!path.exists());
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
 
 #[cfg(unix)]
 #[tokio::test]

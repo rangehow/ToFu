@@ -34,7 +34,7 @@ impl ResourceNetwork {
         }
     }
 
-    fn client(&self, owner: u64) -> Option<Arc<NetworkClient>> {
+    pub(crate) fn client(&self, owner: u64) -> Option<Arc<NetworkClient>> {
         self.owner_client(owner, |clients| Arc::clone(&clients.resource))
     }
 

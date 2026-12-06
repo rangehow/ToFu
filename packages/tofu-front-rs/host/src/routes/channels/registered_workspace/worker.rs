@@ -1,6 +1,6 @@
 //! Resolve a queued Worker original through its Coordinator and registered checkout.
 
-use super::{capture, single_root, NativeRoutes, UNAVAILABLE, UNKNOWN_WORKER};
+use super::{capture, payload, single_root, NativeRoutes, UNAVAILABLE, UNKNOWN_WORKER};
 use crate::routes::router;
 use serde_json::{json, Map, Value};
 use std::path::Path;
@@ -181,11 +181,4 @@ fn text(value: &Value) -> Result<&str, &'static str> {
         .as_str()
         .filter(|value| !value.is_empty())
         .ok_or(UNKNOWN_WORKER)
-}
-
-fn payload(value: Value) -> Map<String, Value> {
-    match value {
-        Value::Object(payload) => payload,
-        _ => unreachable!("query payload is an object"),
-    }
 }

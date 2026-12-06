@@ -30,9 +30,9 @@ The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
 
-The CLI Chromium tests write their synthetic executable in a helper process.
-A concurrent unit-test fork cannot inherit a writable descriptor from that
-helper and prevent the native probe from executing the fixture.
+The CLI Chromium and integration tests create executable fixtures in helper
+processes. A concurrent test fork cannot inherit a writable descriptor from
+those helpers and block the native probe or delegation from starting.
 The CLI's Wasmtime repair holds the manager's flock lease through publication
 and releases it explicitly when the repair scope ends. The lock test keeps
 an inherited-equivalent descriptor open across that release and verifies

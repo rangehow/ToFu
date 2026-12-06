@@ -230,11 +230,12 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             .unwrap();
         let mut wire = BufReader::new(wire);
         let result = read_request(&mut wire);
-        send(
-            &mut wire,
-            json!({"content":"Updated the synthetic note."}),
-            "stop",
-        );
+        let content = if create_conflict {
+            "The name was taken, so I preserved the other file. [END_TURN: blocked]"
+        } else {
+            "Updated the synthetic note."
+        };
+        send(&mut wire, json!({"content":content}), "stop");
         reported.send(result).unwrap();
     });
     let (mut resident, log) = if let Some(executable) =

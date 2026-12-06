@@ -4,13 +4,13 @@
 use super::{WorkspaceEndpoint, WorkspaceMove};
 use crate::{
     capability::{capability, WORKSPACE_READ, WORKSPACE_WRITE},
-    changes::{register_workspace_move_root, ChangeIntent, NativeShare},
+    changes::{register_workspace_move_root, ChangeIntent, NativeShare, WorkspaceExecutionReview},
     discovery::RootAccess,
     domain::{Node, Resource},
     error::{codes, FabricError, Result},
     path::RootPath,
-    registered::declared_workspace_roots,
-    workspace::{binding_uri, parse_workspace_uri, WORKSPACE_URI_PREFIX},
+    registered::{config_list, declared_workspace_roots},
+    workspace::{binding_uri, parse_workspace_uri, DistributedWorkspace, WORKSPACE_URI_PREFIX},
     Inventory, NodeId, ResourceId,
 };
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,8 @@ pub struct WorkspaceMoveSelection {
     pub alias: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workspace_exec: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,15 +99,16 @@ impl WorkspaceMoveReview {
     }
 
     pub fn review_request(&self) -> Value {
-        json!({
-            "operation":"move_workspace",
-            "selection":{
-                "workspace":self.address,
-                "destination_node":self.destination.node,
-                "destination_directory":self.destination.resource,
-                "placement_digest":self.placement_digest(),
-            }
-        })
+        let mut selection = json!({
+            "workspace":self.address,
+            "destination_node":self.destination.node,
+            "destination_directory":self.destination.resource,
+            "placement_digest":self.placement_digest(),
+        });
+        if self.selection.workspace_exec {
+            selection["workspace_exec"] = json!(true);
+        }
+        json!({"operation":"move_workspace", "selection":selection})
     }
 
     fn placement_digest(&self) -> String {
@@ -116,7 +119,12 @@ impl WorkspaceMoveReview {
             self.destination.identity(),
             self.destination_share.is_some(),
         ]);
-        format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+        let mut digest = Sha256::new();
+        digest.update(identity.to_string());
+        if self.selection.workspace_exec {
+            digest.update(b"\0workspace.exec");
+        }
+        format!("{:x}", digest.finalize())
     }
 
     pub fn destination_offer(&self) -> Option<(&NativeShare, &str)> {
@@ -135,6 +143,32 @@ impl WorkspaceMoveReview {
             }
             None => Ok(config),
         }
+    }
+
+    pub fn destination_execution_review(
+        &self,
+        config: &Map<String, Value>,
+        now: f64,
+    ) -> std::result::Result<Option<WorkspaceExecutionReview>, String> {
+        if !self.selection.workspace_exec {
+            return Ok(None);
+        }
+        let mut config = self.stage_destination(config.clone())?;
+        let (id, alias, _) = parse_workspace_uri(&self.address).map_err(|error| error.to_string())?;
+        let mut workspaces: Vec<DistributedWorkspace> = config_list(&config, "workspaces")?;
+        let binding = workspaces
+            .iter_mut()
+            .find(|workspace| workspace.id == id)
+            .and_then(|workspace| workspace.bindings.iter_mut().find(|binding| binding.alias == alias))
+            .filter(|binding| binding.node_id == self.source.node && binding.resource_id == self.source.resource)
+            .ok_or("The workspace binding changed during execution review.")?;
+        binding.node_id = self.destination.node.clone();
+        binding.resource_id = self.destination.resource.clone();
+        config.insert("workspaces".into(), json!(workspaces));
+        ChangeIntent::EnableWorkspaceExecution {
+            workspace: self.address.clone(),
+            alias: None,
+        }.review_workspace_execution(&config, now)
     }
 
     pub fn matches(&self, placement: &WorkspaceMove) -> bool {
@@ -174,7 +208,8 @@ impl WorkspaceMoveSelection {
                 "destination_path":{"type":"string","description":"Exact destination path. Omit when the eligible directory is unambiguous."},
                 "destination_directory":{"type":"string","description":"Destination directory name or ID from the resource catalog. Use this or destination_path."},
                 "alias":{"type":"string","description":"Binding alias when the workspace has several bindings and no binding address was supplied."},
-                "placement_digest":{"type":"string","description":"Copy from workspace_move.review_request to keep the review tied to the checked roots."}
+                "placement_digest":{"type":"string","description":"Copy from workspace_move.review_request to keep the review tied to the checked roots and permissions."},
+                "workspace_exec":{"type":"boolean","description":"Request execution permission on the target directory in the move review, only when the owner explicitly requests it."}
             },
             "required":["workspace","destination_node"],
             "additionalProperties":false
@@ -476,6 +511,7 @@ mod tests {
             destination_directory: None,
             alias: None,
             placement_digest: None,
+            workspace_exec: false,
         };
         let error = selection.resolve(&inventory, 2.0).unwrap_err();
         assert_eq!(error.code, codes::INVALID);
@@ -536,6 +572,7 @@ mod tests {
             destination_path: None,
             destination_directory: None,
             placement_digest: None,
+            workspace_exec: false,
         };
         let ambiguity = selection.resolve(&inventory, 1.0).unwrap_err();
         assert_eq!(ambiguity.code, codes::INVALID);
@@ -574,6 +611,10 @@ mod tests {
         let request = review.review_request();
         let pinned: WorkspaceMoveSelection = serde_json::from_value(request["selection"].clone()).unwrap();
         assert_eq!(pinned.resolve(&inventory, 1.0).unwrap().1.view(), review.view());
+        assert!(review.destination_execution_review(config.as_object().unwrap(), 1.0).unwrap().is_none());
+        let mut escalated = pinned.clone();
+        escalated.workspace_exec = true;
+        assert!(escalated.resolve(&inventory, 1.0).is_err());
 
         config["home_roots"][1]["path"] = json!("/work/other");
         let changed =

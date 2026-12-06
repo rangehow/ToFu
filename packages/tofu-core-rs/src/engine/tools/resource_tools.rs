@@ -18,7 +18,7 @@ use tofu_resource_fabric::{
 use tofu_resource_fabric::workspace_mutation::WorkspaceMutationRequest;
 
 const DESCRIPTION: &str =
-    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. Set placement.workspace_move to check the destination's command access, required runtimes and shared services. When the owner asks to move, open the review with the returned workspace_move.review_request. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
+    "Find registered resources by name, ID, or address. Use review_id alone to read the saved approval receipt before continuing work that required it. Recheck live placement before using a resource. Use observations for compute, storage, toolchain, and network evidence from Home or a paired node. Set discoveries to find advertised directories and named services before approval. To run in a registered workspace, pass its name directly to run_command. Use placement for read-only Home advice. Set placement.workspace_move to check the destination's command access, required runtimes and shared services. Set workspace_exec in the move selector only if the owner asks to approve target execution with the move. When the owner asks to move, open the review with the returned workspace_move.review_request. For a workspace, use the returned binding URI with list_files. Read an HTTP service by its tofu://service address with web_fetch. In run_command services, map an approved tofu://service address or public HTTP(S) URL to an environment variable. Use the variable from the program on Home or a paired workspace node. Other applications on a paired node can use tofu node forward. Use service_offers to find exact endpoints offered by paired nodes. Pass file addresses to read_files, or to write_file and edit_file for a writable workspace.";
 
 fn execution_schema() -> Value {
     json!({
@@ -1265,7 +1265,11 @@ pub(super) fn draft(ctx: &StorageToolContext<'_>, args: &Value) -> ToolRun {
     let empty_config = serde_json::Map::new();
     let config = config["value"].as_object().unwrap_or(&empty_config);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |time| time.as_secs_f64());
-    let workspace_execution_review = match intent.review_workspace_execution(config, now) {
+    let execution_review = match &workspace_move_review {
+        Some(review) => review.destination_execution_review(config, now),
+        None => intent.review_workspace_execution(config, now),
+    };
+    let workspace_execution_review = match execution_review {
         Ok(review) => review,
         Err(message) => return draft_error(&message),
     };

@@ -400,21 +400,20 @@ pub async fn handle(
                     request_id,
                 ));
             }
+            let tenant = tenant_id_str(principal);
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             payload.insert(
                 "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
+                Value::String(tenant.clone()),
             );
-            let doc = match routes.query("model_routing.get", payload).await {
-                Ok(Value::Object(row)) => row
-                    .get("document")
-                    .and_then(Value::as_object)
-                    .cloned()
-                    .unwrap_or_default(),
-                Ok(Value::Null) => Map::new(),
-                Ok(_) => return None,
-                Err(_) => {
+            let (revision, doc) = match routes.query("model_routing.get", payload).await {
+                Ok(Value::Object(row)) if row["document"].is_object() => (
+                    row["revision"].as_i64().unwrap_or(0),
+                    row["document"].clone(),
+                ),
+                Ok(Value::Null) => (0, json!({})),
+                _ => {
                     return Some(v4_conditional_read_response(
                         method,
                         headers,
@@ -433,7 +432,7 @@ pub async fn handle(
                 .filter(|spec| spec["method"] == "plan_key")
                 .filter_map(|spec| spec["provider_id"].as_str().map(str::to_owned))
                 .collect();
-            let data = quota::project(&Value::Object(doc), &plan_ids);
+            let data = quota::project(routes, owner, &tenant, revision, &doc, &plan_ids).await;
             Some(v4_conditional_read_response(
                 method, headers, &data, request_id,
             ))

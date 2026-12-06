@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
 const PROBE_SCHEMA_VERSION: i64 = 2;
-const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
+pub(super) const MODEL_ROUTING_SECRET_PURPOSE: &str = "model-routing-credential";
 const MAX_MODEL_ROUTING_SECRET_BYTES: usize = 8192;
 
 fn match_provider_id(path: &str) -> Option<String> {

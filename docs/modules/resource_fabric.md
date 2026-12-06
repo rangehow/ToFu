@@ -1100,8 +1100,8 @@ site use one projection of its grant. Each service or URL still checks its own
 permissions and route evidence, and missing access keeps its existing review
 or refusal. The native paired-node fixture places two approved named HTTP
 services and a pending public page with one configuration read. The public
-site fixture checks two authorized URLs and two missing scopes with two node
-registry scans. Actual reads and later admissions recheck current
+site fixture checks two authorized URLs and two missing scopes with one node
+registry scan. Actual reads and later admissions recheck current
 authorization. Placement creates no durable rows and performs no outbound
 probes.
 
@@ -1235,6 +1235,13 @@ require approval while another already met every requirement.
 IDs or binding addresses preserves caller preference. Home resolves the
 references once and checks each distinct logical binding against the same
 inventory, required toolchains, and current service and network access.
+The advice loads credential-bound node observations and egress ceilings
+with the workspace inventory, then uses that evidence for each candidate's
+web and TCP routes. Each candidate still checks its own access policy and
+live protocol support. The paired fixture selects Home when the first
+workspace cannot use a required Home-only page, with one node registry
+scan across both candidates. Command admission reads current authority
+before dispatch.
 It stops at the first fully admitted plan. If the requested alternatives
 only offer pending approvals, the first otherwise eligible plan keeps the
 existing review actions. Pass `workspace_candidates: "registered"` when

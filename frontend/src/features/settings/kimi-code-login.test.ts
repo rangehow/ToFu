@@ -3,9 +3,11 @@ import {afterEach, expect, it, vi} from 'vitest';
 import {request} from '../../api/transport';
 import {t} from '../../i18n';
 import oauthPanel from '../../settings-panels/oauth.html?raw';
+import {syncAntigravityAccountTab} from './antigravity-card';
 import {kimiCodeLogin} from './kimi-code-login';
 import {setKimiAccountDetailActive} from './oauth-accounts';
 import {beginSettingsReadSession, retireSettingsReads} from './panel-read-session';
+import {syncSubscriptionTab} from './subscription-navigation';
 
 vi.mock('../../api/transport', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/transport')>(),
@@ -13,6 +15,8 @@ vi.mock('../../api/transport', async importOriginal => ({
 }));
 
 afterEach(() => {
+  syncSubscriptionTab('');
+  syncAntigravityAccountTab('');
   retireSettingsReads();
   document.body.replaceChildren();
   vi.resetAllMocks();
@@ -26,6 +30,19 @@ it('opens Kimi through the existing plan-key account panel', () => {
   expect(detail?.querySelector('a[data-i18n="settings.subscriptionPlanGetKey"]')?.getAttribute('href'))
     .toBe('https://www.kimi.com/code/console');
   expect(detail?.querySelector('#oauthKimiLoginBtn')).toBeNull();
+});
+
+it('lists Kimi with plan-key subscriptions and keeps its account panel reachable', () => {
+  document.body.innerHTML = oauthPanel;
+  beginSettingsReadSession();
+  syncAntigravityAccountTab('oauth');
+  syncSubscriptionTab('oauth');
+  const tile = document.querySelector<HTMLButtonElement>('#oauthPlanTiles [data-subscription-provider=kimi]');
+  expect(tile).toBeInstanceOf(HTMLButtonElement);
+  expect(document.querySelector('#oauthSignInTiles [data-subscription-provider=kimi]')).toBeNull();
+  tile!.click();
+  expect(document.getElementById('oauthDetailKimi')?.hidden).toBe(false);
+  expect(document.querySelector('#oauthKimiPlanAccounts [role=status]')).toBeInstanceOf(HTMLElement);
 });
 
 it('submits a plan key through the shared revisioned Kimi account command', async () => {

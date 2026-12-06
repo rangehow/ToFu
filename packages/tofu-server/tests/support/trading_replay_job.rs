@@ -5,7 +5,21 @@ use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect_authority, launch_server};
 use super::*;
+use bytes::Bytes;
+use http::{HeaderMap, HeaderValue, Method, StatusCode};
+use http_body_util::BodyExt;
+use tofu_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams;
+use tofu_front_host::auth::AuthContext;
+use tofu_front_host::routes::execution::{
+    DurableJobAvailability, TaskExecutionFailure, TaskExecutionPort,
+};
+use tofu_front_host::routes::trading_asset_search::{AssetSearchFuture, TradingAssetSearchPort};
+use tofu_front_host::routes::trading_provider_history::{
+    ProviderHistoryFuture, TradingProviderHistoryPort,
+};
+use tofu_front_host::routes::NativeRoutes;
 
+const PROVIDER_RUN: &str = "00000000-0000-0000-0000-000000000705";
 const RUN: &str = "00000000-0000-0000-0000-000000000701";
 
 #[test]
@@ -52,7 +66,7 @@ fn execute(native_storage: bool) {
         connection["backend"] = json!("sqlite");
         connection["protocol"] = json!("storage.v1");
     }
-    let storage = connect_authority(&root, &connection);
+    let storage = Arc::new(connect_authority(&root, &connection));
     std::fs::write(root.join("resident-storage.json"), connection.to_string()).unwrap();
     let api = launch_server(&root, &connection, true);
     let submission = json!({
@@ -108,21 +122,7 @@ fn execute(native_storage: bool) {
     wait_for_resident_ready(&mut resident, &state, &log);
     let accepted = json_response(&post(), 202);
     assert_eq!(accepted["data"]["run_id"], RUN);
-    let job_path = format!("/api/v4/trading/replay-jobs/{RUN}");
-    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
-    loop {
-        let job = json_response(&get(api.address, &job_path), 200);
-        if job["data"]["status"] == "complete" {
-            break;
-        }
-        assert!(
-            matches!(job["data"]["status"].as_str(), Some("queued" | "running"))
-                && Instant::now() < deadline,
-            "replay job did not settle: {job}\n{}",
-            std::fs::read_to_string(&log).unwrap()
-        );
-        thread::sleep(Duration::from_millis(25));
-    }
+    wait_for_replay(&api, RUN, &log);
     let receipt = json_response(
         &get(
             api.address,
@@ -164,4 +164,181 @@ fn execute(native_storage: bool) {
         .unwrap();
     assert_eq!(row["status"], "succeeded");
     assert_eq!(row["attempt"], 1);
+    verify_provider_snapshot(&storage, &api, &log, submission);
+}
+
+fn wait_for_replay(api: &RunningServer, run: &str, log: &Path) {
+    let job_path = format!("/api/v4/trading/replay-jobs/{run}");
+    let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+    loop {
+        let job = json_response(&get(api.address, &job_path), 200);
+        if job["data"]["status"] == "complete" {
+            break;
+        }
+        assert!(
+            matches!(job["data"]["status"].as_str(), Some("queued" | "running"))
+                && Instant::now() < deadline,
+            "replay job did not settle: {job}\n{}",
+            std::fs::read_to_string(&log).unwrap()
+        );
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct AvailableProviderReplay;
+
+impl TaskExecutionPort for AvailableProviderReplay {
+    fn start_task(&self, _: i64, _: &Value) -> Result<Value, TaskExecutionFailure> {
+        panic!("Replay starts through the durable authority")
+    }
+    fn abort_task(&self, _: i64, _: &str) -> Result<Value, TaskExecutionFailure> {
+        panic!("Replay aborts through the durable authority")
+    }
+    fn trading_replay_worker_availability(&self, owner: i64) -> DurableJobAvailability {
+        assert_eq!(owner, 1);
+        DurableJobAvailability::Available
+    }
+}
+
+#[derive(Default)]
+struct FixtureHistory(Mutex<usize>);
+
+impl TradingAssetSearchPort for FixtureHistory {
+    fn search<'a>(&'a self, owner: u64, term: &'a str) -> AssetSearchFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(owner, 1);
+            assert_eq!(term, "600519");
+            Ok(serde_json::from_value(json!({
+                "results":[{"code":term,"market":"SH","name":"Listed equity","type":"股票"}],
+                "unavailable_sources":[]
+            }))
+            .unwrap())
+        })
+    }
+}
+
+impl TradingProviderHistoryPort for FixtureHistory {
+    fn history(
+        &self,
+        owner: u64,
+        request: GetTradingProviderMarketHistoryParams,
+    ) -> ProviderHistoryFuture<'_> {
+        Box::pin(async move {
+            assert_eq!(owner, 1);
+            assert_eq!(request.code, "600519");
+            assert_eq!(request.start_date, "2024-01-05");
+            assert_eq!(request.end_date, "2024-01-08");
+            *self.0.lock().unwrap() += 1;
+            Ok(serde_json::from_value(json!({
+                "code":"600519","market":"SH","source":"eastmoney","price_basis":"unadjusted_close",
+                "history":[
+                    {"date":"2024-01-05","nav":10.0,"open":10.0,"acc_nav":null,"change_pct":null},
+                    {"date":"2024-01-08","nav":17.0,"open":15.0,"acc_nav":null,"change_pct":null}
+                ]
+            }))
+            .unwrap())
+        })
+    }
+}
+
+fn verify_provider_snapshot(
+    storage: &Arc<tofu_storage_client::StorageV2Client>,
+    api: &RunningServer,
+    log: &Path,
+    mut submission: Value,
+) {
+    let provider = Arc::new(FixtureHistory::default());
+    // The only injected dependency is the outbound quote source and the
+    // already-verified worker probe. The resulting job uses the real authority.
+    let routes = NativeRoutes::with_storage_client(Arc::clone(storage))
+        .with_trading_provider_history(provider.clone())
+        .with_trading_asset_search(provider.clone())
+        .with_task_execution(Arc::new(AvailableProviderReplay));
+    let principal = AuthContext {
+        key_id: "market-replay-fixture".into(),
+        name: "market-replay-fixture".into(),
+        scopes: ["tasks".into(), "agents:trading".into()].into(),
+        rate_limit_rpm: 0,
+        rate_limit_tpd: 0,
+        via_open_mode: false,
+        owner_user_id: Some(1),
+        account_user_id: "1".into(),
+        tenant_id: None,
+    };
+    submission.as_object_mut().unwrap().remove("bars");
+    submission["zero_cost"] = json!(false);
+    submission["run_id"] = json!(PROVIDER_RUN);
+    submission["provider_assets"] = json!([{"market":"SH","code":"600519"}]);
+    submission["decisions"]["2024-01-05"][0]["symbol"] = json!("SH.600519");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    let submit = || {
+        runtime.block_on(async {
+            let response = routes
+                .handle(
+                    &Method::POST,
+                    "/api/v4/trading/replays",
+                    None,
+                    &headers,
+                    Bytes::from(submission.to_string()),
+                    Some(&principal),
+                    "provider-replay-fixture",
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            serde_json::from_slice::<Value>(&body).unwrap()
+        })
+    };
+    assert_eq!(submit()["data"]["run_id"], PROVIDER_RUN);
+    wait_for_replay(api, PROVIDER_RUN, log);
+    assert_eq!(submit()["data"]["status"], "complete");
+    assert_eq!(*provider.0.lock().unwrap(), 1);
+    let receipt = json_response(
+        &get(
+            api.address,
+            &format!("/api/v4/trading/replays/{PROVIDER_RUN}/days/2024-01-08"),
+        ),
+        200,
+    );
+    let buy_fee = 5.0 + 300.0 * 0.00001;
+    let gross_exit = (300.0 - buy_fee) / 15.0 * 17.0;
+    let sell_fee = 5.0 + gross_exit * (0.0005 + 0.00001);
+    let report = &receipt["data"]["report"];
+    assert!(
+        (report["cash"].as_f64().unwrap() - (700.0 + gross_exit - sell_fee)).abs() < 1e-8,
+        "{report}"
+    );
+    assert!(
+        (report["total_fees"].as_f64().unwrap() - (buy_fee + sell_fee)).abs() < 1e-8,
+        "{report}"
+    );
+    let task =
+        tofu_storage_client::trading_replay_job::task_id(storage.owner_id(), PROVIDER_RUN).unwrap();
+    let saved = storage
+        .query(
+            "worker_job.get",
+            json!({"task_id":task}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        saved["payload"]["provider_assets"],
+        submission["provider_assets"]
+    );
+    assert_eq!(
+        saved["payload"]["scenario"]["bars"][1],
+        json!({
+            "symbol":"SH.600519","date":"2024-01-08","open":15.0,"close":17.0,
+        })
+    );
 }

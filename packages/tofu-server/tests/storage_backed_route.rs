@@ -77,6 +77,8 @@ mod trading_replay_activity;
 #[cfg(target_os = "linux")]
 #[path = "support/trading_replay_job.rs"]
 mod trading_replay_job;
+#[path = "support/trading_replay_performance.rs"]
+mod trading_replay_performance;
 #[path = "support/trading_market_coverage.rs"]
 mod trading_market_coverage;
 #[path = "support/trading_holdings_clear.rs"]

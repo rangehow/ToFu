@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createLeadOfficeScene, type LeadOfficeSceneText } from './scene';
 import { FLOOR_HEIGHT, FLOOR_SPOTS, LEAD_SPOTS, OFFICE_HEIGHT, TOWER_WIDTH } from './layout';
 import type { DeskState, LeadState, OfficeDesk, OfficeProject, OfficeView } from './projection';
@@ -28,6 +28,7 @@ function scene() {
 const BEAT = 125;
 
 describe('lead office scene', () => {
+  afterEach(() => vi.restoreAllMocks());
   it('stacks the lead office above one floor per teammate, each one accessible target', () => {
     const { office, show } = scene();
     show(view([desk('a', 'working'), desk('b', 'review')]));
@@ -153,16 +154,21 @@ describe('lead office scene', () => {
   });
 
   it('wakes on the next beat only while a pose loops, and otherwise on the next minute', () => {
+    const timeOrigin = vi.spyOn(performance, 'timeOrigin', 'get');
+    timeOrigin.mockReturnValue(Date.UTC(2024, 0, 1, 0, 0, 30));
     const { office, show } = scene();
     show(view([desk('a', 'review')]));
-    expect(office.scene.nextWake(0, false)).toBeGreaterThan(BEAT);
+    expect(office.scene.nextWake(0, false)).toBe(30_000);
     show(view([desk('a', 'review'), desk('b', 'working')]));
     const typing = scene();
     typing.show(view([desk('b', 'working')]));
     expect(typing.office.scene.nextWake(10, false)).toBe(BEAT - 10);
+    timeOrigin.mockReturnValue(Date.UTC(2024, 0, 1, 0, 0, 59, 950));
+    expect(typing.office.scene.nextWake(10, false)).toBe(40);
   });
 
   it('settles every move at once without motion and wakes only for the sky', () => {
+    vi.spyOn(performance, 'timeOrigin', 'get').mockReturnValue(Date.UTC(2024, 0, 1, 0, 0, 30));
     const { office, show } = scene();
     show(view([desk('a', 'working')]));
     show(view([desk('a', 'working'), desk('b', 'working')], { lead: lead('replying', 'Report') }));
@@ -171,8 +177,7 @@ describe('lead office scene', () => {
     expect(office.person('desk:b')!.beats).toEqual([]);
     expect(office.person('desk:b')!.now).toMatchObject({ kind: 'type', hidden: false });
     expect(office.delivering()).toBe(false);
-    expect(office.scene.nextWake(0, true)).toBeGreaterThan(BEAT);
-    expect(office.scene.nextWake(0, true)).toBeLessThanOrEqual(60_000);
+    expect(office.scene.nextWake(0, true)).toBe(30_000);
     // While still, changes settle directly.
     show(view([desk('a', 'review'), desk('b', 'working')]));
     expect(office.person('desk:a')!.beats).toEqual([]);

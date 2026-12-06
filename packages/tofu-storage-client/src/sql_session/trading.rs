@@ -2,10 +2,12 @@
 
 use serde_json::{Map, Value};
 use tofu_db::trading_market_coverage_contract::{self, Dataset};
+use tofu_db::trading_replay_read::{Projection, PERFORMANCE_STEPS};
 
 use crate::contract::{
     trading_key_in_owner_scope, trading_market_archive, trading_owner_prefix,
-    trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_LIST, TRADING_MANIFEST_GET,
+    trading_replay_step_prefix, trading_storage_manifest, TRADING_BATCH, TRADING_GET, TRADING_LIST,
+    TRADING_MANIFEST_GET,
     TRADING_PUT,
 };
 
@@ -101,7 +103,12 @@ pub(super) fn operation_kind(
                 }
                 return Err(());
             }
-            let owner_prefix = trading_owner_prefix(owner, table).ok_or(())?;
+            let owner_prefix = if let Some(run) = payload.get(PERFORMANCE_STEPS) {
+                Projection::requested("tofu.trading", "list", payload).map_err(|_| ())?;
+                trading_replay_step_prefix(owner, run.as_str().ok_or(())?).ok_or(())?
+            } else {
+                trading_owner_prefix(owner, table).ok_or(())?
+            };
             if prefix != owner_prefix
                 || row_owner != owner
                 || payload.get("after_key").is_some_and(|cursor| {

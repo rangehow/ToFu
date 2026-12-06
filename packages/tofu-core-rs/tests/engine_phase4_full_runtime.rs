@@ -50,6 +50,7 @@ use tofu_core_rs::engine::context::{ArtifactOffloadPort, ContextBudgetConfig};
 use tofu_core_rs::engine::memory_store::MemoryStore;
 use tofu_core_rs::engine::oauth::{
     OAuthHttpResponse, OAuthProviderKind, OAuthRefreshTransport, OAuthTokenManager,
+    RustlsOAuthRefreshTransport,
 };
 use tofu_core_rs::engine::ports::{
     ApprovalDecision, ApprovalGatePort, EventSink, ProviderPort, ProviderRequest, StreamItem,
@@ -79,6 +80,7 @@ use tofu_core_rs::engine::storage_v2::{
 use tofu_core_rs::engine::tools::{
     builtin_tool_schemas, DomainCliPool, DomainKind, ProductionToolPort, ARTIFACT_NAMESPACE,
 };
+use tofu_core_rs::engine::tools::web::WebToolConfig;
 use tofu_core_rs::engine::types::{EffectClass, Message, ProviderOutcome, Role, ToolCall, ToolRun};
 use tofu_core_rs::wire::Protocol;
 use tofu_db::daemon::{serve_supervised, DaemonConfig};
@@ -186,6 +188,7 @@ impl Drop for IsolatedTofuDb {
 struct CapturedHttpRequest {
     path: String,
     headers: HashMap<String, String>,
+    user_agent_count: usize,
     body: String,
 }
 
@@ -202,6 +205,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<CapturedHttpReq
     let path = parts[1].to_owned();
     let mut headers = HashMap::new();
     let mut content_length = 0usize;
+    let mut user_agent_count = 0;
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).ok()? == 0 {
@@ -217,6 +221,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<CapturedHttpReq
             if kl == "content-length" {
                 content_length = vl.parse().unwrap_or(0);
             }
+            user_agent_count += usize::from(kl == "user-agent");
             headers.insert(kl, vl);
         }
     }
@@ -227,6 +232,7 @@ fn read_http_request(stream: &mut std::net::TcpStream) -> Option<CapturedHttpReq
     Some(CapturedHttpRequest {
         path,
         headers,
+        user_agent_count,
         body: String::from_utf8_lossy(&body_bytes).into_owned(),
     })
 }
@@ -720,6 +726,7 @@ impl OAuthRefreshTransport for MockOAuthRefresh {
         _url: &str,
         _content_type: &str,
         _body: &[u8],
+        _identity_headers: &[(String, String)],
     ) -> Result<OAuthHttpResponse, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(OAuthHttpResponse {
@@ -733,6 +740,83 @@ impl OAuthRefreshTransport for MockOAuthRefresh {
             .to_string(),
         })
     }
+}
+
+#[test]
+fn kimi_oauth_keeps_the_saved_device_on_refresh_and_inference() {
+    let dir = unique_test_dir("kimi-oauth-identity");
+    let db = IsolatedTofuDb::start(&dir.join("db"));
+    let client = db.client();
+    let cfg_dir = dir.join("config");
+    let key = write_fernet_key(&cfg_dir);
+    let inference = json!({"choices":[{"delta":{"content":"fixture reply"},"finish_reason":"stop"}]});
+    let (base_url, captured, listener) = spawn_scripted_http_server(vec![
+        status_json_response(200, "OK", &json!({"access_token":"fixture-fresh","expires_in":7200})),
+        sse_response(&[&inference.to_string(), "[DONE]"]),
+    ]);
+    let token = json!({
+        "provider": "kimi", "access_token": "fixture-stale",
+        "refresh_token": "fixture-refresh", "expire": 1_700_000_050.0,
+        "token_url": format!("{base_url}/oauth/token"),
+        "device_id": "fixture-kimi-device",
+        "extra_headers": {"x-msh-device-id": "stale-identity", "x-fixture": "preserved"},
+    });
+    let reference = "oauth_kimi_fixture";
+    put_routing_secret(&client, reference, &key, &token.to_string());
+    let model = json!({"creator_id":"moonshot","model_id":"fixture-kimi"});
+    put_routing_doc(&client, &json!({
+        "contract_version": MODEL_ROUTING_CONTRACT_VERSION, "revision": 1,
+        "creators":[{"creator_id":"moonshot","name":"Moonshot"}],
+        "models":[{"creator_id":"moonshot","model_id":"fixture-kimi","display_name":"Fixture Kimi",
+            "capabilities":["text"],"context_window":32000,"quality_rank":1.0}],
+        "providers":[{"provider_id":"kimi","name":"Kimi","scope":"public"}],
+        "provider_accesses":[{"provider_access_id":"acc","provider_id":"kimi","enabled":true,"quota_policy":{}}],
+        "connections":[{"connection_id":"conn","provider_access_id":"acc","base_url":format!("{base_url}/v1"),
+            "protocol":"openai","priority":1,"enabled":true}],
+        "credentials":[{"credential_id":"cred","provider_access_id":"acc","kind":"oauth","enabled":true,
+            "secret_reference":reference,"authorization":{"connection_ids":["conn"],"models":[model]},"quota_policy":{}}],
+        "offerings":[{"offering_id":"offer","provider_access_id":"acc","identity_state":"confirmed",
+            "model":model,"capabilities":["text"],"context_window":32000,"enabled":true,"stale":false,"priority":1}],
+        "deployments":[{"deployment_id":"dep","offering_id":"offer","connection_id":"conn","wire_model_id":"fixture-kimi",
+            "priority":1,"max_output_tokens":1024,"identity_confidence":"high","probe_status":"passed"}],
+        "revocation_history":[],
+    }));
+    let manager = OAuthTokenManager::with_clock(
+        Arc::new(Arc::clone(&client)),
+        Arc::new(RustlsOAuthRefreshTransport {web_config: WebToolConfig {
+            allow_private_ips: true, ..WebToolConfig::default()
+        }}),
+        SecretKeySource::Explicit(key),
+        Arc::new(|| 1_700_000_000.0),
+    );
+    let resolver = StorageProviderResolver::for_storage_client(Arc::clone(&client), cfg_dir)
+        .with_oauth_manager(manager);
+    let route = resolver.resolve(&RouteLookup::for_model(OWNER_ID, "fixture-kimi")).unwrap();
+    assert_eq!(route.api_key, "fixture-fresh");
+    let target = WireEndpointTarget::from_resolved(route, 1024);
+    let provider = make_resilient("fixture-kimi", vec![target], None, None);
+    let reply = provider.stream(&ProviderRequest {
+        allow_tools: false, model: "fixture-kimi".into(),
+        messages: vec![Message::text(Role::User, "fixture")], round: 1,
+    }, &mut |_| {}, &CancelToken::new());
+    assert!(matches!(reply, ProviderOutcome::Completed {text, ..} if text == "fixture reply"));
+    listener.join().unwrap();
+    let requests = captured.lock().unwrap();
+    let [refresh, infer] = requests.as_slice() else { panic!("expected refresh and inference") };
+    assert_eq!(refresh.path, "/oauth/token");
+    assert_eq!(infer.path, "/v1/chat/completions");
+    for request in [refresh, infer] {
+        assert_eq!(request.headers.get("x-msh-device-id").map(String::as_str), Some("fixture-kimi-device"));
+        assert_eq!(request.headers.get("x-msh-platform").map(String::as_str), Some("tofu"));
+        assert_eq!(request.user_agent_count, 1);
+        assert!(request.headers["user-agent"].starts_with("Tofu/"));
+    }
+    assert_eq!(refresh.headers["accept"], "application/json");
+    assert!(!refresh.headers.contains_key("x-fixture"));
+    assert_eq!(infer.headers["x-fixture"], "preserved");
+    assert_eq!(infer.headers["authorization"], "Bearer fixture-fresh");
+    drop(db);
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

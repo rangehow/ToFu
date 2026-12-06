@@ -1053,7 +1053,8 @@ impl<S: ModelRoutingStore> StorageProviderResolver<S> {
                     ) {
                         Ok(tok) => {
                             oauth_bearer = true;
-                            (tok.access_token, tok.extra_headers)
+                            let headers = tok.model_headers();
+                            (tok.access_token, headers)
                         }
                         Err(err) => {
                             first_error.get_or_insert(err);

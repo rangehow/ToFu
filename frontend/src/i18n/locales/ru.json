@@ -7525,5 +7525,7 @@
   "trading.coverageFirst": "Первая дата",
   "trading.coverageLast": "Последняя дата",
   "trading.coverageIntel": "Датированные новости",
-  "trading.coverageIntelDays": "Новости сохранились за {covered} из {days} дней ({percentage}%)."
+  "trading.coverageIntelDays": "Новости сохранились за {covered} из {days} дней ({percentage}%).",
+  "trading.activeReplayJobs": "Активные прогоны",
+  "trading.activeReplayEmpty": "Нет активных прогонов"
 }

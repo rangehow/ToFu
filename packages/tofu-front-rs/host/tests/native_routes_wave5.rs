@@ -1242,7 +1242,8 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
 
     const ACCESS_TOKEN: &str =
         "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZXN0In19.fixture";
-    let (server, data_dir, _) = start_wave5_server(Wave5MockStore::new()).await;
+    let store = Wave5MockStore::new();
+    let (server, data_dir, _) = start_wave5_server(Arc::clone(&store)).await;
     let oauth_dir = data_dir.join("config").join("oauth");
     std::fs::create_dir_all(&oauth_dir).unwrap();
     let token_file = oauth_dir.join("codex.json");
@@ -1279,11 +1280,32 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let all = send(server.addr, "GET", "/api/v4/oauth/status", &[ADMIN]).await;
     assert_eq!(all.json()["data"]["codex"], active.json()["data"]);
 
+    let directory_path = "/api/v4/oauth/subscriptions";
+    let codex_subscription = |directory: &Value| {
+        let codex = directory["data"]["subscriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["provider"] == "codex")
+            .unwrap();
+        (
+            codex["connected"].as_bool().unwrap(),
+            codex["account_count"].as_u64().unwrap(),
+            codex["ready_account_count"].as_u64().unwrap(),
+        )
+    };
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await;
+    assert_eq!(directory.status, 200, "{}", directory.text());
+    assert_eq!(codex_subscription(&directory.json()), (true, 1, 1));
+    assert!(!directory.text().contains(ACCESS_TOKEN));
+
     record["expire"] = json!(now - 1);
     std::fs::write(&token_file, record.to_string()).unwrap();
     let expired = send(server.addr, "GET", path, &[ADMIN]).await.json();
     assert_eq!(expired["data"]["authenticated"], false);
     assert_eq!(expired["data"]["access_token_expired"], true);
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    assert_eq!(codex_subscription(&directory), (true, 1, 0));
 
     record["expire"] = json!(now + 1800);
     record["owner_user_id"] = json!(2);
@@ -1291,6 +1313,8 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let foreign = send(server.addr, "GET", path, &[ADMIN]).await.json();
     assert_eq!(foreign["data"]["authenticated"], false);
     assert!(foreign["data"]["email"].is_null());
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    assert_eq!(codex_subscription(&directory), (false, 0, 0));
 
     record["owner_user_id"] = json!(1);
     record["account_id"] = json!("wrong-account");
@@ -1298,6 +1322,30 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let unproved = send(server.addr, "GET", path, &[ADMIN]).await.json();
     assert_eq!(unproved["data"]["authenticated"], false);
     assert!(unproved["data"]["email"].is_null());
+
+    let owned_account = json!({
+        "provider": "codex",
+        "method": "oauth",
+        "account_id": "oa_fixture",
+        "is_default": true,
+        "expires_at": now + 1800,
+    });
+    store.model_routing.lock().unwrap().insert(
+        1,
+        json!({"revision": 9, "document": {"subscription_accounts": [owned_account]}}),
+    );
+    let directory = send(server.addr, "GET", directory_path, &[ADMIN]).await.json();
+    assert_eq!(directory["data"]["revision"], 9);
+    assert_eq!(codex_subscription(&directory), (true, 1, 1));
+    let foreign_directory = send(
+        server.addr,
+        "GET",
+        directory_path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await
+    .json();
+    assert_eq!(codex_subscription(&foreign_directory), (false, 0, 0));
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

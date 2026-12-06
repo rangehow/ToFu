@@ -86,6 +86,17 @@ fn tofudb_managed_single_file_redo_reconciles_after_api_restart() {
     verify(false, Confirmation::RedoRestart);
 }
 
+#[test]
+fn sqlite_managed_create_requires_ack_before_publication() {
+    verify(true, Confirmation::Create);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_requires_ack_before_publication() {
+    verify(false, Confirmation::Create);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -95,10 +106,12 @@ enum Confirmation {
     UndoRestart,
     Redo,
     RedoRestart,
+    Create,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
     let cancel_before_ack = confirmation == Confirmation::Cancelled;
+    let creates = confirmation == Confirmation::Create;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
         if confirmation == Confirmation::Lost {
@@ -170,7 +183,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         let _request = read_request(&mut wire);
         started.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         let args = json!({
-            "path":"synthetic-notes.txt","overwrite":true,"content":"updated fixture line\n"
+            "path":"synthetic-notes.txt","overwrite":!creates,"content":"updated fixture line\n"
         });
         send(
             &mut wire,
@@ -213,7 +226,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         .unwrap();
     assert!(workspace.starts_with(root.join("data")), "{workspace:?}");
     let file = workspace.join("synthetic-notes.txt");
-    std::fs::write(&file, b"original fixture line\n").unwrap();
+    if creates {
+        assert!(!file.exists());
+    } else {
+        std::fs::write(&file, b"original fixture line\n").unwrap();
+    }
     let (observed, waiting) = mpsc::channel();
     let (release, permit) = mpsc::channel();
     *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
@@ -229,7 +246,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let (ack_preceded_write, model) = loop {
         if let Ok(command) = waiting.try_recv() {
             assert!(command.is_some());
-            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            if creates {
+                assert!(!file.exists());
+            } else {
+                assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            }
             if cancel_before_ack {
                 let stopped = request_with_body(
                     server.address,
@@ -372,6 +393,12 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if creates {
+        assert_eq!(record["existed"], false, "{record}");
+        assert!(record["originalContent"].is_null(), "{record}");
+        assert_eq!(file["action"], "created", "{block}");
+        assert_eq!(block["undoAvailable"], false, "{block}");
+    }
     if matches!(
         confirmation,
         Confirmation::Undo

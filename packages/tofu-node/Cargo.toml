@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.89"
 license = "MIT"
-description = "Tofu node program (`tofu node`): the outbound desktop_node_v1 / desktop_bridge_v3 client that replaces lib/desktop_agent"
+description = "Tofu node program (`tofu node`): the desktop_node_v1 / desktop_bridge_v3 client for joining a Home as an equal node."
 build = "build.rs"
 
 [[bin]]

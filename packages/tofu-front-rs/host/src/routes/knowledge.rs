@@ -3,9 +3,8 @@
 //! (mirrors `routes/api_v1/knowledge.py` + `lib/knowledge/{store,search,repository,ingest}.py`):
 //! - `GET` / `HEAD` `/api/v4/knowledge`
 //! - `GET` / `HEAD` `/api/v4/knowledge/activity`
-//! - `POST` `/api/v4/knowledge/settings` (natively handles `enabled`; falls
-//!   through to Python when `visual_enrichment` is present so the enrichment
-//!   background worker can be started/stopped)
+//! - `POST` `/api/v4/knowledge/settings` updates retrieval and revokes stored
+//!   visual-enrichment consent. Enabling visual enrichment needs a resident worker.
 //! - `POST` `/api/v4/knowledge/search` (deterministic lexical BM25 + 5-shingle
 //!   near-duplicate suppression over `knowledge.search.candidates`)
 //! - `GET` / `HEAD` `/api/v4/knowledge/documents/{document_id}/content`
@@ -21,7 +20,7 @@ use crate::auth::AuthContext;
 use crate::routes::{
     is_strict_int, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, v4_bad_request, v4_conditional_read_response, v4_json_response, v4_not_found,
-    v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
+    v4_problem_with_code, v4_storage_problem, v4_unauthorized, NativeRoutes, RouteStorageError,
 };
 use crate::{full_body, BoxBody};
 use bytes::Bytes;
@@ -813,20 +812,21 @@ async fn handle_settings(
             request_id,
         ));
     }
-    // Changing `visual_enrichment` starts/stops Python's background enrichment thread.
-    if has_visual {
-        return None;
+    if parsed.get("visual_enrichment") == Some(&Value::Bool(true)) {
+        return Some(v4_problem_with_code(
+            method,
+            StatusCode::NOT_IMPLEMENTED,
+            "visual_enrichment_unavailable",
+            "Starting knowledge visual enrichment requires a native worker.",
+            path,
+            request_id,
+        ));
     }
-    let enabled = parsed
-        .get("enabled")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let mut patch_payload = Map::new();
+    let mut patch_payload = parsed;
     patch_payload.insert("user_id".to_owned(), Value::from(owner));
-    patch_payload.insert("enabled".to_owned(), Value::Bool(enabled));
     let cmd_id = random_hex(12)
         .ok()
-        .map(|s| format!("knowledge.settings.enabled:{owner}:{s}"));
+        .map(|s| format!("knowledge.settings:{owner}:{s}"));
     if let Err(err) = routes
         .command("knowledge.settings.patch", patch_payload, cmd_id)
         .await

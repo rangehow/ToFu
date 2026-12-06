@@ -1,4 +1,9 @@
 # Ingest, papers, translation, and media
+
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
 This domain turns uploaded or remote source material into validated text, durable paper/library state, derived reports, translations, audio, images, and video artifacts. It owns content-specific pipelines; generic task execution, storage, and model transport remain separate domains. The enabled `generate_image` schema preserves incremental source editing, exact saved-reference reuse, project/server and multi-root routing, aspect/resolution choices, and optional sibling SVG tracing.
 ## Ownership
 | Concern | Owner |
@@ -110,6 +115,18 @@ through owner-scoped storage, pins it to the digest saved on the submitted
 Turn, and includes it in the model request for send and regenerate.
 
 Documents commit before `ready`. Videos take an owned processing handoff with no capacity count, TTL-reclaim scratch, and commit the original before analysis; turns may reference `processing` video. Frames/storyboard/transcript replace atomically; durable status survives worker registry expiry/restart. Transcript and storyboard calls each mint a bounded request-only model-routing v2 group for the attachment owner, hard-pin provider-only dispatch to that group, and dispose it after the background stage; they never borrow a process-global credential. Historical `pdfTexts`, `videos`, and `/api/videos/<filename>` are read-only compatibility. Classic local PDF extraction tracks unfinished work without count admission; independent pooled parses start in separate one-worker processes on demand. The fixed `TOFU_PDF_PROCESSES` hint governs idle reuse, while explicit parser/output policy stays at the parser boundary. Future timeout does not release still-running work or start a second parse; only construction failure before publication permits an inline fallback. An ambiguous submission joins its own executor before release. Knowledge holds that same lease across validation, text, OCR, visual/source persistence, and repository commit; per-image and input validation remain separate policies; aggregate visual bytes are file-backed and knowledge supplies no private extracted-text ceiling. One document create/replace publishes records, asset references and derived search terms in a single storage transaction. Aggregate search terms have no private transaction-write quota or proportional trimming; storage format validation and atomic rollback retain their own authority. VLM PDF transcription starts independent whole-document work on demand; fixed worker hints govern idle reuse. Separate page-call/rendering policy, task deadlines, actual 429 attempts and owner-scoped cancellation remain, while fresh terminal results are retained for their retrieval TTL without count eviction. Optional knowledge-asset vision descriptions start independent opted-in owners on demand. The fixed `TOFU_KNOWLEDGE_ENRICH_WORKERS` hint governs idle reuse, each owner turn claims one durable asset, and restart recovery traverses every exclusive-owner-ID inventory page. Same-owner deduplication and stop/revive ownership remain; surplus idle carriers retire immediately. Before claiming an asset, each worker verifies the owner's runnable v2 vision routes; its paid description call uses a bounded request-only group under a hard pin and disposes that group in `finally`. This keeps image bytes in the repository instead of a memory queue and prevents one large corpus from starving another owner. Single-page classic fallback, expansion bounds, line/math normalization and cleanup live once in `text._extract_classic_page`; the caller retains document locking, global heading inference, admission, ordered progress and whole-document truncation. Problem: page jobs need identical page policy. Decision: share the serial helper; duplicating worker fallback/normalization risks diverging extractor provenance. This refactor alone changes no scheduling or defaults.
+## Knowledge visual-enrichment consent
+
+The native knowledge Settings route accepts `visual_enrichment: false` and
+persists it through the selected storage authority. One owner-scoped command
+revokes consent and makes pending library and shared assets ineligible. It
+preserves running and completed work, and preserves retrieval unless the
+request also changes `enabled`. Enabling visual enrichment returns
+`visual_enrichment_unavailable` until a resident worker owns the queue.
+The SQLite and TofuDB HTTP cases in
+`packages/tofu-server/tests/support/knowledge_asset.rs` check the activity
+projection and saved preferences after server restart.
+
 ## Paper state
 
 The Rust paper library saves and deletes shelf entries through the selected

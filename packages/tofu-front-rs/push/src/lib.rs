@@ -1,14 +1,14 @@
 //! WebSocket multiplexing for `/api/push`: subscription routing, lanes,
-//! keepalive and release codes. The standalone host authenticates owners and
-//! passes them to `PushFrontDoor::handle_native`. The bridge variant can
-//! still run against an external peer speaking the original bridge protocol.
+//! keepalive and release codes. The host authenticates owners and passes them
+//! to `PushFrontDoor::handle_native`. The bridge variant speaks the retained
+//! bridge protocol for external peers.
 //!
 //! Modules:
 //! - [`hub`]: subscription routing (`PushHub`).
 //! - [`client`]: one socket's lanes and backlog (`PushClient`).
 //! - [`socket`]: handshake and the sender/receiver halves (`push_ws`).
-//! - [`bridge`]: `tofu.push-bridge/v1` to `lib/agent_core/push_front_door.py`.
-//! - [`rpc`]: the control-RPC lane boundary (P1f).
+//! - [`bridge`]: `tofu.push-bridge/v1` external-peer adapter.
+//! - [`rpc`]: the control-RPC lane boundary.
 //! - [`python_json`]: byte-compatible `json.dumps` for Rust-built frames.
 //!
 //! Caller contract: a host integrating [`PushFrontDoor`] routes a request to

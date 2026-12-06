@@ -15,7 +15,8 @@ export function openResourceRouteCheck(
   center: Pick<FabricResourceCenter, 'nodes' | 'workspaces'>,
   resource: ResourceCatalogSelection & { address: string },
   closed: () => void,
-  review?: (request: ResourceCatalogReview) => void,
+  review?: (request: ResourceCatalogReview, workspace?: string) => void,
+  initialWorkspace?: string,
 ): () => void {
   const names = new Map(center.nodes.map(node => [node.id, node.name]));
   const sources = [{ value: '', label: names.get('home') ?? 'Home' }];
@@ -28,7 +29,7 @@ export function openResourceRouteCheck(
       });
     }
   }
-  const source = createField({ label: t('devicesPage.resources.routeFrom'), choices: sources });
+  const source = createField({ label: t('devicesPage.resources.routeFrom'), choices: sources, value: initialWorkspace });
   const control = source.control as HTMLSelectElement;
   const result = el('div', 'ui-stack');
   result.setAttribute('aria-live', 'polite');
@@ -67,7 +68,7 @@ export function openResourceRouteCheck(
         if (access && review) {
           result.append(renderResourceAccessReview([access], request => {
             if (run.signal.aborted) return;
-            afterClose = () => review(request);
+            afterClose = () => workspace ? review(request, workspace) : review(request);
             dialog.close();
           }));
         }
@@ -88,5 +89,8 @@ export function openResourceRouteCheck(
     afterClose?.();
   });
   void check();
-  return () => dialog.close();
+  return () => {
+    afterClose = undefined;
+    dialog.close();
+  };
 }

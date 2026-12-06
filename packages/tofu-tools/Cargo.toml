@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust tool schema normalization, MFJS projection, contracts validation, local Tool Search gateway, result envelopes, surfaces, metadata, and CLI daemon engine for Tofu (Phase 5)"
+description = "First-party tool engine: schema normalization, MFJS projection, contract validation, local Tool Search gateway, result envelopes, surfaces and metadata."
 publish = false
 
 [workspace]

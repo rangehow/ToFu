@@ -47,13 +47,19 @@ export function _mountDevicesPage(): void {
   const root = document.getElementById('devicesPageContainer');
   if (!root) throw new Error('Devices page container is missing');
   const store = getDevicesStore();
-  let current: { path: string; close: () => void; restoreFocus: boolean } | null = null;
-  let opener: { path: string; focusKey: string; review?: ResourceChange } | undefined;
+  interface Overlay {
+    path: string;
+    close: () => void;
+    restoreFocus: boolean;
+    resumeOnReturn?: () => void;
+  }
+  let current: Overlay | null = null;
+  let opener: { path: string; focusKey: string; review?: ResourceChange; resumeAfterApply?: () => void } | undefined;
   let disposed = false;
   let routedPath = workspacePath();
   let routeRevision = 0;
-  const openChild = (path: string, focusKey: string, review?: ResourceChange) => {
-    opener = { path, focusKey, review };
+  const openChild = (path: string, focusKey: string, review?: ResourceChange, resumeAfterApply?: () => void) => {
+    opener = { path, focusKey, review, resumeAfterApply };
     openDevicesOverlay(path);
   };
   // Only owner dismissal returns the address to the list; route-driven teardown never writes history.
@@ -63,15 +69,23 @@ export function _mountDevicesPage(): void {
       routeRevision++;
     }
     if (current?.path === path) return;
+    const pending = opener?.path === path ? opener : undefined;
+    const initialReview = pending?.review;
+    const resumeAfterApply = pending?.resumeAfterApply;
+    if (opener) {
+      delete opener.review;
+      delete opener.resumeAfterApply;
+    }
     const previous = current;
     current = null;
     previous?.close();
     const [, sub = '', ...rest] = path.split('/');
     if (!sub) {
-      if (previous?.restoreFocus) page.focus(opener?.path === previous.path ? opener.focusKey : 'back');
+      if (previous?.resumeOnReturn) previous.resumeOnReturn();
+      else if (previous?.restoreFocus) page.focus(opener?.path === previous.path ? opener.focusKey : 'back');
       return;
     }
-    const entry = { path, close: () => {}, restoreFocus: true };
+    const entry: Overlay = { path, close: () => {}, restoreFocus: true };
     const closed = () => { if (current === entry) closeDevicesOverlay(path, route); };
     current = entry;
     if (sub === 'add') {
@@ -84,12 +98,14 @@ export function _mountDevicesPage(): void {
         route(`devices/changes/${id}`);
       });
     } else if (sub === 'changes' && rest.length === 1 && /^rch-[a-f0-9]{32}$/.test(rest[0] ?? '')) {
-      const initial = opener?.path === path ? opener.review : undefined;
-      if (opener) delete opener.review;
-      entry.close = openResourceChange(store, rest[0]!, closed, allocationId => {
+      entry.close = openResourceChange(store, rest[0]!, applied => {
+        if (current !== entry || workspacePath() !== path) return;
+        if (applied) entry.resumeOnReturn = resumeAfterApply;
+        closed();
+      }, allocationId => {
         goToWorkspace('chat');
         prefillWorkUnitComposer(document, t('devicesPage.colab.chatUse', { id: allocationId }), () => {});
-      }, initial);
+      }, initialReview, resumeAfterApply ? { returnToPreflight: true } : undefined);
     } else {
       entry.close = openDeviceDrawer(store, decodeURIComponent([sub, ...rest].join('/')),
         {
@@ -110,14 +126,14 @@ export function _mountDevicesPage(): void {
     },
     openColab: () => openChild('devices/colab', 'colab'),
     openResourceChange: id => openChild(`devices/changes/${id}`, 'add'),
-    prepareResourceReview: async (request, focusKey) => {
+    prepareResourceReview: async (request, focusKey, resumeAfterApply) => {
       const path = workspacePath();
       const revision = routeRevision;
       const isCurrent = () => !disposed && !current && revision === routeRevision && workspacePath() === path;
       if (!isCurrent()) return;
       try {
         const review = await prepareResourceChange(store, request);
-        if (isCurrent()) openChild(`devices/changes/${review.id}`, focusKey, review);
+        if (isCurrent()) openChild(`devices/changes/${review.id}`, focusKey, review, resumeAfterApply);
       } catch (error) {
         if (isCurrent()) toast(error instanceof Error ? error.message : t('devicesPage.resources.unavailable'),
           { variant: 'error' });

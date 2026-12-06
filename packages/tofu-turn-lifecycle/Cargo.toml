@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust Turn lifecycle, projection, batch state machine, and conversation domain engine for Tofu (Phase 5)"
+description = "First-party Turn lifecycle, projection, batch state machine and conversation domain engine."
 publish = false
 
 [workspace]

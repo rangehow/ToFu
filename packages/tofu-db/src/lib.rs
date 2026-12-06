@@ -1,10 +1,10 @@
-//! Tofu-DB pre-authority engine.
+//! Native TofuDB storage authority.
 //!
-//! The crate currently proves the durability envelope only: an alternating
-//! checksummed control file, a bounded hash-chained active commit log, bounded
-//! durability groups, a bounded single-writer sequencer, and exclusive process
-//! ownership. It is intentionally not wired into Tofu's
-//! storage supervisor until semantic and operational certification is complete.
+//! The engine owns semantic operations, WAL recovery, B+Tree entities, turn and
+//! search projections, online GC/backup, verification and exclusive process
+//! ownership. `docs/STORAGE_TOFUDB.md` owns backend selection and certification;
+//! `tofu-manager` supervises the daemon and `tofu-server` reaches it through
+//! `tofu-storage-client`.
 
 // The embedded allocator is an explicit build choice; rlib consumers may
 // continue defining their own allocator when this feature is disabled.

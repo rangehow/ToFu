@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust channels and router domain engine (channel models, protocol codec, outbox state machine, quotes, delivery rendering, platform normalizers, router digest/portfolio/forwarding/delegation/watchdog/proactive/office-facts), rlib, and zero-libpython CLI & JSON-lines RPC daemon"
+description = "First-party channels and router engine: channel models, protocol codec, outbox state machine, quotes, delivery rendering, platform normalizers, router digest/portfolio/forwarding/delegation/watchdog/proactive/office facts."
 publish = false
 
 # Standalone workspace: never joins the root Cargo workspace.

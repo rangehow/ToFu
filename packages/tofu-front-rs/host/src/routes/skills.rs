@@ -1211,7 +1211,9 @@ fn toggle_skill_record(
         .iter()
         .enumerate()
         .skip(1)
-        .find(|(_, line)| line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t'))
+        .find(|(_, line)| {
+            line.trim() == "---" && !line.starts_with(' ') && !line.starts_with('\t')
+        })
         .map(|(i, _)| i);
     let Some(closing_idx) = closing else {
         return Err(SkillToggleError::Unavailable);
@@ -1256,10 +1258,7 @@ fn toggle_skill_record(
         filepath,
         scope,
         Path::new(pkg_dir_str),
-        skill
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or(SkillToggleError::Unavailable)?,
+        skill.get("id").and_then(Value::as_str).ok_or(SkillToggleError::Unavailable)?,
         owner_user_id,
         metadata,
     ) else {

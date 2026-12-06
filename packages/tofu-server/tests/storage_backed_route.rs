@@ -581,10 +581,19 @@ fn start_server_at_connection(
     storage_connection: Value,
     configure: impl FnOnce(&Path, &mut Command),
 ) -> RunningServer {
+    start_server_at_connection_using(binary(), root, storage_connection, configure)
+}
+
+fn start_server_at_connection_using(
+    executable: PathBuf,
+    root: PathBuf,
+    storage_connection: Value,
+    configure: impl FnOnce(&Path, &mut Command),
+) -> RunningServer {
     let connection = root.join("storage-connection.json");
     std::fs::write(&connection, storage_connection.to_string()).expect("write connection document");
     let data_dir = root.join("data");
-    let mut command = Command::new(binary());
+    let mut command = Command::new(executable);
     command
         .arg("serve")
         .env_remove("TOFU_INTEGRATION_CHECKOUT")

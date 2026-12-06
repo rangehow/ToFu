@@ -235,12 +235,19 @@ fn collect_sources(
                 .extension()
                 .map(|value| format!(".{}", value.to_string_lossy().to_ascii_lowercase()))
                 .unwrap_or_default();
-            if suffixes.contains(&suffix) {
+            if suffixes.contains(&suffix) && !is_test_source(&name) {
                 output.push(relative);
             }
         }
     }
     Ok(())
+}
+
+/// Test and spec files never enter the Vite module graph. Excluding them from
+/// the authoring digest keeps test-only commits from forcing a full rebuild.
+fn is_test_source(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.contains(".test.") || lower.contains(".spec.")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -254,6 +261,36 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sources_do_not_invalidate_the_vite_graph() {
+        let root = std::env::temp_dir().join(format!(
+            "tofu-frontend-artifact-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("frontend/src")).unwrap();
+        fs::write(
+            root.join(INPUTS_RELATIVE),
+            r#"{"configPaths":[],"sourceSuffixes":[".ts"],"entries":{"main":"frontend/src/main.ts"}}"#,
+        )
+        .unwrap();
+        fs::write(root.join("frontend/src/main.ts"), "export {};\n").unwrap();
+        fs::write(root.join("frontend/src/main.test.ts"), "test\n").unwrap();
+        let before = authoring_digest(&root).unwrap();
+        fs::write(root.join("frontend/src/main.test.ts"), "changed test\n").unwrap();
+        assert_eq!(authoring_digest(&root).unwrap(), before);
+        fs::write(
+            root.join("frontend/src/main.ts"),
+            "export const value = 1;\n",
+        )
+        .unwrap();
+        assert_ne!(authoring_digest(&root).unwrap(), before);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn the_authoring_digest_frames_paths_and_contents() {

@@ -61,6 +61,12 @@ export interface TradingMarketHistory {
   history: TradingMarketObservation[];
 }
 
+interface TradingActiveReplayJob {
+  run_id: string;
+  status: 'queued' | 'running';
+  created_at_ms: number;
+}
+
 export interface TradingReplayJob {
   run_id: string;
   status: 'queued' | 'running' | 'complete' | 'failed' | 'cancelled';
@@ -209,6 +215,9 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     },
     startReplay: (scenario: JsonObject, signal?: AbortSignal) => request<TradingReplayJob>(
       `${_TRADING_BASE}/replays`, {method: 'POST', json: scenario, parse: 'json', signal},
+    ),
+    activeReplayJobs: (signal?: AbortSignal) => request<{jobs: TradingActiveReplayJob[]}>(
+      `${_TRADING_BASE}/replay-jobs`, {method: 'GET', parse: 'json', signal},
     ),
     replayJob: (runId: string, signal?: AbortSignal) => request<TradingReplayJob>(
       `${_TRADING_BASE}/replay-jobs/${encodeURIComponent(runId)}`, {method: 'GET', parse: 'json', signal},

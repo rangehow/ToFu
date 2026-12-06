@@ -7526,5 +7526,7 @@
   "trading.coverageFirst": "最初の日付",
   "trading.coverageLast": "最後の日付",
   "trading.coverageIntel": "日付付きニュース",
-  "trading.coverageIntelDays": "{days} 日中 {covered} 日分のニュースがあります（{percentage}%）。"
+  "trading.coverageIntelDays": "{days} 日中 {covered} 日分のニュースがあります（{percentage}%）。",
+  "trading.activeReplayJobs": "進行中のリプレイ",
+  "trading.activeReplayEmpty": "進行中のリプレイはありません"
 }

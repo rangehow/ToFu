@@ -4710,7 +4710,7 @@ const UNSAFE_TOOL_FLAGS: [&str; 10] = [
     "error",
 ];
 const UNSAFE_TOOL_STATUSES: [&str; 5] = ["error", "failed", "rejected", "interrupted", "running"];
-const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
+const RESERVED_EXECUTION_FIELDS: [&str; 13] = [
     "_turnOwnerUserId",
     "_turnPrincipalKind",
     "_turnPrincipalSubject",
@@ -4723,6 +4723,7 @@ const RESERVED_EXECUTION_FIELDS: [&str; 12] = [
     "_dispatchAuthority",
     "_workerExecutionIdentity",
     "_workspaceTaskId",
+    tofu_contracts::conversation_dispatch::USAGE_RECOVERY_CONFIRMATION_FIELD,
 ];
 
 fn server_boot_id() -> &'static str {

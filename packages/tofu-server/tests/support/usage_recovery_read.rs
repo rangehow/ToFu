@@ -42,6 +42,125 @@ fn daemon_usage_recovery_checks_durable_attempt_and_effects() {
     verify_tofudb(root, authority.address.port());
 }
 
+#[test]
+fn sqlite_usage_recovery_preserves_confirmation_provenance() {
+    let root = scratch("sqlite-usage-recovery-provenance");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    let reader = super::swarm_dispatch::connect_authority(&root, &connection);
+    verify_projection_provenance(root, connection, &reader, |op, body, receipt| {
+        sidecar.seed(op, body, receipt)
+    });
+    let seen = sidecar.authority.seen.lock().unwrap();
+    assert!(!seen.iter().any(|(op, _)| {
+        op == "turn.create_pair" || op == "worker_job.enqueue" || op.starts_with("billing.")
+    }));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db through TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_usage_recovery_preserves_confirmation_provenance() {
+    let root = scratch("tofudb-usage-recovery-provenance");
+    let authority = start_native_authority(&root, false);
+    let (connection, client) = super::swarm_dispatch::connect(&root, &authority);
+    verify_projection_provenance(root, connection, &client, |op, body, receipt| {
+        client.command(op, body.as_object(), Some(receipt), None).unwrap()
+    });
+}
+
+fn verify_projection_provenance(
+    root: PathBuf,
+    connection: Value,
+    reader: &StorageV2Client,
+    seed: impl Fn(&str, Value, &str) -> Value,
+) {
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let conversation = "recovery-provenance";
+    seed("conversation.create", json!({"conv_id":conversation,"user_id":1}), "create-provenance");
+    let command = |method: &str, route: &str, data: Value, status| {
+        json_response(
+            &request_with_body(server.address, method, route, None, &data.to_string()),
+            status,
+        )
+    };
+    let read = |turn: &Value| {
+        let data = json!({"user_id":1,"conversation_id":conversation,"turn_id":turn["turnId"]});
+        reader.query("turn.get", data.as_object(), None, None).unwrap()
+    };
+    let edit = |turn: &Value, projection: Value| {
+        let id = turn["turnId"].as_str().unwrap();
+        let route = format!("/api/v4/conversations/{conversation}/turns/{id}");
+        let body = json!({"expectedProjectionRevision":turn["projectionRevision"],"projection":projection});
+        let response = request_with_body(server.address, "PATCH", &route, None, &body.to_string());
+        assert!(response.starts_with("HTTP/1.1 200 "), "{response}; saved projection: {}", turn["projection"]);
+        let saved = json_response(&response, 200);
+        read(&saved["turn"])
+    };
+    let budget = json!({"maxTokens":1024,"maxToolCalls":1,"durationSeconds":90});
+    let incoming = json!({
+        "sourceTurnId":"client-supplied-source","sourceProjectionRevision":7,"budget":budget,
+    });
+    let route = format!("/api/v4/conversations/{conversation}/turns/settled");
+    let imported = command("POST", &route, json!({
+        "commandId":"public-import","actor":"human",
+        "projection":{"content":"Imported transcript.","usageRecovery":incoming},
+    }), 200);
+    let imported = read(&imported["turn"]);
+    let edited_import = edit(&imported, json!({
+        "content":"Edited imported transcript.","usageRecovery":incoming,
+    }));
+    let source = seed("turn.append_settled", json!({
+        "conversation_id":conversation,"user_id":1,"actor":"assistant","kind":"reply",
+        "command_id":"source","status":"failed","projection":{"content":"Saved output.","usageComplete":false},
+        "settlement":{"outcome":"failed","cause":"fixture","resumeOptions":[]},
+    }), "source");
+    let source = &source["turn"];
+    let original = json!({
+        "sourceTurnId":source["turnId"],"sourceProjectionRevision":source["projectionRevision"],"budget":budget,
+    });
+    let new_pair = seed("turn.create_pair", json!({
+        "conversation_id":conversation,"user_id":1,"command_id":"owned-confirmation",
+        "parent_turn_id":source["turnId"],"expected_parent_projection_revision":source["projectionRevision"],
+        "require_parent_is_lane_tail":true,"require_lane_idle":true,
+        "input_projection":{"content":"Continue with the confirmed allowance.","usageRecovery":original},
+        "config":{"executionLimits":{"max_tokens":1024,"max_tool_calls":1,"deadline":100}},
+    }), "owned-confirmation");
+    let owned = read(&new_pair["submittedTurn"]);
+    assert_eq!(owned["projection"]["usageRecovery"], original, "{owned}");
+    let replaced = edit(&owned, json!({"content":"Revision one.","usageRecovery":incoming}));
+    let omitted = edit(&replaced, json!({"content":"Revision two."}));
+    let source_id = source["turnId"].as_str().unwrap();
+    let recovery = format!("/api/v4/conversations/{conversation}/turns/{source_id}/usage-recovery");
+    let preview = json_response(&get(server.address, &recovery), 200);
+    assert_eq!(preview["state"], "blocked", "{preview}");
+    let refusal = command("POST", &recovery, json!({
+        "commandId":"try-new-paid-confirmation","confirmed":true,"budget":budget,
+        "expectedProjectionRevision":source["projectionRevision"],
+    }), 409);
+    assert_eq!(refusal["error"]["kind"], "usage_recovery_blocked", "{refusal}");
+    assert_eq!(read(source)["projectionRevision"], source["projectionRevision"]);
+    let owner = json!({"user_id":1,"task_kinds":["conversation-attempt"]});
+    assert_eq!(reader.query("worker_job.active.list", owner.as_object(), None, None).unwrap(), json!([]));
+    assert_eq!(omitted["projection"]["content"], "Revision two.");
+
+    assert_eq!(
+        [
+            &imported["projection"]["usageRecovery"],
+            &edited_import["projection"]["usageRecovery"],
+            &replaced["projection"]["usageRecovery"],
+            &omitted["projection"]["usageRecovery"],
+        ],
+        [&Value::Null, &Value::Null, &original, &original],
+        "public import, public edit, owned replacement, owned omission",
+    );
+}
+
 fn verify_tofudb(root: PathBuf, port: u16) {
     let client = StorageV2Client::new(ClientConfig::new(
         "127.0.0.1",

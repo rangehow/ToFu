@@ -2,6 +2,8 @@
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
+use tofu_contracts::generated_api_v1::{TradingActiveReplayJob, TradingActiveReplayJobStatus};
 use tofu_storage_client::contract::canonical_trading_run_id;
 use tofu_storage_client::trading_replay_job as replay_job;
 
@@ -15,6 +17,7 @@ use super::{
 use crate::{auth::AuthContext, BoxBody};
 
 const SUBMIT: &str = "/api/v4/trading/replays";
+const ACTIVE: &str = "/api/v4/trading/replay-jobs";
 const JOB_PREFIX: &str = "/api/v4/trading/replay-jobs/";
 const SCENARIO_FIELDS: &[&str] = &[
     "run_id",
@@ -28,6 +31,7 @@ const SCENARIO_FIELDS: &[&str] = &[
 
 enum Route<'a> {
     Submit,
+    Active,
     Inspect(&'a str),
     Cancel(&'a str),
 }
@@ -35,6 +39,9 @@ enum Route<'a> {
 fn route<'a>(method: &Method, path: &'a str) -> Option<Route<'a>> {
     if *method == Method::POST && path == SUBMIT {
         return Some(Route::Submit);
+    }
+    if path == ACTIVE && matches!(*method, Method::GET | Method::HEAD) {
+        return Some(Route::Active);
     }
     let mut segments = path.strip_prefix(JOB_PREFIX)?.split('/');
     let run_id = segments.next().filter(|id| !id.is_empty())?;
@@ -106,6 +113,7 @@ pub(super) async fn handle(
                 submit(routes, owner, &tenant, &run, task_payload).await,
             )
         }
+        Route::Active => (StatusCode::OK, active_jobs(routes, owner).await),
         Route::Inspect(raw) | Route::Cancel(raw) => {
             let Some(run) =
                 percent_decode_segment(raw).and_then(|run| canonical_trading_run_id(&run))
@@ -161,8 +169,56 @@ pub(super) async fn handle(
     })
 }
 
+async fn active_jobs(routes: &NativeRoutes, owner: u64) -> Result<Value, JobError> {
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("task_kinds".into(), json!([replay_job::kind()])),
+    ]);
+    let response = routes.query("worker_job.active.list", payload).await?;
+    let rows = response.as_array().ok_or(JobError::Integrity)?;
+    let mut jobs = Vec::with_capacity(rows.len());
+    let mut runs = BTreeSet::new();
+    for row in rows {
+        if row["userId"].as_u64() != Some(owner) || row["taskKind"] != replay_job::kind() {
+            return Err(JobError::Integrity);
+        }
+        let run = row["taskId"]
+            .as_str()
+            .and_then(|task| replay_job::run_for_task(owner, task))
+            .ok_or(JobError::Integrity)?;
+        if !runs.insert(run) {
+            return Err(JobError::Integrity);
+        }
+        let created_at_ms = row["createdAtMs"]
+            .as_i64()
+            .filter(|timestamp| *timestamp >= 0)
+            .ok_or(JobError::Integrity)?;
+        let status = match row["status"].as_str() {
+            Some("queued" | "suspended") => TradingActiveReplayJobStatus::Queued,
+            Some("running") => TradingActiveReplayJobStatus::Running,
+            _ => return Err(JobError::Integrity),
+        };
+        jobs.push(TradingActiveReplayJob {
+            run_id: run.into(),
+            status,
+            created_at_ms,
+        });
+    }
+    jobs.sort_unstable_by(|left, right| {
+        (right.created_at_ms, &right.run_id).cmp(&(left.created_at_ms, &left.run_id))
+    });
+    Ok(json!({"jobs":jobs}))
+}
+
 fn read_submission(headers: &HeaderMap, body: &[u8]) -> Option<(String, Value)> {
-    let fields = parse_json_body(body, headers, false, true, Some(SCENARIO_FIELDS)).ok()?;
+    let mut fields = parse_json_body(body, headers, false, true, Some(SCENARIO_FIELDS)).ok()?;
+    // Both entry points interpret an explicit null market source as absent.
+    // Store the same durable input for omitted and explicit null fields.
+    for field in ["bars", "archive_symbols"] {
+        if fields.get(field).is_some_and(Value::is_null) {
+            fields.remove(field);
+        }
+    }
     let bars = fields.get("bars");
     let archive = fields.get("archive_symbols");
     if !fields.get("config").is_some_and(Value::is_object)
@@ -300,4 +356,31 @@ async fn request_cancellation(
         )
         .await?;
     job.project(&receipt["job"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_market_sources_share_the_same_durable_input_as_omission() {
+        let headers = HeaderMap::from_iter([(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        )]);
+        let mut scenario = json!({
+            "run_id":"00000000-0000-0000-0000-000000000019",
+            "config":{},"archive_symbols":["FUND"],
+        });
+        let parse = |value: &Value| read_submission(&headers, value.to_string().as_bytes());
+        let original = parse(&scenario).unwrap();
+        scenario["bars"] = Value::Null;
+        assert_eq!(parse(&scenario), Some(original));
+        scenario["bars"] = json!([{"symbol":"FUND"}]);
+        assert!(parse(&scenario).is_none());
+        scenario["archive_symbols"] = Value::Null;
+        assert!(parse(&scenario).is_some());
+        scenario["bars"] = Value::Null;
+        assert!(parse(&scenario).is_none());
+    }
 }

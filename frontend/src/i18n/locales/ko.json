@@ -7526,5 +7526,7 @@
   "trading.coverageFirst": "첫 날짜",
   "trading.coverageLast": "마지막 날짜",
   "trading.coverageIntel": "날짜가 있는 뉴스",
-  "trading.coverageIntelDays": "{days}일 중 {covered}일의 뉴스가 있습니다({percentage}%)."
+  "trading.coverageIntelDays": "{days}일 중 {covered}일의 뉴스가 있습니다({percentage}%).",
+  "trading.activeReplayJobs": "진행 중인 리플레이",
+  "trading.activeReplayEmpty": "진행 중인 리플레이가 없습니다"
 }

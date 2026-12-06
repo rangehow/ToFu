@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 const OUTBOX: &str = "ob2314567890abcdef1234567890abcdef";
 const BOUND_OUTBOX: &str = "ob3414567890abcdef1234567890abcdef";
 const WORKER_OUTBOX: &str = "ob4514567890abcdef1234567890abcdef";
+const CONVERSATION_OUTBOX: &str = "ob5614567890abcdef1234567890abcdef";
 const IMAGE: &[u8] = include_bytes!("../fixtures/channel-baseline.jpg");
 
 #[cfg(unix)]
@@ -132,6 +133,34 @@ fn tofudb_channel_downloads_a_global_router_worker_original() {
         client
             .command(op, payload.as_object(), Some(receipt), None)
             .unwrap()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_channel_downloads_an_owned_conversation_workspace_original() {
+    let root = scratch("sqlite-conversation-outbox-original");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
+    verify_conversation(root, connection, |op, payload, receipt| {
+        sidecar.seed(op, payload, receipt);
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_channel_downloads_an_owned_conversation_workspace_original() {
+    let root = scratch("tofudb-conversation-outbox-original");
+    let daemon = start_native_authority(&root, false);
+    let connection = json!({"host":"127.0.0.1","port":daemon.address.port(),
+        "token":TOKEN,"ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify_conversation(root, connection, |op, payload, receipt| {
+        client
+            .command(op, payload.as_object(), Some(receipt), None)
+            .unwrap();
     });
 }
 
@@ -354,6 +383,69 @@ fn workspace_image(project: &Path) -> (PathBuf, Value) {
             "source":{"path":file,"roots":[project],"project":project},
         }),
     )
+}
+
+#[cfg(unix)]
+fn verify_conversation(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str)) {
+    let project = root.join("origin-project");
+    let sibling = root.join("other-owned-project");
+    let (file, mut original) = workspace_image(&project);
+    let (_, mut other_root) = workspace_image(&sibling);
+    for image in [&mut original, &mut other_root] {
+        image["source"].as_object_mut().unwrap().remove("project");
+    }
+    let folders = root.join("data/config/folders.json");
+    std::fs::create_dir_all(folders.parent().unwrap()).unwrap();
+    std::fs::write(
+        &folders,
+        json!([{"id":"retained-attachment-roots","ownerUserId":1,
+            "projectPaths":[project,sibling]}])
+        .to_string(),
+    )
+    .unwrap();
+    let conversation = "owned-channel-origin";
+    let turn = "owned-channel-origin-turn";
+    seed(
+        "conversation.create",
+        json!({"user_id":1,"conv_id":conversation,"settings":{"projectPath":project}}),
+        "create-channel-origin-conversation",
+    );
+    seed(
+        "turn.append_settled",
+        json!({"user_id":1,"conversation_id":conversation,"command_id":turn,"turn_id":turn,
+            "actor":"assistant","projection":{"content":"The original is attached."}}),
+        turn,
+    );
+    let no_turn = "ob5614567890abcdef1234567890abcdee";
+    for (item, turn) in [
+        (CONVERSATION_OUTBOX, turn),
+        (no_turn, "missing-origin-turn"),
+    ] {
+        seed(
+            "record.put",
+            json!({"namespace":"channels.v1","user_id":1,"key":format!("u1/outbox/{item}"),
+                "expected_version":0,"value":{"id":item,"attachments":[original,other_root],
+                    "origin":{"kind":"tool","conversationId":conversation,"turnId":turn}}}),
+            item,
+        );
+    }
+    let server = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let route = |item, index| format!("/api/v4/channels/outbox/{item}/attachments/{index}");
+    let original_route = route(CONVERSATION_OUTBOX, 0);
+    verify_image(server.address, &original_route);
+    let other = json_response(&get(server.address, &route(CONVERSATION_OUTBOX, 1)), 409);
+    assert_eq!(other["code"], "attachment_project_unknown");
+    let missing = json_response(&get(server.address, &route(no_turn, 0)), 409);
+    assert_eq!(missing["code"], "attachment_unavailable");
+    std::fs::write(&file, vec![0; IMAGE.len()]).unwrap();
+    let changed = json_response(&get(server.address, &original_route), 409);
+    assert_eq!(changed["code"], "attachment_changed");
+    std::fs::write(&file, IMAGE).unwrap();
+    std::fs::write(folders, "[]").unwrap();
+    let withdrawn = json_response(&get(server.address, &original_route), 409);
+    assert_eq!(withdrawn["code"], "attachment_project_unknown");
 }
 
 #[cfg(unix)]

@@ -11,14 +11,8 @@ use tofu_oauth::account_usage::{
 pub(super) async fn subscription_usage(
     routes: &NativeRoutes,
     owner: i64,
-    tenant: &str,
     plan_ids: &[String],
 ) -> Option<Value> {
-    // These conversation analytics reads carry an owner scope. An explicitly
-    // tenant-bound principal requires a tenant-scoped analytics authority.
-    if !tenant.is_empty() {
-        return None;
-    }
     let end = now_millis() + 1;
     let list = Map::from_iter([
         ("user_id".to_owned(), json!(owner)),
@@ -72,5 +66,9 @@ pub(super) async fn subscription_usage(
                 .map(|turns| compile_conversation_turns(turns))
         })
         .collect::<Option<Vec<_>>>()?;
-    Some(aggregate_subscription_usage(&compiled, plan_ids, rows.len()))
+    Some(aggregate_subscription_usage(
+        &compiled,
+        plan_ids,
+        rows.len(),
+    ))
 }

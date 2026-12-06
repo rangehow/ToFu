@@ -590,3 +590,29 @@ it('requires an endpoint choice in chat before opening one grouped approval', ()
   inspect(render({ evidence: output.evidence, network: malformed }), document =>
     expect(document.querySelector(selector)).toBeNull());
 });
+
+it('offers pinned Home-only named HTTP reviews for reads and downloads', () => {
+  const service = 'tofu://service/catalog';
+  const request = { operation: 'share_named_service', service_id: service, offer_digest: 'a'.repeat(64) };
+  const review = { state: 'approval_required', reason: 'share_missing', consumer: 'home',
+    target: service, review_request: request };
+  const envelope = { code: 'web_read_approval_required', state: 'approval_required',
+    output: 'The service requires approval.', service_reviews: [review] };
+  const render = (toolName: string, result: unknown) => presentation.renderGenericResultHtml({
+    toolName, status: 'error', roundNum: 1, toolContent: JSON.stringify(result),
+  }, {}, header);
+  const selector = '[data-tool-resource-review]';
+  for (const name of ['web_fetch', 'download_file']) {
+    inspect(render(name, envelope), document => {
+      expect(parseToolResourceReviewRequest(document.querySelector(selector)?.getAttribute('data-tool-resource-review') || undefined))
+        .toEqual(request);
+    });
+  }
+  for (const item of [
+    { ...review, consumer: 'other', review_request: { ...request, paired_nodes: true } },
+    { ...review, review_request: { ...request, offer_digest: undefined } },
+  ]) {
+    inspect(render('web_fetch', { ...envelope, service_reviews: [item] }), document =>
+      expect(document.querySelector(selector)).toBeNull());
+  }
+});

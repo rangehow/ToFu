@@ -11,6 +11,8 @@
 //! verified personal Codex record and the catalog of a verified personal
 //! Antigravity CLI account. Remaining local providers require their own token
 //! authorities.
+//! Inventory projects durable subscription accounts at their routing revision.
+//! Account analytics include an empty history when native storage proves it.
 //! Subscription usage aggregates native owner-scoped Turn receipts.
 
 use crate::auth::AuthContext;
@@ -22,14 +24,12 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 mod usage;
 
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;
-const HOST_OAUTH_TOKEN_FILES: &[&str] = &["claude.json", "codex.json", "kimi.json"];
 const CLAUDE_KIMI_TOKEN_FILES: &[&str] = &["claude.json", "kimi.json"];
 
 fn specs_doc() -> &'static Value {
@@ -64,52 +64,8 @@ fn has_host_oauth_token_files(
     token_files.iter().any(|name| oauth_dir.join(name).is_file())
 }
 
-fn has_local_oauth_token_files(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
-    has_host_oauth_token_files(routes, principal, HOST_OAUTH_TOKEN_FILES)
-        || principal.is_some_and(|ctx| {
-            super::oauth::supports_antigravity(routes, ctx)
-                && super::oauth::antigravity_cache_path(&routes.data_dir()).is_file()
-        })
-}
-
-fn document_has_subscription_state(doc: &Map<String, Value>) -> bool {
-    for key in [
-        "subscription_accounts",
-        "credentials",
-        "offerings",
-        "providers",
-    ] {
-        if doc
-            .get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            return true;
-        }
-    }
-    doc.get("subscription_tiers")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-}
-
-fn empty_usage_bucket(include_days: bool) -> Value {
-    let mut m = BTreeMap::new();
-    m.insert("requests", Value::from(0));
-    m.insert("tokens", Value::from(0));
-    m.insert("costUsd", Value::from(0.0));
-    m.insert("pricedRequests", Value::from(0));
-    m.insert("firstUsedAtMs", Value::Null);
-    m.insert("lastUsedAtMs", Value::Null);
-    if include_days {
-        m.insert("days", Value::Array(Vec::new()));
-    }
-    let map: Map<String, Value> = m.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
-    Value::Object(map)
-}
-
-/// Scan up to 64 owner conversations and verify none carry `apiRounds`
-/// requiring full `tofu-oauth` attribution. Returns `Some(scanned_count)` on
-/// the zero-usage fast path, or `None` to fall through cleanly to Python.
+/// Return the number of owner conversations only when the complete scan
+/// fits the existing fast path and no Turn carries API rounds to attribute.
 async fn scan_zero_usage_conversations(routes: &NativeRoutes, owner: i64) -> Option<usize> {
     const FAST_PATH_MAX_CONVS: usize = 64;
     let now_ms = now_millis();
@@ -280,9 +236,6 @@ pub async fn handle(
                     request_id,
                 ));
             };
-            if has_local_oauth_token_files(routes, principal) {
-                return None;
-            }
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
             payload.insert(
@@ -305,45 +258,59 @@ pub async fn handle(
                     return Some(v4_storage_problem(method, &err, path, request_id, false));
                 }
             };
-            if document_has_subscription_state(&doc) {
-                return None;
-            }
-            let method_str = spec
+            let namespace = spec
+                .get("account_provider")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(provider);
+            let account_rows: Vec<Value> = doc
+                .get("subscription_accounts")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter(|row| row.get("provider").and_then(Value::as_str) == Some(namespace))
+                .cloned()
+                .collect();
+            let access_method = spec
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or("oauth");
-            let is_oauth = method_str == "oauth" || method_str == "local_cli";
-            // If conversations carry API rounds for an OAuth subscription, fall
-            // through so historical turn usage attribution runs cleanly.
-            let conversations_scanned = if is_oauth {
-                scan_zero_usage_conversations(routes, owner).await?
-            } else {
-                0
-            };
-
-            let mut out = Map::new();
-            out.insert("provider".to_owned(), Value::String(provider.to_owned()));
-            out.insert("revision".to_owned(), Value::from(revision));
-            out.insert("accounts".to_owned(), Value::Array(Vec::new()));
-            out.insert("default_account_id".to_owned(), Value::Null);
-            if is_oauth {
-                out.insert(
-                    "usage".to_owned(),
-                    json!({
-                        "source": "local_record",
-                        "provider": provider,
-                        "accounts": {},
-                        "unknown": empty_usage_bucket(false),
-                        "window": Value::Null,
-                        "conversationsScanned": conversations_scanned,
-                        "truncated": false,
-                    }),
-                );
+            let mut inventory = tofu_oauth::accounts::project_inventory(
+                &Value::Object(doc),
+                revision,
+                provider,
+                &account_rows,
+                access_method == "plan_key",
+                now_seconds(),
+            );
+            if matches!(access_method, "oauth" | "local_cli") {
+                let scanned = if tenant_id_str(principal).is_empty() {
+                    scan_zero_usage_conversations(routes, owner).await
+                } else {
+                    None
+                };
+                let usage = if let Some(scanned) = scanned {
+                    let account_ids: Vec<String> = inventory["accounts"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|row| row["account_id"].as_str().map(str::to_owned))
+                        .collect();
+                    tofu_oauth::account_usage::aggregate_account_usage(
+                        &[],
+                        provider,
+                        &account_ids,
+                        scanned,
+                    )
+                } else {
+                    json!({"source": "local_record", "provider": provider, "status": "unavailable"})
+                };
+                inventory["usage"] = usage;
             }
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &Value::Object(out),
+                &inventory,
                 request_id,
             ))
         }
@@ -359,12 +326,18 @@ pub async fn handle(
                     request_id,
                 ));
             }
+            let tenant = tenant_id_str(principal);
+            if !tenant.is_empty() {
+                return Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &json!({"source": "local_record", "status": "unavailable"}),
+                    request_id,
+                ));
+            }
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
-            );
+            payload.insert("tenant_id".to_owned(), Value::String(tenant));
             let (revision, doc) = match routes.query("model_routing.get", payload).await {
                 Ok(Value::Object(row)) => {
                     let rev = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
@@ -395,8 +368,7 @@ pub async fn handle(
                 })
                 .map(str::to_owned)
                 .collect();
-            let tenant = tenant_id_str(principal);
-            let mut usage = usage::subscription_usage(routes, owner, &tenant, &plan_ids)
+            let mut usage = usage::subscription_usage(routes, owner, &plan_ids)
                 .await
                 .unwrap_or_else(|| json!({"source": "local_record", "status": "unavailable"}));
             // Check optional `pricing_cache` / `pricing` record for FX rate parity.
@@ -462,10 +434,7 @@ pub async fn handle(
             pricing["revision"] = json!(revision);
             usage["subscriptionPricing"] = pricing;
             Some(v4_conditional_read_response(
-                method,
-                headers,
-                &usage,
-                request_id,
+                method, headers, &usage, request_id,
             ))
         }
         "/api/v4/oauth/usage/quotas" => {

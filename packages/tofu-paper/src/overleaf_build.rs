@@ -44,6 +44,25 @@ pub struct OverleafBuildRequest {
 /// from the selected server's advertised capabilities.
 pub trait OverleafMcp {
     fn call(&self, tool: &str, payload: &Value) -> Result<Value, String>;
+
+    fn cancelled(&self) -> bool {
+        false
+    }
+
+    /// Release the verified lease even when cancellation ended build work.
+    fn release(&self, tool: &str, payload: &Value) -> Result<Value, String> {
+        self.call(tool, payload)
+    }
+}
+
+pub(crate) fn check_active(mcp: &dyn OverleafMcp) -> PaperResult<()> {
+    if mcp.cancelled() {
+        return Err(PaperError::build_error(
+            "paper_build_cancelled",
+            "Paper build cancelled",
+        ));
+    }
+    Ok(())
 }
 
 /// Verified artifact destination. Bytes are handed over only after the leased
@@ -109,30 +128,13 @@ fn validate_request(request: &OverleafBuildRequest) -> PaperResult<()> {
     Ok(())
 }
 
-fn validate_manifest(
+fn validate_lease<'a>(
     request: &OverleafBuildRequest,
-    manifest: &Value,
-) -> PaperResult<(String, Vec<Value>)> {
-    let Some(object) = manifest.as_object() else {
-        return Err(identity_error("Overleaf build manifest is not an object"));
-    };
-    let allowed = [
-        "schema_version",
-        "owner_user_id",
-        "project_id",
-        "request_id",
-        "lease_token",
-        "remote_build_id",
-        "compile_status",
-        "version_verified",
-        "source_digest",
-        "expires_in_seconds",
-        "artifacts",
-        "main_file",
-    ];
-    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
-        return Err(identity_error("Overleaf build manifest has unknown fields"));
-    }
+    manifest: &'a Value,
+) -> PaperResult<(&'a Map<String, Value>, &'a str)> {
+    let object = manifest
+        .as_object()
+        .ok_or_else(|| identity_error("Overleaf build manifest is not an object"))?;
     if object.get("schema_version").and_then(Value::as_u64) != Some(1) {
         return Err(identity_error(
             "Overleaf build manifest version is unsupported",
@@ -158,6 +160,30 @@ fn validate_manifest(
         .and_then(Value::as_str)
         .filter(|token| hex_len(token, 64))
         .ok_or_else(|| identity_error("Overleaf build lease token is invalid"))?;
+    Ok((object, lease))
+}
+
+fn validate_manifest(
+    request: &OverleafBuildRequest,
+    object: &Map<String, Value>,
+) -> PaperResult<Vec<Value>> {
+    let allowed = [
+        "schema_version",
+        "owner_user_id",
+        "project_id",
+        "request_id",
+        "lease_token",
+        "remote_build_id",
+        "compile_status",
+        "version_verified",
+        "source_digest",
+        "expires_in_seconds",
+        "artifacts",
+        "main_file",
+    ];
+    if object.keys().any(|key| !allowed.contains(&key.as_str())) {
+        return Err(identity_error("Overleaf build manifest has unknown fields"));
+    }
     let remote_build = object
         .get("remote_build_id")
         .and_then(Value::as_str)
@@ -252,7 +278,7 @@ fn validate_manifest(
             return Err(identity_error("Overleaf build artifact is invalid"));
         }
     }
-    Ok((lease.to_owned(), artifacts.clone()))
+    Ok(artifacts.clone())
 }
 
 fn artifact_bytes(
@@ -261,6 +287,7 @@ fn artifact_bytes(
     artifact: &Value,
     mcp: &dyn OverleafMcp,
 ) -> PaperResult<Vec<u8>> {
+    check_active(mcp)?;
     let name = artifact["name"].as_str().unwrap_or_default();
     let size = artifact["size_bytes"].as_u64().unwrap_or_default();
     let sha = artifact["sha256"].as_str().unwrap_or_default();
@@ -279,6 +306,7 @@ fn artifact_bytes(
         "request_id": request.build_id,
     });
     for chunk in chunks {
+        check_active(mcp)?;
         let offset = chunk["offset"].as_u64().unwrap_or_default();
         let request_payload = json!({
             "schema_version": 1,
@@ -289,8 +317,9 @@ fn artifact_bytes(
             "artifact": name,
             "offset": offset,
         });
-        let received = mcp
-            .call(&request.read_tool, &request_payload)
+        let received = mcp.call(&request.read_tool, &request_payload);
+        check_active(mcp)?;
+        let received = received
             .map_err(|error| unavailable(format!("Overleaf artifact read failed: {error}")))?;
         verify_overleaf_chunk(&json!({
             "chunk": received,
@@ -350,6 +379,7 @@ pub fn execute_overleaf_build(
     sink: &mut dyn OverleafArtifactSink,
 ) -> PaperResult<Value> {
     validate_request(request)?;
+    check_active(mcp)?;
     let identity = json!({
         "schema_version": 1,
         "owner_user_id": request.owner_user_id,
@@ -363,23 +393,34 @@ pub fn execute_overleaf_build(
     if !request.main_file.is_empty() {
         build_payload.insert("main_file".into(), Value::String(request.main_file.clone()));
     }
-    let manifest = mcp
-        .call(&request.build_tool, &Value::Object(build_payload))
-        .map_err(|error| unavailable(format!("Overleaf export is unavailable: {error}")))?;
-    let (lease, artifacts) = validate_manifest(request, &manifest)?;
-    let receipt = build_overleaf_receipt(&json!({
-        "manifest": manifest,
-        "identity": identity,
-        "document_main_file": request.main_file,
-        "owner_user_id": request.owner_user_id,
-        "document_id": request.document_id,
-        "build_id": request.build_id,
-        "started_at": request.started_at_ms,
-        "completed_at": request.completed_at_ms,
-    }))?;
-    let transfer = download_artifacts(request, &lease, &artifacts, mcp, sink);
+    let manifest = match mcp.call(&request.build_tool, &Value::Object(build_payload)) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            check_active(mcp)?;
+            return Err(unavailable(format!(
+                "Overleaf export is unavailable: {error}"
+            )));
+        }
+    };
+    let (object, lease) = validate_lease(request, &manifest)?;
+    let transfer = (|| {
+        check_active(mcp)?;
+        let artifacts = validate_manifest(request, object)?;
+        let receipt = build_overleaf_receipt(&json!({
+            "manifest": manifest,
+            "identity": identity,
+            "document_main_file": request.main_file,
+            "owner_user_id": request.owner_user_id,
+            "document_id": request.document_id,
+            "build_id": request.build_id,
+            "started_at": request.started_at_ms,
+            "completed_at": request.completed_at_ms,
+        }))?;
+        let names = download_artifacts(request, lease, &artifacts, mcp, sink)?;
+        Ok::<_, PaperError>((receipt, names))
+    })();
     let released = mcp
-        .call(
+        .release(
             &request.release_tool,
             &json!({
                 "schema_version": 1,
@@ -392,7 +433,8 @@ pub fn execute_overleaf_build(
         .ok()
         .and_then(|value| value.get("released").and_then(Value::as_bool))
         .unwrap_or(false);
-    let names = transfer?;
+    let (receipt, names) = transfer?;
+    check_active(mcp)?;
     Ok(json!({
         "receipt": receipt,
         "artifacts": names,
@@ -403,7 +445,7 @@ pub fn execute_overleaf_build(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
     fn sha(bytes: &[u8]) -> String {
         hex::encode(Sha256::digest(bytes))
@@ -434,6 +476,9 @@ mod tests {
         calls: RefCell<Vec<(String, Value)>>,
         corrupt: bool,
         wrong_project: bool,
+        wrong_main: bool,
+        cancel_after_bundle: bool,
+        cancelled: Cell<bool>,
     }
 
     impl OverleafMcp for Mock {
@@ -450,7 +495,14 @@ mod tests {
                         .unwrap_or_default()
                         .to_owned()
                 };
-                Ok(manifest(&project))
+                let mut response = manifest(&project);
+                if self.wrong_main {
+                    response["main_file"] = json!("other.tex");
+                }
+                if self.cancel_after_bundle {
+                    self.cancelled.set(true);
+                }
+                Ok(response)
             } else if tool.ends_with("paper_read_artifact") {
                 let artifact = payload["artifact"].as_str().unwrap_or_default();
                 let offset = payload["offset"].as_u64().unwrap_or_default();
@@ -483,6 +535,15 @@ mod tests {
             } else {
                 Err(format!("unexpected tool {tool}"))
             }
+        }
+
+        fn cancelled(&self) -> bool {
+            self.cancelled.get()
+        }
+
+        fn release(&self, tool: &str, payload: &Value) -> Result<Value, String> {
+            assert!(tool.ends_with("paper_release_build"));
+            self.call(tool, payload)
         }
     }
 
@@ -548,6 +609,47 @@ mod tests {
     }
 
     #[test]
+    fn releases_the_owned_lease_when_the_manifest_names_the_wrong_main() {
+        let mock = Mock {
+            wrong_main: true,
+            ..Mock::default()
+        };
+        let mut sink = Sink::default();
+        let error = execute_overleaf_build(&request(), &mock, &mut sink).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("overleaf_main_file"));
+        assert!(sink.files.is_empty());
+        let calls = mock.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].0, "mcp__overleaf__paper_release_build");
+        assert_eq!(calls[1].1["lease_token"], "e".repeat(64));
+    }
+
+    #[test]
+    fn stop_after_the_bundle_releases_the_exact_lease_without_downloading() {
+        let mock = Mock {
+            cancel_after_bundle: true,
+            ..Mock::default()
+        };
+        let mut sink = Sink::default();
+        let req = request();
+        let error = execute_overleaf_build(&req, &mock, &mut sink).unwrap_err();
+        assert_eq!(error.code.as_deref(), Some("paper_build_cancelled"));
+        assert!(sink.files.is_empty());
+        let calls = mock.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            calls[1],
+            (
+                req.release_tool,
+                json!({
+                    "schema_version": 1, "owner_user_id": req.owner_user_id,
+                    "project_id": req.project_id, "request_id": req.build_id, "lease_token":"e".repeat(64),
+                })
+            )
+        );
+    }
+
+    #[test]
     fn rejects_a_manifest_for_another_project_without_reading_artifacts() {
         let mock = Mock {
             wrong_project: true,
@@ -557,11 +659,9 @@ mod tests {
         let error = execute_overleaf_build(&request(), &mock, &mut sink).unwrap_err();
         assert_eq!(error.code.as_deref(), Some("build_identity"));
         assert!(sink.files.is_empty());
-        assert!(!mock
-            .calls
-            .borrow()
-            .iter()
-            .any(|(tool, _)| tool == "mcp__overleaf__paper_read_artifact"));
+        let calls = mock.calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "mcp__overleaf__paper_build_bundle");
     }
 
     #[test]

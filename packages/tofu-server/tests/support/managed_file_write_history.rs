@@ -1,7 +1,7 @@
 //! Live managed write receipt through HTTP, a resident, and the selected authority.
 use super::checkpoint_continue::wait_for_resident_attempt;
 use super::knowledge_batch_upload::json_response;
-use super::plan_execution::start_plan_resident;
+use super::plan_execution::{start_plan_resident, start_plan_resident_with};
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -86,6 +86,39 @@ fn tofudb_managed_single_file_redo_reconciles_after_api_restart() {
     verify(false, Confirmation::RedoRestart);
 }
 
+#[test]
+fn sqlite_managed_create_requires_ack_before_publication() {
+    verify(true, Confirmation::Create);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_requires_ack_before_publication() {
+    verify(false, Confirmation::Create);
+}
+
+#[test]
+fn sqlite_managed_create_preserves_concurrent_target() {
+    verify(true, Confirmation::CreateConflict);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_preserves_concurrent_target() {
+    verify(false, Confirmation::CreateConflict);
+}
+
+#[test]
+fn sqlite_managed_create_cancelled_before_ack_stays_absent() {
+    verify(true, Confirmation::CreateCancelled);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_cancelled_before_ack_stays_absent() {
+    verify(false, Confirmation::CreateCancelled);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -95,10 +128,21 @@ enum Confirmation {
     UndoRestart,
     Redo,
     RedoRestart,
+    Create,
+    CreateConflict,
+    CreateCancelled,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
-    let cancel_before_ack = confirmation == Confirmation::Cancelled;
+    let cancel_before_ack = matches!(
+        confirmation,
+        Confirmation::Cancelled | Confirmation::CreateCancelled
+    );
+    let creates = matches!(
+        confirmation,
+        Confirmation::Create | Confirmation::CreateConflict | Confirmation::CreateCancelled
+    );
+    let create_conflict = confirmation == Confirmation::CreateConflict;
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| {
         if confirmation == Confirmation::Lost {
@@ -170,7 +214,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         let _request = read_request(&mut wire);
         started.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
         let args = json!({
-            "path":"synthetic-notes.txt","overwrite":true,"content":"updated fixture line\n"
+            "path":"synthetic-notes.txt","overwrite":!creates || create_conflict,"content":"updated fixture line\n"
         });
         send(
             &mut wire,
@@ -186,14 +230,21 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             .unwrap();
         let mut wire = BufReader::new(wire);
         let result = read_request(&mut wire);
-        send(
-            &mut wire,
-            json!({"content":"Updated the synthetic note."}),
-            "stop",
-        );
+        let content = if create_conflict {
+            "The name was taken, so I preserved the other file. [END_TURN: blocked]"
+        } else {
+            "Updated the synthetic note."
+        };
+        send(&mut wire, json!({"content":content}), "stop");
         reported.send(result).unwrap();
     });
-    let (mut resident, log) = start_plan_resident(&root, address);
+    let (mut resident, log) = if let Some(executable) =
+        std::env::var_os("TOFU_MANAGED_FILE_RESIDENT_CERTIFICATION_BIN")
+    {
+        start_plan_resident_with(&PathBuf::from(executable), &root, address, "resident")
+    } else {
+        start_plan_resident(&root, address)
+    };
     let conversation = "managed-file-history";
     let reply = request_with_body(
         server.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"), Some(token),
@@ -213,7 +264,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         .unwrap();
     assert!(workspace.starts_with(root.join("data")), "{workspace:?}");
     let file = workspace.join("synthetic-notes.txt");
-    std::fs::write(&file, b"original fixture line\n").unwrap();
+    if creates {
+        assert!(!file.exists());
+    } else {
+        std::fs::write(&file, b"original fixture line\n").unwrap();
+    }
     let (observed, waiting) = mpsc::channel();
     let (release, permit) = mpsc::channel();
     *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
@@ -229,7 +284,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let (ack_preceded_write, model) = loop {
         if let Ok(command) = waiting.try_recv() {
             assert!(command.is_some());
-            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            if creates {
+                assert!(!file.exists());
+            } else {
+                assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            }
             if cancel_before_ack {
                 let stopped = request_with_body(
                     server.address,
@@ -239,6 +298,9 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                     "{}",
                 );
                 json_response(&stopped, 200);
+            }
+            if create_conflict {
+                std::fs::write(&file, b"concurrent synthetic file\n").unwrap();
             }
             release.send(()).unwrap();
             if cancel_before_ack {
@@ -278,7 +340,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             );
             thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        if creates {
+            assert!(!file.exists());
+        } else {
+            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        }
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         return;
@@ -318,6 +384,30 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     }
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
     provider.join().unwrap();
+    if create_conflict {
+        assert!(
+            ack_preceded_write,
+            "The creation did not acknowledge the absent target"
+        );
+        assert_eq!(
+            std::fs::read(&file).unwrap(),
+            b"concurrent synthetic file\n"
+        );
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
+        let session =
+            tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
+        let journal = root.join("data/project_sessions").join(&session[..12]);
+        assert!(std::fs::read_dir(journal.join("records"))
+            .unwrap()
+            .next()
+            .is_none());
+        assert!(std::fs::read_dir(journal.join("write-intents-v1"))
+            .unwrap()
+            .next()
+            .is_none());
+        return;
+    }
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"updated fixture line\n",
@@ -372,6 +462,12 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if creates {
+        assert_eq!(record["existed"], false, "{record}");
+        assert!(record["originalContent"].is_null(), "{record}");
+        assert_eq!(file["action"], "created", "{block}");
+        assert_eq!(block["undoAvailable"], false, "{block}");
+    }
     if matches!(
         confirmation,
         Confirmation::Undo

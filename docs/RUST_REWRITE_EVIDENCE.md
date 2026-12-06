@@ -97,11 +97,15 @@ Multipart read failures now include the route, fixture filenames and response
 progress.
 
 The native server and standalone TofuDB built from `28203fdab` passed all
-335 default storage-backed cases, with 136 opt-in cases ignored by that
-invocation. A supplemental run enabled 110 of those cases and passed all 110.
-The remaining 26 cases were outside those runs. Both native execution gate
-checks passed. The five frozen executable digests matched after the default
-and supplemental runs.
+335 default storage-backed cases. Supplemental runs passed 135 of the 136
+ignored entries, for 470 passing storage-backed cases in total. The remaining
+entry is the resident subprocess fixture, which the integration tests launch
+with a seeded workspace. The supplemental runs used a standalone trading
+binary and MCP host built from `28203fdab`. The two legacy compatibility tests
+used the Rust resident fixture built from `d7f5422da`, the parent of the Router
+long-report compatibility fix. The MCP case passed after supplying its native
+host executable. Both native execution gate checks passed. The five original
+executable digests matched after the default and supplemental runs.
 
 The Rust workspace test run on `16e215f96` passed 984 cases and ignored eight.
 An earlier run received `WouldBlock` when it tried to reacquire a transferred

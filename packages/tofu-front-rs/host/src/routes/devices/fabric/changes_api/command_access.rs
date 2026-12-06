@@ -31,7 +31,7 @@ pub(super) async fn resolve(
                 let providers = match &mut providers {
                     Some(providers) => providers,
                     None => providers
-                        .insert(public_page::available_web_providers(routes, owner, tenant).await?),
+                        .insert(public_page::available_web_providers(routes, owner, tenant, None).await?),
                 };
                 request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
             }

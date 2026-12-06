@@ -5,7 +5,7 @@
 //! - `GET` / `HEAD` `/api/v4/oauth/accounts?provider=...` (scope `admin`, owner-scoped)
 //! - `GET` / `HEAD` `/api/v4/oauth/accounts/flows/{flow_id}` (scope `admin`, idle fast-path)
 //! - `GET` / `HEAD` `/api/v4/oauth/usage` (scope `admin`, owner-scoped)
-//! - `GET` / `HEAD` `/api/v4/oauth/usage/quotas` (scope `admin`, zero-plan fast-path)
+//! - `GET` / `HEAD` `/api/v4/oauth/usage/quotas` (scope `admin`, owner-scoped)
 //!
 //! The subscription directory projects the owner's routing document, any
 //! verified personal Codex record and the catalog of a verified personal
@@ -26,6 +26,7 @@ use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+mod quota;
 mod usage;
 
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
@@ -423,41 +424,14 @@ pub async fn handle(
                     ));
                 }
             };
-            // Subscription coding-plan provider templates (category == "subscription").
-            let plan_keys: std::collections::HashSet<&str> = all_specs()
+            let plan_ids: Vec<String> = all_specs()
                 .iter()
-                .filter_map(|s| {
-                    let obj = s.as_object()?;
-                    if obj.get("method").and_then(Value::as_str) == Some("api_key") {
-                        obj.get("provider_id").and_then(Value::as_str)
-                    } else {
-                        None
-                    }
-                })
+                .filter(|spec| spec["method"] == "plan_key")
+                .filter_map(|spec| spec["provider_id"].as_str().map(str::to_owned))
                 .collect();
-            let has_plan_provider =
-                doc.get("providers")
-                    .and_then(Value::as_array)
-                    .is_some_and(|arr| {
-                        arr.iter().any(|p| {
-                            p.get("provider_id")
-                                .and_then(Value::as_str)
-                                .is_some_and(|pid| plan_keys.contains(pid))
-                        })
-                    });
-            if has_plan_provider {
-                // Live vendor quota metering happens in Python.
-                return None;
-            }
+            let data = quota::project(&Value::Object(doc), &plan_ids);
             Some(v4_conditional_read_response(
-                method,
-                headers,
-                &json!({
-                    "status": "ok",
-                    "readAt": now_seconds() as i64,
-                    "planQuotas": {},
-                }),
-                request_id,
+                method, headers, &data, request_id,
             ))
         }
         _ => {

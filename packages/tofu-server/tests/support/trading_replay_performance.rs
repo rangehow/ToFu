@@ -4,10 +4,12 @@ use super::knowledge_batch_upload::json_response;
 use super::manual_compaction_sql::Sidecar;
 use super::swarm_dispatch::{connect_authority, launch_server};
 use super::*;
-use tofu_contracts::trading_replay_read::{PERFORMANCE_STEPS, RUN_TABLE, STEP_TABLE};
+use tofu_contracts::trading_replay_read::{
+    PERFORMANCE_HEADER, PERFORMANCE_STEPS, RUN_TABLE, STEP_TABLE,
+};
 use tofu_storage_client::contract::{
     trading_replay_step_prefix, trading_row_key, trading_storage_manifest, TRADING_BATCH,
-    TRADING_LIST, TRADING_PUT,
+    TRADING_GET, TRADING_LIST, TRADING_PUT,
 };
 
 const RUN: &str = "00000000-0000-0000-0000-000000000701";
@@ -109,6 +111,35 @@ fn execute(native: bool) {
     assert_eq!(read(RUN, 409)["code"], "trading_replay_report_pending");
     put("empty", make_header(EMPTY_RUN, "running", 0, None));
     put("empty-cancel", make_header(EMPTY_RUN, "cancelled", 1, None));
+    let empty_key = trading_row_key(owner, RUN_TABLE, &[json!(EMPTY_RUN)]).unwrap();
+    let projected = store
+        .query(
+            TRADING_GET,
+            json!({"key":empty_key, (PERFORMANCE_HEADER):true}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(projected["version"], 2, "{projected}");
+    assert_eq!(
+        projected["document"]["row"].get("settled_through"),
+        Some(&Value::Null),
+        "{projected}"
+    );
+    let empty_list = store
+        .query(
+            TRADING_LIST,
+            json!({
+                (PERFORMANCE_STEPS): EMPTY_RUN,
+                "filters":{"logical_table":STEP_TABLE, "owner_user_id":owner},
+                "key_prefix": trading_replay_step_prefix(owner, EMPTY_RUN).unwrap(),
+            })
+            .as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(empty_list, json!([]), "{empty_list}");
     let empty = read(EMPTY_RUN, 200);
     assert_eq!(empty["data"]["equity_curve"], json!([]));
     for field in [

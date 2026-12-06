@@ -15,7 +15,6 @@ export function openResourceRouteCheck(
   resource: ResourceCatalogSelection & { address: string },
   closed: () => void,
   review?: (request: ResourceCatalogReview) => void,
-  ask?: (resource: ResourceCatalogSelection) => void,
 ): () => void {
   const names = new Map(center.nodes.map(node => [node.id, node.name]));
   const sources = [{ value: '', label: names.get('home') ?? 'Home' }];
@@ -64,19 +63,33 @@ export function openResourceRouteCheck(
       } else if (route.state === 'approval_required') {
         result.replaceChildren(createAlert({ variant: 'warning', title: t('devicesPage.resources.routeApproval') }).el);
         const access = parseNetworkResourceReview(route);
-        if (access && 'request' in access && review) {
-          result.append(createButton({
+        if (access && review) {
+          const openReview = (selected: () => ResourceCatalogReview | undefined) => createButton({
             label: t('devicesPage.change.review'), variant: 'primary',
-            onClick: () => { afterClose = () => review(access.request); dialog.close(); },
-          }));
-        } else if (access && ask) {
-          result.append(createButton({
-            label: t('devicesPage.resources.openInChat'), variant: 'secondary',
             onClick: () => {
-              afterClose = () => ask({ ...resource, routeSource: workspace ?? 'Home' });
+              if (run.signal.aborted) return;
+              const request = selected();
+              if (!request) return;
+              afterClose = () => review(request);
               dialog.close();
             },
-          }));
+          });
+          if ('request' in access) {
+            result.append(openReview(() => access.request));
+          } else if (access.prompt === 'tool.chooseNamedServiceEndpoint') {
+            const target = createField({
+              label: t('devicesPage.change.serviceUrl'),
+              choices: [
+                { value: '', label: t(access.prompt) },
+                ...access.choices.map((choice, index) => ({ value: String(index + 1), label: choice.endpoint })),
+              ],
+            });
+            const endpoint = target.control as HTMLSelectElement;
+            const action = openReview(() => access.choices[endpoint.selectedIndex - 1]?.request);
+            action.disabled = true;
+            endpoint.addEventListener('change', () => { action.disabled = !endpoint.value; });
+            result.append(target.el, action);
+          }
         }
       } else {
         throw new Error(t('devicesPage.resources.unavailable'));

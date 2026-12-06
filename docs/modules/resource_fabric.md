@@ -1561,13 +1561,28 @@ reports the destination's command permission, toolchain evidence and shared
 service access. A service awaiting approval names the intended consumer.
 A command permission pending on the new binding is informational until
 cutover. The preview uses the existing placement and grant checks. It creates
-no durable records, copies no files, and initiates no target connection.
+no resource change record, copies no files, and initiates no target connection.
+
+The chat result shows the checked workspace and both nodes with **Move
+workspace** opening the existing review. The same `workspace_move.review_request`
+can be passed to `resource_change` when the owner asks to move. It carries the
+binding address, destination root ID and a digest of the exact source and
+destination identities. Home recomputes it before drafting. A changed root
+requires a new preflight. The conversation action reuses the review for the
+same tool round and request. Any pending network approvals in that result
+name the destination node and open their own existing access review.
 Confirmation still verifies the actual directory, transport, and copy.
+
+The paired-directory fixture adds a 273-byte handoff object to the tool
+result and 86 bytes for its digest field in a draft that uses the handoff.
+Both follow the existing recorded tool result and change lifecycles.
 
 **Alternatives considered.** Checking current placement would use the wrong
 consumer identity. Running a command against the proposed binding would
 conflict with the binding and migration lease. An in-memory projection can
 reuse the command and relay checks while preserving the live address.
+Reconstructing a second move from names can select a changed directory.
+The handoff carries the checked identities into the ordinary move confirmation.
 
 From chat, ask to move a registered workspace to a named destination node.
 `resource_change` accepts `move_workspace` with a `selection` containing the

@@ -198,9 +198,10 @@ export function createToolCardPresentation(ports: ToolPresentationPorts): ToolCa
     renderGenericCardHtml(round, chrome) {
       const view = readToolView(round);
       if (presenter(view) || !SETTLED.has(view.status) || !view.result || view.partial) return '';
-      if (toolResourceReviewPresentation(
+      const resource = toolResourceReviewPresentation(
         view.name, view.status, view.round.executionEffect, view.round.toolContent,
-      ).reviews.length > 0) return '';
+      );
+      if (resource.move || resource.reviews.length > 0) return '';
       const fields = genericFieldsHtml(view.result, context.t, context.markdown);
       if (!fields) return '';
       return cardHtml(view, chrome, chrome.titleHtml, '', fields + debugSection(view, null), 'generic');

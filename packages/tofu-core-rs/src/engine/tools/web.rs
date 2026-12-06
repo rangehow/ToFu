@@ -30,7 +30,7 @@ use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
-use tofu_resource_fabric::{changes::PublicWebReview, network::public_page::PublicWebRead, workspace_execution::CommandServiceReview};
+use tofu_resource_fabric::{network::public_page::PublicWebRead, workspace_execution::CommandServiceReview};
 pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
 use tofu_search_native::evidence::EvidencePage;
 use tofu_search_native::passages::select_relevant_passages;
@@ -2737,7 +2737,7 @@ mod evidence_tests {
         use std::net::TcpListener;
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            changes::PublicWebReviewReason,
+            changes::{PublicWebReview, PublicWebReviewReason},
             network::{public_page::{PublicPage, PublicPageReply}, relay_socket::socket_address},
             NodeId,
         };

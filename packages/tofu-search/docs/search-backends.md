@@ -54,7 +54,17 @@ Firecrawl, Parallel, Tavily or TinyFish (or Claude Agent's model-backed search).
 The provider returns ranked results and LLM-ready excerpts/content; a separate
 `webfetch` tool reads a chosen page. Rate-limit, quota and provider errors fail
 over to another available provider and start a cooldown. No free multi-engine
-fan-out or automatic page-read pass is part of the search call. Parallel's own
+fan-out or automatic page-read pass is part of the search call.
+
+OpenCode Console additionally offers **hosted web search** to a connected
+workspace. A workspace owner enables it once; members need no search API key.
+The workspace is charged **$0.01 per successful search** (failed and rate-limited
+searches are not charged), the provider returns up to eight results with zero
+data retention, and the workspace balance/member spending limits apply. That is
+why an OpenCode client with no personal search key can still search: the
+workspace, not the individual user, is paying. The hosted provider itself is
+proprietary and cannot be self-hosted. Source:
+[Console web search](https://opencode.ai/docs/console/websearch/). Parallel's own
 Search API documents `turbo`/`fast`/`basic`/`advanced` presets, with `fast`
 targeting a one-second budget, cached index content by default, and live fetch
 as a latency-increasing opt-in. Its response is URLs plus compressed excerpts.
@@ -89,12 +99,12 @@ provenance would collapse retrieval and evidence into one unreviewable step.
 
 ## Self-hosted zero-cost stack (2026-12-06)
 
-OpenCode does not necessarily pay for its search providers: the operator
-connects a provider account or sets the provider's API key, and Claude Agent's
-search uses the user's Claude plan. The Exa, Tavily, Parallel, Firecrawl and
-TinyFish indexes are proprietary hosted services; their indexes and ranking
-cannot be self-hosted. No adapter can reproduce their coverage from a local
-process.
+OpenCode has two funding modes: a workspace can enable Console hosted search
+and be charged per successful search, or the operator can connect a provider
+account/API key (Claude Agent search uses the user's Claude plan). The Console
+provider and the Exa, Tavily, Parallel, Firecrawl and TinyFish indexes are
+proprietary hosted services; their indexes and ranking cannot be self-hosted.
+No adapter can reproduce their coverage from a local process.
 
 What can be self-hosted or used without a search bill:
 

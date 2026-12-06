@@ -470,7 +470,9 @@ mod tests {
             "created.txt", b"candidate", identity, temporary,
             &mut |_| fs::write(&file, b"concurrent user file"),
         );
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::AlreadyExists));
+        assert!(matches!(result, Err(error)
+            if error.kind() == io::ErrorKind::AlreadyExists
+                && error.get_ref().is_some_and(|cause| cause.is::<super::super::FileCreationConflict>())));
         assert_eq!(fs::read(&file).unwrap(), b"concurrent user file");
         assert!(!root.join(temporary).exists());
 

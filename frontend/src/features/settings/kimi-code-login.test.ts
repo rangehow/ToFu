@@ -50,6 +50,7 @@ it('lists Kimi with plan-key subscriptions and keeps its account panel reachable
 it('paints a cold Kimi tile from ready directory accounts without opening the detail', async () => {
   document.body.innerHTML = oauthPanel;
   beginSettingsReadSession();
+  syncAntigravityAccountTab('oauth');
   syncSubscriptionTab('oauth');
   await subscriptionPlans.refresh({directory: async () => ({
     revision: 8,
@@ -73,6 +74,7 @@ it('paints a cold Kimi tile from ready directory accounts without opening the de
 it('submits a plan key through the shared revisioned Kimi account command', async () => {
   document.body.innerHTML = oauthPanel;
   beginSettingsReadSession();
+  syncAntigravityAccountTab('oauth');
   syncSubscriptionTab('oauth');
   kimiCodeLogin.render({authenticated: false});
   const transport = vi.mocked(request);

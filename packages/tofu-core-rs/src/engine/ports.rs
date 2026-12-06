@@ -128,6 +128,8 @@ pub struct PreparedHumanGuidance<'a> {
 
 /// Serializes a live tool event through the owning Session and acknowledges
 /// only events committed to the same stream as its tool intent.
+pub(super) const FILE_WRITE_PREPARED: &str = "project_file_write_prepared";
+
 pub type ToolEventPublisher = std::sync::Arc<
     dyn Fn(&'static str, Value) -> Option<std::sync::mpsc::Receiver<bool>> + Send + Sync,
 >;

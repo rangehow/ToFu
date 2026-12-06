@@ -1,7 +1,8 @@
-//! Shared cursor and receipt validation for the immutable trading market archive.
-//! The caller supplies an authenticated storage.v2 query port.
+//! Verify retained market archive identities, including the retired importer's
+//! numeric primary keys. Both replay and HTTP consume the same selected bars.
 
 use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::contract::{trading_list_limit, trading_market_archive};
 
@@ -14,38 +15,88 @@ pub struct ArchiveBar {
     pub change_pct: Option<f64>,
 }
 
-pub struct ArchivePage {
-    pub bars: Vec<ArchiveBar>,
-    pub has_more: bool,
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum BarIdentity {
+    LegacyId(i64),
+    SymbolDate,
+}
+
+enum KeyFamily {
+    SymbolDate,
+    LegacyId,
+}
+
+struct KeyRange {
+    family: KeyFamily,
+    prefix: String,
 }
 
 pub struct ArchiveScan<'a> {
-    symbol: &'a str,
     start: &'a str,
     end: &'a str,
-    prefix: String,
+    ranges: VecDeque<KeyRange>,
     after: Option<String>,
+    selected: BTreeMap<&'a str, BTreeMap<String, (BarIdentity, Option<ArchiveBar>)>>,
 }
 
 impl<'a> ArchiveScan<'a> {
     pub fn new(symbol: &'a str, start: &'a str, end: &'a str) -> Option<Self> {
+        Self::for_symbols([symbol], start, end)
+    }
+
+    pub fn for_symbols(
+        symbols: impl IntoIterator<Item = &'a str>,
+        start: &'a str,
+        end: &'a str,
+    ) -> Option<Self> {
         if !valid_trading_date(start) || !valid_trading_date(end) || start > end {
             return None;
         }
+        let archive = trading_market_archive();
+        let mut ranges = VecDeque::new();
+        let mut prefixes = BTreeSet::new();
+        let mut selected = BTreeMap::new();
+        for symbol in symbols {
+            if selected.insert(symbol, BTreeMap::new()).is_some() {
+                return None;
+            }
+            let prefix = archive.symbol_prefix(symbol)?;
+            if prefixes.insert(prefix.clone()) {
+                ranges.push_back(KeyRange {
+                    family: KeyFamily::SymbolDate,
+                    prefix,
+                });
+            }
+        }
+        if selected.is_empty() {
+            return None;
+        }
+        // All requested symbols share both legacy scans. A fully converted
+        // archive answers each of those ranges with an empty page.
+        ranges.extend(
+            archive
+                .legacy_id_prefixes()
+                .into_iter()
+                .map(|prefix| KeyRange {
+                    family: KeyFamily::LegacyId,
+                    prefix,
+                }),
+        );
         Some(Self {
-            symbol,
             start,
             end,
-            prefix: trading_market_archive().symbol_prefix(symbol)?,
+            ranges,
             after: None,
+            selected,
         })
     }
 
-    pub fn query(&self, actor: u64) -> Map<String, Value> {
+    pub fn query(&self, actor: u64) -> Option<Map<String, Value>> {
+        let range = self.ranges.front()?;
         let archive = trading_market_archive();
         let mut query = Map::from_iter([
             ("user_id".into(), json!(actor)),
-            ("key_prefix".into(), json!(self.prefix)),
+            ("key_prefix".into(), json!(range.prefix)),
             (
                 "filters".into(),
                 json!({"logical_table":archive.table, "owner_user_id":archive.owner}),
@@ -55,26 +106,33 @@ impl<'a> ArchiveScan<'a> {
         if let Some(after) = &self.after {
             query.insert("after_key".into(), json!(after));
         }
-        query
+        Some(query)
     }
 
-    /// A page advances the cursor only after all returned envelopes prove
-    /// their canonical key, archive scope, version and exclusive ordering.
-    pub fn accept(&mut self, receipt: &Value) -> Option<ArchivePage> {
+    /// Advance the current range only after every envelope proves its
+    /// canonical identity, owner, version and exclusive order.
+    pub fn accept(&mut self, receipt: &Value) -> Option<()> {
         let archive = trading_market_archive();
+        let range = self.ranges.front()?;
         let limit = trading_list_limit();
         let page = receipt.as_array().filter(|rows| rows.len() <= limit)?;
         let mut after = self.after.as_deref().unwrap_or_default();
-        let mut bars = Vec::new();
         for receipt in page {
             let document = &receipt["document"];
             let row = document.get("row")?.as_object()?;
             let symbol = row.get("symbol")?.as_str()?;
             let date = row.get("date")?.as_str()?;
             let key = document["key"].as_str()?;
+            let (identity, canonical) = match range.family {
+                KeyFamily::SymbolDate => (BarIdentity::SymbolDate, archive.row_key(symbol, date)?),
+                KeyFamily::LegacyId => {
+                    let id = row.get("id")?.as_i64()?;
+                    (BarIdentity::LegacyId(id), archive.legacy_id_key(id)?)
+                }
+            };
             if key <= after
-                || !key.starts_with(&self.prefix)
-                || archive.row_key(symbol, date).as_deref() != Some(key)
+                || !key.starts_with(&range.prefix)
+                || key != canonical
                 || document["logical_table"] != archive.table
                 || document["owner_user_id"].as_u64() != Some(archive.owner)
                 || document["schema_version"] != 1
@@ -84,29 +142,65 @@ impl<'a> ArchiveScan<'a> {
                 || row
                     .get("user_id")
                     .is_some_and(|owner| owner.as_u64() != Some(archive.owner))
-                || !valid_trading_date(date)
+                || (matches!(range.family, KeyFamily::SymbolDate) && !valid_trading_date(date))
             {
                 return None;
             }
             after = key;
-            if symbol == self.symbol && (self.start..=self.end).contains(&date) {
-                bars.push(ArchiveBar {
-                    date: date.to_owned(),
-                    nav: price(row.get("nav"))?,
-                    open: price(row.get("open"))?,
-                    acc_nav: archived_number(row.get("acc_nav")),
-                    change_pct: archived_number(row.get("change_pct")),
-                });
+            if !(self.start..=self.end).contains(&date) {
+                continue;
+            }
+            if let Some(selected) = self.selected.get_mut(symbol) {
+                if !valid_trading_date(date) {
+                    return None;
+                }
+                if selected
+                    .get(date)
+                    .is_some_and(|(current, _)| *current >= identity)
+                {
+                    continue;
+                }
+                // Current symbol/date keys supersede the old copies. Legacy
+                // stores without their historical unique index can contain
+                // repeated dates. The newest original ID is authoritative.
+                let bar = archive_bar(row, date);
+                selected.insert(date.to_owned(), (identity, bar));
             }
         }
-        if !after.is_empty() {
+        if page.len() == limit {
             self.after = Some(after.to_owned());
+        } else {
+            self.ranges.pop_front();
+            self.after = None;
         }
-        Some(ArchivePage {
-            bars,
-            has_more: page.len() == limit,
-        })
+        Some(())
     }
+
+    pub fn finish(self) -> Option<BTreeMap<&'a str, Vec<ArchiveBar>>> {
+        if !self.ranges.is_empty() {
+            return None;
+        }
+        self.selected
+            .into_iter()
+            .map(|(symbol, dates)| {
+                let bars = dates
+                    .into_values()
+                    .map(|(_, bar)| bar)
+                    .collect::<Option<Vec<_>>>()?;
+                Some((symbol, bars))
+            })
+            .collect()
+    }
+}
+
+fn archive_bar(row: &Map<String, Value>, date: &str) -> Option<ArchiveBar> {
+    Some(ArchiveBar {
+        date: date.to_owned(),
+        nav: price(row.get("nav"))?,
+        open: price(row.get("open"))?,
+        acc_nav: archived_number(row.get("acc_nav")),
+        change_pct: archived_number(row.get("change_pct")),
+    })
 }
 
 pub fn valid_trading_date(raw: &str) -> bool {

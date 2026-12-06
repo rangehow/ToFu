@@ -13002,6 +13002,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/sim/strategies",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Read retained trading strategies and performance",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_strategy_archive.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/transactions",
       "transport": "http",
       "responseContract": "tofu.api/v4",

@@ -34,6 +34,11 @@ order. Unfiltered entries are newest first. A missing session returns 404.
 The storage authorities omit reports and decision text from index pages.
 The route verifies and reads the chosen rows by canonical key.
 
+GET `/api/v4/trading/sim/strategies` lists saved definitions and summarizes
+recorded returns for the same owner. Unknown observations stay null and
+do not enter the measured sample count. A strategy retains its five most
+recent observations in descending timestamp and row ID order.
+
 `TurnProjection.usageComplete` is optional. Explicit `false` means reported
 usage is a paid lower bound and an earlier request remains unreceipted; absence
 does not certify completeness. Continue, checkpoint resume and guidance restore

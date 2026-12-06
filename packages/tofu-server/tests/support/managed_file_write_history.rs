@@ -4,6 +4,7 @@ use super::knowledge_batch_upload::json_response;
 use super::plan_execution::start_plan_resident;
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
+use sha2::{Digest, Sha256};
 use std::net::Shutdown;
 use std::os::unix::fs::MetadataExt;
 use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_turn_record};
@@ -77,9 +78,33 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         connection["tenantId"] = json!(1);
     }
     let client = connect_authority(&root, &connection);
+    let token = "tofu_live_managed_project_file_write_fixture";
+    let credential = json!({
+        "credential_id":"managed-project-file-fixture","owner_user_id":1,
+        "name":"Managed project file write fixture","prefix":"tofu_live_",
+        "secret_hash":format!("{:x}", Sha256::digest(token)), "scopes":["chat"],
+        "rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+    });
+    if let Some(sql) = &sql {
+        sql.seed(
+            "credential.create",
+            credential,
+            "managed-project-file-fixture",
+        );
+    } else {
+        client
+            .command(
+                "credential.create",
+                credential.as_object(),
+                Some("managed-project-file-fixture"),
+                None,
+            )
+            .unwrap();
+    }
     let server = start_server_at_connection(root.clone(), connection, |_, command| {
         command
             .env("TOFU_PROCESS_ROLE", "api")
+            .env("TOFU_AUTH_MODE", "private")
             .env_remove("TOFU_PROJECT_PATH");
     });
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -120,7 +145,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     let (mut resident, log) = start_plan_resident(&root, address);
     let conversation = "managed-file-history";
     let reply = request_with_body(
-        server.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"), None,
+        server.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"), Some(token),
         &json!({
             "commandId":"request-synthetic-edit","message":"Edit the synthetic note in the managed workspace.",
             "conversation":{"allowCreate":true,"title":"Synthetic file write"},
@@ -159,7 +184,7 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                     server.address,
                     "POST",
                     &format!("/api/v4/attempts/{attempt_id}/abort"),
-                    None,
+                    Some(token),
                     "{}",
                 );
                 json_response(&stopped, 200);

@@ -150,6 +150,21 @@ impl ApiStoragePort for Wave5MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
+            "conversation.turn_usage" if payload["conv_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("fixture-subscription-usage-")) =>
+            {
+                Ok(json!({
+                    "turns": [{"apiRounds": [{
+                        "providerId": "oauth_codex",
+                        "subscriptionProvider": "codex",
+                        "usageReceiptId": "fixture-shared-receipt",
+                        "usage": {"input_tokens": 10, "output_tokens": 7},
+                        "cost": {"costUsd": 0.125},
+                        "requestTimestampMs": 1000,
+                    }]}],
+                }))
+            }
             "conversation.turn_usage" => Ok(json!({"turns": []})),
             "conversation.list" => {
                 let guard = self.conversations.lock().unwrap();
@@ -1346,6 +1361,44 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     .await
     .json();
     assert_eq!(codex_subscription(&foreign_directory), (false, 0, 0));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oauth_usage_deduplicates_owned_native_conversation_receipts() {
+    let store = Wave5MockStore::new();
+    {
+        let mut conversations = store.conversations.lock().unwrap();
+        for id in ["fixture-subscription-usage-first", "fixture-subscription-usage-second"] {
+            conversations.insert((1, id.to_owned()), json!({"id": id, "updated_at": 1000}));
+        }
+    }
+    let (server, data_dir, _) = start_wave5_server(Arc::clone(&store)).await;
+    let oauth = data_dir.join("config").join("oauth");
+    std::fs::create_dir_all(&oauth).unwrap();
+    std::fs::write(oauth.join("codex.json"), br#"{"access_token":"fixture-opaque"}"#).unwrap();
+    let path = "/api/v4/oauth/usage";
+    let reply = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    let data = &body["data"];
+    assert_eq!(data["conversationsScanned"], 2);
+    assert_eq!(data["providers"]["codex"]["requests"], 1);
+    assert_eq!(data["providers"]["codex"]["tokens"], 17);
+    assert_eq!(data["providers"]["codex"]["costUsd"], 0.125);
+    assert_eq!(data["source"], "local_record");
+    assert!(!reply.text().contains("fixture-opaque"));
+
+    let foreign = send(
+        server.addr,
+        "GET",
+        path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await;
+    assert_eq!(foreign.status, 200, "{}", foreign.text());
+    assert_eq!(foreign.json()["data"]["conversationsScanned"], 0);
+    assert_eq!(foreign.json()["data"]["providers"], json!({}));
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

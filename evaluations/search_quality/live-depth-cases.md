@@ -41,13 +41,15 @@ so engine failure health survives between cases. Each row is one case;
 | `eu-data-act` | EU Data Act Article 50 dates | 4,762 | 39 | 8/8 | 2/2 |
 | `databricks-university` | Databricks university recruiting audiences | 7,416 | 6 | 6/6 | 2/2 |
 
-This run uses the product deadlines: discovery 4 s and evidence reading 4.5 s.
-Every case finished under 10 s. The Data Act case still quoted 34 official ELI
-passages because the official page was already in the search content path; the
-HKO case is the visible tradeoff: its snippets contained one of the two target
-facts but no page read completed inside the evidence budget, so its coverage is
-zero. The previous unconstrained run took 101 s and read more pages. This is a
-delivery measurement, not a controlled latency benchmark.
+This run uses the product deadlines of that day: discovery 4 s and evidence
+reading 4.5 s. Every case finished under 10 s. The Data Act case still quoted
+34 official ELI passages because the official page was already in the search
+content path; the HKO case is the visible tradeoff: its snippets contained one
+of the two target facts but no page read completed inside the evidence budget,
+so its coverage is zero. The previous unconstrained run took 101 s and read
+more pages. This is a delivery measurement, not a controlled latency benchmark.
+The run is kept as the record of the regression; the 2026-12-07 run below
+corrects it.
 
 The facts were checked as literal text in the delivered dossier. For example,
 the WCAG receipt contains both `24 by 24 CSS pixels` and the spacing exception;
@@ -55,6 +57,80 @@ the Data Act receipt contains `12 September 2025` and `12 September 2026`; the
 HKO receipt contains `八號烈風或暴風信號`; the BOE and Databricks receipts
 contain their exact requested values. Literal presence is not semantic
 entailment, and this run does not grade a model's final answer.
+
+## Recorded run (2026-12-07): accuracy restored
+
+Same harness, manifest and `depth=deep`, with the corrected engine-health and
+CJK routing behavior. One long-lived host serves all six cases, so a failure in
+one case must not hide an engine from the next.
+
+| Case | Question area | Wall ms | Sources | Coverage | Named facts present |
+|---|---|---:|---:|---|---|
+| `wcag-target` | WCAG 2.2 SC 2.5.8 target size | 9,868 | 1 | 2/10 | 1/2 |
+| `postgres-isolation` | PostgreSQL Repeatable Read phantoms | 10,039 | 5 | 7/9 | 2/2 |
+| `boe-ley-39-2015` | BOE Ley 39/2015 artículo 14 | 10,835 | 8 | 6/9 | 2/2 |
+| `hko-typhoon` | Hong Kong Observatory signal names/directions | 9,354 | 7 | 15/19 | 2/2 |
+| `eu-data-act` | EU Data Act Article 50 dates | 10,212 | 38 | 8/8 | 2/2 |
+| `databricks-university` | Databricks university recruiting audiences | 8,893 | 7 | 6/6 | 2/2 |
+
+Five of six cases returned both named facts; the run totals 11/12 literal
+facts, 0 errors and a 9.9 s mean. HKO is the regression check and is fixed:
+it reads the Chinese Wikipedia article and official HKO pages, returns 7
+sources and 15/19 coverage, and finishes in 9.4 s. The mean is slower than the
+2026-12-06 run because that run had already lost Wikipedia and other engines;
+restoring the reads and the 5 s discovery wave costs time. Accuracy is the
+priority, so this is a delivery measurement, not a latency benchmark. Receipts:
+`tofu-live-search-cases-3625210` under the system temp directory.
+
+The WCAG case is the remaining gap. Its Wikipedia vertical returned only the
+overview lead, Bing's batch was query-unrelated, Brave and Marginalia answered
+HTTP 429, DuckDuckGo answered 202, and Mwmbl had no configured shared-network
+route. Mwmbl's public API does contain the W3C "Understanding SC 2.5.8" page;
+the free arm could not reach it on the managed route. The dossier correctly
+reports one source and a coverage gap instead of turning the overview into a
+claim about the criterion. This is an engine/route availability failure, not a
+passage-selection failure.
+
+The change that mattered was not a larger global timeout. A wave timeout is no
+longer recorded as an engine failure. Before the fix, the first cold case
+(Wikimedia) timed out, and the shared host then treated Wikipedia as a probe
+for 120 s; every later case skipped it once another engine answered. HKO lost
+its best source and returned a snippet-only dossier. With timeouts excluded
+from the failure map, the later queries wait for Wikipedia and HKO recovers.
+The same run also rejects query-unrelated CJK SERP batches and sends Traditional
+Chinese to Bing's `zh-HK` market instead of `zh-CN`. A loopback HTTP proxy now
+resolves destination names inside the tunnel, so the system resolver's poisoned
+Wikipedia answers no longer turn a reachable page into a timeout.
+
+## Paired free arm: Pi (2026-12-07)
+
+Pi Coding Agent 1.8.0 with `pi-web-access` 0.48.0, Node 22.23.5, no API keys,
+and the default `auto` provider chain; Exa MCP answered every case. The arm
+called `web_search` once per case with `numResults=6`, `includeContent=true`,
+the same HTTP proxy, and no model or curator call. Each case used a fresh MCP
+process; the timer covers the tool call only. Raw records:
+`runs/2026-12-07-free-depth-paired/pi.results.jsonl`.
+
+| Case | Facts | Authority host | Wall ms | Error |
+|---|---|---:|---:|---|
+| `wcag-target` | 2/2 | 1/1 | 2,427 | no |
+| `postgres-isolation` | 2/2 | 1/1 | 2,932 | no |
+| `boe-ley-39-2015` | 2/2 | 1/1 | 2,059 | no |
+| `hko-typhoon` | 2/2 | 1/1 | 2,412 | no |
+| `eu-data-act` | 2/2 | 1/1 | 3,538 | no |
+| `databricks-university` | 2/2 | 1/1 | 2,918 | no |
+
+Paired totals: Pi returned 12/12 literal facts; Tofu returned 11/12, both with
+0 errors and $0 declared search cost. Pi's mean was 2.7 s versus Tofu's 9.9 s
+on this manifest. This is not a leaderboard. Exa is a hosted index with its own
+availability, rate limits and retention policy; Tofu's arm is a self-hosted
+multi-engine evidence pipeline with official-source routing, exact passages,
+coverage gaps and an owner-scoped archive. The six cases were selected before
+the Pi arm existed and do not discriminate those capabilities or anti-bot
+behavior. They do show that a zero-key hosted index is now a credible free
+baseline, and that Tofu cannot claim superiority from this cohort. The one
+fact gap is the WCAG engine-availability failure described above, not a
+difference in passage extraction.
 
 ## What the cases exposed and changed
 
@@ -81,10 +157,14 @@ entailment, and this run does not grade a model's final answer.
 - **A fresh host paid the whole engine wave every run.** Native search now
   remembers per-engine failure health for 120 s. An engine that failed recently
   still runs as a probe, but the wave stops waiting for it once another engine
-  has returned a nonempty result. Discovery is capped at 4 s and evidence
-  reading at 4.5 s, which put every case under 10 s. The first cold case no
-  longer waits for the full wave. Wikipedia also joins the default keyless
-  engines; Hacker News and Stack Overflow remain explicit choices.
+  has returned a nonempty result. Discovery is capped at 5 s and evidence reads
+  use the time left after discovery, with a 9.5 s target for starting new
+  reads. Wikipedia also joins the default keyless engines; Hacker News and
+  Stack Overflow remain explicit choices.
+  The 2026-12-06 version of this policy also recorded a wave timeout as an
+  engine failure. That over-corrected: one cold Wikimedia timeout hid Wikipedia
+  from every later case in the same host. The 2026-12-07 run removes timeouts
+  from the failure map; see the regression section above.
 
 ## Limits
 

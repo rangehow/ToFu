@@ -98,6 +98,7 @@ impl ManagedSearch {
                     "published": candidate.published_date,
                     "source": candidate.source,
                     "relevance": candidate.relevance,
+                    "content": candidate.full_content,
                 })
             })
             .collect();

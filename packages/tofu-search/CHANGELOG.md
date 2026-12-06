@@ -13,15 +13,32 @@
   literal fact coverage, authority-host hints, latency, errors and declared
   cost. It is a delivery diagnostic, not a leaderboard.
 
-- Native search waves now remember per-engine failure health across calls. An
-  engine that failed within the probe window still runs, but the wave stops
-  once one engine has a nonempty result and every remaining engine is a probe;
-  unfinished probes report `recovery_pending`. Discovery defaults to a 4 s
-  wave; the resident evidence pass reads pages under a 4.5 s budget. All six
-  live cases finished under 10 s; HKO is snippet-only at this budget. Wikipedia
-  is now a default keyless engine; Hacker News and Stack Overflow remain
-  explicit choices. The zero-cost deployment options are recorded in
+- Native search waves now remember per-engine failure health across calls. Only
+  a real engine error enters the 120 s probe window; a request that merely
+  outlives the 5 s discovery wave is not demoted, so one cold start cannot hide
+  an engine from every later query. An engine that failed recently still runs,
+  but the wave stops once one engine has a nonempty result and every remaining
+  engine is a probe. The resident evidence pass stops starting new reads at a
+  9.5 s target after discovery and lets an in-flight read finish. Traditional
+  Chinese queries route to Bing `zh-HK` instead of `zh-CN`, and CJK batches with
+  no subject bigram are rejected as `unrelated_serp`. A loopback HTTP proxy now
+  resolves destination names inside its tunnel, so poisoned system DNS no
+  longer turns a reachable Wikipedia page into a timeout. Five of the six live
+  cases return 2/2 facts; HKO returns 2/2 with 7 sources and 15/19 coverage at
+  9.4 s. WCAG 2.5.8 remains a free-engine availability gap (Bing unrelated,
+  Brave/Marginalia 429, DuckDuckGo 202, Mwmbl no shared route), and the dossier
+  reports that gap instead of promoting the Wikipedia overview. Wikipedia is a
+  default keyless engine; Hacker News and Stack Overflow remain explicit
+  choices. The zero-cost deployment options are recorded in
   `docs/search-backends.md`.
+- The frozen free-depth comparison now has a paired Pi arm. `pi-web-access`
+  0.48.0 with no keys (Exa MCP) and `includeContent` returned 12/12 literal
+  facts, 0 errors and $0 declared cost at a 2.7 s mean; the Tofu self-hosted
+  arm returned 11/12 at a 9.9 s mean. The WCAG gap was an engine-availability
+  failure, not a passage-selection difference. The result is a latency and
+  availability advantage for the hosted free index on this cohort, not a
+  leadership claim. Raw records and configuration are under
+  `evaluations/search_quality/runs/2026-12-07-free-depth-paired/`.
 
 - Depth research now reads unverified discovery candidates up to the caller's
   existing result allowance, labels them `search candidate`, and keeps section

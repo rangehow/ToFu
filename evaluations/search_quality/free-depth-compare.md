@@ -65,6 +65,27 @@ assistant's prose. Do not replace a missing tool result with model memory.
 The comparator does not invoke either product. This keeps provider credentials,
 permissions and billing decisions with the operator.
 
+## Recorded paired run (2026-12-07)
+
+`runs/2026-12-07-free-depth-paired/` keeps both raw JSONL sets and the paired
+report. Tofu used the live Rust harness at `depth=deep`; Pi used
+`pi-web-access` 0.48.0's MCP server with no keys, `web_search`,
+`numResults=6`, `includeContent=true` and the default `auto` chain (Exa MCP
+answered). Both used the same proxy and made no model call.
+
+Pi returned 12/12 literal facts and Tofu returned 11/12, both with 0 errors and
+$0 declared cost. Pi's mean tool time was 2,714 ms; Tofu's was 9,867 ms. Tofu's
+one gap is WCAG 2.5.8, where every free engine was unavailable or irrelevant
+(Bing returned an unrelated batch, Brave and Marginalia 429, DuckDuckGo 202,
+Mwmbl had no shared-network route, and Wikipedia supplied only the overview).
+The hosted Exa arm found the W3C page. That is both a real latency advantage
+and a real availability difference on this cohort, not a passage-extraction
+difference. Tofu's dossier adds exact passages, facets, coverage gaps and
+official-source provenance; the Pi output is a compiled content view with
+source URLs. The six frozen cases do not test the capabilities where those
+differences matter, and the Exa free tier can change. Do not turn this run into
+a leadership claim.
+
 ## Limits
 
 - Literal substring presence is not semantic entailment, answer correctness or

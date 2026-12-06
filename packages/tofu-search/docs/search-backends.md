@@ -81,6 +81,18 @@ claim passages with exact offsets. Sources:
 [pi-wsearch](https://pi.dev/packages/pi-wsearch),
 [pi-web-access](https://github.com/nicobailon/pi-web-access).
 
+**Measured Pi free arm (2026-12-07).** `pi-web-access` 0.48.0's MCP server with
+no API keys answered all six frozen free-depth cases through Exa MCP. A single
+`web_search` per case with `numResults=6` and `includeContent=true` returned
+12/12 literal facts, 1/1 authority host per case, 0 errors, declared cost $0 and
+a mean tool time of 2,714 ms. Tofu's self-hosted arm returned 11/12 facts with 0
+errors and $0, at 9,867 ms mean; its one gap was WCAG 2.5.8, where the free
+engines were unavailable or irrelevant and Mwmbl had no shared-network route.
+The hosted arm is faster and more available on this cohort; the self-hosted arm
+carries exact-passage coverage and official-source routing that this manifest
+does not score. The free tier is a third-party dependency and can change. Raw
+records: `evaluations/search_quality/runs/2026-12-07-free-depth-paired/`.
+
 **Decision candidate, not yet implemented.** Add a latency-first hosted lane for
 deployments that configure a BYOK/gateway provider: request excerpts in the
 search call, return them as evidence immediately, and run free engines only as

@@ -302,14 +302,49 @@ pub fn script_families(text: &str) -> Vec<String> {
     set.into_iter().map(str::to_string).collect()
 }
 
+/// Characters that are conventional in Traditional Chinese but rare in
+/// Simplified Chinese or Japanese. Script, not the UI language, decides which
+/// Bing market can actually read the query.
+fn traditional_chinese_markers(query: &str) -> usize {
+    query
+        .chars()
+        .filter(|ch| "號帶氣廣臺灣這說對麼樣".contains(*ch))
+        .count()
+}
+
+fn simplified_chinese_markers(query: &str) -> usize {
+    query
+        .chars()
+        .filter(|ch| "号带气广这说对么样".contains(*ch))
+        .count()
+}
+
+fn is_kana(ch: char) -> bool {
+    matches!(ch, '\u{3040}'..='\u{30ff}')
+}
+
 /// Map a user UI language code or query script to Bing `(mkt, setlang)`
 /// (`engines/bing.py::_market_for_query`).
+///
+/// The query script wins over a generic `zh` UI language: a Traditional
+/// Chinese query sent to Bing's `zh-CN` market is frequently answered with an
+/// unrelated SERP, while the same query works in `zh-HK`. Text with kana is
+/// Japanese even when the UI language says `zh`.
 pub fn bing_market_for_query(query: &str, language: &str) -> (&'static str, &'static str) {
+    let traditional = traditional_chinese_markers(query);
+    let simplified = simplified_chinese_markers(query);
+    let has_kana = query.chars().any(is_kana);
     let code = language.trim().to_ascii_lowercase().replace('_', "-");
     if !code.is_empty() {
         let base = code.split('-').next().unwrap_or("");
         match base {
-            "zh" => return ("zh-CN", "zh-hans"),
+            "zh" => {
+                return if traditional > simplified {
+                    ("zh-HK", "zh-hant")
+                } else {
+                    ("zh-CN", "zh-hans")
+                };
+            }
             "en" => return ("en-US", "en"),
             "ja" => return ("ja-JP", "ja"),
             "ko" => return ("ko-KR", "ko"),
@@ -324,8 +359,14 @@ pub fn bing_market_for_query(query: &str, language: &str) -> (&'static str, &'st
         .filter(|&ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
         .count();
     let letters = query.chars().filter(|&ch| chars::is_alpha(ch)).count();
-    if cjk > 0 && (letters == 0 || (cjk as f64) / (letters as f64) >= 0.2) {
-        ("zh-CN", "zh-hans")
+    if has_kana {
+        ("ja-JP", "ja")
+    } else if cjk > 0 && (letters == 0 || (cjk as f64) / (letters as f64) >= 0.2) {
+        if traditional > simplified {
+            ("zh-HK", "zh-hant")
+        } else {
+            ("zh-CN", "zh-hans")
+        }
     } else {
         ("en-US", "en")
     }
@@ -1727,7 +1768,16 @@ mod tests {
             bing_market_for_query("大模型推理框架", ""),
             ("zh-CN", "zh-hans")
         );
+        assert_eq!(
+            bing_market_for_query("香港天文台 一號 八號 熱帶氣旋警告 信號 方向", ""),
+            ("zh-HK", "zh-hant")
+        );
+        assert_eq!(
+            bing_market_for_query("香港天文台 一號 八號 熱帶氣旋警告 信號 方向", "zh-CN"),
+            ("zh-HK", "zh-hant")
+        );
         assert_eq!(bing_market_for_query("rust", "ja"), ("ja-JP", "ja"));
+        assert_eq!(bing_market_for_query("東京の天気", ""), ("ja-JP", "ja"));
         assert_eq!(
             bing_accept_language("zh-CN", "zh-hans"),
             "zh-CN, zh-hans;q=0.9, en;q=0.8"

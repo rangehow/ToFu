@@ -7532,5 +7532,8 @@
   "trading.clearHoldings": "表示中の保有銘柄を削除",
   "trading.resumeClearHoldings": "保有銘柄の削除を再開",
   "trading.confirmClearHoldings": "表示中の {count} 件の保有銘柄を削除し、売却を記録しますか？",
-  "trading.clearHoldingsResult": "削除済み {deleted} 件、確認が必要な項目 {conflicts} 件。"
+  "trading.clearHoldingsResult": "削除済み {deleted} 件、確認が必要な項目 {conflicts} 件。",
+  "trading.assetSearch": "銘柄を検索",
+  "trading.assetSearchPartial": "市場カタログの一部を利用できません。",
+  "trading.assetSearchEmpty": "該当する銘柄が見つかりません。"
 }

@@ -62,6 +62,9 @@ subsystems (`onboarding`, `log-clean`, `artifacts`, `cost-popover`,
 Problem: optional pages depended on deleted classic API/vendor assets and
 implicit global initialization. Decision: `frontend/authoring-inputs.json`
 declares host entries once for Vite, publication and server rendering.
+Its authoring digest covers bundle inputs only: test and spec sources
+(`*.test.*`, `*.spec.*`) under `frontend/src` are excluded because Vite never
+imports them, so test-only commits do not force a full graph rebuild.
 `plugin.ts` loads shared fonts and hands `PluginHostV1` ports to the same-mount
 module declared by the page. `plugins/ports.ts` composes the existing endpoint
 registry/transport and locked Markdown parser/sanitizer; `plugins/page.ts`

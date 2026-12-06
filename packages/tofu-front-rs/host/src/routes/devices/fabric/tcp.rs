@@ -158,7 +158,7 @@ impl NativeRoutes {
         };
         let (config, revision) = load_config(self, owner).await?;
         let Some((mut inventory, mut providers)) = self
-            .live_tcp_inventory(owner, consumer.as_ref(), &consumer_id, &config, |candidate| candidate == id)
+            .live_tcp_inventory(owner, consumer.as_ref(), &consumer_id, &config, |candidate| candidate == id, None)
             .await?
         else {
             return Ok(None);
@@ -215,6 +215,7 @@ impl NativeRoutes {
         consumer_id: &NodeId,
         config: &Map<String, Value>,
         includes: impl Fn(&ServiceId) -> bool,
+        evidence: Option<&super::public_page::EgressEvidence>,
     ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
         let tenant = consumer.map_or("", |link| link.tenant.as_str());
         let home = NodeId::parse("home").expect("stable Home identity");
@@ -233,7 +234,7 @@ impl NativeRoutes {
             .as_ref()
             .map(|link| (consumer_id, link.credential.as_str()));
         let Some((mut inventory, mut providers)) = self
-            .egress_provider_inventory(owner, tenant, source, exports)
+            .egress_provider_inventory(owner, tenant, source, exports, evidence)
             .await?
         else {
             return Ok(None);
@@ -256,9 +257,10 @@ impl NativeRoutes {
         consumer_id: &NodeId,
         config: &Map<String, Value>,
         ids: &std::collections::BTreeSet<ServiceId>,
+        evidence: Option<&super::public_page::EgressEvidence>,
     ) -> tofu_resource_fabric::error::Result<()> {
         use tofu_resource_fabric::error::{codes, FabricError};
-        let current = self.live_tcp_inventory(owner, consumer, consumer_id, config, |id| ids.contains(id))
+        let current = self.live_tcp_inventory(owner, consumer, consumer_id, config, |id| ids.contains(id), evidence)
             .await.map_err(|_| FabricError::new(codes::NETWORK_UNAVAILABLE, "The TCP service inventory is unavailable."))?;
         let now = now_millis() as f64 / 1000.0;
         for id in ids {

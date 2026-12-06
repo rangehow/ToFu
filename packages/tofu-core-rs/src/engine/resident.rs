@@ -2870,18 +2870,26 @@ impl ControlHandler for ResidentControlHandler {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 let cancel = CancelToken::new();
+                let viewer = request.params["viewer_task_id"].as_str().ok_or("control_refused")?;
                 crate::engine::tools::paper_build::run_for_owner(
                     mcp,
                     storage,
                     request.owner_id,
                     conversation,
-                    "control",
+                    viewer,
                     project,
                     server,
                     main,
                     &cancel,
+                    Some(viewer),
                 )
-                .map_err(|error| format!("paper_build: {error}"))
+                .map_err(|error| {
+                    if error.code.as_deref() == Some(tofu_contracts::paper_build_viewer::CANCELLED_CODE) {
+                        tofu_contracts::paper_build_viewer::CANCELLED_CODE.to_owned()
+                    } else {
+                        format!("paper_build: {error}")
+                    }
+                })
             }
             _ => Err("control_refused".into()),
         }
@@ -3027,7 +3035,9 @@ fn is_valid_params(method: &str, task_id: &str, params: &Map<String, Value>) -> 
                 })
         }
         "paper_build" => {
-            params.len() == 4
+            params.len() == 5
+                && params.get("viewer_task_id").and_then(Value::as_str)
+                    .is_some_and(tofu_contracts::paper_build_viewer::valid_task_id)
                 && params
                     .get("project_id")
                     .and_then(Value::as_str)
@@ -3373,7 +3383,8 @@ fn serve_connection(mut stream: TcpStream, shared: &ServerShared, handler: &dyn 
                                     code.as_str(),
                                     "control_refused" | "control_unavailable" | "control_failed"
                                         | "invalid_browser_poll" | "browser_upgrade_required" | "browser_bridge_unavailable"
-                                ) =>
+                                ) || (req.method == "paper_build"
+                                    && code == tofu_contracts::paper_build_viewer::CANCELLED_CODE) =>
                             {
                                 (Value::Null, Some(code))
                             }

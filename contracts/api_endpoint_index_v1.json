@@ -7389,7 +7389,7 @@
       "path": "/api/v4/optimizer/run-now",
       "transport": "http",
       "responseContract": "tofu.api/v4",
-      "summary": "Run the optimizer pipeline now",
+      "summary": "Run the Daily Optimizer for review",
       "tags": [
         "optimizer"
       ],
@@ -7399,8 +7399,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "run_now"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_run_now"
     },
     {
       "method": "GET",

@@ -7,13 +7,11 @@
 //! - `GET` / `HEAD` `/api/v4/oauth/usage` (scope `admin`, owner-scoped)
 //! - `GET` / `HEAD` `/api/v4/oauth/usage/quotas` (scope `admin`, zero-plan fast-path)
 //!
-//! Dynamic fallthrough invariant:
-//! - Serves clean/empty and standard owner-scoped `model_routing.get` documents
-//!   natively directly over `tofu-storage-client`.
-//! - The empty-state read applies only to the request owner's state. The host's
-//!   local OAuth files and Antigravity cache are personal-mode inputs.
-//! - Populated accounts or conversations require full token-store or usage
-//!   aggregation, so the empty-state read declines those documents.
+//! The subscription directory projects the owner's routing document and any
+//! verified personal Codex record. The remaining personal file providers and
+//! Antigravity cache use their own account authorities.
+//! Inventory and usage use the native empty-state projections for owners
+//! without populated subscription accounts or attributed conversations.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -29,6 +27,8 @@ use std::sync::OnceLock;
 
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;
+const HOST_OAUTH_TOKEN_FILES: &[&str] = &["claude.json", "codex.json", "kimi.json"];
+const CLAUDE_KIMI_TOKEN_FILES: &[&str] = &["claude.json", "kimi.json"];
 
 fn specs_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
@@ -50,15 +50,17 @@ fn find_spec(provider: &str) -> Option<&'static Map<String, Value>> {
         .find(|s| s.get("provider_id").and_then(Value::as_str) == Some(provider))
 }
 
-fn has_local_oauth_token_files(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+fn has_local_oauth_token_files(
+    routes: &NativeRoutes,
+    principal: Option<&AuthContext>,
+    token_files: &[&str],
+) -> bool {
     let Some(ctx) = principal.filter(|ctx| super::oauth::can_use_host_oauth_files(routes, ctx)) else {
         return false;
     };
     let oauth_dir = routes.config_dir().join("oauth");
-    for name in ["claude.json", "codex.json", "kimi.json"] {
-        if oauth_dir.join(name).is_file() {
-            return true;
-        }
+    if token_files.iter().any(|name| oauth_dir.join(name).is_file()) {
+        return true;
     }
     super::oauth::supports_antigravity(routes, ctx)
         && super::oauth::antigravity_cache_path(&routes.data_dir()).is_file()
@@ -82,63 +84,6 @@ fn document_has_subscription_state(doc: &Map<String, Value>) -> bool {
     doc.get("subscription_tiers")
         .and_then(Value::as_object)
         .is_some_and(|m| !m.is_empty())
-}
-
-fn build_empty_directory(revision: i64) -> Value {
-    let mut subscriptions = Vec::with_capacity(all_specs().len());
-    for spec in all_specs().iter().filter_map(Value::as_object) {
-        let provider_id = spec
-            .get("provider_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let preset = spec.get("api_credit_preset").and_then(Value::as_object);
-        let credit_pid = spec
-            .get("credit_provider_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let default_base_url = preset
-            .and_then(|p| p.get("default_base_url"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-
-        let api_credit = json!({
-            "supported": true,
-            "provider_id": credit_pid,
-            "label": preset.and_then(|p| p.get("label")).cloned().unwrap_or_else(|| json!("API")),
-            "default_base_url": default_base_url,
-            "protocol": preset.and_then(|p| p.get("protocol")).cloned().unwrap_or_else(|| json!("openai_chat")),
-            "key_console_url": preset.and_then(|p| p.get("key_console_url")).cloned().unwrap_or_else(|| json!("")),
-            "requires_custom_base_url": preset.and_then(|p| p.get("requires_custom_base_url")).cloned().unwrap_or(Value::Bool(default_base_url.is_empty())),
-            "configured_base_url": default_base_url,
-            "connected": false,
-            "account_count": 0,
-            "ready_account_count": 0,
-            "model_count": 0,
-        });
-
-        subscriptions.push(json!({
-            "provider": provider_id,
-            "name": spec.get("name").cloned().unwrap_or_else(|| json!("")),
-            "brand": spec.get("brand").cloned().unwrap_or_else(|| json!("")),
-            "method": spec.get("method").cloned().unwrap_or_else(|| json!("oauth")),
-            "multi_account": spec.get("multi_account").cloned().unwrap_or(Value::Bool(false)),
-            "access_methods": spec.get("access_methods").cloned().unwrap_or_else(|| json!([])),
-            "api_credit": api_credit,
-            "connected": false,
-            "account_count": 0,
-            "ready_account_count": 0,
-            "default_account_id": Value::Null,
-            "model_count": 0,
-            "key_console_url": spec.get("key_console_url").cloned().unwrap_or_else(|| json!("")),
-            "terms_url": spec.get("terms_url").cloned().unwrap_or_else(|| json!("")),
-            "selectedTier": Value::Null,
-        }));
-    }
-    json!({
-        "revision": revision,
-        "subscriptions": subscriptions,
-        "tierSelections": {},
-    })
 }
 
 fn round_dp(value: f64, places: u32) -> f64 {
@@ -365,7 +310,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, principal) {
+            if has_local_oauth_token_files(routes, principal, CLAUDE_KIMI_TOKEN_FILES) {
                 return None;
             }
             let mut payload = Map::new();
@@ -390,13 +335,25 @@ pub async fn handle(
                     return Some(v4_storage_problem(method, &err, path, request_id, false));
                 }
             };
-            if document_has_subscription_state(&doc) {
-                return None;
+            let mut local_tokens = Map::new();
+            if let Some(status) =
+                super::oauth_ext::owned_host_codex_status(routes, owner, principal?).await
+            {
+                local_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
             }
+            let directory = tofu_oauth::accounts::project_directory(
+                &Value::Object(doc),
+                revision,
+                all_specs(),
+                &local_tokens,
+                0,
+                false,
+                now_seconds(),
+            );
             Some(v4_conditional_read_response(
                 method,
                 headers,
-                &build_empty_directory(revision),
+                &directory,
                 request_id,
             ))
         }
@@ -430,7 +387,7 @@ pub async fn handle(
                     request_id,
                 ));
             };
-            if has_local_oauth_token_files(routes, principal) {
+            if has_local_oauth_token_files(routes, principal, HOST_OAUTH_TOKEN_FILES) {
                 return None;
             }
             let mut payload = Map::new();
@@ -509,7 +466,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, principal) {
+            if has_local_oauth_token_files(routes, principal, HOST_OAUTH_TOKEN_FILES) {
                 return None;
             }
             let mut payload = Map::new();

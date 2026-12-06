@@ -1628,7 +1628,7 @@ impl NativeRoutes {
             return Some(response);
         }
         if let Some(response) =
-            trading_replays::handle(self, method, path, principal, request_id).await
+            trading_replays::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

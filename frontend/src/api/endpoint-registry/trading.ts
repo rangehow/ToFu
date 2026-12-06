@@ -89,6 +89,7 @@ export interface TradingReplayJob {
   run_id: string;
   status: 'queued' | 'running' | 'complete' | 'failed' | 'cancelled';
   cancel_requested: boolean;
+  report_available?: boolean;
 }
 
 interface TradingStrategyRecord {
@@ -197,6 +198,17 @@ export interface TradingReplayStatus {
   status: 'running' | 'complete' | 'cancelled';
 }
 
+interface TradingReplayBenchmark {
+  run_id: string;
+  index_id: string;
+  index_name: string;
+  source: 'retained_archive';
+  benchmark_return_pct: number | null;
+  replay_return_pct: number | null;
+  alpha_pct: number | null;
+  curve: Array<{date: string; equity: number; index_close: number; index_equity: number | null}>;
+}
+
 export interface TradingReplayPerformance {
   run_id: string;
   status: 'complete' | 'cancelled';
@@ -208,6 +220,15 @@ export interface TradingReplayPerformance {
     peak_date: string;
     trough_date: string;
     periods_to_trough: number;
+  } | null;
+  risk?: {
+    annualized_return_pct: number | null;
+    annualized_volatility_pct: number;
+    sharpe_ratio: number;
+    sortino_ratio: number;
+    calmar_ratio: number | null;
+    profit_factor: number | null;
+    win_rate_pct: number;
   } | null;
   total_fees: number;
   closed_trades: number;
@@ -311,6 +332,9 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     ),
     replayPerformance: (runId: string, signal?: AbortSignal) => request<TradingReplayPerformance>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/performance`, {method: 'GET', parse: 'json', signal},
+    ),
+    replayBenchmark: (runId: string, signal?: AbortSignal) => request<TradingReplayBenchmark>(
+      `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/benchmark`, {method: 'GET', parse: 'json', signal},
     ),
     replayDay: (runId: string, date: string, signal?: AbortSignal) => request<TradingReplayDay>(
       `${_TRADING_BASE}/replays/${encodeURIComponent(runId)}/days/${encodeURIComponent(date)}`,

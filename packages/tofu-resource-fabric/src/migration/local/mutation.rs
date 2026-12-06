@@ -1,6 +1,7 @@
 //! Confined atomic writes on a registered POSIX filesystem.
 
 use super::{
+    open_regular_file,
     invalid, open_relative_directory, permissions, reject_special_modes, FileAccess,
     ScopedFilesystem,
 };
@@ -174,11 +175,7 @@ pub(super) fn replace_journaled_file(
     stage_name: &str,
     before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
 ) -> io::Result<String> {
-    if !stage_name.strip_prefix(".tofu_atomic_").is_some_and(|suffix| {
-        suffix.len() == 32 && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    }) {
-        return Err(invalid("Invalid project write stage name"));
-    }
+    require_stage_name(stage_name)?;
     scope.require(FileAccess::Write(relative))?;
     let (directory, name) = scope.parent(relative, false)?;
     publish_at(
@@ -188,6 +185,65 @@ pub(super) fn replace_journaled_file(
         Some((scope, relative)),
         Some((stage_name, before_publish)),
     )
+}
+
+fn require_stage_name(stage: &str) -> io::Result<()> {
+    if !stage.strip_prefix(".tofu_atomic_").is_some_and(|suffix| {
+        suffix.len() == 32 && suffix.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    }) {
+        return Err(invalid("Invalid project write stage name"));
+    }
+    Ok(())
+}
+
+pub(super) fn resume_journaled_file(
+    scope: &ScopedFilesystem<'_>,
+    relative: &str,
+    previous: &[u8],
+    content: &[u8],
+    stage: &str,
+    staged_identity: [u64; 2],
+) -> io::Result<()> {
+    require_stage_name(stage)?;
+    scope.require(FileAccess::Write(relative))?;
+    let (directory, name) = scope.parent(relative, false)?;
+    if stage == name {
+        return Err(invalid("The file name is reserved for its write stage"));
+    }
+    flock(&directory, FlockOperation::LockExclusive)?;
+    let current = open_regular_file(&directory, name)?;
+    let before = fstat(&current)?;
+    let staged = open_regular_file(&directory, stage)?;
+    let staged_before = fstat(&staged)?;
+    reject_special_modes(before.st_mode)?;
+    reject_special_modes(staged_before.st_mode)?;
+    if before.st_nlink != 1
+        || staged_before.st_nlink != 1
+        || permissions(before.st_mode) != permissions(staged_before.st_mode)
+        || [staged_before.st_dev as u64, staged_before.st_ino as u64] != staged_identity
+        || !matches_image(&current, previous)?
+        || !matches_image(&staged, content)?
+    {
+        return Err(changed());
+    }
+    scope.require(FileAccess::Write(relative))?;
+    scope.check_parent(relative, &directory)?;
+    if !same_entry(&before, &statat(&directory, name, AtFlags::SYMLINK_NOFOLLOW)?)
+        || !same_entry(&staged_before, &statat(&directory, stage, AtFlags::SYMLINK_NOFOLLOW)?)
+    {
+        return Err(changed());
+    }
+    renameat(&directory, stage, &directory, name)?;
+    rustix::fs::fsync(directory)?;
+    Ok(())
+}
+
+fn matches_image(file: &File, expected: &[u8]) -> io::Result<bool> {
+    use sha2::{Digest, Sha256};
+
+    let digest: [u8; 32] = Sha256::digest(expected).into();
+    Ok(file.metadata()?.len() == expected.len() as u64
+        && file_digest(file.take(expected.len() as u64 + 1))? == digest)
 }
 
 enum FileSource<'a> {

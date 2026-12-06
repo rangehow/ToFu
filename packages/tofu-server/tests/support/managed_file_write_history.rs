@@ -42,11 +42,59 @@ fn tofudb_managed_write_lost_ack_replays_only_confirmation() {
     verify(false, Confirmation::Lost);
 }
 
+#[test]
+fn sqlite_managed_single_file_undo_restores_exact_image() {
+    verify(true, Confirmation::Undo);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_undo_restores_exact_image() {
+    verify(false, Confirmation::Undo);
+}
+
+#[test]
+fn sqlite_managed_single_file_undo_reconciles_after_api_restart() {
+    verify(true, Confirmation::UndoRestart);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_undo_reconciles_after_api_restart() {
+    verify(false, Confirmation::UndoRestart);
+}
+
+#[test]
+fn sqlite_managed_single_file_redo_restores_exact_image() {
+    verify(true, Confirmation::Redo);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_redo_restores_exact_image() {
+    verify(false, Confirmation::Redo);
+}
+
+#[test]
+fn sqlite_managed_single_file_redo_reconciles_after_api_restart() {
+    verify(true, Confirmation::RedoRestart);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_redo_reconciles_after_api_restart() {
+    verify(false, Confirmation::RedoRestart);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
     Cancelled,
     Lost,
+    Undo,
+    UndoRestart,
+    Redo,
+    RedoRestart,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -101,12 +149,15 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             )
             .unwrap();
     }
-    let server = start_server_at_connection(root.clone(), connection, |_, command| {
-        command
-            .env("TOFU_PROCESS_ROLE", "api")
-            .env("TOFU_AUTH_MODE", "private")
-            .env_remove("TOFU_PROJECT_PATH");
-    });
+    let start_api = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "private")
+                .env_remove("TOFU_PROJECT_PATH");
+        })
+    };
+    let mut server = start_api();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (proceed, started) = mpsc::channel();
@@ -321,6 +372,207 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    if matches!(
+        confirmation,
+        Confirmation::Undo
+            | Confirmation::UndoRestart
+            | Confirmation::Redo
+            | Confirmation::RedoRestart
+    ) {
+        let endpoint =
+            format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
+        let request = json!({
+            "commandId":"undo-synthetic-file-write", "expectedProjectionRevision":turn["projectionRevision"],
+        });
+        let post = move |address, endpoint: &str, request: &Value| {
+            request_with_body(address, "POST", endpoint, Some(token), &request.to_string())
+        };
+        let local_file = workspace.join("synthetic-notes.txt");
+        let mut stale = request.clone();
+        stale["expectedProjectionRevision"] =
+            json!(turn["projectionRevision"].as_u64().unwrap() - 1);
+        let stale = post(server.address, &endpoint, &stale);
+        assert!(
+            stale.starts_with("HTTP/1.1 409") && stale.contains("stale_projection"),
+            "{stale}"
+        );
+        let foreign = format!(
+            "/api/v4/conversations/another-owner-context/turns/{turn_id}/file-changes/undo"
+        );
+        let foreign = post(server.address, &foreign, &request);
+        assert!(foreign.starts_with("HTTP/1.1 404"), "{foreign}");
+        let outside = root.join("foreign-file.txt");
+        std::fs::write(&outside, b"updated fixture line\n").unwrap();
+        let saved_original = workspace.join("saved-synthetic-notes.txt");
+        std::fs::rename(&local_file, &saved_original).unwrap();
+        std::os::unix::fs::symlink(&outside, &local_file).unwrap();
+        let confined = post(server.address, &endpoint, &request);
+        assert!(
+            confined.starts_with("HTTP/1.1 409") && confined.contains("file_history_image_changed"),
+            "{confined}"
+        );
+        assert_eq!(std::fs::read(&outside).unwrap(), b"updated fixture line\n");
+        std::fs::remove_file(&local_file).unwrap();
+        std::fs::rename(saved_original, &local_file).unwrap();
+        std::fs::write(&local_file, b"an unrelated local edit\n").unwrap();
+        let changed = post(server.address, &endpoint, &request);
+        assert!(
+            changed.starts_with("HTTP/1.1 409") && changed.contains("file_history_image_changed"),
+            "{changed}"
+        );
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"an unrelated local edit\n"
+        );
+        std::fs::write(&local_file, b"updated fixture line\n").unwrap();
+
+        let restart_before_settlement =
+            |server: &mut RunningServer,
+             endpoint: &str,
+             request: &Value,
+             settling_state: &'static str,
+             pending_state: &str,
+             pending_content: &[u8]| {
+                let (arrived, waiting) = mpsc::channel();
+                let (release, permit) = mpsc::channel();
+                *authority.pause.lock().unwrap() = Some(PausedStorageCommand {
+                    operation: "turn.projection.update",
+                    kind: Some(settling_state),
+                    disconnect: true,
+                    arrived,
+                    release: permit,
+                });
+                let mut disconnected = TcpStream::connect(server.address).unwrap();
+                let body = request.to_string();
+                write!(
+                disconnected,
+                "POST {endpoint} HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(),
+            ).unwrap();
+                let command = waiting
+                    .recv_timeout(FIXTURE_STARTUP_TIMEOUT)
+                    .unwrap()
+                    .unwrap();
+                assert!(!command.is_empty());
+                assert_eq!(std::fs::read(&local_file).unwrap(), pending_content);
+                assert_eq!(
+                    read_turn_record(&client, 1, conversation, turn_id).unwrap()["projection"]
+                        ["fileChanges"]["state"],
+                    pending_state
+                );
+                server.child.kill().unwrap();
+                server.child.wait().unwrap();
+                release.send(()).unwrap();
+                drop(disconnected);
+                *server = start_api();
+            };
+        if confirmation == Confirmation::UndoRestart {
+            restart_before_settlement(
+                &mut server,
+                &endpoint,
+                &request,
+                "undone",
+                "undoing",
+                b"original fixture line\n",
+            );
+        }
+        let restored = json_response(&post(server.address, &endpoint, &request), 200);
+        assert_eq!(block["undoAvailable"], true, "{block}");
+        assert_eq!(restored["effect"]["undone"], 1, "{restored}");
+        assert_eq!(
+            restored["turn"]["projection"]["fileChanges"]["state"], "undone",
+            "{restored}"
+        );
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"original fixture line\n"
+        );
+
+        if matches!(confirmation, Confirmation::Redo | Confirmation::RedoRestart) {
+            let endpoint =
+                format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
+            let request = json!({
+                "commandId":"redo-synthetic-file-write",
+                "expectedProjectionRevision":restored["turn"]["projectionRevision"],
+            });
+            if confirmation == Confirmation::RedoRestart {
+                let images = journal.join("undo-commands-v1");
+                let witness = images.join(format!(
+                    "{}.redo-image.json",
+                    prepared["changeId"].as_str().unwrap()
+                ));
+                let withheld = images.join("withheld-redo-evidence");
+                std::fs::rename(&witness, &withheld).unwrap();
+                let unavailable = json_response(&post(server.address, &endpoint, &request), 501);
+                assert_eq!(unavailable["code"], "file_history_mutation_unsupported");
+                assert_eq!(
+                    std::fs::read(&local_file).unwrap(),
+                    b"original fixture line\n"
+                );
+                std::fs::rename(&withheld, &witness).unwrap();
+
+                let mut stale = request.clone();
+                stale["expectedProjectionRevision"] =
+                    json!(restored["turn"]["projectionRevision"].as_u64().unwrap() - 1);
+                json_response(&post(server.address, &endpoint, &stale), 409);
+                std::fs::write(&local_file, b"edited after undo\n").unwrap();
+                let conflict = json_response(&post(server.address, &endpoint, &request), 409);
+                assert_eq!(conflict["code"], "file_history_image_changed");
+                assert_eq!(std::fs::read(&local_file).unwrap(), b"edited after undo\n");
+                std::fs::write(&local_file, b"original fixture line\n").unwrap();
+                restart_before_settlement(
+                    &mut server,
+                    &endpoint,
+                    &request,
+                    "applied",
+                    "redoing",
+                    b"updated fixture line\n",
+                );
+            }
+            let redone = json_response(&post(server.address, &endpoint, &request), 200);
+            assert_eq!(redone["effect"]["redone"], 1, "{redone}");
+            assert_eq!(
+                redone["turn"]["projection"]["fileChanges"]["state"], "applied",
+                "{redone}"
+            );
+            assert_eq!(
+                std::fs::read(&local_file).unwrap(),
+                b"updated fixture line\n"
+            );
+
+            std::fs::write(&local_file, b"the next synthetic edit\n").unwrap();
+            let replay = json_response(&post(server.address, &endpoint, &request), 200);
+            assert_eq!(replay["idempotentReplay"], true, "{replay}");
+            assert_eq!(replay["effect"], redone["effect"]);
+            let inverse_commands = std::fs::read_dir(journal.join("undo-commands-v1"))
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|row| row.file_name().to_string_lossy().ends_with(".applied.json"))
+                .count();
+            assert_eq!(inverse_commands, 2);
+            assert_eq!(
+                std::fs::read(&local_file).unwrap(),
+                b"the next synthetic edit\n"
+            );
+            return;
+        }
+
+        // A retry should return the historical outcome without touching a later edit.
+        std::fs::write(&local_file, b"later synthetic user edit\n").unwrap();
+        let replay = json_response(&post(server.address, &endpoint, &request), 200);
+        assert_eq!(replay["idempotentReplay"], true, "{replay}");
+        assert_eq!(replay["effect"], restored["effect"], "{replay}");
+        assert_eq!(
+            std::fs::read(&local_file).unwrap(),
+            b"later synthetic user edit\n"
+        );
+        let committed = std::fs::read_dir(journal.join("undo-commands-v1"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|row| row.file_name().to_string_lossy().ends_with(".applied.json"))
+            .count();
+        assert_eq!(committed, 1);
+    }
     if confirmation == Confirmation::Lost {
         let seen = authority.seen.lock().unwrap();
         let commands = seen

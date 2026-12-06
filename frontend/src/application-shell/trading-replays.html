@@ -234,12 +234,56 @@
           <dt data-i18n="trading.simFees">费用</dt>
           <dd data-field="fees"></dd>
         </dl>
+        <dl id="tradingReplayRisk" hidden>
+          <dt data-i18n="trading.annualizedReturn">年化收益率</dt>
+          <dd data-field="annualized_return_pct"></dd>
+          <dt data-i18n="trading.annualizedVolatility">年化波动率</dt>
+          <dd data-field="annualized_volatility_pct"></dd>
+          <dt data-i18n="trading.sharpeRatio">夏普比率</dt>
+          <dd data-field="sharpe_ratio"></dd>
+          <dt data-i18n="trading.sortinoRatio">索提诺比率</dt>
+          <dd data-field="sortino_ratio"></dd>
+          <dt data-i18n="trading.calmarRatio">卡玛比率</dt>
+          <dd data-field="calmar_ratio"></dd>
+          <dt data-i18n="trading.profitFactor">盈亏比</dt>
+          <dd data-field="profit_factor"></dd>
+          <dt data-i18n="trading.winRate">胜率</dt>
+          <dd data-field="win_rate_pct"></dd>
+        </dl>
         <div class="trading-table">
           <table data-i18n-aria-label="trading.replayPerformance">
             <thead><tr>
               <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
               <th scope="col" data-i18n="trading.replayDailyEquity">净值</th>
               <th scope="col" data-i18n="trading.availableCash">可用现金</th>
+            </tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </section>
+    </details>
+    <details id="tradingReplayBenchmark" class="trading-panel" hidden>
+      <summary class="ui-disclosure" data-i18n="trading.replayBenchmark">指数基准</summary>
+      <p role="status"></p>
+      <section class="trading-replay-result" hidden>
+        <dl>
+          <dt data-i18n="trading.replayBenchmark">指数基准</dt>
+          <dd data-field="index"></dd>
+          <dt data-i18n="trading.replayReturn">回放收益率</dt>
+          <dd data-field="replay"></dd>
+          <dt data-i18n="trading.replayBenchmarkReturn">基准收益率</dt>
+          <dd data-field="benchmark"></dd>
+          <dt data-i18n="trading.replayBenchmarkAlpha">相对基准超额收益率</dt>
+          <dd data-field="alpha"></dd>
+        </dl>
+        <p data-benchmark-empty hidden></p>
+        <div class="trading-table">
+          <table data-i18n-aria-label="trading.replayBenchmark">
+            <thead><tr>
+              <th scope="col" data-i18n="trading.transactionDate">交易日期</th>
+              <th scope="col" data-i18n="trading.replayDailyEquity">净值</th>
+              <th scope="col" data-i18n="trading.replayBenchmarkClose">指数收盘点位</th>
+              <th scope="col" data-i18n="trading.replayBenchmarkEquity">基准净值</th>
             </tr></thead>
             <tbody></tbody>
           </table>

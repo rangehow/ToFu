@@ -7,9 +7,13 @@ use tofu_contracts::generated_api_v1::{
     GetTradingReplayPerformanceResponseN200Data as Performance,
     GetTradingReplayPerformanceResponseN200DataDrawdown as Drawdown,
     GetTradingReplayPerformanceResponseN200DataEquityCurveItem as CurvePoint,
+    GetTradingReplayPerformanceResponseN200DataRisk as RiskView,
     GetTradingReplayPerformanceResponseN200DataStatus as TerminalStatus,
 };
-use tofu_contracts::{trading_equity::maximum_drawdown, trading_replay_read::EquityObservation};
+use tofu_contracts::{
+    trading_equity::{backtest_risk, maximum_drawdown},
+    trading_replay_read::EquityObservation,
+};
 use tofu_storage_client::{
     contract::canonical_trading_run_id, trading_archive::valid_trading_date,
 };
@@ -21,14 +25,31 @@ pub(super) async fn read(
     header: &Value,
     version: u64,
 ) -> Result<Value, ReadError> {
+    let status = match header["state"]["status"].as_str() {
+        Some("complete") => TerminalStatus::Complete,
+        Some("cancelled") => TerminalStatus::Cancelled,
+        _ => return Err(ReadError::InvalidReceipt),
+    };
+    let observed = settled_observations(routes, owner, run_id, header, version).await?;
+    let report = summarize(run_id, status, &observed).ok_or(ReadError::InvalidReceipt)?;
+    serde_json::to_value(report).map_err(|_| ReadError::InvalidReceipt)
+}
+
+pub(super) async fn settled_observations(
+    routes: &NativeRoutes,
+    owner: u64,
+    run_id: &str,
+    header: &Value,
+    version: u64,
+) -> Result<Vec<EquityObservation>, ReadError> {
     let status = header["state"]["status"]
         .as_str()
         .ok_or(ReadError::InvalidReceipt)?;
     // The header has one version for creation, one per accepted day, and
     // one extra for cancellation when it freezes the settled frontier.
-    let (terminal, lifecycle_writes) = match status {
-        "complete" => (TerminalStatus::Complete, 1),
-        "cancelled" => (TerminalStatus::Cancelled, 2),
+    let lifecycle_writes = match status {
+        "complete" => 1,
+        "cancelled" => 2,
         _ => return Err(ReadError::InvalidReceipt),
     };
     let expected_days = version
@@ -92,8 +113,7 @@ pub(super) async fn read(
     {
         return Err(ReadError::InvalidReceipt);
     }
-    let report = summarize(run_id, terminal, &observed).ok_or(ReadError::InvalidReceipt)?;
-    serde_json::to_value(report).map_err(|_| ReadError::InvalidReceipt)
+    Ok(observed)
 }
 
 fn summarize(
@@ -109,18 +129,34 @@ fn summarize(
         )?),
         _ => None,
     };
-    let drawdown = if observed.is_empty() {
-        None
-    } else {
+    let (drawdown, risk) = if let Some(last) = last {
         let dates: Vec<_> = observed.iter().map(|day| day.date.as_str()).collect();
         let equity: Vec<_> = observed.iter().map(|day| day.equity).collect();
         let result = maximum_drawdown(&equity, &dates).ok()?;
-        Some(Drawdown {
+        let drawdown = Drawdown {
             percent: Number::from_f64(result.fraction * 100.0)?,
             peak_date: result.peak_date.into(),
             trough_date: result.trough_date.into(),
             periods_to_trough: i64::try_from(result.periods_to_trough).ok()?,
-        })
+        };
+        let risk = backtest_risk(&equity, result.fraction)
+            .ok()
+            .and_then(|risk| {
+                Some(RiskView {
+                    annualized_return_pct: risk.annualized_return_pct.and_then(Number::from_f64),
+                    annualized_volatility_pct: Number::from_f64(risk.annualized_volatility_pct)?,
+                    sharpe_ratio: Number::from_f64(risk.sharpe_ratio)?,
+                    sortino_ratio: Number::from_f64(risk.sortino_ratio)?,
+                    calmar_ratio: risk.calmar_ratio.and_then(Number::from_f64),
+                    profit_factor: risk.profit_factor.and_then(Number::from_f64),
+                    win_rate_pct: Number::from_f64(
+                        last.winning_trades as f64 / last.closed_trades.max(1) as f64 * 100.0,
+                    )?,
+                })
+            });
+        (Some(drawdown), risk)
+    } else {
+        (None, None)
     };
     Some(Performance {
         run_id: run_id.into(),
@@ -129,6 +165,7 @@ fn summarize(
         final_equity: last.and_then(|day| Number::from_f64(day.equity)),
         total_return_pct,
         drawdown,
+        risk,
         total_fees: Number::from_f64(last.map_or(0.0, |day| day.total_fees))?,
         closed_trades: i64::try_from(last.map_or(0, |day| day.closed_trades)).ok()?,
         winning_trades: i64::try_from(last.map_or(0, |day| day.winning_trades)).ok()?,

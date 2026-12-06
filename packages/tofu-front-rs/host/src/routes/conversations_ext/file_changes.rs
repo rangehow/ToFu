@@ -1,11 +1,11 @@
-//! Retained Turn file commands can replay a receipt without opening the workspace.
+//! Admit owned Turn file commands and replay retained receipts.
 use super::*;
 use crate::routes::conversations::prepare_public_point_turn;
 use crate::routes::project_workspace::file_history_mutation_unsupported;
 use tofu_conversation_sync::command_policy::plan_file_changes_command;
 
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn refuse_or_replay(
+pub(super) async fn mutate_or_replay(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -66,6 +66,77 @@ pub(super) async fn refuse_or_replay(
         Ok(_) => return v4_not_found(method, "Turn not found", path, request_id),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
     };
+    #[cfg(unix)]
+    if matches!(operation, "undo" | "redo") {
+        use super::managed_undo::{apply, UndoError};
+        if let Some(principal) = principal {
+            match apply(
+                routes,
+                principal,
+                owner,
+                conversation,
+                turn_id,
+                &turn,
+                operation,
+                request["commandId"].as_str().unwrap(),
+                revision,
+            )
+            .await
+            {
+                Ok(Some(response)) => return raw_v3_ok(method, &response),
+                Ok(None) => {}
+                Err(UndoError::Storage(error)) => {
+                    return v4_storage_problem(method, &error, path, request_id, false);
+                }
+                Err(UndoError::Stale) => {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::CONFLICT,
+                        "stale_projection",
+                        "The Turn projection revision has changed",
+                        path,
+                        request_id,
+                    );
+                }
+                Err(UndoError::Changed) => {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::CONFLICT,
+                        "file_history_image_changed",
+                        "The current file or retained write evidence has changed",
+                        path,
+                        request_id,
+                    );
+                }
+                Err(UndoError::Journal(error))
+                    if error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::CONFLICT,
+                        "file_history_busy",
+                        "A project file operation is still running",
+                        path,
+                        request_id,
+                    );
+                }
+                Err(UndoError::Journal(error)) => {
+                    eprintln!(
+                        "Managed file history reconciliation failed: {:?}",
+                        error.kind()
+                    );
+                    return v4_problem_with_code(
+                        method,
+                        StatusCode::CONFLICT,
+                        "file_history_reconciliation_required",
+                        "The retained undo could not be reconciled",
+                        path,
+                        request_id,
+                    );
+                }
+            }
+        }
+    }
     let decision = plan_file_changes_command(operation, &request, turn.as_object().unwrap(), None);
     if decision["ok"] != true {
         return bad_request(

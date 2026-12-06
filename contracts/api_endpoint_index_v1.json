@@ -11357,6 +11357,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/resources/network-route",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Check access to a shared network address from Home or a workspace",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "get_network_route"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/resources/observations",
       "transport": "http",
       "responseContract": "tofu.api/v4",
@@ -12970,6 +12988,24 @@
       "transport": "http",
       "responseContract": "tofu.api/v4",
       "summary": "Read historical trading replay status",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
+      "path": "/api/v4/trading/replays/<run_id>/benchmark",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Compare terminal historical replay with a retained index",
       "tags": [
         "trading"
       ],

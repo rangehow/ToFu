@@ -8,39 +8,63 @@ The persisted `postImage` field follows
 
 ## Native HTTP status
 
-The Rust Turn and Project undo/redo routes return HTTP 501 with
-`file_history_mutation_unsupported` when a valid request needs to apply
-a file change. The Turn route checks chat scope, resource ownership,
-the file change block and the expected projection revision. It returns a
-previously settled receipt for a matching command. A request for new work
-leaves the Turn projection and project files intact.
+The authenticated Turn undo route can restore a single recorded replacement
+of an existing regular file in a managed local conversation workspace. The
+completed Attempt, the owner-scoped task events and the project journal all
+need to identify the exact same file change. The owner's workspace binding
+and the recorded root device and inode determine the descriptor used for
+the restore. The current file must still match the recorded write, and a
+newer journaled change on the same path blocks the undo. A completed Turn
+advertises Undo when it recorded one eligible write and no other mutating
+tool effect. The route rechecks the journal and current file on each new undo.
 
 A managed local conversation records a successful `write_file` replacement
-of one existing regular file within the project history byte limit. The
-resident verifies the owner workspace and current worker claim, then commits
-the existing `project_file_write` effect reference before publishing the
-replacement. The project journal holds the original bytes and exact staged
-inode under the file's lock. After the filesystem rename and directory sync,
-the journal commits the modification receipt and acknowledges the prepared
-intent. The Turn file change uses that same change ID and root. Captured
-history remains read-only through the undo and redo API.
+within the existing project history byte limit. The resident verifies the
+owner workspace and current worker claim, then commits the existing
+`project_file_write` effect reference before publishing the replacement.
+The project journal holds the original bytes and exact staged inode under
+the file's lock. The journal commits the modification receipt after the
+filesystem rename and directory sync. The Turn file change uses the same
+change ID and root.
 
-A lost confirmation can be retried with the exact storage command. SQLite
-replays its receipt. If TofuDB reports a stale projection after applying the
-nonterminal command, the resident verifies the original task event and its
-exact attempt, projection revision, and prepared tool round before proceeding.
-The file publication still requires a live worker claim. A prepared but
-unsettled file intent preserves its original evidence for later reconciliation.
+An undo command first records its owner, tenant, Turn, Attempt, workspace,
+change ID and requested projection revision in the same per-path journal.
+The Turn revision CAS then admits the exact pending command. The file's
+replacement uses the existing no-follow descriptor and staged-inode intent.
+A retry can resume the verified stage or recognize its completed rename.
+The journal records a successful inverse before settling the Turn. Once
+recorded, retrying the same command returns its outcome without touching a
+later user edit. The original replacement record remains available to verify
+the source change. The temporary inverse write intent is removed after its
+committed outcome is durable. The original file bytes stay in the retained
+write journal. An undo also retains the exact post-write bytes observed
+before the inverse. The original write digest and byte count verify
+that image. One immutable image is kept per source write, within the existing
+512 KiB file history limit. Later toggles can share that image. For the live
+21-byte fixture, a completed Undo and Redo retained 4,523 bytes of command
+metadata and image, including the 88-byte image record.
 
-Restoring native mutations requires the committed task journal and a verified
-owner/conversation/task binding to the workspace. Undo uses root device/inode,
-immutable preimages, current post-image evidence, the journal rewrite and path
-locks, and write-intent recovery. Successful mutations consume only the matching
-`changeId` receipts. Redo uses the retained task snapshot and the same
-directory-handle mutation authority. Both operations need anchored no-follow
-filesystem changes, durable outcome publication, and recovery across file
-publication and Turn settlement. The historical modules named below document
-that behavior and are retired.
+Redo accepts the same completed Attempt and owner workspace and reads the
+image named by the last authoritative Undo receipt. It requires the current
+file to match the original preimage that Undo restored. Redo uses the same
+revision CAS, path lock, staged inode and durable settlement. Redo requires
+both the Undo receipt and its verified image. A historical Undo receipt can
+replay independently of that requirement.
+
+A lost writer confirmation can be retried with the exact storage command.
+SQLite replays its receipt. If TofuDB reports a stale projection after
+applying the nonterminal command, the resident verifies the original task
+event and its exact Attempt, projection revision and prepared tool round
+before proceeding. File publication still requires a live worker claim.
+A prepared but unsettled file intent preserves its original evidence for
+reconciliation.
+
+The retained Turn receipt can also be replayed. Wider Turn mutations and the
+Project undo and redo routes return `file_history_mutation_unsupported` when
+a valid request needs a mutation outside the native path. Wider redo needs a
+verified task snapshot and durable recovery for its anchored filesystem
+changes. The historical modules below document these disk formats.
+
 
 ## Change observations
 

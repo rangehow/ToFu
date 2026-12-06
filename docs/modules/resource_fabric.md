@@ -1600,6 +1600,9 @@ Confirmation still verifies the actual directory, transport, and copy.
 The paired-directory fixture adds a 273-byte handoff object to the tool
 result and 86 bytes for its digest field in a draft that uses the handoff.
 Both follow the existing recorded tool result and change lifecycles.
+The paired TCP fixture’s pending placement occupies 1,098 compact JSON
+bytes with its fixture paths. It is retained with the existing tool result
+and creates no resource change record before opening a review.
 
 **Alternatives considered.** Checking current placement would use the wrong
 consumer identity. Running a command against the proposed binding would

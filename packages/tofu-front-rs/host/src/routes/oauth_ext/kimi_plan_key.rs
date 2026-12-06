@@ -131,11 +131,22 @@ pub(super) async fn manage(
         || current["provider_accesses"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["provider_id"] == PLAN));
-    let (registered, wire, selected_credential) = if has_supply {
-        let Some(plan) = maintained_existing_plan(&current, &recipe) else {
+    let registered = if has_supply {
+        current.clone()
+    } else {
+        if account_id.is_some() {
+            return account_not_found();
+        }
+        let Some(registered) = prepare_supply(routes, &current, &recipe) else {
             return unavailable();
         };
-        let credentials = plan_credentials(&current, PLAN);
+        registered
+    };
+    let Some(plan) = maintained_existing_plan(&registered, &recipe) else {
+        return unavailable();
+    };
+    let selected_credential = if has_supply {
+        let credentials = plan_credentials(&registered, PLAN);
         if credentials.is_empty() || credentials.len() != peers.len() {
             return unavailable();
         }
@@ -192,15 +203,9 @@ pub(super) async fn manage(
         if account_id.is_some() && selected.is_none() {
             return account_not_found();
         }
-        (current.clone(), plan.wire.to_owned(), selected)
+        selected
     } else {
-        if account_id.is_some() {
-            return account_not_found();
-        }
-        let Some((registered, wire)) = prepare_supply(routes, &current, &recipe) else {
-            return unavailable();
-        };
-        (registered, wire, None)
+        None
     };
     let network_unavailable = || {
         v4_problem_with_code(
@@ -232,7 +237,7 @@ pub(super) async fn manage(
         .has_model(ModelCatalogProbe {
             owner: owner.try_into().expect("validated owner"),
             url: &format!("{base}/models"),
-            wire_models: &[&wire],
+            wire_models: &[plan.wire],
             bearer: Some(key),
             headers: &headers,
         })
@@ -277,9 +282,6 @@ pub(super) async fn manage(
         let credential_id = format!("cred_{nonce}");
         // A new key must not inherit another configured face or model grant.
         let Ok(credential) = build_credential(&registered, PLAN, &credential_id, &reference) else {
-            return unavailable();
-        };
-        let Some(plan) = maintained_existing_plan(&registered, &recipe) else {
             return unavailable();
         };
         if credential["authorization"]
@@ -432,11 +434,7 @@ fn maintained_existing_plan<'a>(
     Some(ExistingPlan { connection, wire })
 }
 
-fn prepare_supply(
-    routes: &NativeRoutes,
-    current: &Value,
-    recipe: &Value,
-) -> Option<(Value, String)> {
+fn prepare_supply(routes: &NativeRoutes, current: &Value, recipe: &Value) -> Option<Value> {
     let mut plan_model = recipe["offering_recipes"]
         .as_array()?
         .iter()
@@ -569,7 +567,7 @@ fn prepare_supply(
                 .is_none_or(|issues| issues.as_array().is_some_and(Vec::is_empty))
     })?;
     *candidate["deployments"].as_array_mut()?.last_mut()? = admitted.clone();
-    Some((candidate, wire))
+    Some(candidate)
 }
 
 fn compile_recipe(

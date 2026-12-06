@@ -336,6 +336,31 @@ async fn exercise_native_workspace_migration(register_on_move: bool) {
     };
     let config_key = ("resource_fabric_config".to_owned(), "1".to_owned());
     if register_on_move {
+        let draft_count = || store.records.lock().unwrap().keys().filter(|(namespace, _)|
+            namespace == tofu_resource_fabric::changes::NAMESPACE).count();
+        let before = draft_count();
+        let advice = super::tcp_forward::workspace_placement(&data, json!({
+            "workspace_move":request["selection"], "runtimes":["git"],
+        })).await.unwrap();
+        assert_eq!(advice["evidence"], "proposed_workspace_move");
+        let proposed = &advice["workspace_move"];
+        assert_eq!(proposed["address"], "tofu://workspace/fixture-project/files/");
+        assert_eq!(proposed["source"]["node"], "home");
+        assert_eq!(proposed["destination"]["node"], "fixture-native");
+        assert_eq!(proposed["destination"]["path"], json!(target));
+        assert_eq!(proposed["register_destination"], true);
+        assert_eq!(proposed["runtimes"]["state"], "available");
+        assert_eq!(proposed["execution"]["state"], "approval_required");
+        assert!(proposed["execution"].get("review_request").is_none());
+        assert!(proposed["execution"].get("run_command").is_none());
+        assert!(!target.join("payload.bin").exists());
+        assert_eq!(draft_count(), before);
+        {
+            let records = store.records.lock().unwrap();
+            let (config, revision) = &records[&config_key];
+            assert_eq!(*revision, 1);
+            assert!(config["native_roots"].is_null());
+        }
         let occupied = target.join("existing.txt");
         std::fs::write(&occupied, b"keep this").unwrap();
         let (status, _, draft) = send_raw(address, "POST", collection, &admin, request.to_string().as_bytes()).await;

@@ -10,12 +10,15 @@ use tofu_resource_fabric::{
     changes::{ChangeIntent, NamedServiceAccess, NamedServiceRequest},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
+    joint_placement::check_runtime_requirements,
+    migration::WorkspaceMove,
     native_workspace::EXEC_SERVICES_NAMED_HTTP_VERSION,
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
     registered::config_list,
     workspace_execution::{CommandServiceReview, CommandServiceReviews, NamedServiceReview},
     NodeId, ServiceId,
-    placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
+    placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget, WorkspaceMoveRequirements},
+    workspace::binding_uri,
     Inventory,
 };
 
@@ -208,6 +211,7 @@ impl NativeRoutes {
                 "The Home resource inventory is unavailable.",
             )
         };
+        let move_requirements = request.workspace_move()?;
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
         let mut evidence = EgressEvidence::new(owner);
         let capture = request.has_shared_network_requirements().then_some(&mut evidence);
@@ -216,6 +220,9 @@ impl NativeRoutes {
             .map_err(|_| unavailable())?
             .map_err(|detail| unavailable().with_reason(detail))?;
         let now = now_millis() as f64 / 1000.0;
+        if let Some(requirements) = move_requirements {
+            return self.advise_workspace_move(owner, inventory, config, requirements, now, &evidence).await;
+        }
         let Some(alternatives) = request.take_workspace_alternatives(&inventory, now)? else {
             return self.advise_one_placement(owner, &inventory, &config, request, now, &evidence).await;
         };
@@ -242,6 +249,79 @@ impl NativeRoutes {
             "No workspace candidate can currently run a command with all the requested requirements."
         };
         Err(FabricError::new(codes::NO_CANDIDATE, message).with_reasons(reasons))
+    }
+
+    async fn advise_workspace_move(
+        &self,
+        owner: i64,
+        mut inventory: Inventory,
+        mut config: Map<String, Value>,
+        requirements: WorkspaceMoveRequirements<'_>,
+        mut now: f64,
+        evidence: &EgressEvidence,
+    ) -> Result<Value> {
+        let (intent, review) = requirements.selection.resolve(&inventory, now)?;
+        let ChangeIntent::MoveWorkspace { workspace_id, alias, target_resource_id } = intent else {
+            unreachable!("a workspace move selector resolves only move intents");
+        };
+
+        // An offered directory needs the same provisional grants used by
+        // confirmation. Build that projection only when a root is missing.
+        if review.destination_offer().is_some() {
+            config = review.stage_destination(config).map_err(FabricError::invalid)?;
+            inventory = super::build_inventory(self, owner, &config).await
+                .map_err(|_| FabricError::new(codes::NO_CANDIDATE, "The destination inventory is unavailable."))?
+                .map_err(FabricError::invalid)?;
+            now = now_millis() as f64 / 1000.0;
+        }
+        let movement = WorkspaceMove::plan(&inventory, &workspace_id, alias.as_deref(), &target_resource_id, true, now)
+            .map_err(|reason| FabricError::new(codes::NO_CANDIDATE, reason))?;
+        if !review.matches(&movement) {
+            return Err(FabricError::new(codes::NO_CANDIDATE, "The selected workspace roots changed during the check."));
+        }
+        movement.project_binding(&mut inventory.workspaces).map_err(FabricError::invalid)?;
+        let address = binding_uri(&movement.workspace, &movement.after);
+        let mut result = review.view();
+        if !requirements.runtimes.is_empty() {
+            let runtime = if movement.target.node == inventory.home.node_id {
+                tofu_resource_fabric::toolchain_discovery::check_home(
+                    requirements.runtimes, std::path::Path::new(&movement.target.root), None,
+                )
+            } else {
+                check_runtime_requirements(&inventory, &movement.target.node, requirements.runtimes, now)
+            };
+            result["runtimes"] = match runtime {
+                Ok(()) => json!({"state":"available","required":requirements.runtimes}),
+                Err(message) => json!({"state":"unavailable","message":message,"required":requirements.runtimes}),
+            };
+        }
+        match self.workspace_command_target(owner, &inventory, &address, now, false).await {
+            Ok((target, approval)) => {
+                // The stable address still points to the source outside this
+                // projection. An action to grant execution would target it.
+                result["execution"] = match approval {
+                    Some(approval) => json!({"state":"approval_required","message":approval.to_string()}),
+                    None => json!({"state":"authorized"}),
+                };
+                if !requirements.services.is_empty() {
+                    result["network"] = match self.workspace_command_network(
+                        owner, &inventory, &config, &target, &requirements.services, true, Some(evidence),
+                    ).await {
+                        Ok(network) if network.reviews.is_empty() => json!({"state":"authorized"}),
+                        Ok(network) => json!({"state":"approval_required","service_reviews":
+                            CommandServiceReviews::advice(&network.reviews)}),
+                        Err(error) => json!({"state":"unavailable","error":command_refusal(error)}),
+                    };
+                }
+            }
+            Err(error) => {
+                result["execution"] = json!({"state":"unavailable","error":command_refusal(error)});
+                if !requirements.services.is_empty() {
+                    result["network"] = json!({"state":"unchecked","message":"The destination has no usable command transport."});
+                }
+            }
+        }
+        Ok(json!({"evidence":"proposed_workspace_move","workspace_move":result}))
     }
 
     async fn advise_one_placement(

@@ -12,11 +12,12 @@
 //! Antigravity CLI account. Remaining local providers require their own token
 //! authorities.
 //! Inventory projects durable subscription accounts at their routing revision.
-//! Account analytics include an empty history when native storage proves it.
+//! Account analytics attribute native receipts to exact current account IDs.
+//! Subscription usage aggregates native owner-scoped Turn receipts.
 
 use crate::auth::AuthContext;
 use crate::routes::{
-    now_millis, now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id,
+    now_seconds, parse_query_pairs, percent_decode_segment, require_owner_id,
     tenant_id_str, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_not_found,
     v4_storage_problem, v4_unauthorized, NativeRoutes,
 };
@@ -25,9 +26,10 @@ use http::{HeaderMap, Method, Response};
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;
 
+mod usage;
+
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;
-const HOST_OAUTH_TOKEN_FILES: &[&str] = &["claude.json", "codex.json", "kimi.json"];
 
 fn specs_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
@@ -59,216 +61,6 @@ fn has_host_oauth_token_files(
     }
     let oauth_dir = routes.config_dir().join("oauth");
     token_files.iter().any(|name| oauth_dir.join(name).is_file())
-}
-
-fn has_local_oauth_token_files(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
-    has_host_oauth_token_files(routes, principal, HOST_OAUTH_TOKEN_FILES)
-        || principal.is_some_and(|ctx| {
-            super::oauth::supports_antigravity(routes, ctx)
-                && super::oauth::antigravity_cache_path(&routes.data_dir()).is_file()
-        })
-}
-
-fn document_has_subscription_state(doc: &Map<String, Value>) -> bool {
-    for key in [
-        "subscription_accounts",
-        "credentials",
-        "offerings",
-        "providers",
-    ] {
-        if doc
-            .get(key)
-            .and_then(Value::as_array)
-            .is_some_and(|a| !a.is_empty())
-        {
-            return true;
-        }
-    }
-    doc.get("subscription_tiers")
-        .and_then(Value::as_object)
-        .is_some_and(|m| !m.is_empty())
-}
-
-fn round_dp(value: f64, places: u32) -> f64 {
-    let factor = 10f64.powi(places as i32);
-    (value * factor).round() / factor
-}
-
-fn build_empty_subscription_pricing(
-    usd_to_cny: f64,
-    fx_source: &str,
-    fx_updated_at: i64,
-    revision: i64,
-) -> Value {
-    let price_tiers_map = specs_doc().get("price_tiers").and_then(Value::as_object);
-    let mut providers = Map::new();
-
-    for spec in all_specs().iter().filter_map(Value::as_object) {
-        let provider = spec
-            .get("provider_id")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let raw_tiers = price_tiers_map
-            .and_then(|m| m.get(provider))
-            .and_then(Value::as_array);
-        let mut tiers_out = Vec::new();
-        if let Some(arr) = raw_tiers {
-            for t in arr.iter().filter_map(Value::as_object) {
-                let amount = t.get("amount").and_then(Value::as_f64).unwrap_or(0.0);
-                let currency = t.get("currency").and_then(Value::as_str).unwrap_or("USD");
-                let amount_usd = if currency == "USD" {
-                    round_dp(amount, 6)
-                } else if currency == "CNY" && usd_to_cny > 0.0 {
-                    round_dp(amount / usd_to_cny, 6)
-                } else {
-                    0.0
-                };
-                let mut tier_obj = Map::new();
-                tier_obj.insert(
-                    "name".to_owned(),
-                    t.get("name").cloned().unwrap_or_else(|| json!("")),
-                );
-                tier_obj.insert("amount".to_owned(), Value::from(amount));
-                tier_obj.insert("currency".to_owned(), Value::String(currency.to_owned()));
-                tier_obj.insert("period".to_owned(), Value::String("month".to_owned()));
-                tier_obj.insert(
-                    "unit".to_owned(),
-                    t.get("unit").cloned().unwrap_or_else(|| json!("plan")),
-                );
-                tier_obj.insert(
-                    "sourceUrl".to_owned(),
-                    t.get("sourceUrl").cloned().unwrap_or_else(|| json!("")),
-                );
-                tier_obj.insert(
-                    "checkedAt".to_owned(),
-                    t.get("checkedAt").cloned().unwrap_or_else(|| json!("")),
-                );
-                if let Some(note) = t
-                    .get("note")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    tier_obj.insert("note".to_owned(), Value::String(note.to_owned()));
-                }
-                if currency == "USD" || (currency == "CNY" && usd_to_cny > 0.0) {
-                    tier_obj.insert("amountUsd".to_owned(), Value::from(amount_usd));
-                }
-                tiers_out.push(Value::Object(tier_obj));
-            }
-        }
-
-        let mut p = Map::new();
-        if tiers_out.is_empty() {
-            p.insert("status".to_owned(), Value::String("unknown".to_owned()));
-            p.insert("tiers".to_owned(), Value::Array(Vec::new()));
-            p.insert(
-                "missing".to_owned(),
-                Value::String("not_published".to_owned()),
-            );
-            p.insert("accountCount".to_owned(), Value::from(0));
-        } else if tiers_out.len() == 1 {
-            let selected = tiers_out[0].clone();
-            p.insert("status".to_owned(), Value::String("known".to_owned()));
-            p.insert("tiers".to_owned(), Value::Array(tiers_out));
-            p.insert("selected".to_owned(), selected);
-            p.insert(
-                "selectionSource".to_owned(),
-                Value::String("published".to_owned()),
-            );
-            p.insert("accountCount".to_owned(), Value::from(0));
-            p.insert(
-                "missing".to_owned(),
-                Value::String("account_not_connected".to_owned()),
-            );
-        } else {
-            p.insert("status".to_owned(), Value::String("ambiguous".to_owned()));
-            p.insert("tiers".to_owned(), Value::Array(tiers_out));
-            p.insert(
-                "missing".to_owned(),
-                Value::String("tier_unknown".to_owned()),
-            );
-            p.insert("accountCount".to_owned(), Value::from(0));
-        }
-        providers.insert(provider.to_owned(), Value::Object(p));
-    }
-
-    json!({
-        "exchangeRate": {
-            "usdToCny": usd_to_cny,
-            "source": fx_source,
-            "updatedAt": fx_updated_at,
-        },
-        "providers": Value::Object(providers),
-        "revision": revision,
-    })
-}
-
-/// Return the number of owner conversations only when the complete scan
-/// fits the existing fast path and no Turn carries API rounds to attribute.
-async fn scan_zero_usage_conversations(routes: &NativeRoutes, owner: i64) -> Option<usize> {
-    const FAST_PATH_MAX_CONVS: usize = 64;
-    let now_ms = now_millis();
-    let mut payload = Map::new();
-    payload.insert("user_id".to_owned(), Value::from(owner));
-    payload.insert("updated_at_gte".to_owned(), Value::from(0));
-    payload.insert("created_at_lt".to_owned(), Value::from(now_ms + 1));
-    payload.insert(
-        "order_by".to_owned(),
-        Value::String("updated_at_desc".to_owned()),
-    );
-    payload.insert("include_messages".to_owned(), Value::Bool(false));
-    payload.insert("settings_keys".to_owned(), json!([]));
-    payload.insert(
-        "limit".to_owned(),
-        Value::from((FAST_PATH_MAX_CONVS + 1) as i64),
-    );
-    let rows = match routes.query("conversation.list", payload).await {
-        Ok(Value::Array(arr)) => arr,
-        Ok(Value::Object(obj)) => obj
-            .get("conversations")
-            .or_else(|| obj.get("items"))
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default(),
-        Ok(Value::Null) => Vec::new(),
-        _ => return None,
-    };
-    if rows.len() > FAST_PATH_MAX_CONVS {
-        return None;
-    }
-    for row in &rows {
-        let cid = row
-            .get("id")
-            .or_else(|| row.get("metadata").and_then(|m| m.get("id")))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
-        let mut usage_payload = Map::new();
-        usage_payload.insert("user_id".to_owned(), Value::from(owner));
-        usage_payload.insert("conv_id".to_owned(), Value::String(cid.to_owned()));
-        usage_payload.insert("timestamp_gte".to_owned(), Value::from(0));
-        usage_payload.insert("timestamp_lt".to_owned(), Value::from(now_ms + 1));
-        usage_payload.insert("title_fallback_characters".to_owned(), Value::from(0));
-        match routes.query("conversation.turn_usage", usage_payload).await {
-            Ok(Value::Null) => {}
-            Ok(Value::Object(obj)) => {
-                let has_rounds = obj
-                    .get("turns")
-                    .and_then(Value::as_array)
-                    .is_some_and(|turns| {
-                        turns.iter().any(|t| {
-                            t.get("apiRounds")
-                                .and_then(Value::as_array)
-                                .is_some_and(|r| !r.is_empty())
-                        })
-                    });
-                if has_rounds {
-                    return None;
-                }
-            }
-            _ => return None,
-        }
-    }
-    Some(rows.len())
 }
 
 pub async fn handle(
@@ -420,12 +212,12 @@ pub async fn handle(
                 now_seconds(),
             );
             if matches!(access_method, "oauth" | "local_cli") {
-                let scanned = if tenant_id_str(principal).is_empty() {
-                    scan_zero_usage_conversations(routes, owner).await
+                let loaded = if tenant_id_str(principal).is_empty() {
+                    usage::load_conversation_usage(routes, owner).await
                 } else {
                     None
                 };
-                let usage = if let Some(scanned) = scanned {
+                let usage = if let Some(loaded) = loaded {
                     let account_ids: Vec<String> = inventory["accounts"]
                         .as_array()
                         .into_iter()
@@ -433,10 +225,10 @@ pub async fn handle(
                         .filter_map(|row| row["account_id"].as_str().map(str::to_owned))
                         .collect();
                     tofu_oauth::account_usage::aggregate_account_usage(
-                        &[],
+                        &loaded.compiled,
                         provider,
                         &account_ids,
-                        scanned,
+                        loaded.conversations_scanned,
                     )
                 } else {
                     json!({"source": "local_record", "provider": provider, "status": "unavailable"})
@@ -462,15 +254,18 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, principal) {
-                return None;
+            let tenant = tenant_id_str(principal);
+            if !tenant.is_empty() {
+                return Some(v4_conditional_read_response(
+                    method,
+                    headers,
+                    &json!({"source": "local_record", "status": "unavailable"}),
+                    request_id,
+                ));
             }
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));
-            payload.insert(
-                "tenant_id".to_owned(),
-                Value::String(tenant_id_str(principal)),
-            );
+            payload.insert("tenant_id".to_owned(), Value::String(tenant));
             let (revision, doc) = match routes.query("model_routing.get", payload).await {
                 Ok(Value::Object(row)) => {
                     let rev = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
@@ -483,12 +278,34 @@ pub async fn handle(
                 }
                 Ok(Value::Null) => (0, Map::new()),
                 Ok(_) => return None,
-                Err(_) => return None,
+                Err(err) => {
+                    return Some(v4_storage_problem(method, &err, path, request_id, false));
+                }
             };
-            if document_has_subscription_state(&doc) {
-                return None;
-            }
-            let conversations_scanned = scan_zero_usage_conversations(routes, owner).await?;
+            let plan_ids: Vec<String> = doc
+                .get("providers")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|provider| provider["provider_id"].as_str())
+                .filter(|id| {
+                    find_spec(id)
+                        .and_then(|spec| spec.get("method"))
+                        .and_then(Value::as_str)
+                        == Some("plan_key")
+                })
+                .map(str::to_owned)
+                .collect();
+            let mut usage = usage::load_conversation_usage(routes, owner)
+                .await
+                .map(|loaded| {
+                    tofu_oauth::account_usage::aggregate_subscription_usage(
+                        &loaded.compiled,
+                        &plan_ids,
+                        loaded.conversations_scanned,
+                    )
+                })
+                .unwrap_or_else(|| json!({"source": "local_record", "status": "unavailable"}));
             // Check optional `pricing_cache` / `pricing` record for FX rate parity.
             let mut fx_payload = Map::new();
             fx_payload.insert(
@@ -517,21 +334,42 @@ pub async fn handle(
                     _ => (DEFAULT_USD_TO_CNY, "default", 0),
                 };
 
-            let sub_pricing =
-                build_empty_subscription_pricing(usd_to_cny, fx_source, fx_updated_at, revision);
+            let exchange = json!({
+                "usdToCny": usd_to_cny,
+                "source": fx_source,
+                "updatedAt": fx_updated_at,
+            });
+            let document = Value::Object(doc);
+            let selections = tofu_oauth::subscriptions::tier_selections(&document);
+            let mut local_tokens = Map::new();
+            if let Some(status) =
+                super::oauth_ext::owned_host_codex_status(routes, owner, principal?).await
+            {
+                local_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
+            }
+            let directory = tofu_oauth::accounts::project_directory(
+                &document,
+                revision,
+                all_specs(),
+                &local_tokens,
+                0,
+                false,
+                now_seconds(),
+            );
+            let subscriptions = directory["subscriptions"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mut pricing = tofu_oauth::subscriptions::build_subscription_pricing(
+                subscriptions,
+                &exchange,
+                Some(&selections),
+                None,
+            );
+            pricing["revision"] = json!(revision);
+            usage["subscriptionPricing"] = pricing;
             Some(v4_conditional_read_response(
-                method,
-                headers,
-                &json!({
-                    "providers": {},
-                    "plans": {},
-                    "window": Value::Null,
-                    "source": "local_record",
-                    "conversationsScanned": conversations_scanned,
-                    "truncated": false,
-                    "subscriptionPricing": sub_pricing,
-                }),
-                request_id,
+                method, headers, &usage, request_id,
             ))
         }
         "/api/v4/oauth/usage/quotas" => {

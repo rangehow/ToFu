@@ -150,8 +150,39 @@ impl ApiStoragePort for Wave5MockStore {
                     .cloned()
                     .unwrap_or(Value::Null))
             }
+            "conversation.turn_usage"
+                if payload["conv_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("fixture-subscription-usage-")) =>
+            {
+                Ok(json!({
+                    "turns": [{"apiRounds": [{
+                        "providerId": "oauth_codex",
+                        "subscriptionProvider": "codex",
+                        "usageReceiptId": "fixture-shared-receipt",
+                        "usage": {"input_tokens": 10, "output_tokens": 7},
+                        "cost": {"costUsd": 0.125},
+                        "requestTimestampMs": 1000,
+                    }]}],
+                }))
+            }
             "conversation.turn_usage" if payload["conv_id"] == "fixture-account-usage" => {
-                Ok(json!({"turns":[{"apiRounds":[{"providerId":"oauth_codex"}]}]}))
+                Ok(json!({"turns":[{"apiRounds":[
+                    {
+                        "providerId":"oauth_codex",
+                        "subscriptionProvider":"codex",
+                        "accountId":"oa_fixture",
+                        "usageReceiptId":"fixture-account-present",
+                        "usage":{"input_tokens":10,"output_tokens":6}
+                    },
+                    {
+                        "providerId":"oauth_codex",
+                        "subscriptionProvider":"codex",
+                        "accountId":"oa_removed",
+                        "usageReceiptId":"fixture-account-removed",
+                        "usage":{"input_tokens":3,"output_tokens":1}
+                    }
+                ]}]}))
             }
             "conversation.turn_usage" => Ok(json!({"turns": []})),
             "conversation.list" => {
@@ -1505,7 +1536,24 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     let inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await;
     assert_eq!(inventory.status, 200, "{}", inventory.text());
     assert_eq!(inventory.json()["data"]["accounts"][0]["account_id"], "oa_fixture");
-    assert_eq!(inventory.json()["data"]["usage"]["status"], "unavailable");
+    let data = inventory.json();
+    let usage = &data["data"]["usage"];
+    assert_eq!(usage["conversationsScanned"], 1);
+    assert_eq!(usage["accounts"]["oa_fixture"]["requests"], 1);
+    assert_eq!(usage["accounts"]["oa_fixture"]["tokens"], 16);
+    assert_eq!(usage["unknown"]["requests"], 1);
+    assert_eq!(usage["unknown"]["tokens"], 4);
+    assert!(usage["accounts"].get("oa_removed").is_none());
+    let tenant = send(
+        server.addr,
+        "GET",
+        inventory_path,
+        &[("Authorization", "Bearer tofu_admin_tenant")],
+    )
+    .await
+    .json();
+    assert_eq!(tenant["data"]["usage"]["status"], "unavailable");
+    assert!(tenant["data"]["usage"]["accounts"].is_null());
     store.model_routing.lock().unwrap().get_mut(&1).unwrap()["document"]
         ["subscription_accounts"][0]["expires_at"] = json!(now - 1);
     let expired_inventory = send(server.addr, "GET", inventory_path, &[ADMIN]).await.json();
@@ -1533,6 +1581,51 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
 }
 
 #[tokio::test]
+async fn oauth_usage_deduplicates_owned_native_conversation_receipts() {
+    let store = Wave5MockStore::new();
+    {
+        let mut conversations = store.conversations.lock().unwrap();
+        for id in [
+            "fixture-subscription-usage-first",
+            "fixture-subscription-usage-second",
+        ] {
+            conversations.insert((1, id.to_owned()), json!({"id": id, "updated_at": 1000}));
+        }
+    }
+    let (server, data_dir, _) = start_wave5_server(Arc::clone(&store)).await;
+    let oauth = data_dir.join("config").join("oauth");
+    std::fs::create_dir_all(&oauth).unwrap();
+    std::fs::write(
+        oauth.join("codex.json"),
+        br#"{"access_token":"fixture-opaque"}"#,
+    )
+    .unwrap();
+    let path = "/api/v4/oauth/usage";
+    let reply = send(server.addr, "GET", path, &[ADMIN]).await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let body = reply.json();
+    let data = &body["data"];
+    assert_eq!(data["conversationsScanned"], 2);
+    assert_eq!(data["providers"]["codex"]["requests"], 1);
+    assert_eq!(data["providers"]["codex"]["tokens"], 17);
+    assert_eq!(data["providers"]["codex"]["costUsd"], 0.125);
+    assert_eq!(data["source"], "local_record");
+    assert!(!reply.text().contains("fixture-opaque"));
+
+    let foreign = send(
+        server.addr,
+        "GET",
+        path,
+        &[("Authorization", "Bearer tofu_admin_other")],
+    )
+    .await;
+    assert_eq!(foreign.status, 200, "{}", foreign.text());
+    assert_eq!(foreign.json()["data"]["conversationsScanned"], 0);
+    assert_eq!(foreign.json()["data"]["providers"], json!({}));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn oauth_host_configuration_does_not_change_other_admins_directory_reads() {
     for (mode, auth) in [
         (AuthMode::Private, ("Authorization", "Bearer tofu_admin_other")),
@@ -1552,6 +1645,13 @@ async fn oauth_host_configuration_does_not_change_other_admins_directory_reads()
         ] {
             let reply = send(server.addr, "GET", path, &[auth]).await;
             assert_eq!(reply.status, 200, "{mode:?} {path}: {}", reply.text());
+            if field == "providers" && auth.1 == "Bearer tofu_admin_tenant" {
+                assert_eq!(
+                    reply.json()["data"],
+                    json!({"source":"local_record","status":"unavailable"})
+                );
+                continue;
+            }
             assert!(
                 reply.json()["data"].get(field).is_some(),
                 "{mode:?} {path}: {}",

@@ -7511,5 +7511,19 @@
   "trading.simJournalEmpty": "シミュレーション記録はありません",
   "trading.simProfit": "損益",
   "trading.simTrades": "取引件数",
-  "trading.simFees": "手数料"
+  "trading.simFees": "手数料",
+  "trading.strategyArchive": "アーカイブ済み戦略",
+  "trading.strategyEmpty": "アーカイブ済み戦略はありません",
+  "trading.strategyName": "戦略",
+  "trading.strategyWinRate": "勝率",
+  "trading.strategyMeanReturn": "平均リターン",
+  "trading.strategyObservations": "観測数",
+  "trading.coverage": "アーカイブの対象範囲",
+  "trading.coverageSymbols": "銘柄コード（カンマ区切り）",
+  "trading.coverageDataset": "データ",
+  "trading.coverageRecords": "件数",
+  "trading.coverageFirst": "最初の日付",
+  "trading.coverageLast": "最後の日付",
+  "trading.coverageIntel": "日付付きニュース",
+  "trading.coverageIntelDays": "{days} 日中 {covered} 日分のニュースがあります（{percentage}%）。"
 }

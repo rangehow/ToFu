@@ -7511,5 +7511,19 @@
   "trading.simJournalEmpty": "Нет записей в журнале симуляции",
   "trading.simProfit": "Прибыль или убыток",
   "trading.simTrades": "Сделки",
-  "trading.simFees": "Комиссии"
+  "trading.simFees": "Комиссии",
+  "trading.strategyArchive": "Архив стратегий",
+  "trading.strategyEmpty": "Нет архивных стратегий",
+  "trading.strategyName": "Стратегия",
+  "trading.strategyWinRate": "Доля прибыльных",
+  "trading.strategyMeanReturn": "Средняя доходность",
+  "trading.strategyObservations": "Наблюдения",
+  "trading.coverage": "Охват архива",
+  "trading.coverageSymbols": "Тикеры (через запятую)",
+  "trading.coverageDataset": "Данные",
+  "trading.coverageRecords": "Записи",
+  "trading.coverageFirst": "Первая дата",
+  "trading.coverageLast": "Последняя дата",
+  "trading.coverageIntel": "Датированные новости",
+  "trading.coverageIntelDays": "Новости сохранились за {covered} из {days} дней ({percentage}%)."
 }

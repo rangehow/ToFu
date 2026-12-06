@@ -104,6 +104,44 @@
         <a id="tradingManagedReplayOpen" data-i18n="projectCoordination.graph.open" hidden>打开</a>
       </div>
     </details>
+    <details id="tradingStrategyArchive" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.strategyArchive">归档策略</summary>
+      <p id="tradingStrategyStatus" role="status"></p>
+      <div id="tradingStrategyContent" class="trading-table" hidden>
+        <table aria-label="归档策略" data-i18n-aria-label="trading.strategyArchive">
+          <thead><tr>
+            <th scope="col" data-i18n="trading.strategyName">策略</th>
+            <th scope="col" data-i18n="settings.status">状态</th>
+            <th scope="col" data-i18n="trading.strategyWinRate">胜率</th>
+            <th scope="col" data-i18n="trading.strategyMeanReturn">平均收益</th>
+            <th scope="col" data-i18n="trading.strategyObservations">有效样本</th>
+          </tr></thead>
+          <tbody id="tradingStrategyRows"></tbody>
+        </table>
+      </div>
+    </details>
+    <details id="tradingCoverage" class="trading-panel">
+      <summary class="ui-disclosure" data-i18n="trading.coverage">归档数据覆盖</summary>
+      <form id="tradingCoverageQuery" class="trading-replay-query">
+        <label><span data-i18n="trading.coverageSymbols">标的代码（逗号分隔）</span><input name="symbols" type="text" required></label>
+        <label><span data-i18n="trading.startDate">开始日期</span><input name="start" type="date" required></label>
+        <label><span data-i18n="trading.endDate">结束日期</span><input name="end" type="date" required></label>
+        <button type="submit" data-i18n="projectCoordination.graph.open">打开</button>
+      </form>
+      <p id="tradingCoverageStatus" role="status"></p>
+      <div class="trading-table" id="tradingCoverageResult" hidden>
+        <p id="tradingCoverageIntel"></p>
+        <table aria-label="归档数据覆盖" data-i18n-aria-label="trading.coverage">
+          <thead><tr>
+            <th scope="col" data-i18n="trading.coverageDataset">数据</th>
+            <th scope="col" data-i18n="trading.coverageRecords">记录数</th>
+            <th scope="col" data-i18n="trading.coverageFirst">首条日期</th>
+            <th scope="col" data-i18n="trading.coverageLast">末条日期</th>
+          </tr></thead>
+          <tbody id="tradingCoverageRows"></tbody>
+        </table>
+      </div>
+    </details>
     <details id="tradingSimArchive" class="trading-panel">
       <summary class="ui-disclosure" data-i18n="trading.simArchive">归档模拟</summary>
       <form id="tradingSimQuery" class="trading-replay-query">

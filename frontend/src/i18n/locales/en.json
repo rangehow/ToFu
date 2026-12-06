@@ -7511,5 +7511,19 @@
   "trading.simJournalEmpty": "No simulation journal entries",
   "trading.simProfit": "Profit or loss",
   "trading.simTrades": "Trades",
-  "trading.simFees": "Fees"
+  "trading.simFees": "Fees",
+  "trading.strategyArchive": "Archived strategies",
+  "trading.strategyEmpty": "No archived strategies",
+  "trading.strategyName": "Strategy",
+  "trading.strategyWinRate": "Win rate",
+  "trading.strategyMeanReturn": "Average return",
+  "trading.strategyObservations": "Observations",
+  "trading.coverage": "Archive coverage",
+  "trading.coverageSymbols": "Symbols (comma separated)",
+  "trading.coverageDataset": "Data",
+  "trading.coverageRecords": "Records",
+  "trading.coverageFirst": "First date",
+  "trading.coverageLast": "Last date",
+  "trading.coverageIntel": "Dated intelligence",
+  "trading.coverageIntelDays": "Intelligence is available on {covered} of {days} days ({percentage}%)."
 }

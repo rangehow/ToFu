@@ -494,6 +494,17 @@ impl TradingMarketArchive {
         pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[symbol, date]).ok()?)
     }
 
+    /// The retired importer stored the SQLite primary key, a signed row ID.
+    pub fn legacy_id_key(&self, id: i64) -> Option<String> {
+        pack_trading_row_key(&self.key_prefix, &serde_json::to_vec(&[id]).ok()?)
+    }
+
+    pub(crate) fn legacy_id_prefixes(&self) -> [String; 2] {
+        // A base64url-encoded JSON integer tuple starts with Wz for a digit
+        // after '[' and Wy0 for '-' followed by a digit.
+        [format!("{}Wz", self.key_prefix), format!("{}Wy0", self.key_prefix)]
+    }
+
     /// The archive key packs a JSON [symbol, date] tuple. Encode only its
     /// complete Base64 groups through the end of the symbol, so the prefix
     /// covers all dated keys for exactly this symbol.
@@ -516,6 +527,14 @@ impl TradingMarketArchive {
     pub(crate) fn contains_key_prefix(&self, prefix: &str) -> bool {
         prefix.len() <= 512 && prefix.strip_prefix(&self.key_prefix).is_some_and(is_trading_key_suffix)
     }
+}
+
+/// The legacy coverage datasets use signed SQLite row IDs.
+pub fn trading_coverage_key(
+    dataset: &tofu_db::trading_market_coverage_contract::Dataset,
+    id: i64,
+) -> Option<String> {
+    pack_trading_row_key(&dataset.prefix(), &serde_json::to_vec(&[id]).ok()?)
 }
 
 pub fn trading_list_limit() -> usize {

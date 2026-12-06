@@ -178,6 +178,8 @@ fn busy_search_projection_does_not_gate_requests_and_recovers_after_lease_releas
 fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+    use tofu_db::control::ControlFile;
     use tofu_db::engine::Engine;
     fn files(root: &Path) -> BTreeMap<PathBuf, (u64, blake3::Hash)> {
         let mut files = BTreeMap::new();
@@ -211,7 +213,14 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
     database.commit(transaction).unwrap();
     drop(database);
     let mut engine = Engine::open(&data_dir).unwrap();
-    let payload = vec![0x51; 1536 * 1024];
+    // Replay can recover highly compressible history directly from its
+    // immutable record. Exercise the deferred payload pack path with a
+    // deterministic payload that remains above the packer admission size.
+    let mut payload = vec![0; 1536 * 1024];
+    blake3::Hasher::new()
+        .update(b"read-only-daemon-reopen-payload")
+        .finalize_xof()
+        .fill(&mut payload);
     let id = engine
         .commit_transaction(b"reopen-payload", &[&payload])
         .unwrap()
@@ -243,7 +252,21 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
             .as_u64()
             .unwrap();
         assert!(interval > 0 && interval <= 1000);
-        std::thread::sleep(std::time::Duration::from_millis(2 * interval + 500));
+        if settled.is_none() {
+            let mut control = ControlFile::open(&data_dir).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while control
+                .read_current()
+                .unwrap()
+                .payload_manifest_block_id
+                .is_none()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(2 * interval + 500));
+        }
         drop(child.stdin.take());
         let output = child.wait_with_output().unwrap();
         assert!(
@@ -264,7 +287,11 @@ fn read_only_daemon_reopens_do_not_accumulate_unpublished_payload_segments() {
         // Either the adoption driver or idle maintenance can publish the
         // pack. Certify durable adoption and no subsequent file growth,
         // independently of which worker won the scheduling race.
-        assert!(engine.payload_segment_count() > 0);
+        assert!(
+            engine.payload_segment_count() > 0,
+            "deferred payload never reached the recoverable segment catalog: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
         drop(engine);
         let after = files(&data_dir);
         let wal: BTreeMap<_, _> = after

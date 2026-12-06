@@ -1101,7 +1101,7 @@ pub(crate) fn worker_job_request_cancel(session: &Session<'_>, payload: &Payload
     let queued = status == "queued";
     // Conversation cancellation still owes a terminal Turn. Keep its queued
     // job claimable for the domain cancel handler; transport is not settlement.
-    let domain_cancel = queued && (job_kind == "conversation-attempt" || role || chain_role);
+    let domain_cancel = queued && (tofu_contracts::conversation_dispatch::is_conversation_job(&job_kind) || role || chain_role);
     let next_status = if queued && !domain_cancel { "cancelled".to_owned() } else { status.clone() };
     let terminal_at_ms = if queued && !domain_cancel { now_ms } else { 0 };
     let cancel_sequence = col_int(&row, "cancel_sequence")? + 1;

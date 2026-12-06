@@ -271,7 +271,7 @@ pub(super) fn require_publication_claim(
         Some(row) => {
             (!owner_only || row.text("tenant_id").is_empty())
                 && live_claim(row, &worker_id, fence, &lease.epoch, lease.lease_now_ms)?
-                && row.text("task_kind") == "conversation-attempt"
+                && tofu_contracts::conversation_dispatch::is_conversation_job(&row.text("task_kind"))
                 && {
                     let payload = load(row.get("payload_json"))?;
                     match &payload {

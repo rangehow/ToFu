@@ -7189,6 +7189,8 @@
   "devicesPage.change.publicPageUrl": "페이지 URL",
   "devicesPage.change.sharePublicPageReview": "Home은 이 URL을 공유하는 페어링된 노드를 통해 해당 공개 페이지를 읽을 수 있습니다. 확인하면 이 Home에 공개 웹 접근을 위임한 노드도 주소를 확인하고 제공할 수 있습니다.",
   "devicesPage.change.followDelegatedPageReview": "Home은 이미 공유 중인 노드와 지금 또는 나중에 웹 접근을 위임하는 페어링된 노드를 통해 이 공개 URL을 읽을 수 있습니다. 제공 노드는 확인 후에도 참여할 수 있습니다.",
+  "devicesPage.change.sharePublicPageFromSiteReview": "기존 사이트 제공 노드를 통해 이 페이지만 공유합니다.",
+  "devicesPage.change.followDelegatedPageFromSiteReview": "기존 사이트 제공 노드를 통해 이 페이지만 공유합니다. 지금 또는 나중에 이 Home에 공개 웹 접근을 위임하는 노드가 포함됩니다.",
   "devicesPage.change.revokePublicPageReview": "이 공개 URL에 대한 공유를 취소합니다.",
   "devicesPage.change.serviceUrl": "서비스 엔드포인트",
   "devicesPage.change.awaiting": "확인 대기 중",

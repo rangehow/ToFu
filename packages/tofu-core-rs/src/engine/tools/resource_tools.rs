@@ -932,6 +932,7 @@ fn change_schema() -> Value {
         "enable_workspace_execution",
         "register_service",
         "share_public_page",
+        "share_public_page_from_site",
         "revoke_public_page",
         "share_public_site",
         "revoke_public_site",
@@ -1042,6 +1043,10 @@ fn change_schema() -> Value {
         "additionalProperties": false
     });
     let properties = &mut schema["properties"];
+    properties["follow_delegated_providers"] = json!({
+        "type": "boolean",
+        "description": "For share_public_page_from_site, copy this field from the placement review request when present. The page inherits the existing site provider policy."
+    });
     properties["consumer"] = json!({"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."});
     properties["grant"] = json!({"type":"string","description":"Approval snapshot from extend_named_service_access review_request."});
     schema

@@ -103,6 +103,7 @@ pub(super) fn place_network_with_exports(
         now,
         paths,
         may_attempt_without_evidence,
+        |export| export.target.as_str(),
         inventory.network_exports.iter()
             .filter(|export| export.protocol == request.protocol && allow_export(export)),
     )
@@ -115,6 +116,7 @@ pub(super) fn place_network_in_topology<'a>(
     now: f64,
     paths: PlacementPaths,
     may_attempt_without_evidence: impl Fn(&NetworkServiceExport) -> bool,
+    provider_target: impl Fn(&'a NetworkServiceExport) -> &'a str,
     exports: impl Iterator<Item = &'a NetworkServiceExport>,
 ) -> Result<NetworkPlacementDecision> {
     if request.target.is_empty() || request.protocol.is_empty() {
@@ -255,14 +257,9 @@ pub(super) fn place_network_in_topology<'a>(
             continue;
         }
         // Check provider node online and its reachability to target.
-        let mut provider_state = topology.state(&export.provider_node_id, &export.target, now);
-        // A broader export cannot bypass a denial specific to the requested page.
-        if export.target != request.target {
-            let requested_state = topology.state(&export.provider_node_id, &request.target, now);
-            if requested_state.is_non_bypassable_denial() {
-                provider_state = requested_state;
-            }
-        }
+        let provider_state = topology.provider_state(
+            &export.provider_node_id, provider_target(export), &request.target, now,
+        );
         if provider_state == ReachabilityState::PolicyDenied {
             policy_blocked = true;
             reasons.push(format!(

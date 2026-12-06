@@ -39788,6 +39788,15 @@ paths:
                     type: boolean
                     description: Review current and future providers that delegate public web access to this Home.
               - type: object
+                required: [operation, endpoint]
+                additionalProperties: false
+                properties:
+                  operation: {const: share_public_page_from_site}
+                  endpoint: {type: string, format: uri}
+                  follow_delegated_providers:
+                    type: boolean
+                    description: Inherit delegation from the existing Home-only site share when the placement review reports it.
+              - type: object
                 required: [operation, endpoint, scope, paired_nodes]
                 additionalProperties: false
                 properties:

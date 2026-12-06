@@ -125,6 +125,11 @@ pub enum ChangeIntent {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         follow_delegated_providers: bool,
     },
+    SharePublicPageFromSite {
+        endpoint: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        follow_delegated_providers: bool,
+    },
     RevokePublicPage {
         endpoint: String,
     },
@@ -511,6 +516,7 @@ impl ChangeIntent {
                 })
             }
             Self::SharePublicPage { .. }
+            | Self::SharePublicPageFromSite { .. }
             | Self::RevokePublicPage { .. }
             | Self::SharePublicSite { .. }
             | Self::RevokePublicSite { .. }
@@ -590,12 +596,17 @@ impl ChangeIntent {
         }
         let public_web = match self {
             Self::SetPublicWebAudience { scope, endpoint, .. } => Some((*scope, endpoint.as_str())),
+            Self::SharePublicPageFromSite { endpoint, .. } => Some((PublicWebScope::Page, endpoint.as_str())),
             _ => self.public_web_request().map(|(scope, endpoint, _)| (scope, endpoint)),
         };
         if let Some((scope, endpoint)) = public_web {
             let share = parse_public_web_share(endpoint, scope)?;
             let mut intent = json!(self);
             intent["endpoint"] = json!(share.page().target());
+            if matches!(self, Self::SharePublicPageFromSite { .. }) {
+                let site = parse_public_web_share(endpoint, PublicWebScope::Site)?;
+                return Ok(json!({"intent": intent, "site": site.page().target()}));
+            }
             return Ok(json!({"intent": intent}));
         }
         match self {
@@ -743,6 +754,7 @@ impl ChangeIntent {
             | Self::RollbackModelEndpoint { .. }
             | Self::DeployOciService { .. }
             | Self::SharePublicPage { .. }
+            | Self::SharePublicPageFromSite { .. }
             | Self::RevokePublicPage { .. }
             | Self::SharePublicSite { .. }
             | Self::RevokePublicSite { .. }
@@ -887,6 +899,9 @@ impl ChangeIntent {
                 follow_delegated_providers: true,
                 ..
             } | Self::SharePublicSite {
+                follow_delegated_providers: true,
+                ..
+            } | Self::SharePublicPageFromSite {
                 follow_delegated_providers: true,
                 ..
             }
@@ -1095,6 +1110,8 @@ pub const DELEGATED_PUBLIC_WEB_FIELD: &str = "delegated_public_web";
 pub struct DelegatedPublicWebGrant {
     pub target: String,
     pub paired_nodes: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub from_site: bool,
 }
 
 pub fn delegated_public_web(
@@ -1104,7 +1121,10 @@ pub fn delegated_public_web(
         crate::registered::config_list(config, DELEGATED_PUBLIC_WEB_FIELD)?;
     let mut targets = std::collections::BTreeSet::new();
     for grant in &grants {
-        if PublicWebShare::from_target(&grant.target).is_none() || !targets.insert(&grant.target) {
+        if PublicWebShare::from_target(&grant.target)
+            .is_none_or(|share| grant.from_site && share.scope() != PublicWebScope::Page)
+            || !targets.insert(&grant.target)
+        {
             return Err("Invalid or duplicate delegated public web scope.".into());
         }
     }
@@ -1159,7 +1179,8 @@ pub fn set_public_web_audience(
 pub enum PublicWebApproval {
     Approved,
     Missing,
-    HomeOnly { exact_page: bool },
+    HomeOnlyPage,
+    HomeOnlySite { follows_delegation: bool },
     Restricted,
 }
 
@@ -1181,6 +1202,8 @@ pub struct PublicWebReview {
     paired_nodes: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reuse_existing_page: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reuse_site_following_delegation: Option<bool>,
 }
 
 impl PublicWebReview {
@@ -1192,11 +1215,19 @@ impl PublicWebReview {
             reason,
             paired_nodes: consumer != home,
             reuse_existing_page: false,
+            reuse_site_following_delegation: None,
         }
     }
 
     pub fn audience_for_existing_page(page: &PublicPage, home: &NodeId, consumer: &NodeId) -> Self {
         Self { reuse_existing_page: true, ..Self::new(page, home, consumer, PublicWebReviewReason::PairedAudienceMissing) }
+    }
+
+    pub fn page_from_site(page: &PublicPage, home: &NodeId, consumer: &NodeId, follows_delegation: bool) -> Self {
+        Self {
+            reuse_site_following_delegation: Some(follows_delegation),
+            ..Self::new(page, home, consumer, PublicWebReviewReason::PairedAudienceMissing)
+        }
     }
 
     pub fn target(&self) -> &str { &self.target }
@@ -1209,6 +1240,10 @@ impl PublicWebReview {
         let request = if self.reuse_existing_page {
             ChangeIntent::SetPublicWebAudience {
                 endpoint: self.target.clone(), scope: PublicWebScope::Page, paired_nodes: true,
+            }
+        } else if let Some(follow_delegated_providers) = self.reuse_site_following_delegation {
+            ChangeIntent::SharePublicPageFromSite {
+                endpoint: self.target.clone(), follow_delegated_providers,
             }
         } else {
             ChangeIntent::SharePublicPage {
@@ -1235,6 +1270,7 @@ pub fn public_web_approval(
     let scopes: Vec<_> = public_web_shares(page).collect();
     let mut home_only = false;
     let mut exact_page = false;
+    let mut site_follows_delegation = false;
     for grant in delegated_public_web(config)? {
         if let Some(scope) = scopes.iter().find(|scope| scope.target() == grant.target) {
             if consumer == home || grant.paired_nodes {
@@ -1242,6 +1278,7 @@ pub fn public_web_approval(
             }
             home_only = true;
             exact_page |= scope.scope() == PublicWebScope::Page;
+            site_follows_delegation |= scope.scope() == PublicWebScope::Site;
         }
     }
 
@@ -1267,8 +1304,63 @@ pub fn public_web_approval(
     }
 
     Ok(if restricted { PublicWebApproval::Restricted }
-        else if home_only { PublicWebApproval::HomeOnly { exact_page } }
+        else if exact_page { PublicWebApproval::HomeOnlyPage }
+        else if home_only { PublicWebApproval::HomeOnlySite { follows_delegation: site_follows_delegation } }
         else { PublicWebApproval::Missing })
+}
+
+/// Derive an independent page grant from the current Home-only site providers.
+/// The owner reviews only the exact page and the existing provider policy.
+pub fn share_public_page_from_site(
+    mut config: Map<String, Value>,
+    endpoint: &str,
+    home: &NodeId,
+    follow_delegated_providers: bool,
+    now: f64,
+) -> Result<Map<String, Value>, String> {
+    let page = parse_public_web_share(endpoint, PublicWebScope::Page)?;
+    let site = parse_public_web_share(endpoint, PublicWebScope::Site)?;
+    let mut grants = delegated_public_web(&config)?;
+    let mut exports: Vec<NetworkServiceExport> = crate::registered::config_list(&config, "network_exports")?;
+    if grants.iter().any(|grant| grant.target == page.target())
+        || exports.iter().any(|export| page.matches_export(export))
+    {
+        return Err("This page already has a share. Review its current access to make changes.".into());
+    }
+    let delegated_site = grants.iter().find(|grant| grant.target == site.target());
+    let mut page_exports = Vec::new();
+    for export in exports.iter().filter(|export| site.matches_export(export)) {
+        if export.allowed_consumers.len() != 1
+            || !export.allows_consumer(home)
+            || !export.is_standing_export(home, now)
+            || !export.data_policy.permits(DataClassification::Public, false)
+        {
+            return Err("The site has a different access policy. Refresh the public page review.".into());
+        }
+        let mut derived = export.clone();
+        derived.id = id_for("page-from-site", &format!("{}\0{}", export.id, page.target()));
+        derived.target = page.target().into();
+        derived.service_scope = crate::network::public_page::page_from_site_service_scope(
+            site.delegates_export(export),
+        ).into();
+        derived.allowed_consumers.clear();
+        page_exports.push(derived);
+    }
+    if delegated_site.is_some_and(|grant| grant.paired_nodes)
+        || delegated_site.is_some() != follow_delegated_providers
+        || (page_exports.is_empty() && !follow_delegated_providers)
+    {
+        return Err("The Home-only site share changed. Refresh the public page review.".into());
+    }
+    exports.extend(page_exports);
+    config.insert("network_exports".into(), json!(exports));
+    if follow_delegated_providers {
+        grants.push(DelegatedPublicWebGrant {
+            target: page.target().into(), paired_nodes: true, from_site: true,
+        });
+        config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(grants));
+    }
+    Ok(config)
 }
 
 fn remove_delegated_public_web(
@@ -1297,12 +1389,17 @@ pub fn share_public_web_following_delegation(
     grants.push(DelegatedPublicWebGrant {
         target: share.target().into(),
         paired_nodes,
+        from_site: false,
     });
     config.insert(DELEGATED_PUBLIC_WEB_FIELD.into(), json!(grants));
     Ok(config)
 }
 
 impl DelegatedPublicWebGrant {
+    pub fn provider_scope(&self, share: &PublicWebShare) -> PublicWebScope {
+        if self.from_site { PublicWebScope::Site } else { share.scope() }
+    }
+
     pub fn project_provider(
         &self,
         share: &PublicWebShare,
@@ -1321,7 +1418,11 @@ impl DelegatedPublicWebGrant {
             ExportScope {
                 id_prefix: "delegated-page-share",
                 target: share.target(),
-                service_scope: share.scope().delegated_service_scope(),
+                service_scope: if self.from_site {
+                    crate::network::public_page::page_from_site_service_scope(true)
+                } else {
+                    share.scope().delegated_service_scope()
+                },
                 protocol: share.page().protocol(),
                 data: DataPolicy::default(),
             },
@@ -1667,6 +1768,65 @@ mod public_web_review_tests {
     use super::*;
 
     #[test]
+    fn exact_page_review_retains_the_existing_site_provider_and_expiry() {
+        use crate::{error::codes, network::{public_page::PublicWebPlacement, reachability::ReachabilityState}};
+
+        let mut inventory = crate::test_support::fixture_inventory();
+        let home = inventory.home.node_id.clone();
+        let provider = NodeId::parse("backend-server").unwrap();
+        let site = parse_public_web_share("https://pages.example/", PublicWebScope::Site).unwrap();
+        let page = PublicPage::parse("https://pages.example/docs").unwrap();
+        let sibling = PublicPage::parse("https://pages.example/private").unwrap();
+        let mut config = share_public_web(Map::new(), &site, &home, [provider.clone()], false).unwrap();
+        config.get_mut("network_exports").unwrap()[0]["expires_at"] = json!(30.0);
+        assert!(share_public_page_from_site(config.clone(), page.target(), &home, true, 1.0).is_err());
+        assert!(share_public_page_from_site(config.clone(), page.target(), &home, false, 31.0).is_err());
+        let approved = share_public_page_from_site(config.clone(), page.target(), &home, false, 1.0).unwrap();
+        assert_eq!(approved["network_exports"][0], config["network_exports"][0]);
+        assert_eq!(approved["network_exports"][1]["expires_at"], json!(30.0));
+        assert_eq!(approved["network_exports"][1]["provider_node_id"], provider.as_str());
+        assert_eq!(public_web_approval(&approved, &home, &provider, &page, 1.0).unwrap(), PublicWebApproval::Approved);
+        assert_eq!(public_web_approval(&approved, &home, &provider, &sibling, 1.0).unwrap(),
+            PublicWebApproval::HomeOnlySite { follows_delegation: false });
+        config.get_mut("network_exports").unwrap()[0]["allowed_consumers"] = json!([home, "other-node"]);
+        assert!(share_public_page_from_site(config, page.target(), &home, false, 1.0).is_err());
+
+        inventory.network_exports = crate::registered::config_list(&approved, "network_exports").unwrap();
+        let site_evidence = json!({
+            "source_node_id": provider, "target": site.target(), "access_kind": "native", "protocol": "https",
+            "state": "reachable", "evidence_source": "probe", "observed_at": 1.0, "ttl_seconds": 20.0,
+        });
+        inventory.manifests.push(serde_json::from_value(json!({
+            "schema":"tofu.node-manifest/v1",
+            "node":{"id":provider,"name":"Provider","kind":"server","platform":"linux","architecture":"x86_64"},
+            "inventory":{"generation":1,"discovery_state":"complete","discovery_source":"native","collected_at":1.0,"ttl_seconds":20.0},
+            "network":{
+                "exported_services":[{"service_id":"docs","target":site.target(),"protocol":"https","bridge_kind":"service_relay"}],
+                "reachability":[site_evidence.clone()]
+            },
+        })).unwrap());
+        let consumer = NodeId::parse("frontend-server").unwrap();
+        let place = |inventory: &crate::domain::Inventory, page: &PublicPage| {
+            PublicWebPlacement::new(inventory, 2.0).unwrap().place_for(
+                &consumer, page, |_, scope, delegated| scope == PublicWebScope::Site && !delegated, true,
+            )
+        };
+        let (decision, scope, delegated) = place(&inventory, &page).unwrap();
+        assert_eq!(scope, PublicWebScope::Site);
+        assert!(!delegated);
+        assert_eq!(decision.target, page.target());
+        assert_eq!(decision.export_id.as_deref(), approved["network_exports"][1]["id"].as_str());
+        assert_eq!(decision.reachability_state, ReachabilityState::Reachable);
+        assert!(place(&inventory, &sibling).is_err());
+
+        let mut denied = site_evidence;
+        denied["target"] = json!(page.target());
+        denied["state"] = json!("policy_denied");
+        inventory.network_observations.push(serde_json::from_value(denied).unwrap());
+        assert_eq!(place(&inventory, &page).unwrap_err().code, codes::POLICY_DENIED);
+    }
+
+    #[test]
     fn editing_web_audience_keeps_the_exact_scope_and_original_provider_grants() {
         let home = NodeId::parse("home").unwrap();
         let fixed = NodeId::parse("offline-fixed").unwrap();
@@ -1734,13 +1894,13 @@ mod public_web_review_tests {
         let other = PublicPage::parse("https://pages.example:8080/docs").unwrap();
         let config = share_public_web_following_delegation(Map::new(), &site, &home, [], false).unwrap();
         assert_eq!(public_web_approval(&config, &home, &home, &page, 1.0).unwrap(), PublicWebApproval::Approved);
-        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::HomeOnly { exact_page: false });
+        assert_eq!(public_web_approval(&config, &home, &peer, &page, 1.0).unwrap(), PublicWebApproval::HomeOnlySite { follows_delegation: true });
         assert_eq!(public_web_approval(&config, &home, &home, &other, 1.0).unwrap(), PublicWebApproval::Missing);
 
         let exact = PublicWebShare::for_request(page.clone(), PublicWebScope::Page).unwrap();
         let mut exact_config = share_public_web(config, &exact, &home, [peer.clone()], false).unwrap();
         assert_eq!(public_web_approval(&exact_config, &home, &peer, &page, 1.0).unwrap(),
-            PublicWebApproval::HomeOnly { exact_page: true });
+            PublicWebApproval::HomeOnlyPage);
         assert_eq!(PublicWebReview::audience_for_existing_page(&page, &home, &peer).advice()["review_request"],
             json!({"operation":"set_public_web_audience","endpoint":page.target(), "scope":"page", "paired_nodes":true}));
         exact_config.get_mut("network_exports").unwrap()[0]["allowed_consumers"] = json!([home, "other-peer"]);

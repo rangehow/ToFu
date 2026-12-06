@@ -366,14 +366,20 @@ it.each([
   ['share_public_site', 'devicesPage.change.sharePublicSiteReview', false],
   ['revoke_public_site', 'devicesPage.change.revokePublicSiteReview', false],
   ['share_public_site', 'devicesPage.change.followDelegatedSiteReview', true],
+  ['share_public_page_from_site', 'devicesPage.change.sharePublicPageFromSiteReview', false],
+  ['share_public_page_from_site', 'devicesPage.change.followDelegatedPageFromSiteReview', true],
 ] as const)('shows the public web scope for %s before approval', async (operation, description, followsDelegation) => {
-  const endpoint = operation.endsWith('_site') ? 'https://pages.example.test/' : 'https://pages.example.test/article';
+  const site = 'https://pages.example.test/';
+  const endpoint = operation === 'share_public_site' || operation === 'revoke_public_site' ? site : `${site}article`;
   const draft: ResourceChange = {
     id: 'rch-89de0c582e98346842ce7cc0e69f9d66', state: 'awaiting_confirmation',
     base_revision: 4, revision: null, can_confirm: true,
     preview: { intent: operation === 'share_public_site'
       ? { operation, endpoint, paired_nodes: true, follow_delegated_providers: followsDelegation }
-      : { operation, endpoint } },
+      : operation === 'share_public_page_from_site'
+        ? { operation, endpoint, follow_delegated_providers: followsDelegation }
+        : { operation, endpoint },
+    ...(operation === 'share_public_page_from_site' ? { site } : {}) },
   };
   const confirm = vi.fn().mockResolvedValue({ ...draft, state: 'applied', revision: 5 });
   const store = { client: { resourceChange: vi.fn().mockResolvedValue(draft), confirmResourceChange: confirm }, refresh: vi.fn() };
@@ -383,7 +389,12 @@ it.each([
     await vi.waitFor(() => expect(dialog?.textContent).toContain(endpoint));
     expect(dialog?.textContent).toContain(t(description));
     const peerScope = t('devicesPage.change.shareWithPairedNodes');
-    if (operation === 'share_public_site') expect(dialog?.textContent).toContain(peerScope);
+    if (operation === 'share_public_page_from_site') {
+      expect([...dialog!.querySelectorAll('dd')].map(node => node.textContent)).toContain(site);
+    }
+    if (operation === 'share_public_site' || operation === 'share_public_page_from_site') {
+      expect(dialog?.textContent).toContain(peerScope);
+    }
     else expect(dialog?.textContent).not.toContain(peerScope);
     expect(confirm).not.toHaveBeenCalled();
     const button = [...dialog!.querySelectorAll('button')]

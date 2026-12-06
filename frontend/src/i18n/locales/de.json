@@ -7189,6 +7189,8 @@
   "devicesPage.change.publicPageUrl": "Seiten-URL",
   "devicesPage.change.sharePublicPageReview": "Home kann diese öffentliche URL über gekoppelte Knoten abrufen, die sie freigeben. Nach der Bestätigung können auch Knoten, die diesem Home den Zugriff auf das öffentliche Web übertragen haben, die URL prüfen und bereitstellen.",
   "devicesPage.change.followDelegatedPageReview": "Home kann diese öffentliche URL über gekoppelte Knoten lesen, die sie bereits freigeben oder ihm jetzt oder später Webzugriff übertragen. Knoten können nach der Bestätigung hinzukommen.",
+  "devicesPage.change.sharePublicPageFromSiteReview": "Die vorhandenen Anbieter der Website stellen genau diese Seite bereit.",
+  "devicesPage.change.followDelegatedPageFromSiteReview": "Die vorhandenen Anbieter der Website stellen genau diese Seite bereit. Dazu zählen Knoten, die diesem Home jetzt oder später öffentlichen Webzugriff übertragen.",
   "devicesPage.change.revokePublicPageReview": "Hebe die Freigabe für genau diese öffentliche URL auf.",
   "devicesPage.change.serviceUrl": "Dienstendpunkt",
   "devicesPage.change.awaiting": "Bestätigung ausstehend",

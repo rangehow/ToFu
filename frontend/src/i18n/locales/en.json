@@ -1984,7 +1984,7 @@
   "optimizer.rejectPrompt": "Reason for rejecting this proposal (optional):",
   "optimizer.rejectTitle": "Mark as rejected",
   "optimizer.revert": "↩ Revert",
-  "optimizer.revertConfirm": "Revert this applied change? The underlying config will be rolled back and lib.SKIP_DOMAINS (or similar) will be hot-reloaded.",
+  "optimizer.revertConfirm": "Revoke this approved fetch-quality rule?",
   "optimizer.revertTitle": "Undo this change",
   "optimizer.revertedToday": "Reverted / expired today",
   "optimizer.runUnconfirmed": "The optimizer response could not be confirmed.",

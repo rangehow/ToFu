@@ -1,6 +1,6 @@
 //! Undo or redo one managed write using the owned Attempt and project journal.
 
-use std::io;
+use std::{io, path::Path};
 
 use super::*;
 use crate::routes::conversations::prepare_public_point_turn;
@@ -36,10 +36,256 @@ pub(super) async fn apply(
         let Some(source) = block["effect"]["undoReceipt"].as_str() else {
             return Ok(None);
         };
-        ("redoing", "applied", Some(source.to_owned()))
+        ("redoing", "applied", Some(source))
     } else {
         ("undoing", "undone", None)
     };
+    let Some((quote, reference)) = prove_quote(
+        routes,
+        principal,
+        owner,
+        conversation,
+        turn_id,
+        turn,
+        command,
+        revision,
+        redo_of,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    if matches_state(turn, &quote, target_state) {
+        let receipt = quote
+            .read_settled_receipt(&routes.data_dir(), &reference)
+            .map_err(UndoError::Journal)?;
+        if let Some(effect) = receipt.filter(|effect| *effect == block["effect"]) {
+            return reply(routes, owner, conversation, turn.clone(), effect, true)
+                .await
+                .map(Some);
+        }
+    }
+    let journal = match UndoJournal::open(&routes.data_dir(), quote, &reference) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => return Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(UndoError::Journal(error)),
+    };
+    let reservation = journal.reservation().map_err(UndoError::Journal)?;
+    let resuming = reservation.is_some();
+    let applied = journal.applied().map_err(UndoError::Journal)?;
+    if applied.is_some() && !resuming {
+        return Err(UndoError::Changed);
+    }
+    if resuming
+        && matches_state(turn, &journal.quote, target_state)
+        && turn["projection"]["fileChanges"]["effect"] == json!(applied)
+    {
+        let Some(effect) = applied else {
+            return Err(UndoError::Changed);
+        };
+        return reply(routes, owner, conversation, turn.clone(), effect, true)
+            .await
+            .map(Some);
+    }
+    if applied.is_none()
+        && (journal.superseded || journal.has_other_intent().map_err(UndoError::Journal)?)
+    {
+        return Err(UndoError::Changed);
+    }
+    let relative = journal.quote.path.as_str();
+    let root = Path::new(&journal.quote.workspace);
+    let root_identity = journal.quote.root_identity;
+    let pending_revision = revision.checked_add(1).ok_or(UndoError::Stale)?;
+    let pending = if resuming
+        && matches_state(turn, &journal.quote, pending_state)
+        && turn["projectionRevision"] == pending_revision
+        && reservation.as_ref() == Some(&turn["projection"]["fileChanges"])
+    {
+        turn.clone()
+    } else {
+        if turn["projectionRevision"] != revision {
+            return Err(UndoError::Stale);
+        }
+        if journal
+            .source_undo_command
+            .as_deref()
+            .is_some_and(|source| block["commandId"] != source)
+        {
+            return Err(UndoError::Changed);
+        }
+        let mut eligible = turn.clone();
+        eligible["projection"]["fileChanges"]["undoAvailable"] = json!(true);
+        let plan =
+            plan_file_changes_transition(operation, command, eligible.as_object().unwrap(), true)
+                .map_err(|_| UndoError::Changed)?;
+        if plan["needsPendingWrite"] != true || applied.is_some() {
+            return Err(UndoError::Changed);
+        }
+        let (current, _) =
+            with_scope(root, relative, root_identity, |fs| read_image(fs, relative))?;
+        if !journal.current_matches(&current) {
+            return Err(UndoError::Changed);
+        }
+        let mut projection = plan["pendingProjection"].clone();
+        projection["fileChanges"]["undoAvailable"] = json!(false);
+        let mut effect = json!({
+            "resumeRequest": {"commandId":command,"expectedProjectionRevision":revision},
+        });
+        if let Some(source) = redo_of {
+            effect["undoReceipt"] = json!(source);
+        }
+        projection["fileChanges"]["effect"] = effect;
+        let expected = &projection["fileChanges"];
+        journal.reserve(expected).map_err(UndoError::Journal)?;
+        let result = update(routes, owner, &journal, revision, &projection, "prepare").await;
+        let pending = refresh(routes, owner, &journal).await?;
+        if pending["projectionRevision"] != pending_revision
+            || pending["projection"]["fileChanges"] != *expected
+            || pending["currentAttemptId"] != journal.quote.attempt
+        {
+            return Err(result
+                .err()
+                .map(UndoError::Storage)
+                .unwrap_or(UndoError::Stale));
+        }
+        pending
+    };
+
+    // Match the full server-approved block after the current Attempt and revision
+    // are re-read. The path lock also fences intervening managed writes.
+    let fresh = refresh(routes, owner, &journal).await?;
+    if fresh["projectionRevision"] != pending_revision
+        || fresh["status"] != "completed"
+        || !matches_state(&fresh, &journal.quote, pending_state)
+        || fresh["projection"]["fileChanges"] != pending["projection"]["fileChanges"]
+    {
+        return Err(UndoError::Stale);
+    }
+
+    let effect = if let Some(effect) = applied {
+        effect
+    } else {
+        with_scope(root, relative, root_identity, |fs| restore(fs, &journal))?
+    };
+    let mut projection = merge_file_changes_settlement(
+        fresh.as_object().unwrap(),
+        command,
+        target_state,
+        Some(&effect),
+        None,
+    )
+    .map_err(|_| UndoError::Stale)?;
+    if let Some(block) = projection.get_mut("fileChanges") {
+        block["undoAvailable"] = json!(effect["undoReceipt"].is_string());
+    }
+    let result = update(
+        routes,
+        owner,
+        &journal,
+        pending_revision,
+        &Value::Object(projection),
+        "settle",
+    )
+    .await;
+    let settled = refresh(routes, owner, &journal).await?;
+    if !matches_state(&settled, &journal.quote, target_state)
+        || settled["projectionRevision"].as_u64() != pending_revision.checked_add(1)
+        || settled["projection"]["fileChanges"]["effect"] != effect
+    {
+        return Err(result
+            .err()
+            .map(UndoError::Storage)
+            .unwrap_or(UndoError::Stale));
+    }
+    routes.notify_conv_changed(owner, conversation, None, false);
+    reply(routes, owner, conversation, settled, effect, resuming)
+        .await
+        .map(Some)
+}
+
+/// Restore a browser request for a pending command from before the request
+/// was published in the Turn. Only the private reservation can prove the quote.
+pub(in crate::routes) async fn attach_legacy_file_history_resume(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation: &str,
+    turn: &mut Value,
+) {
+    let block = &turn["projection"]["fileChanges"];
+    if block["undoAvailable"] != false
+        || turn["conversationId"] != conversation
+        || turn["status"] != "completed"
+        || !principal.has_scope("chat")
+    {
+        return;
+    }
+    let redo_of = match block["state"].as_str() {
+        Some("undoing") if block["effect"].is_null() => None,
+        Some("redoing")
+            if block["effect"]
+                .as_object()
+                .is_some_and(|effect| effect.len() == 1) =>
+        {
+            let Some(source) = block["effect"]["undoReceipt"].as_str() else {
+                return;
+            };
+            Some(source)
+        }
+        _ => return,
+    };
+    // The adjacent revision only locates a candidate reservation. The complete
+    // private quote and persisted pending block decide whether it can be shown.
+    let (Some(turn_id), Some(command), Some(revision)) = (
+        turn["turnId"].as_str(),
+        block["commandId"].as_str().filter(|id| !id.is_empty()),
+        turn["projectionRevision"]
+            .as_u64()
+            .and_then(|pending| pending.checked_sub(1)),
+    ) else {
+        return;
+    };
+
+    let Ok(Some((quote, reference))) = prove_quote(
+        routes,
+        principal,
+        owner,
+        conversation,
+        turn_id,
+        turn,
+        command,
+        revision,
+        redo_of,
+    )
+    .await
+    else {
+        return;
+    };
+    let Ok(Some(reservation)) = quote.read_pending_reservation(&routes.data_dir(), &reference)
+    else {
+        return;
+    };
+    if reservation != *block {
+        return;
+    }
+    turn["projection"]["fileChanges"]["effect"]["resumeRequest"] =
+        json!({"commandId":quote.command,"expectedProjectionRevision":quote.revision});
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prove_quote(
+    routes: &NativeRoutes,
+    principal: &AuthContext,
+    owner: i64,
+    conversation: &str,
+    turn_id: &str,
+    turn: &Value,
+    command: &str,
+    revision: u64,
+    redo_of: Option<&str>,
+) -> Result<Option<(UndoQuote, Value)>, UndoError> {
+    let block = &turn["projection"]["fileChanges"];
     let Some(files) = block["files"].as_array().filter(|files| files.len() == 1) else {
         return Ok(None);
     };
@@ -81,14 +327,15 @@ pub(super) async fn apply(
     else {
         return Ok(None);
     };
-    let Some(root) = super::turn_submit::verify_managed_owner_workspace(
+    if !super::turn_submit::verify_managed_owner_workspace(
         routes,
         principal,
         config,
         owner_id,
         conversation,
     )
-    .filter(|root| root.to_str() == Some(workspace)) else {
+    .is_some_and(|root| root.to_str() == Some(workspace))
+    {
         return Ok(None);
     };
     let tenant = match super::turn_submit::attended_tenant(routes, principal, owner) {
@@ -115,157 +362,13 @@ pub(super) async fn apply(
         write_id: write_id.into(),
         command: command.into(),
         revision,
-        redo_of: redo_of.clone(),
+        redo_of: redo_of.map(str::to_owned),
     };
-    if matches_state(turn, &quote, target_state) {
-        let receipt = quote
-            .read_settled_receipt(&routes.data_dir(), &reference)
-            .map_err(UndoError::Journal)?;
-        if let Some(effect) = receipt.filter(|effect| *effect == block["effect"]) {
-            return reply(routes, owner, conversation, turn.clone(), effect, true)
-                .await
-                .map(Some);
-        }
-    }
-    let journal = match UndoJournal::open(&routes.data_dir(), quote, &reference) {
-        Ok(Some(journal)) => journal,
-        Ok(None) => return Ok(None),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(UndoError::Journal(error)),
-    };
-    let reservation = journal.reservation().map_err(UndoError::Journal)?;
-    let resuming = reservation.is_some();
-    let applied = journal.applied().map_err(UndoError::Journal)?;
-    if applied.is_some() && !resuming {
-        return Err(UndoError::Changed);
-    }
-    if resuming
-        && matches_state(turn, &journal.quote, target_state)
-        && turn["projection"]["fileChanges"]["effect"] == json!(applied)
-    {
-        let Some(effect) = applied else {
-            return Err(UndoError::Changed);
-        };
-        return reply(routes, owner, conversation, turn.clone(), effect, true)
-            .await
-            .map(Some);
-    }
-    if applied.is_none()
-        && (journal.superseded || journal.has_other_intent().map_err(UndoError::Journal)?)
-    {
-        return Err(UndoError::Changed);
-    }
-    let pending_revision = revision.checked_add(1).ok_or(UndoError::Stale)?;
-    let pending = if resuming
-        && matches_state(turn, &journal.quote, pending_state)
-        && turn["projectionRevision"] == pending_revision
-        && reservation.as_ref() == Some(&turn["projection"]["fileChanges"])
-    {
-        turn.clone()
-    } else {
-        if turn["projectionRevision"] != revision {
-            return Err(UndoError::Stale);
-        }
-        if journal
-            .source_undo_command
-            .as_deref()
-            .is_some_and(|source| block["commandId"] != source)
-        {
-            return Err(UndoError::Changed);
-        }
-        let mut eligible = turn.clone();
-        eligible["projection"]["fileChanges"]["undoAvailable"] = json!(true);
-        let plan =
-            plan_file_changes_transition(operation, command, eligible.as_object().unwrap(), true)
-                .map_err(|_| UndoError::Changed)?;
-        if plan["needsPendingWrite"] != true || applied.is_some() {
-            return Err(UndoError::Changed);
-        }
-        let (current, _) = with_scope(&root, relative, root_identity, |fs| {
-            read_image(fs, relative)
-        })?;
-        if !journal.current_matches(&current) {
-            return Err(UndoError::Changed);
-        }
-        let mut projection = plan["pendingProjection"].clone();
-        projection["fileChanges"]["undoAvailable"] = json!(false);
-        let mut effect = json!({
-            "resumeRequest": {"commandId":command,"expectedProjectionRevision":revision},
-        });
-        if let Some(source) = redo_of.as_deref() {
-            effect["undoReceipt"] = json!(source);
-        }
-        projection["fileChanges"]["effect"] = effect;
-        let expected = &projection["fileChanges"];
-        journal.reserve(expected).map_err(UndoError::Journal)?;
-        let result = update(routes, owner, &journal, revision, &projection, "prepare").await;
-        let pending = refresh(routes, owner, &journal).await?;
-        if pending["projectionRevision"] != pending_revision
-            || pending["projection"]["fileChanges"] != *expected
-            || pending["currentAttemptId"] != attempt
-        {
-            return Err(result
-                .err()
-                .map(UndoError::Storage)
-                .unwrap_or(UndoError::Stale));
-        }
-        pending
-    };
-
-    // Match the full server-approved block after the current Attempt and revision
-    // are re-read. The path lock also fences intervening managed writes.
-    let fresh = refresh(routes, owner, &journal).await?;
-    if fresh["projectionRevision"] != pending_revision
-        || fresh["status"] != "completed"
-        || !matches_state(&fresh, &journal.quote, pending_state)
-        || fresh["projection"]["fileChanges"] != pending["projection"]["fileChanges"]
-    {
-        return Err(UndoError::Stale);
-    }
-
-    let effect = if let Some(effect) = applied {
-        effect
-    } else {
-        with_scope(&root, relative, root_identity, |fs| restore(fs, &journal))?
-    };
-    let mut projection = merge_file_changes_settlement(
-        fresh.as_object().unwrap(),
-        command,
-        target_state,
-        Some(&effect),
-        None,
-    )
-    .map_err(|_| UndoError::Stale)?;
-    if let Some(block) = projection.get_mut("fileChanges") {
-        block["undoAvailable"] = json!(effect["undoReceipt"].is_string());
-    }
-    let result = update(
-        routes,
-        owner,
-        &journal,
-        pending_revision,
-        &Value::Object(projection),
-        "settle",
-    )
-    .await;
-    let settled = refresh(routes, owner, &journal).await?;
-    if !matches_state(&settled, &journal.quote, target_state)
-        || settled["projectionRevision"].as_u64() != pending_revision.checked_add(1)
-        || settled["projection"]["fileChanges"]["effect"] != effect
-    {
-        return Err(result
-            .err()
-            .map(UndoError::Storage)
-            .unwrap_or(UndoError::Stale));
-    }
-    routes.notify_conv_changed(owner, conversation, None, false);
-    reply(routes, owner, conversation, settled, effect, resuming)
-        .await
-        .map(Some)
+    Ok(Some((quote, reference)))
 }
 
 fn with_scope<T>(
-    root: &std::path::Path,
+    root: &Path,
     relative: &str,
     expected_root: [u64; 2],
     run: impl FnOnce(&ScopedFilesystem<'_>) -> Result<T, UndoError>,

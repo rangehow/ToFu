@@ -34517,9 +34517,8 @@ paths:
       tags:
       - optimizer
       summary: Approve and apply a proposal
-      description: Synchronously applies the proposal's action. Only ``action_type``s whitelisted for
-        auto-apply (see ``lib/optimizer/actions/``) can be approved this way; non-whitelisted action_types
-        are auto-rejected with a reason.
+      description: Approves a reviewed fetch-quality rule and records its expiry atomically. A matching
+        saved approval can be replayed. Proposal kinds lacking an executor return an error.
       parameters:
       - name: proposal_id
         in: path
@@ -34540,16 +34539,21 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - status
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      status:
+                        type: string
+                        const: applied
+                      log_id:
+                        type: string
+                      expires_at:
+                        type: string
+                      detail:
+                        type: string
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34570,6 +34574,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Proposal state or retained action proof conflicts with this operation
           content:
             application/problem+json:
               schema:
@@ -34616,15 +34626,15 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: approve_proposal
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_approve_proposal
   /api/v4/optimizer/proposals/{proposal_id}/reject:
     post:
       operationId: api_v1_optimizer_v4_reject_proposal_3_post
       tags:
       - optimizer
       summary: Reject a proposal
-      description: Marks the proposal as rejected with an optional reason.
+      description: Rejects a proposal awaiting review. Repeating a settled rejection preserves the original reason.
       parameters:
       - name: proposal_id
         in: path
@@ -34645,16 +34655,15 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - status
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      status:
+                        type: string
+                        const: rejected
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34675,6 +34684,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Proposal state or retained action proof conflicts with this operation
           content:
             application/problem+json:
               schema:
@@ -34721,15 +34736,16 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: reject_proposal
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_reject_proposal
   /api/v4/optimizer/proposals/{proposal_id}/revert:
     post:
       operationId: api_v1_optimizer_v4_revert_proposal_4_post
       tags:
       - optimizer
       summary: Revert an applied proposal
-      description: Calls the action's ``revert`` handler; only valid in ``applied`` state.
+      description: Revokes the fetch-quality rule issued by a native approval. The action receipt must
+        confirm the owned rule. Repeating a settled revoke returns its original status.
       parameters:
       - name: proposal_id
         in: path
@@ -34750,16 +34766,17 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - status
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      status:
+                        type: string
+                        const: reverted
+                      log_id:
+                        type: string
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34780,6 +34797,12 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Proposal state or retained action proof conflicts with this operation
           content:
             application/problem+json:
               schema:
@@ -34826,8 +34849,8 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: revert_proposal
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_revert_proposal
   /api/v4/optimizer/evidence:
     get:
       operationId: getOptimizerEvidence

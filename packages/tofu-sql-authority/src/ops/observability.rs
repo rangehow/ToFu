@@ -5,6 +5,9 @@ mod generated_unicode_simple_fold;
 
 use rusqlite::functions::FunctionFlags;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use tofu_contracts::{optimizer_fetch_quality as quality, utc::format_utc_iso8601};
 
 use super::{register as add, OperationSpec, Registry};
 use crate::error::{OpResult, StorageError};
@@ -134,7 +137,13 @@ fn proposal_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 fn action_record(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = user_id(payload)?;
+    if payload.contains_key(quality::FLAG) {
+        return fetch_quality_transition(session, payload, user_id, quality::APPLY);
+    }
     let log_id = required_text(payload, "log_id", 128)?;
+    if log_id.starts_with(quality::ID_PREFIX) {
+        return Err(StorageError::new("database_forbidden", "Fetch rules require the native approval transition").into());
+    }
     let proposal_id = required_text(payload, "proposal_id", 128)?;
     if session
         .fetch_one("SELECT id FROM optimizer_proposals WHERE user_id = ? AND id = ?", &params![user_id, &proposal_id])?
@@ -167,9 +176,15 @@ fn action_outcome(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 fn action_revert(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = user_id(payload)?;
+    if payload.contains_key(quality::FLAG) {
+        return fetch_quality_transition(session, payload, user_id, quality::REVERT);
+    }
     let reverted_at = required_text(payload, "reverted_at", 64)?;
     let reason = optional_text(payload, "reason", "", 500, "optimizer")?;
     let log_id = required_text(payload, "log_id", 128)?;
+    if log_id.starts_with(quality::ID_PREFIX) {
+        return Err(StorageError::new("database_forbidden", "Fetch rules require the native revocation transition").into());
+    }
     let count = session.execute(
         "UPDATE optimizer_action_log SET reverted_at = ?, revert_reason = ? WHERE user_id = ? AND id = ?",
         &params![reverted_at, reason, user_id, log_id],
@@ -179,6 +194,9 @@ fn action_revert(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
 
 fn action_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
     let user_id = user_id(payload)?;
+    if payload.contains_key(quality::FLAG) {
+        return active_fetch_quality(session, payload, user_id);
+    }
     let include_reverted = match payload.get("include_reverted") {
         None => false,
         Some(Value::Bool(flag)) => *flag,
@@ -197,6 +215,116 @@ fn action_list(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {
         ),
         &params![user_id, include_reverted as i64, "", limit],
     )?)
+}
+
+fn fetch_rule_id(proposal_id: &str) -> String {
+    format!("{}{:x}", quality::ID_PREFIX, Sha256::digest(proposal_id.as_bytes()))
+}
+
+fn fetch_quality_transition(
+    session: &Session<'_>,
+    payload: &Payload,
+    owner: i64,
+    operation: &str,
+) -> OpResult<Value> {
+    if !quality::owns_operation(owner as u64, operation, payload) {
+        return Err(StorageError::new("database_forbidden", "Optimizer fetch-quality request escaped its scope").into());
+    }
+    let proposal_id = required_text(payload, "proposal_id", 128)?;
+    let Some(proposal) = session.fetch_one(
+        "SELECT status, action_type, action_args FROM optimizer_proposals WHERE user_id = ? AND id = ?",
+        &params![owner, &proposal_id],
+    )? else {
+        return Ok(json!({"status":"missing"}));
+    };
+    let proposal = proposal.to_json()?;
+    let log_id = fetch_rule_id(&proposal_id);
+    let action = row_json(session.fetch_one(
+        &format!("SELECT {OPT_ACTION_COLUMNS} FROM optimizer_action_log WHERE user_id = ? AND id = ?"),
+        &params![owner, &log_id],
+    )?)?;
+    let now = crate::ops::core::records::now_ms() as u64;
+    let observed_rule = action["pre_metric"].as_str().and_then(quality::Rule::from_metric);
+    if !action.is_null() && (action["proposal_id"] != proposal_id || observed_rule.is_none()) {
+        return Err(StorageError::new("database_integrity", "Fetch rule receipt does not match its proposal").into());
+    }
+    let applied_at = format_utc_iso8601((now / 1000) as i64);
+    if operation == quality::REVERT {
+        if action.is_null() {
+            return Ok(json!({"status":"unconfirmed"}));
+        }
+        if proposal["status"] == "reverted" && action["reverted_at"] != "" {
+            return Ok(json!({"status":"reverted","log_id":log_id}));
+        }
+        if proposal["status"] != "applied" || action["reverted_at"] != "" {
+            return Ok(json!({"status":"closed"}));
+        }
+        let reason = "manual revert";
+        session.execute(
+            "UPDATE optimizer_action_log SET reverted_at = ?, revert_reason = ? WHERE user_id = ? AND id = ?",
+            &params![applied_at, reason, owner, &log_id],
+        )?;
+        session.execute(
+            "UPDATE optimizer_proposals SET status = ?, status_reason = ? WHERE user_id = ? AND id = ?",
+            &params!["reverted", reason, owner, proposal_id],
+        )?;
+        return Ok(json!({"status":"reverted","log_id":log_id}));
+    }
+    if let Some(rule) = observed_rule {
+        return Ok(if rule.is_active(now) && action["reverted_at"] == "" && proposal["status"] == "applied" {
+            json!({"status":"applied","log_id":log_id,"expires_at":action["expires_at"]})
+        } else {
+            json!({"status":"closed"})
+        });
+    }
+    if proposal["status"] != "pending_review" {
+        return Ok(json!({"status":"closed"}));
+    }
+    let Some(rule) = quality::Rule::for_proposal(
+        proposal["action_type"].as_str().unwrap_or_default(),
+        proposal["action_args"].as_str().unwrap_or_default(),
+        now,
+    ) else {
+        return Ok(json!({"status":"invalid"}));
+    };
+    let expires_at = format_utc_iso8601((rule.expires_at_unix_ms / 1000) as i64);
+    let pre_metric = serde_json::to_string(&rule).expect("fetch-quality evidence is serializable");
+    session.execute(
+        "INSERT INTO optimizer_action_log(user_id, id, proposal_id, applied_at, expires_at, pre_metric) VALUES (?, ?, ?, ?, ?, ?)",
+        &params![owner, &log_id, &proposal_id, applied_at, &expires_at, pre_metric],
+    )?;
+    session.execute(
+        "UPDATE optimizer_proposals SET status = ?, status_reason = ? WHERE user_id = ? AND id = ?",
+        &params!["applied", "", owner, proposal_id],
+    )?;
+    Ok(json!({"status":"applied","log_id":log_id,"expires_at":expires_at}))
+}
+
+fn active_fetch_quality(session: &Session<'_>, payload: &Payload, owner: i64) -> OpResult<Value> {
+    if !quality::owns_operation(owner as u64, quality::ACTIVE, payload) {
+        return Err(StorageError::new("database_forbidden", "Optimizer fetch-quality request escaped its scope").into());
+    }
+    let mut domains = BTreeSet::new();
+    let now = crate::ops::core::records::now_ms() as u64;
+    let prefix = format!("{}%", quality::ID_PREFIX);
+    let stamp = format_utc_iso8601((now / 1000) as i64);
+    for row in session.fetch_all(
+        "SELECT a.id, a.proposal_id, a.pre_metric FROM optimizer_action_log a JOIN optimizer_proposals p \
+         ON p.user_id = a.user_id AND p.id = a.proposal_id \
+         WHERE a.user_id = ? AND a.reverted_at = ? AND p.status = ? AND a.expires_at >= ? AND a.id LIKE ?",
+        &params![owner, "", "applied", stamp, prefix],
+    )? {
+        let row = row.to_json()?;
+        if row["id"] != fetch_rule_id(row["proposal_id"].as_str().unwrap_or_default()) {
+            return Err(StorageError::new("database_integrity", "Fetch rule receipt does not match its proposal").into());
+        }
+        let rule = row["pre_metric"].as_str().and_then(quality::Rule::from_metric)
+            .ok_or_else(|| StorageError::new("database_integrity", "Fetch rule evidence missing"))?;
+        if rule.is_active(now) {
+            domains.insert(rule.domain);
+        }
+    }
+    Ok(json!(domains))
 }
 
 fn action_expired(session: &Session<'_>, payload: &Payload) -> OpResult<Value> {

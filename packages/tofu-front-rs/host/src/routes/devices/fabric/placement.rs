@@ -1,13 +1,13 @@
 //! Owner-scoped command network admission and read-only resource placement.
 
-use super::public_page::{available_web_providers, observed_route_is_usable, public_route_requirement, EgressEvidence};
+use super::public_page::{available_web_providers, public_route_requirement, resolve_live_named_service, EgressEvidence};
 use super::workspace_file::WorkspaceCommandTarget;
 use super::{build_inventory_with_egress, load_config, now_millis, NativeRoutes};
 use crate::routes::devices::registered_resource_node_link;
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeSet, io};
 use tofu_resource_fabric::{
-    changes::{ChangeIntent, NamedServiceAccess, NamedServiceRequest},
+    changes::{named_service_offer_digest, ChangeIntent, NamedServiceAccess, NamedServiceRequest},
     command_services::CommandServices,
     error::{codes, FabricError, Result},
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
@@ -79,34 +79,17 @@ impl NativeRoutes {
             }
             let providers = providers.as_deref().expect("providers loaded for the new service");
             let request = NamedServiceRequest {
-                service_id: http_service::address(id), endpoint: None, offer: None, paired_nodes: consumer != home,
+                service_id: http_service::address(id),
+                endpoint: None,
+                offer: None,
+                offer_digest: None,
+                paired_nodes: consumer != home,
             };
-            let intent = request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
+            let intent = resolve_live_named_service(self, &request, providers, now)
                 .map_err(|_| unapproved())?;
-            let (target, protocol, feature, stream) = match intent {
-                ChangeIntent::ShareHttpService { endpoint, .. } => {
-                    let service = http_service::HttpService::parse(id, &endpoint).ok_or_else(unapproved)?;
-                    (service.target().to_owned(), service.protocol().to_owned(), http_service::FEATURE, true)
-                }
-                ChangeIntent::ShareTcpService { endpoint, .. } => {
-                    let service = tcp_service::TcpService::parse(id, &endpoint).ok_or_else(unapproved)?;
-                    (service.target().to_owned(), tcp_service::PROTOCOL.to_owned(), tcp_service::FEATURE, false)
-                }
-                _ => return Err(unapproved()),
-            };
-            if !providers.iter().any(|(binding, manifest, _)| {
-                self.desktop_commands.web_feature_available(binding, feature)
-                    && (!stream || self.desktop_commands.public_web_stream_available(binding))
-                    && manifest.network.as_ref().is_some_and(|network| network.exported_services.iter().any(|offer| {
-                        &offer.service_id == id && offer.target == target && offer.protocol == protocol
-                            && offer.bridge_kind == tofu_resource_fabric::network::BridgeKind::ServiceRelay
-                    }))
-                    && observed_route_is_usable(manifest, &target, &protocol, now)
-            }) {
-                return Err(unapproved());
-            }
-            access.pending_http |= stream;
-            access.reviews.push(CommandServiceReview::Named(NamedServiceReview::new(id.clone(), consumer.clone())));
+            let digest = named_service_offer_digest(&intent).ok_or_else(unapproved)?;
+            access.pending_http |= matches!(intent, ChangeIntent::ShareHttpService { .. });
+            access.reviews.push(CommandServiceReview::Named(NamedServiceReview::for_offer(id.clone(), consumer.clone(), digest)));
         }
         Ok(access)
     }

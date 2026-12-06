@@ -481,6 +481,7 @@ impl Server {
                         health[tofu_contracts::pending_guidance::SQLITE_MANAGED_LATE_CAPABILITY] = json!(1);
                         health[tofu_contracts::router_report_notice::CAPABILITY] = json!(1);
                         health[tofu_contracts::coordinator_report::FILES_CAPABILITY] = json!(1);
+                        health[tofu_contracts::conversation_dispatch::OWNER_SCOPED_SETTLED_EDIT_CAPABILITY] = json!(1);
                     }
                     health["ownerScopedTurnEvents"] = json!(1);
                     health["ownerScopedConversationAttemptBounds"] = json!(1);

@@ -282,7 +282,7 @@ pub(in crate::routes::devices) async fn create(
                 Err(error) => return v4_storage_problem(method, &error, path, request_id, false),
             };
             let now = crate::routes::now_millis() as f64 / 1000.0;
-            match request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now) {
+            match super::public_page::resolve_named_service_review(routes, &request, &providers, now) {
                 Ok(intent) => (intent, None, None, Some(request)),
                 Err(message) => return v4_bad_request(method, &message, path, request_id),
             }

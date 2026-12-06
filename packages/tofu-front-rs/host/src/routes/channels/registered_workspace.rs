@@ -1,4 +1,4 @@
-//! Read queued originals from the authenticated owner's registered local project.
+//! Read queued originals from the authenticated owner's registered workspaces.
 
 use crate::routes::{folders::list_owned_folders, router, NativeRoutes};
 use serde_json::{Map, Value};
@@ -6,8 +6,13 @@ use std::{io, path::Path};
 use tofu_channels_router::channels::attachments::{classify, size_below_bytes};
 use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
 
+mod worker;
+
+pub(super) use worker::read as read_worker;
+
 const UNAVAILABLE: &str = "attachment_unavailable";
 const UNKNOWN_PROJECT: &str = "attachment_project_unknown";
+pub(super) const UNKNOWN_WORKER: &str = "attachment_worker_unknown";
 const CHANGED: &str = "attachment_changed";
 
 #[derive(PartialEq, Eq)]
@@ -57,11 +62,7 @@ pub(super) async fn read(
         .get("project")
         .and_then(Value::as_str)
         .ok_or(UNAVAILABLE)?;
-    let roots = source
-        .get("roots")
-        .and_then(Value::as_array)
-        .ok_or(UNAVAILABLE)?;
-    if !matches!(roots.as_slice(), [root] if root.as_str() == Some(project)) {
+    if single_root(source)? != project {
         return Err(UNAVAILABLE);
     }
     let root = Path::new(project);
@@ -75,6 +76,46 @@ pub(super) async fn read(
     let authorized = registration(routes, owner, project)
         .await?
         .ok_or(UNKNOWN_PROJECT)?;
+    let image = capture(root, source, record).await?;
+    if registration(routes, owner, project).await?.as_ref() != Some(&authorized) {
+        return Err(UNKNOWN_PROJECT);
+    }
+    image.verify(record)
+}
+
+fn single_root(source: &Map<String, Value>) -> Result<&str, &'static str> {
+    match source
+        .get("roots")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    {
+        Some([root]) => root.as_str().ok_or(UNAVAILABLE),
+        _ => Err(UNAVAILABLE),
+    }
+}
+
+struct CapturedImage {
+    bytes: Vec<u8>,
+    digest: String,
+    mime: String,
+}
+
+impl CapturedImage {
+    fn verify(self, record: &Map<String, Value>) -> Result<(Vec<u8>, String), &'static str> {
+        if record.get("sha256").and_then(Value::as_str) != Some(self.digest.as_str())
+            || record.get("size").and_then(Value::as_u64) != Some(self.bytes.len() as u64)
+        {
+            return Err(CHANGED);
+        }
+        Ok((self.bytes, self.mime))
+    }
+}
+
+async fn capture(
+    root: &Path,
+    source: &Map<String, Value>,
+    record: &Map<String, Value>,
+) -> Result<CapturedImage, &'static str> {
     let file = Path::new(
         source
             .get("path")
@@ -113,13 +154,9 @@ pub(super) async fn read(
     .await
     .map_err(|_| UNAVAILABLE)?
     .map_err(|_| UNAVAILABLE)?;
-    if registration(routes, owner, project).await?.as_ref() != Some(&authorized) {
-        return Err(UNKNOWN_PROJECT);
-    }
-    if record.get("sha256").and_then(Value::as_str) != Some(digest.as_str())
-        || record.get("size").and_then(Value::as_u64) != Some(bytes.len() as u64)
-    {
-        return Err(CHANGED);
-    }
-    Ok((bytes, mime))
+    Ok(CapturedImage {
+        bytes,
+        digest,
+        mime,
+    })
 }

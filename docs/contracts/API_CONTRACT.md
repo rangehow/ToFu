@@ -23,6 +23,12 @@ The generated route policy requires `tasks`. The handler checks the
 selected storage authority. It returns the retained status or the accepted
 day receipt through the standard v4 envelope.
 
+GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
+jobs from compact storage metadata in descending creation order. A suspended
+job appears as queued. The individual job route owns cancellation state.
+When submitting a replay, an explicit null market source means the same
+thing as omitting that field. The other source must supply an array.
+
 The historical simulator exposes GET reads for `/api/v4/trading/sim/sessions`,
 `/api/v4/trading/sim/session/{session_id}` and
 `/api/v4/trading/sim/journal/{session_id}`. These reads use the same

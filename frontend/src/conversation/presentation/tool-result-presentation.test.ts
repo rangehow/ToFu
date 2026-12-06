@@ -200,7 +200,8 @@ it('groups distinct workspace and service reviews into one approval from a prefl
   const existing = 'https://example.com/existing';
   const second = { state: 'approval_required', reason: 'paired_audience_missing', target: existing,
     consumer: 'gpu-01', review_request: { operation: 'set_public_web_audience', endpoint: existing, scope: 'page', paired_nodes: true } };
-  const serviceRequest = { operation: 'share_named_service', service_id: 'tofu://service/reports', paired_nodes: true };
+  const serviceRequest = { operation: 'share_named_service', service_id: 'tofu://service/reports',
+    paired_nodes: true, offer_digest: 'a'.repeat(64) };
   const named = { state: 'approval_required', reason: 'share_missing', consumer: 'gpu-01',
     target: serviceRequest.service_id, review_request: serviceRequest };
   const execution = { state: 'approval_required', code: 'workspace_execution_approval_required',
@@ -221,6 +222,10 @@ it('groups distinct workspace and service reviews into one approval from a prefl
     expect(parseToolResourceReviewRequest(JSON.stringify({
       operation: 'approve_command_access',
       changes: [...changes, { operation: 'register_ssh', host: 'unreviewed.example' }],
+    }))).toBeNull();
+    expect(parseToolResourceReviewRequest(JSON.stringify({
+      operation: 'approve_command_access',
+      changes: [workspaceRequest, { ...serviceRequest, offer_digest: 'invalid' }],
     }))).toBeNull();
     const listed = document.querySelector('.ptool-artifact-request')?.textContent;
     expect(listed).toContain(first.target);

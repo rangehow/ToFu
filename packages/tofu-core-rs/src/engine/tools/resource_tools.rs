@@ -958,7 +958,6 @@ fn change_schema() -> Value {
         "properties": {
             "operation": {"type": "string", "enum": operations},
             "workspace":{"type":"string","description":"Registered workspace name, ID, or tofu://workspace binding address for set_workspace_requirements or enable_workspace_execution."},
-            "workspace_requirements":tofu_resource_fabric::workspace::WorkspaceRequirements::schema(),
             "paired_workspace":{
                 "type":"object",
                 "description":"Register a directory advertised by a paired node. Use this or the explicit registration fields.",
@@ -1035,6 +1034,7 @@ fn change_schema() -> Value {
         "additionalProperties": false
     });
     let properties = &mut schema["properties"];
+    properties["workspace_requirements"] = tofu_resource_fabric::workspace::WorkspaceRequirements::schema();
     properties["follow_delegated_providers"] = json!({
         "type": "boolean",
         "description": "For share_public_page_from_site, copy this field from the placement review request when present. The page inherits the existing site provider policy."

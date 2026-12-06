@@ -87,11 +87,15 @@ fn verify(sqlite: bool) {
                 None,
             )
             .unwrap();
+        let mut config = json!({"model":"fixture","schedulerEnabled":true});
+        if name != "managed-proposal" {
+            config["planMode"] = json!(planning);
+        }
         post(
             &format!("/api/v4/conversations/{name}/turns"),
             json!({
                 "commandId":format!("submit-{name}"),"message":format!("Fixture request for {name}."),
-                "config":{"model":"fixture","planMode":planning,"schedulerEnabled":true},
+                "config":config,
             }),
         )
     };
@@ -101,6 +105,8 @@ fn verify(sqlite: bool) {
     assert_eq!(planned["turn"]["kind"], "plan");
     assert!(planned["turn"]["projection"]["proposedPlan"].is_null());
     let attempt = planned["attempt"]["attemptId"].as_str().unwrap();
+    let admitted = read_attempt(&client, 1, attempt, true).unwrap();
+    assert!(admitted["config"]["_conversationExecutionIdentity"]["capabilities"].is_null());
     wait_for_resident_attempt(&client, attempt, &mut resident, &log);
     let turn_id = planned["turn"]["turnId"].as_str().unwrap();
     let proposal = read_turn_record(&client, 1, "managed-proposal", turn_id).unwrap();

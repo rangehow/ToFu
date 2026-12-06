@@ -1049,6 +1049,14 @@ catalog check must confirm that wire for the new key. Adding preserves the
 provider registration, authorized models and existing account defaults. It
 returns the new account ID and committed revision.
 
+The first Codex companion link can use one maintained OpenAI text model already
+registered as ready in the owner's routing document. Rust uses the existing
+registration admission to validate the new official connection and deployment,
+then verifies that exact wire through the OpenAI model catalog. The same
+revision commit publishes the new supply and its first account. The owner's
+existing model records stay intact, and catalog entries without matching
+maintained registration do not gain a credential grant.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or

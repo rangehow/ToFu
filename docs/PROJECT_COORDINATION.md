@@ -51,6 +51,14 @@ context and a dispatch-only tool policy. The Coordinator plans, delegates the
 current human request into independent workers, reviews results and reports.
 It does not get a private execution loop or a second conversation store.
 
+The native API can persist a first Project Router binding in SQLite through
+the existing versioned record authority. The transport verifies the owner,
+project path digest, deterministic conversation identity, zero prior revision
+and matching provision receipt. If an earlier request created the conversation
+before the binding write, retry reuses that conversation and publishes the
+binding. This admission covers initial provision. Replacement and clearing
+retain their separate command boundaries.
+
 A Worker is an ordinary task with its own conversation and task identity. The
 Coordinator may start, steer, abort, review and rework it through the dispatch
 service. A Worker result enters the board/mailbox as a typed event; the

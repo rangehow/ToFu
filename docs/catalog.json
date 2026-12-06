@@ -590,6 +590,14 @@
     {
       "path": "docs/PACKAGE_MAP.md",
       "generator": "packages/tofu-xtask/src/package_map.rs"
+    },
+    {
+      "path": "docs/crate_guides_baseline.json",
+      "generator": "packages/tofu-xtask/src/package_map.rs"
+    },
+    {
+      "path": "docs/stale_paths_baseline.json",
+      "generator": "packages/tofu-xtask/src/docs_paths.rs"
     }
   ]
 }

@@ -32,7 +32,10 @@ describes the system that runs now; Git history is the archive.
 
 `docs/PACKAGE_MAP.md` is generated from `packages/**/Cargo.toml`; after adding,
 renaming, moving or re-describing a crate, run `make package-map` and
-`make package-map-check`.
+`make package-map-check`. The check also fails a new first-party crate without
+an `AGENTS.md`/`README.md` owner guide. The remaining legacy gaps live in
+`docs/crate_guides_baseline.json`; remove an entry when its guide is added, or
+accept a deliberate legacy gap with `make package-map-baseline`.
 
 `docs/stale_paths_baseline.json` is the burn-down baseline for retired paths in
 legacy documents. Run `make docs-paths` for the report, `make docs-paths-check`

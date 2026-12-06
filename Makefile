@@ -22,7 +22,7 @@ RUST_TEST = $(CARGO) test --locked --offline --no-fail-fast
 ENGINE_MANIFEST = packages/tofu-core-rs/Cargo.toml
 NATIVE_STORAGE_MANIFEST = packages/tofu-db/Cargo.toml
 
-.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
+.PHONY: help build-native check-rust-locks test test-full test-native test-unit test-api test-api-core test-server test-execution-host test-engine test-storage test-tofudb test-sql-authority test-project test-contracts test-channel-stdio test-mcp test-ops-tools test-runtime-ops test-harness-index test-chaos test-engine-recovery test-storage-recovery test-slow test-visual test-e2e build-frontend-tools test-frontend test-sdk test-all test-coverage lint clippy fmt healthcheck stop ci smoke contracts contracts-check package-map package-map-check package-map-baseline docs-paths docs-paths-baseline docs-paths-check clean-caches retired-tests-check
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | \
@@ -172,8 +172,11 @@ contracts-check: ## Check generated HTTP contract artifacts
 package-map: ## Generate docs/PACKAGE_MAP.md from first-party Cargo manifests
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map
 
-package-map-check: ## Check docs/PACKAGE_MAP.md freshness
+package-map-check: ## Check docs/PACKAGE_MAP.md freshness and crate owner guides
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --check
+
+package-map-baseline: ## Accept the current crates without an owner guide
+	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- package-map --write-guides-baseline
 
 docs-paths: ## Report stale repository paths in tracked Markdown
 	$(CARGO) run --locked --offline --manifest-path packages/tofu-xtask/Cargo.toml -- docs-paths

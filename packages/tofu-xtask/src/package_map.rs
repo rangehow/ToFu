@@ -9,13 +9,18 @@
 //! Third-party vendored trees (`packages/vendor/`, `*/vendor/`) are excluded;
 //! they are dependencies, not Tofu owners.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+use serde_json::{json, Value};
+
 use crate::output::{self, Output};
 
 const OUTPUT: &str = "docs/PACKAGE_MAP.md";
+const GUIDE_BASELINE: &str = "docs/crate_guides_baseline.json";
+const GUIDE_FORMAT: &str = "tofu.crate-guides/v1";
 const MAX_DEPTH: usize = 5;
 
 #[derive(Default)]
@@ -28,18 +33,31 @@ struct Manifest {
     standalone: bool,
 }
 
-pub fn run(root: &Path, check: bool) -> Result<ExitCode, String> {
-    let mapping = render(root)?;
+pub fn run(root: &Path, check: bool, write_guides_baseline: bool) -> Result<ExitCode, String> {
+    let (mapping, missing_guides) = render(root)?;
     let changed = output::publish(root, &[Output::borrowed(OUTPUT, mapping)], check)?;
+    if write_guides_baseline {
+        write_guide_baseline(root, &missing_guides)?;
+        println!(
+            "wrote {GUIDE_BASELINE} for {} crates without a guide",
+            missing_guides.len()
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
     if check {
-        if changed.is_empty() {
+        let mut errors = Vec::new();
+        for path in changed {
+            errors.push(format!("{path} is stale"));
+        }
+        errors.extend(guide_errors(root, &missing_guides)?);
+        if errors.is_empty() {
             println!("package map fresh: {OUTPUT}");
             return Ok(ExitCode::SUCCESS);
         }
-        for path in changed {
-            eprintln!("{path} is stale");
+        for error in errors {
+            eprintln!("{error}");
         }
-        eprintln!("run: make package-map");
+        eprintln!("run: make package-map (and add the missing owner guide)");
         return Ok(ExitCode::FAILURE);
     }
     for path in changed {
@@ -48,7 +66,7 @@ pub fn run(root: &Path, check: bool) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn render(root: &Path) -> Result<String, String> {
+fn render(root: &Path) -> Result<(String, Vec<String>), String> {
     let mut manifests = Vec::new();
     collect_manifests(root, &root.join("packages"), 0, &mut manifests)?;
     manifests.sort_by(|left, right| left.name.cmp(&right.name));
@@ -109,7 +127,57 @@ fn render(root: &Path) -> Result<String, String> {
             modules(&manifest.modules)
         ));
     }
-    Ok(text)
+    let missing = manifests
+        .iter()
+        .filter(|manifest| guide(root, &manifest.path) == "—")
+        .map(|manifest| manifest.name.clone())
+        .collect();
+    Ok((text, missing))
+}
+
+fn write_guide_baseline(root: &Path, missing: &[String]) -> Result<(), String> {
+    let document = json!({ "format": GUIDE_FORMAT, "missing": missing });
+    let text = serde_json::to_string_pretty(&document)
+        .map_err(|error| format!("{GUIDE_BASELINE}: {error}"))?
+        + "\n";
+    fs::write(root.join(GUIDE_BASELINE), text).map_err(|error| format!("{GUIDE_BASELINE}: {error}"))
+}
+
+fn guide_errors(root: &Path, missing: &[String]) -> Result<Vec<String>, String> {
+    let path = root.join(GUIDE_BASELINE);
+    if !path.is_file() {
+        return Ok(vec![format!(
+            "{GUIDE_BASELINE} is missing; run: make package-map-baseline"
+        )]);
+    }
+    let text = fs::read_to_string(&path).map_err(|error| format!("{GUIDE_BASELINE}: {error}"))?;
+    let document: Value = serde_json::from_str(&text)
+        .map_err(|error| format!("{GUIDE_BASELINE}: invalid JSON: {error}"))?;
+    if document.get("format").and_then(Value::as_str) != Some(GUIDE_FORMAT) {
+        return Err(format!("{GUIDE_BASELINE}: format must be {GUIDE_FORMAT}"));
+    }
+    let baseline: BTreeSet<String> = document
+        .get("missing")
+        .and_then(Value::as_array)
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .ok_or_else(|| format!("{GUIDE_BASELINE}: missing array"))?;
+    let current: BTreeSet<String> = missing.iter().cloned().collect();
+    let mut errors = Vec::new();
+    for name in current.difference(&baseline) {
+        errors.push(format!(
+            "{name} is a first-party crate without AGENTS.md/README.md; add its owner guide"
+        ));
+    }
+    for name in baseline.difference(&current) {
+        println!("tighten {GUIDE_BASELINE}: {name} now has an owner guide");
+    }
+    Ok(errors)
 }
 
 fn collect_manifests(
@@ -305,10 +373,15 @@ mod tests {
             "[package]\nname = \"third-party\"\ndescription = \"Vendored\"\n",
         );
 
-        let map = render(root.path()).expect("render map");
+        let (map, missing) = render(root.path()).expect("render map");
         assert!(map.contains("`tofu-one`"));
         assert!(map.contains("| `tofu-one` | [`packages/tofu-one`]"));
         assert!(!map.contains("third-party"));
+        assert_eq!(missing, ["tofu-one"]);
+        fs::write(root.path().join("packages/tofu-one/AGENTS.md"), "owner")
+            .expect("write owner guide");
+        let (_, missing) = render(root.path()).expect("render map again");
+        assert!(missing.is_empty());
     }
 
     #[test]
@@ -350,6 +423,27 @@ mod tests {
             guide(root.path(), "packages/tofu-three"),
             "[AGENTS.md](../packages/tofu-three/AGENTS.md)"
         );
+    }
+
+    #[test]
+    fn a_new_crate_without_an_owner_guide_fails_the_ratchet() {
+        let root = tempfile::tempdir().expect("temp root");
+        fs::create_dir_all(root.path().join("docs")).expect("create docs dir");
+        fs::write(
+            root.path().join(GUIDE_BASELINE),
+            "{\"format\":\"tofu.crate-guides/v1\",\"missing\":[\"tofu-legacy\"]}",
+        )
+        .expect("write baseline");
+        let errors = guide_errors(
+            root.path(),
+            &["tofu-legacy".to_string(), "tofu-new".to_string()],
+        )
+        .expect("guide check");
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("tofu-new"));
+        let errors = guide_errors(root.path(), &["tofu-legacy".to_string()])
+            .expect("guide check after removing new crate");
+        assert!(errors.is_empty());
     }
 
     #[test]

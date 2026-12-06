@@ -592,6 +592,16 @@ fn operation_rows(contract: &Value) -> Result<Vec<OperationRow<'_>>, String> {
             });
         }
     }
+    for row in &rows {
+        let rule = string(field(row.record, "rule", ROUTE_KEY)?, ROUTE_KEY)?;
+        if rule.contains(['{', '}']) {
+            return Err(format!(
+                "{} {}: {ROUTE_KEY}.rule must use <parameter> for native path captures (found {rule:?})",
+                row.method.to_uppercase(),
+                row.path.unwrap_or(rule),
+            ));
+        }
+    }
     Ok(rows)
 }
 
@@ -941,6 +951,24 @@ mod tests {
             .unwrap_or_else(|| panic!("no field {name}"))
             .trim()
             .to_string()
+    }
+
+    #[test]
+    fn native_route_rules_reject_openapi_parameter_spelling() {
+        let mut document = contract(json!({}));
+        document["paths"] = json!({
+            "/api/v4/example/{id}": {"get": {"x-tofu-route": {
+                "rule":"/api/v4/example/{id}","transport":"http",
+            }}}
+        });
+        let problem = render_index(&document).unwrap_err();
+        assert!(problem.contains("GET /api/v4/example/{id}"), "{problem}");
+        assert!(problem.contains("<parameter>"), "{problem}");
+        document["paths"]["/api/v4/example/{id}"]["get"][ROUTE_KEY]["rule"] =
+            json!("/api/v4/example/<id>");
+        assert!(render_index(&document)
+            .unwrap()
+            .contains("/api/v4/example/<id>"));
     }
 
     #[test]

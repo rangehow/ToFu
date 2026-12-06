@@ -3142,6 +3142,7 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
         builtins.insert(super::tools::device_wait::NAME.to_owned());
         builtins.insert(tofu_contracts::timer_management::CREATE_NAME.to_owned());
         builtins.insert(super::tools::response_documents::NAME.to_owned());
+        builtins.insert(super::tools::file_effect_inspection::NAME.to_owned());
         builtins.extend(ProductionToolPort::resource_specs().into_iter()
             .chain([ProductionToolPort::resource_execute_spec()])
             .filter_map(|spec| spec["function"]["name"].as_str().map(str::to_owned)));
@@ -3162,7 +3163,8 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
 
     if let Some(specs) = attempt_config.get_mut("tools").and_then(Value::as_array_mut) {
         specs.retain(|spec| !matches!(spec["function"]["name"].as_str(),
-            Some(super::tools::coordinator_report::NAME | super::tools::coordinator_board::NAME)));
+            Some(super::tools::coordinator_report::NAME | super::tools::coordinator_board::NAME
+                | super::tools::file_effect_inspection::NAME)));
     }
     let background_stop_allowed = conversation_input_allowed && !conversation_id.is_empty()
         && super::tools::command_background::permits_stop(&attempt_config);
@@ -3261,10 +3263,17 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             }
         }
     }
+    #[cfg(unix)]
+    let managed_file_history = response_publication.is_some() && !attended_checkpoint
+        && attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE).is_none();
     if response_publication.is_some() {
         let specs = attempt_config.entry("tools").or_insert_with(|| json!([]));
         if let Some(specs) = specs.as_array_mut() {
             specs.push(super::tools::response_documents::specification());
+            #[cfg(unix)]
+            if managed_file_history {
+                specs.push(super::tools::file_effect_inspection::specification());
+            }
         }
     }
     let colab_config = ctx.data_root.join("config");
@@ -3546,10 +3555,15 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
     }
     if let Some(publication) = response_publication {
         #[cfg(unix)]
-        if !attended_checkpoint && attempt_config.get(tofu_contracts::coordinator_report::ATTEMPT_SCOPE).is_none() {
+        if managed_file_history {
+            use super::tools::file_effect_inspection;
             tools.managed_file_write = Some(super::tools::managed_file_write::Binding {
-                data_root: ctx.data_root.clone(), claim: claim.clone(),
+                data_root: ctx.data_root.clone(), turn_id: turn_id.to_owned(), claim: claim.clone(),
             });
+            tools.tool_schemas.insert(
+                file_effect_inspection::NAME.into(),
+                file_effect_inspection::specification()["function"]["parameters"].clone(),
+            );
         }
         tools = tools.with_response_publication(publication);
     }

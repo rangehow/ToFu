@@ -68,7 +68,7 @@ pub(super) async fn mutate_or_replay(
     };
     #[cfg(unix)]
     if matches!(operation, "undo" | "redo") {
-        use super::managed_undo::{apply, UndoError};
+        use super::managed_undo::apply;
         if let Some(principal) = principal {
             match apply(
                 routes,
@@ -85,55 +85,7 @@ pub(super) async fn mutate_or_replay(
             {
                 Ok(Some(response)) => return raw_v3_ok(method, &response),
                 Ok(None) => {}
-                Err(UndoError::Storage(error)) => {
-                    return v4_storage_problem(method, &error, path, request_id, false);
-                }
-                Err(UndoError::Stale) => {
-                    return v4_problem_with_code(
-                        method,
-                        StatusCode::CONFLICT,
-                        "stale_projection",
-                        "The Turn projection revision has changed",
-                        path,
-                        request_id,
-                    );
-                }
-                Err(UndoError::Changed) => {
-                    return v4_problem_with_code(
-                        method,
-                        StatusCode::CONFLICT,
-                        "file_history_image_changed",
-                        "The current file or retained write evidence has changed",
-                        path,
-                        request_id,
-                    );
-                }
-                Err(UndoError::Journal(error))
-                    if error.kind() == std::io::ErrorKind::WouldBlock =>
-                {
-                    return v4_problem_with_code(
-                        method,
-                        StatusCode::CONFLICT,
-                        "file_history_busy",
-                        "A project file operation is still running",
-                        path,
-                        request_id,
-                    );
-                }
-                Err(UndoError::Journal(error)) => {
-                    eprintln!(
-                        "Managed file history reconciliation failed: {:?}",
-                        error.kind()
-                    );
-                    return v4_problem_with_code(
-                        method,
-                        StatusCode::CONFLICT,
-                        "file_history_reconciliation_required",
-                        "The retained undo could not be reconciled",
-                        path,
-                        request_id,
-                    );
-                }
+                Err(error) => return error.into_problem(method, path, request_id),
             }
         }
     }

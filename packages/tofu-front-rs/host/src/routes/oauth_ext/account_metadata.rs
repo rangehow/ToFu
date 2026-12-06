@@ -1,4 +1,4 @@
-//! Updates or retires existing owned OAuth or local CLI account rows.
+//! Updates or retires owned OAuth, local CLI, and Kimi Code plan accounts.
 
 use super::super::model_routing::{model_routing_boundary, validate_stored_document};
 use super::super::{
@@ -8,7 +8,11 @@ use super::super::{
 use crate::{auth::AuthContext, BoxBody};
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use tofu_oauth::accounts::{accounts_apply_update, ACCOUNT_FIELD};
+use std::collections::BTreeSet;
+use tofu_model_routing::providers::remove_provider_resources_in_place;
+use tofu_oauth::accounts::{accounts_apply_update, credential_for_account, ACCOUNT_FIELD};
+
+const KIMI_PLAN: &str = "kimi_code";
 
 pub(super) async fn handle(
     routes: &NativeRoutes,
@@ -86,39 +90,72 @@ pub(super) async fn handle(
         Some(_) => return Some(invalid_document()),
         None => return Some(unavailable()),
     };
-    let mut matches = rows
-        .iter()
-        .filter(|row| row["provider"] == provider && row["account_id"] == account_id);
+    let mut matches = rows.iter().filter(|row| {
+        row["account_id"] == account_id
+            && (row["provider"] == provider
+                || (provider == "kimi"
+                    && row["provider"] == KIMI_PLAN
+                    && row["method"] == "api_key"))
+    });
     let Some(account) = matches.next() else {
         return Some(unavailable());
     };
     if matches.next().is_some() {
         return Some(invalid_document());
     }
-    match account.get("method") {
-        None | Some(Value::Null) => {}
-        Some(Value::String(method))
-            if matches!(method.as_str(), "browser" | "device" | "local_cli") => {}
-        _ => return None,
-    }
-    let retired_reference = if action == "remove" && account["method"] != "local_cli" {
-        account["secret_reference"]
-            .as_str()
-            .filter(|reference| reference.starts_with("oauth_"))
+    let is_kimi_plan = account["provider"] == KIMI_PLAN && account["method"] == "api_key";
+    let mut candidate = Value::Object(document.clone());
+    let plan_credential = if is_kimi_plan {
+        // The maintained plan uses one access with independent account credentials.
+        // The plan helper also addresses rows by ID, so reject ambiguous saved IDs.
+        if rows
+            .iter()
+            .filter(|row| row["account_id"] == account_id)
+            .count()
+            != 1
+            || document["provider_accesses"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["provider_id"] == KIMI_PLAN)
+                .count()
+                != 1
+        {
+            return Some(invalid_document());
+        }
+        let Some(credential) =
+            credential_for_account(&candidate, KIMI_PLAN, account_id).filter(|credential| {
+                credential["credential_id"] == account["credential_id"]
+                    && credential["kind"] == "api_key"
+            })
+        else {
+            return Some(unavailable());
+        };
+        Some(credential)
     } else {
+        match account.get("method") {
+            None | Some(Value::Null) => {}
+            Some(Value::String(method))
+                if matches!(method.as_str(), "browser" | "device" | "local_cli") => {}
+            _ => return None,
+        }
         None
     };
-    let mut candidate = Value::Object(document.clone());
+    let (namespace, branch) = if is_kimi_plan {
+        (KIMI_PLAN, "plan")
+    } else {
+        (provider, "oauth")
+    };
     let update = match accounts_apply_update(
         &candidate,
         rows,
-        provider,
-        provider,
+        namespace,
+        namespace,
         account_id,
         action,
         command.get("alias"),
-        "oauth",
-        None,
+        branch,
+        plan_credential.as_ref().and_then(Value::as_object),
         None,
     ) {
         Ok(update) => update,
@@ -127,6 +164,32 @@ pub(super) async fn handle(
     let Some(next_revision) = revision.checked_add(1) else {
         return Some(invalid_document());
     };
+    let mut retired_references = BTreeSet::new();
+    if !is_kimi_plan && action == "remove" && account["method"] != "local_cli" {
+        if let Some(reference) = account["secret_reference"]
+            .as_str()
+            .filter(|reference| reference.starts_with("oauth_"))
+        {
+            retired_references.insert(reference.to_owned());
+        }
+    }
+    if update["document"].is_object() {
+        candidate = update["document"].clone();
+    }
+    if let Some(references) = update["cleanup_references"].as_array() {
+        retired_references.extend(
+            references
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    if update["remove_provider_id"] == KIMI_PLAN {
+        retired_references.extend(remove_provider_resources_in_place(
+            &mut candidate,
+            KIMI_PLAN,
+        ));
+    }
     candidate["revision"] = json!(next_revision);
     candidate[ACCOUNT_FIELD] = update["rows"].clone();
     boundary.insert("expected_revision".into(), json!(revision));
@@ -148,16 +211,17 @@ pub(super) async fn handle(
                 if action == "remove" {
                     routes.notify_model_routing_changed(owner);
                 }
-                if let Some(reference) = retired_reference {
-                    // The committed revision retires the account. The authority protects
-                    // any generation still referenced by another row during cleanup.
+                // The authority protects any generation still referenced after the account commit.
+                for (index, reference) in retired_references.into_iter().enumerate() {
                     let mut cleanup = model_routing_boundary(owner, &tenant);
                     cleanup.insert("secret_reference".into(), json!(reference));
                     let _ = routes
                         .command(
                             "model_routing.secret.delete",
                             cleanup,
-                            Some(format!("oauth.account.retired-secret:{operation_id}")),
+                            Some(format!(
+                                "oauth.account.retired-secret:{operation_id}:{index}"
+                            )),
                         )
                         .await;
                 }

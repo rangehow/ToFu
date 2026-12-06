@@ -10,6 +10,8 @@ import {brandIconHtml} from '../../core/model-brand-icons';
 import {request} from '../../api/transport';
 import {createOAuthAccountClient, type directory, type subscription} from '../../api/oauth-accounts.generated';
 import {mountSubscriptionAccounts, unmountSubscriptionAccounts} from './oauth-accounts';
+import {kimiCodeLogin} from './kimi-code-login';
+import {currentSettingsReadSession} from './panel-read-session';
 import {mountSubscriptionApiCredit, unmountSubscriptionApiCredit} from './subscription-api-credit';
 
 interface Globals {
@@ -185,6 +187,7 @@ function render(next: subscription[]): void {
 
 async function refresh(next?: SubscriptionPlanPorts): Promise<void> {
   if (next) ports = next;
+  const session = currentSettingsReadSession();
   const epoch = ++generation;
   if (!container()) return;
   const feedback = document.getElementById('oauthPlanFeedback');
@@ -200,6 +203,15 @@ async function refresh(next?: SubscriptionPlanPorts): Promise<void> {
     const all = data.subscriptions || [];
     directoryByProvider.clear();
     for (const row of all) directoryByProvider.set(row.provider, row);
+    const kimi = directoryByProvider.get('kimi');
+    if (session?.isCurrent() && kimi) {
+      kimiCodeLogin.renderAccounts({
+        revision: data.revision,
+        total: kimi.account_count,
+        ready: kimi.ready_account_count,
+        source: 'directory',
+      });
+    }
     render(all.filter(row => row.method === 'plan_key'));
     notifyDirectory();
     const summary = document.getElementById('oauthDirectorySummary');

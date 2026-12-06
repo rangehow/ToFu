@@ -1,6 +1,6 @@
 //! Submit, inspect and cancel owner-bound scripted historical replay jobs.
 
-mod provider_snapshot;
+pub(super) mod provider_snapshot;
 
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
@@ -11,6 +11,7 @@ use tofu_storage_client::trading_replay_job as replay_job;
 
 use super::execution::DurableJobAvailability;
 use super::trading::{require_trading_owner, ReadError};
+use super::trading_price_snapshots::PRICE_SNAPSHOT_ID;
 use super::trading_replays;
 use super::{
     now_millis, parse_json_body, percent_decode_segment, random_hex, tenant_id_str, v4_bad_request,
@@ -28,6 +29,7 @@ const SCENARIO_FIELDS: &[&str] = &[
     "bars",
     "archive_symbols",
     "provider_assets",
+    PRICE_SNAPSHOT_ID,
     "decisions",
     "zero_cost",
     "fee_schedules",
@@ -60,7 +62,7 @@ pub(super) fn claims_mutation(method: &Method, path: &str) -> bool {
     matches!(route(method, path), Some(Route::Submit | Route::Cancel(_)))
 }
 
-enum JobError {
+pub(super) enum JobError {
     Integrity,
     NotFound,
     Conflict,
@@ -69,7 +71,46 @@ enum JobError {
     ProviderIntegrity,
     ProviderUnsupported,
     ProviderEmpty,
+    SnapshotNotFound,
+    SnapshotNotReady,
+    SnapshotDates,
     Storage(RouteStorageError),
+}
+
+impl JobError {
+    pub(super) fn provider_problem(
+        &self,
+        method: &Method,
+        path: &str,
+        request_id: &str,
+    ) -> Option<Response<BoxBody>> {
+        let (status, code, detail) = match self {
+            Self::ProviderUnavailable => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "trading_provider_unavailable",
+                "The market history provider is unavailable",
+            ),
+            Self::ProviderIntegrity => (
+                StatusCode::BAD_GATEWAY,
+                "trading_provider_history_invalid",
+                "The provider returned incomplete or invalid historical bars",
+            ),
+            Self::ProviderUnsupported => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "trading_provider_instrument_unsupported",
+                "The selected exchange code has no supported listed instrument in the catalogue",
+            ),
+            Self::ProviderEmpty => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "trading_provider_history_empty",
+                "At least one selected security has no trading bars in the requested dates",
+            ),
+            _ => return None,
+        };
+        Some(v4_problem_with_code(
+            method, status, code, detail, path, request_id,
+        ))
+    }
 }
 
 impl From<RouteStorageError> for JobError {
@@ -164,35 +205,30 @@ pub(super) async fn handle(
             path,
             request_id,
         ),
-        Err(JobError::ProviderUnavailable) => v4_problem_with_code(
+        Err(
+            error @ (JobError::ProviderUnavailable
+            | JobError::ProviderIntegrity
+            | JobError::ProviderUnsupported
+            | JobError::ProviderEmpty),
+        ) => error
+            .provider_problem(method, path, request_id)
+            .expect("provider error"),
+        Err(JobError::SnapshotNotFound) => {
+            v4_not_found(method, "Price snapshot not found", path, request_id)
+        }
+        Err(JobError::SnapshotNotReady) => v4_problem_with_code(
             method,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "trading_provider_unavailable",
-            "The market history provider is unavailable",
+            StatusCode::CONFLICT,
+            "trading_price_snapshot_pending",
+            "The price snapshot still has pending series",
             path,
             request_id,
         ),
-        Err(JobError::ProviderIntegrity) => v4_problem_with_code(
-            method,
-            StatusCode::BAD_GATEWAY,
-            "trading_provider_history_invalid",
-            "The provider returned incomplete or invalid historical bars",
-            path,
-            request_id,
-        ),
-        Err(JobError::ProviderUnsupported) => v4_problem_with_code(
+        Err(JobError::SnapshotDates) => v4_problem_with_code(
             method,
             StatusCode::UNPROCESSABLE_ENTITY,
-            "trading_provider_instrument_unsupported",
-            "The selected exchange code has no supported listed instrument in the catalogue",
-            path,
-            request_id,
-        ),
-        Err(JobError::ProviderEmpty) => v4_problem_with_code(
-            method,
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "trading_provider_history_empty",
-            "At least one selected security has no trading bars in the requested dates",
+            "trading_price_snapshot_dates_mismatch",
+            "The scenario dates must match the price snapshot",
             path,
             request_id,
         ),
@@ -252,18 +288,30 @@ fn read_submission(headers: &HeaderMap, body: &[u8]) -> Option<(String, Value)> 
     let mut fields = parse_json_body(body, headers, false, true, Some(SCENARIO_FIELDS)).ok()?;
     // Both entry points interpret an explicit null market source as absent.
     // Store the same durable input for omitted and explicit null fields.
-    for field in ["bars", "archive_symbols", "provider_assets"] {
+    for field in [
+        "bars",
+        "archive_symbols",
+        "provider_assets",
+        PRICE_SNAPSHOT_ID,
+    ] {
         if fields.get(field).is_some_and(Value::is_null) {
             fields.remove(field);
         }
+    }
+    if let Some(id) = fields.get_mut(PRICE_SNAPSHOT_ID) {
+        *id = json!(canonical_trading_run_id(id.as_str()?)?);
     }
     let provider = match (
         fields.get("bars"),
         fields.get("archive_symbols"),
         fields.get("provider_assets"),
+        fields.get(PRICE_SNAPSHOT_ID),
     ) {
-        (Some(Value::Array(_)), None, None) | (None, Some(Value::Array(_)), None) => false,
-        (None, None, Some(Value::Array(_))) => true,
+        (Some(Value::Array(_)), None, None, None) | (None, Some(Value::Array(_)), None, None) => {
+            false
+        }
+        (None, None, Some(Value::Array(_)), None) => true,
+        (None, None, None, Some(Value::String(_))) => false,
         _ => return None,
     };
     let (run, task) = replay_job::payload(fields)?;

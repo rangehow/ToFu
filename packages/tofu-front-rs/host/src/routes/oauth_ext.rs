@@ -546,7 +546,7 @@ pub(crate) async fn handle(
             if provider == "kimi" {
                 return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
                     "device_login_unavailable",
-                    "Native Kimi device authorization is unavailable.", path, request_id));
+                    "Add a Kimi Code API key under Kimi Code in Settings → Subscriptions.", path, request_id));
             }
             if !super::oauth::can_use_host_oauth_files(routes, auth_ctx)
                 || !is_human_ui_provenance(auth_ctx, headers, query, owner)
@@ -858,8 +858,8 @@ pub(crate) async fn handle(
                 return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
                     .await;
             }
-            if action == "add" && provider == "kimi" && parsed["method"] == "api_key" {
-                return Some(kimi_plan_key::enroll(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
+            if matches!(action, "add" | "reauth") && provider == "kimi" && parsed["method"] == "api_key" {
+                return Some(kimi_plan_key::manage(routes, method, path, request_id, owner, auth_ctx, &parsed).await);
             }
             if matches!(action, "add" | "reauth") && provider == "codex" && parsed["method"] == "api_credit" {
                 return Some(credit_rotation::handle(routes, method, path, request_id, owner, auth_ctx, &parsed).await);

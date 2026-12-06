@@ -34,5 +34,10 @@ describes the system that runs now; Git history is the archive.
 renaming, moving or re-describing a crate, run `make package-map` and
 `make package-map-check`.
 
+`docs/stale_paths_baseline.json` is the burn-down baseline for retired paths in
+legacy documents. Run `make docs-paths` for the report, `make docs-paths-check`
+in a gate, and `make docs-paths-baseline` after deliberately tightening a
+document. A new document must contain no stale repository paths.
+
 When architecture ownership changes, run the owning crate's focused tests named
 by its `AGENTS.md` and `make contracts-check` when a wire contract changed.

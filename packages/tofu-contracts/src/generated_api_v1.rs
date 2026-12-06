@@ -10193,13 +10193,13 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
-        handler: "project_redo",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+        handler: "handle",
     },
     Operation {
         method: "POST",
@@ -10273,13 +10273,13 @@ pub static OPERATIONS: &[Operation] = &[
         transport: Transport::Http,
         response_contract: Some("tofu.api/v4"),
         raw_success: false,
-        scope: Some(""),
+        scope: Some("chat"),
         public: Some(false),
-        required_scopes: None,
+        required_scopes: Some(&["chat"]),
         bridge: false,
         documented: true,
-        owner: "routes/api_v1/project.py",
-        handler: "project_undo",
+        owner: "packages/tofu-front-rs/host/src/routes/project_workspace.rs",
+        handler: "handle",
     },
     Operation {
         method: "POST",
@@ -12762,6 +12762,38 @@ pub static OPERATIONS: &[Operation] = &[
         handler: "handle",
     },
     Operation {
+        method: "POST",
+        path: Some("/api/v4/trading/sim/fetch-data"),
+        rule: "/api/v4/trading/sim/fetch-data",
+        operation_id: Some("acquireTradingPriceSnapshot"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/fetch-progress/{snapshot_id}"),
+        rule: "/api/v4/trading/sim/fetch-progress/<snapshot_id>",
+        operation_id: Some("getTradingPriceSnapshotProgress"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_price_snapshots.rs",
+        handler: "handle",
+    },
+    Operation {
         method: "GET",
         path: Some("/api/v4/trading/sim/journal/{session_id}"),
         rule: "/api/v4/trading/sim/journal/<session_id>",
@@ -14280,6 +14312,61 @@ pub enum TradingReplayProviderAssetMarket {
     SH,
     #[serde(rename = "SZ")]
     SZ,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotRequest {
+    #[serde(rename = "snapshot_id")]
+    pub snapshot_id: String,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "assets")]
+    pub assets: Vec<TradingReplayProviderAsset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotProgress {
+    #[serde(rename = "snapshot_id")]
+    pub snapshot_id: String,
+    #[serde(rename = "status")]
+    pub status: TradingPriceSnapshotProgressStatus,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "assets")]
+    pub assets: Vec<TradingPriceSnapshotAssetProgress>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingPriceSnapshotProgressStatus {
+    #[serde(rename = "pending")]
+    Pending,
+    #[serde(rename = "ready")]
+    Ready,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotAssetProgress {
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    /// Null until validated prices have been committed for this symbol.
+    #[serde(rename = "bar_count")]
+    pub bar_count: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingPriceSnapshotEnvelope {
+    #[serde(rename = "data")]
+    pub data: TradingPriceSnapshotProgress,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -50554,11 +50641,17 @@ pub type ApiV1ProjectV4ProjectUndo11PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/project/undo`.
+pub type ApiV1ProjectV4ProjectUndo11PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/undo`.
 pub type ApiV1ProjectV4ProjectUndo11PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/project/undo`.
+pub type ApiV1ProjectV4ProjectUndo11PostResponseN501 = Problem;
 
 /// JSON request body of `POST /api/v4/project/undo-all`.
 pub type ApiV1ProjectV4ProjectUndoAll12PostRequest = serde_json::Map<String, serde_json::Value>;
@@ -50634,11 +50727,17 @@ pub type ApiV1ProjectV4ProjectRedo13PostResponseN403 = Problem;
 /// `404` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN404 = Problem;
 
+/// `409` JSON response of `POST /api/v4/project/redo`.
+pub type ApiV1ProjectV4ProjectRedo13PostResponseN409 = Problem;
+
 /// `429` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/project/redo`.
 pub type ApiV1ProjectV4ProjectRedo13PostResponseN500 = Problem;
+
+/// `501` JSON response of `POST /api/v4/project/redo`.
+pub type ApiV1ProjectV4ProjectRedo13PostResponseN501 = Problem;
 
 /// JSON request body of `POST /api/v4/project/rescan`.
 pub type ApiV1ProjectV4ProjectRescan14PostRequest = serde_json::Map<String, serde_json::Value>;
@@ -60214,6 +60313,9 @@ pub type SubmitTradingReplayResponseN401 = Problem;
 /// `403` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN403 = Problem;
 
+/// `404` JSON response of `POST /api/v4/trading/replays`.
+pub type SubmitTradingReplayResponseN404 = Problem;
+
 /// `409` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN409 = Problem;
 
@@ -60387,6 +60489,23 @@ pub type GetTradingSimStrategiesResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/sim/strategies`.
 pub type GetTradingSimStrategiesResponseN503 = Problem;
+
+/// JSON request body of `POST /api/v4/trading/sim/fetch-data`.
+pub type AcquireTradingPriceSnapshotRequest = TradingPriceSnapshotRequest;
+
+/// `200` JSON response of `POST /api/v4/trading/sim/fetch-data`.
+pub type AcquireTradingPriceSnapshotResponseN200 = TradingPriceSnapshotEnvelope;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/fetch-progress/{snapshot_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingPriceSnapshotProgressParams {
+    #[serde(rename = "snapshot_id")]
+    pub snapshot_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/fetch-progress/{snapshot_id}`.
+pub type GetTradingPriceSnapshotProgressResponseN200 = TradingPriceSnapshotEnvelope;
 
 /// Path and query parameters of `GET /api/v4/trading/sim/coverage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -27,15 +27,16 @@ const settlementLabel = {
   colab_failed: 'devicesPage.colab.failed',
 } as const;
 
-interface ConversationReviewActions {
-  replaceReview: (id: string) => Promise<ResourceChange>;
+interface ResourceReviewActions {
+  replaceReview?: (id: string) => Promise<ResourceChange>;
   draftFollowup?: (review: ResourceChange) => () => void;
+  returnToPreflight?: true;
 }
 
 export function openResourceChange(
-  store: DevicesStore, id: string, closed: () => void, openColabInChat?: (allocationId: string) => void,
+  store: DevicesStore, id: string, closed: (applied?: true) => void, openColabInChat?: (allocationId: string) => void,
   initial?: ResourceChange,
-  actions?: ConversationReviewActions,
+  actions?: ResourceReviewActions,
 ): () => void {
   const body = el('div', 'ui-stack');
   const dialog = createDialog({ title: t('devicesPage.change.review'), body,
@@ -406,7 +407,7 @@ export function openResourceChange(
       }));
       return;
     }
-    if (change.state === 'revision_changed' && actions) {
+    if (change.state === 'revision_changed' && actions?.replaceReview) {
       body.append(createButton({
         label: t('devicesPage.retry'), variant: 'primary', disabled: busy,
         onClick: () => void refreshReview(change.id),
@@ -483,12 +484,13 @@ export function openResourceChange(
   }
 
   async function refreshReview(previousId: string): Promise<void> {
-    if (busy || !actions || current?.id !== previousId) return;
+    const replaceReview = actions?.replaceReview;
+    if (busy || !replaceReview || current?.id !== previousId) return;
     busy = true;
     error = '';
     render();
     try {
-      const replacement = await actions.replaceReview(previousId);
+      const replacement = await replaceReview(previousId);
       if (!disposed) current = replacement;
     } catch (failure) {
       if (!disposed) error = failure instanceof Error ? failure.message : String(failure);
@@ -516,7 +518,10 @@ export function openResourceChange(
       } else {
         current = await store.client.confirmResourceChange(reviewedId);
       }
-      if (current.state === 'applied') void store.refresh();
+      if (current.state === 'applied') {
+        void store.refresh();
+        if (!disposed && current.id === reviewedId && actions?.returnToPreflight) dialog.close('applied');
+      }
     } catch (failure) {
       if (disposed) return;
       error = failure instanceof Error ? failure.message : String(failure);
@@ -529,7 +534,11 @@ export function openResourceChange(
     }
   }
 
-  void dialog.open().then(() => { if (!disposed) closed(); });
+  void dialog.open().then(result => {
+    if (disposed) return;
+    if (result === 'applied') closed(true);
+    else closed();
+  });
   if (initial) render();
   else void load();
   return () => {

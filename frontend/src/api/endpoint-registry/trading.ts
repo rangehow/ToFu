@@ -92,6 +92,14 @@ export interface TradingReplayJob {
   report_available?: boolean;
 }
 
+interface TradingPriceSnapshotProgress {
+  snapshot_id: string;
+  status: 'pending' | 'ready';
+  start_date: string;
+  end_date: string;
+  assets: Array<{symbol: string; bar_count: number | null}>;
+}
+
 interface TradingStrategyRecord {
   id: string;
   name: string;
@@ -301,6 +309,9 @@ export function createTradingEndpoints(ports: EndpointPorts) {
     },
     startReplay: (scenario: JsonObject, signal?: AbortSignal) => request<TradingReplayJob>(
       `${_TRADING_BASE}/replays`, {method: 'POST', json: scenario, parse: 'json', signal},
+    ),
+    acquirePriceSnapshot: (plan: JsonObject, signal?: AbortSignal) => request<TradingPriceSnapshotProgress>(
+      `${_TRADING_BASE}/sim/fetch-data`, {method: 'POST', json: plan, parse: 'json', signal},
     ),
     activeReplayJobs: (signal?: AbortSignal) => request<{jobs: TradingActiveReplayJob[]}>(
       `${_TRADING_BASE}/replay-jobs`, {method: 'GET', parse: 'json', signal},

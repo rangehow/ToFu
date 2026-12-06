@@ -1,4 +1,4 @@
-//! Enroll the first Kimi Code membership key against its maintained plan recipe.
+//! Enroll and rotate owner-scoped keys for the maintained Kimi Code membership.
 
 use super::account_key_storage::{publish, KeyUpdate};
 use crate::auth::AuthContext;
@@ -10,21 +10,23 @@ use crate::routes::model_routing::{
 use crate::routes::resource_endpoint_probe::ModelCatalogProbe;
 use crate::routes::{
     is_strict_int, random_hex, tenant_id_str, v4_bad_request, v4_conflict, v4_internal_error,
-    v4_json_response, v4_problem_with_code, v4_storage_problem, NativeRoutes,
+    v4_json_response, v4_not_found, v4_problem_with_code, v4_storage_problem, NativeRoutes,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use tofu_mcp_and_tooling::model_info::{
     context_and_release::op_static_context_profile, ModelInfoState,
 };
 use tofu_model_routing::domain::MANAGED_TIER_TAGS;
 use tofu_model_routing::migration::plan_legacy_migration;
 use tofu_model_routing::registration::prepare_registration_document;
+use tofu_model_routing::traversal::credential_authorization_val;
 use tofu_oauth::accounts::{
-    accounts_apply_plan_add, apply_bundle_to_document, subject_fingerprint, validate_alias,
-    ACCOUNT_FIELD,
+    account_id_for_credential, accounts_apply_plan_add, accounts_apply_plan_rekey,
+    accounts_check_duplicate_subject, apply_bundle_to_document, build_credential, plan_credentials,
+    subject_fingerprint, validate_alias, ACCOUNT_FIELD,
 };
 
 const PLAN: &str = "kimi_code";
@@ -33,7 +35,7 @@ const MODEL: &str = "kimi-k3.1-pro";
 const PLAN_RECIPE: &str = include_str!("../../../../../../lib/model_info/data/kimi_code.json");
 const CREATOR_RECIPE: &str = include_str!("../../../../../../lib/model_info/data/kimi.json");
 
-pub(super) async fn enroll(
+pub(super) async fn manage(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
@@ -52,7 +54,7 @@ pub(super) async fn enroll(
             request_id,
         )
     };
-    let invalid = || v4_internal_error(method, "Could not enroll Kimi Code key", path, request_id);
+    let invalid = || v4_internal_error(method, "Could not update Kimi Code key", path, request_id);
     let Some(key) = command
         .get("api_key")
         .and_then(Value::as_str)
@@ -83,6 +85,13 @@ pub(super) async fn enroll(
         return v4_bad_request(method, "Invalid account alias", path, request_id);
     }
 
+    let account_id = (command["action"] == "reauth").then(|| {
+        command["account_id"]
+            .as_str()
+            .expect("validated account ID")
+    });
+    let account_not_found =
+        || v4_not_found(method, "Kimi Code account unavailable", path, request_id);
     let expected = is_strict_int(&command["expected_revision"]).expect("validated revision");
     let tenant = tenant_id_str(Some(principal));
     let (revision, current) = match routes
@@ -106,24 +115,97 @@ pub(super) async fn enroll(
         None => &[],
         _ => return invalid(),
     };
-    if rows.iter().any(|row| row["provider"] == PLAN)
+    let peers: Vec<_> = rows
+        .iter()
+        .filter(|row| row["provider"] == PLAN)
+        .cloned()
+        .collect();
+    let subject = subject_fingerprint(PLAN, key);
+    if accounts_check_duplicate_subject(&peers, &subject, account_id, &[], false).is_err() {
+        return v4_conflict(method, "Kimi Code key already linked", path, request_id);
+    }
+    let has_supply = !peers.is_empty()
         || current["providers"]
             .as_array()
             .is_some_and(|rows| rows.iter().any(|row| row["provider_id"] == PLAN))
         || current["provider_accesses"]
             .as_array()
-            .is_some_and(|rows| rows.iter().any(|row| row["provider_id"] == PLAN))
-    {
-        return v4_conflict(
-            method,
-            "A Kimi Code key or provider is already linked",
-            path,
-            request_id,
-        );
-    }
-
-    let Some((registered, wire)) = prepare_supply(routes, &current, &recipe) else {
+            .is_some_and(|rows| rows.iter().any(|row| row["provider_id"] == PLAN));
+    let registered = if has_supply {
+        current.clone()
+    } else {
+        if account_id.is_some() {
+            return account_not_found();
+        }
+        let Some(registered) = prepare_supply(routes, &current, &recipe) else {
+            return unavailable();
+        };
+        registered
+    };
+    let Some(plan) = maintained_existing_plan(&registered, &recipe) else {
         return unavailable();
+    };
+    let selected_credential = if has_supply {
+        let credentials = plan_credentials(&registered, PLAN);
+        if credentials.is_empty() || credentials.len() != peers.len() {
+            return unavailable();
+        }
+        let mut selected = None;
+        for credential in &credentials {
+            let Some(id) = credential["credential_id"].as_str() else {
+                return unavailable();
+            };
+            let stable_id = account_id_for_credential(PLAN, id);
+            let Some(row) = only(peers.iter().filter(|row| {
+                row["account_id"] == stable_id
+                    && row["credential_id"] == id
+                    && row["method"] == "api_key"
+                    && row["subject_fingerprint"]
+                        .as_str()
+                        .is_some_and(|s| !s.is_empty())
+            })) else {
+                return unavailable();
+            };
+            if only(
+                current["credentials"]
+                    .as_array()
+                    .expect("validated credentials")
+                    .iter()
+                    .filter(|candidate| candidate["credential_id"] == id),
+            )
+            .is_none()
+            {
+                return unavailable();
+            }
+            if row["account_id"].as_str() == account_id {
+                let scoped_reference = credential["secret_reference"]
+                    .as_str()
+                    .and_then(|value| value.strip_prefix("mrs_"))
+                    .is_some_and(|nonce| {
+                        nonce.len() == 32 && nonce.bytes().all(|c| c.is_ascii_hexdigit())
+                    });
+                if credential["kind"] != "api_key"
+                    || !scoped_reference
+                    || !credential_authorization_val(
+                        credential,
+                        plan.connection,
+                        Some((CREATOR, MODEL)),
+                        plan.wire,
+                        &BTreeMap::new(),
+                    )
+                    .is_ok_and(|(rejection, _)| rejection.is_none())
+                {
+                    return unavailable();
+                }
+                selected = Some(id.to_owned());
+            }
+        }
+        if account_id.is_some() && selected.is_none() {
+            return account_not_found();
+        }
+        selected
+    } else {
+        None
     };
     let network_unavailable = || {
         v4_problem_with_code(
@@ -155,7 +237,7 @@ pub(super) async fn enroll(
         .has_model(ModelCatalogProbe {
             owner: owner.try_into().expect("validated owner"),
             url: &format!("{base}/models"),
-            wire_models: &[&wire],
+            wire_models: &[plan.wire],
             bearer: Some(key),
             headers: &headers,
         })
@@ -177,25 +259,64 @@ pub(super) async fn enroll(
         return invalid();
     };
     let reference = format!("mrs_{nonce}");
-    let Ok(update) = accounts_apply_plan_add(
-        &registered,
-        &[],
-        PLAN,
-        PLAN,
-        &subject_fingerprint(PLAN, key),
-        alias,
-        &format!("cred_{nonce}"),
-        &reference,
-        &secret_hint(key),
-        false,
-    ) else {
-        return invalid();
+    let hint = secret_hint(key);
+    let update = if let (Some(account_id), Some(credential_id)) =
+        (account_id, selected_credential.as_deref())
+    {
+        accounts_apply_plan_rekey(
+            &registered,
+            rows,
+            PLAN,
+            PLAN,
+            account_id,
+            credential_id,
+            &subject,
+            alias,
+            alias.is_some(),
+            &reference,
+            &hint,
+            false,
+            None,
+        )
+    } else {
+        let credential_id = format!("cred_{nonce}");
+        // A new key must not inherit another configured face or model grant.
+        let Ok(credential) = build_credential(&registered, PLAN, &credential_id, &reference) else {
+            return unavailable();
+        };
+        if credential["authorization"]
+            != json!({"connection_ids":[plan.connection],
+            "models":[{"creator_id":CREATOR,"model_id":MODEL}]})
+        {
+            return unavailable();
+        }
+        accounts_apply_plan_add(
+            &registered,
+            &peers,
+            PLAN,
+            PLAN,
+            &subject,
+            alias,
+            &credential_id,
+            &reference,
+            &hint,
+            false,
+        )
     };
-    let Some(added) = update["rows"].as_array().and_then(|rows| rows.last()) else {
+    let Ok(update) = update else {
         return invalid();
     };
     let mut document = update["document"].clone();
-    document[ACCOUNT_FIELD] = json!(rows.iter().chain([added]).collect::<Vec<_>>());
+    let response = if account_id.is_some() {
+        document[ACCOUNT_FIELD] = update["rows"].clone();
+        json!({"revision":next})
+    } else {
+        let Some(added) = update["rows"].as_array().and_then(|rows| rows.last()) else {
+            return invalid();
+        };
+        document[ACCOUNT_FIELD] = json!(rows.iter().chain([added]).collect::<Vec<_>>());
+        json!({"revision":next,"account_id": update["account_id"]})
+    };
     if let Err(response) = publish(
         routes,
         method,
@@ -210,26 +331,110 @@ pub(super) async fn enroll(
             revision,
             next,
             document,
-            retired_reference: None,
+            retired_reference: update["old_reference"].as_str(),
         },
     )
     .await
     {
         return response;
     }
-    v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({"revision":next,"account_id": update["account_id"]}),
-        request_id,
-    )
+    v4_json_response(method, StatusCode::OK, &response, request_id)
 }
 
-fn prepare_supply(
-    routes: &NativeRoutes,
-    current: &Value,
-    recipe: &Value,
-) -> Option<(Value, String)> {
+struct ExistingPlan<'a> {
+    connection: &'a str,
+    wire: &'a str,
+}
+
+fn only<'a>(mut matching: impl Iterator<Item = &'a Value>) -> Option<&'a Value> {
+    let row = matching.next()?;
+    matching.next().is_none().then_some(row)
+}
+
+fn maintained_existing_plan<'a>(
+    document: &'a Value,
+    recipe: &'a Value,
+) -> Option<ExistingPlan<'a>> {
+    let provider = only(
+        document["providers"]
+            .as_array()?
+            .iter()
+            .filter(|row| row["provider_id"] == PLAN),
+    )?;
+    if provider["brand"] != "kimi" {
+        return None;
+    }
+    let access = only(
+        document["provider_accesses"]
+            .as_array()?
+            .iter()
+            .filter(|row| row["provider_id"] == PLAN),
+    )?;
+    if access["enabled"] != true {
+        return None;
+    }
+    let access_id = access["provider_access_id"].as_str()?;
+    let endpoint = only(
+        document["connections"]
+            .as_array()?
+            .iter()
+            .filter(|row| row["provider_access_id"] == access_id),
+    )?;
+    let connection = endpoint["connection_id"].as_str()?;
+    if endpoint["base_url"] != recipe["base_url"]
+        || endpoint["enabled"] == false
+        || !matches!(
+            endpoint["protocol"].as_str(),
+            Some("openai" | "openai_chat")
+        )
+    {
+        return None;
+    }
+    let offering = only(
+        document["offerings"]
+            .as_array()?
+            .iter()
+            .filter(|row| row["provider_access_id"] == access_id),
+    )?;
+    if offering["identity_state"] != "confirmed"
+        || offering["enabled"] != true
+        || offering["stale"] == true
+        || offering["model"] != json!({"creator_id":CREATOR,"model_id":MODEL})
+    {
+        return None;
+    }
+    only(document["models"].as_array()?.iter().filter(|row| {
+        row["creator_id"] == CREATOR
+            && row["model_id"] == MODEL
+            && row["registration_state"] == "ready"
+    }))?;
+    let deployment = only(
+        document["deployments"]
+            .as_array()?
+            .iter()
+            .filter(|row| row["connection_id"] == connection),
+    )?;
+    let plan_model = recipe["offering_recipes"]
+        .as_array()?
+        .iter()
+        .find(|row| row["model_id"] == MODEL)?;
+    let [wire] = plan_model["request_ids"].as_array()?.as_slice() else {
+        return None;
+    };
+    let wire = wire.as_str()?;
+    if deployment["wire_model_id"] != wire
+        || deployment["offering_id"] != offering["offering_id"]
+        || deployment["enabled"] == false
+        || deployment
+            .get("registration_issues")
+            .is_some_and(|issues| !issues.as_array().is_some_and(Vec::is_empty))
+    {
+        return None;
+    }
+    Some(ExistingPlan { connection, wire })
+}
+
+fn prepare_supply(routes: &NativeRoutes, current: &Value, recipe: &Value) -> Option<Value> {
     let mut plan_model = recipe["offering_recipes"]
         .as_array()?
         .iter()
@@ -362,7 +567,7 @@ fn prepare_supply(
                 .is_none_or(|issues| issues.as_array().is_some_and(Vec::is_empty))
     })?;
     *candidate["deployments"].as_array_mut()?.last_mut()? = admitted.clone();
-    Some((candidate, wire))
+    Some(candidate)
 }
 
 fn compile_recipe(

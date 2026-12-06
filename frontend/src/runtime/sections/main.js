@@ -1179,7 +1179,7 @@ function _startBuildWatch() {
          *   conversations[0] would strand the user on the wrong conv (the
          *   post-server _bootRestoreActiveConv opens the real id once the
          *   authoritative server list confirms it). */
-        if (_target) loadConversation(_target);
+        if (_target) loadConversation(_target, { restore: true });
       }
     }).catch(e => debugLog(`cache hydrate: ${e.message}`, 'warn'));
   }
@@ -1331,13 +1331,13 @@ function _startBuildWatch() {
     if (activeConvId) return;  // user already navigated during the load — leave them be
     // Catalog omission is not deletion; navigation resolves and fences the exact ID.
     if (restoredId) {
-      loadConversation(restoredId);
+      loadConversation(restoredId, { restore: true });
       return;
     }
     if (conversations.length > 0) {
       const input = document.getElementById('messageInput');
       const hasInput = input && input.value.trim().length > 0;
-      if (!hasInput) loadConversation(conversations[0].id);
+      if (!hasInput) loadConversation(conversations[0].id, { restore: true });
     }
   }
 

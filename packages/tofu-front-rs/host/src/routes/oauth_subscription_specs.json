@@ -92,7 +92,7 @@
           ],
           "multi_account": false,
           "credential_owner": "tofu",
-          "availability": "available"
+          "availability": "planned"
         },
         {
           "method": "plan_key",

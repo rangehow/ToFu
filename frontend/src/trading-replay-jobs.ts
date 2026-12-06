@@ -17,13 +17,14 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
   const panel = root.querySelector<HTMLDetailsElement>('#tradingManagedReplay');
   const form = panel?.querySelector<HTMLFormElement>('#tradingManagedReplayForm');
   const file = form?.querySelector<HTMLInputElement>('input[type="file"]');
+  const savePrices = form?.querySelector<HTMLInputElement>('input[name="save_prices"]');
   const start = form?.querySelector<HTMLButtonElement>('button[type="submit"]');
   const status = panel?.querySelector<HTMLElement>('#tradingManagedReplayStatus');
   const actions = panel?.querySelector<HTMLElement>('#tradingManagedReplayActions');
   const refresh = panel?.querySelector<HTMLButtonElement>('#tradingManagedReplayRefresh');
   const cancel = panel?.querySelector<HTMLButtonElement>('#tradingManagedReplayCancel');
   const open = panel?.querySelector<HTMLAnchorElement>('#tradingManagedReplayOpen');
-  if (!panel || !form || !file || !start || !status || !actions || !refresh || !cancel || !open) return;
+  if (!panel || !form || !file || !savePrices || !start || !status || !actions || !refresh || !cancel || !open) return;
 
   mountActiveReplayJobs(panel, host);
 
@@ -72,6 +73,7 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
     event.preventDefault();
     const input = file.files?.[0];
     if (!input) return;
+    const save = savePrices.checked;
     void perform(async (signal) => {
       let parsed: unknown;
       try {
@@ -80,7 +82,24 @@ export function mountTradingReplayJob(root: HTMLElement, host: PluginHostV1): vo
         throw new Error(t('trading.invalidScenarioFile'));
       }
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error(t('trading.invalidScenarioFile'));
-      return host.api.trading.startReplay(parsed as JsonObject, signal);
+      const scenario = parsed as JsonObject;
+      if (!save) return host.api.trading.startReplay(scenario, signal);
+      const {provider_assets: assets, config, run_id: snapshotId, ...rest} = scenario;
+      if (!Array.isArray(assets) || !assets.length || typeof snapshotId !== 'string'
+          || !config || typeof config !== 'object' || Array.isArray(config)
+          || [rest.bars, rest.archive_symbols, rest.price_snapshot_id].some(value => value != null)) {
+        throw new Error(t('trading.replayProviderHint'));
+      }
+      const {start_date, end_date} = config as JsonObject;
+      const snapshot = await host.api.trading.acquirePriceSnapshot({
+        snapshot_id: snapshotId, assets, start_date, end_date,
+      }, signal);
+      if (!snapshot.snapshot_id || snapshot.status !== 'ready') {
+        throw new Error(t('context.loadFailed'));
+      }
+      return host.api.trading.startReplay({
+        ...rest, config, run_id: snapshotId, price_snapshot_id: snapshot.snapshot_id,
+      }, signal);
     });
   });
   refresh.addEventListener('click', lookup);

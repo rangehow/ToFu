@@ -256,6 +256,12 @@ intact and keeps project provisioning tied to changes to the project roots.
 The `storage_backed_route::folder_metadata` tests cover saving and reopening
 the linked folder with SQLite or TofuDB selected.
 
+Creating a folder with one existing project uses the selected storage
+authority's owner-scoped Project Router binding. The binding must still
+resolve to an available Router for that same path. The normal folder creation
+receipt stores the linked root and its read-only selection. The same tests
+verify the saved links after restart and the preserved Router revision.
+
 ### Shared server-folder browser
 
 Problem: the Co-Pilot pane rendered its browser as HTML strings carrying global

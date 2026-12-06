@@ -108,6 +108,9 @@ mod attended_deadline;
 #[path = "support/plan_execution.rs"]
 mod plan_execution;
 #[cfg(target_os = "linux")]
+#[path = "support/planner_turn.rs"]
+mod planner_turn;
+#[cfg(target_os = "linux")]
 #[path = "support/attended_tool_budget.rs"]
 mod attended_tool_budget;
 #[path = "support/image_attachments.rs"]

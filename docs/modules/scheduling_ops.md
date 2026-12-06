@@ -36,6 +36,12 @@ storage command resolves races with poll settlement without a separate
 status read. Live readiness checks and manual triggering still require
 their resident execution path.
 
+The native Daily Optimizer uses the built-in Scheduler row and records an
+outcome for each completed local date. The Features switch gates new runs.
+Scheduler Pause and Resume retain their own task state across feature changes.
+The Optimizer settles model admission and proposals through its existing
+execution owner. See [Daily Optimizer proposal history](../LLM_COST_OPTIMIZATION.md#daily-optimizer-proposal-history).
+
 The SQLite owner session also reads scheduled-task lists, details and
 proactive poll history under the configured owner. The proactive summary
 uses the same owned task query. Pause and resume change the enabled state and

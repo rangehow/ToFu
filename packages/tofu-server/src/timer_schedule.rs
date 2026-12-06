@@ -23,8 +23,15 @@ impl Stop {
         self.changed.notify_one();
     }
 
-    fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.token.is_cancelled()
+    }
+
+    pub(crate) async fn wait(&self, delay: Duration) {
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = self.changed.notified() => {}
+        }
     }
 }
 

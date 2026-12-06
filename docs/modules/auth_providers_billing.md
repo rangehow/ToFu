@@ -1023,6 +1023,12 @@ account IDs. Receipts for removed accounts and those without an account ID
 appear under Unknown. Account availability and management fields remain
 readable when tenant scope or storage reads prevent attribution.
 
+Owned durable OAuth and local CLI account rows support `rename` and `default`
+through `/api/v4/oauth/accounts/commands`. Both commands commit the existing
+owner/tenant's routing document with the submitted `expected_revision`. The
+response carries the committed revision. Alias and default changes preserve
+other providers, credential references and account generations.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or

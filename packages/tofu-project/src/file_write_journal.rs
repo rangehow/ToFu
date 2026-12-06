@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rustix::fs::{
-    flock, linkat, mkdirat, open, openat, statat, unlinkat, AtFlags, Dir, FlockOperation, Mode,
-    OFlags,
+    flock, linkat, mkdirat, open, openat, renameat_with, statat, unlinkat, AtFlags, Dir,
+    FlockOperation, Mode, OFlags, RenameFlags,
 };
 use rustix::io::Errno;
 use serde_json::{json, Value};
@@ -71,6 +71,12 @@ impl<'a> Replacement<'a> {
         let intents = child_directory(&session, "write-intents-v1")?;
         let records = child_directory(&session, "records")?;
         let intent_name = format!("{}.json", self.change_id);
+        let unpublished = format!("{}.unpublished", self.change_id);
+        match statat(&intents, unpublished.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(invalid("The creation operation was already refused")),
+            Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
         let suffix = format!("-{}", intent_name);
         let mut rows = Dir::read_from(&records)?;
         while let Some(row) = rows.read() {
@@ -134,6 +140,22 @@ impl LockedReplacement<'_> {
         });
         wi_validate_record(&intent).map_err(io::Error::other)?;
         publish_json(&self.intents, &self.intent_name, write.change_id, &intent)
+    }
+
+    /// Preserve the prepared record of a creation the kernel refused to link.
+    pub fn archive_unpublished_creation(&self) -> io::Result<()> {
+        if self.replacement.previous.is_some() {
+            return Err(invalid("Only an unpublished creation can be archived here"));
+        }
+        let unpublished = format!("{}.unpublished", self.replacement.change_id);
+        renameat_with(
+            &self.intents,
+            self.intent_name.as_str(),
+            &self.intents,
+            unpublished.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        self.intents.sync_all()
     }
 
     pub fn commit(mut self) -> io::Result<()> {

@@ -565,7 +565,7 @@ pub(crate) async fn handle(
                 ));
             }
             if provider == "kimi" {
-                return Some(v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
+                return Some(super::v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED,
                     "device_login_unavailable", "Device login unavailable",
                     "Native Kimi device authorization is unavailable.", path, request_id));
             }

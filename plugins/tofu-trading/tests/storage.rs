@@ -168,7 +168,25 @@ fn initialize(storage: Arc<StorageV2Client>) {
 }
 
 fn verify_after_restart(storage: Arc<StorageV2Client>) {
-    let repository = TradingRepository::register(storage).unwrap();
+    let repository = TradingRepository::register(Arc::clone(&storage)).unwrap();
+    let run_id = Uuid::from_u128(1).to_string();
+    let key = row_key(OWNER, "trading_replay_runs", &[json!(run_id)]).unwrap();
+    let fetch = |payload: Value| {
+        storage
+            .query(TRADING_GET, payload.as_object(), None, None)
+            .unwrap()
+    };
+    let status = fetch(json!({"key": key, "trading_replay_status_v1": true}));
+    let retained = fetch(json!({"key": key}));
+    assert_eq!(
+        status["document"]["row"],
+        json!({"run_id":run_id,"state":{"status":"running"}})
+    );
+    assert_eq!(status["document"]["owner_user_id"], OWNER);
+    assert_eq!(status["version"], retained["version"]);
+    assert!(retained["document"]["row"]["state"]["checkpoint"].is_string());
+    assert!(status.to_string().len() < retained.to_string().len());
+
     let row = repository.get(TABLE, &[json!(7)]).unwrap().unwrap();
     assert_eq!(row.version, 2);
     assert_eq!(row.data["asset_name"], "Rust");

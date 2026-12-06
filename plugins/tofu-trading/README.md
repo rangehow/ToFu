@@ -47,6 +47,9 @@ status and daily receipt via `GET /api/v4/trading/replays/{run_id}` and
 `GET /api/v4/trading/replays/{run_id}/days/{date}`. The account needs the `tasks`
 API scope and the `agents:trading` capability. The page accepts `run` and `date`
 query parameters for returning to an existing receipt.
+The status endpoint requests a thin projection from the selected authority.
+It reads the retained run’s status without transmitting the replay checkpoint
+over storage.v2. Older authorities can still return their existing run row.
 
 Install the compiled `tofu-trading` executable next to the resident executable
 or on its startup PATH to enable **运行历史回放**. Upload the same scenario JSON

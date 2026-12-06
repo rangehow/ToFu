@@ -78,7 +78,13 @@ pub(crate) async fn handle(
     let Some(key) = trading_row_key(owner, table, &primary) else {
         return Some(integrity());
     };
-    let query = Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]);
+    let mut query = Map::from_iter([("key".into(), json!(key)), ("user_id".into(), json!(owner))]);
+    if day.is_none() {
+        query.insert(
+            tofu_contracts::trading_replay_read::STATUS_ONLY.into(),
+            json!(true),
+        );
+    }
     let receipt = match routes.query(TRADING_GET, query).await {
         Ok(value) => value,
         Err(error) if error.code == PLUGIN_INCOMPATIBLE => match manifest_is_missing(routes, owner)

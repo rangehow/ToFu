@@ -627,15 +627,34 @@ fn archived_price(symbol: &str, day: u32, open: f64, nav: f64) -> Value {
     }, "expected_version":0})
 }
 
+fn legacy_price(id: i64, symbol: &str, day: u32, nav: f64) -> Value {
+    let archive = trading_market_archive();
+    json!({"document": {
+        "key":archive.legacy_id_key(id).unwrap(), "logical_table":archive.table, "owner_user_id":0,
+        "row":{"id":id,"symbol":symbol,"date":date(day).to_string(),"open":0,"nav":nav},
+        "source":"legacy-sidecar-import", "schema_version":1,
+    }, "expected_version":0})
+}
+
 fn seed_prices(mut store: impl FnMut(&Value)) {
     let legacy = archived_price("600519", 8, 15.0, 17.0);
     assert_eq!(legacy["document"]["key"], PRICE_KEY);
+    let imported = legacy_price(7, "LEGACY", 5, 13.0);
+    assert_eq!(
+        imported["document"]["key"],
+        "row|trading_sim_prices|00000000000000000000|Wzdd"
+    );
     for row in [
         archived_price("600519", 4, 11.0, 12.0),
         archived_price("600519", 5, 10.0, 10.0),
         legacy,
         archived_price("600519", 9, 0.0, 21.0),
         archived_price("600519A", 9, 4.0, 5.0),
+        imported,
+        legacy_price(80, "LEGACY", 5, 14.0),
+        legacy_price(2, "LEGACY", 5, -99.0),
+        legacy_price(-10, "LEGACY", 8, 16.0),
+        legacy_price(722, "600519", 8, 999.0),
     ] {
         store(&row);
     }
@@ -654,6 +673,18 @@ fn assert_archived_history(repository: &TradingRepository) {
             (date(8), Some(15.0), Some(17.0)),
             (date(9), None, Some(21.0))
         ],
+    );
+    let selected = repository
+        .archived_bars(&["600519".into(), "LEGACY".into()], date(5), date(9))
+        .unwrap();
+    assert_eq!(selected.len(), 5);
+    assert_eq!(
+        selected
+            .iter()
+            .filter(|row| row.symbol == "LEGACY")
+            .map(|row| (row.date, row.close))
+            .collect::<Vec<_>>(),
+        [(date(5), Some(14.0)), (date(8), Some(16.0))],
     );
     assert!(repository
         .archived_bars(&["UNKNOWN".into()], date(5), date(9))

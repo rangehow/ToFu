@@ -1,7 +1,5 @@
 //! Convert the shared immutable archive projection to replay inputs.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use chrono::NaiveDate;
 use tofu_storage_client::contract::TRADING_LIST;
 use tofu_storage_client::trading_archive::ArchiveScan;
@@ -17,46 +15,33 @@ impl TradingRepository {
         start: NaiveDate,
         end: NaiveDate,
     ) -> Result<Vec<Bar>, RepositoryError> {
-        let unique: BTreeSet<&str> = symbols.iter().map(String::as_str).collect();
-        if unique.is_empty() || unique.len() != symbols.len() || start > end {
-            return Err(RepositoryError::InvalidArchiveSelection);
-        }
         let start = start.to_string();
         let end = end.to_string();
+        let mut scan = ArchiveScan::for_symbols(symbols.iter().map(String::as_str), &start, &end)
+            .ok_or(RepositoryError::InvalidArchiveSelection)?;
+        while let Some(query) = scan.query(self.client.owner_id()) {
+            let response = self.client.query(TRADING_LIST, Some(&query), None, None)?;
+            scan.accept(&response)
+                .ok_or(RepositoryError::InvalidReceipt)?;
+        }
+
+        let selected = scan.finish().ok_or(RepositoryError::InvalidReceipt)?;
         let mut bars = Vec::new();
-        for symbol in unique {
-            let mut scan = ArchiveScan::new(symbol, &start, &end)
-                .ok_or(RepositoryError::InvalidArchiveSelection)?;
-            let mut selected = BTreeMap::new();
-            loop {
-                let query = scan.query(self.client.owner_id());
-                let response = self.client.query(TRADING_LIST, Some(&query), None, None)?;
-                let page = scan
-                    .accept(&response)
-                    .ok_or(RepositoryError::InvalidReceipt)?;
-                for row in page.bars {
-                    let date: NaiveDate = row
-                        .date
-                        .parse()
-                        .map_err(|_| RepositoryError::InvalidReceipt)?;
-                    selected.insert(
-                        date,
-                        Bar {
-                            symbol: symbol.into(),
-                            date,
-                            open: row.open,
-                            close: row.nav,
-                        },
-                    );
-                }
-                if !page.has_more {
-                    break;
-                }
-            }
-            if selected.is_empty() {
+        for (symbol, rows) in selected {
+            if rows.is_empty() {
                 return Err(RepositoryError::MissingArchivedSymbol(symbol.into()));
             }
-            bars.extend(selected.into_values());
+            for row in rows {
+                bars.push(Bar {
+                    symbol: symbol.into(),
+                    date: row
+                        .date
+                        .parse()
+                        .map_err(|_| RepositoryError::InvalidReceipt)?,
+                    open: row.open,
+                    close: row.nav,
+                });
+            }
         }
         Ok(bars)
     }

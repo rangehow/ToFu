@@ -850,7 +850,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if matches!(action, "rename" | "default") {
+            if matches!(action, "rename" | "default" | "remove") {
                 return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
                     .await;
             }

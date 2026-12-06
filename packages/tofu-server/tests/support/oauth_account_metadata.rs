@@ -7,6 +7,8 @@ const ACCOUNTS: &str = "/api/v4/oauth/accounts?provider=codex";
 const FIRST: &str = "oa_11111111111111111111111111111111";
 const SECOND: &str = "oa_22222222222222222222222222222222";
 const FOREIGN: &str = "oa_44444444444444444444444444444444";
+const FIRST_SECRET: &str = "oauth_11111111111111111111111111111111";
+const SECOND_SECRET: &str = "oauth_22222222222222222222222222222222";
 
 #[test]
 fn sqlite_oauth_account_metadata_commands() {
@@ -26,13 +28,7 @@ fn sqlite_oauth_account_metadata_commands() {
         root,
         connection,
         |operation, payload, id| sidecar.seed(operation, payload, id),
-        || {
-            sidecar.query_fixture(
-                "model_routing.get",
-                json!({"owner_user_id":1,"tenant_id":""}),
-            )["document"]
-                .clone()
-        },
+        |operation, payload| sidecar.query_fixture(operation, payload),
     );
 }
 
@@ -67,12 +63,10 @@ fn tofudb_oauth_account_metadata_commands() {
                 .command(operation, payload.as_object(), Some(id), None)
                 .unwrap()
         },
-        || {
-            let boundary = json!({"owner_user_id":1,"tenant_id":""});
+        |operation, boundary| {
             client
-                .query("model_routing.get", boundary.as_object(), None, None)
-                .unwrap()["document"]
-                .clone()
+                .query(operation, boundary.as_object(), None, None)
+                .unwrap()
         },
     );
 }
@@ -92,7 +86,7 @@ fn verify(
     root: PathBuf,
     connection: Value,
     seed: impl Fn(&str, Value, &str) -> Value,
-    read_document: impl Fn() -> Value,
+    query: impl Fn(&str, Value) -> Value,
 ) {
     let mut routing = paper_podcast_reads::routing(SocketAddr::from(([127, 0, 0, 1], 9)), false, 1);
     let account = |provider: &str, id: &str, alias: &str, default: bool, subject: &str| {
@@ -125,6 +119,22 @@ fn verify(
         ),
         account("codex", SECOND, "Secondary", false, "b"),
     ]);
+    routing["document"]["subscription_accounts"][1]["secret_reference"] = json!(FIRST_SECRET);
+    let read_document = || {
+        query(
+            "model_routing.get",
+            json!({"owner_user_id":1,"tenant_id":""}),
+        )["document"]
+            .clone()
+    };
+    let read_secret = |reference: &str| {
+        query(
+            "model_routing.secret.get",
+            json!({
+                "owner_user_id":1,"tenant_id":"","secret_reference":reference,
+            }),
+        )
+    };
     assert_eq!(
         seed("model_routing.commit", routing, "oauth-metadata-fixture")["revision"],
         1
@@ -197,7 +207,7 @@ fn verify(
     assert_eq!(read(ACCOUNTS), final_inventory);
     drop(server);
 
-    let cold = start_server_at_connection(root, connection, |_, command| {
+    let cold = start_server_at_connection(root.clone(), connection.clone(), |_, command| {
         command.env("TOFU_PROCESS_ROLE", "api");
     });
     let restored = json_response(&get(cold.address, ACCOUNTS), 200)["data"].clone();
@@ -216,4 +226,52 @@ fn verify(
         }
     }
     assert_eq!(read_document(), expected_document);
+    let remove = |account_id: &str, provider: &str, expected_revision: i64| {
+        let payload = json!({"action":"remove", "provider":provider, "account_id":account_id,
+            "expected_revision":expected_revision});
+        request_with_body(cold.address, "POST", COMMANDS, None, &payload.to_string())
+    };
+    let first_generation = read_secret(FIRST_SECRET);
+    assert_eq!(first_generation["secret_reference"], FIRST_SECRET);
+    let second_generation = read_secret(SECOND_SECRET);
+    assert_eq!(second_generation["secret_reference"], SECOND_SECRET);
+    let deleted_default = remove(SECOND, "codex", 3);
+    assert_eq!(json_response(&deleted_default, 200)["data"]["revision"], 4);
+    assert!(!deleted_default.contains(SECOND_SECRET));
+    let after = json_response(&get(cold.address, ACCOUNTS), 200)["data"].clone();
+    assert_eq!(after["revision"], 4);
+    assert!(after["default_account_id"].is_null());
+    assert_eq!(after["accounts"].as_array().unwrap().len(), 1);
+    assert_eq!(after["accounts"][0]["account_id"], FIRST);
+    assert!(read_secret(SECOND_SECRET).is_null());
+    json_response(&remove(FIRST, "codex", 3), 409);
+    json_response(&remove(FOREIGN, "antigravity", 4), 404);
+    json_response(&remove(SECOND, "codex", 4), 404);
+    assert_eq!(read_document()["revision"], 4);
+
+    let deleted_shared = remove(FIRST, "codex", 4);
+    assert_eq!(json_response(&deleted_shared, 200)["data"]["revision"], 5);
+    assert_eq!(read_secret(FIRST_SECRET), first_generation);
+    let authority = read_document();
+    assert!(
+        tofu_oauth::accounts::issued_for_account_row(&authority, "codex", "codex", FIRST).is_err()
+    );
+    assert!(
+        tofu_oauth::accounts::issued_for_account_row(&authority, "codex", "codex", SECOND).is_err()
+    );
+    let expected_rows = expected_document["subscription_accounts"]
+        .as_array_mut()
+        .unwrap();
+    expected_rows.retain(|row| row["provider"] != "codex");
+    expected_document["revision"] = json!(5);
+    assert_eq!(authority, expected_document);
+    drop(cold);
+
+    let restarted = start_server_at_connection(root, connection, |_, command| {
+        command.env("TOFU_PROCESS_ROLE", "api");
+    });
+    let inventory = json_response(&get(restarted.address, ACCOUNTS), 200)["data"].clone();
+    assert_eq!(inventory["revision"], 5);
+    assert_eq!(inventory["accounts"], json!([]));
+    assert!(inventory["default_account_id"].is_null());
 }

@@ -1,4 +1,4 @@
-//! Applies metadata-only changes to existing owned OAuth or local CLI account rows.
+//! Updates or retires existing owned OAuth or local CLI account rows.
 
 use super::super::model_routing::{model_routing_boundary, validate_stored_document};
 use super::super::{
@@ -33,7 +33,8 @@ pub(super) async fn handle(
             request_id,
         ));
     }
-    let mut boundary = model_routing_boundary(owner, &tenant_id_str(Some(principal)));
+    let tenant = tenant_id_str(Some(principal));
+    let mut boundary = model_routing_boundary(owner, &tenant);
     let invalid_document = || {
         v4_storage_problem(
             method,
@@ -100,6 +101,13 @@ pub(super) async fn handle(
             if matches!(method.as_str(), "browser" | "device" | "local_cli") => {}
         _ => return None,
     }
+    let retired_reference = if action == "remove" && account["method"] != "local_cli" {
+        account["secret_reference"]
+            .as_str()
+            .filter(|reference| reference.starts_with("oauth_"))
+    } else {
+        None
+    };
     let mut candidate = Value::Object(document.clone());
     let update = match accounts_apply_update(
         &candidate,
@@ -136,12 +144,30 @@ pub(super) async fn handle(
             )
             .await
         {
-            Ok(receipt) if receipt["revision"].as_i64() == Some(next_revision) => v4_json_response(
-                method,
-                StatusCode::OK,
-                &json!({"revision": next_revision}),
-                request_id,
-            ),
+            Ok(receipt) if receipt["revision"].as_i64() == Some(next_revision) => {
+                if action == "remove" {
+                    routes.notify_model_routing_changed(owner);
+                }
+                if let Some(reference) = retired_reference {
+                    // The committed revision retires the account. The authority protects
+                    // any generation still referenced by another row during cleanup.
+                    let mut cleanup = model_routing_boundary(owner, &tenant);
+                    cleanup.insert("secret_reference".into(), json!(reference));
+                    let _ = routes
+                        .command(
+                            "model_routing.secret.delete",
+                            cleanup,
+                            Some(format!("oauth.account.retired-secret:{operation_id}")),
+                        )
+                        .await;
+                }
+                v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({"revision": next_revision}),
+                    request_id,
+                )
+            }
             Ok(_) => invalid_document(),
             Err(error) => v4_storage_problem(method, &error, path, request_id, true),
         },

@@ -62,6 +62,10 @@ for Router instructions, applications and portfolio records. The instructions
 and portfolio routes returned HTTP 200. All six audit cases passed and the
 inventory registered 11 HTTP 500 responses.
 
+On `02a43bf34`, the six route audit cases passed for 772 indexed v4
+operations (324 reads and 448 writes) and two separate streams. The dispatch
+fixture returned 11 HTTP 500, seven HTTP 502 and four HTTP 503 responses.
+
 The combined server and standalone TofuDB suite on `ce50e6062` used the tree
 published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
 and one failure among 424 cases. Both execution gate tests passed. All four

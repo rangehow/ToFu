@@ -292,7 +292,7 @@ fn unauthenticated_provider_status(provider: &str) -> Value {
     Value::Object(obj)
 }
 
-async fn owned_host_codex_status(
+pub(super) async fn owned_host_codex_status(
     routes: &NativeRoutes,
     owner: i64,
     ctx: &AuthContext,

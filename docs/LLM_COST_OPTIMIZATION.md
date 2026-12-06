@@ -559,6 +559,13 @@ status filter and limit. Details include the latest saved action receipt, when
 present, with the recorded metrics. Reads use the signed owner and the selected
 storage tenant. SQLite binds them to its configured owner in the default tenant.
 
+GET `/api/v4/optimizer/evidence` reads the administrator's retained evidence
+from the selected Rust storage authority. Scheduler patterns use lifetime
+counters. Cost is the latest dated daily snapshot, and action history uses
+the most recent receipts available to the proposer. The response identifies
+which rolling-window signals have no native collection binding. Scheduler
+commands and saved action payloads stay outside the evidence response.
+
 `POST /api/v4/optimizer/run-now` requires an administrator and validates the
 requested window and dry-run mode. It returns `optimizer_execution_unavailable`
 until the Rust runtime can collect the evidence, run the proposer and record

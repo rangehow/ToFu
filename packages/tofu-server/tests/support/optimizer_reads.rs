@@ -11,6 +11,7 @@ const ALREADY_REVERTED: &str = "optimizer-proposal-with-reverted-action";
 const OWNER_TOKEN: &str = "tofu_live_optimizer_fixture_owner";
 const VIEWER_TOKEN: &str = "tofu_live_optimizer_fixture_viewer";
 const TENANT_TOKEN: &str = "tofu_live_optimizer_fixture_other_tenant";
+const EVIDENCE: &str = "/api/v4/optimizer/evidence";
 const LIST: &str = "/api/v4/optimizer/proposals";
 
 #[test]
@@ -26,6 +27,8 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
         seed,
     );
     seed_owned_proposals(seed);
+    seed_cost(1, seed);
+    seed_cost(2, seed);
     seed(
         "credential.create",
         credential("optimizer-other-tenant", TENANT_TOKEN, "other-tenant"),
@@ -107,6 +110,11 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
                         | "optimizer.action.for_proposal"
                 )
         }));
+    assert_evidence(&server);
+    json_response(
+        &request_with_token(server.address, "GET", EVIDENCE, Some(TENANT_TOKEN)),
+        403,
+    );
 }
 
 #[cfg(target_os = "linux")]
@@ -129,9 +137,19 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
                     .unwrap()
             },
         );
+        seed_cost(2, |op, data, receipt| {
+            client
+                .command(op, data.as_object(), Some(receipt), None)
+                .unwrap()
+        });
     }
     let daemon = serve_native_authority_for_owner(&root, 1, false);
     let (connection, client) = super::swarm_dispatch::connect(&root, &daemon);
+    seed_cost(1, |op, data, receipt| {
+        client
+            .command(op, data.as_object(), Some(receipt), None)
+            .unwrap()
+    });
     seed_owned_proposals(|op, data, receipt| {
         client
             .command(op, data.as_object(), Some(receipt), None)
@@ -151,6 +169,63 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
     });
     assert_action_receipts(&server);
     assert_run_now_refusal(&server);
+    assert_evidence(&server);
+}
+
+fn seed_cost(owner: u64, seed: impl Fn(&str, Value, &str) -> Value) {
+    let conversation = if owner == 1 {
+        "owned-cost"
+    } else {
+        "foreign-cost"
+    };
+    seed(
+        "daily_cost.upsert",
+        json!({"user_id":owner,"date":"2026-11-27","cost":12.5,"computed_at":1700000000,
+            "conversations":{(conversation):{"cost":12.5}}}),
+        &format!("optimizer-evidence-cost-{owner}"),
+    );
+}
+
+fn assert_evidence(server: &RunningServer) {
+    let read = |path, token, status| {
+        json_response(
+            &request_with_token(server.address, "GET", path, token),
+            status,
+        )
+    };
+    read(EVIDENCE, None, 401);
+    read(EVIDENCE, Some(VIEWER_TOKEN), 403);
+    read(
+        "/api/v4/optimizer/evidence?window_hours=1&window_hours=2",
+        Some(OWNER_TOKEN),
+        400,
+    );
+    let result = read(
+        "/api/v4/optimizer/evidence?window_hours=12",
+        Some(OWNER_TOKEN),
+        200,
+    );
+    let data = &result["data"];
+    assert_eq!(data["window_hours"], 12);
+    assert_eq!(
+        data["source_coverage"],
+        json!({
+            "scheduler":"lifetime","latest_cost_date":"2026-11-27","prior_actions":"latest_receipts",
+        })
+    );
+    assert_eq!(
+        data["top_cost_conversations"],
+        json!([{"conv_id":"owned-cost","cost_usd":12.5}])
+    );
+    assert!(
+        !data["prior_actions"].as_array().unwrap().is_empty(),
+        "{data}"
+    );
+    assert!(!data.to_string().contains("foreign-cost"));
+    assert!(data["unavailable_signals"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("audit_log")));
 }
 
 fn credential(id: &str, token: &str, tenant: &str) -> Value {

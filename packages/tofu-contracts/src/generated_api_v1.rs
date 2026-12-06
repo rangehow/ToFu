@@ -7131,6 +7131,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/optimizer/evidence"),
+        rule: "/api/v4/optimizer/evidence",
+        operation_id: Some("getOptimizerEvidence"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("admin"),
+        public: Some(false),
+        required_scopes: Some(&["admin"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+        handler: "handle_evidence",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/optimizer/proposals"),
         rule: "/api/v4/optimizer/proposals",
         operation_id: Some("api_v1_optimizer_v4_list_proposals_0_get"),
@@ -41120,6 +41136,95 @@ pub type ApiV1OptimizerV4RevertProposal4PostResponseN429 = Problem;
 
 /// `500` JSON response of `POST /api/v4/optimizer/proposals/{proposal_id}/revert`.
 pub type ApiV1OptimizerV4RevertProposal4PostResponseN500 = Problem;
+
+/// Path and query parameters of `GET /api/v4/optimizer/evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceParams {
+    #[serde(
+        rename = "window_hours",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub window_hours: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/optimizer/evidence`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceResponseN200 {
+    #[serde(rename = "data")]
+    pub data: GetOptimizerEvidenceResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetOptimizerEvidenceResponseN200Data {
+    #[serde(rename = "window_hours")]
+    pub window_hours: i64,
+    #[serde(rename = "generated_at")]
+    pub generated_at: String,
+    #[serde(rename = "source_coverage")]
+    pub source_coverage: GetOptimizerEvidenceResponseN200DataSourceCoverage,
+    #[serde(rename = "unavailable_signals")]
+    pub unavailable_signals: Vec<String>,
+    #[serde(rename = "failing_scheduled_tasks")]
+    pub failing_scheduled_tasks: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "idle_proactive_tasks")]
+    pub idle_proactive_tasks: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "top_cost_conversations")]
+    pub top_cost_conversations: Vec<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "prior_actions")]
+    pub prior_actions: Vec<serde_json::Map<String, serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetOptimizerEvidenceResponseN200DataSourceCoverage {
+    #[serde(rename = "scheduler")]
+    pub scheduler: GetOptimizerEvidenceResponseN200DataSourceCoverageScheduler,
+    #[serde(rename = "latest_cost_date")]
+    pub latest_cost_date: Option<String>,
+    #[serde(rename = "prior_actions")]
+    pub prior_actions: GetOptimizerEvidenceResponseN200DataSourceCoveragePriorActions,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetOptimizerEvidenceResponseN200DataSourceCoverageScheduler {
+    #[serde(rename = "lifetime")]
+    Lifetime,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GetOptimizerEvidenceResponseN200DataSourceCoveragePriorActions {
+    #[serde(rename = "latest_receipts")]
+    LatestReceipts,
+}
+
+/// `400` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/optimizer/evidence`.
+pub type GetOptimizerEvidenceResponseN503 = Problem;
 
 /// JSON request body of `POST /api/v4/optimizer/run-now`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -174,6 +174,8 @@ export function sameBlock(
       && samePresentationValue(previous.files, current.files)
       && previous.state === current.state
       && previous.commandAvailable === current.commandAvailable
+      && previous.resumeRequest?.commandId === current.resumeRequest?.commandId
+      && previous.resumeRequest?.expectedProjectionRevision === current.resumeRequest?.expectedProjectionRevision
       && samePresentationValue(previous.error, current.error);
   }
   if (previous.kind === 'provenance' && current.kind === 'provenance') {

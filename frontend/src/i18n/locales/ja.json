@@ -1101,6 +1101,8 @@
   "feishu.statusDotTitle": "接続状態",
   "fileChanges.filesChanged": "{n}個のファイルを変更しました",
   "fileChanges.redo": "やり直し",
+  "fileChanges.resumeUndo": "元に戻す操作を再開",
+  "fileChanges.resumeRedo": "やり直しを再開",
   "fileChanges.undo": "元に戻す",
   "fileChanges.undone": "{n}個のファイルの変更を元に戻しました",
   "finishInfo.actLabel": "↳ {n}件の操作を実行：{tools}",

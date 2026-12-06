@@ -41,6 +41,8 @@ const catalog = serveHttps({key: readFileSync(path('tls-key.pem')), cert: readFi
     }
   } else if (key === `Bearer ${knownKey}`) {
     appendFileSync(path('calls'), 'accepted\n');
+  } else if (key === 'Bearer credit-add-new-synthetic-only') {
+    appendFileSync(path('calls'), 'added\n');
   } else if (key === `Bearer ${wrongWireKey}`) {
     appendFileSync(path('calls'), 'unrelated\n');
     res.writeHead(200, {'content-type': 'application/json'}).end(JSON.stringify({data: [{id: 'unrelated-model'}]}));

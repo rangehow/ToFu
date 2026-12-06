@@ -9,6 +9,7 @@ mod evidence;
 mod run;
 
 use crate::auth::AuthContext;
+use crate::routes::capabilities::optimizer_enabled;
 use crate::routes::{
     optional_str, parse_json_body, percent_decode_segment, query_param, random_hex,
     require_owner_id, v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response,
@@ -17,7 +18,6 @@ use crate::routes::{
 use crate::BoxBody;
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
-use std::path::Path;
 use tofu_contracts::optimizer_fetch_quality as quality;
 
 enum OptimizerRoute {
@@ -190,7 +190,7 @@ async fn handle_run_now(
             request_id,
         );
     }
-    if !optimizer_enabled(&routes.data_dir()) {
+    if !optimizer_enabled(routes) {
         return v4_forbidden(
             method,
             "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",
@@ -488,24 +488,6 @@ async fn handle_get_proposal(
     )
 }
 
-fn optimizer_enabled(data_dir: &Path) -> bool {
-    if let Ok(raw) = std::env::var("TOFU_OPTIMIZER_ENABLED") {
-        let trimmed = raw.trim().to_ascii_lowercase();
-        if !trimmed.is_empty() {
-            return !matches!(trimmed.as_str(), "0" | "false" | "no" | "off");
-        }
-    }
-    let cfg_path = data_dir.join("config").join("config.json");
-    if let Ok(raw) = std::fs::read_to_string(cfg_path) {
-        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&raw) {
-            if let Some(Value::Bool(enabled)) = obj.get("optimizer_enabled") {
-                return *enabled;
-            }
-        }
-    }
-    true
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_reject_proposal(
     routes: &NativeRoutes,
@@ -525,7 +507,7 @@ async fn handle_reject_proposal(
     {
         return v4_forbidden(method, "admin scope required", path, request_id);
     }
-    if !optimizer_enabled(&routes.data_dir()) {
+    if !optimizer_enabled(routes) {
         return v4_forbidden(
             method,
             "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",
@@ -620,7 +602,7 @@ async fn handle_approve_proposal(
             request_id,
         ));
     }
-    if !optimizer_enabled(&routes.data_dir()) {
+    if !optimizer_enabled(routes) {
         return Some(v4_forbidden(
             method,
             "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",
@@ -751,7 +733,7 @@ async fn handle_revert_proposal(
             request_id,
         ));
     }
-    if !optimizer_enabled(&routes.data_dir()) {
+    if !optimizer_enabled(routes) {
         return Some(v4_forbidden(
             method,
             "Daily Optimizer is disabled. Enable it in Settings → 功能模块 → 每日优化器.",

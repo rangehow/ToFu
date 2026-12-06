@@ -1101,6 +1101,8 @@
   "feishu.statusDotTitle": "연결 상태",
   "fileChanges.filesChanged": "파일 {n}개 변경됨",
   "fileChanges.redo": "다시 실행",
+  "fileChanges.resumeUndo": "실행 취소 재개",
+  "fileChanges.resumeRedo": "다시 실행 재개",
   "fileChanges.undo": "실행 취소",
   "fileChanges.undone": "파일 {n}개 변경 취소됨",
   "finishInfo.actLabel": "↳ 작업 {n}개 실행: {tools}",

@@ -46,6 +46,15 @@ change ID and requested projection revision in the same per-path journal.
 The Turn revision CAS then admits the exact pending command. The file's
 replacement uses the existing no-follow descriptor and staged-inode intent.
 A retry can resume the verified stage or recognize its completed rename.
+A newly admitted pending Turn exposes the original command ID and source
+projection revision in `fileChanges.effect.resumeRequest`. Refreshing the
+conversation makes that exact request available for an explicit Resume click.
+A changed request or projection needs another refresh. The server still
+validates the original private reservation and current workspace before
+performing any reconciliation. The public pending request disappears when the
+Turn settles. The journal keeps the original quote with its existing reservation.
+For the live fixture, projecting the request adds 101 bytes to the Undo
+reservation and 90 bytes to the Redo reservation.
 The journal records a successful inverse before settling the Turn. Once
 settled, retrying the same command reads the immutable receipt against the
 authorized Turn projection. The receipt remains available while a later

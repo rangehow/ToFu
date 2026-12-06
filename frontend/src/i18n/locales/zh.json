@@ -1096,6 +1096,8 @@
   "feishu.statusDotTitle": "连接状态",
   "fileChanges.filesChanged": "{n} 个文件已修改",
   "fileChanges.redo": "重做",
+  "fileChanges.resumeUndo": "继续撤销",
+  "fileChanges.resumeRedo": "继续重做",
   "fileChanges.undo": "撤销",
   "fileChanges.undone": "{n} 个文件已撤销",
   "finishInfo.actLabel": "↳ 执行 {n} 项操作：{tools}",

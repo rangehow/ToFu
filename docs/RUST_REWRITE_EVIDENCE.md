@@ -121,8 +121,8 @@ can remain open in a child before exec. The isolated Linux integration test
 keeps unrelated test subprocesses from inheriting the descriptor during
 the lifetime check.
 
-The workspace suite on `48de3f9c6` passed 985 cases with zero failures
-and eight ignored entries. A wider repeat had exposed transient executable
+The workspace suites on `48de3f9c6` and `bd25b09e3` each passed 985
+cases with zero failures and eight ignored entries. A wider repeat had exposed transient executable
 writer and lease inheritance failures. The CLI moved executable fixture
 writes outside the shared test process and reused the manager's explicit
 flock lease release for Wasmtime repair. The already-built vendor CLI,

@@ -59,6 +59,25 @@ Paper discovery fixture.
             .unwrap();
     }
     let bearer = "tofu_live_paper_local_discovery_fixture";
+    let foreign_bearer = "tofu_live_paper_same_owner_foreign_tenant";
+    let tenant_key = json!({
+        "credential_id":"paper-foreign-tenant","owner_user_id":1,"tenant_id":"2",
+        "name":"paper-foreign-tenant","prefix":"tofu_live_",
+        "secret_hash":format!("{:x}", Sha256::digest(foreign_bearer)),
+        "scopes":["tasks"],"rate_limit_rpm":0,"rate_limit_tpd":0,"created_at":100.0,
+    });
+    if let Some(sql) = &sql {
+        sql.seed("credential.create", tenant_key, "paper-foreign-tenant");
+    } else {
+        client
+            .command(
+                "credential.create",
+                tenant_key.as_object(),
+                Some("paper-foreign-tenant"),
+                None,
+            )
+            .unwrap();
+    }
     let credential = json!({
         "credential_id":"paper-local-discovery","owner_user_id":1,"name":"paper-local-discovery",
         "prefix":"tofu_live_","secret_hash":format!("{:x}", Sha256::digest(bearer)),
@@ -221,6 +240,58 @@ Paper discovery fixture.
     };
     let refused = select(&unrelated, "second.tex");
     assert_eq!(json_response(&refused, 400)["code"], "project_root");
+    let mut tenant_cases = vec![
+        (DISCOVER, json!({"conv_id":"paper-mcp-on"})),
+        (
+            "/api/v4/paper/documents/select",
+            json!({
+                "conv_id":"paper-mcp-on","project_root":project,"path":"second.tex"
+            }),
+        ),
+    ];
+    if !sqlite {
+        tenant_cases.push((
+            "/api/v4/paper/documents/open",
+            json!({"conv_id":"paper-mcp-on","document_id":document_id}),
+        ));
+    }
+    let rejected: Vec<_> = tenant_cases
+        .iter()
+        .map(|(route, arguments)| {
+            let response = request_with_body(
+                server.address,
+                "POST",
+                route,
+                Some(foreign_bearer),
+                &arguments.to_string(),
+            );
+            (route, response)
+        })
+        .collect();
+    for (route, response) in &rejected {
+        eprintln!("{route}: {}", response.lines().next().unwrap_or_default());
+    }
+    for (route, response) in &rejected {
+        assert_eq!(
+            json_response(response, 404)["code"],
+            "document_not_found",
+            "{route}"
+        );
+    }
+    let unchanged = client
+        .query(
+            "conversation.get",
+            json!({"conv_id":"paper-mcp-on","user_id":1}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let still_unselected = unchanged
+        .get("metadata")
+        .unwrap_or(&unchanged)
+        .get("settings")
+        .unwrap();
+    assert!(still_unselected.get("paperDocument").is_none());
     let picked = json_response(&select(&project, "second.tex"), 200);
     let selected = &picked["data"]["selected"];
     let selected_id = selected["document_id"]

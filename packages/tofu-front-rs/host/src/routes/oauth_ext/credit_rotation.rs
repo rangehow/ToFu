@@ -1,4 +1,4 @@
-//! Rotate a credential on an existing, owner-bound OpenAI companion credit link.
+//! Manage credentials on an existing, owner-bound OpenAI companion credit link.
 
 use crate::auth::AuthContext;
 use crate::routes::fernet::{seal_bound_secret, secret_hint};
@@ -16,8 +16,9 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use tofu_model_routing::traversal::credential_authorization_val;
 use tofu_oauth::accounts::{
-    accounts_apply_plan_rekey, accounts_check_duplicate_subject, credential_for_account,
-    credit_subject_fingerprint, plan_access, secret_payload, validate_alias, ACCOUNT_FIELD,
+    accounts_apply_plan_add, accounts_apply_plan_rekey, accounts_check_duplicate_subject,
+    build_credential, credential_for_account, credit_subject_fingerprint, plan_access,
+    secret_payload, validate_alias, ACCOUNT_FIELD,
 };
 use tofu_storage_client::CREDIT_ROTATION_STAGE_PREFIX;
 
@@ -113,7 +114,7 @@ pub(super) async fn handle(
     let invalid = || {
         v4_internal_error(
             method,
-            "Could not rotate subscription credit credential",
+            "Could not update subscription credit credential",
             path,
             request_id,
         )
@@ -146,7 +147,7 @@ pub(super) async fn handle(
     }) {
         return v4_bad_request(
             method,
-            "Rotation requires the existing OpenAI companion endpoint",
+            "This command requires the existing OpenAI companion endpoint",
             path,
             request_id,
         );
@@ -156,9 +157,11 @@ pub(super) async fn handle(
         return v4_bad_request(method, "Invalid account alias", path, request_id);
     }
     let expected = is_strict_int(&command["expected_revision"]).expect("validated revision");
-    let account_id = command["account_id"]
-        .as_str()
-        .expect("validated account ID");
+    let account_id = (command["action"] == "reauth").then(|| {
+        command["account_id"]
+            .as_str()
+            .expect("validated account ID")
+    });
     let tenant = tenant_id_str(Some(principal));
     let scope = model_routing_boundary(owner, &tenant);
     let stored = match routes.query("model_routing.get", scope.clone()).await {
@@ -179,43 +182,90 @@ pub(super) async fn handle(
     let Some(rows) = document[ACCOUNT_FIELD].as_array() else {
         return unavailable();
     };
-    let mut matching = rows.iter().filter(|row| row["account_id"] == account_id);
-    let Some(account) = matching
-        .next()
-        .filter(|row| row["provider"] == "codex" && row["method"] == "api_credit")
-    else {
-        return unavailable();
+    let (credential, credential_id) = if let Some(account_id) = account_id {
+        let mut matching = rows.iter().filter(|row| row["account_id"] == account_id);
+        let Some(account) = matching
+            .next()
+            .filter(|row| row["provider"] == "codex" && row["method"] == "api_credit")
+        else {
+            return unavailable();
+        };
+        if matching.next().is_some() {
+            return invalid();
+        }
+        let Some(credential) = credential_for_account(&document, COMPANION, account_id) else {
+            return unavailable();
+        };
+        let Some(credential_id) = credential["credential_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+        else {
+            return invalid();
+        };
+        if account["credential_id"] != credential_id {
+            return unavailable();
+        }
+        if document["credentials"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| row["credential_id"] == credential_id)
+            .count()
+            != 1
+        {
+            return invalid();
+        }
+        let credential_id = credential_id.to_owned();
+        (credential, credential_id)
+    } else {
+        let providers = document["providers"]
+            .as_array()
+            .expect("validated providers");
+        let accesses = document["provider_accesses"]
+            .as_array()
+            .expect("validated provider accesses");
+        if providers
+            .iter()
+            .filter(|row| row["provider_id"] == COMPANION)
+            .count()
+            != 1
+            || accesses
+                .iter()
+                .filter(|row| row["provider_id"] == COMPANION)
+                .count()
+                != 1
+        {
+            return unavailable();
+        }
+        let Ok(credential_nonce) = random_hex(16) else {
+            return invalid();
+        };
+        let credential_id = format!("cred_{credential_nonce}");
+        let Ok(credential) = build_credential(&document, COMPANION, &credential_id, "") else {
+            return unavailable();
+        };
+        (credential, credential_id)
     };
-    if matching.next().is_some() {
-        return invalid();
-    }
-    let Some(credential) = credential_for_account(&document, COMPANION, account_id) else {
-        return unavailable();
-    };
-    let Some(credential_id) = credential["credential_id"]
-        .as_str()
-        .filter(|id| !id.is_empty())
-    else {
-        return invalid();
-    };
-    if account["credential_id"] != credential_id {
-        return unavailable();
-    }
-    if document["credentials"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|row| row["credential_id"] == credential_id)
-        .count()
-        != 1
-    {
-        return invalid();
-    }
-    let wires = authorized_wires(&document, &credential);
+    let mut wires = authorized_wires(&document, &credential);
+    wires.sort_unstable();
+    wires.dedup();
     if wires.is_empty() {
         return v4_bad_request(
             method,
-            "Rotation requires an authorized model on the existing OpenAI companion endpoint",
+            "This command requires an authorized model on the existing OpenAI companion endpoint",
+            path,
+            request_id,
+        );
+    }
+    if account_id.is_none()
+        && (wires.len() != 1
+            || !credential["authorization"]["models"]
+                .as_array()
+                .is_some_and(|models| models.len() == 1))
+    {
+        return v4_bad_request(
+            method,
+            "Adding a key requires one registered OpenAI model and wire",
             path,
             request_id,
         );
@@ -226,7 +276,7 @@ pub(super) async fn handle(
         .filter(|row| row["provider"] == "codex")
         .cloned()
         .collect();
-    if accounts_check_duplicate_subject(&peers, &subject, Some(account_id), &[], true).is_err() {
+    if accounts_check_duplicate_subject(&peers, &subject, account_id, &[], true).is_err() {
         return v4_conflict(
             method,
             "Subscription account already linked",
@@ -264,23 +314,57 @@ pub(super) async fn handle(
     };
     let reference = format!("mrs_{nonce}");
     let hint = secret_hint(key);
-    let update = match accounts_apply_plan_rekey(
-        &document,
-        rows,
-        "codex",
-        "codex",
-        account_id,
-        credential_id,
-        &subject,
-        alias,
-        alias.is_some(),
-        &reference,
-        &hint,
-        true,
-        None,
-    ) {
-        Ok(update) => update,
-        Err(_) => return invalid(),
+    let update = if let Some(account_id) = account_id {
+        accounts_apply_plan_rekey(
+            &document,
+            rows,
+            "codex",
+            "codex",
+            account_id,
+            &credential_id,
+            &subject,
+            alias,
+            alias.is_some(),
+            &reference,
+            &hint,
+            true,
+            None,
+        )
+    } else {
+        accounts_apply_plan_add(
+            &document,
+            &peers,
+            "codex",
+            "codex",
+            &subject,
+            alias,
+            &credential_id,
+            &reference,
+            &hint,
+            true,
+        )
+    };
+    let Ok(update) = update else {
+        return invalid();
+    };
+    let mut candidate = update["document"].clone();
+    let response = if account_id.is_none() {
+        let Some(id) = update["account_id"].as_str() else {
+            return invalid();
+        };
+        let Some(added) = update["rows"]
+            .as_array()
+            .and_then(|new_rows| new_rows.last())
+        else {
+            return invalid();
+        };
+        let mut all_accounts = rows.clone();
+        all_accounts.push(added.clone());
+        candidate[ACCOUNT_FIELD] = json!(all_accounts);
+        json!({"revision":next,"account_id":id})
+    } else {
+        candidate[ACCOUNT_FIELD] = update["rows"].clone();
+        json!({"revision":next})
     };
     let config_dir = routes.config_dir();
     let payload = secret_payload(key);
@@ -315,8 +399,6 @@ pub(super) async fn handle(
         Ok(_) => return invalid(),
         Err(error) => return v4_storage_problem(method, &error, path, request_id, true),
     }
-    let mut candidate = update["document"].clone();
-    candidate[ACCOUNT_FIELD] = update["rows"].clone();
     candidate["revision"] = json!(next);
     let mut commit = scope.clone();
     commit.insert("expected_revision".into(), json!(revision));
@@ -345,12 +427,7 @@ pub(super) async fn handle(
         cleanup_secret(routes, scope, retired, &nonce).await;
     }
     routes.notify_model_routing_changed(owner);
-    v4_json_response(
-        method,
-        StatusCode::OK,
-        &json!({"revision":next}),
-        request_id,
-    )
+    v4_json_response(method, StatusCode::OK, &response, request_id)
 }
 
 async fn cleanup_secret(

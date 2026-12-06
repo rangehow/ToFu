@@ -1043,6 +1043,12 @@ default, connection and model grants. It reclaims the old encrypted key only
 after confirming the commit and rechecking current references. An unconfirmed
 commit keeps its staged generation available to the storage authority.
 
+Settings can add another key to an existing Codex companion credit registration
+with one approved OpenAI connection and one registered model and wire. The
+catalog check must confirm that wire for the new key. Adding preserves the
+provider registration, authorized models and existing account defaults. It
+returns the new account ID and committed revision.
+
 The subscription usage endpoint compiles the owner's stored native Turn usage
 and aggregates distinct observed request receipts. It reads the conversation
 projections in a batch and reports unavailable analytics when the scope or

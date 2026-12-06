@@ -402,6 +402,26 @@ mod tests {
     }
 
     #[test]
+    fn binary_snapshot_captures_all_bytes_within_the_callers_limit() {
+        let workspace = tempfile::tempdir().unwrap();
+        let root = workspace.path().canonicalize().unwrap();
+        let name = "result.bin";
+        let content = b"\x00\xff\x01";
+        fs::write(root.join(name), content).unwrap();
+        let authorize = |access: FileAccess<'_>| match access {
+            FileAccess::Read("result.bin") => Ok(()),
+            _ => Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+        };
+        let scope = ScopedFilesystem::open(&root, &authorize).unwrap();
+        let (bytes, digest) = scope.capture_binary_file(name, content.len()).unwrap();
+        assert_eq!(&bytes, content);
+        assert_eq!(digest, format!("{:x}", Sha256::digest(content)));
+        assert!(scope.capture_binary_file(name, content.len() - 1).is_err());
+        fs::write(root.join(name), []).unwrap();
+        assert!(scope.capture_binary_file(name, content.len()).is_err());
+    }
+
+    #[test]
     fn a_text_snapshot_binds_the_prefix_and_cross_chunk_quotes_to_the_full_file() {
         let workspace = tempfile::tempdir().unwrap();
         let root = workspace.path().canonicalize().unwrap();

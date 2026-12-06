@@ -974,6 +974,11 @@ record after its account binding and expiry have been verified. The directory
 uses that credential's expiry to distinguish a connected account from one
 ready to use.
 
+The directory counts cached Antigravity models only for a verified personal
+CLI account in the same owned routing document. It uses the same normalized
+cache as the Antigravity composer catalog. A leftover cache has no effect on
+the other subscriptions.
+
 The account inventory projects the owner's durable subscription accounts at
 their current routing revision. The local analytics field reports an empty
 history only when the native reader has checked the complete scope. Account

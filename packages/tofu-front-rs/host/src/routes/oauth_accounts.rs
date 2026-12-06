@@ -7,9 +7,10 @@
 //! - `GET` / `HEAD` `/api/v4/oauth/usage` (scope `admin`, owner-scoped)
 //! - `GET` / `HEAD` `/api/v4/oauth/usage/quotas` (scope `admin`, zero-plan fast-path)
 //!
-//! The subscription directory projects the owner's routing document and any
-//! verified personal Codex record. The remaining personal file providers and
-//! Antigravity cache use their own account authorities.
+//! The subscription directory projects the owner's routing document, any
+//! verified personal Codex record and the catalog of a verified personal
+//! Antigravity CLI account. Remaining local providers require their own token
+//! authorities.
 //! Inventory projects durable subscription accounts at their routing revision.
 //! Account analytics include an empty history when native storage proves it.
 
@@ -49,20 +50,24 @@ fn find_spec(provider: &str) -> Option<&'static Map<String, Value>> {
         .find(|s| s.get("provider_id").and_then(Value::as_str) == Some(provider))
 }
 
-fn has_local_oauth_token_files(
+fn has_host_oauth_token_files(
     routes: &NativeRoutes,
     principal: Option<&AuthContext>,
     token_files: &[&str],
 ) -> bool {
-    let Some(ctx) = principal.filter(|ctx| super::oauth::can_use_host_oauth_files(routes, ctx)) else {
+    if !principal.is_some_and(|ctx| super::oauth::can_use_host_oauth_files(routes, ctx)) {
         return false;
-    };
-    let oauth_dir = routes.config_dir().join("oauth");
-    if token_files.iter().any(|name| oauth_dir.join(name).is_file()) {
-        return true;
     }
-    super::oauth::supports_antigravity(routes, ctx)
-        && super::oauth::antigravity_cache_path(&routes.data_dir()).is_file()
+    let oauth_dir = routes.config_dir().join("oauth");
+    token_files.iter().any(|name| oauth_dir.join(name).is_file())
+}
+
+fn has_local_oauth_token_files(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+    has_host_oauth_token_files(routes, principal, HOST_OAUTH_TOKEN_FILES)
+        || principal.is_some_and(|ctx| {
+            super::oauth::supports_antigravity(routes, ctx)
+                && super::oauth::antigravity_cache_path(&routes.data_dir()).is_file()
+        })
 }
 
 fn document_has_subscription_state(doc: &Map<String, Value>) -> bool {
@@ -293,7 +298,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, principal, CLAUDE_KIMI_TOKEN_FILES) {
+            if has_host_oauth_token_files(routes, principal, CLAUDE_KIMI_TOKEN_FILES) {
                 return None;
             }
             let mut payload = Map::new();
@@ -302,35 +307,36 @@ pub async fn handle(
                 "tenant_id".to_owned(),
                 Value::String(tenant_id_str(principal)),
             );
-            let (revision, doc) = match routes.query("model_routing.get", payload).await {
-                Ok(Value::Object(row)) => {
-                    let rev = row.get("revision").and_then(Value::as_i64).unwrap_or(0);
-                    let d = row
-                        .get("document")
-                        .and_then(Value::as_object)
-                        .cloned()
-                        .unwrap_or_default();
-                    (rev, d)
-                }
-                Ok(Value::Null) => (0, Map::new()),
+            let routing = match routes.query("model_routing.get", payload).await {
+                Ok(row @ (Value::Object(_) | Value::Null)) => row,
                 Ok(_) => return None,
                 Err(err) => {
                     return Some(v4_storage_problem(method, &err, path, request_id, false));
                 }
             };
+            let ctx = principal?;
             let mut local_tokens = Map::new();
             if let Some(status) =
-                super::oauth_ext::owned_host_codex_status(routes, owner, principal?).await
+                super::oauth_ext::owned_host_codex_status(routes, owner, ctx).await
             {
                 local_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
             }
+            let personal_cli = super::oauth::supports_antigravity(routes, ctx)
+                && tofu_core_utils::antigravity::verified_account(&routing).is_some();
+            let antigravity_count = if personal_cli {
+                super::oauth::read_cached_antigravity_models(&routes.data_dir())
+                    .await
+                    .len()
+            } else {
+                0
+            };
             let directory = tofu_oauth::accounts::project_directory(
-                &Value::Object(doc),
-                revision,
+                &routing["document"],
+                routing["revision"].as_i64().unwrap_or(0),
                 all_specs(),
                 &local_tokens,
-                0,
-                false,
+                antigravity_count,
+                personal_cli,
                 now_seconds(),
             );
             Some(v4_conditional_read_response(
@@ -460,7 +466,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, principal, HOST_OAUTH_TOKEN_FILES) {
+            if has_local_oauth_token_files(routes, principal) {
                 return None;
             }
             let mut payload = Map::new();

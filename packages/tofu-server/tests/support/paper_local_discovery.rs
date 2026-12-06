@@ -110,6 +110,8 @@ Paper discovery fixture.
         .query(
             "conversation.get",
             json!({"conv_id":"paper-mcp-on","user_id":1}).as_object(),
+            None,
+            None,
         )
         .unwrap();
     let settings = metadata

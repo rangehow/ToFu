@@ -614,9 +614,12 @@ under `docs/evidence/subscription-tier-ranking-20261125/` and
 ## Plan quota: the vendor's own meters
 
 The Rust quota route reads connected plan accounts from the owner's routing
-document. It returns an account-level explanation when a vendor requires
-console credentials, a stored plan key is missing, or a live reader is
-unavailable. The local usage route remains independent of these meters.
+document. OpenCode Go and Command Code meters use first-party GET requests
+through the shared subscription network. Each request revalidates the routing
+revision and key before sending. Responses retain the existing 30-second
+per-request deadline and 1 MiB body limit. Plans that require console
+credentials or lack a connected key return account-level reasons. The local
+usage route remains independent of vendor reads.
 
 
 A coding plan's remaining allowance is provider accounting, never a local
@@ -1005,6 +1008,9 @@ for account and model projections. Personal mode includes an owned Codex
 record after its account binding and expiry have been verified. The directory
 uses that credential's expiry to distinguish a connected account from one
 ready to use.
+The directory remains available with legacy Claude or Kimi files on disk.
+Claude and Kimi connection and readiness are projected from the owner's
+routing account evidence.
 
 The directory counts cached Antigravity models only for a verified personal
 CLI account in the same owned routing document. It uses the same normalized

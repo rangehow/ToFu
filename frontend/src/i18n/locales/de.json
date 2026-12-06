@@ -2077,6 +2077,8 @@
   "optimizer.blockSearchDomain": "Suchdomain sperren",
   "optimizer.disabled": "Der Tägliche Optimierer ist deaktiviert. Sie können ihn unter Einstellungen → Funktionsmodule aktivieren.",
   "optimizer.empty": "Der Tägliche Optimierer hat noch nichts vorgeschlagen. Er wird jede Nacht um 03:30 Uhr Ortszeit aktiv, analysiert die Protokolle des Tages und schlägt möglicherweise kleine Verbesserungen vor oder übernimmt sie automatisch.",
+  "optimizer.evidenceButton": "Gespeicherte Nachweise anzeigen",
+  "optimizer.evidenceSummary": "Im Zeitplanverlauf sind {failing} wiederholt fehlgeschlagene Aufgaben und {idle} inaktive Aufgaben erfasst. Letztes Kostendatum {date}. Aktuelle Aktionsbelege {actions}.",
   "optimizer.lastRefresh": "Zuletzt aktualisiert: ",
   "optimizer.loading": "Wird geladen…",
   "optimizer.olderProposals": "Ältere Vorschläge",

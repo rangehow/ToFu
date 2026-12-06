@@ -111,6 +111,7 @@ mod project_consultation;
 mod project_file_worker;
 mod working_view;
 mod scheduled_compaction;
+mod trading_replay;
 mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
@@ -1509,6 +1510,7 @@ struct ServeContext {
     native_swarm: bool,
     automation_execution: bool,
     coordinator_report_available: bool,
+    trading_replay: Option<trading_replay::Runner>,
     coordinator_board_available: bool,
     coordinator_deadline_available: bool,
     coordinator_report_files_available: bool,
@@ -2436,6 +2438,10 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
             return;
         }
     };
+    if job["taskKind"] == tofu_storage_client::trading_replay_job::kind() {
+        trading_replay::execute(ctx, &job, task_id, &claim);
+        return;
+    }
     if job["taskKind"] == tofu_contracts::swarm_native_dispatch::WORKER_JOB_KIND {
         swarm_native::execute(ctx, &job, task_id, &claim);
         return;
@@ -2836,6 +2842,12 @@ fn execute_claimed_job(ctx: &ServeContext, job: Value) {
     }
     if inherited_limit && attempt["operation"] != "generate" {
         let reason = "execution_budget_resume_unavailable";
+        settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
+        return;
+    }
+    if let Some(reason) = limits.as_ref().and_then(|limits| {
+        attended_limits::model_preflight_refusal(limits, now_unix_ms() as f64 / 1000.0)
+    }) {
         settle_attempt_refusal(ctx, &identity, &claim, "error", "budget_exceeded", reason, reason);
         return;
     }
@@ -3825,8 +3837,10 @@ let workspace_dir = response_publication.as_ref().map(|publication| publication.
                     }
                 }
             }
-            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED) {
-                finish_deadline_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
+            if cancel.reason().as_deref() == Some(attended_deadline::EXCEEDED)
+                || session_outcome.error_kind.as_deref() == Some("budget_exceeded")
+            {
+                finish_budget_worker_job(ctx, task_id, &claim, terminal_status, error_obj);
             } else {
                 finish_worker_job(&ctx.client, task_id, &claim, terminal_status, error_obj);
             }
@@ -3963,8 +3977,8 @@ fn settle_attempt_refusal(
     })();
     if let Some((status, error)) = settled {
         ctx.registry.set_status(&identity.task_id, status);
-        if cause == attended_deadline::EXCEEDED {
-            finish_deadline_worker_job(ctx, &identity.task_id, claim, status, error);
+        if code == "budget_exceeded" {
+            finish_budget_worker_job(ctx, &identity.task_id, claim, status, error);
         } else {
             finish_worker_job(&ctx.client, &identity.task_id, claim, status, error);
         }
@@ -3976,7 +3990,7 @@ fn settle_attempt_refusal(
     }
 }
 
-fn finish_deadline_worker_job(
+fn finish_budget_worker_job(
     ctx: &ServeContext,
     task: &str,
     claim: &WorkerClaim,
@@ -4193,6 +4207,14 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         || storage_health["ownerScopedOrchestrationRoleExecution"] == 1;
     let can_execute_chains = storage_health["ownerScopedOrchestrationRoleChain"] == 1;
     let mut kinds = vec![CONVERSATION_ATTEMPT_KIND];
+    let trading_replay = if authority.backend == StorageBackend::TofuDb || storage_health["ownerScopedWorkerClaims"] == 1 {
+        trading_replay::Runner::discover(&config.storage_config)
+    } else {
+        None
+    };
+    if trading_replay.is_some() {
+        kinds.push(tofu_storage_client::trading_replay_job::kind());
+    }
     let native_swarm = authority.backend == StorageBackend::TofuDb
         || (authority.backend == StorageBackend::Sqlite
             && storage_health[tofu_contracts::swarm_native_dispatch::SQLITE_CAPABILITY] == 1);
@@ -4471,6 +4493,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         research_harvest_available,
         native_swarm,
         automation_execution,
+        trading_replay,
         coordinator_report_available: storage_health[tofu_contracts::coordinator_report::PUBLICATION_CAPABILITY] == 1,
         coordinator_board_available: storage_health[tofu_contracts::coordinator_board::CAPABILITY] == 1,
         coordinator_deadline_available: storage_health[tofu_contracts::coordinator_deadline::CAPABILITY] == 1,

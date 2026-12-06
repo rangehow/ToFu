@@ -7497,5 +7497,11 @@
   "trading.endDate": "終了日",
   "trading.navOrClose": "終値または基準価額",
   "trading.openPrice": "始値",
-  "trading.historyEmpty": "この期間の相場データはありません"
+  "trading.historyEmpty": "この期間の相場データはありません",
+  "trading.startReplay": "履歴リプレイを実行",
+  "trading.scenarioFile": "シナリオファイル（JSON）",
+  "trading.refreshReplay": "状態を更新",
+  "trading.replayQueued": "待機中",
+  "trading.replayCancelRequested": "キャンセルを要求しました",
+  "trading.invalidScenarioFile": "無効な JSON シナリオファイル"
 }

@@ -57,6 +57,20 @@ The dispatch inventory on `400436909` matched 764 indexed v4 operations
 returned 13 HTTP 500, three HTTP 502 and four HTTP 503 responses and counted
 both separately mounted streams.
 
+On `b589025c2`, the inventory fixture used the native paginated array shapes
+for Router instructions, applications and portfolio records. The instructions
+and portfolio routes returned HTTP 200. All six audit cases passed and the
+inventory registered 11 HTTP 500 responses.
+
+The combined server and standalone TofuDB suite on `ce50e6062` used the tree
+published as `8bc5cd225`. It finished with 311 passed, 112 opt-in cases ignored
+and one failure among 424 cases. Both execution gate tests passed. All four
+executable hashes matched before and after the run. The SQLite Coordinator
+Board test timed out waiting for the combined tool receipts while the board
+was still advancing. It passed an isolated replay with the same executables.
+On `f9893104a`, the fixture observes each receipt as it arrives. The Board
+and Office publication tests passed together on SQLite and standalone TofuDB.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

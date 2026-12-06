@@ -7497,5 +7497,11 @@
   "trading.endDate": "End date",
   "trading.navOrClose": "Close or NAV",
   "trading.openPrice": "Open price",
-  "trading.historyEmpty": "No archived market data for this period"
+  "trading.historyEmpty": "No archived market data for this period",
+  "trading.startReplay": "Run historical replay",
+  "trading.scenarioFile": "Scenario file (JSON)",
+  "trading.refreshReplay": "Refresh status",
+  "trading.replayQueued": "Queued",
+  "trading.replayCancelRequested": "Cancellation requested",
+  "trading.invalidScenarioFile": "Invalid JSON scenario file"
 }

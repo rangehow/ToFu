@@ -9,8 +9,8 @@ use uuid::Uuid;
 use crate::fees::{FeeBook, FeeSchedule};
 use crate::market::{Bar, MarketHistory};
 use crate::replay::{Decision, Replay, ReplayConfig};
-use crate::session::{ReplaySession, Status, StepReceipt};
-use crate::storage::TradingRepository;
+use crate::session::{cancel_replay, ReplaySession, SessionError, Status, StepReceipt};
+use crate::storage::{RepositoryError, TradingRepository};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,13 +40,67 @@ pub enum ScenarioEvent<'a> {
     },
 }
 
+#[derive(Debug)]
+pub enum ScenarioFailure {
+    Invalid(String),
+    Retry(String),
+}
+
+impl std::fmt::Display for ScenarioFailure {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(message) | Self::Retry(message) => output.write_str(message),
+        }
+    }
+}
+
+impl From<RepositoryError> for ScenarioFailure {
+    fn from(error: RepositoryError) -> Self {
+        if matches!(&error, RepositoryError::Storage(storage) if storage.retryable || storage.code == "database_conflict")
+        {
+            Self::Retry(error.to_string())
+        } else {
+            Self::Invalid(error.to_string())
+        }
+    }
+}
+
+impl From<SessionError> for ScenarioFailure {
+    fn from(error: SessionError) -> Self {
+        match error {
+            SessionError::Storage(error) => error.into(),
+            SessionError::Stale | SessionError::Terminal(Status::Complete) => {
+                Self::Retry(error.to_string())
+            }
+            _ => Self::Invalid(error.to_string()),
+        }
+    }
+}
+
 /// Execute through the caller's authenticated storage binding. Each emitted
 /// day has passed the same atomic checkpoint and receipt settlement.
 pub fn run_scenario(
     bytes: &[u8],
     open_repository: impl Fn() -> Result<TradingRepository, String>,
-    mut publish: impl FnMut(ScenarioEvent<'_>) -> Result<(), String>,
+    publish: impl FnMut(ScenarioEvent<'_>) -> Result<(), String>,
 ) -> Result<(), String> {
+    run_controlled(bytes, open_repository, || Ok(true), publish)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// A managed runner consults its durable claim before opening a run and
+/// before each new day. A refused or expired claim propagates as a failure;
+/// an authenticated cancellation closes a run this claim already opened.
+pub fn run_controlled(
+    bytes: &[u8],
+    open_repository: impl Fn() -> Result<TradingRepository, String>,
+    mut should_continue: impl FnMut() -> Result<bool, ScenarioFailure>,
+    mut publish: impl FnMut(ScenarioEvent<'_>) -> Result<(), String>,
+) -> Result<Status, ScenarioFailure> {
+    if !should_continue()? {
+        return Ok(Status::Cancelled);
+    }
     let Scenario {
         run_id,
         config,
@@ -55,31 +109,41 @@ pub fn run_scenario(
         decisions,
         zero_cost,
         fee_schedules,
-    } = serde_json::from_slice(bytes).map_err(|error| format!("Invalid scenario JSON: {error}"))?;
-    let run_id = Uuid::parse_str(&run_id).map_err(|_| "Historical replay requires a UUID")?;
+    } = serde_json::from_slice(bytes)
+        .map_err(|error| ScenarioFailure::Invalid(format!("Invalid scenario JSON: {error}")))?;
+    let run_id = Uuid::parse_str(&run_id)
+        .map_err(|_| ScenarioFailure::Invalid("Historical replay requires a UUID".into()))?;
     let (bars, repository) = match (bars, archive_symbols) {
         (Some(bars), None) => (bars, None),
         (None, Some(symbols)) => {
-            let repository = open_repository()?;
-            let bars = repository
-                .archived_bars(&symbols, config.start_date, config.end_date)
-                .map_err(|error| error.to_string())?;
+            let repository = open_repository().map_err(ScenarioFailure::Retry)?;
+            let bars = repository.archived_bars(&symbols, config.start_date, config.end_date)?;
             (bars, Some(repository))
         }
-        _ => return Err("Scenario must provide exactly one of bars or archive_symbols".into()),
+        _ => {
+            return Err(ScenarioFailure::Invalid(
+                "Scenario must provide exactly one of bars or archive_symbols".into(),
+            ))
+        }
     };
-    let history = MarketHistory::new(bars).map_err(|error| error.to_string())?;
-    Replay::new(&history, config.clone()).map_err(|error| error.to_string())?;
+    let history =
+        MarketHistory::new(bars).map_err(|error| ScenarioFailure::Invalid(error.to_string()))?;
+    Replay::new(&history, config.clone())
+        .map_err(|error| ScenarioFailure::Invalid(error.to_string()))?;
     let days: BTreeSet<_> = history
         .trading_dates(config.start_date, config.end_date)
         .enumerate()
         .filter_map(|(index, date)| (index % config.step_days == 0).then_some(date))
         .collect();
     if decisions.keys().any(|date| !days.contains(date)) {
-        return Err("Scenario contains decisions on a date outside its decision schedule".into());
+        return Err(ScenarioFailure::Invalid(
+            "Scenario contains decisions on a date outside its decision schedule".into(),
+        ));
     }
     if zero_cost && !fee_schedules.is_empty() {
-        return Err("A cost-free scenario cannot override fee schedules".into());
+        return Err(ScenarioFailure::Invalid(
+            "A cost-free scenario cannot override fee schedules".into(),
+        ));
     }
     let mut fees = if zero_cost {
         FeeBook::cost_free()
@@ -92,48 +156,71 @@ pub fn run_scenario(
             .insert(schedule.symbol.clone(), schedule)
             .is_some()
         {
-            return Err("Scenario repeats a fee schedule for the same symbol".into());
+            return Err(ScenarioFailure::Invalid(
+                "Scenario repeats a fee schedule for the same symbol".into(),
+            ));
         }
     }
     for schedule in schedules.values().cloned() {
-        fees.set(schedule).map_err(|error| error.to_string())?;
+        fees.set(schedule)
+            .map_err(|error| ScenarioFailure::Invalid(error.to_string()))?;
     }
     let mut fingerprint = Sha256::new();
     fingerprint.update(b"tofu.trading.scenario/v1\0");
     fingerprint.update(
         serde_json::to_vec(&(zero_cost, &schedules, &decisions))
-            .map_err(|error| error.to_string())?,
+            .map_err(|error| ScenarioFailure::Invalid(error.to_string()))?,
     );
-    let repository = repository.map_or_else(open_repository, Ok)?;
+    if !should_continue()? {
+        return Ok(Status::Cancelled);
+    }
+    let repository = repository
+        .map_or_else(open_repository, Ok)
+        .map_err(ScenarioFailure::Retry)?;
     let mut replay = ReplaySession::open_scenario(
         &repository,
         run_id,
         &history,
         config,
         fingerprint.finalize().into(),
-    )
-    .map_err(|error| error.to_string())?;
+    )?;
     let public_id = run_id.to_string();
     while let Some(date) = replay.next_trading_date() {
+        if !should_continue()? {
+            return match cancel_replay(&repository, run_id) {
+                Ok(Some(Status::Cancelled)) => Ok(Status::Cancelled),
+                Err(SessionError::Terminal(Status::Complete)) => Ok(Status::Complete),
+                Err(error) => Err(error.into()),
+                _ => Err(ScenarioFailure::Invalid(
+                    "Trading cancellation lost the open run".into(),
+                )),
+            };
+        }
         let mut command = Sha256::new();
         command.update(b"tofu.trading.scenario-day/v1\0");
         command.update(run_id.as_bytes());
         command.update(date.to_string().as_bytes());
-        let command: [u8; 16] = command.finalize()[..16]
-            .try_into()
-            .map_err(|_| "Cannot derive historical day request identity")?;
-        let receipt = replay
-            .settle_day(date, Uuid::from_bytes(command), &fees, |_| {
-                Ok(decisions.get(&date).cloned().unwrap_or_default())
-            })
-            .map_err(|error| error.to_string())?;
+        let command: [u8; 16] = command.finalize()[..16].try_into().map_err(|_| {
+            ScenarioFailure::Invalid("Cannot derive historical day request identity".into())
+        })?;
+        let receipt = match replay.settle_day(date, Uuid::from_bytes(command), &fees, |_| {
+            Ok(decisions.get(&date).cloned().unwrap_or_default())
+        }) {
+            Ok(receipt) => receipt,
+            Err(SessionError::Terminal(Status::Cancelled)) => return Ok(Status::Cancelled),
+            Err(error) => return Err(error.into()),
+        };
         publish(ScenarioEvent::Day {
             run_id: &public_id,
             receipt,
-        })?;
+        })
+        .map_err(ScenarioFailure::Retry)?;
     }
+    let status = replay.status();
     publish(ScenarioEvent::Run {
         run_id: &public_id,
-        status: replay.status(),
+        status,
     })
+    .map_err(ScenarioFailure::Retry)?;
+    Ok(status)
 }

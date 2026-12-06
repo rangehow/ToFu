@@ -7497,5 +7497,11 @@
   "trading.endDate": "结束日期",
   "trading.navOrClose": "收盘价或净值",
   "trading.openPrice": "开盘价",
-  "trading.historyEmpty": "这个日期范围内没有归档行情"
+  "trading.historyEmpty": "这个日期范围内没有归档行情",
+  "trading.startReplay": "运行历史回放",
+  "trading.scenarioFile": "场景文件（JSON）",
+  "trading.refreshReplay": "刷新状态",
+  "trading.replayQueued": "排队中",
+  "trading.replayCancelRequested": "已请求取消",
+  "trading.invalidScenarioFile": "场景文件不是有效的 JSON 对象"
 }

@@ -72,6 +72,9 @@ mod coordinator_report_authority;
 mod conversation_wire;
 #[path = "support/archived_turn_read.rs"]
 mod archived_turn_read;
+#[cfg(target_os = "linux")]
+#[path = "support/trading_replay_job.rs"]
+mod trading_replay_job;
 #[path = "support/conversation_diagnostic.rs"]
 mod conversation_diagnostic;
 #[path = "support/database_backend.rs"]
@@ -110,6 +113,9 @@ mod plan_execution;
 #[cfg(target_os = "linux")]
 #[path = "support/attended_tool_budget.rs"]
 mod attended_tool_budget;
+#[cfg(target_os = "linux")]
+#[path = "support/attended_token_budget.rs"]
+mod attended_token_budget;
 #[path = "support/image_attachments.rs"]
 mod image_attachments;
 #[path = "support/owned_video.rs"]

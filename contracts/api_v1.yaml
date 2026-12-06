@@ -77447,6 +77447,277 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_nav_history.rs
         handler: handle
+  /api/v4/trading/replays:
+    post:
+      operationId: submitTradingReplay
+      tags: [trading]
+      summary: Submit a scripted historical replay
+      description: Enqueues an immutable scenario for the configured resident replay worker. Reusing the run UUID and the same scenario returns its existing job. Requires the trading capability.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TradingReplayScenario'
+      responses:
+        '202':
+          description: Owner-scoped replay job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: Replay ID already has different inputs
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          description: Scenario exceeds the storage transport limit
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replays
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Submit a scripted historical replay
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/replay-jobs/{run_id}:
+    get:
+      operationId: getTradingReplayJob
+      tags: [trading]
+      summary: Read the status of an owned replay job
+      description: Returns the durable job state and whether the owner requested cancellation.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Owner-scoped replay job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Replay job not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs/<run_id>
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Read the status of an owned replay job
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
+  /api/v4/trading/replay-jobs/{run_id}/cancel:
+    post:
+      operationId: cancelTradingReplayJob
+      tags: [trading]
+      summary: Request cancellation of an owned replay job
+      description: Records cancellation for the claimed replay worker and returns the current durable job state.
+      parameters:
+      - name: run_id
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Owner-scoped replay job status.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    $ref: '#/components/schemas/TradingReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '404':
+          description: Replay job not found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs/<run_id>/cancel
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Request cancellation of an owned replay job
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
   /api/v4/trading/replays/{run_id}:
     get:
       operationId: getTradingReplay
@@ -96378,6 +96649,85 @@ components:
         open: { type: number, nullable: true }
         acc_nav: { type: number, nullable: true }
         change_pct: { type: number, nullable: true }
+    TradingReplayJob:
+      type: object
+      additionalProperties: false
+      required: [run_id, status, cancel_requested]
+      properties:
+        run_id: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running, complete, failed, cancelled] }
+        cancel_requested: { type: boolean }
+    TradingReplayScenario:
+      type: object
+      additionalProperties: false
+      required: [run_id, config]
+      oneOf:
+      - required: [bars]
+      - required: [archive_symbols]
+      properties:
+        run_id: { type: string, format: uuid }
+        config:
+          $ref: '#/components/schemas/TradingReplayConfiguration'
+        bars:
+          type: array
+          items:
+            $ref: '#/components/schemas/TradingReplayBar'
+        archive_symbols:
+          type: array
+          items: { type: string, minLength: 1 }
+        decisions:
+          type: object
+          description: Explicit decisions indexed by the ISO calendar date of a decision step.
+          additionalProperties:
+            type: array
+            items:
+              $ref: '#/components/schemas/TradingReplayDecision'
+        zero_cost: { type: boolean, default: false }
+        fee_schedules:
+          type: array
+          items: { type: object }
+          description: Frozen per-symbol fee schedules in the native replay scenario format.
+    TradingReplayConfiguration:
+      type: object
+      additionalProperties: false
+      required: [start_date, end_date, initial_capital, max_positions, max_position_pct, min_confidence, step_days, risk]
+      properties:
+        start_date: { type: string, format: date }
+        end_date: { type: string, format: date }
+        initial_capital: { type: number, minimum: 0 }
+        max_positions: { type: integer, minimum: 0 }
+        max_position_pct: { type: number, minimum: 0, maximum: 100 }
+        min_confidence: { type: number, minimum: 0, maximum: 100 }
+        step_days: { type: integer, minimum: 1 }
+        risk:
+          type: object
+          required: [mode]
+          description: A fixed or adaptive risk policy in the native replay scenario format.
+          properties:
+            mode: { type: string, enum: [fixed, adaptive] }
+    TradingReplayBar:
+      type: object
+      additionalProperties: false
+      required: [symbol, date]
+      properties:
+        symbol: { type: string, minLength: 1 }
+        date: { type: string, format: date }
+        open: { type: number, nullable: true }
+        close: { type: number, nullable: true }
+    TradingReplayDecision:
+      type: object
+      additionalProperties: false
+      required: [symbol, intent, confidence, reason]
+      properties:
+        symbol: { type: string, minLength: 1 }
+        confidence: { type: number }
+        reason: { type: string }
+        intent:
+          type: object
+          required: [action]
+          properties:
+            action: { type: string, enum: [buy, sell] }
+            amount: { type: number }
     TradingHolding:
       type: object
       additionalProperties: false

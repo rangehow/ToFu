@@ -7497,5 +7497,11 @@
   "trading.endDate": "Дата окончания",
   "trading.navOrClose": "Цена закрытия или СЧА",
   "trading.openPrice": "Цена открытия",
-  "trading.historyEmpty": "За этот период архивных котировок нет"
+  "trading.historyEmpty": "За этот период архивных котировок нет",
+  "trading.startReplay": "Запустить историческую симуляцию",
+  "trading.scenarioFile": "Файл сценария (JSON)",
+  "trading.refreshReplay": "Обновить статус",
+  "trading.replayQueued": "В очереди",
+  "trading.replayCancelRequested": "Отмена запрошена",
+  "trading.invalidScenarioFile": "Некорректный файл сценария JSON"
 }

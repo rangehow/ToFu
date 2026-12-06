@@ -242,32 +242,51 @@ pub struct LocalPaperBuildExecutionRequest {
     pub label: String,
 }
 
-/// The local compiler's viewer lifetime and final durable publication fence.
-pub struct LocalPaperBuildControl {
+/// The browser build's viewer lifetime and local publication fence.
+pub struct PaperBuildControl {
     pub task_id: String,
-    pub(crate) state: std::sync::Mutex<LocalPaperBuildLease>,
+    pub(crate) state: std::sync::Mutex<PaperBuildLease>,
+    pub(crate) changed: std::sync::Condvar,
 }
 
-pub(crate) struct LocalPaperBuildLease {
+pub(crate) struct PaperBuildLease {
     pub expires_at_ms: i64,
     pub detached: bool,
     finished: bool,
 }
 
-impl LocalPaperBuildControl {
+impl PaperBuildControl {
     pub(crate) fn new(task_id: String, expires_at_ms: i64) -> Self {
         Self {
             task_id,
-            state: std::sync::Mutex::new(LocalPaperBuildLease {
+            state: std::sync::Mutex::new(PaperBuildLease {
                 expires_at_ms,
                 detached: false,
                 finished: false,
             }),
+            changed: std::sync::Condvar::new(),
         }
     }
 
     pub fn cancelled(&self) -> bool {
         self.state.lock().unwrap().cancelled()
+    }
+
+    /// Wait for detachment or the current expiry, waking when the lease renews.
+    pub fn wait_for_cancellation(&self) -> bool {
+        let mut lease = self.state.lock().unwrap();
+        while !lease.finished && !lease.cancelled() {
+            let remaining = lease.expires_at_ms.saturating_sub(super::now_millis()).max(0);
+            let wait = std::time::Duration::from_millis(remaining as u64);
+            (lease, _) = self.changed.wait_timeout(lease, wait).unwrap();
+        }
+        lease.cancelled()
+    }
+
+    /// Wake the waiter after the resident replies, including on transport error.
+    pub fn close_wait(&self) {
+        self.state.lock().unwrap().finished = true;
+        self.changed.notify_all();
     }
 
     /// Serialize only final publication with an accepted detach or renewal.
@@ -283,7 +302,7 @@ impl LocalPaperBuildControl {
     }
 }
 
-impl LocalPaperBuildLease {
+impl PaperBuildLease {
     fn cancelled(&self) -> bool {
         !self.finished && (self.detached || self.expires_at_ms <= super::now_millis())
     }
@@ -338,7 +357,7 @@ pub trait TaskExecutionPort: Send + Sync {
     fn run_local_paper_build(
         &self,
         _request: &LocalPaperBuildExecutionRequest,
-        _control: &LocalPaperBuildControl,
+        _control: &PaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -351,7 +370,7 @@ pub trait TaskExecutionPort: Send + Sync {
     fn run_paper_build(
         &self,
         _request: &PaperBuildExecutionRequest,
-        _viewer_task_id: &str,
+        _control: &PaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         Err(TaskExecutionFailure::new(
             StatusCode::SERVICE_UNAVAILABLE,

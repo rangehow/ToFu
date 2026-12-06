@@ -30,7 +30,7 @@ use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::McpToolInventory;
 use tofu_front_host::routes::execution::{
     CompactionBilling, DurableJobAvailability, DurableOrchestrationRole,
-    LocalPaperBuildControl, LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
+    PaperBuildControl, LocalPaperBuildExecutionRequest, LiveGuidanceCommand, PaperBuildExecutionRequest,
     TaskExecutionFailure, TaskExecutionPort, MAX_HUMAN_GATE_REQUEST_ID_LENGTH,
     MAX_HUMAN_GATE_RESPONSE_LENGTH,
 };
@@ -55,7 +55,7 @@ pub struct NativeExecution {
 
 struct StoragePaperStore<'a> {
     client: &'a tofu_storage_client::StorageV2Client,
-    control: &'a LocalPaperBuildControl,
+    control: &'a PaperBuildControl,
 }
 
 impl PaperBuildStore for StoragePaperStore<'_> {
@@ -798,7 +798,7 @@ impl TaskExecutionPort for NativeExecution {
     fn run_local_paper_build(
         &self,
         request: &LocalPaperBuildExecutionRequest,
-        control: &LocalPaperBuildControl,
+        control: &PaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         let unavailable = || {
             TaskExecutionFailure::new(
@@ -966,7 +966,7 @@ impl TaskExecutionPort for NativeExecution {
     fn run_paper_build(
         &self,
         request: &PaperBuildExecutionRequest,
-        viewer_task_id: &str,
+        control: &PaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         let unavailable = || {
             TaskExecutionFailure::new(
@@ -990,20 +990,33 @@ impl TaskExecutionPort for NativeExecution {
         let path = self.resident_control.as_ref().ok_or_else(unavailable)?;
         let endpoint = ControlEndpoint::from_current_service_state(path)
             .map_err(|_| unavailable())?;
-        CommandControlClient::call(
-            &endpoint,
-            "paper_build",
-            "",
-            storage.owner_id(),
-            json!({
-                "project_id": request.project_id,
-                "viewer_task_id": viewer_task_id,
-                "mcp_server": request.mcp_server,
-                "main_file": request.main_file,
-                "conversation_id": request.conversation_id,
-            }),
-            None,
-        )
+        let cancel = tofu_core_rs::engine::cancel::CancelToken::new();
+        let result = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .spawn_scoped(scope, || {
+                    if control.wait_for_cancellation() {
+                        cancel.cancel("paper viewer lease ended");
+                    }
+                })
+                .map_err(|_| unavailable())?;
+            let response = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                CommandControlClient::call_paper_build(
+                    &endpoint,
+                    storage.owner_id(),
+                    json!({
+                        "project_id": request.project_id,
+                        "viewer_task_id": control.task_id,
+                        "mcp_server": request.mcp_server,
+                        "main_file": request.main_file,
+                        "conversation_id": request.conversation_id,
+                    }),
+                    &cancel,
+                )
+            }));
+            control.close_wait();
+            response.map_err(|_| unavailable())
+        })?;
+        result
         .map_err(|error| {
             if error.code == tofu_contracts::paper_build_viewer::CANCELLED_CODE {
                 return TaskExecutionFailure::new(
@@ -2650,7 +2663,11 @@ while IFS= read -r line; do
     *paper_read_artifact*)
       if [ -f '{gate}' ]; then
         : > '{ready_marker}'
-        while [ -f '{gate}' ]; do sleep .01; done
+        IFS= read -r cancellation || exit 0
+        case "$cancellation" in
+          *'"method":"cancel"'*'"id":"'"$id"'"'*) : > '{cancelled}'; continue ;;
+          *) exit 1 ;;
+        esac
       fi
       result="{{\"schema_version\":1,\"owner_user_id\":7,\"project_id\":\"$project\",\"request_id\":\"$request\",\"artifact\":\"document.pdf\",\"offset\":0,\"data\":\"cGRm\",\"eof\":true}}" ;;
     *paper_release_build*) : > '{released}'; result='{{"released":true}}' ;;
@@ -2664,6 +2681,7 @@ done
                 gate = gate.display(),
                 ready_marker = ready_marker.display(),
                 released = released.display(),
+                cancelled = root.path().join("overleaf-read-cancelled").display(),
             ),
         )
         .unwrap();
@@ -2775,7 +2793,7 @@ done
             }
         }).await;
         if started.is_err() {
-            std::fs::remove_file(&gate).unwrap();
+            mcp.close();
             panic!("the second build never entered its artifact read");
         }
         let detach = routes.handle(
@@ -2784,8 +2802,16 @@ done
             bytes::Bytes::from_static(br#"{"subscriber_id":"sub-detach"}"#),
             Some(&principal), "paper-e2e-detach",
         ).await;
-        // Release the fixture even if the detach response fails an assertion.
-        std::fs::remove_file(&gate).unwrap();
+        let cancelled = root.path().join("overleaf-read-cancelled");
+        let stopped_transfer = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !cancelled.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await;
+        if stopped_transfer.is_err() {
+            mcp.close();
+            panic!("detachment did not cancel the exact pending artifact read");
+        }
         let detach = detach.unwrap();
         assert_eq!(detach.status(), StatusCode::OK);
         let detached: Value = serde_json::from_slice(

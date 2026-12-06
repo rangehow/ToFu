@@ -27,6 +27,7 @@ use tofu_oauth::flow_manager::project_oauth_status;
 use tofu_oauth::token_store::{codex_snapshot_expiry, read_owned_codex_record};
 
 mod account_metadata;
+mod credit_registration;
 mod credit_rotation;
 
 const OAUTH_PROVIDERS: [&str; 3] = ["claude", "codex", "kimi"];

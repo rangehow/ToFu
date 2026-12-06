@@ -119,6 +119,10 @@ mod attended_deadline;
 #[path = "support/plan_execution.rs"]
 mod plan_execution;
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
+#[path = "support/managed_file_write_history.rs"]
+mod managed_file_write_history;
+
 #[path = "support/file_history_refusal.rs"]
 mod file_history_refusal;
 
@@ -264,6 +268,11 @@ fn pause_before_command(
     let current = pending.as_ref().is_some_and(|fault| {
         operation == fault.operation && fault.kind.is_none_or(|kind| {
             payload["kind"] == kind || (
+                operation == "turn.event.record"
+                    && payload["task_event"]["event"]["type"] == "tool_effect"
+                    && payload["task_event"]["event"]["executionEffect"]["state"] == "entered"
+                    && payload["task_event"]["event"]["executionEffect"]["reconciliation"]["kind"] == kind
+            ) || (
                 operation == "turn.event.record_batch"
                     && payload["entries"].as_array().is_some_and(|entries| entries.iter().any(|entry| {
                         let event = &entry["task_event"]["event"];

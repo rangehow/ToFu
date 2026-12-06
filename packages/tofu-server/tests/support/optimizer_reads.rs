@@ -81,6 +81,11 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
         403,
     );
     for (operation, payload) in [
+        ("daily_cost.latest", json!({"user_id":2})),
+        (
+            "optimizer.action.list",
+            json!({"user_id":2,"limit":15,"include_reverted":true}),
+        ),
         (
             "optimizer.proposal.get",
             json!({"user_id":2,"proposal_id":FOREIGN}),

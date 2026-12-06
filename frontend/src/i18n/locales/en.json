@@ -1967,6 +1967,8 @@
   "optimizer.blockSearchDomain": "block search domain",
   "optimizer.disabled": "Daily Optimizer is disabled. Enable it in Settings → Feature Modules.",
   "optimizer.empty": "The Daily Optimizer hasn't proposed anything yet. It wakes up nightly at 03:30 local, analyses the day's logs, and may suggest or auto-apply small improvements.",
+  "optimizer.evidenceButton": "View retained evidence",
+  "optimizer.evidenceSummary": "Scheduler history shows {failing} repeatedly failing tasks and {idle} idle tasks. Latest cost date {date}. Recent action receipts {actions}.",
   "optimizer.lastRefresh": "Last refresh: ",
   "optimizer.loading": "Loading…",
   "optimizer.olderProposals": "Older proposals",

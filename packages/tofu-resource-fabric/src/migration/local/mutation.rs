@@ -39,6 +39,18 @@ impl std::fmt::Display for FileDurabilityError {
 
 impl std::error::Error for FileDurabilityError {}
 
+/// The atomic no-replace link did not publish a staged creation.
+#[derive(Debug)]
+pub struct FileCreationConflict;
+
+impl std::fmt::Display for FileCreationConflict {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("The file was created by another writer")
+    }
+}
+
+impl std::error::Error for FileCreationConflict {}
+
 pub(super) fn same_entry(before: &Stat, after: &Stat) -> bool {
     before.st_dev == after.st_dev
         && before.st_ino == after.st_ino
@@ -288,7 +300,8 @@ fn publish_at(
         Err(Errno::NOENT) => None,
         Err(error) => return Err(error.into()),
     };
-    if matches!(source, FileSource::ScopedCreate { .. }) && entry.is_some() {
+    let journaled_creation = matches!(source, FileSource::ScopedCreate { .. });
+    if journaled_creation && entry.is_some() {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
     let open_current = || -> io::Result<File> {
@@ -411,7 +424,13 @@ fn publish_at(
             &directory,
             filename,
             AtFlags::empty(),
-        )?;
+        ).map_err(|error| {
+            if journaled_creation && error == Errno::EXIST {
+                io::Error::new(io::ErrorKind::AlreadyExists, FileCreationConflict)
+            } else {
+                error.into()
+            }
+        })?;
     }
     drop(staged);
     let synced = File::from(directory).sync_all();

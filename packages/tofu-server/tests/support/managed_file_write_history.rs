@@ -480,6 +480,28 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
                 let effect = &row["event"]["executionEffect"];
                 effect["operationId"] == change && effect["state"] == "not_started"
             }));
+            let root_identity = std::fs::metadata(&workspace).unwrap();
+            let later = tofu_project::file_write_journal::Replacement {
+                change_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                root: workspace.to_str().unwrap(),
+                root_identity: [root_identity.dev(), root_identity.ino()],
+                path: "synthetic-notes.txt",
+                conversation,
+                task: task_id,
+                previous: Some(b"concurrent synthetic file\n"),
+                content: b"a different write",
+            };
+            let data = root.join("data");
+            assert!(later.lock(&data).is_ok());
+            assert!(
+                tofu_project::file_write_journal::Replacement {
+                    change_id: &change,
+                    ..later
+                }
+                .lock(&data)
+                .is_err(),
+                "The same archived operation was readmitted"
+            );
         } else {
             assert!(std::fs::read_dir(intents).unwrap().next().is_none());
         }

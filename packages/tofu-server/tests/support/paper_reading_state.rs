@@ -116,13 +116,16 @@ fn verify(sqlite: bool) {
     );
     assert_eq!(finish["published"], true, "{finish}");
 
-    let api = start_server_at_connection(root, connection, |_, command| {
-        command
-            .env("TOFU_PROCESS_ROLE", "api")
-            .env("TOFU_AUTH_MODE", "private")
-            .env_remove("TOFU_PROJECT_PATH");
-    });
-    let open = |token| {
+    let start = || {
+        start_server_at_connection(root.clone(), connection.clone(), |_, command| {
+            command
+                .env("TOFU_PROCESS_ROLE", "api")
+                .env("TOFU_AUTH_MODE", "private")
+                .env_remove("TOFU_PROJECT_PATH");
+        })
+    };
+    let api = start();
+    let open = |api: &RunningServer, token| {
         request_with_body(
             api.address,
             "POST",
@@ -131,7 +134,7 @@ fn verify(sqlite: bool) {
             &json!({"conv_id":CONVERSATION,"document_id":document_id}).to_string(),
         )
     };
-    let before = json_response(&open(BEARER), 200);
+    let before = json_response(&open(&api, BEARER), 200);
     assert_eq!(before["data"]["document"]["build"]["receipt"], receipt);
     assert_eq!(before["data"]["document"]["reading_revision"], 0);
     let reading = format!("/api/v4/paper/documents/{document_id}/reading");
@@ -168,10 +171,16 @@ fn verify(sqlite: bool) {
     }
     let mut reused_sequence = newer.clone();
     reused_sequence["state"]["page"] = json!(1);
-    json_response(&save(BEARER, &reused_sequence), 409);
+    assert_eq!(
+        json_response(&save(BEARER, &reused_sequence), 409)["code"],
+        "database_conflict"
+    );
     let mut stale = newer.clone();
     stale["writer_id"] = json!("c".repeat(32));
-    json_response(&save(BEARER, &stale), 409);
+    assert_eq!(
+        json_response(&save(BEARER, &stale), 409)["code"],
+        "database_conflict"
+    );
     stale["expected_revision"] = json!(2);
     let mut missing_build = stale.clone();
     missing_build["state"]["build_id"] = json!("6".repeat(32));

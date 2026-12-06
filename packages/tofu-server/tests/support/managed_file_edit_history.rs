@@ -39,6 +39,7 @@ fn verify(sqlite: bool) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (proceed, started) = mpsc::channel();
+    let (reported, result) = mpsc::channel();
     let provider = thread::spawn(move || {
         let (wire, _) = listener.accept().unwrap();
         wire.set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT))
@@ -65,7 +66,7 @@ fn verify(sqlite: bool) {
             json!({"content":"Edited the synthetic note."}),
             "stop",
         );
-        result
+        reported.send(result).unwrap();
     });
     let (mut resident, log) = start_plan_resident(&root, address);
     let conversation = "managed-file-history";
@@ -90,7 +91,8 @@ fn verify(sqlite: bool) {
     proceed.send(()).unwrap();
 
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
-    let model = provider.join().unwrap();
+    let model = result.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap();
+    provider.join().unwrap();
     assert_eq!(
         std::fs::read(&file).unwrap(),
         b"updated fixture line\n",

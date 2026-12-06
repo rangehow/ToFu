@@ -35,6 +35,53 @@ use tofu_resource_fabric::{
 
 pub(super) type LiveBindings = BTreeMap<NodeId, (CommandBinding, String)>;
 
+type LiveProvider = (CommandBinding, NodeManifest, String);
+
+/// Pairing credentials, device ceilings and observations captured together for
+/// one owner's read-only placement request.
+pub(super) struct EgressEvidence {
+    owner: i64,
+    nodes: BTreeMap<NodeId, EgressNode>,
+}
+
+struct EgressNode {
+    credential: String,
+    allowed: bool,
+    manifest: Option<NodeManifest>,
+}
+
+impl EgressEvidence {
+    pub(super) fn new(owner: i64) -> Self {
+        Self { owner, nodes: BTreeMap::new() }
+    }
+
+    pub(super) fn record(
+        &mut self, node: NodeId, credential: &str, allowed: bool, manifest: Option<&NodeManifest>,
+    ) {
+        self.nodes.insert(node, EgressNode {
+            credential: credential.to_owned(), allowed, manifest: manifest.cloned(),
+        });
+    }
+
+    fn matches(&self, owner: i64, tenant: &str) -> bool {
+        self.owner == owner && tenant.is_empty()
+    }
+
+    pub(super) fn belongs_to(&self, node: &NodeId, credential: &str) -> bool {
+        self.nodes.get(node).is_some_and(|entry| entry.credential == credential)
+    }
+
+    fn provider(&self, routes: &NativeRoutes, node: &NodeId) -> Option<LiveProvider> {
+        let entry = self.nodes.get(node)?;
+        if !entry.allowed {
+            return None;
+        }
+        let manifest = entry.manifest.as_ref()?;
+        let binding = connected_egress_binding(routes, self.owner, "", node.as_str(), &entry.credential)?;
+        Some((binding, manifest.clone(), entry.credential.clone()))
+    }
+}
+
 struct WebServiceTargets<'a> {
     pages: &'a [PublicPage],
     named_http: &'a BTreeSet<ServiceId>,
@@ -82,7 +129,7 @@ impl NativeRoutes {
         let home = NodeId::parse("home").expect("stable Home identity");
         let (config, _) = load_config(self, owner).await
             .map_err(|_| std::io::Error::other("Home service permissions are unavailable."))?;
-        let admission = self.command_network_admission(owner, &config, &home, None, services, None, false).await?;
+        let admission = self.command_network_admission(owner, &config, &home, None, services, None, false, None).await?;
         if !admission.reviews.is_empty() {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, CommandServiceReviews(admission.reviews)));
         }
@@ -98,10 +145,11 @@ impl NativeRoutes {
         named_http: &BTreeSet<ServiceId>,
         config: &Map<String, Value>,
         inventory: Option<&Inventory>,
+        evidence: Option<&EgressEvidence>,
     ) -> std::io::Result<Vec<PublicWebReview>> {
         let pages: BTreeMap<_, _> = pages.into_iter().map(|page| (page.target().to_owned(), page)).collect();
         let missing = self.check_command_web_routes(
-            owner, source, pages.into_values().collect(), named_http, config,
+            owner, source, pages.into_values().collect(), named_http, config, evidence,
         ).await?;
         if missing.is_empty() {
             return Ok(Vec::new());
@@ -173,7 +221,7 @@ impl NativeRoutes {
         }
         let (config, _) = load_config(self, owner).await
             .map_err(|_| std::io::Error::other("The shared webpage inventory is unavailable."))?;
-        if let Some(page) = self.check_command_web_routes(owner, source, pages, &BTreeSet::new(), &config).await?.first() {
+        if let Some(page) = self.check_command_web_routes(owner, source, pages, &BTreeSet::new(), &config, None).await?.first() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 format!("No authorized webpage route is available to the command for {}.", page.target()),
@@ -190,6 +238,7 @@ impl NativeRoutes {
         pages: Vec<PublicPage>,
         named_http: &BTreeSet<ServiceId>,
         config: &Map<String, Value>,
+        evidence: Option<&EgressEvidence>,
     ) -> std::io::Result<Vec<PublicPage>> {
         if pages.is_empty() && named_http.is_empty() {
             return Ok(pages);
@@ -198,7 +247,7 @@ impl NativeRoutes {
         let read = WebRead::command(source.is_some());
         let targets = WebServiceTargets { pages: &pages, named_http };
         let Some((inventory, bindings)) = self.web_service_inventory(
-            owner, "", source, targets, read.shared_export, &BTreeSet::new(), config,
+            owner, "", source, targets, read.shared_export, &BTreeSet::new(), config, evidence,
         ).await.map_err(|_| std::io::Error::other(if named_http.is_empty() {
             "The shared webpage inventory is unavailable."
         } else {
@@ -234,9 +283,10 @@ impl NativeRoutes {
     #[cfg(target_os = "linux")]
     pub(super) async fn command_web_provider_in_config(
         &self, owner: i64, source: Option<(&NodeId, &str)>, page: &PublicPage, config: &Map<String, Value>,
+        evidence: &EgressEvidence,
     ) -> Result<Option<NodeId>, RouteStorageError> {
         self.select_public_web_provider(owner, "", source, page, WebRead::command(source.is_some()),
-            &BTreeSet::new(), config).await.map(|provider| provider.map(|provider| provider.node))
+            &BTreeSet::new(), config, Some(evidence)).await.map(|provider| provider.map(|provider| provider.node))
     }
 
     async fn read_public_web_for(
@@ -257,7 +307,7 @@ impl NativeRoutes {
             }
             let (config, _) = load_config(self, owner).await?;
             let Some(provider) = self.select_public_web_provider(
-                owner, tenant, source, page, read, &failed, &config,
+                owner, tenant, source, page, read, &failed, &config, None,
             ).await? else {
                 #[cfg(target_os = "linux")]
                 if read.owner_review && failed.is_empty() {
@@ -308,7 +358,7 @@ impl NativeRoutes {
             .expect("parsed exact public page");
         let grant = DelegatedPublicWebGrant { target: share.target().into(), paired_nodes: false, from_site: false };
         let mut exports = Vec::new();
-        let mut providers = available_web_providers(self, owner, "").await?;
+        let mut providers = available_web_providers(self, owner, "", None).await?;
         providers.retain(|(binding, manifest, _)| {
             if !self.desktop_commands.web_feature_available(binding, DELEGATION_FEATURE)
                 || !self.desktop_commands.public_web_scope_available(binding, share.scope())
@@ -318,7 +368,7 @@ impl NativeRoutes {
             grant.project_provider(&share, &home, manifest.node.id.clone(), &mut exports);
             true
         });
-        let Some((inventory, _)) = self.egress_inventory_from_live(owner, None, exports, providers).await?
+        let Some((inventory, _)) = self.egress_inventory_from_live(owner, None, exports, providers, None).await?
         else { return Ok(None); };
         // Check what the exact grant would unlock without persisting it or
         // sending a request to an unapproved provider.
@@ -336,10 +386,11 @@ impl NativeRoutes {
         read: WebRead,
         failed: &BTreeSet<NodeId>,
         config: &Map<String, Value>,
+        evidence: Option<&EgressEvidence>,
     ) -> Result<Option<SelectedWebProvider>, RouteStorageError> {
         let targets = WebServiceTargets { pages: std::slice::from_ref(page), named_http: &BTreeSet::new() };
         let Some((inventory, mut bindings)) = self.web_service_inventory(
-            owner, tenant, source, targets, read.shared_export, failed, config,
+            owner, tenant, source, targets, read.shared_export, failed, config, evidence,
         ).await? else {
             return Ok(None);
         };
@@ -398,10 +449,12 @@ impl NativeRoutes {
         shared_export: bool,
         failed: &BTreeSet<NodeId>,
         config: &Map<String, Value>,
+        evidence: Option<&EgressEvidence>,
     ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
         if owner <= 0 {
             return Ok(None);
         }
+        let evidence = evidence.filter(|view| view.matches(owner, tenant));
         let exports: Vec<NetworkServiceExport> =
             registered::config_list(config, "network_exports").map_err(super::integrity_err)?;
         let scopes: BTreeMap<_, _> = targets.pages.iter().flat_map(public_web_shares)
@@ -432,12 +485,12 @@ impl NativeRoutes {
             if exports.is_empty() {
                 return Ok(None);
             }
-            self.egress_provider_inventory(owner, tenant, source, exports).await
+            self.egress_provider_inventory(owner, tenant, source, exports, evidence).await
         } else {
             let home = NodeId::parse("home").expect("stable Home identity");
             let pinned_nodes: BTreeSet<_> = exports.iter().map(|export| export.provider_node_id.clone()).collect();
             let mut providers = Vec::new();
-            for (binding, manifest, credential) in available_web_providers(self, owner, tenant).await? {
+            for (binding, manifest, credential) in available_web_providers(self, owner, tenant, evidence).await? {
                 let node = &manifest.node.id;
                 if failed.contains(node)
                     || (!shared_export && source.is_some_and(|(consumer, _)| consumer == node))
@@ -456,7 +509,7 @@ impl NativeRoutes {
                     providers.push((binding, manifest, credential));
                 }
             }
-            self.egress_inventory_from_live(owner, source, exports, providers).await
+            self.egress_inventory_from_live(owner, source, exports, providers, evidence).await
         }
     }
 
@@ -466,12 +519,17 @@ impl NativeRoutes {
         tenant: &str,
         source: Option<(&NodeId, &str)>,
         exports: Vec<NetworkServiceExport>,
+        evidence: Option<&EgressEvidence>,
     ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
-        let (policy, _) = read_device_policy(self, owner).await?;
         let providers: BTreeSet<_> = exports
             .iter()
             .map(|export| &export.provider_node_id)
             .collect();
+        if let Some(evidence) = evidence.filter(|view| view.matches(owner, tenant)) {
+            let live = providers.into_iter().filter_map(|id| evidence.provider(self, id)).collect();
+            return self.egress_inventory_from_live(owner, source, exports, live, Some(evidence)).await;
+        }
+        let (policy, _) = read_device_policy(self, owner).await?;
         let mut live = Vec::new();
         for node_id in providers {
             let id = node_id.as_str();
@@ -482,7 +540,7 @@ impl NativeRoutes {
                 live.push(provider);
             }
         }
-        self.egress_inventory_from_live(owner, source, exports, live).await
+        self.egress_inventory_from_live(owner, source, exports, live, None).await
     }
 
     async fn egress_inventory_from_live(
@@ -490,7 +548,8 @@ impl NativeRoutes {
         owner: i64,
         source: Option<(&NodeId, &str)>,
         exports: Vec<NetworkServiceExport>,
-        providers: Vec<(CommandBinding, NodeManifest, String)>,
+        providers: Vec<LiveProvider>,
+        evidence: Option<&EgressEvidence>,
     ) -> Result<Option<(Inventory, LiveBindings)>, RouteStorageError> {
         let mut bindings = BTreeMap::new();
         let mut native_nodes = Vec::new();
@@ -505,12 +564,17 @@ impl NativeRoutes {
             bindings.insert(node_id, (binding, credential));
         }
         if let Some((id, credential)) = source {
+            if evidence.is_some_and(|view| !view.belongs_to(id, credential)) {
+                return Ok(None);
+            }
             if let Some((_, current)) = bindings.get(id) {
                 if current != credential {
                     return Ok(None);
                 }
             } else {
-                if let Some((observation, _)) = read_observation(self, owner, id.as_str()).await? {
+                if let Some(view) = evidence {
+                    manifests.extend(view.nodes.get(id).and_then(|node| node.manifest.clone()));
+                } else if let Some((observation, _)) = read_observation(self, owner, id.as_str()).await? {
                     if observation.credential_id == credential {
                         manifests.push(observation.manifest);
                     }
@@ -542,8 +606,9 @@ impl NativeRoutes {
     pub(super) async fn command_http_provider(
         &self, owner: i64, source: Option<(&NodeId, &str)>, id: &ServiceId,
         config: &Map<String, Value>,
+        evidence: &EgressEvidence,
     ) -> std::io::Result<(NodeId, HttpService)> {
-        self.select_http_service_in_config(owner, "", source, id, source.is_some(), &BTreeSet::new(), config).await
+        self.select_http_service_in_config(owner, "", source, id, source.is_some(), &BTreeSet::new(), config, Some(evidence)).await
             .map_err(|_| std::io::Error::other("The shared HTTP service inventory is unavailable."))?
             .map(|(provider, service, _)| (provider, service))
             .ok_or_else(|| command_http_unavailable(id))
@@ -589,17 +654,18 @@ impl NativeRoutes {
         id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>,
     ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
         let (config, _) = load_config(self, owner).await?;
-        self.select_http_service_in_config(owner, tenant, source, id, shared_export, failed, &config).await
+        self.select_http_service_in_config(owner, tenant, source, id, shared_export, failed, &config, None).await
     }
 
     #[cfg(unix)]
     pub(super) async fn select_http_service_in_config(
         &self, owner: i64, tenant: &str, source: Option<(&NodeId, &str)>,
         id: &ServiceId, shared_export: bool, failed: &BTreeSet<NodeId>, config: &Map<String, Value>,
+        evidence: Option<&EgressEvidence>,
     ) -> Result<Option<(NodeId, HttpService, crate::routes::desktop_workspace::Link)>, RouteStorageError> {
         let targets = WebServiceTargets { pages: &[], named_http: &[id.clone()].into() };
         let Some((mut inventory, mut bindings)) = self.web_service_inventory(
-            owner, tenant, source, targets, shared_export, failed, config,
+            owner, tenant, source, targets, shared_export, failed, config, evidence,
         ).await? else {
             return Ok(None);
         };
@@ -843,7 +909,7 @@ async fn live_provider(
     id: &str,
     node: &Map<String, Value>,
     policy: &Map<String, Value>,
-) -> Result<Option<(CommandBinding, NodeManifest, String)>, RouteStorageError> {
+) -> Result<Option<LiveProvider>, RouteStorageError> {
     if node["state"] != "active"
         || node["nodeId"] != id
         || node
@@ -858,18 +924,22 @@ async fn live_provider(
     let Some(credential) = node["credentialId"].as_str() else {
         return Ok(None);
     };
-    let binding = CommandBinding::new(owner, tenant, id, credential);
-    if !routes.desktop_commands.public_web_scope_available(&binding, PublicWebScope::Page)
-        && !routes.desktop_commands.web_feature_available(
-            &binding, tofu_resource_fabric::network::tcp_service::FEATURE,
-        )
-    {
+    let Some(binding) = connected_egress_binding(routes, owner, tenant, id, credential) else {
         return Ok(None);
-    }
+    };
     Ok(read_observation(routes, owner, id)
         .await?
         .filter(|(observation, _)| observation.credential_id == credential)
         .map(|(observation, _)| (binding, observation.manifest, credential.to_owned())))
+}
+
+fn connected_egress_binding(
+    routes: &NativeRoutes, owner: i64, tenant: &str, id: &str, credential: &str,
+) -> Option<CommandBinding> {
+    let binding = CommandBinding::new(owner, tenant, id, credential);
+    (routes.desktop_commands.public_web_scope_available(&binding, PublicWebScope::Page)
+        || routes.desktop_commands.web_feature_available(&binding, tofu_resource_fabric::network::tcp_service::FEATURE))
+        .then_some(binding)
 }
 
 /// Settle an exact public scope against named providers or current and future
@@ -899,7 +969,7 @@ pub(super) async fn approve_web_share(
     let mut delegated = Vec::new();
     let mut probes = tokio::task::JoinSet::new();
     let now = now_millis() as f64 / 1000.0;
-    for (binding, manifest, _) in available_web_providers(routes, owner, tenant).await? {
+    for (binding, manifest, _) in available_web_providers(routes, owner, tenant, None).await? {
         if !routes.desktop_commands.public_web_scope_available(&binding, scope) {
             continue;
         }
@@ -973,7 +1043,7 @@ pub(super) async fn offered_providers(
     supports: impl Fn(&crate::routes::devices::dispatch::DesktopCommands, &CommandBinding, &NodeManifest, f64) -> bool,
 ) -> Result<Vec<NodeId>, RouteStorageError> {
     let now = now_millis() as f64 / 1000.0;
-    Ok(available_web_providers(routes, owner, tenant).await?.into_iter()
+    Ok(available_web_providers(routes, owner, tenant, None).await?.into_iter()
         .filter_map(|(binding, manifest, _)| {
             (supports(&routes.desktop_commands, &binding, &manifest, now)
                 && observed_route_is_usable(&manifest, target, protocol, now))
@@ -1028,7 +1098,11 @@ pub(super) async fn available_web_providers(
     routes: &NativeRoutes,
     owner: i64,
     tenant: &str,
-) -> Result<Vec<(CommandBinding, NodeManifest, String)>, RouteStorageError> {
+    evidence: Option<&EgressEvidence>,
+) -> Result<Vec<LiveProvider>, RouteStorageError> {
+    if let Some(evidence) = evidence.filter(|view| view.matches(owner, tenant)) {
+        return Ok(evidence.nodes.keys().filter_map(|node| evidence.provider(routes, node)).collect());
+    }
     let (records, (policy, _)) = tokio::try_join!(
         list_node_records(routes, owner),
         read_device_policy(routes, owner),

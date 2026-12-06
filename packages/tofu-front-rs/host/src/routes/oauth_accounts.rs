@@ -10,10 +10,10 @@
 //! Dynamic fallthrough invariant:
 //! - Serves clean/empty and standard owner-scoped `model_routing.get` documents
 //!   natively directly over `tofu-storage-client`.
-//! - Falls through cleanly to Python whenever local OAuth token files exist on
-//!   disk (`data/config/oauth/{claude,codex,kimi}.json`), antigravity cache
-//!   exists, or populated subscription accounts/credentials/conversations
-//!   require live `tofu-oauth` token-store or multi-conversation turn aggregation.
+//! - The empty-state read applies only to the request owner's state. The host's
+//!   local OAuth files and Antigravity cache are personal-mode inputs.
+//! - Populated accounts or conversations require full token-store or usage
+//!   aggregation, so the empty-state read declines those documents.
 
 use crate::auth::AuthContext;
 use crate::routes::{
@@ -50,18 +50,18 @@ fn find_spec(provider: &str) -> Option<&'static Map<String, Value>> {
         .find(|s| s.get("provider_id").and_then(Value::as_str) == Some(provider))
 }
 
-fn has_local_oauth_token_files(routes: &NativeRoutes, owner: i64) -> bool {
+fn has_local_oauth_token_files(routes: &NativeRoutes, principal: Option<&AuthContext>) -> bool {
+    let Some(ctx) = principal.filter(|ctx| super::oauth::can_use_host_oauth_files(routes, ctx)) else {
+        return false;
+    };
     let oauth_dir = routes.config_dir().join("oauth");
     for name in ["claude.json", "codex.json", "kimi.json"] {
         if oauth_dir.join(name).is_file() {
             return true;
         }
     }
-    let ag_cache = routes
-        .data_dir()
-        .join("runtime-catalog-cache")
-        .join(format!("antigravity_u{owner}.json"));
-    ag_cache.is_file()
+    super::oauth::supports_antigravity(routes, ctx)
+        && super::oauth::antigravity_cache_path(&routes.data_dir()).is_file()
 }
 
 fn document_has_subscription_state(doc: &Map<String, Value>) -> bool {
@@ -365,7 +365,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, owner) {
+            if has_local_oauth_token_files(routes, principal) {
                 return None;
             }
             let mut payload = Map::new();
@@ -430,7 +430,7 @@ pub async fn handle(
                     request_id,
                 ));
             };
-            if has_local_oauth_token_files(routes, owner) {
+            if has_local_oauth_token_files(routes, principal) {
                 return None;
             }
             let mut payload = Map::new();
@@ -509,7 +509,7 @@ pub async fn handle(
                     request_id,
                 ));
             }
-            if has_local_oauth_token_files(routes, owner) {
+            if has_local_oauth_token_files(routes, principal) {
                 return None;
             }
             let mut payload = Map::new();

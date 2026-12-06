@@ -325,6 +325,7 @@ impl NativeRoutes {
             let network = self.workspace_command_network(
                 owner, inventory, config, &target, &request.services,
                 flexible || check_tcp || approval.is_some(),
+                None,
             ).await?;
             if approval.is_some() || !network.reviews.is_empty() {
                 return Ok(CommandAdmission::Review(WorkspaceExecReply::refused_for_reviews(approval, network.reviews)));

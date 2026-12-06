@@ -1049,6 +1049,11 @@ fn change_schema() -> Value {
     });
     properties["consumer"] = json!({"type":"string","description":"Recipient paired node ID from extend_named_service_access review_request."});
     properties["grant"] = json!({"type":"string","description":"Approval snapshot from extend_named_service_access review_request."});
+    properties["offer_digest"] = json!({
+        "type":"string",
+        "pattern":"^[a-f0-9]{64}$",
+        "description":"For share_named_service, copy this value from review_request when present. It selects the exact endpoint verified by placement."
+    });
     schema
 }
 

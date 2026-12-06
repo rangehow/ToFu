@@ -886,13 +886,19 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(send_raw(address, "POST", reviews, &admin, wrong_offer.to_string().as_bytes()).await.0, 400);
 
         use tofu_resource_fabric::{
+            changes::{named_service_offer_digest, ChangeIntent},
             command_services::CommandServices,
             workspace_execution::CommandServiceReviews,
         };
         let plan = workspace_placement(&directory.0, json!({"network": url})).await.unwrap();
         let network = &plan["network"];
         assert_eq!(network["state"], "approval_required");
-        assert_eq!(network["review_request"], json!({"operation":"share_named_service","service_id":url}));
+        let offer_digest = named_service_offer_digest(&ChangeIntent::ShareHttpService {
+            service_id: id.clone(), endpoint: service.endpoint().to_owned(), paired_nodes: false,
+        }).unwrap();
+        assert_eq!(network["review_request"], json!({
+            "operation":"share_named_service","service_id":url,"offer_digest":offer_digest
+        }));
         assert!(!network.to_string().contains(service.endpoint()));
         let home_data = directory.0.clone();
         let service_address = url.clone();

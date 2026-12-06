@@ -89,6 +89,7 @@ mod trading;
 mod trading_cash;
 mod trading_holdings;
 mod trading_holdings_write;
+mod trading_market_coverage;
 mod trading_nav_history;
 mod trading_replay_jobs;
 mod trading_replays;
@@ -1492,6 +1493,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_transactions::handle(self, method, path, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_market_coverage::handle(self, method, path, query, principal, request_id).await
         {
             return Some(response);
         }

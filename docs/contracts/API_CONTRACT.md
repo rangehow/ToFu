@@ -34,6 +34,13 @@ order. Unfiltered entries are newest first. A missing session returns 404.
 The storage authorities omit reports and decision text from index pages.
 The route verifies and reads the chosen rows by canonical key.
 
+GET `/api/v4/trading/sim/coverage` reports retained prices, indices,
+macro observations and dated intelligence. Supply comma-separated symbols
+and inclusive start and end dates. The response gives count and date
+bounds for each requested symbol. Missing dates stay null. Counts for
+the shared archive are derived from date and group fields. Intelligence
+content and provenance URLs stay out of the coverage response.
+
 GET `/api/v4/trading/sim/strategies` lists saved definitions and summarizes
 recorded returns for the same owner. Unknown observations stay null and
 do not enter the measured sample count. A strategy retains its five most

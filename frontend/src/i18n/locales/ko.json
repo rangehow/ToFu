@@ -7517,5 +7517,13 @@
   "trading.strategyName": "전략",
   "trading.strategyWinRate": "승률",
   "trading.strategyMeanReturn": "평균 수익률",
-  "trading.strategyObservations": "관측 수"
+  "trading.strategyObservations": "관측 수",
+  "trading.coverage": "보관 데이터 범위",
+  "trading.coverageSymbols": "종목 코드(쉼표로 구분)",
+  "trading.coverageDataset": "데이터",
+  "trading.coverageRecords": "기록 수",
+  "trading.coverageFirst": "첫 날짜",
+  "trading.coverageLast": "마지막 날짜",
+  "trading.coverageIntel": "날짜가 있는 뉴스",
+  "trading.coverageIntelDays": "{days}일 중 {covered}일의 뉴스가 있습니다({percentage}%)."
 }

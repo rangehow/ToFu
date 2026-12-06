@@ -12603,6 +12603,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/sim/coverage"),
+        rule: "/api/v4/trading/sim/coverage",
+        operation_id: Some("getTradingSimCoverage"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_market_coverage.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/sim/journal/{session_id}"),
         rule: "/api/v4/trading/sim/journal/<session_id>",
         operation_id: Some("listTradingSimJournal"),
@@ -13692,6 +13708,71 @@ pub struct TradingStrategyAggregate {
     pub with_performance_data: i64,
     #[serde(rename = "avg_win_rate")]
     pub avg_win_rate: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageReport {
+    #[serde(rename = "source")]
+    pub source: TradingCoverageReportSource,
+    #[serde(rename = "date_range")]
+    pub date_range: TradingCoverageDates,
+    #[serde(rename = "prices")]
+    pub prices: std::collections::BTreeMap<String, TradingCoveragePrice>,
+    #[serde(rename = "indices")]
+    pub indices: std::collections::BTreeMap<String, TradingCoverageCount>,
+    #[serde(rename = "macro")]
+    pub r#macro: std::collections::BTreeMap<String, TradingCoverageCount>,
+    #[serde(rename = "intel")]
+    pub intel: TradingCoverageIntel,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingCoverageReportSource {
+    #[serde(rename = "retained_archive")]
+    RetainedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageDates {
+    #[serde(rename = "start")]
+    pub start: String,
+    #[serde(rename = "end")]
+    pub end: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoveragePrice {
+    #[serde(rename = "count")]
+    pub count: i64,
+    #[serde(rename = "first")]
+    pub first: Option<String>,
+    #[serde(rename = "last")]
+    pub last: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageCount {
+    #[serde(rename = "count")]
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingCoverageIntel {
+    #[serde(rename = "total_items")]
+    pub total_items: i64,
+    #[serde(rename = "dates_covered")]
+    pub dates_covered: i64,
+    #[serde(rename = "total_days")]
+    pub total_days: i64,
+    #[serde(rename = "coverage_pct")]
+    pub coverage_pct: serde_json::Number,
+    #[serde(rename = "avg_items_per_day")]
+    pub avg_items_per_day: serde_json::Number,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59369,6 +59450,49 @@ pub type GetTradingSimStrategiesResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/sim/strategies`.
 pub type GetTradingSimStrategiesResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/coverage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimCoverageParams {
+    #[serde(rename = "symbols")]
+    pub symbols: String,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/coverage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimCoverageResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingCoverageReport,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/coverage`.
+pub type GetTradingSimCoverageResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/sim/sessions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -142,6 +142,20 @@ pub fn redact_tool_content(
 }
 
 /// Redact every text a tool run carries before the loop settles it.
+/// Bind a native creation receipt before masking paths and model-facing text.
+pub(super) fn redact_creation_receipt(
+    redactor: &dyn SettlementRedactor,
+    owner_user_id: u64,
+    reference: &Value,
+    output: &str,
+) -> Option<String> {
+    use tofu_project::modifications_cmd_core::{created_file_output, created_file_receipt};
+
+    let output = created_file_output(reference, output)?;
+    let receipt = created_file_receipt(reference, &output);
+    Some(redactor.redact_value(owner_user_id, &receipt).to_string())
+}
+
 pub fn redact_tool_run(
     redactor: &dyn SettlementRedactor,
     owner_user_id: u64,
@@ -176,6 +190,30 @@ pub fn redact_tool_run(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn managed_creation_settlement_keeps_the_action_after_filename_redaction() {
+        use tofu_project::modifications_cmd_core::{
+            created_file_output, created_file_receipt, settled_creation_status,
+        };
+
+        let credential = "fixture_credential_value_never_printed";
+        let redactor = ExactValueRedactor::new([("FIXTURE_TOKEN", credential)]);
+        let reference = json!({
+            "kind":"project_file_write",
+            "changeId":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "path":format!("notes/{credential}.txt"),
+        });
+        let result = created_file_receipt(&reference, &format!("created {credential}")).to_string();
+        let settled = redact_creation_receipt(&redactor, 1, &reference, &result).unwrap();
+        assert!(!settled.contains(credential));
+        assert!(created_file_output(&reference, &settled).is_none());
+        assert_eq!(settled_creation_status(&reference, &settled), Some(true));
+
+        let mut foreign = reference.clone();
+        foreign["changeId"] = json!("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert_eq!(settled_creation_status(&foreign, &settled), Some(false));
+    }
 
     /// TOOL_EXECUTION_POLICY.md "Known credentials are redacted at write time":
     /// a known value printed by any tool never reaches the settlement, raw or

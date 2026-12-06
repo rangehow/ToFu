@@ -50,7 +50,7 @@ use super::ports::{
     ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
     StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
-use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
+use super::redaction::{redact_creation_receipt, redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
 use super::steer::{delivery_record, inject_steers, take_steers, SteerLedger};
 use super::tool_effect::{
@@ -1244,6 +1244,13 @@ impl Loop<'_> {
 
     fn settle_tool(&mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun) {
         let owner = self.config.owner_user_id;
+        let creation_receipt = match (&run, effect.reconciliation.as_ref()) {
+            (ToolRun::Finished { output, is_error: false }, Some(reference))
+                if call.name == "write_file" => {
+                redact_creation_receipt(self.ports.redactor, owner, reference, output)
+            }
+            _ => None,
+        };
         let run = redact_tool_run(self.ports.redactor, owner, &run);
         let mut effect = settle_effect(&effect, &run);
         let (result, is_error) = match &run {
@@ -1292,15 +1299,6 @@ impl Loop<'_> {
                 effect = projected.0;
                 (projected.1, true)
             }
-        };
-        let creation_receipt = if call.name == "write_file" && !is_error {
-            effect.reconciliation.as_ref().and_then(|reference| {
-                let output = tofu_project::modifications_cmd_core::created_file_output(reference, &result)?;
-                let output = redact_tool_content(self.ports.redactor, owner, &output);
-                Some(tofu_project::modifications_cmd_core::created_file_receipt(reference, &output).to_string())
-            })
-        } else {
-            None
         };
         let mut result = redact_tool_content(self.ports.redactor, owner, &result);
         if let Some(offloader) = self.runtime.artifact_offloader {

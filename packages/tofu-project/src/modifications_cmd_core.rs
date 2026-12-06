@@ -142,6 +142,23 @@ pub fn created_file_output(reference: &Value, result: &str) -> Option<String> {
     (receipt == created_file_receipt(reference, output)).then(|| output.to_owned())
 }
 
+/// Recognize a settled receipt whose displayed filename may have been redacted.
+pub fn settled_creation_status(reference: &Value, result: &str) -> Option<bool> {
+    let receipt: Value = serde_json::from_str(result).ok()?;
+    if receipt["file_receipts_version"] != 1 {
+        return None;
+    }
+    let Some((path, output)) = receipt["file_changes"][0]["path"]
+        .as_str()
+        .zip(receipt["output"].as_str())
+    else {
+        return Some(false);
+    };
+    let mut display_reference = reference.clone();
+    display_reference["path"] = json!(path);
+    Some(receipt == created_file_receipt(&display_reference, output))
+}
+
 pub fn mc_validate_records(records: &[Value]) -> ProjectResult<()> {
     for rec in records {
         let Some(obj) = rec.as_object() else {

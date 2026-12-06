@@ -7503,5 +7503,13 @@
   "trading.refreshReplay": "Refresh status",
   "trading.replayQueued": "Queued",
   "trading.replayCancelRequested": "Cancellation requested",
-  "trading.invalidScenarioFile": "Invalid JSON scenario file"
+  "trading.invalidScenarioFile": "Invalid JSON scenario file",
+  "trading.simArchive": "Archived simulations",
+  "trading.simSessionId": "Simulation session ID",
+  "trading.simEmpty": "No archived simulations",
+  "trading.simJournal": "Simulation journal",
+  "trading.simJournalEmpty": "No simulation journal entries",
+  "trading.simProfit": "Profit or loss",
+  "trading.simTrades": "Trades",
+  "trading.simFees": "Fees"
 }

@@ -12603,6 +12603,54 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/sim/journal/{session_id}"),
+        rule: "/api/v4/trading/sim/journal/<session_id>",
+        operation_id: Some("listTradingSimJournal"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/session/{session_id}"),
+        rule: "/api/v4/trading/sim/session/<session_id>",
+        operation_id: Some("getTradingSimSession"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
+        path: Some("/api/v4/trading/sim/sessions"),
+        rule: "/api/v4/trading/sim/sessions",
+        operation_id: Some("listTradingSimSessions"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_sim_archive.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/transactions"),
         rule: "/api/v4/trading/transactions",
         operation_id: Some("getTradingTransactions"),
@@ -13553,6 +13601,100 @@ pub struct TradingHoldingEdit {
         skip_serializing_if = "Option::is_none"
     )]
     pub expected_version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimIdentity {
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    #[serde(rename = "status")]
+    pub status: String,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+    #[serde(rename = "initial_capital")]
+    pub initial_capital: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimSummary {
+    #[serde(rename = "session")]
+    pub session: TradingSimIdentity,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+    #[serde(rename = "strategy")]
+    pub strategy: String,
+    #[serde(rename = "config")]
+    pub config: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "metrics")]
+    pub metrics: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "benchmark")]
+    pub benchmark: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimSessions {
+    #[serde(rename = "sessions")]
+    pub sessions: Vec<TradingSimSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimStats {
+    #[serde(rename = "session")]
+    pub session: TradingSimIdentity,
+    #[serde(rename = "metrics")]
+    pub metrics: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "benchmark")]
+    pub benchmark: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "trade_count")]
+    pub trade_count: i64,
+    #[serde(rename = "total_trades")]
+    pub total_trades: i64,
+    #[serde(rename = "winning_trades")]
+    pub winning_trades: i64,
+    #[serde(rename = "total_pnl")]
+    pub total_pnl: serde_json::Number,
+    #[serde(rename = "total_fees")]
+    pub total_fees: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimJournalEntry {
+    #[serde(rename = "id")]
+    pub id: String,
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    #[serde(rename = "sim_date")]
+    pub sim_date: String,
+    #[serde(rename = "entry_type")]
+    pub entry_type: String,
+    #[serde(rename = "action")]
+    pub action: String,
+    #[serde(rename = "symbol")]
+    pub symbol: String,
+    #[serde(rename = "amount")]
+    pub amount: serde_json::Number,
+    #[serde(rename = "reasoning")]
+    pub reasoning: String,
+    #[serde(rename = "signals")]
+    pub signals: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "confidence")]
+    pub confidence: i64,
+    #[serde(rename = "created_at")]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingSimJournal {
+    #[serde(rename = "journal")]
+    pub journal: Vec<TradingSimJournalEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59105,6 +59247,130 @@ pub type CancelTradingReplayJobResponseN502 = Problem;
 
 /// `503` JSON response of `POST /api/v4/trading/replay-jobs/{run_id}/cancel`.
 pub type CancelTradingReplayJobResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimSessionsParams {
+    #[serde(rename = "limit", default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/sessions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimSessionsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingSimSessions,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/sessions`.
+pub type ListTradingSimSessionsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/session/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimSessionParams {
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingSimSessionResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingSimStats,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN404 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/session/{session_id}`.
+pub type GetTradingSimSessionResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/sim/journal/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimJournalParams {
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    #[serde(rename = "limit", default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<i64>,
+    #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
+    pub r#type: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingSimJournalResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingSimJournal,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/sim/journal/{session_id}`.
+pub type ListTradingSimJournalResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -9,7 +9,9 @@ use uuid::Uuid;
 use crate::fees::{FeeBook, FeeSchedule};
 use crate::market::{Bar, MarketHistory};
 use crate::replay::{Decision, Replay, ReplayConfig};
-use crate::session::{cancel_replay, ReplaySession, SessionError, Status, StepReceipt};
+use crate::session::{
+    cancel_replay, read_replay_status, ReplaySession, SessionError, Status, StepReceipt,
+};
 use crate::storage::{RepositoryError, TradingRepository};
 
 #[derive(Deserialize)]
@@ -185,15 +187,20 @@ pub fn run_controlled(
         fingerprint.finalize().into(),
     )?;
     let public_id = run_id.to_string();
-    while let Some(date) = replay.next_trading_date() {
+    let status = loop {
+        let Some(date) = replay.next_trading_date() else {
+            break replay.status();
+        };
         if !should_continue()? {
-            return match cancel_replay(&repository, run_id) {
-                Ok(Some(Status::Cancelled)) => Ok(Status::Cancelled),
-                Err(SessionError::Terminal(Status::Complete)) => Ok(Status::Complete),
-                Err(error) => Err(error.into()),
-                _ => Err(ScenarioFailure::Invalid(
-                    "Trading cancellation lost the open run".into(),
-                )),
+            break match cancel_replay(&repository, run_id) {
+                Ok(Some(Status::Cancelled)) => Status::Cancelled,
+                Err(SessionError::Terminal(Status::Complete)) => Status::Complete,
+                Err(error) => return Err(error.into()),
+                _ => {
+                    return Err(ScenarioFailure::Invalid(
+                        "Trading cancellation lost the open run".into(),
+                    ))
+                }
             };
         }
         let mut command = Sha256::new();
@@ -207,7 +214,19 @@ pub fn run_controlled(
             Ok(decisions.get(&date).cloned().unwrap_or_default())
         }) {
             Ok(receipt) => receipt,
-            Err(SessionError::Terminal(Status::Cancelled)) => return Ok(Status::Cancelled),
+            Err(SessionError::Terminal(status)) => break status,
+            Err(error)
+                if matches!(&error, SessionError::Stale)
+                    || matches!(&error, SessionError::Storage(RepositoryError::Storage(problem))
+                        if problem.code == "database_conflict") =>
+            {
+                // An operator can close the run while this process holds its
+                // previous checkpoint. Report the retained terminal state.
+                match read_replay_status(&repository, run_id)? {
+                    Some(status @ (Status::Cancelled | Status::Complete)) => break status,
+                    _ => return Err(error.into()),
+                }
+            }
             Err(error) => return Err(error.into()),
         };
         publish(ScenarioEvent::Day {
@@ -215,8 +234,7 @@ pub fn run_controlled(
             receipt,
         })
         .map_err(ScenarioFailure::Retry)?;
-    }
-    let status = replay.status();
+    };
     publish(ScenarioEvent::Run {
         run_id: &public_id,
         status,

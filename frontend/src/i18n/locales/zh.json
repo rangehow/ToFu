@@ -7503,5 +7503,13 @@
   "trading.refreshReplay": "刷新状态",
   "trading.replayQueued": "排队中",
   "trading.replayCancelRequested": "已请求取消",
-  "trading.invalidScenarioFile": "场景文件不是有效的 JSON 对象"
+  "trading.invalidScenarioFile": "场景文件不是有效的 JSON 对象",
+  "trading.simArchive": "归档模拟",
+  "trading.simSessionId": "模拟会话 ID",
+  "trading.simEmpty": "没有归档模拟",
+  "trading.simJournal": "模拟流水",
+  "trading.simJournalEmpty": "没有模拟流水",
+  "trading.simProfit": "盈亏",
+  "trading.simTrades": "成交笔数",
+  "trading.simFees": "费用"
 }

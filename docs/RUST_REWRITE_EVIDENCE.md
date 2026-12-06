@@ -71,6 +71,11 @@ was still advancing. It passed an isolated replay with the same executables.
 On `f9893104a`, the fixture observes each receipt as it arrives. The Board
 and Office publication tests passed together on SQLite and standalone TofuDB.
 
+The frozen `ce50e6062` executables also passed 108 supplemental cases, including
+102 standalone TofuDB cases and six Chromium cases. All four executable
+hashes still matched. The earlier frozen legacy-resident and MCP results
+above cover their separate fixture dependencies.
+
 The composed release run on `d70eab62d` passed all 213 storage-backed HTTP
 cases and both execution audits. It included paid SQLite Agent rounds, speech
 price admission and deterministic parallel orchestration. The internal resident

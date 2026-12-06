@@ -17,7 +17,8 @@ Run from a manager-issued storage connection file for the replay owner. Pass a
 JSON scenario with a UUID `run_id`, replay `config`, dated `bars`, and optional
 `decisions` keyed by decision date and a fee policy. The runner emits one JSON
 line per newly settled day after the checkpoint and receipt commit together,
-followed by a run status line. The status and day commands read the accepted
+followed by one terminal run status for an opened run, including cancellation.
+The status and day commands read the accepted
 records without reopening the scenario. Pass `-` in place of `SCENARIO.json` to
 read the same scenario document from standard input. Both entry points use
 the shared scenario runner and receipt publisher.
@@ -97,6 +98,13 @@ latest committed version.
 Open **交易记录** to view recent book transactions. The
 `GET /api/v4/trading/transactions` route reads verified rows in the current
 owner’s partition and preserves the retained journal’s 200-entry window.
+
+Open **归档模拟** to read an imported simulator session, its report and its
+decision journal. The page lists recent session IDs and accepts a bookmarked
+`sim` query parameter or a manually entered ID. Both native storage authorities
+scan compact indexes over the existing migrated rows and preserve their
+original identifiers and order. The journal query parameter `type` selects
+entries such as `step_summary` in ascending date order.
 
 Running the same scenario again resumes accepted work. The cancel command acts
 on the current owner and run ID. Accepted days stay readable. Any unsettled day

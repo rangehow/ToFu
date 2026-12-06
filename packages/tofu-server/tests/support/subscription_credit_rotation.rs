@@ -494,7 +494,7 @@ fn verify_first_link(
     query: impl Fn(&str, Value) -> Value,
 ) {
     seed_operator(tenant, &commit);
-    let input = json!({
+    let mut input = json!({
         "contract_version":"tofu.model-routing/v2","revision":1,
         "creators":[{"creator_id":"openai","name":"OpenAI"}],
         "models":[{"creator_id":"openai","model_id":"gpt-4.1-mini","display_name":"GPT-4.1 mini",
@@ -521,7 +521,14 @@ fn verify_first_link(
             catalog.configure(command);
             command
                 .env("TOFU_PROCESS_ROLE", "api")
-                .env("TOFU_AUTH_MODE", "multi-user");
+                .env("TOFU_AUTH_MODE", "multi-user")
+                .env(
+                    "TOFU_PROJECT_PATH",
+                    Path::new(env!("CARGO_MANIFEST_DIR"))
+                        .join("../..")
+                        .canonicalize()
+                        .unwrap(),
+                );
         })
     };
     let server = start();
@@ -533,8 +540,37 @@ fn verify_first_link(
             .clone()
     };
     assert_eq!(inventory(&server)["accounts"], json!([]));
-    let body = json!({"action":"add","provider":"codex","method":"api_credit","api_key":FIRST_KEY,
+    let mut body = json!({"action":"add","provider":"codex","method":"api_credit","api_key":FIRST_KEY,
         "alias":"First official key","expected_revision":1});
+    let incomplete = request_with_body(
+        server.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    assert_eq!(
+        json_response(&incomplete, 400)["code"],
+        "subscription_account_supply_unavailable"
+    );
+    assert_eq!(catalog.calls(), "");
+    let references = query(
+        "model_routing.secret.list",
+        json!({"owner_user_id":1,"tenant_id":tenant}),
+    );
+    assert_eq!(references, json!([]));
+    input["models"][0]["quality_rank"] = json!(30);
+    input["revision"] = json!(2);
+    assert_eq!(
+        commit(
+            "model_routing.commit",
+            json!({"owner_user_id":1,"tenant_id":tenant,
+        "expected_revision":1,"updated_at":2.0,"document":input}),
+            "credit-first-complete-registration"
+        )["revision"],
+        2
+    );
+    body["expected_revision"] = json!(2);
     let reply = request_with_body(
         server.address,
         "POST",
@@ -544,7 +580,7 @@ fn verify_first_link(
     );
     assert!(!reply.contains(FIRST_KEY));
     let added = json_response(&reply, 200)["data"].clone();
-    assert_eq!(added["revision"], 2);
+    assert_eq!(added["revision"], 3);
     assert!(added["account_id"].as_str().is_some());
     assert_eq!(catalog.calls(), "first-link\n");
     let snapshot = query(
@@ -556,6 +592,7 @@ fn verify_first_link(
     assert_eq!(snapshot["creators"], input["creators"]);
     assert_eq!(snapshot["providers"][0]["provider_id"], "sub_credit_codex");
     assert_eq!(snapshot["connections"][0]["base_url"], BASE);
+    assert_eq!(snapshot["connections"][0]["protocol"], "openai_chat");
     assert_eq!(snapshot["offerings"][0]["identity_state"], "confirmed");
     assert_eq!(
         snapshot["offerings"][0]["model"]["model_id"],
@@ -563,6 +600,7 @@ fn verify_first_link(
     );
     assert_eq!(snapshot["deployments"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["deployments"][0]["wire_model_id"], "gpt-4.1-mini");
+    assert_eq!(snapshot["deployments"][0]["probe_status"], "unprobed");
     assert_eq!(
         snapshot["credentials"][0]["authorization"]["models"]
             .as_array()
@@ -583,8 +621,19 @@ fn verify_first_link(
     );
     assert_eq!(snapshot["subscription_accounts"][0]["is_default"], true);
     drop(server);
-    let cold = inventory(&start());
-    assert_eq!(cold["revision"], 2);
+    let restarted = start();
+    let cold = inventory(&restarted);
+    assert_eq!(cold["revision"], 3);
     assert_eq!(cold["accounts"][0]["account_id"], added["account_id"]);
     assert_eq!(cold["accounts"][0]["alias"], "First official key");
+    body["expected_revision"] = json!(3);
+    let duplicate = request_with_body(
+        restarted.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &body.to_string(),
+    );
+    json_response(&duplicate, 409);
+    assert_eq!(catalog.calls(), "first-link\n");
 }

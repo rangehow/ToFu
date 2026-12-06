@@ -176,15 +176,16 @@ impl Sidecar {
         command: &str,
     ) -> Result<Value, StorageError> {
         let spec = &tofu_sql_authority::ops::registry()[operation];
-        self.backend.command(
-            operation,
-            &format!("{:x}", Sha256::digest(payload.to_string())),
-            Some(command),
-            &|session| (spec.handler)(session, payload.as_object().unwrap()),
-            Instant::now() + Duration::from_secs(10),
-            spec.receipt_required,
-            spec.transaction_timeout_s,
-        )
+        self.backend
+            .command(
+                operation,
+                &format!("{:x}", Sha256::digest(payload.to_string())),
+                Some(command),
+                &|session| (spec.handler)(session, payload.as_object().unwrap()),
+                Instant::now() + Duration::from_secs(10),
+                spec.receipt_required,
+                spec.transaction_timeout_s,
+            )
     }
 }
 

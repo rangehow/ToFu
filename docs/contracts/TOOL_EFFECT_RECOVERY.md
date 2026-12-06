@@ -274,8 +274,9 @@ match the file authority.
 A matching committed undo receipt proves **historical file publication**, even if a later user edit, undo or
 root replacement changed current content. The native managed Turn endpoint can report this retained receipt
 and the archived intent for a creation that the kernel refused to publish. It reports an unresolved prepared
-intent without either receipt as unknown. The historical prepared-only classifier could also use a matching root, inode and content or
-a verified unchanged original and intact stage. Missing, malformed, ambiguous, conflicting or busy evidence remains unknown. A query tries the
+intent without either receipt as unknown. The historical prepared-only classifier could use a matching root,
+inode and content or a verified unchanged original and intact stage. Missing, malformed, ambiguous,
+conflicting or busy evidence remains unknown. A query tries the
 inspected file's journal lock without waiting: held means that file's writer is live (`unknown`/`writer_active`;
 writers of other files never make it busy); free, it holds the lock while reading, so the evidence cannot change
 under it. Queries never execute recovery, acknowledge an intent, repeat an append, or modify user files. No

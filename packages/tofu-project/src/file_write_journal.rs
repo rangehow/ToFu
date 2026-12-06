@@ -304,7 +304,7 @@ pub(super) fn read_json(directory: &File, name: &str) -> io::Result<Option<Value
         Err(error) => return Err(error.into()),
     };
     if !file.metadata()?.is_file() {
-        return Err(invalid());
+        return Err(invalid("Project history entry is not a regular file"));
     }
     serde_json::from_reader(file.take((MAX_IMAGE_BYTES * 2) as u64))
         .map(Some)

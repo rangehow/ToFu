@@ -984,6 +984,11 @@ record after its account binding and expiry have been verified. The directory
 uses that credential's expiry to distinguish a connected account from one
 ready to use.
 
+The directory counts cached Antigravity models only for a verified personal
+CLI account in the same owned routing document. It uses the same normalized
+cache as the Antigravity composer catalog. A leftover cache has no effect on
+the other subscriptions.
+
 **Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
 
 **One subscription, several access methods.** `SubscriptionSpec.accesses` publishes each method with `supported_runtimes`, `credential_owner` (`tofu`, `vendor_cli`, `plan_credential`) and `availability`; `method` remains the primary method for older clients. `/api/v4/oauth/subscriptions` additionally returns `access_methods` from `contracts/oauth_accounts_v1.schema.json`. ChatGPT therefore stays one `codex` subscription with two `available` paths: `oauth` executed by the ToFu runtime, and `local_cli` executed by `codex_app_server`. `bind_local_cli` accepts any subscription that publishes the method, records one verified host profile, and never creates a second subscription, a fake OAuth credential or a copied token. A mixed Codex directory counts Tofu-owned OAuth rows and CLI possession proofs separately.

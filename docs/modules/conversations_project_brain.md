@@ -1,5 +1,10 @@
 # Conversations & Project Brain
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 [Selected-chat portability](../SELECTED_CHAT_PORTABILITY.md) shares the complete
 transcript reader and publishes passive history through a single selected-authority
 command. Its synthetic runbook and [offline archive reader](../SELECTED_CHAT_ARCHIVE_VIEW.md)

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust research program, observation audit, scientific evidence reduction, discovery, evaluation, revision, and longform document/venue/conformance/provenance/appendix/pipeline engine with CLI & persistent JSONL daemon for Tofu (Phase 5)"
+description = "First-party research engine: research program, observation audit, evidence reduction, discovery, evaluation, revision and longform/venue/conformance/provenance pipeline."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

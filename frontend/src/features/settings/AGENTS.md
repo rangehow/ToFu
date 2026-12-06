@@ -100,8 +100,8 @@
   `tests/frontend/test_settings_plan_accounts_browser.py`, then the Codex
   account API browser test and the Kimi scenarios of
   `test_settings_import_oauth_lifecycle.py`.
-- `kimi-code-login.ts` owns the Kimi Code card (device sign-in, status,
-  sign-out).
+- `kimi-code-login.ts` owns retained Kimi OAuth status and sign-out. New
+  connections use the shared plan-key account inventory.
 - `speech-provider.ts` owns pure STT projection, activation and bundle policy;
   `speech.ts` owns form intent and view lifetime. Save commands enter the
   shared routing queue with explicit draft-persistence policy; no private

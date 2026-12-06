@@ -141,32 +141,21 @@
               </div>
             </section>
 
-            <section id="oauthDetailKimi" data-subscription-brand="kimi" data-subscription-method="oauth" hidden>
+            <section id="oauthDetailKimi" data-subscription-brand="kimi" data-subscription-method="plan_key" hidden>
               <div class="oauth-provider-card" id="oauthKimiCard">
                 <div class="oauth-provider-header">
                   <span class="oauth-provider-icon" id="oauthKimiIcon" aria-hidden="true" data-subscription-detail-icon></span>
                   <h3 class="oauth-provider-name" tabindex="-1" data-i18n="settings.oauthProviderKimi">Kimi Code</h3>
-                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodOauth">账号登录</span>
+                  <span class="oauth-account-method" data-i18n="settings.subscriptionAccountMethodKey">套餐 Key</span>
                   <span class="oauth-status-badge" id="oauthKimiStatus" data-i18n="settings.notLoggedIn">未连接</span>
                   <div class="oauth-provider-actions">
-                    <button class="btn-small btn-primary" id="oauthKimiLoginBtn" data-tofu-action="_kimiDeviceLogin()" data-i18n="settings.oauthDeviceLogin">设备码登录</button>
                     <button class="btn-small btn-danger" id="oauthKimiLogoutBtn" data-tofu-action="_kimiLogout()" style="display:none" data-i18n="settings.oauthDisconnect">断开连接</button>
                   </div>
                 </div>
+                <p class="oauth-provider-desc"><a href="https://www.kimi.com/code/console" target="_blank" rel="noopener" data-i18n="settings.subscriptionPlanGetKey">获取 Key</a></p>
                 <div class="oauth-meta-row">
                   <div class="oauth-provider-info" id="oauthKimiInfo" style="display:none">
                     <span class="oauth-email" id="oauthKimiExpiry"></span>
-                  </div>
-                </div>
-                <div class="oauth-manual-fallback" id="oauthKimiDevice" style="display:none">
-                  <p class="oauth-manual-hint" data-i18n="settings.oauthKimiDeviceHint">在任意设备（含手机）的浏览器打开 Kimi 授权页，确认下面的设备码后会自动连接：</p>
-                  <div class="oauth-inline-row oauth-device-code-row">
-                    <code id="oauthKimiDeviceCode" class="oauth-device-code"></code>
-                    <button class="btn-small" data-tofu-action="_kimiCopyDeviceCode(this)" data-i18n="settings.oauthCopyCode">复制</button>
-                  </div>
-                  <div class="oauth-inline-row">
-                    <a href="https://www.kimi.com/code" id="oauthKimiDeviceLink" target="_blank" rel="noopener" class="btn-small btn-primary oauth-link-button" data-i18n="settings.oauthDeviceOpenPage">打开授权页</a>
-                    <span class="oauth-manual-hint" data-i18n="settings.oauthDeviceWaiting">等待授权中，完成后会自动连接…</span>
                   </div>
                 </div>
               </div>

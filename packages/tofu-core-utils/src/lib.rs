@@ -1,4 +1,6 @@
-//! Pure-Rust 17-domain core utilities engine for ToFu (zero CPython / `libpython`).
+//! First-party shared utilities: artifacts, design-system data, cost
+//! experiments, durable workers, error envelopes, file history, key stats,
+//! model catalog, pricing and compatibility helpers.
 
 #![forbid(unsafe_code)]
 

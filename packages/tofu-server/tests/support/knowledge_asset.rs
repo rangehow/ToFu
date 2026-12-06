@@ -7,6 +7,7 @@ use tofu_storage_client::{
 };
 
 const ACTIVITY: &str = "/api/v4/knowledge/activity";
+const SETTINGS: &str = "/api/v4/knowledge/settings";
 const ASSET: &str = "/api/v4/knowledge/assets/retained-image";
 const THUMBNAIL: &str = "/api/v4/knowledge/assets/retained-image?thumbnail=1";
 const MIME: &str = "image/x-portable-pixmap";
@@ -54,6 +55,72 @@ fn serves_knowledge_asset_and_activity_through_tofu_db() {
         json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1}),
         json!({"host":"127.0.0.1","port":other.port,"token":TOKEN,"ownerId":2,"tenantId":1}),
     );
+}
+
+#[test]
+fn disables_knowledge_visual_enrichment_through_sqlite() {
+    let root = scratch("knowledge-visual-optout-sqlite");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({
+        "host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "backend":"sqlite","protocol":"storage.v1","ownerId":1,
+    });
+    verify_visual_optout(root, connection, |_, payload| {
+        sidecar.seed("knowledge.settings.patch", payload, "saved-visual-consent")
+    });
+}
+
+#[test]
+fn disables_knowledge_visual_enrichment_through_tofu_db() {
+    let root = scratch("knowledge-visual-optout-tofudb");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let connection = json!({
+        "host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1,
+    });
+    verify_visual_optout(root, connection, |client, payload| {
+        client.command(
+            "knowledge.settings.patch",
+            payload.as_object(),
+            Some("saved-visual-consent"),
+            None,
+        ).unwrap()
+    });
+}
+
+fn verify_visual_optout(
+    root: PathBuf,
+    connection: Value,
+    seed_consent: impl FnOnce(&StorageV2Client, Value) -> Value,
+) {
+    let client = fixture_storage(&root.join("owner-storage.json"), &connection);
+    let consent = seed_consent(&client, json!({"user_id":1,"enabled":true,"visual_enrichment":true}));
+    assert_eq!(consent["visual_enrichment"], true);
+    seed_activity_document(&client, 1, "visual-activity", "library", &["pending", "running", "failed"]);
+
+    let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
+    let before = json_response(&get(server.address, ACTIVITY), 200);
+    assert_eq!(before["data"], json!({"pending_assets":2,"asset_issues":1,"visual_enrichment":true}));
+
+    for _ in 0..2 {
+        let response = request_with_body(
+            server.address, "POST", SETTINGS, None, r#"{"visual_enrichment":false}"#,
+        );
+        let saved = json_response(&response, 200);
+        assert_eq!(saved["data"]["enabled"], true);
+        assert_eq!(saved["data"]["available"], true);
+        assert_eq!(saved["data"]["visual_enrichment"], false);
+    }
+    drop(server);
+
+    let reopened = start_server_at_connection(root, connection, |_, _| {});
+    let activity = json_response(&get(reopened.address, ACTIVITY), 200);
+    assert_eq!(activity["data"], json!({"pending_assets":1,"asset_issues":1,"visual_enrichment":false}));
+    let state = json_response(&get(reopened.address, "/api/v4/knowledge"), 200);
+    assert_eq!(state["data"]["enabled"], true);
+    assert_eq!(state["data"]["visual_enrichment"], false);
 }
 
 fn verify_original(root: PathBuf, connection: Value, foreign_connection: Value) {

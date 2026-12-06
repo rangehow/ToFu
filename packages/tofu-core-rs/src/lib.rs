@@ -1,15 +1,14 @@
-//! Evidence-only Rust prototype of Tofu's agent round.
+//! Resident agent execution core.
 //!
-//! Responsibility: measure what the hot core of a Tofu round costs when it is
-//! written in Rust, with the same request bytes and the same durable writes.
-//! It is not wired into the product; `docs/RUST_REWRITE_EVIDENCE.md`, "Core
-//! loop prototype", records what it measured and what it does not cover.
+//! `src/engine/` owns model rounds, tool effects, settlement, fallback,
+//! checkpoints and compaction admission. `packages/tofu-execution-host` owns
+//! the production start/steer/abort boundary; `packages/tofu-server` composes
+//! both for the public API.
 //!
-//! Modules: `canonical` (stored history → canonical body, the `build_body`
-//! subset), `wire` (tool preflight, Anthropic/OpenAI/Responses emitters,
-//! sealing), `provider` (HTTP/1.1 + SSE against the harness stub), `tools`
-//! (noop read and `run_command`), `store` (TofuDB storage.v2 client over
-//! `tofu_db::protocol`), `round` (the agent loop and its durable events).
+//! The standalone binary and the wire/replay modules (`canonical`, `reasoning`,
+//! `route`, `schema`, `tool_wire`, `call_ids`, `wire`) retain provider and
+//! tool-call replay evidence. `docs/RUST_REWRITE_EVIDENCE.md` records what that
+//! evidence covers and what it does not.
 
 pub mod call_ids;
 pub mod canonical;

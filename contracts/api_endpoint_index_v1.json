@@ -11411,6 +11411,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/resources/workspace-move",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "Check a workspace move against its saved dependencies",
+      "tags": [
+        "capabilities"
+      ],
+      "scope": "capabilities",
+      "public": false,
+      "requiredScopes": [
+        "capabilities"
+      ],
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+      "handler": "get_workspace_move"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/router",
       "transport": "http",
       "responseContract": "tofu.api/v4",

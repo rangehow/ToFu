@@ -3,10 +3,10 @@ name = "tofu-core-rs"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Evidence-only Rust prototype of Tofu's agent round (not wired into the product)"
+description = "Resident agent execution core: model rounds, tool effects, settlement, fallback, checkpoints, compaction admission, provider wire and durable replay. Hosted by tofu-execution-host and composed by tofu-server."
 publish = false
 
-# Standalone: the prototype keeps its own lock and build like packages/tofu-db.
+# Standalone: the engine keeps its own lock and build like packages/tofu-db.
 [workspace]
 
 [dependencies]
@@ -38,6 +38,7 @@ tofu-conversation-sync = { path = "../tofu-conversation-sync" }
 tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-agent-runtime = { path = "../tofu-agent-runtime" }
 tofu-core-lib = { path = "../tofu-core-lib" }
+tofu-oauth = { path = "../tofu-oauth" }
 tofu-turn-lifecycle = { path = "../tofu-turn-lifecycle" }
 tofu-compaction = { path = "../tofu-compaction" }
 tofu-orchestration = { path = "../tofu-orchestration" }

@@ -728,12 +728,8 @@
   ],
   "generated": [
     {
-      "path": "docs/contracts/TOOL_INVENTORY.md",
-      "generator": "scripts/gen_tool_inventory.py"
-    },
-    {
-      "path": "docs/CONCEPT_INDEX.md",
-      "generator": "scripts/gen_concept_index.py"
+      "path": "docs/PACKAGE_MAP.md",
+      "generator": "packages/tofu-xtask/src/package_map.rs"
     }
   ]
 }

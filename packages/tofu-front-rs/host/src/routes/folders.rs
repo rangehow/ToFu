@@ -6,14 +6,10 @@
 //! - `DELETE` `/api/v4/folders/{folder_id}`
 //! - `POST` `/api/v4/folders/reorder`
 //!
-//! Dynamic proxy fallthrough:
-//! - `POST /api/v4/folders` and `PUT /api/v4/folders/{folder_id}` carrying a
-//!   non-empty `projectPath` / `projectPaths` root fall through cleanly to
-//!   Python after input validation so `ProjectLifecycle._ensure_project_router`
-//!   provisions the primary root's Project Router identically. All pure folder
-//!   CRUD (create/rename/color/collapse/order/delete/reorder without project
-//!   root binding) runs natively with atomic writes and live `PushHub`
-//!   `folders_changed` broadcast.
+//! Folder metadata updates run under the existing atomic owner and revision
+//! guard, including when the browser echoes the retained project links.
+//! Creating a preset with a non-empty root or assigning a different non-empty
+//! root still requires the Project Router provisioning path.
 
 use crate::auth::{AuthContext, PERSONAL_USER_ID};
 use crate::routes::{
@@ -235,7 +231,6 @@ struct ValidatedFolderFields {
     expected_revision: Option<i64>,
     project_paths: Option<Vec<String>>,
     read_only_paths: Option<Vec<String>>,
-    mentions_project_path: bool,
 }
 
 fn validate_folder_updates(
@@ -289,8 +284,6 @@ fn validate_folder_updates(
         collapsed = Some(val);
     }
 
-    let mentions_project_path =
-        body.contains_key("projectPaths") || body.contains_key("projectPath");
     let project_paths = if let Some(raw_paths) = body.get("projectPaths") {
         let cleaned = clean_project_paths(raw_paths, "projectPaths")?;
         if let Some(raw_single) = body.get("projectPath") {
@@ -335,7 +328,6 @@ fn validate_folder_updates(
         expected_revision,
         project_paths,
         read_only_paths,
-        mentions_project_path,
     })
 }
 
@@ -518,19 +510,15 @@ async fn handle_update_folder(
         Ok(fields) => fields,
         Err(detail) => return Some(v4_bad_request(method, &detail, path, request_id)),
     };
-    // Updating project roots to a non-empty path invokes ProjectLifecycle._ensure_project_router.
-    if fields.mentions_project_path
-        && fields
-            .project_paths
-            .as_ref()
-            .is_some_and(|paths| !paths.is_empty())
-    {
-        return None;
-    }
+    let includes_project_links = fields
+        .project_paths
+        .as_ref()
+        .is_some_and(|paths| !paths.is_empty());
 
     enum UpdateErr {
         Corrupt,
         Conflict,
+        ProjectLinksChanged,
         BadRequest(String),
     }
 
@@ -558,6 +546,24 @@ async fn handle_update_folder(
                         }
                     }
                     let view = project_folder_view(row);
+                    let retains_project_links = includes_project_links && {
+                        let same_paths = view["projectPaths"] == json!(fields.project_paths);
+                        let same_read_only = fields.read_only_paths.as_ref().is_none_or(|paths| {
+                            let saved = view["readOnlyPaths"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .collect::<BTreeSet<_>>();
+                            let submitted =
+                                paths.iter().map(String::as_str).collect::<BTreeSet<_>>();
+                            saved == submitted
+                        });
+                        same_paths && same_read_only
+                    };
+                    if includes_project_links && !retains_project_links {
+                        return Err(UpdateErr::ProjectLinksChanged);
+                    }
                     let existing_paths: Vec<String> = view
                         .get("projectPaths")
                         .and_then(Value::as_array)
@@ -602,16 +608,18 @@ async fn handle_update_folder(
                     }
                     row.insert("ownerUserId".to_owned(), Value::from(owner_id));
                     row.insert("revision".to_owned(), Value::from(revision + 1));
-                    let primary = paths.first().cloned().unwrap_or_default();
-                    row.insert(
-                        "projectPaths".to_owned(),
-                        Value::Array(paths.into_iter().map(Value::String).collect()),
-                    );
-                    row.insert("projectPath".to_owned(), Value::String(primary));
-                    row.insert(
-                        "readOnlyPaths".to_owned(),
-                        Value::Array(readonly.into_iter().map(Value::String).collect()),
-                    );
+                    if !retains_project_links {
+                        let primary = paths.first().cloned().unwrap_or_default();
+                        row.insert(
+                            "projectPaths".to_owned(),
+                            Value::Array(paths.into_iter().map(Value::String).collect()),
+                        );
+                        row.insert("projectPath".to_owned(), Value::String(primary));
+                        row.insert(
+                            "readOnlyPaths".to_owned(),
+                            Value::Array(readonly.into_iter().map(Value::String).collect()),
+                        );
+                    }
                     found_view = Some(project_folder_view(row));
                     break;
                 }
@@ -638,6 +646,7 @@ async fn handle_update_folder(
             path,
             request_id,
         )),
+        Ok(Err(JsonFileError::Mutator(UpdateErr::ProjectLinksChanged))) => None,
         Ok(Err(JsonFileError::Mutator(UpdateErr::BadRequest(detail)))) => {
             Some(v4_bad_request(method, &detail, path, request_id))
         }

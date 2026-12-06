@@ -11163,6 +11163,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/resources/workspace-move"),
+        rule: "/api/v4/resources/workspace-move",
+        operation_id: Some("resource_workspace_move_get"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("capabilities"),
+        public: Some(false),
+        required_scopes: Some(&["capabilities"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/devices/fabric.rs",
+        handler: "get_workspace_move",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/router"),
         rule: "/api/v4/router",
         operation_id: Some("api_v1_router_v4_router_read_0_get"),
@@ -43661,6 +43677,143 @@ pub type ResourceNetworkRouteGetResponseN501 = Problem;
 
 /// `503` JSON response of `GET /api/v4/resources/network-route`.
 pub type ResourceNetworkRouteGetResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/resources/workspace-move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceWorkspaceMoveGetParams {
+    #[serde(rename = "workspace")]
+    pub workspace: String,
+    #[serde(
+        rename = "destination_node",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub destination_node: Option<String>,
+    #[serde(
+        rename = "workspace_exec",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub workspace_exec: Option<bool>,
+}
+
+/// `200` JSON response of `GET /api/v4/resources/workspace-move`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ResourceWorkspaceMoveGetResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200Data {
+    #[serde(rename = "evidence")]
+    pub evidence: ResourceWorkspaceMoveGetResponseN200DataEvidence,
+    #[serde(rename = "workspace_move")]
+    pub workspace_move: ResourceWorkspaceMoveGetResponseN200DataWorkspaceMove,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceWorkspaceMoveGetResponseN200DataEvidence {
+    #[serde(rename = "proposed_workspace_move")]
+    ProposedWorkspaceMove,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMove {
+    #[serde(rename = "address")]
+    pub address: String,
+    #[serde(rename = "workspace_name")]
+    pub workspace_name: String,
+    #[serde(rename = "source")]
+    pub source: ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveSource,
+    #[serde(rename = "destination")]
+    pub destination: ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveDestination,
+    #[serde(rename = "state", default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveState>,
+    #[serde(
+        rename = "register_destination",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub register_destination: Option<bool>,
+    #[serde(rename = "execution")]
+    pub execution: serde_json::Map<String, serde_json::Value>,
+    #[serde(rename = "runtimes", default, skip_serializing_if = "Option::is_none")]
+    pub runtimes: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(rename = "network", default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(
+        rename = "review_request",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub review_request: Option<serde_json::Map<String, serde_json::Value>>,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveSource {
+    #[serde(rename = "node")]
+    pub node: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "path")]
+    pub path: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveDestination {
+    #[serde(rename = "node")]
+    pub node: String,
+    #[serde(rename = "name")]
+    pub name: String,
+    #[serde(rename = "path")]
+    pub path: String,
+    /// Properties the schema does not name; kept for lossless round trips.
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ResourceWorkspaceMoveGetResponseN200DataWorkspaceMoveState {
+    #[serde(rename = "network_approval_required")]
+    NetworkApprovalRequired,
+}
+
+/// `400` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN409 = Problem;
+
+/// `501` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN501 = Problem;
+
+/// `503` JSON response of `GET /api/v4/resources/workspace-move`.
+pub type ResourceWorkspaceMoveGetResponseN503 = Problem;
 
 /// `200` JSON response of `GET /api/v4/resources/colab`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

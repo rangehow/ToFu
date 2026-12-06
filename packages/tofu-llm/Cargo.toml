@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust LLM wire protocol, SSE framing/translation/accumulation, error classification, request repair, reasoning compilation, prompt caching, and CLI engine (Phase 5)"
+description = "First-party LLM wire engine: streaming/SSE framing and translation, error classification, request repair, reasoning compilation and prompt caching."
 publish = false
 
 [workspace]

@@ -1,5 +1,10 @@
 # Scheduling and autonomous operations
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain owns timers, scheduled conversation work, proactive dispatch,
 daily reports, and bounded optimization. These paths can act without a user
 click, so authority, idempotency, and blast-radius controls are contractual.
@@ -35,6 +40,12 @@ A missing, foreign or already settled timer returns `404`. The single
 storage command resolves races with poll settlement without a separate
 status read. Live readiness checks and manual triggering still require
 their resident execution path.
+
+The native Daily Optimizer uses the built-in Scheduler row and records an
+outcome for each completed local date. The Features switch gates new runs.
+Scheduler Pause and Resume retain their own task state across feature changes.
+The Optimizer settles model admission and proposals through its existing
+execution owner. See [Daily Optimizer proposal history](../LLM_COST_OPTIMIZATION.md#daily-optimizer-proposal-history).
 
 The SQLite owner session also reads scheduled-task lists, details and
 proactive poll history under the configured owner. The proactive summary

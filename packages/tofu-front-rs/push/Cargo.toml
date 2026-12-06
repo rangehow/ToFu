@@ -4,12 +4,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Phase 1e of the Rust front door: the WS /api/push multiplex (PushHub) with a Python publish bridge"
+description = "Native WebSocket push hub (`/api/push`) with subscription routing, lanes, keepalive and the retained bridge protocol."
 publish = false
 
-# Standalone library manifest and lock. The sibling `host/` crate is a tracked
-# front-door foundation, not a selected production host; it depends on this crate
-# by path.
+# Standalone library manifest and lock. The sibling `host/` crate composes
+# this library as the production push socket; it depends on this crate by path.
 [workspace]
 
 [dependencies]

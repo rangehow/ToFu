@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust context compaction engine: budgeting, token estimation, anchoring, evidence/continuity, L1/L2 transforms, splitters, receipts, and CLI daemon"
+description = "First-party context compaction engine: budgeting, token estimation, anchoring, evidence/continuity, L1/L2 transforms, splitters and receipts."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

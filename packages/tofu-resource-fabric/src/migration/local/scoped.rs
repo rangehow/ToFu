@@ -50,6 +50,37 @@ impl<'a> ScopedFilesystem<'a> {
         })
     }
 
+    /// Read one complete binary snapshot under the caller's file-format limit.
+    pub fn capture_binary_file(
+        &self,
+        relative: &str,
+        max_bytes: usize,
+    ) -> io::Result<(Vec<u8>, String)> {
+        self.with_read_file(relative, |file| {
+            let length = usize::try_from(file.metadata()?.len())
+                .map_err(|_| invalid("The scoped file is too large"))?;
+            if !(1..=max_bytes).contains(&length) {
+                return Err(invalid("The scoped file is empty or too large"));
+            }
+            let mut content = Vec::with_capacity(length);
+            let (sha256, bytes) = stream_digest(
+                file,
+                || Ok(()),
+                |chunk| {
+                    if chunk.len() > length.saturating_sub(content.len()) {
+                        return Err(invalid("The scoped file changed during its read"));
+                    }
+                    content.extend_from_slice(chunk);
+                    Ok(())
+                },
+            )?;
+            if bytes != length as u64 {
+                return Err(invalid("The scoped file changed during its read"));
+            }
+            Ok((content, sha256))
+        })
+    }
+
     /// Verify a sealed file version against the original physical workspace.
     pub fn digest_file(
         &self,

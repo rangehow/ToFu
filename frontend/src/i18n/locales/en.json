@@ -7496,6 +7496,7 @@
   "devicesPage.resources.moveIncludeExecution": "Include execution approval",
   "devicesPage.resources.moveReady": "Destination ready for review",
   "devicesPage.resources.moveUnavailable": "Move requirements unmet",
+  "devicesPage.resources.movePlacementChanged": "The source or destination changed. Check the new placement.",
   "devicesPage.resources.chatAboutAddress": "Help me use the shared network resource {address}.",
   "trading.portfolio": "Holdings",
   "trading.availableCash": "Available cash",

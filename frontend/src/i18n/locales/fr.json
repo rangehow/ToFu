@@ -7496,6 +7496,7 @@
   "devicesPage.resources.moveIncludeExecution": "Inclure l’autorisation d’exécution",
   "devicesPage.resources.moveReady": "Destination prête pour examen",
   "devicesPage.resources.moveUnavailable": "Conditions de migration non remplies",
+  "devicesPage.resources.movePlacementChanged": "La source ou la destination a changé. Vérifiez le nouvel emplacement.",
   "devicesPage.resources.chatAboutAddress": "Aide-moi à utiliser la ressource réseau partagée {address}.",
   "trading.portfolio": "Positions",
   "trading.availableCash": "Liquidités disponibles",

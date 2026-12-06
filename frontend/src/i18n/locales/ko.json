@@ -7496,6 +7496,7 @@
   "devicesPage.resources.moveIncludeExecution": "실행 권한 승인 포함",
   "devicesPage.resources.moveReady": "이전 대상 검토 가능",
   "devicesPage.resources.moveUnavailable": "이전 요건을 충족하지 않습니다",
+  "devicesPage.resources.movePlacementChanged": "원본 또는 대상이 변경되었습니다. 새 배치를 확인하세요.",
   "devicesPage.resources.chatAboutAddress": "공유 네트워크 리소스 {address} 사용을 도와주세요.",
   "trading.portfolio": "보유 자산",
   "trading.availableCash": "사용 가능 현금",

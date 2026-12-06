@@ -7496,6 +7496,7 @@
   "devicesPage.resources.moveIncludeExecution": "同时审核目标节点的执行权限",
   "devicesPage.resources.moveReady": "目标已满足迁移预检条件",
   "devicesPage.resources.moveUnavailable": "当前不满足迁移条件",
+  "devicesPage.resources.movePlacementChanged": "源目录或目标目录已变化，请重新检查。",
   "devicesPage.resources.chatAboutAddress": "帮我使用已共享的网络资源 {address}。",
   "trading.portfolio": "持仓",
   "trading.availableCash": "可用现金",

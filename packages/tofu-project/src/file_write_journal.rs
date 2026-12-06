@@ -40,7 +40,7 @@ pub struct Replacement<'a> {
     pub content: &'a [u8],
 }
 
-impl Replacement<'_> {
+impl<'a> Replacement<'a> {
     pub fn reference(&self) -> Value {
         json!({
             "kind":"project_file_write","changeId":self.change_id,
@@ -50,7 +50,7 @@ impl Replacement<'_> {
         })
     }
 
-    pub fn lock(self, data_root: &Path) -> io::Result<LockedReplacement<'_>> {
+    pub fn lock(self, data_root: &Path) -> io::Result<LockedReplacement<'a>> {
         wi_validate_relative_path(&json!(self.path)).map_err(io::Error::other)?;
         if self.previous.len() > MAX_IMAGE_BYTES || self.content.len() > MAX_IMAGE_BYTES {
             return Err(invalid("File exceeds the project history byte limit"));
@@ -98,7 +98,11 @@ impl Replacement<'_> {
             if !name.to_bytes().ends_with(b".json") {
                 continue;
             }
-            let entry = File::from(openat(&intents, name, READ_FILE, Mode::empty())?);
+            let entry = match openat(&intents, name, READ_FILE, Mode::empty()) {
+                Ok(file) => File::from(file),
+                Err(Errno::NOENT) => continue,
+                Err(error) => return Err(error.into()),
+            };
             if !entry.metadata()?.is_file() {
                 return Err(invalid("Project write intent is not a regular file"));
             }
@@ -112,7 +116,7 @@ impl Replacement<'_> {
             }
         }
         Ok(LockedReplacement {
-            replacement: *self,
+            replacement: self,
             lock,
             intents,
             records,
@@ -143,7 +147,7 @@ impl LockedReplacement<'_> {
         publish_json(&self.intents, &self.intent_name, write.change_id, &intent)
     }
 
-    pub fn commit(mut self) -> io::Result<Value> {
+    pub fn commit(mut self) -> io::Result<()> {
         let write = &self.replacement;
         let mut lock_state = Vec::new();
         (&mut self.lock)
@@ -174,10 +178,7 @@ impl LockedReplacement<'_> {
         let name = format!("{key}-{}.json", write.change_id);
         publish_json(&self.records, &name, write.change_id, &record)?;
         unlinkat(&self.intents, self.intent_name.as_str(), AtFlags::empty())?;
-        self.intents.sync_all()?;
-        Ok(json!({
-            "changeId":write.change_id,"path":write.path,"rootPath":write.root,"action":"written",
-        }))
+        self.intents.sync_all()
     }
 }
 

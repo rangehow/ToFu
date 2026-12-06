@@ -7,7 +7,7 @@ use serde_json::Value;
 use tofu_project::file_write_journal::{Replacement, MAX_IMAGE_BYTES};
 use tofu_resource_fabric::migration::local::{FileAccess, ScopedFilesystem};
 
-use super::super::ports::{ToolEventPublisher, FILE_WRITE_COMMITTED, FILE_WRITE_PREPARED};
+use super::super::ports::{ToolEventPublisher, FILE_WRITE_PREPARED};
 use super::super::storage_v2::{
     verify_worker_claim_state, worker_cancellation_requested, WorkerClaim,
 };
@@ -66,7 +66,7 @@ impl Binding {
                 )
                 .is_ok_and(|state| state["ok"] == true && !worker_cancellation_requested(&state))
         };
-        let authorize = |access| {
+        let authorize = |access: FileAccess<'_>| {
             if matches!(access, FileAccess::Read(selected) | FileAccess::Write(selected) if selected == path)
                 && !cancel.is_cancelled()
             {
@@ -78,15 +78,22 @@ impl Binding {
         let opened = (|| -> io::Result<_> {
             let fs = ScopedFilesystem::open(&tools.workspace, &authorize)?;
             let identity = fs.root_identity()?;
-            let previous = fs.read_edit_preimage(path)?;
+            let previous = fs.read_edit_preimage_bounded(path, MAX_IMAGE_BYTES)?;
             Ok((fs, identity, previous))
         })();
         let (fs, root_identity, previous) = match opened {
             Ok(value) => value,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::FileTooLarge
+                ) =>
+            {
+                return None
+            }
             Err(error) => return Some(refused(error)),
         };
-        if previous.len() > MAX_IMAGE_BYTES || previous == content.as_bytes() {
+        if previous == content.as_bytes() {
             return None;
         }
         let Some(root) = tools.workspace.to_str() else {
@@ -140,17 +147,9 @@ impl Binding {
             }
             return Some(refused(error));
         }
-        let receipt = match journal.commit() {
-            Ok(receipt) => receipt,
-            Err(error) => {
-                return Some(ToolRun::LostAfterEntry {
-                    detail: error.to_string(),
-                })
-            }
-        };
-        if !acknowledged(publish, FILE_WRITE_COMMITTED, receipt) {
+        if let Err(error) = journal.commit() {
             return Some(ToolRun::LostAfterEntry {
-                detail: "The committed file receipt could not reach the resident".into(),
+                detail: error.to_string(),
             });
         }
         Some(ToolRun::Finished {

@@ -48,7 +48,7 @@ use super::intent_stall::{
 };
 use super::ports::{
     ApprovalDecision, ApprovalGatePort, DurableStore, EventSink, ProviderPort, ProviderRequest,
-    StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_COMMITTED, FILE_WRITE_PREPARED,
+    StoreError, StreamItem, ToolPort, WorkingFactWireInput, FILE_WRITE_PREPARED,
 };
 use super::redaction::{redact_tool_content, redact_tool_run, SettlementRedactor};
 use super::settlement::{stop_done_event, TerminalCandidate, TerminalKind, TurnSettlement};
@@ -1161,7 +1161,6 @@ impl Loop<'_> {
             .map(|(index, effect, _)| (*index, effect.clone()))
             .collect();
         let mut prepared_files = HashMap::new();
-        let mut committed_files = HashMap::new();
         let runs: Vec<(usize, ExecutionEffect, ToolRun)> = std::thread::scope(|scope| {
             let (events, live_events) = std::sync::mpsc::channel();
             let handles: Vec<_> = admitted
@@ -1218,19 +1217,6 @@ impl Loop<'_> {
                     let _ = ack.send(accepted);
                     continue;
                 }
-                if kind == FILE_WRITE_COMMITTED {
-                    let accepted = prepared_files.get(&index)
-                        .and_then(|effect| effect.reconciliation.as_ref())
-                        .is_some_and(|reference| reference["changeId"] == fields["changeId"]
-                            && reference["basePath"] == fields["rootPath"]
-                            && reference["path"] == fields["path"])
-                        && !committed_files.contains_key(&index);
-                    if accepted {
-                        committed_files.insert(index, fields);
-                    }
-                    let _ = ack.send(accepted);
-                    continue;
-                }
                 let mut fields = self.ports.redactor.redact_value(self.config.owner_user_id, &fields);
                 fields["roundNum"] = json!(round);
                 fields["toolCallId"] = json!(tool_call_id);
@@ -1252,18 +1238,11 @@ impl Loop<'_> {
         for (index, (call, slot)) in effective_calls.iter().zip(settled).enumerate() {
             let (effect, run) = slot.expect("every call is planned");
             let effect = prepared_files.remove(&index).unwrap_or(effect);
-            self.settle_tool_with_file(round, call, effect, run, committed_files.remove(&index));
+            self.settle_tool(round, call, effect, run);
         }
     }
 
     fn settle_tool(&mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun) {
-        self.settle_tool_with_file(round, call, effect, run, None);
-    }
-
-    fn settle_tool_with_file(
-        &mut self, round: u32, call: &ToolCall, effect: ExecutionEffect, run: ToolRun,
-        file_change: Option<Value>,
-    ) {
         let owner = self.config.owner_user_id;
         let run = redact_tool_run(self.ports.redactor, owner, &run);
         let mut effect = settle_effect(&effect, &run);
@@ -1349,14 +1328,11 @@ impl Loop<'_> {
         }
 
         if effect.recovery != RecoveryPolicy::ReadOnly || self.tool_limit.is_some() {
-            let mut settlement = json!({
+            let settlement = json!({
                 "type": "tool_effect", "roundNum": round, "toolName": call.name,
                 "toolCallId": call.id, "executionEffect": effect.to_json(),
                 "toolContent": result, "isError": is_error,
             });
-            if let Some(file_change) = file_change {
-                settlement["fileChange"] = file_change;
-            }
             // The settled state lands on the tool round; a lost commit leaves
             // the durable `entered` intent, which recovery reads as uncertain.
             if let Err(error) = self.retry_transient(|store| store.commit_tool_settlement(&settlement)) {

@@ -187,6 +187,14 @@ impl<'a> ScopedFilesystem<'a> {
     }
 
     pub fn read_edit_preimage(&self, relative: &str) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, None)
+    }
+
+    pub fn read_edit_preimage_bounded(&self, relative: &str, bound: usize) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, Some(bound))
+    }
+
+    fn read_edit_preimage_with_limit(&self, relative: &str, bound: Option<usize>) -> io::Result<Vec<u8>> {
         self.require(FileAccess::Write(relative))?;
         let (parent, name) = self.parent(relative, false)?;
         let mut file = open_regular_file(&parent, name)?;
@@ -195,7 +203,14 @@ impl<'a> ScopedFilesystem<'a> {
             return Err(invalid("A scoped edit requires a file with one link"));
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        if let Some(bound) = bound {
+            file.take((bound as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+            if bytes.len() > bound {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
         self.require(FileAccess::Write(relative))?;
         self.check_parent(relative, &parent)?;
         let current = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;

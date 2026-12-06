@@ -162,6 +162,7 @@ pub(super) fn replace_scoped_edit(
         name,
         FileSource::ScopedEdit { previous, content },
         Some((scope, relative)),
+        None,
     )
 }
 

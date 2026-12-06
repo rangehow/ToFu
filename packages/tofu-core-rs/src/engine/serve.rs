@@ -932,16 +932,14 @@ impl StorageProjection for LiveProjection {
                         "taskId":reference["taskId"],"executionEffect":effect,"status":"running",
                     }));
                 }
-                let change = &event["fileChange"];
-                if journaled && state == "returned"
-                    && change["changeId"] == reference["changeId"]
-                    && change["rootPath"] == reference["basePath"]
-                    && change["path"] == reference["path"]
-                {
-                    if let (Some(path), Some(task)) = (change["path"].as_str(), reference["taskId"].as_str()) {
+                if journaled && state == "returned" && event["isError"] == false {
+                    if let (Some(path), Some(task)) = (reference["path"].as_str(), reference["taskId"].as_str()) {
                         if guard.file_task.as_deref().is_none_or(|current| current == task) {
                             guard.file_task.get_or_insert_with(|| task.to_owned());
-                            guard.file_changes.insert(path.to_owned(), change.clone());
+                            guard.file_changes.insert(path.to_owned(), json!({
+                                "changeId":reference["changeId"],"path":path,
+                                "rootPath":reference["basePath"],"action":"written",
+                            }));
                         }
                     }
                 }

@@ -1687,6 +1687,12 @@ impl SessionTransport for SqlSession {
             None
         };
         let scheduler_kind = match operation {
+            "scheduler.task.ensure" if tofu_db::optimizer_run::builtin_ensure(payload) => Some("command"),
+            "scheduler.task.record_result"
+                if payload.get(tofu_db::optimizer_run::BUILTIN_FIELD).and_then(Value::as_bool) == Some(true) =>
+            {
+                Some("command")
+            }
             "scheduler.task.get" | "scheduler.task.list" | "scheduler.poll.log" => Some("query"),
             "scheduler.task.delete" if payload.get("owner_delete").and_then(Value::as_bool) == Some(true) => Some("command"),
             "scheduler.task.update" if payload.get("manual_delivery").is_some_and(Value::is_object) => Some("command"),
@@ -2201,8 +2207,11 @@ impl SessionTransport for SqlSession {
         {
             Some("command")
         } else if operation == "knowledge.settings.patch"
-            && payload.get("enabled").is_some_and(Value::is_boolean)
-            && !payload.contains_key("visual_enrichment")
+            && match payload.get("visual_enrichment") {
+                None => payload.get("enabled").is_some_and(Value::is_boolean),
+                Some(Value::Bool(false)) => payload.get("enabled").is_none_or(Value::is_boolean),
+                _ => false,
+            }
         {
             Some("command")
         } else if operation == "knowledge.document.replace"

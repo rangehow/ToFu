@@ -3,7 +3,7 @@ name = "tofu-channel-stdio"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Rust port of Tofu's channel protocol stdio binding (lib/channels/protocol/stdio.py)"
+description = "Native stdio binding for the channel protocol (`tofu-channel-stdio-link`)."
 publish = false
 
 # Standalone: own lock and build like packages/tofu-core-rs, not a root workspace member.

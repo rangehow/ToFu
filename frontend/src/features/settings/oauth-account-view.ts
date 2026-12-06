@@ -289,8 +289,10 @@ export function createSubscriptionAccountView(root: HTMLElement, actions: Subscr
       const alias = aliases[index];
       const ordinal = textFor('number', {n: index + 1});
       const name = alias ? (counts.get(alias) === 1 ? alias : `${alias} · ${ordinal}`) : ordinal;
-      list.append(accountRow(account, name, alias,
-        snapshotValue?.selectedId === account.id, snapshotValue?.quotaState));
+      const isKimiPlanDefault = snapshotValue?.provider === 'kimi'
+        && account.method === 'api_key' && account.isDefault;
+      const selected = snapshotValue?.selectedId === account.id || isKimiPlanDefault;
+      list.append(accountRow(account, name, alias, selected, snapshotValue?.quotaState));
     });
     const unknown = snapshotValue?.usage?.unknown;
     if (snapshotValue?.usage?.status !== 'unavailable' && unknown && unknown.requests > 0) {

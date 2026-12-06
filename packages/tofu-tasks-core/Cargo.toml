@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust core task domain engine (system prompt, turn trace, request inspector, snapshot delta, wire fingerprint, model config/replay, policies/modes, delivery/events, execution/rounds, runtime/workspace, lifecycle/delivery) and JSONL CLI daemon for Tofu (Phase 5)"
+description = "First-party task domains: system prompt, turn trace, request inspector, snapshot delta, wire fingerprint, model config/replay, policies/modes, delivery/events, execution/rounds, runtime/workspace and lifecycle."
 publish = false
 
 # Standalone workspace: never joins the root Cargo workspace.

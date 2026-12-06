@@ -30,6 +30,9 @@ describes the system that runs now; Git history is the archive.
 
 ## Verification
 
-When architecture ownership changes, run
-`python3 scripts/check_architecture.py` and the focused contract tests named by
-the affected domain map.
+`docs/PACKAGE_MAP.md` is generated from `packages/**/Cargo.toml`; after adding,
+renaming, moving or re-describing a crate, run `make package-map` and
+`make package-map-check`.
+
+When architecture ownership changes, run the owning crate's focused tests named
+by its `AGENTS.md` and `make contracts-check` when a wire contract changed.

@@ -1,5 +1,10 @@
 # Skills
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain owns discoverable instruction packages. A skill can improve model behavior by supplying task-specific guidance and bounded resources; it does not grant execution authority, install dependencies, or bypass tool policy. Discovery separates lexical relevance, registry semantic order, and release verification. Installed status cannot create a lexical match. Delimited tool names match complete words; single-word prefix-only online noise (such as Frida/Friday) is discarded before verification without blocking semantic synonyms. Empty queries with four or more distinct words can recover using the first and middle original-query anchors, stopping at the first nonempty candidate list. Each call performs at most three search requests and twelve release verifications; search errors (including 429) stop recovery — a request-count budget, not a whole-call deadline — and query caches also cover fallback requests. Model results expose source status, explicit-only flags, recovery queries, rejected/unavailable counts, verification errors and retry metadata; search cards distinguish matches, no matches and partial discovery.
 
 ## Ownership

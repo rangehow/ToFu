@@ -39834,6 +39834,117 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
         handler: get_network_route
+  /api/v4/resources/workspace-move:
+    get:
+      operationId: resource_workspace_move_get
+      tags: [capabilities]
+      summary: Check a workspace move against its saved dependencies
+      description: Uses the saved requirements and the same read-only planner as chat. The returned review selectors require admin access.
+      parameters:
+      - name: workspace
+        in: query
+        required: true
+        description: Exact logical workspace binding root URI
+        schema: {type: string, minLength: 1}
+      - name: destination_node
+        in: query
+        description: Node ID or name. Omit to find an eligible destination.
+        schema: {type: string, minLength: 1}
+      - name: workspace_exec
+        in: query
+        description: Include explicit destination execution approval when available.
+        schema: {type: boolean}
+      responses:
+        '200':
+          description: Proposed binding, execution access, runtime and network readiness
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    required: [evidence, workspace_move]
+                    properties:
+                      evidence: {type: string, enum: [proposed_workspace_move]}
+                      workspace_move:
+                        type: object
+                        required: [address, workspace_name, source, destination, execution]
+                        properties:
+                          address: {type: string}
+                          workspace_name: {type: string}
+                          source:
+                            type: object
+                            required: [node, name, path]
+                            properties:
+                              node: {type: string}
+                              name: {type: string}
+                              path: {type: string}
+                          destination:
+                            type: object
+                            required: [node, name, path]
+                            properties:
+                              node: {type: string}
+                              name: {type: string}
+                              path: {type: string}
+                          state: {type: string, enum: [network_approval_required]}
+                          register_destination: {type: boolean}
+                          execution: {type: object}
+                          runtimes: {type: object}
+                          network: {type: object}
+                          review_request: {type: object}
+                  meta: {$ref: '#/components/schemas/ResponseMeta'}
+        '400':
+          description: Invalid workspace binding or destination selector
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '401':
+          description: The caller lacks capabilities access
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '403':
+          description: The caller or move is denied by policy
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '404':
+          description: The requested binding or destination does not exist
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '409':
+          description: No eligible destination is currently available
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '501':
+          description: Workspace move placement requires a Linux Home
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+        '503':
+          description: The workspace placement decision is unavailable
+          content:
+            application/problem+json:
+              schema: {$ref: '#/components/schemas/Problem'}
+      security:
+      - bearerAuth: []
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/resources/workspace-move
+        transport: http
+        responseContract: tofu.api/v4
+        summary: Check a workspace move against its saved dependencies
+        tags: [capabilities]
+        scope: capabilities
+        public: false
+        requiredScopes: [capabilities]
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/devices/fabric.rs
+        handler: get_workspace_move
   /api/v4/resources/colab:
     get:
       operationId: resources_colab_list
@@ -78613,7 +78724,7 @@ paths:
       - bearerAuth: [tasks]
       x-tofu-http-response-contract: tofu.api/v4
       x-tofu-route:
-        rule: /api/v4/trading/sim/fetch-progress/{snapshot_id}
+        rule: /api/v4/trading/sim/fetch-progress/<snapshot_id>
         transport: http
         responseContract: tofu.api/v4
         summary: Read progress for a trading price snapshot

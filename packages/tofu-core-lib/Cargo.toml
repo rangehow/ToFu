@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Pure-Rust top-level lib domain engine (turn projection/timeline/patch, cost/telemetry/trajectory, network/proxy/auth, queue/approval/observability, git-checkpoint/integration/benchmark, vault/API/utils) with CLI & persistent JSONL daemon for Tofu (Phase 5 Wave 12F)"
+description = "First-party domain modules: turn projection/timeline, cost/telemetry/trajectory, network/proxy/auth, queue/approval/observability, Git integration, and vault/API utilities."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

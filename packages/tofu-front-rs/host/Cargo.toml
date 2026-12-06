@@ -4,12 +4,11 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Phase 1 host foundation of the Rust front door: static assets, a health surface and a streaming reverse proxy to the retained Python application"
+description = "Native HTTP/SSE/WS front door: auth gate, v4 routes, conversation SSE, static assets and push integration. Composed by tofu-server."
 publish = false
 
-# Standalone like the sibling push crate. This is a host foundation, not a
-# selected production front door: auth/identity, SSE and WS ownership remain
-# Phase 1 work.
+# Standalone like the sibling push crate; tofu-server composes this crate as
+# the production HTTP front door.
 [workspace]
 
 [[bin]]

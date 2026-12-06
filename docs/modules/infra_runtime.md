@@ -1,5 +1,10 @@
 # Infrastructure and process runtime
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 ## Rust browser restart
 
 The browser registers and decides a lifecycle approval before requesting a
@@ -42,7 +47,9 @@ Binary SHA-256 values are cached in
 complete file identity (device, inode, size, mtime, ctime). Any replacement or
 write invalidates the entry, so a hit cannot describe different bytes. The
 file is a reconstructible manager cache containing digests only, is rewritten
-atomically and is created with mode 0600.
+atomically and is created with mode 0600. A serve process that logged
+`server.stopped` bounds its Tokio runtime join to two seconds before exiting;
+a blocked task cannot hold the worker until the manager's SIGKILL deadline.
 
 ## Published server releases and application readiness
 

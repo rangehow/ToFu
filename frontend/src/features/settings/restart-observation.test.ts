@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   projectRestartHealth,
   restartBindProgress,
+  restartDrainProgress,
   restartPhaseLabel,
   restartPhaseProgress,
+  restartPreparationProgress,
   restartWaitNotice,
 } from './restart-observation';
 
@@ -97,6 +99,21 @@ describe('restart health authority', () => {
     expect(early).toBe(20);
     expect(later).toBeGreaterThan(early);
     expect(later).toBeLessThan(restartPhaseProgress(
+      {status:'running',phaseTotal:9,currentPhase:{index:2,key:'storage_boundary'}}, {profile})!.pct);
+  });
+  it('moves preparation and drain progress instead of parking at the floor', () => {
+    const prepareStart = restartPreparationProgress(0);
+    const prepareLater = restartPreparationProgress(30);
+    expect(prepareStart).toBe(3);
+    expect(prepareLater).toBeGreaterThan(prepareStart);
+    expect(prepareLater).toBeLessThan(12);
+    expect(restartPreparationProgress(1_000_000)).toBeLessThanOrEqual(12);
+
+    const drainStart = restartDrainProgress(profile, 0);
+    const drainLater = restartDrainProgress(profile, 35);
+    expect(drainStart).toBe(12);
+    expect(drainLater).toBeGreaterThan(20);
+    expect(drainLater).toBeLessThan(restartPhaseProgress(
       {status:'running',phaseTotal:9,currentPhase:{index:2,key:'storage_boundary'}}, {profile})!.pct);
   });
   it('never paints a phase key the catalog does not know', () => {

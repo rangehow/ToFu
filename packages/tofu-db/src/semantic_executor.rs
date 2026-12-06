@@ -7167,7 +7167,12 @@ fn compile_scheduler(
     admitted: AdmittedRequest<'_>,
     now_unix_ms: u64,
 ) -> Result<TransactionIr, SemanticExecutionError> {
+    use tofu_contracts::optimizer_run::{builtin_ensure, BUILTIN_FIELD};
     let payload = payload_object(&admitted.request.payload)?;
+    let optimizer_builtin = payload.contains_key(BUILTIN_FIELD);
+    if optimizer_builtin && payload[BUILTIN_FIELD].as_bool() != Some(true) {
+        return Err(SemanticExecutionError::InvalidPayload);
+    }
     let owner_user_id = if admitted.operation.name == "scheduler.task.list_all" {
         admitted.request.owner_id
     } else {
@@ -7191,6 +7196,9 @@ fn compile_scheduler(
             }
         }
         "scheduler.task.ensure" => {
+            if optimizer_builtin && !builtin_ensure(&payload) {
+                return Err(SemanticExecutionError::InvalidPayload);
+            }
             let task_id = scheduler_task_id(&payload)?;
             let system_key = required_text(
                 &payload,
@@ -7253,6 +7261,7 @@ fn compile_scheduler(
             crate::scheduler::Request::Ensure {
                 task_id,
                 system_key,
+                optimizer_builtin,
                 create_document,
                 definition,
                 updated_at: scheduler_optional_text(&payload, "updated_at", 20_000)?,
@@ -7352,6 +7361,7 @@ fn compile_scheduler(
         },
         "scheduler.task.record_result" => crate::scheduler::Request::RecordResult {
             task_id: scheduler_task_id(&payload)?,
+            optimizer_builtin,
             now: required_text(&payload, "now", 64)?.to_owned(),
             result: scheduler_truncated_text(&payload, "result", 10_000)?,
             success: python_truthy(payload.get("success")),

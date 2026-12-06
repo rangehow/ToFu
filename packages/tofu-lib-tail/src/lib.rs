@@ -1,4 +1,7 @@
-//! Pure-Rust domain library sweeping the final 35 `lib/*` subpackages (Phase 5 Wave 13F).
+//! First-party mixed-domain modules that do not yet have a narrower owner:
+//! agent loop, task replay, PDF relayout/translate, image generation, document
+//! parsing, transcription, chat, site packs, model profiles, acceptance, proof
+//! and desktop wire.
 
 #![forbid(unsafe_code)]
 

@@ -21,9 +21,10 @@ import {
 } from './model';
 import { renderTopology } from './topology';
 import {
-  renderResourceCatalog, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
+  renderResourceCatalog, type OpenWorkspaceMoveCheck, type ResourceCatalogReview, type ResourceCatalogSelection, type ResourceCatalogState,
 } from './resource_catalog';
 import { openResourceRouteCheck, type OpenResourceRouteCheck } from './resource_network_route';
+import { openWorkspaceMoveCheck, type WorkspaceMoveContinuation } from './resource_workspace_move';
 import { openResourceObservations, type OpenResourceObservations } from './resource_observations';
 import { createFabricPanelState, renderFabricPanel } from './fabric_panel';
 import { relayStatusText, subscribeRelay, type RelayState } from './relay';
@@ -33,7 +34,7 @@ export interface DevicesPagePorts {
   openDevice(key: string): void;
   openColab?(): void;
   openResourceChange?(id: string): void;
-  prepareResourceReview?(request: ResourceCatalogReview, focusKey: string): Promise<void>;
+  prepareResourceReview?(request: ResourceCatalogReview, focusKey: string, resumeAfterApply?: () => void): Promise<void>;
   openWizard(confirmNodeId: string | undefined, focusKey: string): void;
   ensureRelay(): void;
   askResources?(resource?: ResourceCatalogSelection): void;
@@ -156,13 +157,25 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
 
   const focus = (key: string) => {
     const target = page.querySelector<HTMLElement>(`[data-focus-key="${CSS.escape(key)}"]`);
-    const search = key.startsWith('review-resource:')
+    const search = (key.startsWith('review-resource:') || key.startsWith('check-workspace-move:'))
       ? page.querySelector<HTMLElement>('[data-focus-key="resource-search"]') : null;
     (target ?? search ?? page.querySelector<HTMLElement>('[data-focus-key="back"]'))?.focus({ preventScroll: true });
   };
 
-  let closeRouteCheck: (() => void) | undefined;
+  let closePreflight: (() => void) | undefined;
   const loadNetworkRoute = store.client.resourceNetworkRoute;
+  const loadWorkspaceMove = store.client.resourceWorkspaceMove;
+
+  const openPreflight = (focusKey: string, mount: (closed: () => void) => () => void) => {
+    if (disposed) return;
+    closePreflight?.();
+    const close = mount(() => {
+      if (closePreflight !== close) return;
+      closePreflight = undefined;
+      if (!disposed) focus(focusKey);
+    });
+    closePreflight = close;
+  };
 
   let closeObservations: (() => void) | undefined;
   const loadObservations = store.client.resourceObservations;
@@ -176,13 +189,13 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     closeObservations = close;
   });
 
-  const prepareReview = async (request: ResourceCatalogReview, focusKey: string) => {
+  const prepareReview = async (request: ResourceCatalogReview, focusKey: string, resumeAfterApply?: () => void) => {
     const prepare = ports.prepareResourceReview;
     if (disposed || catalogState.reviewing || !prepare) return;
     catalogState.reviewing = focusKey;
     render(store.snapshot());
     try {
-      await prepare(request, focusKey);
+      await prepare(request, focusKey, resumeAfterApply);
     } finally {
       delete catalogState.reviewing;
       if (!disposed) render(store.snapshot());
@@ -222,25 +235,26 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
       const selection = active instanceof HTMLInputElement && focusKey === 'resource-search'
         ? [active.selectionStart, active.selectionEnd] as const : null;
       const alerts = snapshot.disconnected || snapshot.staleSources.includes('fabric') ? banners(snapshot) : [];
-      const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview
-        ? (request: ResourceCatalogReview, key: string) => void prepareReview(request, key)
-        : undefined;
+      const review = fabric.can_manage && fabric.change_drafts && ports.prepareResourceReview ? prepareReview : undefined;
       const checkRoute: OpenResourceRouteCheck | undefined = loadNetworkRoute && ((resource, focusKey) => {
-        if (!resource.address) return;
-        closeRouteCheck?.();
-        const close = openResourceRouteCheck(
-          loadNetworkRoute, center, { ...resource, address: resource.address },
-          () => {
-            if (closeRouteCheck !== close) return;
-            closeRouteCheck = undefined;
-            if (!disposed) focus(focusKey);
-          },
-          review ? request => { if (!disposed) review(request, focusKey); } : undefined,
-        );
-        closeRouteCheck = close;
+        const address = resource.address;
+        if (!address) return;
+        const open = (workspace?: string) => openPreflight(focusKey, closed => openResourceRouteCheck(
+          loadNetworkRoute, center, { ...resource, address }, closed,
+          review ? (request, source) => void review(request, focusKey, () => open(source)) : undefined, workspace,
+        ));
+        open();
+      });
+      const checkMove: OpenWorkspaceMoveCheck | undefined = loadWorkspaceMove && ((workspace, address, focusKey) => {
+        const open = (continuation?: WorkspaceMoveContinuation) => openPreflight(focusKey, closed => openWorkspaceMoveCheck(
+          loadWorkspaceMove, workspace, address, center.nodes, closed,
+          review ? (request, next) => void review(request, focusKey, next ? () => open(next) : undefined) : undefined,
+          continuation,
+        ));
+        open();
       });
       page.replaceChildren(nav(true, fabric.can_manage === true), heading, ...alerts,
-        renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute), connections, advanced);
+        renderResourceCatalog(center, catalogState, ask, review, observe, checkRoute, checkMove), connections, advanced);
       if (focusKey) {
         focus(focusKey);
         const search = page.querySelector<HTMLInputElement>('[data-focus-key="resource-search"]');
@@ -582,7 +596,7 @@ export function mountDevicesPage(root: HTMLElement, store: DevicesStore, ports: 
     focus,
     dispose() {
       disposed = true;
-      closeRouteCheck?.();
+      closePreflight?.();
       closeObservations?.();
       closeFilter?.();
       unsubscribe();

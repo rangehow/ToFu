@@ -7,6 +7,10 @@
 
 mod evidence;
 mod run;
+mod scheduled;
+
+pub use scheduled::run_scheduled_optimizer;
+pub use tofu_scheduler::manager::daily_optimizer_clock;
 
 use crate::auth::AuthContext;
 use crate::routes::capabilities::optimizer_enabled;

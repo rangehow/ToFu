@@ -6,16 +6,19 @@ import { reachabilityBadgeClass, reachabilityLabel } from './labels';
 import type { OpenResourceRouteCheck } from './resource_network_route';
 import type { OpenResourceObservations } from './resource_observations';
 import type {
-  CommandAccessPrerequisiteRequest, DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
-  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary, ResourceChangeRequest,
+  CommandAccessPrerequisiteRequest, CommandAccessReviewRequest, DiscoveredResourceReview, FabricNetworkResource, FabricNetworkResourceAccess,
+  FabricNetworkResourceProvider, FabricResourceCenter, FabricResourceSummary, FabricWorkspaceSummary, ResourceChangeRequest, WorkspaceMoveReviewRequest,
 } from './model';
 
 type WebShareReview = Extract<ResourceChangeRequest, {
   operation: 'share_public_page' | 'share_public_site';
 }>;
-export type ResourceCatalogReview = CommandAccessPrerequisiteRequest | DiscoveredResourceReview | WebShareReview | Extract<ResourceChangeRequest, {
+export type ResourceCatalogReview = CommandAccessPrerequisiteRequest | DiscoveredResourceReview | WebShareReview
+  | CommandAccessReviewRequest | WorkspaceMoveReviewRequest | Extract<ResourceChangeRequest, {
   operation: 'set_public_web_audience' | 'revoke_public_page' | 'revoke_public_site';
 }>;
+
+export type OpenWorkspaceMoveCheck = (workspace: FabricWorkspaceSummary, address: string | undefined, focusKey: string) => void;
 
 export interface ResourceCatalogSelection {
   id: string;
@@ -48,6 +51,7 @@ interface ResourceRow extends ResourceCatalogSelection {
   capabilities: readonly string[];
   details: readonly string[];
   bindings?: readonly string[];
+  workspace?: FabricWorkspaceSummary;
   observationNode?: string;
   providers?: readonly (FabricNetworkResourceProvider & { name: string; reviewable?: boolean })[];
   review?: DiscoveredResourceReview;
@@ -121,6 +125,7 @@ function rows(center: FabricResourceCenter): ResourceRow[] {
       status: '', capabilities: [],
       details: workspace.bindings.map(item => item.uri ?? (item.alias + ' → ' + item.resource_id)),
       bindings: workspace.bindings.flatMap(item => item.uri ? [item.uri] : []),
+      workspace,
     });
   }
   for (const service of center.services) {
@@ -212,6 +217,7 @@ export function renderResourceCatalog(
   review?: (request: ResourceCatalogReview, focusKey: string) => void,
   observe?: OpenResourceObservations,
   checkRoute?: OpenResourceRouteCheck,
+  checkMove?: OpenWorkspaceMoveCheck,
 ): HTMLElement {
   const section = el('section', 'resource-catalog');
   section.setAttribute('aria-label', t('devicesPage.resources.inventory'));
@@ -246,10 +252,13 @@ export function renderResourceCatalog(
     );
     const matches = all.filter(row => coversWebAddress(row) || [
       row.name, row.id, row.kind, row.location, row.address ?? '', ...row.capabilities, ...row.details,
+      ...(row.workspace?.requirements?.runtimes ?? []),
+      ...Object.entries(row.workspace?.requirements?.services ?? {}).flat(),
       ...(row.providers ?? []).flatMap(provider => [provider.name, provider.node_id, provider.protocol]),
     ].some(value => value.toLocaleLowerCase().includes(query)));
     const items: HTMLElement[] = matches.map(row => {
-      const address = row.bindings?.find(binding => binding === entered) ?? row.address;
+      const exactBinding = row.bindings?.find(binding => binding === entered);
+      const address = exactBinding ?? row.address;
       const chatAddress = coversWebAddress(row) ? web?.href : address;
       const facts = row.details.filter(value => value !== address);
       const item = el('details', 'resource-catalog__item');
@@ -272,6 +281,22 @@ export function renderResourceCatalog(
         const details = el('ul', 'resource-catalog__facts');
         details.append(...facts.map(value => el('li', '', value)));
         detail.append(details);
+      }
+      const runtimes = row.workspace?.requirements?.runtimes ?? [];
+      const services = Object.entries(row.workspace?.requirements?.services ?? {});
+      if (runtimes.length || services.length) {
+        const dependencies = el('dl', 'resource-workspace-facts');
+        if (runtimes.length) dependencies.append(
+          el('dt', '', t('devicesPage.fabric.runtimes')), el('dd', '', runtimes.join(', ')),
+        );
+        if (services.length) {
+          const list = el('dd', 'ui-stack');
+          for (const [name, url] of services) {
+            list.append(el('code', 'resource-catalog__address', `${name} → ${url}`));
+          }
+          dependencies.append(el('dt', '', t('devicesPage.fabric.metric.services')), list);
+        }
+        detail.append(dependencies);
       }
       if (row.providers?.length) {
         const routes = el('ul', 'resource-catalog__routes');
@@ -321,6 +346,17 @@ export function renderResourceCatalog(
         const button = createButton({
           label: t('devicesPage.resources.checkRoute'), variant: 'secondary', size: 'sm',
           onClick: () => checkRoute({ id: row.id, name: row.name, address: chatAddress }, key),
+        });
+        button.dataset.focusKey = key;
+        resourceActions.append(button);
+      }
+      const workspace = row.workspace;
+      if (checkMove && workspace?.bindings.some(binding =>
+        binding.mode === 'read_write' && binding.uri && (!exactBinding || binding.uri === exactBinding))) {
+        const key = 'check-workspace-move:' + row.key;
+        const button = createButton({
+          label: t('devicesPage.resources.checkMove'), variant: 'secondary', size: 'sm',
+          onClick: () => checkMove(workspace, address, key),
         });
         button.dataset.focusKey = key;
         resourceActions.append(button);

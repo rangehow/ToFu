@@ -18,7 +18,7 @@
 use crate::auth::AuthContext;
 use crate::routes::capabilities::read_features_flags;
 use crate::routes::{
-    local_iso_now, now_seconds, parse_json_body, percent_decode_segment, query_param, random_hex,
+    now_seconds, parse_json_body, percent_decode_segment, query_param,
     require_owner_id, update_json_file_atomic, v4_bad_request,
     v4_conditional_read_response, v4_conflict, v4_forbidden, v4_internal_error, v4_json_response,
     v4_not_found, v4_problem_with_code, v4_unauthorized, JsonFileError,
@@ -1050,64 +1050,16 @@ pub(crate) async fn handle(
             .await;
 
             match saved {
-                Ok(Ok((saved_doc, changed))) => {
-                    if changed.iter().any(|k| k == "optimizer_enabled") {
-                        let new_enabled = saved_doc
-                            .get("optimizer_enabled")
-                            .and_then(Value::as_bool)
-                            .unwrap_or(true);
-                        let mut list_payload = Map::new();
-                        list_payload.insert("user_id".to_owned(), Value::from(owner_id));
-                        list_payload.insert("limit".to_owned(), Value::from(0));
-                        list_payload.insert("enabled_only".to_owned(), Value::Bool(false));
-                        if let Ok(Value::Array(rows)) =
-                            routes.query("scheduler.task.list", list_payload).await
-                        {
-                            for row in rows {
-                                let Some(obj) = row.as_object() else {
-                                    continue;
-                                };
-                                if obj.get("task_type").and_then(Value::as_str) == Some("optimizer")
-                                    && obj.get("name").and_then(Value::as_str)
-                                        == Some("Daily Optimizer")
-                                {
-                                    if let Some(tid) = obj.get("id").and_then(Value::as_str) {
-                                        let suffix =
-                                            random_hex(12).unwrap_or_else(|_| "0".to_owned());
-                                        let mut upd = Map::new();
-                                        upd.insert(
-                                            "task_id".to_owned(),
-                                            Value::String(tid.to_owned()),
-                                        );
-                                        upd.insert("user_id".to_owned(), Value::from(owner_id));
-                                        upd.insert("enabled".to_owned(), Value::Bool(new_enabled));
-                                        upd.insert(
-                                            "updated_at".to_owned(),
-                                            Value::String(local_iso_now()),
-                                        );
-                                        let _ = routes
-                                            .command(
-                                                "scheduler.task.update",
-                                                upd,
-                                                Some(format!("features.optimizer:{tid}:{suffix}")),
-                                            )
-                                            .await;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Some(v4_json_response(
-                        method,
-                        StatusCode::OK,
-                        &json!({
-                            "saved": Value::Object(saved_doc),
-                            "needs_restart": false,
-                            "changed": changed,
-                        }),
-                        request_id,
-                    ))
-                }
+                Ok(Ok((saved_doc, changed))) => Some(v4_json_response(
+                    method,
+                    StatusCode::OK,
+                    &json!({
+                        "saved": Value::Object(saved_doc),
+                        "needs_restart": false,
+                        "changed": changed,
+                    }),
+                    request_id,
+                )),
                 _ => Some(v4_internal_error(
                     method,
                     "internal_error",

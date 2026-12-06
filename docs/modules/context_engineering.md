@@ -1,5 +1,10 @@
 # Context engineering
 
+> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
+> `tests/` in this map name the retired Python implementation. Current
+> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
+> path with `git ls-files` before following it.
+
 This domain turns durable conversation/project state, memory, tool history, and model limits into bounded LLM messages, and owns automatic/user-requested compaction. Durable transcript authority is [`../STORAGE.md`](../STORAGE.md).
 
 Model continuation bounds and compact UTF-8 JSON sizing live in dependency-light `lib/conversation_sync/model_context_limits.py`, shared by storage, Continue selection and compaction. The former `lib/agent_core/model_context_limits.py` path explicitly re-exports the same objects for compatibility.

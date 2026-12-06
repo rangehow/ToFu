@@ -43,6 +43,7 @@ pub mod native_execution;
 mod manual_compaction;
 mod direct_model_price;
 mod direct_chat_billing;
+mod metered_text;
 mod timer_model_check;
 pub mod server;
 pub mod storage;

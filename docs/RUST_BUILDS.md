@@ -37,6 +37,11 @@ The SQLite fault relay forwards idle upstream socket closure to the client.
 The Worker can discard the closed connection before its next storage read,
 including when it takes over an expired claim. Pausing requests and dropping
 a committed reply still happen at the frame boundary.
+The paid Research proposal and model-based timer checks use the same one-shot
+chat transport. The caller retains the domain's durable billing and outcome
+state. Research's HTTP fixture advertises a deployment output limit above the
+draft's budget and checks the provider request carries the amount reserved by
+the server.
 The paid Research client-tool fixture uses the process fixture deadline
 for durable terminal events. Individual HTTP polls keep their request
 deadline. The workspace cancellation fixture waits for the inherited lock

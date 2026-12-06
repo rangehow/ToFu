@@ -39,8 +39,11 @@ function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null 
     return { operation: request.operation, workspace: request.workspace };
   }
   if (request.operation === 'share_named_service' && isNamedServiceAddress(request.service_id)
-      && (request.paired_nodes === undefined || request.paired_nodes === true)) {
+      && (request.paired_nodes === undefined || request.paired_nodes === true)
+      && (request.offer_digest === undefined || (typeof request.offer_digest === 'string'
+        && request.offer_digest.length === 64 && /^[a-f0-9]{64}$/u.test(request.offer_digest)))) {
     return { operation: request.operation, service_id: request.service_id,
+      ...(typeof request.offer_digest === 'string' ? { offer_digest: request.offer_digest } : {}),
       ...(request.paired_nodes ? { paired_nodes: true } : {}) };
   }
   if (request.operation === 'extend_named_service_access' && isNamedServiceAddress(request.service_id)

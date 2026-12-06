@@ -1172,3 +1172,41 @@ pub(super) fn observed_route_is_usable(manifest: &NodeManifest, target: &str, pr
         })
     })
 }
+
+/// Resolve the same service offer at command placement and when the owner
+/// opens its review. Protocol support and reachability belong to the offer.
+pub(super) fn resolve_live_named_service(
+    routes: &NativeRoutes,
+    request: &changes::NamedServiceRequest,
+    providers: &[LiveProvider],
+    now: f64,
+) -> Result<changes::ChangeIntent, String> {
+    let bindings: BTreeMap<_, _> = providers.iter().map(|(binding, manifest, _)| {
+        (&manifest.node.id, binding)
+    }).collect();
+    request.resolve_with(providers.iter().map(|(_, manifest, _)| manifest), now, |manifest, offer| {
+        bindings.get(&manifest.node.id).is_some_and(|binding| {
+            let commands = &routes.desktop_commands;
+            let supported = if offer.protocol == tcp_service::PROTOCOL {
+                commands.web_feature_available(binding, tcp_service::FEATURE)
+            } else {
+                commands.web_feature_available(binding, http_service::FEATURE)
+                    && commands.public_web_stream_available(binding)
+            };
+            supported && observed_route_is_usable(manifest, &offer.target, &offer.protocol, now)
+        })
+    })
+}
+
+pub(super) fn resolve_named_service_review(
+    routes: &NativeRoutes,
+    request: &changes::NamedServiceRequest,
+    providers: &[LiveProvider],
+    now: f64,
+) -> Result<changes::ChangeIntent, String> {
+    if request.offer_digest.is_some() {
+        resolve_live_named_service(routes, request, providers, now)
+    } else {
+        request.resolve(providers.iter().map(|(_, manifest, _)| manifest), now)
+    }
+}

@@ -64,6 +64,17 @@ fn tofudb_managed_single_file_undo_reconciles_after_api_restart() {
     verify(false, Confirmation::UndoRestart);
 }
 
+#[test]
+fn sqlite_managed_single_file_redo_restores_exact_image() {
+    verify(true, Confirmation::Redo);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_single_file_redo_restores_exact_image() {
+    verify(false, Confirmation::Redo);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -71,6 +82,7 @@ enum Confirmation {
     Lost,
     Undo,
     UndoRestart,
+    Redo,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
@@ -348,7 +360,10 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
     assert_eq!(record["convId"], conversation);
     assert_eq!(record["changeId"], prepared["changeId"]);
     assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
-    if matches!(confirmation, Confirmation::Undo | Confirmation::UndoRestart) {
+    if matches!(
+        confirmation,
+        Confirmation::Undo | Confirmation::UndoRestart | Confirmation::Redo
+    ) {
         let endpoint =
             format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/undo");
         let request = json!({
@@ -444,6 +459,35 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             std::fs::read(&local_file).unwrap(),
             b"original fixture line\n"
         );
+
+        if confirmation == Confirmation::Redo {
+            let endpoint =
+                format!("/api/v4/conversations/{conversation}/turns/{turn_id}/file-changes/redo");
+            let request = json!({
+                "commandId":"redo-synthetic-file-write",
+                "expectedProjectionRevision":restored["turn"]["projectionRevision"],
+            });
+            let redone = json_response(&post(server.address, &endpoint, &request), 200);
+            assert_eq!(redone["effect"]["redone"], 1, "{redone}");
+            assert_eq!(
+                redone["turn"]["projection"]["fileChanges"]["state"], "applied",
+                "{redone}"
+            );
+            assert_eq!(
+                std::fs::read(&local_file).unwrap(),
+                b"updated fixture line\n"
+            );
+
+            std::fs::write(&local_file, b"the next synthetic edit\n").unwrap();
+            let replay = json_response(&post(server.address, &endpoint, &request), 200);
+            assert_eq!(replay["idempotentReplay"], true, "{replay}");
+            assert_eq!(replay["effect"], redone["effect"]);
+            assert_eq!(
+                std::fs::read(&local_file).unwrap(),
+                b"the next synthetic edit\n"
+            );
+            return;
+        }
 
         // A retry should return the historical outcome without touching a later edit.
         std::fs::write(&local_file, b"later synthetic user edit\n").unwrap();

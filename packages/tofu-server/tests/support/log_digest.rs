@@ -65,11 +65,26 @@ fn sqlite_digest_falls_back_without_replacing_the_last_aggregate_baseline() {
     assert!(head.starts_with("HTTP/1.1 200 "), "{head}");
     assert_eq!(head.split_once("\r\n\r\n").unwrap().1, "");
 
-    std::fs::write(
-        &journal,
-        incident("unrecoverable", "1", 1, false).to_string(),
-    )
-    .unwrap();
+    let legacy_sample = incident("Storage request 101 failed", "1", 2, false);
+    let mut legacy_template = incident("", "1", 3, false);
+    legacy_template["template"] = json!("Storage request 102 failed");
+    std::fs::write(&journal, format!("{legacy_sample}\n{legacy_template}\n")).unwrap();
+    let recovered = read(VIEWER_TOKEN);
+    let rows = recovered["recurring_top"].as_array().unwrap();
+    assert_eq!(recovered["fallback"], "incident_journal");
+    assert_eq!(recovered["summary"]["occurrences"], 5);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["count"], 5);
+    let (fingerprint, template) = tofu_server_platform::logging_pkg::fingerprint_text(
+        "ERROR",
+        "fixture.storage",
+        "Storage request 101 failed",
+        None,
+    );
+    assert_eq!(rows[0]["fingerprint"], fingerprint);
+    assert_eq!(rows[0]["template"], template);
+
+    std::fs::write(&journal, incident("", "1", 1, false).to_string()).unwrap();
     let unavailable = read(VIEWER_TOKEN);
     assert_eq!(unavailable["unavailable"], true);
     assert_eq!(unavailable["fallback"], "unavailable");

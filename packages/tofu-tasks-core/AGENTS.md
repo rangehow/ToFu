@@ -30,3 +30,16 @@ make test-contracts
 
 Tests are co-located with their modules; contract fixtures live in the crate
 and in `tests/` only when a second owner consumes them.
+
+## Module ownership
+
+Every public module is named here. Trace/inspector/replay:
+`deep_trace_replay_inspector`, `request_inspector`, `turn_trace`,
+`wire_fingerprint`. Delivery/execution/runtime: `deep_delivery_events`,
+`deep_execution_rounds`, `delivery_and_events`, `execution_and_rounds`,
+`lifecycle_and_delivery`, `native_runtime`, `runtime_and_workspace`.
+Policy/workspace/model: `deep_costs_lifecycle`, `deep_policy_modes`,
+`deep_runtime_workspace`, `model_and_replay`, `policy_and_modes`,
+`system_prompt`. Support: `error`, `rpc`.
+
+Do not add a second task store or event vocabulary.

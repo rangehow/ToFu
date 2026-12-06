@@ -1156,8 +1156,11 @@ impl Loop<'_> {
             }
         }
         let issued: HashMap<_, _> = admitted.iter()
-            .filter(|(index, _, _)| effective_calls[*index].name == "write_file"
-                && tools.requires_live_events("write_file"))
+            .filter(|(index, _, _)| {
+                let name = effective_calls[*index].name.as_str();
+                tofu_contracts::project_file_write::supports_managed_replacement(name)
+                    && tools.requires_live_events(name)
+            })
             .map(|(index, effect, _)| (*index, effect.clone()))
             .collect();
         let mut prepared_files = HashMap::new();

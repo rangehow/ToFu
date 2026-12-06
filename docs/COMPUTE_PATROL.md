@@ -8,9 +8,9 @@ to the owning lead. **The patrol only notifies.** It never stops, resubmits or
 reprioritizes a job, of any project, and no code path in it can.
 
 **Code:**
-- `scripts/hope_patrol/`: the off-host `patrol`, the shared `rules`, the host
+- `scripts/`: the off-host `patrol`, the shared `rules`, the host
   `probe`, `status` and `submit.sh`.
-- `lib/router/watchdog/compute_patrol.py`: the intake.
+- `packages/tofu-channels-router/src/router/`: the intake.
 - `contracts/compute_patrol_v1.json`: cadence, rule constants and the file
   formats both sides read.
 
@@ -48,7 +48,7 @@ Four facts constrain where each part can run (verified 2026-11-13):
    - Per-role CPU, NPU memory and NPU utilization series come from MLP
      (`/mlapi/kub/job/{id}/metric/{metric}/allRoles`).
    - The only session is `~/.mlp-cli-token.json` on the host's local disk. Its
-     refresh token rotates, and the shared adapter (`packages/tofu-mtsso-auth`)
+     refresh token rotates, and the shared adapter (packages/tofu-mtsso-auth)
      forbids copies.
    - Its business call self-heals with a 大象 approval. Only `session_status`
      and `user_token(..., interactive=False)` never prompt.
@@ -74,14 +74,14 @@ vcores, 8 GB, in the image's stdlib Python 3.10. All polling, history and
 judgment run there. The production host does only the two parts facts 2 and 3
 leave to it, each bounded:
 
-- **Activity probe** (`scripts/hope_patrol/probe.py`). An owner-visible
+- **Activity probe** (`scripts/`). An owner-visible
   scheduler `command` task.
   - Each run reads the patrol's candidates: Running jobs that hold cards.
   - For each candidate it makes one MLP read per signal over the last window,
     and writes `observations.json` for the patrol's next cycle.
   - That is at most three HTTPS reads per candidate per half hour, and one short
     process: no loop, thread or resident process.
-- **Intake** (`lib/router/watchdog/compute_patrol.py`). It runs inside the
+- **Intake** (`packages/tofu-channels-router/src/router/`). It runs inside the
   existing Watchdog periodic review (`7,37 * * * *`), before the snapshot. It
   reads one small file per patrol and records or resolves signals.
 
@@ -101,7 +101,7 @@ leave to it, each bounded:
 - stops at the first rejected ticket rather than exchanging again;
 - with any other status, records `authState` and reads nothing.
 
-`tests/compute_patrol/test_probe.py` is the executable form of this rule. It
+the owning crate's test suite is the executable form of this rule. It
 replaces the adapter module with one that fails on any prompting path, then
 runs the probe end to end.
 
@@ -157,7 +157,7 @@ jobs, with the probe's own reads:
   utilization read only 0.18–0.96 %.
 
 Two live cases forced the choice of statistics; both are spec fixtures in
-`tests/compute_patrol/fixtures/live_series_20261113.json`:
+the owning crate's test suite:
 
 - **[ki-E/smoke8]** (CPU mean 0.01, one 0.50 blip in 241 samples): with a plain
   max − min, the CPU check would have missed this idle job.
@@ -263,16 +263,15 @@ notice.
 
 All commands run on the Tofu host from the shared checkout.
 
-```sh
 P=/path/to/your/project
 ```
 
 | Task | How |
 |---|---|
-| **Start** (or restart after a stale alert) | `sh scripts/hope_patrol/submit.sh $P 1 your-username`, with the Hope CLI on `PATH` and `HOPE_HOME_DIR` set. The steps are below. |
+| **Start** (or restart after a stale alert) | `sh scripts/ $P 1 your-username`, with the Hope CLI on `PATH` and `HOPE_HOME_DIR` set. The steps are below. |
 | **Stop** | `touch $P/control/STOP`. At its next cycle the patrol publishes `stopped: true` and exits, and the review closes every open patrol signal. To resume, rerun Start (it deletes `STOP`). |
 | **Status** | `.venv/bin/python3 -m scripts.hope_patrol.status --dir $P` (read-only). It prints the last publication's age and its stale verdict, inventory, token expiry, the probe's last read and the open flags. It also prints each signal the intake holds open, with its exact detail. `--now <ms>` evaluates at another moment; `--json` prints the plan. |
-| **Activity probe** | One owner-visible scheduler `command` task, cron `13,43 * * * *`, running `cd /tmp && PYTHONPATH=<checkout>/packages/tofu-mtsso-auth/src:$P/bin <checkout>/.venv/bin/python3 -m hope_patrol.probe --dir $P --owner 1 --mis your-username --project your-user`. Its result line shows `authState`; `observations.json` holds the read. |
+| **Activity probe** | One owner-visible scheduler `command` task, cron `13,43 * * * *`, running `cd /tmp && PYTHONPATH=<checkout>/packages/:$P/bin <checkout>/.venv/bin/python3 -m hope_patrol.probe --dir $P --owner 1 --mis your-username --project your-user`. Its result line shows `authState`; `observations.json` holds the read. |
 | **Leads' controls** | `claims.json` claims a job; `owners.json` maps job-name patterns to projects; `queues.json` seeds the queues scanned. The patrol also scans every queue where it saw one of the owner's jobs in the last 7 days. |
 
 **What Start does:**

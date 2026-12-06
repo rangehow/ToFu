@@ -91,7 +91,8 @@ fn record_interrupted_file_effects(
             Some(Value::Array(items)) => items.is_empty(),
             _ => false,
         };
-        if !text_is(row.get("toolName"), "write_file")
+        if !row.get("toolName").and_then(Value::as_str)
+            .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
             || !text_is(row.get("taskId"), task_id)
             || !text_is(row.get("attemptId"), attempt_id)
             || row.get("toolContent").is_some_and(|content| !content.is_null())

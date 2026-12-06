@@ -1,6 +1,6 @@
 # Slide motion: animations and transitions that survive PPTX export
 
-Reference for `lib/slides/motion.py`. The decision record lives in
+Reference for `packages/tofu-media-studio/`. The decision record lives in
 [`modules/production.md`](modules/production.md) under "Slide motion"; the model-facing
 format is `lib/slides/guide/PPTD_CHEATSHEET.md`. This note says what
 PresentationML can express, how viewers render it, and which subset Tofu
@@ -11,7 +11,7 @@ writes.
 PresentationML (ECMA-376 / ISO/IEC 29500-1 Part 1 §19.5) has two independent
 motion mechanisms on a slide (`p:sld`). The `CT_Slide` child order is
 `cSld, clrMapOvr, transition, timing, extLst`, and Office ignores a
-misplaced element. `lib/slides/pptx_qa.py` enforces that order.
+misplaced element. `packages/tofu-media-studio/` enforces that order.
 
 | Mechanism | XML | Notes |
 |---|---|---|
@@ -46,7 +46,7 @@ tables are the most complete public mapping:
 
 The deck is written by `packages/tofu-media-studio` (`slides_export_pptx`),
 not by python-pptx. It emits transitions, timing and `bldP` builds into the
-same slide part during package construction; `lib/slides/export_pptx.py` is
+same slide part during package construction; `packages/tofu-media-studio/` is
 the thin Python bridge for asset materialisation, font subsetting and atomic
 publication. Shape ids are allocated by the Rust writer and recorded per
 element, so animation targets always name real `p:cNvPr/@id` values. Package
@@ -88,7 +88,6 @@ Gaps stated plainly:
 
 ## Tofu's vocabulary (page `motion`)
 
-```yaml
 motion:
   reveal: [points, chart]  # one click per step; a multi-paragraph text box
                            # reveals one paragraph per click
@@ -107,6 +106,6 @@ motion:
 
 `designs/slide-motion/` holds the LibreOffice-rendered pages of the
 three-page sample (`libreoffice-pages.png`) and its README with the import
-summary. `tests/slides/test_slides_motion.py` pins the generated XML. Its
+summary. the owning crate's test suite pins the generated XML. Its
 `test_libreoffice_imports_motion` repeats the LibreOffice import whenever
 `soffice` is on `PATH`.

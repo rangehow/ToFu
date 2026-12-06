@@ -83,12 +83,12 @@ classic mounted sidebar/canvas starts at
 and uses [`project.ts`](../../frontend/src/api/endpoint-registry/project.ts)
 for `/api/v4/project/coordination`, `/progress`, `/reports`, history and
 deliverables. The retained `lead-office` scene is not the mounted entry.
-[`project_brain.py`](../../routes/api_v1/project_brain.py) routes the requests;
-[`coordinator_progress.py`](../../lib/conversations/coordinator_progress.py)
+`project_brain.py` routes the requests;
+`coordinator_progress.py`
 owns the owner/project/binding-scoped CAS board and committed history delta.
-[`lead_deliverables.py`](../../lib/conversations/lead_deliverables.py) derives
+`lead_deliverables.py` derives
 deliverables from board/history, report Turns and artifacts;
-[`lead_turn_facts.py`](../../lib/conversations/lead_turn_facts.py) maintains a
+`lead_turn_facts.py` maintains a
 reconstructible Turn-delta/tombstone cache. Project Brain's append/fold event
 stream and conversation snapshot/event cursors are distinct logical
 contracts; push is an invalidation hint. `StorageClient` chooses **one**
@@ -272,7 +272,7 @@ clearly labeled derived summary.
 create a new child and require the existing project Python/Node dependencies.
 No dependency or browser installation is performed. The backend's explicit
 validity checks are exceptions rather than `assert` or an environment opt-out.
-[`isolation/verify_record.py`](isolation/verify_record.py) independently
+`isolation/verify_record.py` independently
 recalculates the four percentiles, order and selected source hashes from the
 retained stdout; it is a parser, not an independent security certification.
 It consumes paths named by its input and is not a filesystem sandbox: do not

@@ -318,6 +318,16 @@ pub fn retire_attempt_interrupted(
     if identity.owner_user_id == 0 || client.owner_id() != identity.owner_user_id {
         return Err(refused("Storage client owner does not match retire owner"));
     }
+    let mut projection = projection;
+    if cause != "user_abort" {
+        super::super::tool_effect::record_interrupted_file_effects(
+            &mut projection,
+            &identity.conversation_id,
+            &identity.turn_id,
+            &identity.attempt_id,
+            &identity.task_id,
+        );
+    }
     let target_revision = base_revision
         .checked_add(1)
         .ok_or_else(|| refused("Projection revision overflow during retirement"))?;
@@ -884,6 +894,36 @@ impl StorageV2DurableStore {
     }
 
     fn prepare_record(&self, event: &Value, terminal: Option<&Value>) -> Result<Value, StoreError> {
+        let effect = &event["executionEffect"];
+        let reference = &effect["reconciliation"];
+        let inspected = if self.worker_claim.is_some()
+            && event["type"] == "tool_effect"
+            && event["toolName"].as_str()
+                .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
+            && effect["scope"] == "attempt"
+            && effect["recovery"] == "reconcile"
+            && reference["kind"] == "project_file_write"
+            && reference["taskId"] == self.identity.task_id
+            && reference["changeId"].is_string()
+            && reference["changeId"] == effect["operationId"]
+        {
+            let owner = i64::try_from(self.identity.owner_user_id)
+                .map_err(|_| refused("Invalid file effect owner"))?;
+            let owner_scope = tofu_conversation_sync::turn_image::turn_image_owner_scope(
+                owner, &self.identity.conversation_id,
+            ).map_err(|error| refused(&error))?;
+            let mut event = event.clone();
+            event["executionEffect"]["inspection"] = json!({
+                "conversationId": self.identity.conversation_id,
+                "turnId": self.identity.turn_id,
+                "operationId": effect["operationId"],
+                "ownerScope": owner_scope,
+            });
+            Some(event)
+        } else {
+            None
+        };
+        let event = inspected.as_ref().unwrap_or(event);
         admit(event.clone()).map_err(|_| refused("Invalid contracted engine event"))?;
         for (key, expected) in [
             ("taskId", self.identity.task_id.as_str()),
@@ -972,7 +1012,9 @@ impl StorageV2DurableStore {
             || payload["user_id"] != self.identity.owner_user_id
             || row["task_id"] != self.identity.task_id
             || row["user_id"] != self.identity.owner_user_id
-            || event["type"] != "tool_effect" || event["toolName"] != "write_file"
+            || event["type"] != "tool_effect"
+            || !event["toolName"].as_str()
+                .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement)
             || effect["state"] != "entered" || reference["kind"] != "project_file_write"
             || reference["taskId"] != self.identity.task_id
             || effect["operationId"] != reference["changeId"]
@@ -1134,7 +1176,7 @@ fn prepared_file_projection_matches(turn: &Value, identity: &StorageIdentity, pa
     };
     let mut matches = rounds.iter().filter(|round| round["executionEffect"]["operationId"] == effect["operationId"]);
     matches.next().is_some_and(|round| {
-        round["toolCallId"] == event["toolCallId"] && round["toolName"] == "write_file"
+        round["toolCallId"] == event["toolCallId"] && round["toolName"] == event["toolName"]
             && round["taskId"] == identity.task_id && round["status"] == "running"
             && round["executionEffect"] == *effect
     }) && matches.next().is_none()

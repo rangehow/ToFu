@@ -1,6 +1,6 @@
 # Skill library and filesystem scope
 
-Owner: `lib/skills/settings.py`, `lib/skills/registry.py`,
+Owner: `lib/skills/`, `lib/skills/`,
 `frontend/src/features/skills/{library,panel,package-install-panel}.ts`.
 Wire ownership remains the skills route metadata and generated
 `contracts/api_endpoint_index_v1.json`.
@@ -19,7 +19,7 @@ The settings library enumerates the authenticated owner's added projects using
 the existing recent-project repository, plus the owner's personal skill store.
 “Add project directory” registers a directory in that same navigation history;
 it does not attach the directory to a conversation. Discovery scans only the
-roots declared in `lib/skills/paths.py`, never arbitrary sibling directories or
+roots declared in `lib/skills/`, never arbitrary sibling directories or
 the machine's home on behalf of every web user. Refresh reports partial source
 failures and keeps the successful sources visible.
 
@@ -78,11 +78,11 @@ Sources: [Codex skills](https://learn.chatgpt.com/docs/build-skills),
 
 ## Verification
 
-`tests/skills/test_skills_api_split.py` exercises exact-source mutations,
+the owning crate's test suite exercises exact-source mutations,
 no-default-project behavior, duplicate listing and physical project moves.
 `frontend/src/features/skills/panel.test.ts` exercises cross-project discovery,
 filtering, global-only movement confirmation, cancellation, teardown and partial
-errors. `tests/skills/test_skill_global_policy.py` pins global precedence and
+errors. the owning crate's test suite pins global precedence and
 promotion.
 The existing skill-channel, owner-vault, attached-root, installer and API parity
 suites protect runtime visibility and shared package boundaries.

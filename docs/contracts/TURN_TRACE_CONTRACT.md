@@ -2,11 +2,11 @@
 
 本文是「一次运行每阶段花了多久、用户当时看到了什么提示、浏览器是否真的及时收到并绘制」
 的事实源。机器可读线形由 `contracts/conversation_sync_v3.yaml` 的 `TurnTimingTrace`
-拥有；`lib/tasks_pkg/turn_trace.py` 负责投影，每个 generation attempt 是永久权威，
+拥有；`packages/tofu-turn-lifecycle/` 负责投影，每个 generation attempt 是永久权威，
 当前 Turn 只保留终态镜像，Request Inspector 通过 task id 读取并合并该文档。关键测试是
-`tests/turn_lifecycle/test_turn_trace.py`、
-`tests/turn_lifecycle/test_turn_event_carried_task_event.py`、`tests/turn_lifecycle/test_turn_runtime_perception_commit.py`
-和 `tests/frontend/test_frontend_conversation_surface_vite.py`。
+the owning crate's test suite、
+the owning crate's test suite、the owning crate's test suite
+和 the owning crate's test suite。
 
 ---
 
@@ -43,13 +43,13 @@ SQL 和原生 `event.list(payload_types=...)` 都在存储投影处省略不需�
 可证明的事件，并标 `clock-unavailable`。跨时钟域或混入旧事件标 `clock-domain-change`，
 不能将重启期间的墙钟间隔伪装为连续单调时间。完整终态快照无需热任务继续存在。
 
-`benchmarks/execution_clock.py` 离线测量捕获成本和事件增长：Python 3.12.13 的五次
+`benchmarks/` 离线测量捕获成本和事件增长：Python 3.12.13 的五次
 100,000 事件样本中，事件复制加打点的中位数为 503.7 ns；每个 delta 的紧凑 JSON
 增加 30 字节。时钟身份每任务只分配一次，结构边界携带来源。现有事件队列/回放的
 字节上限同时计入这些字段，时钟不创建新线程、队列、定时器或持久化实体。
 HTTP 入口复用中间件已有的配对时间；额外持有一个请求级整数，无新增 resident 队列。
 同样五次 100,000 样本中，从捕获时间构造一个时钟（含 UUID）的中位数为 2384.0 ns，
-每次新执行仅构造一次；`benchmarks/execution_clock.py` 同时复测这项开销。
+每次新执行仅构造一次；`benchmarks/` 同时复测这项开销。
 这些是局部测量，不是整段对话的延迟或存储容量结论。
 
 **用户感知只能由浏览器证明。** 会真正影响体验的 phase、终态和连接健康变化在
@@ -93,7 +93,6 @@ phase 回执按实际提示转换去重，连接状态按转换记录；失败�
 
 ## 2. 端点
 
-```
 GET /api/v1/tasks/<task_id>/trace        (scope: tasks)
 GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 ```
@@ -128,7 +127,6 @@ GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 
 ## 3. 线形（v1，`version: 1`；additive 演进，不 bump）
 
-```jsonc
 {
   "version": 1,
   "taskId": "…",
@@ -202,7 +200,7 @@ GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 `clockSkewSuspected`，不得把它当精确网络耗时。
 
 旧库兼容：attempt 追踪上线前持久化的回执行没有 `attemptId`。会话同步读取适配层
-（`lib/conversation_sync/service.py::_backfill_legacy_observation_attempt_ids`）在快照/分页
+（`packages/tofu-conversation-sync/::_backfill_legacy_observation_attempt_ids`）在快照/分页
 解码前把这些行的 `attemptId` 回填为空串，不回写存储；缺其他必填字段的行仍然解码失败。
 新写入的回执始终携带真实 `attemptId`。
 
@@ -229,7 +227,7 @@ GET /api/v1/tasks/by-conv/<conv_id>      (scope: tasks; discovery)
 | `flow_step` | `step_start` → `step_complete`（按 `node_id` 配对） | Flow 节点执行（Planner/Critic/…）；包裹子代理工作但只认领余量 |
 
 `admission_wait` 是唯一由**等待所有者产生的精确证据**折叠的等待段：
-`lib/project_mod/workspace_lease._publish_admission_wait` 在首次探测被阻塞时记下起点，
+`packages/tofu-project/` 在首次探测被阻塞时记下起点，
 在准入/取消/拒绝时把一条 `AdmissionWait` 交给显式观察端口
 `set_admission_wait_observer`（project_mod 不导入 tasks_pkg；由
 `lib.tasks_pkg.executor` 在导入时安装）；任务层用任务执行时钟
@@ -300,12 +298,12 @@ Flow step span 以 `node_id` 配对；引擎 walk 是顺序的，新 `step_start
 进入前，作为启动阶段不改变等待不变量）；按载荷 `roundNum` 加减一推算归属（回退标签和
 工具分配号会错，打开轮次天然精确）。
 
-重放证据：用 `debug/turn_trace_audit.py --events` 重新折叠 3 个完整导出的事件日志（1,500.3 s），
+重放证据：用 `debug/ --events` 重新折叠 3 个完整导出的事件日志（1,500.3 s），
 未归因 43.9 s → 0.0 s；llm 1,175.5 s → 1,090.6 s；wait 103.1 s → 101.9 s（执行队列不再计为
 重试）；新桶 orchestration 130.0 s = 启动 43.8 + 轮次准备 43.2 + 轮次结算 42.3 + 收尾 0.7。
 fold 中位数：1,466 行 21.7 ms → 21.8 ms，1,242 行 4.2 ms → 4.5 ms。启动推进只处理首个执行
 边界之前的行，轮次窗口为 O(轮次 + 请求)，无逐 token 工作。Spec：
-`tests/turn_lifecycle/test_turn_trace_orchestration.py`。
+the owning crate's test suite。
 
 ### 首 token 窗口与失败尝试
 
@@ -346,11 +344,11 @@ provider 尝试（网关挂起 2,000 s 后回 HTTP 504）、随后的退避和�
 重试帧会漏、存储等待和网络恢复帧会误判，子尝试自己的失败事件更精确）；未观测窗口仍计入 `ttftMs`
 （正是把故障时长记成首 token 的原问题）；用 `_dispatch` 的墙钟纳秒时间戳定位（与执行时钟不同域）。
 
-重放证据（`debug/turn_trace_audit.py --events`，同一导出事件分别用修改前/后的 fold）：`55f61236`
+重放证据（`debug/ --events`，同一导出事件分别用修改前/后的 fold）：`55f61236`
 （25 轮）桶与账本逐项不变，`ttftMs` 2,190,312 → 189,622 ms，`failedAttemptMs` 2,000,341 ms；R4 变为失败尝试
 2,000.341 s（504、`RateLimitError`、`stream.phase.retryGateway`）+ 退避 0.344 s + 重试首 token 11.056 s（与
 `_dispatch.ttft_ms` 11,056.322 一致）。`a88de93e`（补上同一终态边界）`ttftMs` 29,650,712 → 2,332,653 ms，末轮
-27,318 s 窗口标 `firstTokenUnobserved`。Spec：`tests/turn_lifecycle/test_turn_trace.py`。
+27,318 s 窗口标 `firstTokenUnobserved`。Spec：the owning crate's test suite。
 
 ### 严格账（契约不变量，CI 断言）
 
@@ -424,7 +422,7 @@ provider 尝试（网关挂起 2,000 s 后回 HTTP 504）、随后的退避和�
 原规则查找，完全无选择字段且有多个候选时拒绝猜测。审批和实际启动仍各自选择
 最早未匹配实例，相关 ID 重用不会覆盖旧 span。问题是先前每次进度、准入和完成
 都扫描整个未完成列表；仅改成生成器仍会随工具数量反复线性扫描。
-`benchmarks/turn_trace_compare.py` 保留冻结源码对照、106 组完整/有界/ledger 一致性
+`benchmarks/` 保留冻结源码对照、106 组完整/有界/ledger 一致性
 检查及交替采样。1,024 工具、4,462 事件的合成输入中，fold CPU 中位数由
 280.12 ms 降至 62.27 ms；单工具约 0.53 ms 持平，独立测量的临时分配峰值由
 5.81 MB 到 5.96 MB。索引随本次读取释放，不改变持久化大小或事件保留策略。

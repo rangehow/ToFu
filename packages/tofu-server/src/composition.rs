@@ -58,6 +58,11 @@ pub struct Composition {
     pub conversation_sse: bool,
     pub log_file: Option<PathBuf>,
     pub(crate) native_routes: Arc<NativeRoutes>,
+    #[cfg(unix)]
+    pub(crate) knowledge_enrichment: Option<(
+        Arc<crate::knowledge_enrichment::KnowledgeEnrichment>,
+        Arc<NativeExecution>,
+    )>,
     #[cfg(target_os = "linux")]
     resource_egress_resident_state: Option<PathBuf>,
     _storage: OpenedStorage,
@@ -202,6 +207,21 @@ pub fn compose_with_resident(
             .with_dispatch_effects(Arc::clone(&dispatch_effects)),
     };
     let routes = routes.with_project_root(crate::config::project_root());
+    #[cfg(unix)]
+    let (routes, knowledge_enrichment) = if let Some(client) = storage.client.as_ref() {
+        let owner = i64::try_from(client.owner_id()).ok().filter(|owner| *owner > 0);
+        if let Some(owner) = owner {
+            let worker = Arc::new(crate::knowledge_enrichment::KnowledgeEnrichment::new(
+                client.clone(), config.data_dir.clone(),
+            ));
+            (routes.with_knowledge_enrichment_wake(owner, worker.wake.clone()),
+                Some((worker, execution.clone())))
+        } else {
+            (routes, None)
+        }
+    } else {
+        (routes, None)
+    };
     let routes = match std::env::var("TOFU_SUPERVISOR_PORT")
         .ok()
         .and_then(|value| value.trim().parse::<u16>().ok())
@@ -342,6 +362,8 @@ pub fn compose_with_resident(
         conversation_sse: storage.client.is_some(),
         log_file: None,
         native_routes: routes,
+        #[cfg(unix)]
+        knowledge_enrichment,
         #[cfg(target_os = "linux")]
         resource_egress_resident_state,
         _storage: storage,

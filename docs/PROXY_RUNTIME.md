@@ -42,7 +42,7 @@ HTTP exclusively. The machine contract is
 
 Problem: directory browsing had separate HTTP/RPC validation, so transport
 selection changed whether malformed paths failed before filesystem access.
-Decision: both adapters use `lib/project_contracts/browse.py`; the HTTP
+Decision: both adapters use lib/project_contracts/browse.py; the HTTP
 schema derives from that lightweight owner without importing filesystem/tool
 services. Blank/null paths retain the home view; other
 paths admit at most 4096 characters and no NUL. `showHidden` requires a boolean.
@@ -232,7 +232,7 @@ existing reconnect without awaiting transport close. A delayed or throwing
 `close()` cannot strand work, and late old-socket callbacks cannot settle a new
 socket's requests. Temporary server close code 1011 reconnects; intentional 1000
 and policy refusal 1008 do not schedule a retry. A server-side release (receive
-idle, backlog overflow, shutdown) therefore closes with 1001 (`routes/push.py`
+idle, backlog overflow, shutdown) therefore closes with 1001 (`packages/tofu-front-rs/host/src/routes/`
 `PUSH_SERVER_RELEASE_CLOSE_CODE`) so a page that is still alive reconnects and
 reconciles; a peer close cancels the handler first. Visible activation, `online`,
 and `pageshow` provide fresh connection demand after a clean close or a delayed
@@ -295,8 +295,8 @@ repository, is lost on an IDE upgrade and needs an IDE restart; `/absproxy/`
 would require the app to serve every page under the port prefix; a `%`-free
 wire encoding of `streams` (base64url) changes the contract for every client;
 decoding every query arg twice corrupts correctly encoded values containing
-`%`. Specs: `tests/diagnostics/test_request_parser.py` and
-`tests/conversation/test_conversation_sync_multiplex.py`.
+`%`. Specs: the owning crate's test suite and
+the owning crate's test suite.
 
 ## WebSocket encoding responsiveness
 
@@ -308,7 +308,7 @@ Those observations identify a server contributor, not the user's full network
 path. The authenticated forwarded URL could not be measured from the diagnostic
 client (outer proxy returned 401).
 
-**Decision:** `lib/http_transport/websocket_fairness.py` adapts the existing
+**Decision:** `packages/tofu-server-platform/src/http_transport/` adapts the existing
 Hypercorn application/send boundary per stream, for H1 and H2. Messages of at
 least 64 KiB bytes/characters encode in the serving loop's existing demand
 executor; small control frames keep the synchronous fast path. This threshold
@@ -321,12 +321,12 @@ owner checks, inbound message bounds and upstream flow control remain intact.
 No new pool, timer, cache or durable state is added: a socket owns two async
 locks and at most one encoding future/borrowed payload while sending.
 
-Verification: `tests/server/test_websocket_send_fairness.py` exercises real H1/H2
+Verification: the owning crate's test suite exercises real H1/H2
 sockets, compressed/uncompressed text and binary, Unicode, simultaneous sends,
 protocol ping, cancellation, encoder failure and disconnect delivery. The old
 encoder fails the heartbeat-progress and serving-thread assertions.
 
-Run `python3 benchmarks/websocket_encoding.py` for a storage-free ABBA comparison:
+Run `python3 benchmarks/` for a storage-free ABBA comparison:
 independent client/server loops, seed 27, four identical 2 MiB messages per leg,
 exact decoded equality, compressed wire bytes and concurrent application pings.
 On 2026-10-27, synchronous legs had maximum ping RTTs of 428.56/439.39 ms;
@@ -475,16 +475,16 @@ independent configurations, port isolation, errors and reversible installation.
 
 The focused budget guards are:
 
-- `tests/static_serving/test_static_mirror.py`
-- `tests/storage/test_credential_validation_budget.py`
-- `tests/auth/test_credential_touch_operation.py`
-- `tests/server/test_api_transport_constrained_proxy.py`
-- `tests/api/test_api_transport_control_rpc.py`
-- `tests/frontend/test_push_control_rpc_frontend.py`
-- `tests/control_rpc/test_control_rpc.py`
-- `tests/project_mod/test_project_browse_resource_budget.py`
-- `tests/proxy/test_proxy_project_browse_cache.py`
-- `tests/proxy/test_proxy_background_budget.py`
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
+- the owning crate's test suite
 
 In browser network diagnostics, a cold constrained page should show reads
 starting immediately (no client-side queue) with only explicitly marked
@@ -559,7 +559,7 @@ client close. Explicit HTTP close and idle expiry share this policy; complete
 Existing abandoned sockets whose server descriptors were already released
 cannot be retroactively reclaimed by this owner.
 
-The standard-library `tofu_db/_loopback.py` recovers only Linux pre-dispatch
+The standard-library `packages/tofu-db/` recovers only Linux pre-dispatch
 allocation errors to the same numeric endpoint from an independent loopback
 source within the original deadline; probes, manager control, and storage
 protocols share that boundary.

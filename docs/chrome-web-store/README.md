@@ -35,7 +35,7 @@
 >   `tofu-browser-bridge-5.9.4-store.zip` (bundled worker modules, `<all_urls>`).
 > - `frame_authority` checks the selected frame URL and pins its Chrome document
 >   ID. It reuses `webNavigation` and `scripting`; no permission is added.
-> - `tests/release/test_chrome_store_manifest_parity.py` — 25/25, and it DERIVES the
+> - the owning crate's test suite — 25/25, and it DERIVES the
 >   required permissions from the extension's real `chrome.*` calls, so it
 >   keeps this kit honest while it sits idle.
 >
@@ -83,7 +83,7 @@ both.
 | `LISTING.md` | Store-listing copy: name, summary, full description, category, language. Used by both stores. |
 | `PERMISSIONS_JUSTIFICATION.md` | Per-permission justification text — one box per declared permission on both dashboards. Also records which permissions the store build drops, and why. |
 | `PRIVACY.md` | Privacy-policy page content + the exact answers for the data-usage disclosure form. Host it publicly and paste the URL into both dashboards. |
-| `manifest.store.json` | The **trimmed** manifest for the store build — only the permissions the code actually calls. Kept in step with `browser_extension/manifest.json` by `tests/release/test_chrome_store_manifest_parity.py`. |
+| `manifest.store.json` | The **trimmed** manifest for the store build — only the permissions the code actually calls. Kept in step with `browser_extension/manifest.json` by the owning crate's test suite. |
 | `ASSETS_CHECKLIST.md` | The exact image assets each store requires, with sizes and a screenshot shot list. |
 | `../../scripts/package_extension.sh` | Builds the upload `.zip` from `browser_extension/`, optionally swapping in `manifest.store.json`. |
 
@@ -112,8 +112,8 @@ Run the parity guard — it derives the required permission set from the
 extension's real `chrome.*` calls and cross-checks the manifests, the
 justification blocks and these docs:
 
-```bash
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python3 -m pytest tests/release/test_chrome_store_manifest_parity.py -q
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 It exists because the store manifest once omitted `downloads` while

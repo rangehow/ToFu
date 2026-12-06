@@ -2,10 +2,10 @@
 
 Authority record for the staged writing pipeline: `lib/longform/documents/`
 (stages, gates, rules, venue kits, render QA, review calibration),
-`lib/production/critic.py` (shared candidate critic and blind A/B),
-`scripts/document_pipeline.py` (CLI), `.agents/skills/document-pipeline/`
+`packages/tofu-server-platform/src/production/` (shared candidate critic and blind A/B),
+`scripts/` (CLI), `.agents/skills/document-pipeline/`
 (the skill other projects' Workers load) and
-`evaluations/paper_review_calibration/` (review-gate calibration).
+`evaluations/` (review-gate calibration).
 
 ## Problem
 
@@ -70,7 +70,7 @@ hashed only brief, kit, directives and rule ids.)
 
 **Model requests stay within the endpoint.** Every model call is measured
 before it is sent; a request over the endpoint's body cap
-(`lib/http_transport/body_policy.py` `DEFAULT_BODY_CAP`) is refused with the
+(`packages/tofu-server-platform/src/http_transport/` `DEFAULT_BODY_CAP`) is refused with the
 stage label and how to narrow it, instead of failing with HTTP 413. The
 evidence stage sends each cited source file as its cited span: the fact's
 `source.lines` (`"a-b"`, `[a, b]`, or `{path: span}`), otherwise the lines
@@ -84,7 +84,7 @@ drafted prose), a `gate` rule (enforced by the named stage gate), or a
 `checklist` item (the independent reviewer must mark it pass/fail with a
 quote; failures become revision findings). Writer prompts, reviewer
 checklists and gates all read the registry, and each rule records its origin.
-`scripts/document_pipeline.py rules <type>` prints them.
+`scripts/ rules <type>` prints them.
 
 | Owner correction | Rule | Enforcement |
 |---|---|---|
@@ -114,7 +114,7 @@ confirmation are listed in `02-dossier.md` and `manifest.json`
 (`awaiting_owner`) and cannot be written.
 
 **End-to-end research, figures, simulated CCF-A PC review, and conference slides.**
-Thin bridges inside `lib/longform/documents/` and `scripts/document_pipeline.py`
+Thin bridges inside `lib/longform/documents/` and `scripts/`
 connect the full CCF-A research lifecycle without duplicating engines (see
 [MECHANISM_ARCHITECTURE.md](MECHANISM_ARCHITECTURE.md)):
 
@@ -136,7 +136,7 @@ connect the full CCF-A research lifecycle without duplicating engines (see
   rendered PDF pages) + Senior Area Chair meta-review (`simulated_pc_review.{json,md}`).
 - `slides <paper_dir> --style academic`: converts the delivered paper and
   rendered figure PNGs into lossless verbatim `material` cards and calls
-  `lib/slides/recipe.py::build_deck_from_topic` to produce `conference_talk.pptx`.
+  `packages/tofu-media-studio/::build_deck_from_topic` to produce `conference_talk.pptx`.
 
 **My Context carries the owner's own cross-project directives.** Intake reads
 the owner's active owner-stated or verified My Context items (read-only,
@@ -196,7 +196,7 @@ existing draft's changed files, or every written section) and the full
 bibliography in `_run_deliver`, before any output file is written, and `_gate_deliver`
 re-checks the persisted rows, so an artifact without a pass cannot be
 delivered. No similarity/year threshold, feature switch, retry count or
-second parser is introduced; `tests/longform/test_document_references.py`
+second parser is introduced; the owning crate's test suite
 keeps 28/28 verification, year/author mutations, dead keys, retraction, an
 unreachable index and the existing local `\cite`-in-bib check.
 
@@ -218,7 +218,7 @@ and the style study kept its own number extractor. That extractor reported
 the style study's one "added number" (held-out unit C003cf5e3, arm B): the
 source wrote "Figure.1" and the revision "Figure 1", and the extractor
 skipped a digit after a period. The gate traces it, and
-`tests/longform/test_document_provenance.py` keeps that case with a
+the owning crate's test suite keeps that case with a
 mutation that must be refused. Alternatives considered: matching numbers
 against the evidence audit's claims only (misses table cells and counts the
 audit does not quote), and an LLM fact-checker (not deterministic; it can
@@ -249,7 +249,7 @@ Neither is in the shipped configuration's 52 revisions. 11 values traced by
 rounding, all "§6" written for a source "§6.1" (`rule_ab`, unit C6b934f47).
 This audit predates 2026-11-26, when the bibliography stopped being a numeric
 source; a number those runs sourced only from a bib field would now be
-unsourced. Re-run `scripts/document_pipeline.py provenance <workdir>` before
+unsourced. Re-run `scripts/ provenance <workdir>` before
 relying on these counts.
 
 **The A/B judge is style-blind; the reviewer reads the registry.** The
@@ -280,18 +280,18 @@ no A/B, but they never reach the judge either.
 **One judge for every quality A/B.** `_judge_pair` is the only judge of a
 quality comparison: revise adoption, delivery, the style studies
 (`validate.py drafts` and `rules` through `pipeline_judges`) and the
-figure/table before/after (`evaluations/figure_style_ab/`). A table or
+figure/table before/after (`evaluations/`). A table or
 figure pair is a pair of renders: a candidate `{"part": …, "images": [png]}`
 sends the same style-blind prompt followed by the images in candidate order.
 The rule-A/B study's own area-chair prompt was removed. A second judge with
 its own prompt measures something the delivery judge does not.
-`tests/longform/test_document_judge.py` refuses any other pairwise or
+the owning crate's test suite refuses any other pairwise or
 pick-a-version prompt in `lib/longform`, the CLI and those evaluations, and
 any `blind_pairwise` whose judge does not come from `_judge_pair`.
 Per-render rubric scores may be kept as diagnostics, never in a verdict.
 
 **Reviewer calibration.** The critique prompt (`review.py::review_messages`)
-asks for an `overall` 1–10 accept likelihood. `evaluations/paper_review_calibration/run.py`
+asks for an `overall` 1–10 accept likelihood. `evaluations/`
 sends the identical prompt over real ICLR 2025 submissions with public
 decisions (OpenReview data mirrored on Hugging Face; the OpenReview API itself
 returns a bot challenge from this host), picks the threshold maximizing
@@ -318,9 +318,9 @@ No new model run or oral prediction has been verified. See "Calibration result"
 below.
 
 **Shared critic.** The slides outline critic, the film script critic and the
-document pipeline now share `lib/production/critic.py`: `critic_prompt`
+document pipeline now share `packages/tofu-server-platform/src/production/`: `critic_prompt`
 (byte-identical prompt contract for the existing critics, specified by
-`tests/longform/test_document_pipeline.py`), `parse_critic_choice`, and
+the owning crate's test suite), `parse_critic_choice`, and
 `blind_pairwise`, which judges a candidate against a baseline twice with
 swapped positions under anonymous labels and prefers the candidate only when
 it wins both. One win each is `no preference`, returned with both orders'
@@ -328,7 +328,7 @@ scores, their totals over both orders and `position_bias` (the same position
 won twice). Documents pass whole texts (`digest_chars=None`); plan critics
 keep their original cut.
 
-**Reused owners.** Stage execution: `lib/production/stages.py`,
+**Reused owners.** Stage execution: `packages/tofu-server-platform/src/production/`,
 `workflows.py`. Compile: `lib.paper.latex_layout.compile_project`. Figure,
 font, DPI and source checks: `lib.paper.checks` (`run_source_checks`, and the
 new file-level `run_pdf_file_checks` beside `run_pdf_checks`). Literature
@@ -336,7 +336,7 @@ search: `lib.research.literature.AcademicDiscovery` with
 `lib.paper.arxiv.search_arxiv`. Network: `lib.http_transport.client`. Model
 calls: `lib.llm_dispatch.api.dispatch_chat` (CLI processes route it to the
 running server's OpenAI-compatible endpoint through the existing
-`evaluations/slides_bench/llm_bridge.py`, as the slides benchmark does).
+`evaluations/slides_bench/`, as the slides benchmark does).
 `run` launches through the common deliverable launcher (kind `document`,
 [`modules/production.md`](modules/production.md#headless-deliverable-launch-contract)):
 its preflight checks inputs, writable outputs and `latexmk` before the route
@@ -396,7 +396,7 @@ The other statuses are:
 `validate_catalogue` refuses an edition without these facts. Tests run it on
 the shipped file.
 
-Editions on 2026-11-18 (`scripts/document_pipeline.py venues` prints the live
+Editions on 2026-11-18 (`scripts/ venues` prints the live
 list):
 
 | Edition | Status | Kit (sha256 prefix) | Body pages (submission / camera-ready) | Required in the paper |
@@ -472,8 +472,8 @@ pass. Tests cover their composition and CLI policy propagation.
 **Consumer boundary.** This edition authority belongs to the staged document
 pipeline, not every paper compiler. Ordinary browser preview constructs
 `PaperBuildRequestV1` in `frontend/src/features/paper/preview-controller.ts`;
-`routes/api_v1/paper_builds.py` delegates it to
-`lib/paper/builds/service.py::start_preview`. Its optional `venue_year` field
+`packages/tofu-front-rs/host/src/routes/` delegates it to
+`packages/tofu-paper-build/::start_preview`. Its optional `venue_year` field
 enforces the conference year for a **local** ordinary preview: the handler
 reads template references (`\usepackage`, including a comma-separated package
 list, `\RequirePackage`, and included preambles via `\input`/`\include`)
@@ -489,14 +489,14 @@ refuse `venue_year` because their template is not readable on this host; they
 never accept and ignore it. The current browser controller does not set the
 field, so the user-facing preview asserts no year; direct API callers can. The
 preview still does not resolve page limits, tracks or submission readiness.
-`lib/tasks_pkg/handlers/paper_quality.py::_check_verdict`
+`packages/tofu-tasks-handlers/::_check_verdict`
 combines source QA and retained-build PDF checks, not edition conformance.
 Its passing headline is not proof of an exact-year template or conference
 submission eligibility. No conference-submission operation is provided by
 these boundaries. Adding one requires an explicit venue/year consumer contract,
 not an implicit latest-edition choice or a broader compiler-success gate.
 
-`tests/longform/test_venue_year_integration.py` exercises the existing retained
+the owning crate's test suite exercises the existing retained
 `neurips-2026` catalogue identity across December 31 / January 1: a synthetic
 brief with a valid blank prior PDF passes intake with zero errors, then normal
 render orchestration assembles the year-specific frame and reaches a compiler
@@ -657,10 +657,9 @@ rejects escaping paths; read-only audits must not write into formal sources.
 Knowledge's project gate checks the same things: vendored style-file hashes,
 no preamble geometry/font/spacing overrides, year-specific anonymous mode,
 page limit, exact headings, identity leaks, plus negative tests. This
-catalogue format and `scripts/document_pipeline.py conformance` are the
+catalogue format and `scripts/ conformance` are the
 general version, so a project needs no gate of its own. Its make target calls:
 
-```sh
 scripts/document_pipeline.py conformance <paper_dir> --venue icml --year 2027 \
     [--track T] [--paper-type P] [--stage submission|rebuttal|camera_ready] \
     [--main main.tex] [--identities "Name One,Name Two"] [--json]
@@ -670,7 +669,7 @@ Exit 0 conforms, 2 is refused or non-conforming; every row is printed.
 
 ### Freshness and updating a venue template
 
-`scripts/document_pipeline.py venue-freshness [edition …]` re-fetches every
+`scripts/ venue-freshness [edition …]` re-fetches every
 pinned edition's archive and every quoted rule page, and probes each edition's
 `newer_edition_probes` (a redirect to an old edition does not count). It also
 checks a moving kit branch's head (`upstream_head`; ACL's
@@ -704,9 +703,9 @@ review of the current CFP remains necessary.
    `superseded` once its cycle closes. For a venue that has only announced
    dates, use `unverified` unless an affirmative official statement proves the
    kit is not released; HTTP failure alone is never such proof.
-4. `scripts/document_pipeline.py venue-freshness <edition>` must print
-   `current`. `scripts/document_pipeline.py check-venue <edition>` must
-   compile the official sample. Run `tests/longform/test_venue_conformance.py`.
+4. `scripts/ venue-freshness <edition>` must print
+   `current`. `scripts/ check-venue <edition>` must
+   compile the official sample. Run the owning crate's test suite.
 
 Rejected alternatives:
 
@@ -806,7 +805,6 @@ checks what a section can prove, not how long it is.
 `appendix.json` (optional; required once the expanded source has an
 `\appendix`) declares every top-level appendix section:
 
-```json
 {"schema": "tofu.appendix-plan/v1",
  "sections": [
    {"id": "app:cells", "title": "Full per-cell results", "kind": "per-cell-results",
@@ -879,10 +877,10 @@ with `--writer-model` resumes from the failed stage.
 
 ## CLI
 
-`scripts/document_pipeline.py` is the only command-line entry point; it is a
+`scripts/` is the only command-line entry point; it is a
 thin wrapper over `lib/longform/documents/` and holds no stage or gate logic.
-`run` also uses the shared `lib/production/deliverable_launch.py` preflight and
-outcome taxonomy; `tex-check` uses `lib/paper/checks.py`. Run it from the Tofu
+`run` also uses the shared `packages/tofu-server-platform/src/production/` preflight and
+outcome taxonomy; `tex-check` uses `packages/tofu-paper/`. Run it from the Tofu
 checkout with `.venv/bin/python3`; the script puts the checkout first on
 `sys.path`.
 
@@ -916,11 +914,10 @@ From your paper directory (the one holding `main.tex`), with the running Tofu
 server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
 
 1. **Check the venue once:**
-   `cd $TOFU && .venv/bin/python3 scripts/document_pipeline.py check-venue icml-2027`.
+   `cd $TOFU && .venv/bin/python3 scripts/ check-venue icml-2027`.
    Exit 0 means the pinned official kit compiles here. Exit 2 prints the TeX
    errors, usually a missing TeX Live package (`tlmgr install <name>`).
 2. **Write `document_brief.json`** in the paper directory:
-   ```json
    {"type": "paper", "venue": "icml", "venue_year": 2027, "title": "…", "authors": "Anonymous",
     "topic": "search phrase for the closest 2025-2026 work",
     "novelty_queries": ["optional extra phrases"],
@@ -953,7 +950,7 @@ server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
    that contains every number). The dossier gate checks each number against
    its file. Without a dossier, the draft is the only evidence.
 4. **Run:**
-   `cd $TOFU && .venv/bin/python3 scripts/document_pipeline.py run <paper_dir> --draft main.tex`
+   `cd $TOFU && .venv/bin/python3 scripts/ run <paper_dir> --draft main.tex`
 5. **Read the exit code:**
 
    | Exit | Meaning | What to do |
@@ -962,7 +959,7 @@ server, TeX Live (`latexmk`) and poppler (`pdftotext`, `pdffonts`) on `PATH`:
    | 2 | A stage gate refused. The stage, its errors and `<paper_dir>/.pipeline/artifacts/` are printed | `evidence`: answer the experiment requests. `novelty`: sharpen the delta. `render`: fix the cited overfull box, page overrun or unreferenced figure. `blind`: the judge preferred your draft, or had no preference (one win each, often position bias); read `10-blind.md` for both orders' scores. Writer `content_filter`: rerun with `--writer-model` from another family. Then rerun; unchanged stages resume |
    | 2 | `timeout` or `harness_error` (printed with the outcome record) | A harness error is a defect: report it with `<workdir>/launch_result.json` |
    | 1 | `setup_error` or `infra_error`, before any model call when the preflight catches it: missing brief, dossier/draft or a file the brief names, unwritable workdir or `<paper_dir>/<output_dir>`, no `latexmk`; or an unreachable network route or model endpoint during the run | The CLI prints `setup error:` lines (a deliverable launch also records failed `preflight` rows in `<workdir>/launch_result.json`); fix and rerun |
-6. `scripts/document_pipeline.py status <paper_dir>/.pipeline` lists the stage
+6. `scripts/ status <paper_dir>/.pipeline` lists the stage
    artifacts and the model behind every call.
 
 ## Running it on a paper (any project)
@@ -972,7 +969,7 @@ needs read/write access to that directory only. Load the
 `document-pipeline` skill, or:
 
 1. In the paper directory, write `document_brief.json`:
-   `type` (`paper`), `venue` (one of `scripts/document_pipeline.py venues`), `title`, `authors`, `topic`,
+   `type` (`paper`), `venue` (one of `scripts/ venues`), `title`, `authors`, `topic`,
    optional `novelty_queries`, `audience`, `goal`, `voice`, `lang`,
    optional `page_limit` (body pages), `writer_model`, `judge_model` (a different
    model), `project_lead` (who receives experiment requests), `previous_pdf`
@@ -984,16 +981,16 @@ needs read/write access to that directory only. Load the
    (BibTeX file).
 3. Run, from the Tofu checkout, with TeX Live (latexmk; pgfplots/inconsolata
    when the paper uses them) and poppler on `PATH`:
-   `.venv/bin/python3 scripts/document_pipeline.py run <paper_dir>`.
+   `.venv/bin/python3 scripts/ run <paper_dir>`.
    Exit 0 = delivered to `<paper_dir>/<output_dir>/`; exit 2 = a gate refused,
    with the stage, errors and artifact folder printed. Fix the input (or answer
    the experiment requests) and rerun; unchanged stages resume.
-4. `scripts/document_pipeline.py status <workdir>` lists the stage artifacts.
+4. `scripts/ status <workdir>` lists the stage artifacts.
 
 The sample paper `tests/longform/fixtures/sample_paper/` is a complete,
 synthetic example of both input files. Its figure and blind-A/B baseline PDF
 are compiled, not committed: materialize a runnable copy with
-`.venv/bin/python3 tests/longform/fixtures/build_sample_paper.py <target_dir>`
+`.venv/bin/python3 tests/ <target_dir>`
 (add `--draft` for the existing-draft variant).
 
 ## Alternatives considered
@@ -1001,10 +998,10 @@ are compiled, not committed: materialize a runnable copy with
 - **A writing prompt template or a longer system prompt.** Rejected: it is
   the re-prompting the owner asked to end. Nothing checks it, so a correction
   can silently regress.
-- **A new document engine beside `lib/production`.** Rejected (principle 4):
+- **A new document engine beside `packages/tofu-server-platform/src/production/`.** Rejected (principle 4):
   it would duplicate checkpoints, retry and invalidation. The graph is a
   workflow declaration; only stage callbacks and gates are new.
-- **Extending `lib/longform/recipe.py` (topic → markdown report).** Rejected
+- **Extending `packages/tofu-research/` (topic → markdown report).** Rejected
   as the vehicle: it has no venue kit, render or review stages and its
   sections are web-research summaries. The new package lives beside it in the
   long-form owner and reuses the same workflow helpers.
@@ -1106,7 +1103,7 @@ so the outline, draft and revise prompts read them from the registry like
 every rule. The shipped `paper.style.*` rules, their effect sizes,
 exemplars, the skeletons and the validation are recorded in
 [PAPER_STYLE_EVIDENCE.md](PAPER_STYLE_EVIDENCE.md); the file is generated by
-`evaluations/paper_style_corpus/validate.py`, never edited by hand.
+`evaluations/paper_style_corpus/`, never edited by hand.
 
 **What the style evidence is worth (2026-11-18).** The powered validation is
 negative: the checklist does not make a judge separate award/high-citation
@@ -1124,12 +1121,12 @@ the same 26 units that selected them, and no preference on both real drafts
 
 ## Verification
 
-`tests/longform/test_venue_terms.py` specifies the per-paper venue terms:
+the owning crate's test suite specifies the per-paper venue terms:
 limits by paper type and stage, refusal of unpublished stages and unknown
 tracks, ICLR's exact exempt headings at subsection level, the NeurIPS track
 option, the pinned COLM tag, the kit-required package check and the brief's
 `paper_type`/`track`/`role` through intake and its gate.
-`tests/longform/test_document_pipeline.py` specifies rule application, every
+the owning crate's test suite specifies rule application, every
 stage gate, the critic contract, a full scripted run over the sample paper
 with a real TeX compile (delivery, resume without model calls), a blind
 refusal that delivers nothing, the page-limit bound, model provenance and no-silent-switch, and an
@@ -1142,8 +1139,8 @@ role=final render repair (5 references applied, 21 prose rewrites refused
 and listed), truthful dropped-patch reporting, cleveref lists, no-preference
 blind reporting, the style-blind A/B judge, cited excerpts of a
 multi-MB file and the pre-send body-cap refusal. Real fetch-and-compile per venue is
-`scripts/document_pipeline.py check-venue`, run by hand (network).
-`tests/longform/test_venue_conformance.py` specifies the registry (the shipped
+`scripts/ check-venue`, run by hand (network).
+the owning crate's test suite specifies the registry (the shipped
 catalogue validates and covers every supported venue; pinned kits verified
 byte-for-byte; regenerated GitHub snapshots accepted only by commit and file
 hashes), freshness (changed archive, vanished quote, newer edition, redirects
@@ -1159,14 +1156,13 @@ claim verification of historical CVPR assets or source-level `confYear`
 metadata; that requires a separately verified edition-specific field contract.
 `test_venue_terms.py` adds resolution refusals
 (missing year, unreleased year, unpinned, superseded) and the labelled draft.
-`tests/longform/test_document_provenance.py` specifies the provenance gate
+the owning crate's test suite specifies the provenance gate
 (the style-study case, rounding and percent records, layout vs content,
 deliver refusing before it writes, and bibliography metadata never sourcing a
-number); `tests/longform/test_document_appendix.py`
+number); the owning crate's test suite
 the appendix contract (schema refusals, source-derived sections, cover pages,
 body references, unplanned sections, the `NOT-MEASURED` marker, the
 mutation-sensitive table-to-data trace, wrong-column swaps in one row and in
 a 36-cell table, explicit `columns`/`key`, header inference, and the render
-gate refusing a mutated cell without a TeX compile); `tests/longform/test_document_judge.py`
-the single judge entry point and its image pairs. Neighbors: `tests/production/`,
-`tests/slides/` and `tests/motion_video/` critic users, `tests/paper/test_paper_quality.py`.
+gate refusing a mutated cell without a TeX compile); the owning crate's test suite
+the single judge entry point and its image pairs. Neighbors: the owning crate's test suite and the owning crate's test suite critic users, the owning crate's test suite.

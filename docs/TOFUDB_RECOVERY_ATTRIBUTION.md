@@ -119,7 +119,7 @@ boundary. A runtime optional observer still carries state and branches in an
 ordinary build. The non-default diagnostic feature keeps attribution available
 while compiling that observer state and environment/clock work out by default.
 
-Verify `recovery_profile` and `tests/startup_integrity.rs` in both default and
+Verify `recovery_profile` and the owning crate's test suite in both default and
 `recovery-profile` feature builds. The former must ignore a probe environment
 flag and preserve exact recovery; the latter checks exact sequential accounting,
 actual replay counts, and incomplete failed-open reports without changing the

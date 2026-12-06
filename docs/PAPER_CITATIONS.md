@@ -23,7 +23,7 @@ resolved against public scholarly indexes — the manubot model:
    from the OpenAlex record when no BibTeX source answers, appends the entry
    to the project .bib (deduplicated by key AND DOI), and inserts `\cite{key}`
    at a unique text anchor. Both mutations go through
-   `lib/project_mod/write_tools`, so they are journaled and undoable like
+   `packages/tofu-project/`, so they are journaled and undoable like
    every other agent edit.
 3. `paper_citation_audit` pages through parsed .bib entries against OpenAlex (DOI
    preferred, else title search with a 0.85 similarity floor), comparing title
@@ -59,7 +59,7 @@ insert-path integrity guarantee.
 
 ## Document pipeline delivery gate
 
-`lib/longform/documents/references.py` consumes this stack; it is not a second
+`packages/tofu-research/` consumes this stack; it is not a second
 verifier or parser. It calls `collect_entries` on the dossier + novelty
 bibliography and `verify_entries` on every key the delivered text cites, then
 requires every row to be `verified` with a title, ordered authors and year
@@ -144,7 +144,7 @@ process cache with per-owner TTL caches and move politeness delays into a
 per-owner request scheduler; the handler already threads `owner_user_id`
 through every entry point.
 
-Verify with `tests/paper/test_paper_citations.py`, `test_paper_citation_coverage.py`
+Verify with the owning crate's test suite, `test_paper_citation_coverage.py`
 and `test_paper_citation_paging.py` (network fully mocked at
 `lib.paper.citations.http_get`; mutations run against the real journaled
 write tools on tmp roots).

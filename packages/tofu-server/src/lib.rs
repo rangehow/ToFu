@@ -36,6 +36,8 @@ pub mod engine;
 pub mod execution;
 pub mod instance_lock;
 mod integration_service;
+#[cfg(unix)]
+mod knowledge_enrichment;
 pub mod lifecycle;
 pub mod logging;
 pub mod manager;

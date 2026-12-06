@@ -6,7 +6,7 @@ settlement owners rather than creating alternate provider semantics.
 
 ## Sub-agent model inheritance and AA evidence
 
-`lib/model_profiles` preserves a non-empty parent model for all delegation
+lib/model_profiles preserves a non-empty parent model for all delegation
 roles and tiers. Delegation does not authorize a cheaper model substitution;
 normal dispatch still enforces the owner, provider pin, and route eligibility.
 Explicit per-agent overrides remain caller-owned.
@@ -27,7 +27,7 @@ this policy does not add an independent health or cooldown system.
 
 ## Paired Kimi benchmark paths
 
-`evaluations/codex_kimi_proxy/` is a benchmark-only, one-request/one-Kimi-call
+`evaluations/` is a benchmark-only, one-request/one-Kimi-call
 Responses adapter, not a provider. It pins the Codex binary, keeps compaction
 client-local, normalizes tools, rejects unknown native types, and records raw
 wall, total proxy CPU, and pure translation CPU separately; compact requests
@@ -49,8 +49,8 @@ is never proxy-adjusted, and failed outer attempts remain in the same ledger.
 
 The classic local-model flow is operator-driven: the user starts vLLM, SGLang,
 Ollama, or llama.cpp and configures its v2 Connection in Settings, or lets
-`lib/llm_dispatch/autodiscover_local.py` sweep well-known loopback ports.
-`lib/local_serve/` adds the managed path: the user supplies a HuggingFace model
+`packages/tofu-llm-dispatch/` sweep well-known loopback ports.
+`packages/tofu-server-platform/src/local_serve/` adds the managed path: the user supplies a HuggingFace model
 directory or `.gguf` file and the chat agent drives this fixed pipeline through
 the `local_serve_*` tool family:
 
@@ -77,7 +77,7 @@ Ollama's KV lever is `OLLAMA_KV_CACHE_TYPE=q8_0`; llama.cpp uses `--ui-config`.
 Managed servers select available loopback ports and avoid conventional engine
 endpoints. Existing listeners and active/planned ledger endpoints are excluded.
 Installing packages and starting servers cross the approval boundary in
-`lib/tasks_pkg/tool_dispatch/_approval.py`; every subprocess wait is bounded,
+`packages/tofu-tasks-runtime/src/tool_dispatch/`; every subprocess wait is bounded,
 and OOM recovery may reduce memory pressure but never a safety property.
 Managed host processes are deliberately personal-mode only. Distributed mode
 fails closed until the host has an owner-aware resource scheduler and ledger;
@@ -87,13 +87,13 @@ Two sibling modules serve the choose-and-repair experience around the pipeline:
 `_catalog` is the curated open-model shortlist (1.7B–32B, purpose tags, HF BF16
 + GGUF variants) whose `evaluate_hardware` ranks feasible models against one
 hardware snapshot and whose `cloud_alternative` recommends DeepSeek V4 Flash
-(pulling live pricing from `lib/pricing`) when the machine can't comfortably
+(pulling live pricing from lib/pricing) when the machine can't comfortably
 run a capable model; `_diagnose` classifies a failed deployment's
 `last_error` + bounded log tail into known failure kinds (OOM, CUDA driver,
 architecture, disk, port, network, timeout, interruption) with concrete next
 steps and a retryable verdict, embedded in `deployment_status` so the chat
 tool and the Settings page relay identical guidance. The read-only surface
-for all three facets is `routes/api_v1/local_serve.py` (hardware /
+for all three facets is `packages/tofu-front-rs/host/src/routes/` (hardware /
 recommendations / deployments); every write stays with the approval-gated
 tool family.
 

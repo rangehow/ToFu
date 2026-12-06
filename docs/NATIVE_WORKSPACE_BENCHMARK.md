@@ -8,7 +8,6 @@ production default or replace the existing lane authority.
 
 Build the release measurement worker and run:
 
-```sh
 CARGO_TARGET_DIR=/tmp/tofu-native-workspace-target \
   cargo build --release --locked --manifest-path packages/tofu-workspace/Cargo.toml \
   --bin workspace_measure
@@ -57,7 +56,7 @@ Existing Git lane workflow, 100 files, three samples:
 Raw observations are retained in external `/tmp` report paths; those files
 and the local benchmark scripts are ignored by the repository's `/benchmarks/*`
 rule. The small 32-file smoke run is not a performance baseline. The checked-in
-self-check at `tests/meta/test_native_workspace_benchmark.py` covers canonical
+self-check at the owning crate's test suite covers canonical
 digest ordering, loud worker failure, and refusal to publish a malformed report.
 
 ## Interpretation and rejected shortcut

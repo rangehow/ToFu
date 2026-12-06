@@ -88,7 +88,6 @@ const CHUNK_LOGICAL_NAMESPACE: &str = "knowledge_chunks";
 const ASSET_LOGICAL_NAMESPACE: &str = "knowledge_assets";
 const SETTINGS_KEY: &[u8] = b"settings";
 const DOCUMENT_SEQUENCE_KEY: &[u8] = b"document_sequence";
-const CLAIM_STALE_SECONDS: f64 = 1800.0;
 
 const ENRICHMENT_STATUSES: [&str; 6] = [
     "not_requested",
@@ -1929,6 +1928,7 @@ pub enum KnowledgeRequest {
     AssetUpdate {
         asset_id: String,
         updates: Vec<(String, String)>,
+        expected_claim_updated_at: Option<f64>,
         chunk_content: Option<Value>,
         chunk_search_text: Option<Value>,
         now_unix_ms: u64,
@@ -2095,11 +2095,15 @@ impl KnowledgeRequest {
             Self::AssetUpdate {
                 asset_id,
                 updates,
+                expected_claim_updated_at,
                 chunk_content,
                 chunk_search_text,
                 now_unix_ms,
             } => {
-                if !valid_asset_id(asset_id) || updates.is_empty() || *now_unix_ms == 0 {
+                if !valid_asset_id(asset_id) || updates.is_empty() || *now_unix_ms == 0
+                    || expected_claim_updated_at
+                        .is_some_and(|value| !value.is_finite() || value <= 0.0)
+                {
                     return Err(invalid_input("invalid knowledge asset update"));
                 }
                 let mut bytes = asset_id.len();
@@ -2845,7 +2849,7 @@ fn asset_claim(
         return Ok(None);
     }
     let now = seconds(now_unix_ms);
-    let stale_before = now - CLAIM_STALE_SECONDS;
+    let stale_before = now - tofu_contracts::knowledge_enrichment::CLAIM_LEASE_SECONDS as f64;
     let entries = scan_prefix(
         database,
         transaction,
@@ -2889,6 +2893,7 @@ fn asset_update(
     transaction: &mut AuthorityTransaction,
     asset_id: &str,
     updates: &[(String, String)],
+    expected_claim_updated_at: Option<f64>,
     chunk_content: Option<&Value>,
     chunk_search_text: Option<&Value>,
     now_unix_ms: u64,
@@ -2896,6 +2901,11 @@ fn asset_update(
     let Some(mut asset) = read_asset_record(database, transaction, asset_id)? else {
         return encode_response(&json!({ "updated": false }));
     };
+    if expected_claim_updated_at.is_some_and(|expected| {
+        asset.enrichment_status != "running" || asset.updated_at != expected
+    }) {
+        return Err(conflict("Knowledge asset claim changed before settlement"));
+    }
     let Some(document) = read_document_record(database, transaction, &asset.document_id)? else {
         return Err(invalid_data(
             "knowledge asset references a missing document",
@@ -3481,6 +3491,7 @@ pub(crate) fn execute(
         KnowledgeRequest::AssetUpdate {
             asset_id,
             updates,
+            expected_claim_updated_at,
             chunk_content,
             chunk_search_text,
             now_unix_ms,
@@ -3489,6 +3500,7 @@ pub(crate) fn execute(
             transaction,
             asset_id,
             updates,
+            *expected_claim_updated_at,
             chunk_content.as_ref(),
             chunk_search_text.as_ref(),
             *now_unix_ms,

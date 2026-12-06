@@ -2,7 +2,7 @@
 
 The SQLite write front may run on a measured-local filesystem while the
 durable truth stays on the persistent data dir as a continuously-shipped
-shadow (`data/fastpath-shadow/`). See `lib/storage_authority_sql/fastpath.py` for
+shadow (`data/fastpath-shadow/`). See `packages/tofu-sql-authority/` for
 the design invariants. SQLite's own [WAL documentation](https://sqlite.org/wal.html)
 also treats a network filesystem as outside WAL's supported topology; Tofu's
 single-host preflight reduces risk but does not turn network fsync tail latency
@@ -22,7 +22,7 @@ free space, insufficient measured win) leaves the authority on the data dir
 exactly as before. Check `system.metrics` → `fastpath` for the verdict and
 the measured numbers.
 
-`server.py`'s dotenv phase applies an explicit fastpath choice before the
+The launcher's dotenv phase applies an explicit fastpath choice before the
 Sidecar boots; the code default stays `off`. Auto discovery may reuse a
 surviving deployment-keyed temporary front for compatibility, but it never
 creates or restores an absent implicit `/tmp` front. Container recreation
@@ -34,8 +34,8 @@ If a durable shadow exists but no front can be selected, startup fails closed
 instead of opening the stale pre-fastpath `data/tofu.db`. To leave fastpath,
 stop Tofu and run:
 
-```bash
-python3 scripts/storagectl.py retire-fastpath --confirm
+```sh
+tofu-sql-authority retire-fastpath --confirm
 ```
 
 The offline command first prefers the uniquely verified surviving local front,
@@ -157,12 +157,12 @@ file and byte counts are exported in the shipper metrics.
 
 ## Recommended activation sequence for a large authority
 
-1. Keep `TOFU_STORAGE_FASTPATH=off` and run the read-only
-   `python3 scripts/storage_deep_clean.py --analyze`.
+1. Keep `TOFU_STORAGE_FASTPATH=off` and inspect the authority with
+   `tofu-sql-authority status`.
 2. Schedule downtime, stop Tofu, and run
-   `python3 scripts/storage_deep_clean.py --offline --confirm`. This compacts
-   the classic source first, verifies it, installs deferred performance
-   indexes, atomically publishes it, and retains the old file for rollback.
+   `tofu-sql-authority retire-fastpath --confirm`. It validates the surviving
+   front or durable shadow, copies and WAL-checkpoints the source, atomically
+   publishes `data/tofu.db`, and moves the old files under `data/backups/`.
 3. Start once on the classic authority and verify health, integrity, row parity,
    and representative conversations. Retain the rollback file until that
    verification is complete.

@@ -42,6 +42,5 @@ boundary, not a claim that all Tofu Git calls have been migrated.
 
 Verify with:
 
-```sh
 cargo test --locked --manifest-path packages/tofu-workspace/Cargo.toml
 ```

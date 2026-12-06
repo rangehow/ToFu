@@ -610,6 +610,7 @@ export interface WorkspaceMoveReviewRequest {
     destination_node: string;
     destination_directory: string;
     placement_digest: string;
+    workspace_exec?: true;
   };
 }
 

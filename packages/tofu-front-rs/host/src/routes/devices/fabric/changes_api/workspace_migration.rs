@@ -178,15 +178,36 @@ async fn config_for_move(
     let Some(review) = &record.workspace_move_review else {
         return Ok(config);
     };
-    verify_destination_offer(routes, record).await?;
+    verify_destination(routes, record).await?;
     review.stage_destination(config).map_err(Failure::Refused)
 }
 
-async fn verify_destination_offer(routes: &NativeRoutes, record: &ChangeRecord) -> Result<(), Failure> {
-    if let Some((share, path)) = record.workspace_move_review.as_ref()
-        .and_then(|review| review.destination_offer())
-    {
-        super::super::verify_native_workspace(routes, record.owner as i64, share, path, true)
+async fn verify_destination(routes: &NativeRoutes, record: &ChangeRecord) -> Result<(), Failure> {
+    let move_review = record.workspace_move_review.as_ref();
+    let execution = record.workspace_execution_review.as_ref();
+    if move_review.is_some_and(|review| review.selection.workspace_exec) != execution.is_some() {
+        return Err(Failure::Refused("The destination execution review is missing or inconsistent.".into()));
+    }
+    let owner = record.owner as i64;
+    if let Some(execution) = execution {
+        if !cfg!(target_os = "linux") {
+            return Err(Failure::Refused("Workspace execution requires a Linux Home.".into()));
+        }
+        if let Some(share) = execution.native_share() {
+            super::super::verify_native_workspace(routes, owner, &share, &execution.path, true)
+                .await?
+                .map_err(Failure::Refused)?;
+            #[cfg(target_os = "linux")]
+            routes.workspace_execution_link(owner, share.node_id.as_str()).await.map_err(|error| {
+                if error.kind() == io::ErrorKind::PermissionDenied {
+                    Failure::Refused(error.to_string())
+                } else {
+                    Failure::CopyUnavailable(error.to_string())
+                }
+            })?;
+        }
+    } else if let Some((share, path)) = move_review.and_then(|review| review.destination_offer()) {
+        super::super::verify_native_workspace(routes, owner, share, path, true)
             .await?
             .map_err(Failure::Refused)?;
     }
@@ -302,6 +323,13 @@ async fn settle(
             match placement
                 .revalidate(&current, copy, now())
                 .and_then(|()| placement.apply(&mut config))
+                .and_then(|()| {
+                    let Some(execution) = &record.workspace_execution_review else { return Ok(()); };
+                    if !execution.matches_workspace_move(&placement) {
+                        return Err("The destination changed since execution was approved.".into());
+                    }
+                    execution.apply_to(&mut config, now())
+                })
             {
                 Ok(()) => {
                     let io = MoveIo::bind(
@@ -368,7 +396,7 @@ async fn settle(
     } = record.settlement.clone()
     {
         if verified_here {
-            verify_destination_offer(routes, &record).await?;
+            verify_destination(routes, &record).await?;
         } else {
             let (current, revision) = load_config(routes, owner).await?;
             // A changed revision can include our own committed cutover. The

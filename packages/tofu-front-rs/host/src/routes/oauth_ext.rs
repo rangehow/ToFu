@@ -13,7 +13,7 @@
 //! - `POST` `/api/v4/oauth/accounts/commands`
 
 use crate::auth::AuthContext;
-use crate::routes::http_client::request_bytes;
+use super::oauth_reachability::{self, OAuthEndpoint};
 use crate::routes::{
     is_strict_int, json_bytes_response, now_seconds, parse_json_body, query_param, require_owner_id,
     v4_bad_request, v4_conditional_read_response, v4_forbidden, v4_json_response, v4_storage_problem,
@@ -358,42 +358,13 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            let probe = |url: &'static str| async move {
-                match request_bytes("GET", url, &[], None, 8, false, 64 * 1024).await {
-                    Ok(r) => {
-                        let location = r.headers.get("location").cloned().unwrap_or_default();
-                        let body_prefix: String =
-                            String::from_utf8_lossy(&r.body).chars().take(500).collect();
-                        let blocked = (r.status == 302
-                            && location.contains("unavailable-in-region"))
-                            || body_prefix.contains("unsupported_country_region_territory");
-                        let detail: String = if r.status == 302 {
-                            location.chars().take(200).collect()
-                        } else {
-                            body_prefix.chars().take(200).collect()
-                        };
-                        json!({
-                            "url": url,
-                            "status": r.status,
-                            "reachable": !blocked,
-                            "blocked": blocked,
-                            "detail": detail,
-                        })
-                    }
-                    Err(e) => json!({
-                        "url": url,
-                        "status": Value::Null,
-                        "reachable": false,
-                        "blocked": false,
-                        "error": e.detail,
-                    }),
-                }
-            };
+            let network = routes.oauth_reachability.as_deref();
+            let owner = u64::try_from(owner).expect("repository owner is positive");
             let (ct, ca, xt, xa) = tokio::join!(
-                probe("https://platform.claude.com/v1/oauth/token"),
-                probe("https://claude.ai/"),
-                probe("https://auth.openai.com/oauth/token"),
-                probe("https://auth.openai.com/"),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::ClaudeToken),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::ClaudeAuth),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::CodexToken),
+                oauth_reachability::probe(network, owner, OAuthEndpoint::CodexAuth),
             );
             let mut results = Map::new();
             results.insert("claude_token".to_owned(), ct);
@@ -879,7 +850,7 @@ pub(crate) async fn handle(
                     request_id,
                 ));
             }
-            if matches!(action, "rename" | "default") {
+            if matches!(action, "rename" | "default" | "remove") {
                 return account_metadata::handle(routes, method, path, request_id, owner, auth_ctx, &parsed)
                     .await;
             }

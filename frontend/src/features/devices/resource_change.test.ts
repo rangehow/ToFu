@@ -261,6 +261,10 @@ it('reviews the workspace destination and displays the verified move receipt', a
       source: { node: 'home', name: 'Tofu Home', path: '/srv/project' },
       destination: { node: 'backup', name: 'Backup server', path: '/archive/project' },
     },
+    workspace_execution_review: {
+      node_id: 'backup', path: '/archive/project',
+      addresses: ['tofu://workspace/project/files/', 'tofu://workspace/other/files/'],
+    },
   };
   const confirm = vi.fn().mockResolvedValue({
     ...draft, state: 'applied', revision: 5,
@@ -276,13 +280,15 @@ it('reviews the workspace destination and displays the verified move receipt', a
     await vi.waitFor(() => expect(document.body.textContent).toContain('Backup server · /archive/project'));
     expect(document.body.textContent).toContain('Tofu Home · /srv/project');
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceMoveRegisterDestination'));
+    expect(document.body.textContent).toContain(t('devicesPage.change.workspaceExecutionReview'));
+    expect(document.body.textContent).toContain('tofu://workspace/other/files/');
     expect(document.body.textContent).toContain('tofu://workspace/project/files/');
     expect(confirm).not.toHaveBeenCalled();
     Array.from(document.querySelectorAll('button'))
       .find(button => button.textContent === t('devicesPage.wizard.confirm'))!.click();
     await vi.waitFor(() => expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes')));
     expect(document.body.textContent).toContain(t('devicesPage.change.workspaceBytes'));
-    expect(confirm).toHaveBeenCalledWith(draft.id);
+    expect(confirm).toHaveBeenCalledWith(draft.id, { workspace_exec: true });
     expect(refresh).toHaveBeenCalledOnce();
   } finally {
     close();

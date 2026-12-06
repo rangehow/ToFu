@@ -78,6 +78,7 @@ pub mod myday;
 pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
+pub mod oauth_reachability;
 pub mod plan_quota_network;
 mod oauth_codex_store;
 mod oauth_device;
@@ -364,6 +365,7 @@ pub struct NativeRoutes {
     trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
     trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    oauth_reachability: Option<Arc<dyn oauth_reachability::OAuthReachability>>,
     plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
@@ -496,6 +498,7 @@ impl NativeRoutes {
             trading_asset_search: None,
             trading_provider_history: None,
             colab_transport: None,
+            oauth_reachability: None,
             plan_quota_network: None,
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
@@ -659,6 +662,16 @@ impl NativeRoutes {
     pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
+        self
+    }
+
+    pub fn with_oauth_reachability(
+        mut self: Arc<Self>,
+        network: Arc<dyn oauth_reachability::OAuthReachability>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("native routes are configured before serving")
+            .oauth_reachability = Some(network);
         self
     }
 

@@ -2115,7 +2115,7 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
 
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 
-    // Dynamic fallthrough: MCP add for `overleaf` proxies cleanly.
+    // With no resident settings owner, Overleaf saves must stay in Rust.
     let r = send_body(
         server.addr,
         "POST",
@@ -2124,9 +2124,10 @@ async fn wave5_new_domains_mcp_client_support_turn_review_proof_agents_and_oauth
         br#"{"name":"overleaf","transport":"stdio","command":"npx","args":[],"enabled":false}"#,
     )
     .await;
-    assert_eq!(r.status, 200);
-    assert_eq!(r.json()["data"]["proxied"], 1);
-    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(r.status, 409, "{}", r.text());
+    assert_eq!(r.json()["code"], "mcp_live_state_unavailable");
+    assert_eq!(r.headers.get("x-proxied-by"), None);
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

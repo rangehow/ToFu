@@ -97,6 +97,7 @@ fn live_search_depth_cases() {
     {
         let case_root = root.join(case.id);
         let archive_root = case_root.join("archive");
+        fs::create_dir_all(&case_root).unwrap();
         let config = WebToolConfig {
             search_enabled: true,
             home_resources: Some(HomeResourceEndpoint {

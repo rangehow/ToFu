@@ -2164,6 +2164,36 @@ impl SearchRuntime {
     //  Async Multi-Engine Web Search Orchestrator
     // ═══════════════════════════════════════════════════════
 
+    /// Run one of the keyless structured APIs as a normal search engine. The
+    /// vertical parsers already own endpoint formats and item normalization;
+    /// this adapter only projects their items into the shared engine row.
+    async fn search_vertical_engine(
+        &self,
+        kind: &str,
+        source: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<Vec<EngineRow>, String> {
+        let Some(record) = self.fetch_vertical(kind, query, &[]).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(record
+            .items
+            .into_iter()
+            .take(limit)
+            .map(|item| EngineRow {
+                title: item.title,
+                snippet: item.snippet,
+                url: item.url,
+                source: source.to_string(),
+                full_content: String::new(),
+                published_date: item.year,
+                upstream_engines: vec![source.to_string()],
+                engine_count: 1,
+            })
+            .collect())
+    }
+
     async fn search_engine(
         &self,
         name: &str,
@@ -2177,6 +2207,18 @@ impl SearchRuntime {
             "Brave" => self.search_brave(q, limit, freshness).await,
             "DuckDuckGo" | "DDG" => self.search_ddg(q, limit, freshness).await,
             "Marginalia" => self.search_marginalia(q, limit).await,
+            "Wikipedia" => {
+                self.search_vertical_engine("wikipedia", "Wikipedia", q, limit)
+                    .await
+            }
+            "HackerNews" => {
+                self.search_vertical_engine("hackernews", "Hacker News", q, limit)
+                    .await
+            }
+            "StackOverflow" => {
+                self.search_vertical_engine("stackoverflow", "Stack Overflow", q, limit)
+                    .await
+            }
             "EU Official Journal" => {
                 let Some(issue) = JournalIssue::from_query(&plan_query(q, &self.config.language))
                 else {
@@ -2506,6 +2548,7 @@ impl SearchRuntime {
             list.push("Brave".into());
             list.push("Marginalia".into());
             list.push("Mwmbl".into());
+            list.push("Wikipedia".into());
             let has_ashby_board = plan
                 .site_scopes
                 .iter()
@@ -2539,7 +2582,7 @@ impl SearchRuntime {
             })
             .flatten()
             .map(|index| engine_names.remove(index));
-        let (engine_outputs, deferred_probes) = if let Some(journal) = journal {
+        let (engine_outputs, deferred_engines) = if let Some(journal) = journal {
             let general = join_all(engine_names.into_iter().map(run_engine));
             let exact = run_engine(journal);
             tokio::pin!(exact, general);
@@ -2574,7 +2617,7 @@ impl SearchRuntime {
                 pending.push(async move { (index, future.await) });
             }
             let mut outputs = Vec::new();
-            let mut deferred_probes = Vec::new();
+            let mut deferred_engines = Vec::new();
             let mut got_usable = false;
             while let Some((index, (name, outcome))) = pending.next().await {
                 pending_probe.remove(&index);
@@ -2591,18 +2634,18 @@ impl SearchRuntime {
                     for (index, probe) in &pending_probe {
                         if *probe {
                             if let Some(name) = names_by_id.get(index) {
-                                deferred_probes.push(name.clone());
+                                deferred_engines.push(name.clone());
                             }
                         }
                     }
                     break;
                 }
             }
-            (outputs, deferred_probes)
+            (outputs, deferred_engines)
         };
 
         let mut diag = SearchDiagnostics::default();
-        for name in deferred_probes {
+        for name in deferred_engines {
             diag.engine_unavailable
                 .entry(name)
                 .or_insert_with(|| "recovery_pending".into());
@@ -3445,6 +3488,48 @@ mod tests {
             .fetch_page(&format!("{base}/redirect"), &FetchOptions::default())
             .await;
         assert!(cached.ok && cached.cached);
+    }
+
+    #[tokio::test]
+    async fn keyless_wikipedia_engine_returns_shared_rows() {
+        reset_engine_health();
+        let base = spawn_mock_http(|req| {
+            let line = req.lines().next().unwrap_or("");
+            if line.contains("list=search") {
+                let body = r#"{"query":{"search":[{"title":"Rust (programming language)","snippet":"Rust is a general-purpose programming language"}]}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            } else {
+                let body = r#"{"query":{"pages":{"1":{"extract":"Rust is a general-purpose programming language."}}}}"#;
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                )
+            }
+        })
+        .await;
+        let mut config = RuntimeConfig::default();
+        config.safety.block_private_addresses = false;
+        config.endpoints.wikipedia_base_url = Some(base);
+        config.search_deadline_secs = 5;
+        let runtime = SearchRuntime::new(config).unwrap();
+        let result = runtime
+            .web_search(&SearchRequest {
+                query: "Rust programming language".into(),
+                engines: vec!["Wikipedia".into()],
+                fetch_pages: false,
+                ..SearchRequest::default()
+            })
+            .await;
+        assert_eq!(result.results.len(), 1);
+        assert_eq!(result.results[0].source, "Wikipedia");
+        assert!(result.results[0].url.contains("wikipedia.org/wiki/Rust"));
+        assert!(result.results[0].snippet.contains("general-purpose"));
+        reset_engine_health();
     }
 
     #[tokio::test]

@@ -227,6 +227,15 @@ Tests: `tests/agent_core/test_native_task_terminal.py`, `test_native_task_execut
 
 **Problem:** configured native text required a caller-written application projector, so the native entry did not supply ordinary live task/Turn delivery. **Decision:** `text_progress: true` selects `project_native_text` unless an explicit callback is supplied. It validates the owned live task, appends content or reasoning under the existing text lock, then publishes an ordinary delta through the public manager facade after releasing that lock. The native controller owns ordering and byte admission; producer acceptance does not imply durable Turn visibility. Existing coalescing may defer the projection until its next boundary, and the terminal writer joins delivery debt. Received paid text survives publication failure and an already-signaled Stop; reset generation is unchanged by deltas. **Alternatives considered:** a separate native queue or sequence ledger duplicates delivery authority; resetting each delta breaks generation semantics; holding the text lock during publication deadlocks snapshot consumers. No worker, buffer, persistent state or default execution selection is added. Verify default live events and terminal readback with the real native application test, plus ownership, failure and Stop unit cases.
 
+The scripted trading replay worker uses the same durable queue and claim
+heartbeat as the resident. The installed trading executable reads a job from
+the resident’s selected storage binding and revalidates the claim before
+each day. Its native replay transaction publishes each accepted daily
+receipt with its checkpoint. Recovery reopens the same scenario and visits
+the next unsettled day. The worker process keeps the optional trading
+engine outside the core executable. HTTP handlers admit and project the
+durable job, and storage protects lease ownership across resident restart.
+
 ## Selected native application checkpoints
 
 **Problem:** durable native rounds need the selected authority and terminal debt ordering without a Python journal. **Decision:** NativeCheckpointPolicy delegates load/begin/complete/finish to the existing embedded storage port on the supplied executor. Explicit recovery restores financial/time policy; cancellation joins physical calls and retains an acquired capability. The shared Rust journal fences terminal work; C ABI finish freezes status/Suspend before retries. Only completed Suspend plus Aborted preserves recovery, and release additionally requires the canonical terminal writer's accepted ACK. Failed/unknown acquisition or terminal save never grants takeover. Joined cleanup forgets volatile metadata and preserves the original exception. **Alternatives:** releasing before canonical commit opens unfinished task recovery; a Python transition owner duplicates Rust authority.

@@ -7189,6 +7189,8 @@
   "devicesPage.change.publicPageUrl": "Page URL",
   "devicesPage.change.sharePublicPageReview": "Home can read this exact public URL through paired nodes that share it. On confirmation, nodes that delegated public web access to this Home can also check and serve it.",
   "devicesPage.change.followDelegatedPageReview": "Home can read this exact public URL through paired nodes that already share it or delegate web access to this Home now or later. Providers can join after confirmation.",
+  "devicesPage.change.sharePublicPageFromSiteReview": "Use the existing site providers to serve this exact page.",
+  "devicesPage.change.followDelegatedPageFromSiteReview": "Use the existing site providers, including nodes that delegate public web access to this Home now or later, to serve this exact page.",
   "devicesPage.change.revokePublicPageReview": "Revoke the share for this exact public URL.",
   "devicesPage.change.serviceUrl": "Service endpoint",
   "devicesPage.change.awaiting": "Awaiting confirmation",
@@ -7495,5 +7497,11 @@
   "trading.endDate": "End date",
   "trading.navOrClose": "Close or NAV",
   "trading.openPrice": "Open price",
-  "trading.historyEmpty": "No archived market data for this period"
+  "trading.historyEmpty": "No archived market data for this period",
+  "trading.startReplay": "Run historical replay",
+  "trading.scenarioFile": "Scenario file (JSON)",
+  "trading.refreshReplay": "Refresh status",
+  "trading.replayQueued": "Queued",
+  "trading.replayCancelRequested": "Cancellation requested",
+  "trading.invalidScenarioFile": "Invalid JSON scenario file"
 }

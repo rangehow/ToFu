@@ -168,7 +168,25 @@ fn initialize(storage: Arc<StorageV2Client>) {
 }
 
 fn verify_after_restart(storage: Arc<StorageV2Client>) {
-    let repository = TradingRepository::register(storage).unwrap();
+    let repository = TradingRepository::register(Arc::clone(&storage)).unwrap();
+    let run_id = Uuid::from_u128(1).to_string();
+    let key = row_key(OWNER, "trading_replay_runs", &[json!(run_id)]).unwrap();
+    let fetch = |payload: Value| {
+        storage
+            .query(TRADING_GET, payload.as_object(), None, None)
+            .unwrap()
+    };
+    let status = fetch(json!({"key": key, "trading_replay_status_v1": true}));
+    let retained = fetch(json!({"key": key}));
+    assert_eq!(
+        status["document"]["row"],
+        json!({"run_id":run_id,"state":{"status":"running"}})
+    );
+    assert_eq!(status["document"]["owner_user_id"], OWNER);
+    assert_eq!(status["version"], retained["version"]);
+    assert!(retained["document"]["row"]["state"]["checkpoint"].is_string());
+    assert!(status.to_string().len() < retained.to_string().len());
+
     let row = repository.get(TABLE, &[json!(7)]).unwrap().unwrap();
     assert_eq!(row.version, 2);
     assert_eq!(row.data["asset_name"], "Rust");
@@ -785,5 +803,212 @@ fn tofudb_reads_retained_market_archive_after_restart() {
     tofudb(root.path(), |port| {
         let storage = client(StorageBackend::TofuDb, port, OWNER, Some(3));
         assert_archived_history(&TradingRepository::register(storage).unwrap());
+    });
+}
+
+fn verify_managed_replay(root: &Path, storage: Arc<StorageV2Client>, binding: &Path) {
+    use tofu_storage_client::trading_replay_job::{self as replay_job, WorkerOutcome};
+    use tofu_trading::session::{read_replay_day, read_replay_status};
+
+    let (_, configuration) = replay_input();
+    let run_id = Uuid::from_u128(300);
+    let run = run_id.to_string();
+    let (input_id, task_payload) = replay_job::payload(
+        json!({
+            "run_id": run, "config": configuration, "zero_cost": true,
+            "bars":[
+                {"symbol":"600519","date":"2024-01-05","open":10,"close":10},
+                {"symbol":"600519","date":"2024-01-08","open":15,"close":17},
+                {"symbol":"600519","date":"2024-01-09","open":12,"close":21}
+            ],
+            "decisions":{
+                "2024-01-05":[decision(Intent::Buy{amount:300.0})],
+                "2024-01-08":[decision(Intent::Sell)]
+            }
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    )
+    .unwrap();
+    assert_eq!(input_id, run);
+    let task = replay_job::task_id(OWNER, &run).unwrap();
+    let tenant = storage
+        .tenant_id()
+        .map(|id| id.to_string())
+        .unwrap_or_default();
+    let now = || {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+    };
+    let send = |operation: &str, id: &str, payload: Value| {
+        storage
+            .command(operation, payload.as_object(), Some(id), None)
+            .unwrap()
+    };
+    let enqueued = send(
+        "worker_job.enqueue",
+        "trading-replay-test-enqueue",
+        json!({"user_id":OWNER,"tenant_id":tenant,"task_id":task,"task_kind":replay_job::kind(),
+               "idempotency_key":task,"now_ms":now(),"payload":task_payload}),
+    );
+    assert_eq!(enqueued["job"]["taskId"], task);
+    let worker = "trading-replay-real-worker";
+    let claimed = send(
+        "worker_job.claim_next",
+        "trading-replay-test-claim",
+        json!({"user_id":OWNER,"worker_id":worker,"task_kinds":[replay_job::kind()],
+               "now_ms":now(),"lease_ms":60_000}),
+    );
+    assert_eq!(claimed["taskId"], task);
+    let fence = claimed["fencingToken"].as_u64().unwrap();
+    let witness = replay_job::authority_witness(&storage);
+    let run_process = |attempt: u64, binding_witness: &str| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_tofu-trading"))
+            .current_dir(root)
+            .arg(replay_job::worker_command())
+            .arg(binding)
+            .args([&task, worker, &attempt.to_string(), binding_witness])
+            .output()
+            .unwrap();
+        assert!(output.stdout.is_empty());
+        let code = output.status.code().unwrap();
+        WorkerOutcome::from_exit_code(code).unwrap()
+    };
+    assert_eq!(run_process(fence, "wrong-storage"), WorkerOutcome::Retry);
+    assert_eq!(run_process(fence + 1, &witness), WorkerOutcome::Retry);
+    let repository = TradingRepository::register(Arc::clone(&storage)).unwrap();
+    assert_eq!(read_replay_status(&repository, run_id).unwrap(), None);
+    assert_eq!(run_process(fence, &witness), WorkerOutcome::Completed);
+    let first = read_replay_day(&repository, run_id, date(5))
+        .unwrap()
+        .unwrap();
+    let settled = read_replay_day(&repository, run_id, date(9))
+        .unwrap()
+        .unwrap();
+    assert_eq!(settled.report["cash"], 940.0);
+    assert_eq!(settled.status, Status::Complete);
+    assert_eq!(run_process(fence, &witness), WorkerOutcome::Completed);
+    assert_eq!(
+        read_replay_day(&repository, run_id, date(5)).unwrap(),
+        Some(first)
+    );
+    assert_eq!(
+        read_replay_day(&repository, run_id, date(9)).unwrap(),
+        Some(settled)
+    );
+    let finished = send(
+        "worker_job.complete",
+        "trading-replay-test-completed",
+        json!({"user_id":OWNER,"task_id":task,"worker_id":worker,"fencing_token":fence,
+               "now_ms":now(),"terminal_status":"succeeded","result_ref":task,"error":{}}),
+    );
+    assert_eq!(finished["job"]["status"], "succeeded");
+    assert_eq!(run_process(fence, &witness), WorkerOutcome::Retry);
+}
+
+#[test]
+fn sqlite_runs_the_real_managed_replay_under_its_live_claim() {
+    let root = tempfile::tempdir().unwrap();
+    sqlite(root.path(), |port| {
+        let binding = sqlite_connection_file(root.path(), port);
+        verify_managed_replay(
+            root.path(),
+            client(StorageBackend::Sqlite, port, OWNER, None),
+            &binding,
+        );
+    });
+}
+
+#[test]
+fn tofudb_runs_the_real_managed_replay_under_its_live_claim() {
+    let root = tempfile::tempdir().unwrap();
+    drop(AuthorityDatabase::initialize(root.path()).unwrap());
+    tofudb(root.path(), |port| {
+        let binding = root.path().join("managed-storage.json");
+        std::fs::write(
+            &binding,
+            json!({"host":"127.0.0.1","port":port,"token":TOKEN,
+            "ownerId":OWNER,"tenantId":3})
+            .to_string(),
+        )
+        .unwrap();
+        verify_managed_replay(
+            root.path(),
+            client(StorageBackend::TofuDb, port, OWNER, Some(3)),
+            &binding,
+        );
+    });
+}
+
+#[test]
+fn managed_cancellation_retains_the_accepted_day_and_closes_the_next_step() {
+    use std::cell::Cell;
+    use tofu_trading::scenario::{run_controlled, ScenarioEvent};
+    use tofu_trading::session::{read_replay_day, read_replay_status};
+
+    let root = tempfile::tempdir().unwrap();
+    sqlite(root.path(), |port| {
+        let client = client(StorageBackend::Sqlite, port, OWNER, None);
+        let open =
+            || TradingRepository::register(Arc::clone(&client)).map_err(|error| error.to_string());
+        let (_, config) = replay_input();
+        let run_id = Uuid::from_u128(311);
+        let scenario = serde_json::to_vec(&json!({
+            "run_id":run_id.to_string(),"config":config,"zero_cost":true,
+            "bars":[
+                {"symbol":"600519","date":"2024-01-05","open":10,"close":10},
+                {"symbol":"600519","date":"2024-01-08","open":15,"close":17},
+                {"symbol":"600519","date":"2024-01-09","open":12,"close":21}
+            ],
+        }))
+        .unwrap();
+        let first = Cell::new(false);
+        let status = run_controlled(
+            &scenario,
+            open,
+            || Ok(!first.get()),
+            |event| {
+                if let ScenarioEvent::Day { receipt, .. } = event {
+                    assert_eq!(receipt.date, date(5));
+                    first.set(true);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(status, Status::Cancelled);
+        let repository = open().unwrap();
+        assert_eq!(
+            read_replay_status(&repository, run_id).unwrap(),
+            Some(Status::Cancelled)
+        );
+        assert!(read_replay_day(&repository, run_id, date(5))
+            .unwrap()
+            .is_some());
+        assert!(read_replay_day(&repository, run_id, date(8))
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            run_controlled(
+                &scenario,
+                open,
+                || Ok(true),
+                |event| {
+                    assert!(matches!(
+                        event,
+                        ScenarioEvent::Run {
+                            status: Status::Cancelled,
+                            ..
+                        }
+                    ));
+                    Ok(())
+                }
+            )
+            .unwrap(),
+            Status::Cancelled
+        );
     });
 }

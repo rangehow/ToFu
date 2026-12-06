@@ -196,8 +196,10 @@ its hash against durable state. It consumes a one-use gateway approval receipt
 bound to tool name, call ID and exact arguments. Manual approval displays generic
 argument risk fields; existing Auto mode policy can authorize writes. The SDK's
 `authorize` callback is the equivalent boundary for trusted embeddings, and must
-be implemented by the caller's policy rather than unconditionally accepting
-untrusted requests.
+be implemented by the caller's policy. The Rust MCP adapter forwards the
+actual typed protocol request ID with the authenticated actor and validated
+arguments. Embeddings use `invoke_for_call` for provider writes. A binding without
+a call identity cannot consume an approval.
 
 Before each external write, a CAS claim persists its intent and deadline. A lost
 response or checkpoint never triggers automatic replay. Status waits for live

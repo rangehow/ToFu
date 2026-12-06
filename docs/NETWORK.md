@@ -77,6 +77,11 @@ resident execution host passes its authenticated storage owner and settings
 directory when launching `tofu-mcp-host`. The child installs the native
 binding for outbound callbacks, rejects a different owner on its private
 control pipe, and continues to forward unrelated callbacks over that pipe.
+Trading catalogue and provider-history requests use the authenticated
+owner’s exact resource network client. The API accepts search terms, markets,
+security codes and dates. The market adapter owns the fixed Eastmoney origins,
+read-only request format and source-page validation.
+
 The resident replies to unbound network callbacks from older binaries with
 a handled error so they cannot silently fall back to direct egress.
 The same child uses the exact transport for the owner's GitHub outbox.

@@ -1237,8 +1237,16 @@ impl PublicWebReview {
         self.consumer.as_str() == "home" && !self.paired_nodes && self.reason == PublicWebReviewReason::ShareMissing
     }
 
-    pub fn advice(&self) -> Value {
-        let request = if self.reuse_existing_page {
+    pub(crate) fn paired_site_candidate(&self) -> Option<(&NodeId, String)> {
+        if !self.paired_nodes || self.reuse_site_following_delegation.is_none() {
+            return None;
+        }
+        let site = PublicWebShare::parse(&self.target, PublicWebScope::Site)?;
+        Some((&self.consumer, site.page().target().to_owned()))
+    }
+
+    pub(crate) fn intent(&self) -> ChangeIntent {
+        if self.reuse_existing_page {
             ChangeIntent::SetPublicWebAudience {
                 endpoint: self.target.clone(), scope: PublicWebScope::Page, paired_nodes: true,
             }
@@ -1250,14 +1258,17 @@ impl PublicWebReview {
             ChangeIntent::SharePublicPage {
                 endpoint: self.target.clone(), paired_nodes: self.paired_nodes, follow_delegated_providers: true,
             }
-        };
+        }
+    }
+
+    pub fn advice(&self) -> Value {
         json!({
             "state": "approval_required",
             "reason": self.reason,
             "consumer": self.consumer,
             "target": self.target,
             "protocol": self.protocol,
-            "review_request": request,
+            "review_request": self.intent(),
             "next_action": "Use resource_change with review_request to open the owner review for this public webpage.",
         })
     }

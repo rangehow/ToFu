@@ -203,7 +203,7 @@ fn archive_bar(row: &Map<String, Value>, date: &str) -> Option<ArchiveBar> {
     })
 }
 
-pub fn valid_trading_date(raw: &str) -> bool {
+fn date_fields(raw: &str) -> Option<(u16, u8, u8)> {
     let bytes = raw.as_bytes();
     if bytes.len() != 10
         || !bytes.iter().enumerate().all(|(index, byte)| match index {
@@ -211,26 +211,50 @@ pub fn valid_trading_date(raw: &str) -> bool {
             _ => byte.is_ascii_digit(),
         })
     {
-        return false;
+        return None;
     }
     // ASCII digits and delimiters were verified before slicing.
     let Ok(year) = raw[..4].parse::<u16>() else {
-        return false;
+        return None;
     };
     let Ok(month) = raw[5..7].parse::<u8>() else {
-        return false;
+        return None;
     };
     let Ok(day) = raw[8..].parse::<u8>() else {
-        return false;
+        return None;
     };
+    (day > 0 && day <= days_in_month(year, month)?).then_some((year, month, day))
+}
+
+pub fn valid_trading_date(raw: &str) -> bool {
+    date_fields(raw).is_some()
+}
+
+/// Previous calendar date of a validated four-digit trading date.
+pub fn previous_trading_date(raw: &str) -> Option<String> {
+    let (mut year, mut month, mut day) = date_fields(raw)?;
+    if day > 1 {
+        day -= 1;
+    } else {
+        if month == 1 {
+            year = year.checked_sub(1)?;
+            month = 12;
+        } else {
+            month -= 1;
+        }
+        day = days_in_month(year, month)?;
+    }
+    Some(format!("{year:04}-{month:02}-{day:02}"))
+}
+
+fn days_in_month(year: u16, month: u8) -> Option<u8> {
     let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
-    let last_day = match month {
+    Some(match month {
         2 => 28 + u8::from(leap),
         4 | 6 | 9 | 11 => 30,
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-        _ => return false,
-    };
-    (1..=last_day).contains(&day)
+        _ => return None,
+    })
 }
 
 fn price(value: Option<&Value>) -> Option<Option<f64>> {

@@ -130,3 +130,75 @@ async fn public_search_binds_the_owner_and_reports_partial_and_total_catalogue_f
         ]
     );
 }
+
+#[derive(Default)]
+struct History(std::sync::Mutex<Vec<(u64, String)>>);
+
+impl tofu_front_host::routes::trading_provider_history::TradingProviderHistoryPort for History {
+    fn history(
+        &self,
+        owner: u64,
+        request: tofu_contracts::generated_api_v1::GetTradingProviderMarketHistoryParams,
+    ) -> tofu_front_host::routes::trading_provider_history::ProviderHistoryFuture<'_> {
+        Box::pin(async move {
+            assert_eq!(
+                request.market,
+                tofu_contracts::generated_api_v1::TradingAssetMarket::Fund
+            );
+            assert_eq!(request.start_date, "2024-01-02");
+            assert_eq!(request.end_date, "2024-01-05");
+            self.0.lock().unwrap().push((owner, request.code.clone()));
+            Ok(serde_json::from_value(json!({
+                "code":request.code,"market":"fund","source":"eastmoney","price_basis":"published_nav",
+                "history":[{"date":"2024-01-05","nav":1.2,"open":null,"acc_nav":null,"change_pct":null}],
+            })).unwrap())
+        })
+    }
+}
+
+#[tokio::test]
+async fn provider_history_returns_owned_fund_observations_in_the_canonical_http_envelope() {
+    let port = Arc::new(History::default());
+    let routes =
+        NativeRoutes::with_store(Arc::new(NoStorage)).with_trading_provider_history(port.clone());
+    let call = |owner: i64| {
+        let routes = &routes;
+        async move {
+            let actor = AuthContext {
+                key_id: "history".into(),
+                name: "history".into(),
+                scopes: ["tasks", "agents:trading"]
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect(),
+                rate_limit_rpm: 0,
+                rate_limit_tpd: 0,
+                via_open_mode: false,
+                owner_user_id: Some(owner),
+                account_user_id: owner.to_string(),
+                tenant_id: None,
+            };
+            routes
+                .handle(
+                    &Method::GET,
+                    "/api/v4/trading/market/history",
+                    Some("code=000001&market=fund&start_date=2024-01-02&end_date=2024-01-05"),
+                    &HeaderMap::new(),
+                    Bytes::new(),
+                    Some(&actor),
+                    "history-fixture",
+                )
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(call(8).await.status(), StatusCode::FORBIDDEN);
+    assert!(port.0.lock().unwrap().is_empty());
+    let response = call(7).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let data: Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(data["data"]["price_basis"], "published_nav");
+    assert_eq!(data["data"]["history"][0].get("open"), Some(&Value::Null));
+    assert_eq!(*port.0.lock().unwrap(), [(7, "000001".into())]);
+}

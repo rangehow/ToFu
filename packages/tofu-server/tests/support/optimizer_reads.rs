@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 const OWNED: &str = "optimizer-owned-proposal";
 const FOREIGN: &str = "optimizer-other-proposal";
 const OWNER_TOKEN: &str = "tofu_live_optimizer_fixture_owner";
+const VIEWER_TOKEN: &str = "tofu_live_optimizer_fixture_viewer";
 const TENANT_TOKEN: &str = "tofu_live_optimizer_fixture_other_tenant";
 const LIST: &str = "/api/v4/optimizer/proposals";
 
@@ -36,9 +37,23 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
-            .env("TOFU_PROCESS_ROLE", "api");
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_OPTIMIZER_ENABLED");
     });
     assert_statuses(&server);
+    let optimizer_reads_before_run = || {
+        sidecar
+            .authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| op.starts_with("optimizer."))
+            .count()
+    };
+    let before_run = optimizer_reads_before_run();
+    assert_run_now_refusal(&server);
+    assert_eq!(optimizer_reads_before_run(), before_run);
     let detail = format!("{LIST}/{OWNED}");
     json_response(
         &request_with_token(server.address, "GET", &detail, Some(TENANT_TOKEN)),
@@ -107,9 +122,11 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
-            .env("TOFU_PROCESS_ROLE", "api");
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_OPTIMIZER_ENABLED");
     });
     assert_statuses(&server);
+    assert_run_now_refusal(&server);
 }
 
 fn credential(id: &str, token: &str, tenant: &str) -> Value {
@@ -146,6 +163,9 @@ fn seed_owned_proposals(seed: impl Fn(&str, Value, &str) -> Value) {
         credential("optimizer-owned", OWNER_TOKEN, ""),
         "optimizer-owned",
     );
+    let mut viewer = credential("optimizer-viewer", VIEWER_TOKEN, "");
+    viewer["scopes"] = json!(["conversations"]);
+    seed("credential.create", viewer, "optimizer-viewer");
     seed_proposal(1, OWNED, "Owned applied proposal", "applied", &seed);
     seed_proposal(
         1,
@@ -181,6 +201,43 @@ fn seed_owned_proposals(seed: impl Fn(&str, Value, &str) -> Value) {
         }),
         "optimizer-latest-outcome",
     );
+}
+
+fn assert_run_now_refusal(server: &RunningServer) {
+    let post = |token: Option<&str>, body: Value| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/optimizer/run-now",
+            token,
+            &body.to_string(),
+        )
+    };
+    json_response(&post(None, json!({})), 401);
+    json_response(&post(Some(VIEWER_TOKEN), json!({})), 403);
+    json_response(&post(Some(OWNER_TOKEN), json!({"dry_run":"true"})), 400);
+    json_response(&post(Some(OWNER_TOKEN), json!({"window_hours":337})), 400);
+    for input in [
+        json!({}),
+        json!({"dry_run":true,"window_hours":12}),
+        json!({"dry_run":false,"window_hours":336}),
+    ] {
+        let result = json_response(&post(Some(OWNER_TOKEN), input), 501);
+        assert_eq!(result["code"], "optimizer_execution_unavailable");
+        assert!(result["data"].is_null(), "{result}");
+    }
+    let config_dir = server.data_dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.json"),
+        r#"{"optimizer_enabled":false}"#,
+    )
+    .unwrap();
+    let disabled = json_response(&post(Some(OWNER_TOKEN), json!({})), 403);
+    assert!(disabled["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Daily Optimizer is disabled"));
 }
 
 fn assert_statuses(server: &RunningServer) {

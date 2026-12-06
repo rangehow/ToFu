@@ -66,3 +66,18 @@ it('opens the existing review only when the owner chooses it', async () => {
   await vi.waitFor(() => expect(review).toHaveBeenCalledExactlyOnceWith(request));
   expect(closed).toHaveBeenCalledOnce();
 });
+
+it('shows the placement failure and rechecks the same source on retry', async () => {
+  const reason = 'The webpage is approved, but no provider is currently eligible.';
+  const load = vi.fn().mockRejectedValueOnce(new Error(reason)).mockResolvedValueOnce(available('outlet'));
+  const close = openResourceRouteCheck(load, center, resource, vi.fn());
+  await vi.waitFor(() => expect(document.body.textContent).toContain(reason));
+  expect(document.body.textContent).toContain(t('devicesPage.resources.routeUnavailable'));
+  const retry = Array.from(document.querySelectorAll('button')).find(item =>
+    item.textContent === t('devicesPage.retry'))!;
+  retry.click();
+  await vi.waitFor(() => expect(document.body.textContent)
+    .toContain(t('devicesPage.resources.routeUsing', { node: 'outlet' })));
+  expect(load.mock.calls[1][0]).toEqual(load.mock.calls[0][0]);
+  close();
+});

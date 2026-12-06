@@ -5,20 +5,32 @@ use super::plan_execution::start_plan_resident;
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
 use std::net::Shutdown;
+use std::os::unix::fs::MetadataExt;
 use tofu_core_rs::engine::storage_v2::{read_all_task_events, read_attempt, read_turn_record};
 
 #[test]
 fn sqlite_managed_write_requires_ack_before_publication() {
-    verify(true);
+    verify(true, false);
 }
 
 #[test]
 #[ignore = "requires the standalone TofuDB authority"]
 fn tofudb_managed_write_requires_ack_before_publication() {
-    verify(false);
+    verify(false, false);
 }
 
-fn verify(sqlite: bool) {
+#[test]
+fn sqlite_managed_write_cancelled_before_ack_keeps_original() {
+    verify(true, true);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_write_cancelled_before_ack_keeps_original() {
+    verify(false, true);
+}
+
+fn verify(sqlite: bool, cancel_before_ack: bool) {
     let root = scratch("managed-file-write-history");
     let sql = sqlite.then(|| manual_compaction_sql::Sidecar::start(&root));
     let native = (!sqlite).then(|| start_native_authority(&root, false));
@@ -65,6 +77,9 @@ fn verify(sqlite: bool) {
                 "function":{"name":"write_file","arguments":args.to_string()}}]}),
             "tool_calls",
         );
+        if cancel_before_ack {
+            return;
+        }
         let (wire, _) = listener.accept().unwrap();
         wire.set_read_timeout(Some(FIXTURE_STARTUP_TIMEOUT))
             .unwrap();
@@ -114,7 +129,20 @@ fn verify(sqlite: bool) {
         if let Ok(command) = waiting.try_recv() {
             assert!(command.is_some());
             assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+            if cancel_before_ack {
+                let stopped = request_with_body(
+                    server.address,
+                    "POST",
+                    &format!("/api/v4/attempts/{attempt_id}/abort"),
+                    None,
+                    "{}",
+                );
+                json_response(&stopped, 200);
+            }
             release.send(()).unwrap();
+            if cancel_before_ack {
+                break (true, Value::Null);
+            }
             break (true, result.recv_timeout(FIXTURE_STARTUP_TIMEOUT).unwrap());
         }
         match result.recv_timeout(Duration::from_millis(20)) {
@@ -123,6 +151,28 @@ fn verify(sqlite: bool) {
             Err(error) => panic!("waiting for file publication gate or tool result: {error}"),
         }
     };
+    if cancel_before_ack {
+        provider.join().unwrap();
+        let task = json!({"task_id":task_id,"user_id":1});
+        let deadline = Instant::now() + FIXTURE_STARTUP_TIMEOUT;
+        loop {
+            let job = client
+                .query("worker_job.get", task.as_object(), None, None)
+                .unwrap();
+            if job["status"] == "cancelled" && job["claimOwner"] == "" {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline && resident.child.try_wait().unwrap().is_none(),
+                "{job}"
+            );
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
+        assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
+        return;
+    }
     wait_for_resident_attempt(&client, attempt_id, &mut resident, &log);
     provider.join().unwrap();
     assert_eq!(
@@ -160,6 +210,29 @@ fn verify(sqlite: bool) {
     assert_eq!(file["path"], "synthetic-notes.txt", "{block}");
     assert_eq!(file["rootPath"], workspace.to_str().unwrap(), "{block}");
     assert_eq!(file["changeId"], prepared["changeId"], "{block}");
+    let identity = std::fs::metadata(&workspace).unwrap();
+    assert_eq!(
+        prepared["rootIdentity"],
+        json!([identity.dev(), identity.ino()])
+    );
+    let session =
+        tofu_project::modifications_cmd_core::md5_hex(workspace.to_str().unwrap().as_bytes());
+    let journal = root.join("data/project_sessions").join(&session[..12]);
+    let records = std::fs::read_dir(journal.join("records"))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let record: Value =
+        serde_json::from_reader(std::fs::File::open(records[0].path()).unwrap()).unwrap();
+    assert_eq!(record["taskId"], task_id);
+    assert_eq!(record["convId"], conversation);
+    assert_eq!(record["changeId"], prepared["changeId"]);
+    assert_eq!(record["postImage"]["digest"], prepared["postDigest"]);
+    assert!(std::fs::read_dir(journal.join("write-intents-v1"))
+        .unwrap()
+        .next()
+        .is_none());
 }
 
 fn relay_native_authority(address: SocketAddr) -> FakeAuthority {

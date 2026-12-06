@@ -113,6 +113,7 @@ mod attended_deadline;
 #[path = "support/plan_execution.rs"]
 mod plan_execution;
 #[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[path = "support/managed_file_write_history.rs"]
 mod managed_file_write_history;
 

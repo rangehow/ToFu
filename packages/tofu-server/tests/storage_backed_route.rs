@@ -89,8 +89,8 @@ mod trading_sim_archive;
 mod conversation_diagnostic;
 #[path = "support/optimizer_reads.rs"]
 mod optimizer_reads;
-#[path = "support/catpaw_status.rs"]
-mod catpaw_status;
+#[path = "support/provider_settings.rs"]
+mod provider_settings;
 #[path = "support/database_backend.rs"]
 mod database_backend;
 #[path = "support/swarm_status.rs"]

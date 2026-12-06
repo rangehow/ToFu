@@ -41,6 +41,11 @@ bundles or start a provider. Local import and interactive login still lack a
 native owner, so the status reports local import and CLI onboarding as
 unavailable.
 
+The access-matrix status read identifies an interrupted saved probe when the
+legacy provider identity and credential roster match current owner-scoped
+model routing. It returns no partial verdicts for that run and leaves the
+saved snapshot intact. The read does not start or rerun a probe.
+
 ## Ownership
 
 | Concern | Owner |

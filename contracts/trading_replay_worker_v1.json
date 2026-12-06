@@ -1,0 +1,13 @@
+{
+  "contract": "tofu.trading.replay-worker/v1",
+  "taskKind": "trading-replay",
+  "taskPrefix": "trading-replay:",
+  "workerCommand": "worker-run",
+  "probeCommand": "--worker-protocol",
+  "exitCodes": {
+    "completed": 0,
+    "retry": 1,
+    "invalid": 2,
+    "cancelled": 3
+  }
+}

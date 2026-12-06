@@ -1320,6 +1320,15 @@ impl TaskExecutionPort for NativeExecution {
         }))
     }
 
+    fn trading_replay_worker_availability(&self, owner: i64) -> DurableJobAvailability {
+        let capability = self.compaction_storage.as_ref()
+            .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)
+            .map(|_| "ownerScopedWorkerClaims");
+        self.orchestration_job_availability(
+            owner, tofu_storage_client::trading_replay_job::kind(), capability, DurableJobAvailability::Unsupported,
+        )
+    }
+
     fn research_review_worker_availability(&self, owner: i64) -> DurableJobAvailability {
         let capability = self.compaction_storage.as_ref()
             .filter(|(client, _)| client.backend() == tofu_storage_client::StorageBackend::Sqlite)

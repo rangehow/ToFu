@@ -61,6 +61,7 @@ pub mod scheduler_run_history;
 pub mod swarm_native_dispatch;
 pub mod swarm_result_watch;
 pub mod timer_management;
+pub mod trading_replay_read;
 pub mod utc;
 pub mod wire;
 pub mod tool_archive_records;

@@ -231,7 +231,8 @@ pub(in crate::routes::devices) async fn create(
         if !matches!(&request,
             DraftRequest::ApproveCommandAccess(_) | DraftRequest::ShareNamedService(_)
                 | DraftRequest::ExtendNamedServiceAccess(_)
-                | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. })
+                | DraftRequest::Exact(ChangeIntent::EnableWorkspaceExecution { .. } | ChangeIntent::SharePublicPage { .. }
+                    | ChangeIntent::SharePublicPageFromSite { .. })
                 | DraftRequest::Exact(ChangeIntent::SetPublicWebAudience {
                     scope: tofu_resource_fabric::network::public_page::PublicWebScope::Page, paired_nodes: true, ..
                 })
@@ -609,6 +610,7 @@ pub(in crate::routes::devices) async fn confirm(
                 | ChangeIntent::ShareTcpService { .. }
                 | ChangeIntent::ShareHttpService { .. }
                 | ChangeIntent::SharePublicPage { .. }
+                | ChangeIntent::SharePublicPageFromSite { .. }
                 | ChangeIntent::SharePublicSite { .. }
                 | ChangeIntent::SetPublicWebAudience { .. }
                 | ChangeIntent::EnableWorkspaceExecution { .. } => match command_access::stage(

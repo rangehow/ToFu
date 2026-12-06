@@ -90,6 +90,7 @@ mod trading_cash;
 mod trading_holdings;
 mod trading_holdings_write;
 mod trading_nav_history;
+mod trading_replay_jobs;
 mod trading_replays;
 mod trading_transactions;
 pub mod paper_pipeline;
@@ -1175,6 +1176,7 @@ impl NativeRoutes {
             || users::claims_mutation(method, path)
             || credentials::claims_mutation(method, path)
             || folders::claims_mutation(method, path)
+            || trading_replay_jobs::claims_mutation(method, path)
             || trading_cash::claims_mutation(method, path)
             || trading_holdings_write::claims_mutation(method, path)
             || memory::claims_mutation(method, path)
@@ -1493,6 +1495,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_nav_history::handle(self, method, path, query, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_replay_jobs::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }

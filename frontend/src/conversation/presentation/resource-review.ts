@@ -61,6 +61,12 @@ function reviewRequest(value: unknown): CommandAccessPrerequisiteRequest | null 
       && request.scope === 'page' && request.paired_nodes === true) {
     return { operation: request.operation, endpoint: request.endpoint, scope: 'page', paired_nodes: true };
   }
+  if (request.operation === 'share_public_page_from_site' && isPublicPageAddress(request.endpoint)
+      && (request.follow_delegated_providers === undefined || request.follow_delegated_providers === true)
+      && Object.keys(request).every(key => ['operation', 'endpoint', 'follow_delegated_providers'].includes(key))) {
+    return { operation: request.operation, endpoint: request.endpoint,
+      ...(request.follow_delegated_providers ? { follow_delegated_providers: true } : {}) };
+  }
   return null;
 }
 
@@ -96,7 +102,7 @@ function networkReview(value: unknown): ToolResourceReview | null {
         || (network.consumer !== 'home') !== (request.paired_nodes === true)) return null;
     return { request, label: 'tool.namedServiceShareApprovalRequired' };
   }
-  if (request?.operation === 'set_public_web_audience') {
+  if (request?.operation === 'set_public_web_audience' || request?.operation === 'share_public_page_from_site') {
     if (network.reason !== 'paired_audience_missing' || network.target !== request.endpoint
         || typeof network.consumer !== 'string' || !network.consumer || network.consumer === 'home') return null;
     return { request, label: 'tool.publicWebAudienceApprovalRequired' };

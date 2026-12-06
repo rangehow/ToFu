@@ -55,6 +55,18 @@ impl NetworkTopology {
             .state_at(source, target, now, self.is_node_online(source))
     }
 
+    pub(super) fn provider_state(
+        &self, source: &NodeId, declared_target: &str, requested_target: &str, now: f64,
+    ) -> ReachabilityState {
+        if declared_target != requested_target {
+            let requested = self.state(source, requested_target, now);
+            if requested.is_non_bypassable_denial() {
+                return requested;
+            }
+        }
+        self.state(source, declared_target, now)
+    }
+
     pub fn observation(&self, source: &NodeId, target: &str) -> Option<&NetworkObservation> {
         self.table.get(source, target)
     }

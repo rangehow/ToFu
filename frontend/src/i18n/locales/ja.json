@@ -7189,6 +7189,8 @@
   "devicesPage.change.publicPageUrl": "ページのURL",
   "devicesPage.change.sharePublicPageReview": "Home は、この URL を共有するペアリング済みのノードを通じて、その公開ページを読み取れます。確定時には、公開ウェブへのアクセスをこの Home に委任したノードも確認して提供できます。",
   "devicesPage.change.followDelegatedPageReview": "Home は、すでに共有しているノードや、現在または今後ウェブアクセスを委任するペアリング済みノードを通じて、この公開 URL を読み取れます。提供ノードは確定後にも参加できます。",
+  "devicesPage.change.sharePublicPageFromSiteReview": "既存のサイト提供ノードを通じて、このページだけを共有します。",
+  "devicesPage.change.followDelegatedPageFromSiteReview": "既存のサイト提供ノードを通じて、このページだけを共有します。現在または将来この Home に公開ウェブアクセスを委任するノードも含まれます。",
   "devicesPage.change.revokePublicPageReview": "この公開 URL に対する共有を解除します。",
   "devicesPage.change.serviceUrl": "サービスエンドポイント",
   "devicesPage.change.awaiting": "確認待ち",
@@ -7495,5 +7497,11 @@
   "trading.endDate": "終了日",
   "trading.navOrClose": "終値または基準価額",
   "trading.openPrice": "始値",
-  "trading.historyEmpty": "この期間の相場データはありません"
+  "trading.historyEmpty": "この期間の相場データはありません",
+  "trading.startReplay": "履歴リプレイを実行",
+  "trading.scenarioFile": "シナリオファイル（JSON）",
+  "trading.refreshReplay": "状態を更新",
+  "trading.replayQueued": "待機中",
+  "trading.replayCancelRequested": "キャンセルを要求しました",
+  "trading.invalidScenarioFile": "無効な JSON シナリオファイル"
 }

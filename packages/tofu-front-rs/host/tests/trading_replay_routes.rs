@@ -53,6 +53,12 @@ impl ApiStoragePort for ReplayStore {
         ] {
             let key = trading_row_key(7, table, &primary).unwrap();
             if payload["key"] == key {
+                let flag = tofu_contracts::trading_replay_read::STATUS_ONLY;
+                if table == "trading_replay_runs" {
+                    assert_eq!(payload[flag], true);
+                } else {
+                    assert!(!payload.contains_key(flag));
+                }
                 return Ok(json!({"version": 1, "document": {
                     "key":key,"logical_table":table,"owner_user_id":7,"schema_version":1,"row":row,
                 }}));

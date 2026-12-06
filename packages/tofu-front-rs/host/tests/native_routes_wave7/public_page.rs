@@ -1228,7 +1228,30 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         let plan = workspace_placement(&directory.0, plan_input.clone()).await.unwrap();
         assert_eq!(plan["execution"]["node"], "file-provider");
         assert_eq!(plan["execution"]["run_command"]["services"], plan_input["services"]);
-        let result = workspace_command(&directory.0, &plan["execution"]["run_command"],
+        fixture_change(address, &admin, json!({"operation":"set_public_web_audience",
+            "scope":"site", "endpoint":site, "paired_nodes":false})).await;
+        let mut exact_input = inputs.clone();
+        exact_input["execute"] = true.into();
+        let exact_plan = workspace_placement(&directory.0, exact_input.clone()).await.unwrap();
+        let request = &exact_plan["execution"]["service_reviews"][0]["review_request"];
+        assert_eq!(request, &json!({"operation":"share_public_page_from_site", "endpoint":public_file,
+            "follow_delegated_providers":true}));
+        assert!(exact_plan["execution"].get("run_command").is_none());
+        let (status, _, draft) = send_raw(address, "POST", reviews, &admin, request.to_string().as_bytes()).await;
+        assert_eq!(status, 201, "{draft}");
+        assert_eq!(draft["data"]["preview"]["site"], site);
+        let confirm = format!("{reviews}/{}/confirm", draft["data"]["id"].as_str().unwrap());
+        assert_eq!(send_raw(address, "POST", &confirm, &admin, b"{}").await.0, 400);
+        let (status, _, receipt) = send_raw(address, "POST", &confirm, &admin, approval).await;
+        assert_eq!(status, 200, "{receipt}");
+        let mut sibling = exact_input.clone();
+        sibling["services"]["DOWNLOAD_URL"] = json!(another_shared_page);
+        let pending = workspace_placement(&directory.0, sibling).await.unwrap();
+        assert_eq!(pending["execution"]["service_reviews"][0]["target"], another_shared_page);
+        assert!(pending["execution"].get("run_command").is_none());
+        let exact_plan = workspace_placement(&directory.0, exact_input).await.unwrap();
+        assert_eq!((heads.load(Ordering::SeqCst), gets.load(Ordering::SeqCst)), origin_reads);
+        let result = workspace_command(&directory.0, &exact_plan["execution"]["run_command"],
             r#"curl --noproxy '*' --fail --silent --show-error -o shared.bin "$DOWNLOAD_URL" && printf '%s' "$DOWNLOAD_URL""#).await;
         let WorkspaceExecReply::Finished { node, output, .. } = result else {
             panic!("Could not read the shared file in its serving workspace: {result:?}");
@@ -1238,6 +1261,7 @@ async fn exercise_download(named: bool, delegated: bool, follows_delegation: boo
         assert_eq!(std::fs::read(provider_root.join("shared.bin")).unwrap(), bytes);
         let port = output.stdout.strip_prefix("http://").unwrap().split('/').next().unwrap();
         assert!(tokio::net::TcpStream::connect(port).await.is_err());
+        fixture_change(address, &admin, json!({"operation":"revoke_public_page", "endpoint":public_file})).await;
         let catalog = snapshot["data"]["resource_center"]["network_resources"].as_array().unwrap();
         let shared = catalog.iter().find(|resource| resource["address"] == site).unwrap();
         let candidates = shared["providers"].as_array().unwrap();

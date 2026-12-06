@@ -278,7 +278,7 @@ impl NativeRoutes {
         }
         let share = PublicWebShare::parse(page.target(), PublicWebScope::Page)
             .expect("parsed exact public page");
-        let grant = DelegatedPublicWebGrant { target: share.target().into(), paired_nodes: false };
+        let grant = DelegatedPublicWebGrant { target: share.target().into(), paired_nodes: false, from_site: false };
         let mut exports = Vec::new();
         let mut providers = available_web_providers(self, owner, "").await?;
         providers.retain(|(binding, manifest, _)| {
@@ -414,7 +414,7 @@ impl NativeRoutes {
                 let before = exports.len();
                 if self.desktop_commands.web_feature_available(&binding, DELEGATION_FEATURE) {
                     for (grant, scope) in &scopes_following_delegation {
-                        if self.desktop_commands.public_web_scope_available(&binding, scope.scope()) {
+                        if self.desktop_commands.public_web_scope_available(&binding, grant.provider_scope(scope)) {
                             grant.project_provider(scope, &home, node.clone(), &mut exports);
                         }
                     }
@@ -629,8 +629,10 @@ pub(super) fn public_route_requirement(
             codes::POLICY_DENIED, format!("The configured public webpage export policy denies {target} from {consumer}."),
         )),
         PublicWebApproval::Missing => PublicWebReviewReason::ShareMissing,
-        PublicWebApproval::HomeOnly { exact_page: false } => PublicWebReviewReason::PairedAudienceMissing,
-        PublicWebApproval::HomeOnly { exact_page: true } => {
+        PublicWebApproval::HomeOnlySite { follows_delegation } => {
+            return Ok(PublicWebReview::page_from_site(page, home, consumer, follows_delegation));
+        }
+        PublicWebApproval::HomeOnlyPage => {
             return Ok(PublicWebReview::audience_for_existing_page(page, home, consumer));
         }
     };

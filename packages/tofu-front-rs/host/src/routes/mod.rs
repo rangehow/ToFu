@@ -97,6 +97,7 @@ mod trading_holdings_clear;
 mod trading_holdings_write;
 mod trading_market_coverage;
 mod trading_nav_history;
+mod trading_price_snapshots;
 pub mod trading_provider_history;
 mod trading_replay_jobs;
 mod trading_replays;
@@ -1283,6 +1284,7 @@ impl NativeRoutes {
             || credentials::claims_mutation(method, path)
             || folders::claims_mutation(method, path)
             || trading_replay_jobs::claims_mutation(method, path)
+            || trading_price_snapshots::claims_mutation(method, path)
             || trading_cash::claims_mutation(method, path)
             || trading_holdings_clear::claims_mutation(method, path)
             || trading_holdings_write::claims_mutation(method, path)
@@ -1627,6 +1629,11 @@ impl NativeRoutes {
         }
         if let Some(response) =
             trading_replay_jobs::handle(self, method, path, headers, &body, principal, request_id).await
+        {
+            return Some(response);
+        }
+        if let Some(response) =
+            trading_price_snapshots::handle(self, method, path, headers, &body, principal, request_id).await
         {
             return Some(response);
         }

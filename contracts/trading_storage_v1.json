@@ -1005,6 +1005,21 @@
       "primaryKey": ["request_id"]
     },
     {
+      "table": "trading_price_snapshots",
+      "columns": ["snapshot_id", "start_date", "end_date", "assets"],
+      "primaryKey": ["snapshot_id"]
+    },
+    {
+      "table": "trading_price_snapshot_series",
+      "columns": ["snapshot_id", "symbol", "series"],
+      "primaryKey": ["snapshot_id", "symbol"]
+    },
+    {
+      "table": "trading_price_snapshot_receipts",
+      "columns": ["snapshot_id", "symbol", "bar_count"],
+      "primaryKey": ["snapshot_id", "symbol"]
+    },
+    {
       "table": "trading_replay_runs",
       "columns": [
         "run_id",

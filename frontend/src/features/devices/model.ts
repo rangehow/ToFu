@@ -182,6 +182,40 @@ export interface ResourceNetworkRouteAdvice {
   };
 }
 
+export interface ResourceWorkspaceMoveScope {
+  workspace: string;
+  destination_node?: string;
+  workspace_exec?: true;
+}
+
+interface WorkspaceMoveRoot {
+  node: string;
+  name: string;
+  path: string;
+}
+
+interface WorkspaceMoveCheck {
+  message?: string;
+  error?: { message: string };
+}
+
+export interface ResourceWorkspaceMoveAdvice {
+  evidence: 'proposed_workspace_move';
+  workspace_move: {
+    address: string;
+    workspace_name: string;
+    source: WorkspaceMoveRoot;
+    destination: WorkspaceMoveRoot;
+    execution: WorkspaceMoveCheck & { state: 'authorized' | 'approval_required' | 'unavailable' };
+    runtimes?: WorkspaceMoveCheck & { state: 'available' | 'unavailable'; required: string[] };
+    network?: WorkspaceMoveCheck & {
+      state: 'authorized' | 'approval_required' | 'unavailable' | 'unchecked';
+      service_reviews?: unknown[];
+    };
+    review_request?: unknown;
+  };
+}
+
 export type FabricNetworkResourceAccess = 'home_web_read' | 'paired_web_read' | 'home_command_tcp' | 'paired_tcp';
 
 export interface FabricNetworkResourceProvider {
@@ -231,6 +265,7 @@ export interface FabricNodeSummary {
 export interface FabricWorkspaceSummary {
   id: string;
   name: string;
+  requirements?: { runtimes?: string[]; services?: Record<string, string> };
   bindings: Array<{
     alias: string; node_id: string; resource_id: string; mode: 'read_only' | 'read_write';
     uri?: string; primary?: boolean;

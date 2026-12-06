@@ -737,7 +737,32 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(preferred_ready["workspace_move"]["destination"]["node"], "tcp-provider");
     assert!(preferred_ready["workspace_move"]["review_request"].is_object());
 
-    fixture_change(address, &owner, unblocked["review_request"].clone()).await;
+    let grants_before = store.records.lock().unwrap()[&config].0["grants"].clone();
+    let requirements = json!({"runtimes":["git"],"services":home_only});
+    fixture_change(address, &owner, json!({
+        "operation":"set_workspace_requirements",
+        "workspace":"Consumer project",
+        "workspace_requirements":requirements,
+    })).await;
+    assert_eq!(store.records.lock().unwrap()[&config].0["grants"], grants_before);
+    eprintln!("Saved workspace requirements: {} compact JSON bytes", requirements.to_string().len());
+    let (status, _, stale) = send_raw(address, "POST", reviews, &owner,
+        unblocked["review_request"].to_string().as_bytes()).await;
+    assert_eq!(status, 400, "{stale}");
+
+    let inherited = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":cwd}
+    })).await.unwrap();
+    let inherited = &inherited["workspace_move"];
+    assert_eq!(inherited["destination"]["node"], "tcp-provider");
+    assert_eq!(inherited["runtimes"]["required"], json!(["git"]));
+    assert_eq!(inherited["network"]["state"], "authorized");
+    fixture_change(address, &owner, inherited["review_request"].clone()).await;
+    let remembered = workspace_placement(&directory.0, json!({"workspace":cwd,"execute":true})).await.unwrap();
+    assert_eq!(remembered["execution"]["run_command"], json!({
+        "cwd":cwd, "runtimes":["git"],"services":home_only,
+    }));
+    check_workspace_tcp(&directory.0, &remembered, "tcp-provider", None).await;
     assert_eq!(
         std::fs::read(provider_root.join("origin.txt")).unwrap(),
         b"paired workspace"

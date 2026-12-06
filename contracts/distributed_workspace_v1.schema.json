@@ -10,7 +10,8 @@
     "id": {"$ref": "#/$defs/workspaceId"},
     "name": {"type": "string", "minLength": 1, "maxLength": 128},
     "bindings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/binding"}},
-    "default_policy": {"$ref": "#/$defs/placementMode"}
+    "default_policy": {"$ref": "#/$defs/placementMode"},
+    "requirements": {"$ref": "#/$defs/requirements"}
   },
   "$defs": {
     "id": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$"},
@@ -60,7 +61,18 @@
         "id": {"$ref": "#/$defs/workspaceId"},
         "name": {"type": "string", "minLength": 1, "maxLength": 128},
         "bindings": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/binding"}},
-        "default_policy": {"$ref": "#/$defs/placementMode"}
+        "default_policy": {"$ref": "#/$defs/placementMode"},
+        "requirements": {"$ref": "#/$defs/requirements"}
+      }
+    },
+
+    "requirements": {
+      "type": "object",
+      "description": "Saved placement defaults for a workspace. An empty object clears the defaults.",
+      "additionalProperties": false,
+      "properties": {
+        "runtimes": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,128}$", "not": {"enum": [".", ".."]}}, "description": "Toolchain identifiers such as git or cargo."},
+        "services": {"type": "object", "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "additionalProperties": {"type": "string"}, "description": "Command environment names mapped to tofu://service addresses or public HTTP(S) URLs without credentials, a query or a fragment."}
       }
     },
 

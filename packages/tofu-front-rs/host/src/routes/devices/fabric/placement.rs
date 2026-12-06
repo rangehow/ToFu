@@ -228,7 +228,7 @@ impl NativeRoutes {
         let move_requirements = request.workspace_move()?;
         let (config, _) = load_config(self, owner).await.map_err(|_| unavailable())?;
         let mut evidence = EgressEvidence::new(owner);
-        let capture = request.has_shared_network_requirements().then_some(&mut evidence);
+        let capture = request.has_shared_network_requirements(&config).then_some(&mut evidence);
         if let Some(requirements) = move_requirements {
             let observed = capture_inventory(self, owner, &config, capture)
                 .await
@@ -342,24 +342,26 @@ impl NativeRoutes {
             return Err(FabricError::new(codes::NO_CANDIDATE, "The selected workspace roots changed during the check."));
         }
         let require_ready = matches!(requirements.selection, WorkspaceMovePlacement::Search(_));
+        let runtimes = requirements.runtimes.unwrap_or(&review.requirements.runtimes);
+        let services = requirements.effective_services(&review.requirements)?;
         let address = binding_uri(&movement.workspace, &movement.after);
         let mut result = review.view();
         let mut issues = Vec::new();
         let mut needs_network_review = false;
-        if !requirements.runtimes.is_empty() {
+        if !runtimes.is_empty() {
             let runtime = if movement.target.node == inventory.home.node_id {
                 tofu_resource_fabric::toolchain_discovery::check_home(
-                    requirements.runtimes, std::path::Path::new(&movement.target.root), None,
+                    runtimes, std::path::Path::new(&movement.target.root), None,
                 )
             } else {
-                check_runtime_requirements(inventory, &movement.target.node, requirements.runtimes, now)
+                check_runtime_requirements(inventory, &movement.target.node, runtimes, now)
             };
             result["runtimes"] = match runtime {
-                Ok(()) => json!({"state":"available","required":requirements.runtimes}),
+                Ok(()) => json!({"state":"available","required":runtimes}),
                 Err(message) if require_ready => return Err(FabricError::new(codes::NO_CANDIDATE, message)),
                 Err(message) => {
                     issues.push(message.clone());
-                    json!({"state":"unavailable","message":message,"required":requirements.runtimes})
+                    json!({"state":"unavailable","message":message,"required":runtimes})
                 },
             };
         }
@@ -378,9 +380,9 @@ impl NativeRoutes {
                     },
                     None => json!({"state":"authorized"}),
                 };
-                if !requirements.services.is_empty() && (!require_ready || issues.is_empty()) {
+                if !services.is_empty() && (!require_ready || issues.is_empty()) {
                     result["network"] = match self.workspace_command_network(
-                        owner, inventory, config, &target, &requirements.services, true, Some(egress),
+                        owner, inventory, config, &target, &services, true, Some(egress),
                     ).await {
                         Ok(network) if network.reviews.is_empty() => json!({"state":"authorized"}),
                         Ok(network) => {
@@ -397,7 +399,7 @@ impl NativeRoutes {
             Err(error) => {
                 issues.push(error.to_string());
                 result["execution"] = json!({"state":"unavailable","error":command_refusal(error)});
-                if !requirements.services.is_empty() {
+                if !services.is_empty() {
                     result["network"] = json!({"state":"unchecked","message":"The destination has no usable command transport."});
                 }
             }

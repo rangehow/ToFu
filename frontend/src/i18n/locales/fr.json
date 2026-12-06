@@ -7528,5 +7528,9 @@
   "trading.coverageIntel": "Informations datées",
   "trading.coverageIntelDays": "Des informations sont disponibles pour {covered} jours sur {days} ({percentage} %).",
   "trading.activeReplayJobs": "Relectures en cours",
-  "trading.activeReplayEmpty": "Aucune relecture en cours"
+  "trading.activeReplayEmpty": "Aucune relecture en cours",
+  "trading.clearHoldings": "Clôturer les positions affichées",
+  "trading.resumeClearHoldings": "Reprendre la clôture",
+  "trading.confirmClearHoldings": "Clôturer ces {count} positions comptables et enregistrer les ventes ?",
+  "trading.clearHoldingsResult": "Positions clôturées : {deleted}. À vérifier : {conflicts}."
 }

@@ -23,6 +23,12 @@ The generated route policy requires `tasks`. The handler checks the
 selected storage authority. It returns the retained status or the accepted
 day receipt through the standard v4 envelope.
 
+DELETE `/api/v4/trading/holdings/all` starts a clear with a confirmed
+selection of holding IDs and versions. A bodyless retry with the same
+`Idempotency-Key` resumes the stored selection. Each accepted sale and
+holding removal commit together. Changed or missing holdings are reported
+individually and the final receipt remains readable through the same command.
+
 GET `/api/v4/trading/replay-jobs` lists the authenticated owner’s active
 jobs from compact storage metadata in descending creation order. A suspended
 job appears as queued. The individual job route owns cancellation state.

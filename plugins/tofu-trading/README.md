@@ -100,6 +100,17 @@ commits the removal with a sell entry at the retained purchase price and an
 immutable acceptance receipt. Available cash has its own update command. The
 journal uses the application server’s local calendar date.
 
+Use **清空当前持仓** to review and remove the displayed holding versions.
+The server saves the exact selection before processing it. Each accepted
+removal records its sale at book price and preserves an independent retry
+receipt. A newer version or missing holding is returned for review.
+The complete result stays available under the same `Idempotency-Key`.
+An interrupted browser can resume the saved selection without sending a
+new snapshot. The book remains scoped to the authenticated owner.
+A clear retains one plan for its exact selection and final result. The
+three-selection fixture retains 285 JSON payload bytes after settlement,
+excluding the storage key, envelope and each sale’s existing receipt.
+
 Use **保存** beside available cash to update its retained book amount.
 `GET /api/v4/trading/cash` returns the current amount and row version.
 `POST /api/v4/trading/cash` accepts `amount` and the previously read

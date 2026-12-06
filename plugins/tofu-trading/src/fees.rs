@@ -63,7 +63,10 @@ pub struct Fee {
 impl FeeSchedule {
     /// Frozen v1 defaults. Deployments can load product-specific schedules before a run.
     pub fn historical_default(symbol: &str) -> Self {
-        let asset_type = classify(symbol);
+        Self::historical_default_for_kind(symbol, classify(symbol))
+    }
+
+    pub(crate) fn historical_default_for_kind(symbol: &str, asset_type: AssetKind) -> Self {
         let stock = asset_type == AssetKind::Stock;
         let fund = asset_type == AssetKind::Fund;
         let (confidence, source) = match asset_type {

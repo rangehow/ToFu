@@ -23,7 +23,7 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
@@ -59,6 +59,11 @@ pub const WEB_SEARCH_MAX_QUERY_CHARS: usize = 400;
 /// fallback provider path. This is the caller-visible result allowance, not a
 /// hidden depth cap.
 pub const DEFAULT_WEB_SEARCH_RESULTS: usize = 6;
+/// Soft target for one `web_search` call. Discovery has its own five-second
+/// wave; any time left is available to the evidence read pass, so a fast
+/// search gets more reading time instead of a fixed split. A read already in
+/// flight may finish after this point when it is about to supply evidence.
+const WEB_SEARCH_TOOL_BUDGET: Duration = Duration::from_millis(9_500);
 /// Default maximum raw HTTP response bytes read per fetch (2 MiB).
 pub const DEFAULT_MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 /// Default maximum extracted characters returned to the model per page/search.
@@ -3680,6 +3685,7 @@ fn execute_single_search(
     spec: &SearchQuerySpec,
     max_chars: usize,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> ToolRun {
     let trimmed = spec.query.trim();
     if trimmed.is_empty() {
@@ -3703,17 +3709,41 @@ fn execute_single_search(
         .filter(|s| !s.is_empty())
     else {
         if let Some((host, owner)) = managed_search {
-            let result = host.request(
-                "native_web_search",
-                json!({
-                    "owner_user_id": owner,
-                    "query": trimmed,
-                    "freshness": spec.freshness,
-                    "max_results": spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS),
-                    "content_budget_chars": max_chars,
-                }),
-                Some(cancel),
-            );
+            // The first search on a cold host can lose every engine to
+            // connection setup and the discovery deadline while still having
+            // warmed the clients. One retry is only made when the host
+            // reported an error and produced no established or unverified
+            // rows, so a genuine empty result is not searched twice.
+            let mut attempt = 0;
+            let result = loop {
+                attempt += 1;
+                let result = host.request(
+                    "native_web_search",
+                    json!({
+                        "owner_user_id": owner,
+                        "query": trimmed,
+                        "freshness": spec.freshness.clone(),
+                        "max_results": spec.max_results.unwrap_or(DEFAULT_WEB_SEARCH_RESULTS),
+                        "content_budget_chars": max_chars,
+                    }),
+                    Some(cancel),
+                );
+                let retry = attempt == 1
+                    && !cancel.is_cancelled()
+                    && Instant::now() < deadline
+                    && result.as_ref().is_ok_and(|value| {
+                        value["is_error"].as_bool() == Some(true)
+                            && value["results"]
+                                .as_array()
+                                .is_none_or(|rows| rows.is_empty())
+                            && value["unverified"]
+                                .as_array()
+                                .is_none_or(|rows| rows.is_empty())
+                    });
+                if !retry {
+                    break result;
+                }
+            };
             if cancel.is_cancelled()
                 || result
                     .as_ref()
@@ -3751,6 +3781,7 @@ fn execute_single_search(
                             max_chars,
                             &spec.depth,
                             cancel,
+                            deadline,
                         ) {
                             return ToolRun::Finished {
                                 output: augmented,
@@ -3958,6 +3989,7 @@ fn execute_single_search(
                             max_chars,
                             &spec.depth,
                             cancel,
+                            deadline,
                         ) {
                             return ToolRun::Finished {
                                 output: augmented,
@@ -3988,6 +4020,8 @@ fn execute_single_search(
                 title: row.title.clone(),
                 url: row.url.clone(),
                 published: String::new(),
+                snippet: row.snippet.clone(),
+                content: String::new(),
                 verified: false,
             })
             .collect();
@@ -3999,6 +4033,7 @@ fn execute_single_search(
             max_chars,
             &spec.depth,
             cancel,
+            deadline,
         ) {
             return ToolRun::Finished {
                 output: augmented,
@@ -4029,6 +4064,7 @@ pub fn tool_web_search(
             reason: "Web search is disabled for this Turn.".into(),
         };
     }
+    let deadline = Instant::now() + WEB_SEARCH_TOOL_BUDGET;
     let max_chars = args
         .get("max_chars")
         .or_else(|| args.get("maxChars"))
@@ -4111,6 +4147,7 @@ pub fn tool_web_search(
                             spec,
                             per_budget,
                             cancel,
+                            deadline,
                         );
                         (spec.query.clone(), run)
                     })
@@ -4174,7 +4211,15 @@ pub fn tool_web_search(
         depth: default_depth,
         max_results: default_max_results,
     };
-    let run = execute_single_search(config, search_cli, managed_search, &spec, max_chars, cancel);
+    let run = execute_single_search(
+        config,
+        search_cli,
+        managed_search,
+        &spec,
+        max_chars,
+        cancel,
+        deadline,
+    );
     if cancel.is_cancelled() {
         return ToolRun::Cancelled { entered: true };
     }

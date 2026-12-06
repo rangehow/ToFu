@@ -1169,6 +1169,7 @@ pub struct FetchRefusal {
 pub async fn check_url_fetchable_async(
     url: &str,
     policy: &SafetyPolicy,
+    trust_proxy_dns: bool,
 ) -> Result<(), FetchRefusal> {
     let Ok(parsed) = pyurl::urlsplit(url, "") else {
         return Err(FetchRefusal {
@@ -1209,7 +1210,7 @@ pub async fn check_url_fetchable_async(
             ),
         });
     }
-    if policy.block_private_addresses {
+    if policy.block_private_addresses && !trust_proxy_dns {
         let host = pyurl::hostname(&parsed.netloc).unwrap_or_default();
         if !check_host_safe_async(&host, &policy.allow_private_hosts).await {
             return Err(FetchRefusal {

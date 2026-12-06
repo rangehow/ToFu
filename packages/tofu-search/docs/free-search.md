@@ -245,21 +245,65 @@ late results of the next search. The shared network route owner retains its
 existing single-flight probes; the engine breaker itself does not serialize
 concurrent queries or share one query's result with another.
 
-The native Rust wave now ports the core policy (2026-12-06): a process-global
-per-engine last-failure map keeps an engine in a 120 s probe window; the wave
-stops waiting once at least one engine has returned a nonempty result and every
-remaining engine is a probe. Unfinished probes are reported as
-`engine_unavailable[name] = 'recovery_pending'`. It does not reproduce the
-legacy engine breaker's queued-probe `recovery_cancelled` label or its
-background settlement of a dropped probe. Discovery has a 4 s wave deadline;
-the resident evidence pass has a 4.5 s read budget, so one search returns within
-roughly nine seconds even on a cold host. `scan` pays only the discovery
-budget. The HKO live case shows the tradeoff: under the bounded budget its
-snippets still contained one target fact but no page read finished, so coverage
-was zero. The probe test is
-`failed_engine_becomes_a_probe_and_does_not_hold_the_wave`. Wikipedia is now a
-default keyless engine; Hacker News and Stack Overflow remain explicit engine
-choices so they do not add latency to every general query.
+The native Rust wave now ports the core policy (2026-12-06), corrected on
+2026-12-07: a process-global per-engine last-failure map keeps an engine in a
+120 s probe window; the wave stops waiting once at least one engine has returned
+a nonempty result and every remaining engine is a probe. Unfinished probes are
+reported as `engine_unavailable[name] = 'recovery_pending'`. It does not
+reproduce the legacy engine breaker's queued-probe `recovery_cancelled` label or
+its background settlement of a dropped probe.
+
+Only a real engine error records a failure. A request that merely outlived the
+5 s discovery deadline is not demoted: one cold start previously hid Wikipedia
+from every following query in the shared host used by the live harness, which
+made HKO fall from 2/2 facts to 1/2 with zero sources. The evidence pass stops
+starting new reads at a 9.5 s search target after discovery; a read already in
+flight may still finish, because discarding a page that is about to supply exact
+evidence is worse than a few extra seconds. HKO now records 2/2 facts, 7 sources
+and 15/19 coverage at 9.4 s. `scan` pays only the discovery budget. The probe
+test is `failed_engine_becomes_a_probe_and_does_not_hold_the_wave`; the timeout
+test is `a_wave_timeout_does_not_demote_the_engine_for_later_queries`.
+
+The same six-case run still records one gap: WCAG 2.5.8 returned only the
+Wikipedia overview because Bing's batch was query-unrelated, Brave and
+Marginalia answered HTTP 429, DuckDuckGo answered 202, and Mwmbl had no
+configured shared-network route. Mwmbl's public API does contain the W3C
+"Understanding SC 2.5.8" page; the managed route could not reach it. The
+dossier keeps the overview as one source and reports the missing facets rather
+than treating the overview as support for the criterion. This is an
+engine-availability and route gap, not a passage-selection rule.
+
+A loopback HTTP proxy is treated as the local network authority: destination
+names are resolved inside its tunnel instead of by the system resolver. On this
+host the system resolver returns poisoned answers for `en.wikipedia.org` while
+the same proxy reaches it, so resolving locally turned a reachable page into a
+timeout. A remote proxy still gets the local SSRF preflight.
+
+Wikipedia is a default keyless engine; Hacker News and Stack Overflow remain
+explicit choices so they do not add latency to every general query.
+
+## CJK query routing and SERP admission (2026-12-07)
+
+Problem: a Traditional Chinese HKO query was sent to Bing's `zh-CN` market
+because the script check treated every CJK query as Simplified. On the measured
+route that market answered with query-unrelated SERPs (chemistry, bleach or
+unrelated current pages), and the English-only unrelated-SERP guard had no
+distinctive identifier to reject them because a CJK query produces no Latin
+product/version tokens. The poison rows were then read as evidence, hiding the
+real source.
+
+Decision: `bing_market_for_query` uses the query script. Traditional Chinese
+markers select `zh-HK`/`zh-hant`, Simplified or neutral text selects
+`zh-CN`/`zh-hans`, and kana selects `ja-JP` even when the UI language says
+`zh`. `ensearch=1` remains only for `zh-CN`, where it avoids the domestic
+index's multi-token truncation; it is never sent to `zh-HK`, where it would
+force an English search for Traditional text. `unrelated_serp_evidence` adds
+CJK subject bigrams to its identifiers and matches them as substrings of the
+row's normalized CJK run, so a Chinese engine batch that shares no subject
+bigram is marked `unrelated_serp` and is not admitted. This is a relevance
+gate, not a claim that the remaining rows are correct. Tests:
+`detects_unrelated_cjk_serp_by_subject_bigrams` and
+`bing_market_and_web_operators`.
 
 Race-to-N previously waited for twice the requested result count of any fetched
 page, adjusted by a pool-size heuristic. Fast off-topic pages could satisfy it

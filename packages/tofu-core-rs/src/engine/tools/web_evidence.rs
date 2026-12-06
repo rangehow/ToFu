@@ -28,17 +28,16 @@ use crate::engine::cancel::CancelToken;
 use super::web::{http_fetch, readable_page, truncate_chars, HttpFetchError, WebToolConfig};
 use super::web_archive::{ArchivedPage, EvidenceArchive};
 
-/// A hard evidence-read budget for one search call. Discovery has its own
-/// five-second wave deadline; together they keep a search under ten seconds
-/// unless the caller explicitly reads a page with `web_fetch`.
-const EVIDENCE_READ_BUDGET: Duration = Duration::from_millis(4_500);
-
 /// One discovery row returned by a search provider or the managed search host.
 #[derive(Debug, Clone, Default)]
 pub(super) struct SearchHit {
     pub title: String,
     pub url: String,
     pub published: String,
+    pub snippet: String,
+    /// Structured API content (for example a Wikipedia lead extract) that can
+    /// be used without a separate page read.
+    pub content: String,
     /// True for an established search result; false for a discovery hint the
     /// lexical classifier could not establish. Both are read, but the dossier
     /// keeps the distinction in its `Source:` label.
@@ -76,6 +75,17 @@ impl SearchHit {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
+            snippet: value
+                .get("snippet")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            content: value
+                .get("content")
+                .or_else(|| value.get("full_content"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
             verified,
         })
     }
@@ -91,29 +101,56 @@ pub(super) fn augment_search(
     max_chars: usize,
     depth: &str,
     cancel: &CancelToken,
+    deadline: Instant,
 ) -> Option<String> {
-    if max_chars == 0 {
+    if max_chars == 0 || Instant::now() >= deadline {
         return None;
     }
-    let deadline = Instant::now() + EVIDENCE_READ_BUDGET;
     let archive = EvidenceArchive::open(config);
     let mut seen: HashSet<String> = hits.iter().map(|hit| hit.url.clone()).collect();
-    let targets: Vec<Target> = hits
-        .iter()
-        .map(|hit| Target {
-            url: hit.url.clone(),
-            title: hit.title.clone(),
-            published: hit.published.clone(),
-            via: None,
-            source: if hit.verified {
-                "search"
-            } else {
-                "search candidate"
+    let mut pages = Vec::new();
+    let mut targets = Vec::new();
+    for hit in hits {
+        if !hit.content.trim().is_empty() {
+            if let Some(archive) = archive.as_ref() {
+                archive.record(
+                    &hit.url,
+                    &hit.url,
+                    &hit.title,
+                    &hit.published,
+                    &hit.content,
+                    "",
+                    "",
+                    "search content",
+                    "",
+                );
             }
-            .into(),
-        })
-        .collect();
-    let (mut pages, official_pages) = if depth == "deep" {
+            pages.push(EvidencePage {
+                url: hit.url.clone(),
+                title: hit.title.clone(),
+                published: hit.published.clone(),
+                text: Some(hit.content.clone()),
+                failure: String::new(),
+                via: None,
+                source: "search content".into(),
+                archived: String::new(),
+            });
+        } else {
+            targets.push(Target {
+                url: hit.url.clone(),
+                title: hit.title.clone(),
+                published: hit.published.clone(),
+                via: None,
+                source: if hit.verified {
+                    "search"
+                } else {
+                    "search candidate"
+                }
+                .into(),
+            });
+        }
+    }
+    let (fetched_pages, official_pages) = if depth == "deep" {
         thread::scope(|scope| {
             let official = scope.spawn(|| {
                 official_pages_for_query(config, query, archive.as_ref(), cancel, deadline)
@@ -127,6 +164,7 @@ pub(super) fn augment_search(
             Vec::new(),
         )
     };
+    pages.extend(fetched_pages);
     for page in official_pages {
         // An official-source read is more specific than a search hit that
         // resolves to the same document URL. Keep the official provenance,
@@ -155,6 +193,30 @@ pub(super) fn augment_search(
             };
             pages.push(page_from_archive(prior, &source, None, Some(archive)));
         }
+    }
+
+    // A page that could not be read inside the budget still has the provider's
+    // received search text. Keep it, clearly labeled, instead of returning no
+    // evidence at all.
+    for hit in hits {
+        if hit.snippet.trim().is_empty()
+            || pages
+                .iter()
+                .any(|page| page.url == hit.url && page.text.is_some())
+        {
+            continue;
+        }
+        pages.retain(|page| !(page.url == hit.url && page.text.is_none()));
+        pages.push(EvidencePage {
+            url: hit.url.clone(),
+            title: hit.title.clone(),
+            published: hit.published.clone(),
+            text: Some(hit.snippet.clone()),
+            failure: String::new(),
+            via: None,
+            source: "search snippet".into(),
+            archived: String::new(),
+        });
     }
 
     if depth == "deep" && Instant::now() < deadline {

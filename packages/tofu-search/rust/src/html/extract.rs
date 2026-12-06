@@ -415,6 +415,20 @@ fn supplements(dom: &Dom, content: usize, main_text: &str) -> Vec<String> {
 }
 
 /// `_extract_html_document` after trafilatura produced `main_text`.
+/// Extract the visible main-region text when the caller did not supply a
+/// reader's article text. One malformed link must not discard an otherwise
+/// readable page, so the link walk and the text fallback are independent.
+fn fallback_main_text(dom: &Dom, content: usize) -> Option<String> {
+    let text = dom.get_text(content, "\n", true);
+    let lines: Vec<&str> = splitlines(&text)
+        .into_iter()
+        .map(strip)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let fallback = lines.join("\n");
+    (!fallback.is_empty() && char_len(&fallback) >= 30).then_some(fallback)
+}
+
 pub fn extract_document(
     html: &str,
     main_text: Option<&str>,
@@ -445,29 +459,25 @@ pub fn extract_document(
     let links = match links {
         Ok(links) => {
             if main_text.is_none() {
-                let text = dom.get_text(content, "\n", true);
-                let lines: Vec<&str> = splitlines(&text)
-                    .into_iter()
-                    .map(strip)
-                    .filter(|l| !l.is_empty())
-                    .collect();
-                let fallback = lines.join("\n");
-                if fallback.is_empty() || char_len(&fallback) < 30 {
+                let Some(fallback) = fallback_main_text(&dom, content) else {
                     return Extraction {
                         text: None,
                         rendering,
                     };
-                }
+                };
                 main_text = Some(fallback);
             }
             links
         }
         Err(pyurl::ValueError) => {
             if main_text.is_none() {
-                return Extraction {
-                    text: None,
-                    rendering,
+                let Some(fallback) = fallback_main_text(&dom, content) else {
+                    return Extraction {
+                        text: None,
+                        rendering,
+                    };
                 };
+                main_text = Some(fallback);
             }
             Vec::new()
         }

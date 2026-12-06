@@ -633,6 +633,20 @@ impl ApiStoragePort for Wave5MockStore {
             .and_then(Value::as_i64)
             .unwrap_or(0);
         match operation {
+            "model_routing.commit" => {
+                let mut versions = self.model_routing.lock().unwrap();
+                let previous = versions.get(&owner).and_then(|row| row["revision"].as_i64())
+                    .unwrap_or(0);
+                if payload["expected_revision"] != previous {
+                    return Err(RouteStorageError::new(
+                        "database_conflict","model-routing revision changed",false,None,None,
+                    ));
+                }
+                let revision = payload["document"]["revision"].as_i64().unwrap();
+                assert_eq!(revision, previous + 1);
+                versions.insert(owner, json!({"revision":revision,"document":payload["document"]}));
+                Ok(json!({"revision":revision}))
+            }
             "record.put" => {
                 let ns = payload
                     .get("namespace")
@@ -1577,6 +1591,38 @@ async fn oauth_status_projects_only_a_verified_owned_codex_record() {
     .await
     .json();
     assert_eq!(foreign_inventory["data"]["accounts"], json!([]));
+    assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn oauth_tier_preferences_write_only_the_current_owned_revision() {
+    let store = Wave5MockStore::new();
+    let (server, _, _) = start_wave5_server(Arc::clone(&store)).await;
+    let path = "/api/v4/oauth/accounts/commands";
+    let picked = br#"{"action":"select_tier","provider":"opencode_go","tier":"Go Plus","expected_revision":0}"#;
+    let invalid = br#"{"action":"select_tier","provider":"opencode_go","tier":"absent","expected_revision":0}"#;
+    let stale = br#"{"action":"clear_tier","provider":"opencode_go","expected_revision":0}"#;
+    let clear = br#"{"action":"clear_tier","provider":"opencode_go","expected_revision":1}"#;
+
+    let rejected = send_body(server.addr, "POST", path, &[ADMIN, JSON_CT], invalid).await;
+    assert_eq!(rejected.status, 400, "{}", rejected.text());
+    assert_eq!(rejected.json()["code"], "subscription_tier_invalid");
+    assert!(store.model_routing.lock().unwrap().is_empty());
+
+    let selected = send_body(server.addr, "POST", path, &[ADMIN, JSON_CT], picked).await;
+    assert_eq!(selected.status, 200, "{}", selected.text());
+    assert_eq!(selected.json()["data"]["revision"], 1);
+    let conflict = send_body(server.addr, "POST", path, &[ADMIN, JSON_CT], stale).await;
+    assert_eq!(conflict.status, 409, "{}", conflict.text());
+
+    let cleared = send_body(server.addr, "POST", path, &[ADMIN, JSON_CT], clear).await;
+    assert_eq!(cleared.status, 200, "{}", cleared.text());
+    assert_eq!(cleared.json()["data"]["revision"], 2);
+    let saved = store.model_routing.lock().unwrap();
+    assert_eq!(
+        saved[&1]["document"]["subscription_tiers"].get("opencode_go"),
+        Some(&Value::Null),
+    );
     assert_eq!(server.upstream_hits.load(Ordering::SeqCst), 0);
 }
 

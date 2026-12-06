@@ -7345,8 +7345,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "approve_proposal"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_approve_proposal"
     },
     {
       "method": "POST",
@@ -7363,8 +7363,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "reject_proposal"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_reject_proposal"
     },
     {
       "method": "POST",
@@ -7381,8 +7381,8 @@
         "admin"
       ],
       "documented": true,
-      "owner": "routes/api_v1/optimizer.py",
-      "handler": "revert_proposal"
+      "owner": "packages/tofu-front-rs/host/src/routes/optimizer.rs",
+      "handler": "handle_revert_proposal"
     },
     {
       "method": "POST",

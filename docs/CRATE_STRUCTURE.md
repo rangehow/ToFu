@@ -79,6 +79,16 @@ when a module gains durable state, a process lifecycle or a provider transport,
 move it to a dedicated crate with an `AGENTS.md` and a focused test. This is a
 normal refactor, not an outstanding debt item.
 
+## Completed extraction (2026-12-07)
+
+`tofu-core-utils::antigravity` moved to `tofu-oauth::antigravity`. The module
+holds only non-secret Antigravity CLI/account checks; `tofu-oauth` already owned
+the provider's OAuth and subscription logic, and every consumer
+(`tofu-core-rs`, `tofu-front-host`, `tofu-server`) already depended on
+`tofu-oauth`. The move therefore needs no new dependency edge and no lockfile
+change. `tofu-core-utils` no longer exposes or names the module; its owner guide
+records the move.
+
 ## Why the tail is not split in one pass
 
 **Problem:** the mixed-tail names encode migration provenance, and each crate

@@ -99,7 +99,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-conversation-sync` | `attempt_identity`, `broker_state`, `command_policy`, `derived_rows`, `dispatch_contract`, `execution_identity`, `resume_plan`, `rpc`, … |
 | `tofu-core-lib` | `cost_engine`, `error`, `git_benchmark`, `network_auth`, `ops_state`, `pycompat`, `rpc`, `telemetry_traj`, … |
 | `tofu-core-rs` | `call_ids`, `canonical`, `engine`, `family`, `provider`, `pyjson`, `reasoning`, `round`, … |
-| `tofu-core-utils` | `antigravity`, `artifacts`, `compat`, `cost_experiments`, `database_panel`, `design_sys`, `durable_worker`, `error`, … |
+| `tofu-core-utils` | `artifacts`, `compat`, `cost_experiments`, `database_panel`, `design_sys`, `durable_worker`, `error`, `error_envelope`, … |
 | `tofu-db` | `at_rest`, `authority`, `authority_gc`, `authority_gc_online`, `authority_watch`, `verify`, `background_pack`, `backup`, … |
 | `tofu-desktop` | `config`, `error`, `rpc`, `state` |
 | `tofu-engine` | `blob`, `block`, `cloud_sync`, `control`, `cow_btree`, `crypto`, `dst`, `engine`, … |
@@ -121,7 +121,7 @@ Up to the first eight `pub mod` declarations from the crate's `lib.rs`.
 | `tofu-memory` | `cache`, `consolidate`, `contracts`, `frontmatter`, `fs_util`, `owner_memory`, `prefetch`, `profile`, … |
 | `tofu-model-routing` | `authorization`, `bootstrap`, `candidate`, `catalog`, `codex_grants`, `controls`, `creator_identity`, `display_names`, … |
 | `tofu-node` | `autostart`, `cli`, `commands`, `config`, `contract`, `host_identity`, `http`, `inventory`, … |
-| `tofu-oauth` | `account_usage`, `accounts`, `cloaking`, `codex_catalog`, `codex_native`, `codex_usage`, `error`, `flow_manager`, … |
+| `tofu-oauth` | `account_usage`, `accounts`, `antigravity`, `cloaking`, `codex_catalog`, `codex_native`, `codex_usage`, `error`, … |
 | `tofu-ops-tools` | `android`, `desktop`, `environments`, `error`, `overleaf_mcp`, `rpc`, `scripts`, `tofu_db`, … |
 | `tofu-orchestration` | `adoption`, `chat_projection`, `contracts`, `engine_runtime`, `events`, `graph`, `io_plane`, `journal`, … |
 | `tofu-overleaf-mcp` | — |

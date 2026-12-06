@@ -111,7 +111,7 @@ pub async fn handle(
                 local_tokens.insert("codex".to_owned(), json!({"expire": status["expire"]}));
             }
             let personal_cli = super::oauth::supports_antigravity(routes, ctx)
-                && tofu_core_utils::antigravity::verified_account(&routing).is_some();
+                && tofu_oauth::antigravity::verified_account(&routing).is_some();
             let antigravity_count = if personal_cli {
                 super::oauth::read_cached_antigravity_models(&routes.data_dir())
                     .await

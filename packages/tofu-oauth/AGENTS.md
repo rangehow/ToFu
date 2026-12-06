@@ -3,12 +3,12 @@
 ## Scope
 
 `packages/tofu-oauth/` owns OAuth protocol and subscription access: PKCE, JWT,
-provider cloaking, Codex device/login/catalog/usage, accounts, flow manager,
-quota and provider adapters.
+provider cloaking, Codex device/login/catalog/usage, personal Antigravity CLI
+account checks, accounts, flow manager, quota and provider adapters.
 
 Entry points: `src/pkce.rs`, `jwt.rs`, `flow_manager.rs`, `accounts.rs`,
 `codex_native.rs`, `codex_catalog.rs`, `codex_usage.rs`, `cloaking.rs`,
-`providers.rs`, `rpc.rs`.
+`antigravity.rs`, `providers.rs`, `rpc.rs`.
 
 ## Boundaries
 

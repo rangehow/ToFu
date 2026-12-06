@@ -83,3 +83,43 @@ pub fn personal_host_enabled(data_root: &Path) -> bool {
         Err(error) => error.kind() == std::io::ErrorKind::NotFound,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn authority(accounts: Vec<Value>) -> Value {
+        json!({ "document": { "subscription_accounts": accounts } })
+    }
+
+    fn cli_account(id: &str) -> Value {
+        json!({
+            "provider": "antigravity",
+            "method": "local_cli",
+            "expires_at": 10.0,
+            "secret_reference": "",
+            "credential_id": null,
+            "account_id": id,
+        })
+    }
+
+    #[test]
+    fn a_single_verified_cli_account_is_selected() {
+        assert_eq!(
+            verified_account(&authority(vec![cli_account("a")])),
+            Some("a")
+        );
+    }
+
+    #[test]
+    fn multiple_or_secret_bearing_cli_accounts_are_refused() {
+        assert_eq!(
+            verified_account(&authority(vec![cli_account("a"), cli_account("b")])),
+            None
+        );
+        let mut secret = cli_account("a");
+        secret["secret_reference"] = json!("vault:antigravity");
+        assert_eq!(verified_account(&authority(vec![secret])), None);
+    }
+}

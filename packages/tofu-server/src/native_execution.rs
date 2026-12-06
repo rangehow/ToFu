@@ -780,7 +780,7 @@ impl TaskExecutionPort for NativeExecution {
         };
         let Some(endpoint) = ControlEndpoint::current_service_with_capability(
             path,
-            tofu_core_utils::antigravity::RESIDENT_CAPABILITY,
+            tofu_oauth::antigravity::RESIDENT_CAPABILITY,
         ) else {
             return false;
         };

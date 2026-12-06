@@ -1,4 +1,4 @@
-# Phase 1 Rust front-door host foundation
+# Native HTTP/SSE/WS front door
 
 ## Scope
 
@@ -10,8 +10,8 @@ conditional `ETag`/`Last-Modified` (`304 Not Modified`), single byte-range
 Satisfiable` with `no-store`) via `static_http.rs`, and fail-closed `no-store`
 errors), native storage-backed conversation SSE ownership
 (`/api/v4/conversation-events` and `/api/v4/conversations/{id}/events` via
-`conversation_sse.rs`), streaming reverse proxy with transparent HTTP/1.1
-WebSocket upgrade tunneling to the retained application, the optional native
+`conversation_sse.rs`), fail-closed local routing for unclaimed paths, the
+optional native
 `/api/push` path, signed client-peer and principal proxy claims, credential
 transport selection (`credential.rs`), resolved auth state / scope vocabulary
 (`auth.rs`), and RFC 7807 `application/problem+json` v4 gate errors.
@@ -284,7 +284,7 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
     code points (`\uXXXX` / surrogate pairs) before hashing weak ETags to match Quart's
     `DefaultJSONProvider(ensure_ascii=True)` byte-for-byte.
 - `static_http.rs` implements deterministic strong Adler-32 `ETag`
-  (`"<mtime>-<size>-<adler32>"`, matching `lib/static_serving.py`), RFC 9110
+  (`"<mtime>-<size>-<adler32>"`, the retained static ETag format), RFC 9110
   HTTP-date parsing/formatting, `If-None-Match`/`If-Modified-Since` -> `304`,
   and single byte-range `Range`/`If-Range` -> `206`/`416` using streaming file
   reads (never buffering full assets for `HEAD`/`304`/`416` or large slices).
@@ -320,10 +320,10 @@ transport selection (`credential.rs`), resolved auth state / scope vocabulary
   before proxying and signs both the real client peer (`x-tofu-proxy-peer*`)
   and storage-validated principals (`x-tofu-proxy-principal*`, domain-separated
   HMAC-SHA256 over unpadded base64url canonical JSON) when
-  `TOFU_FRONT_PROXY_SECRET` is set. Python (`lib/trusted_proxy.py`,
-  `routes/api_v1/auth.py`) verifies both behind `TOFU_BEHIND_TRUSTED_PROXY`,
-  adopts valid principal claims without repeating `credential.validate`, and
-  fails closed on any invalid/expired/tampered/malformed claim.
+  `TOFU_FRONT_PROXY_SECRET` is set. Any front door that accepts these claims
+  verifies both behind its own trusted-proxy switch, adopts valid principal
+  claims without repeating `credential.validate`, and fails closed on any
+  invalid/expired/tampered/malformed claim.
 - Keep the host streaming: do not buffer SSE, uploads or proxied responses.
 
 ## Verification
@@ -335,8 +335,8 @@ cargo clippy --offline --locked --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-The auth-state tests mirror `lib/api_keys/_context.py` and
-`lib/identity.require_user_id`. Static, SSE, native route, and proxy integration
+The auth-state tests cover the native route gate and owner-scoped storage
+identity. Static, SSE, native route, and proxy integration
 suites (`tests/static_serving.rs`, `tests/conversation_sse.rs`,
 `tests/native_routes.rs`, `tests/native_routes_wave2.rs`,
 `tests/native_routes_wave3.rs`, `tests/native_routes_wave4.rs`,

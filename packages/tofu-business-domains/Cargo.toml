@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
-description = "Standalone pure-Rust engine for ToFu PDF parser, billing, goal runs, tofu_agent, automations, conv_ref, and myday domains with CLI & persistent JSONL daemon (Phase 5)"
+description = "First-party business domains: PDF parsing, billing, goal runs, embedded agent APIs, automations, conversation references and MyDay."
 publish = false
 
 # Standalone pure-Rust crate (never joins the root Cargo workspace).

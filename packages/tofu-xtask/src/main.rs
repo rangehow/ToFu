@@ -16,6 +16,8 @@
 //! `tofu-xtask retired-tests [--git]` verifies the deleted-Python-test
 //! coverage ledger and, with `--git`, recomputes its owner inventory from the
 //! boundary commit.
+//! `tofu-xtask package-map [--check]` renders `docs/PACKAGE_MAP.md` from the
+//! first-party Cargo manifests.
 //! `tofu-xtask native-proof <engine-wire|sql-wire>` verifies a clean Git snapshot.
 //! `tofu-xtask server-test-authority` prints the local standalone authority path.
 
@@ -25,6 +27,7 @@ mod json;
 mod names;
 mod native_proof;
 mod output;
+mod package_map;
 mod python;
 mod retired_tests;
 mod wire_fixtures;
@@ -39,6 +42,7 @@ use output::Output;
 enum Command {
     Contracts { check: bool },
     RetiredTests { git: bool },
+    PackageMap { check: bool },
 }
 
 fn read(root: &Path, relative: &str) -> Result<String, String> {
@@ -124,7 +128,7 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
     let mut command = None;
     for arg in args {
         match arg.as_str() {
-            "contracts" | "retired-tests" => command = Some(arg.as_str()),
+            "contracts" | "retired-tests" | "package-map" => command = Some(arg.as_str()),
             "--check" => check = true,
             "--git" => git = true,
             other => return Err(format!("unknown argument {other:?}")),
@@ -134,7 +138,8 @@ fn parse_args(args: &[String]) -> Result<Command, String> {
         Some("contracts") => Ok(Command::Contracts { check }),
         Some("retired-tests") if check => Err("retired-tests always verifies; drop --check".into()),
         Some("retired-tests") => Ok(Command::RetiredTests { git }),
-        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|native-proof|server-test-authority>".into()),
+        Some("package-map") => Ok(Command::PackageMap { check }),
+        _ => Err("usage: tofu-xtask [--root DIR] <contracts|retired-tests|package-map|native-proof|server-test-authority>".into()),
     }
 }
 
@@ -163,6 +168,7 @@ fn run() -> Result<ExitCode, String> {
                 }
             };
         }
+        Command::PackageMap { check } => return package_map::run(&root, check),
         Command::Contracts { check } => check,
     };
     let outputs = contract_outputs(&root)?;

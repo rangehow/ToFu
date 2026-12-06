@@ -4,6 +4,7 @@ version = "0.0.0"
 edition = "2021"
 publish = false
 license = "MIT AND Apache-2.0"
+description = "Native repository extraction: sealed tree-sitter grammars, file catalog and streaming source extraction."
 
 [workspace]
 

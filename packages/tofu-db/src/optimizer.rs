@@ -272,6 +272,7 @@ pub enum Request {
     ProposalUpdate {
         id: String,
         status: String,
+        expected_status: Option<String>,
         reason: String,
         updated_at_ms: u64,
     },
@@ -336,16 +337,18 @@ impl Request {
             Self::ProposalUpdate {
                 id,
                 status,
+                expected_status,
                 reason,
                 updated_at_ms,
             } => {
                 if !valid_text(id, 128, true)
                     || !valid_text(status, 64, true)
+                    || expected_status.as_ref().is_some_and(|value| !valid_text(value, 64, true))
                     || *updated_at_ms == 0
                 {
                     return Err(invalid_input("invalid optimizer proposal update"));
                 }
-                checked_byte_sum(&[id.len(), status.len(), reason.len()])?
+                checked_byte_sum(&[id.len(), status.len(), expected_status.as_deref().unwrap_or("").len(), reason.len()])?
             }
             Self::ProposalGet { id } => {
                 if !valid_text(id, 128, true) {
@@ -666,10 +669,14 @@ pub(crate) fn execute(
         Request::ProposalUpdate {
             id,
             status,
+            expected_status,
             reason,
             updated_at_ms,
         } => {
-            let Some(mut proposal) = get_proposal(database, transaction, id)? else {
+            let current = get_proposal(database, transaction, id)?;
+            let Some(mut proposal) = current.filter(|proposal| {
+                expected_status.as_ref().is_none_or(|status| status == &proposal.status)
+            }) else {
                 return Ok(Some(br#"{"changed":false}"#.to_vec()));
             };
             let old_status_index = proposal_status_index_key(transaction, &proposal)?;

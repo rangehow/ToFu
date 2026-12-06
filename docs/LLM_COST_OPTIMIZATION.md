@@ -566,10 +566,23 @@ the most recent receipts available to the proposer. The response identifies
 which rolling-window signals have no native collection binding. Scheduler
 commands and saved action payloads stay outside the evidence response.
 
-`POST /api/v4/optimizer/run-now` requires an administrator and validates the
-requested window and dry-run mode. It returns `optimizer_execution_unavailable`
-until the Rust runtime can collect the evidence, run the proposer and record
-the action outcomes.
+`POST /api/v4/optimizer/run-now` accepts administrator requests on the
+selected Rust storage authority. It freezes the evidence and sends a
+tool-free request to the owner's verified low-cost chat model. A paid run
+reserves funds before provider entry and settles once against verified usage.
+Dry runs cover the same model usage and leave the proposal history untouched.
+Other runs save validated proposals for explicit review.
+
+A client-supplied `Idempotency-Key` binds the run to the signed owner, tenant
+and account. Reuse it with the same window and dry-run inputs after an
+unconfirmed response. The saved outcome and wallet settlement can be replayed
+across API restarts. Changing either input under the same key yields a
+conflict. Unconfirmed provider usage remains a pending run and does not
+trigger another model call under that key. Each saved review has a
+deterministic proposal ID, so a retry after an interrupted projection fills
+gaps without creating duplicates. Rejecting a pending proposal is an atomic
+review transition. Retrying the rejection preserves the original review reason.
+
 Approval can replay a saved application with its matching, unreverted action
 receipt. An applied status with missing or reverted evidence yields
 `optimizer_action_unconfirmed`. New search-domain approvals and reverts yield
@@ -579,11 +592,9 @@ the host config revision or establish whether the domain came from the user or
 from the Optimizer. The config-file lock and the database transaction
 protect different writes. A native action owner needs durable intent and
 recovery that tie the exact config delta to its receipt and proposal outcome.
-It also needs a resident search consumer for that committed delta. The
-Optimizer’s Rust evidence, proposal and summary helpers are pure functions.
-The native run still needs owner-scoped evidence collection, a metered
-proposer call and recovery for expired actions that the old runner handled
-before proposing new work, including in dry-run mode.
+It also needs a resident search consumer for that committed delta. Expiry recovery belongs to
+the action owner's scheduler. The proposal path keeps configuration changes
+outside its metered execution and review projection.
 
 ## Claude effort and prompt cache
 

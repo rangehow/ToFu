@@ -60,37 +60,19 @@ struct StoragePaperStore<'a> {
 
 impl PaperBuildStore for StoragePaperStore<'_> {
     fn command(&self, operation: &str, payload: &Value) -> Result<Value, String> {
-        let command = || self.client.command(operation, payload.as_object(), None, None)
+        let command = |payload: &Value| self.client.command(operation, payload.as_object(), None, None)
             .map_err(|error| format!("{error:?}"));
         if operation == "paper.document.finish" {
-            self.control.finish(|| {
-                let owner = self.client.owner_id();
-                let selector = json!({
-                    "namespace": tofu_storage_client::contract::PAPER_BUILD_TASK_NAMESPACE,
-                    "key": format!("{owner}:{}", self.control.task_id),
-                });
-                let task = self.client.query("record.get", selector.as_object(), None, None)
-                    .map_err(|error| format!("{error:?}"))?;
-                let task = &task["value"];
-                if task["owner_user_id"].as_u64() != Some(owner)
-                    || task["task_id"] != self.control.task_id
-                {
-                    return Err("Missing owned paper task".into());
-                }
-                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
-                    .map_err(|error| error.to_string())?.as_millis();
-                let expires = task["expires_at_ms"].as_u64().ok_or("Missing paper viewer lease")?;
-                if task["detached"] == true || u128::from(expires) <= now
-                    || !matches!(task["status"].as_str(), Some("queued" | "running"))
-                {
-                    return Ok(None);
-                }
-                command().map(Some)
+            let mut payload = payload.clone();
+            payload[tofu_contracts::paper_build_viewer::TASK_ID_FIELD] = json!(self.control.task_id);
+            self.control.finish(|| -> Result<Option<Value>, String> {
+                let outcome = command(&payload)?;
+                Ok((outcome["viewer_cancelled"] != true).then_some(outcome))
             })?.ok_or_else(|| "Paper build cancelled".into())
         } else if self.control.cancelled() {
             Err("Paper build cancelled".into())
         } else {
-            command()
+            command(payload)
         }
     }
 }
@@ -984,6 +966,7 @@ impl TaskExecutionPort for NativeExecution {
     fn run_paper_build(
         &self,
         request: &PaperBuildExecutionRequest,
+        viewer_task_id: &str,
     ) -> Result<Value, TaskExecutionFailure> {
         let unavailable = || {
             TaskExecutionFailure::new(
@@ -1014,6 +997,7 @@ impl TaskExecutionPort for NativeExecution {
             storage.owner_id(),
             json!({
                 "project_id": request.project_id,
+                "viewer_task_id": viewer_task_id,
                 "mcp_server": request.mcp_server,
                 "main_file": request.main_file,
                 "conversation_id": request.conversation_id,
@@ -1021,6 +1005,14 @@ impl TaskExecutionPort for NativeExecution {
             None,
         )
         .map_err(|error| {
+            if error.code == tofu_contracts::paper_build_viewer::CANCELLED_CODE {
+                return TaskExecutionFailure::new(
+                    StatusCode::CONFLICT,
+                    tofu_contracts::paper_build_viewer::CANCELLED_CODE,
+                    "Paper build cancelled",
+                    "The browser no longer holds an active paper build subscription.",
+                );
+            }
             TaskExecutionFailure::new(
                 StatusCode::BAD_GATEWAY,
                 "paper_build_unavailable",
@@ -1038,6 +1030,13 @@ impl TaskExecutionPort for NativeExecution {
             self.compaction_storage.as_ref().map(|(storage, _)| Arc::clone(storage)),
             request,
         )
+    }
+
+    fn run_daily_optimizer(
+        &self,
+        request: tofu_front_host::routes::execution::OptimizerRunRequest,
+    ) -> Result<Value, TaskExecutionFailure> {
+        crate::optimizer_model_run::execute(self.compaction_storage.as_ref(), request, self.compaction_transport())
     }
 
     fn check_paid_timer(
@@ -2040,7 +2039,7 @@ mod tests {
             let bytes = response.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(status, http::StatusCode::OK, "paper task {task_id}: {body}");
-            if matches!(body["data"]["status"].as_str(), Some("done" | "error")) {
+            if matches!(body["data"]["status"].as_str(), Some("done" | "error" | "aborted")) {
                 return body["data"].clone();
             }
             // The durable record is the deadline-free settlement signal; this
@@ -2633,6 +2632,9 @@ mod tests {
 
         let lease_token = "e".repeat(64);
         let sha = format!("{:x}", Sha256::digest(b"pdf"));
+        let ready_marker = root.path().join("overleaf-read-started");
+        let gate = root.path().join("overleaf-read-blocked");
+        let released = root.path().join("overleaf-read-released");
         let script = root.path().join("mock-mcp-host.sh");
         std::fs::write(
             &script,
@@ -2645,15 +2647,23 @@ while IFS= read -r line; do
   request=$(printf '%s' "$line" | sed -n 's/.*"request_id":"\([0-9a-f]*\)".*/\1/p')
   case "$line" in
     *paper_build_bundle*) result="{{\"schema_version\":1,\"owner_user_id\":7,\"project_id\":\"$project\",\"request_id\":\"$request\",\"lease_token\":\"{lease}\",\"remote_build_id\":\"$request\",\"compile_status\":\"success\",\"version_verified\":false,\"source_digest\":null,\"expires_in_seconds\":120,\"main_file\":\"main.tex\",\"artifacts\":[{{\"name\":\"document.pdf\",\"sha256\":\"{sha}\",\"size_bytes\":3}}]}}" ;;
-    *paper_read_artifact*) result="{{\"schema_version\":1,\"owner_user_id\":7,\"project_id\":\"$project\",\"request_id\":\"$request\",\"artifact\":\"document.pdf\",\"offset\":0,\"data\":\"cGRm\",\"eof\":true}}" ;;
-    *paper_release_build*) result='{{"released":true}}' ;;
+    *paper_read_artifact*)
+      if [ -f '{gate}' ]; then
+        : > '{ready_marker}'
+        while [ -f '{gate}' ]; do sleep .01; done
+      fi
+      result="{{\"schema_version\":1,\"owner_user_id\":7,\"project_id\":\"$project\",\"request_id\":\"$request\",\"artifact\":\"document.pdf\",\"offset\":0,\"data\":\"cGRm\",\"eof\":true}}" ;;
+    *paper_release_build*) : > '{released}'; result='{{"released":true}}' ;;
     *) result='null' ;;
   esac
   printf '{{"id":%s,"result":%s}}\n' "$id" "$result"
 done
 "#,
                 lease = lease_token,
-                sha = sha
+                sha = sha,
+                gate = gate.display(),
+                ready_marker = ready_marker.display(),
+                released = released.display(),
             ),
         )
         .unwrap();
@@ -2709,34 +2719,32 @@ done
         };
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        let response = routes
-            .handle(
-                &Method::POST,
-                "/api/v4/paper/builds",
-                None,
-                &headers,
-                bytes::Bytes::from(
-                    json!({
-                        "source": "overleaf",
-                        "conv_id": "conv-paper",
-                        "request_id": "req-paper",
-                        "subscriber_id": "sub-paper",
-                        "project_id": "a".repeat(24),
-                        "mcp_server": "overleaf",
-                        "main_file": "main.tex",
-                    })
-                    .to_string(),
-                ),
-                Some(&principal),
-                "paper-e2e",
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        let task_id = body["data"]["task_id"].as_str().unwrap();
-        let task = wait_paper_task(&routes, &principal, task_id).await;
+        let start_build = |subscriber: &'static str| {
+            let routes = &routes;
+            let headers = &headers;
+            let principal = &principal;
+            async move {
+                let response = routes.handle(
+                    &Method::POST,
+                    "/api/v4/paper/builds",
+                    None,
+                    headers,
+                    bytes::Bytes::from(json!({
+                        "source": "overleaf", "conv_id": "conv-paper", "request_id": subscriber,
+                        "subscriber_id": subscriber, "project_id": "a".repeat(24),
+                        "mcp_server": "overleaf", "main_file": "main.tex",
+                    }).to_string()),
+                    Some(principal),
+                    "paper-e2e",
+                ).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                let body = response.into_body().collect().await.unwrap().to_bytes();
+                let body: Value = serde_json::from_slice(&body).unwrap();
+                body["data"]["task_id"].as_str().unwrap().to_owned()
+            }
+        };
+        let task_id = start_build("sub-paper").await;
+        let task = wait_paper_task(&routes, &principal, &task_id).await;
         assert_eq!(task["published"], true, "{task}");
         assert_eq!(task["receipt"]["status"], "success", "{task}");
         let document_id = task["document_id"].as_str().unwrap();
@@ -2757,6 +2765,39 @@ done
             .query("paper.document.current", Some(&current_payload), None, None)
             .unwrap();
         assert_eq!(current["receipt"]["build_id"], task["build_id"]);
+
+        std::fs::remove_file(&released).unwrap();
+        std::fs::write(&gate, "").unwrap();
+        let stopped_id = start_build("sub-detach").await;
+        let started = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !ready_marker.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await;
+        if started.is_err() {
+            std::fs::remove_file(&gate).unwrap();
+            panic!("the second build never entered its artifact read");
+        }
+        let detach = routes.handle(
+            &Method::POST,
+            &format!("/api/v4/paper/builds/tasks/{stopped_id}/detach"), None, &headers,
+            bytes::Bytes::from_static(br#"{"subscriber_id":"sub-detach"}"#),
+            Some(&principal), "paper-e2e-detach",
+        ).await;
+        // Release the fixture even if the detach response fails an assertion.
+        std::fs::remove_file(&gate).unwrap();
+        let detach = detach.unwrap();
+        assert_eq!(detach.status(), StatusCode::OK);
+        let detached: Value = serde_json::from_slice(
+            &detach.into_body().collect().await.unwrap().to_bytes(),
+        ).unwrap();
+        assert_eq!(detached["data"]["detached"], true);
+        let stopped = wait_paper_task(&routes, &principal, &stopped_id).await;
+        assert_eq!(stopped["status"], "aborted", "{stopped}");
+        assert!(stopped["receipt"].is_null(), "{stopped}");
+        assert!(released.exists(), "the resident must release the verified exporter lease");
+        let retained = client.query("paper.document.get", Some(&payload), None, None).unwrap();
+        assert_eq!(retained["receipt"]["build_id"], task["build_id"]);
 
         control.close();
         drop(client);

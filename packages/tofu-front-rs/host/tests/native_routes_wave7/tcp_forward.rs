@@ -80,7 +80,10 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let home = format!("http://{address}");
-    let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&directory.0);
+    let node_reads = Arc::new(super::public_page::NodeListReads {
+        store: store.clone(), count: Default::default(), config_reads: Default::default(),
+    });
+    let routes = NativeRoutes::with_store(node_reads.clone()).with_data_dir(&directory.0);
     let _resource_listener =
         tofu_front_host::resource_egress::Listener::bind(&directory.0, 1, routes.clone(), |pid| {
             pid == std::process::id()
@@ -667,6 +670,21 @@ async fn paired_and_home_tcp_forward_preserve_duplex_access_and_revocation() {
     assert_eq!(proposed["execution"], json!({"state":"authorized"}));
     assert_eq!(proposed["runtimes"]["state"], "available");
     assert_eq!(proposed["network"]["state"], "authorized");
+
+    let before_reads = node_reads.count.load(std::sync::atomic::Ordering::SeqCst);
+    let automatic = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":cwd},
+        "runtimes":["git"],
+        "services":{"SERVICE_ADDR":"tofu://service/fixture"},
+    })).await.unwrap();
+    assert_eq!(node_reads.count.load(std::sync::atomic::Ordering::SeqCst) - before_reads, 1);
+    assert_eq!(automatic, move_advice);
+
+    let unavailable = workspace_placement(&directory.0, json!({
+        "workspace_move":{"workspace":cwd}, "services":home_only,
+    })).await.unwrap_err();
+    assert_eq!(unavailable.code, tofu_resource_fabric::error::codes::NO_CANDIDATE);
+    assert!(unavailable.reasons.iter().any(|reason| reason.contains("tcp-provider") && reason.contains("approval")));
 
     let blocked = workspace_placement(&directory.0, json!({
         "workspace_move":move_selection,

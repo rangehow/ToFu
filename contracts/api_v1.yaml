@@ -34941,10 +34941,16 @@ paths:
       operationId: api_v1_optimizer_v4_run_now_5_post
       tags:
       - optimizer
-      summary: Run the optimizer pipeline now
-      description: 'Synchronously runs analyser → proposer → applier. Body fields: ``dry_run`` (bool,
-        default false), ``window_hours`` (int 1..336, default 24).'
-      parameters: []
+      summary: Run the Daily Optimizer for review
+      description: Runs the metered Rust proposer against the administrator’s saved evidence. A
+        dry run returns proposed actions without creating review rows. Reuse an Idempotency-Key
+        with the same inputs after an unconfirmed response.
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        required: false
+        schema:
+          type: string
       responses:
         '200':
           description: OK
@@ -34959,16 +34965,36 @@ paths:
                 properties:
                   data:
                     type: object
+                    additionalProperties: false
+                    required:
+                    - run_id
+                    - summary
                     properties:
-                      ok:
-                        type: boolean
-                        const: false
+                      run_id:
+                        type: string
+                        pattern: '^[0-9a-f]{64}$'
+                      summary:
+                        type: object
+                        required:
+                        - dry_run
+                        - evidence_summary
+                        - proposals
+                        - pending_review
+                        properties:
+                          dry_run:
+                            type: boolean
+                          evidence_summary:
+                            type: object
+                          proposals:
+                            type: array
+                            items:
+                              type: object
+                          pending_review:
+                            type: array
+                            items:
+                              type: object
                   meta:
                     $ref: '#/components/schemas/ResponseMeta'
-                description: Generic projected product JSON success. Data preserves the domain JSON value.
-                  Only a true handler transport ok sentinel is removed; an explicit logical-failure ok=false
-                  remains inside data. Native domain protocols, raw OpenAPI documents, SSE, downloads
-                  and empty responses retain their declared boundaries.
         '400':
           description: Bad Request
           content:
@@ -34981,6 +35007,12 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '402':
+          description: Wallet authorization or funds required
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '403':
           description: Forbidden
           content:
@@ -34989,6 +35021,18 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '404':
           description: Not Found
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          description: This request identity already binds different inputs
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '422':
+          description: Evidence exceeds the verified model context
           content:
             application/problem+json:
               schema:
@@ -35008,6 +35052,24 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '500':
           description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '501':
+          description: Native execution was not bound to this host
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Evidence or model result could not be validated
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Model or execution unavailable, or the run outcome is still unconfirmed
           content:
             application/problem+json:
               schema:
@@ -35035,7 +35097,7 @@ paths:
         rule: /api/v4/optimizer/run-now
         transport: http
         responseContract: tofu.api/v4
-        summary: Run the optimizer pipeline now
+        summary: Run the Daily Optimizer for review
         tags:
         - optimizer
         scope: admin
@@ -35043,8 +35105,8 @@ paths:
         requiredScopes:
         - admin
         documented: true
-        owner: routes/api_v1/optimizer.py
-        handler: run_now
+        owner: packages/tofu-front-rs/host/src/routes/optimizer.rs
+        handler: handle_run_now
   /api/v4/scheduler/tasks:
     get:
       operationId: api_v1_scheduler_v4_list_tasks_0_get

@@ -36,7 +36,7 @@ pub struct Replacement<'a> {
     pub path: &'a str,
     pub conversation: &'a str,
     pub task: &'a str,
-    pub previous: &'a [u8],
+    pub previous: Option<&'a [u8]>,
     pub content: &'a [u8],
 }
 
@@ -52,7 +52,11 @@ impl<'a> Replacement<'a> {
 
     pub fn lock(self, data_root: &Path) -> io::Result<LockedReplacement<'a>> {
         wi_validate_relative_path(&json!(self.path)).map_err(io::Error::other)?;
-        if self.previous.len() > MAX_IMAGE_BYTES || self.content.len() > MAX_IMAGE_BYTES {
+        if self
+            .previous
+            .is_some_and(|bytes| bytes.len() > MAX_IMAGE_BYTES)
+            || self.content.len() > MAX_IMAGE_BYTES
+        {
             return Err(invalid("File exceeds the project history byte limit"));
         }
         if self.change_id.len() != 32
@@ -125,7 +129,7 @@ impl LockedReplacement<'_> {
             "version":1,"state":"prepared","changeId":write.change_id,
             "basePath":write.root,"rootPath":write.root,"path":write.path,
             "stageName":stage_name,"rootIdentity":write.root_identity,"stagedIdentity":staged_identity,
-            "original":STANDARD.encode(write.previous),"postBytes":write.content.len(),
+            "original":write.previous.map(|bytes| STANDARD.encode(bytes)),"postBytes":write.content.len(),
             "postDigest":blake2b_256_hex(write.content),"convId":write.conversation,"taskId":write.task,
         });
         wi_validate_record(&intent).map_err(io::Error::other)?;
@@ -152,11 +156,12 @@ impl LockedReplacement<'_> {
         let key = next["key"]
             .as_str()
             .ok_or_else(|| invalid("Invalid project journal key"))?;
+        let existed = write.previous.is_some();
         let record = json!({
             "type":"write_file","path":write.path,"basePath":write.root,"changeId":write.change_id,
             "journalKey":key,"timestamp":now.as_secs_f64(),"convId":write.conversation,
-            "taskId":write.task,"existed":true,"action":"written",
-            "originalContent":STANDARD.encode(write.previous),"originalContentB64":true,
+            "taskId":write.task,"existed":existed,"action":if existed {"written"} else {"created"},
+            "originalContent":write.previous.map(|bytes| STANDARD.encode(bytes)),"originalContentB64":existed,
             "postImage":{"kind":"content","bytes":write.content.len(),"digest":blake2b_256_hex(write.content),"root":write.root_identity},
         });
         mc_validate_records(std::slice::from_ref(&record)).map_err(io::Error::other)?;

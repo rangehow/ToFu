@@ -1140,6 +1140,12 @@ Existing sealed OAuth credentials still have status and sign-out controls. The
 native engine sends the saved device identity and identifies itself as Tofu when
 using those credentials. [Kimi Code OAuth identity](../IDENTITY.md#kimi-code-sign-in)
 
+The account inventory can rename, choose the default, and remove Kimi Code plan
+keys through the shared revisioned account command. Removing the last key retires
+its plan connection and grants while keeping the catalog model and other accounts.
+The storage authority deletes retired secret generations that have no remaining
+reference after the account change commits.
+
 Native Settings enrollment accepts the first Kimi Code console key as
 `provider=kimi`, `method=api_key` through the account command API. It
 uses the maintained Kimi Code membership endpoint and confirms the exact

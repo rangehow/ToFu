@@ -1,6 +1,7 @@
 //! Existing owned OAuth account metadata commands use the durable routing revision.
 
 use super::{knowledge_batch_upload::json_response, *};
+use tofu_oauth::accounts::{accounts_apply_plan_add, ACCOUNT_FIELD};
 
 const COMMANDS: &str = "/api/v4/oauth/accounts/commands";
 const ACCOUNTS: &str = "/api/v4/oauth/accounts?provider=codex";
@@ -80,6 +81,207 @@ fn foreign_routing() -> Value {
         "is_default":true, "secret_reference":"", "credential_id":"",
     }]);
     routing
+}
+
+#[test]
+fn sqlite_kimi_plan_account_metadata() {
+    let root = scratch("sqlite-kimi-plan-metadata");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
+    verify_kimi_plan_metadata(
+        root,
+        connection,
+        |operation, payload, id| sidecar.seed(operation, payload, id),
+        |operation, payload| sidecar.query_fixture(operation, payload),
+    );
+}
+
+#[test]
+fn tofudb_kimi_plan_account_metadata() {
+    let root = scratch("tofudb-kimi-plan-metadata");
+    let database = Arc::new(Mutex::new(
+        AuthorityDatabase::initialize(&root.join("authority")).unwrap(),
+    ));
+    let authority = authority_with_database(Some(database));
+    let connection =
+        json!({"host":"127.0.0.1","port":authority.port,"token":TOKEN,"ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify_kimi_plan_metadata(
+        root,
+        connection,
+        |operation, payload, id| {
+            client
+                .command(operation, payload.as_object(), Some(id), None)
+                .unwrap()
+        },
+        |operation, payload| {
+            client
+                .query(operation, payload.as_object(), None, None)
+                .unwrap()
+        },
+    );
+}
+
+fn verify_kimi_plan_metadata(
+    root: PathBuf,
+    connection: Value,
+    seed: impl Fn(&str, Value, &str) -> Value,
+    query: impl Fn(&str, Value) -> Value,
+) {
+    let mut routing = paper_podcast_reads::routing(SocketAddr::from(([127, 0, 0, 1], 9)), false, 1);
+    let document = &mut routing["document"];
+    let retained = json!({"provider":"kimi","account_id":FOREIGN,"subject_fingerprint":"c".repeat(64),
+        "secret_reference":FIRST_SECRET,"alias":"Retained OAuth","is_default":true,
+        "expires_at":4_102_444_800u64,"method":"browser","credential_id":""});
+    for (field, row) in [
+        (
+            "providers",
+            json!({"provider_id":"kimi_code","name":"Kimi Code","scope":"public"}),
+        ),
+        (
+            "provider_accesses",
+            json!({"provider_access_id":"kimi_code","provider_id":"kimi_code","enabled":true,"quota_policy":{}}),
+        ),
+        (
+            "connections",
+            json!({"connection_id":"kimi-plan-wire","provider_access_id":"kimi_code",
+            "base_url":"https://api.kimi.com/coding/v1","protocol":"openai","priority":1,"enabled":true}),
+        ),
+        (
+            "offerings",
+            json!({"offering_id":"kimi-plan-offering","provider_access_id":"kimi_code",
+            "identity_state":"confirmed","model":{"creator_id":"local","model_id":"fixture-voice"},
+            "capabilities":["text"],"context_window":8192,"enabled":true,"stale":false,"priority":1}),
+        ),
+        (
+            "deployments",
+            json!({"deployment_id":"kimi-plan-deployment","offering_id":"kimi-plan-offering",
+            "connection_id":"kimi-plan-wire","wire_model_id":"fixture","priority":1,"max_output_tokens":256,
+            "identity_confidence":"high","probe_status":"passed"}),
+        ),
+    ] {
+        document[field].as_array_mut().unwrap().push(row);
+    }
+    let mut plan_rows = Vec::new();
+    let mut accounts = Vec::new();
+    let mut references = Vec::new();
+    for suffix in ["a", "b"] {
+        let reference = format!("mrs_{}", suffix.repeat(32));
+        let credential = format!("cred_{}", suffix.repeat(32));
+        let added = accounts_apply_plan_add(
+            document,
+            &plan_rows,
+            "kimi_code",
+            "kimi_code",
+            &suffix.repeat(64),
+            Some(&json!(suffix)),
+            &credential,
+            &reference,
+            "test",
+            false,
+        )
+        .unwrap();
+        *document = added["document"].clone();
+        plan_rows = added["rows"].as_array().unwrap().clone();
+        accounts.push(added["account_id"].as_str().unwrap().to_owned());
+        references.push(reference);
+    }
+    plan_rows.push(retained.clone());
+    document[ACCOUNT_FIELD] = json!(plan_rows);
+
+    for reference in references.iter().map(String::as_str).chain([FIRST_SECRET]) {
+        assert_eq!(
+            seed(
+                "model_routing.secret.put",
+                json!({"owner_user_id":1,"tenant_id":"",
+            "secret_reference":reference,"ciphertext":"opaque-kimi-metadata-fixture","updated_at":1.0}),
+                reference
+            )["secret_reference"],
+            reference
+        );
+    }
+    assert_eq!(
+        seed(
+            "model_routing.commit",
+            routing,
+            "kimi-plan-metadata-fixture"
+        )["revision"],
+        1
+    );
+    let server = start_server_at_connection(root.clone(), connection.clone(), |_, _| {});
+    let inventory_path = "/api/v4/oauth/accounts?provider=kimi";
+    let read = || json_response(&get(server.address, inventory_path), 200)["data"].clone();
+    let command = |action: &str, id: &str, revision: &Value, alias: Option<&str>| {
+        let mut payload =
+            json!({"action":action,"provider":"kimi","account_id":id,"expected_revision":revision});
+        if let Some(alias) = alias {
+            payload["alias"] = json!(alias);
+        }
+        request_with_body(server.address, "POST", COMMANDS, None, &payload.to_string())
+    };
+    let initial = read();
+    assert!(initial["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["account_id"] == accounts[1]));
+    let rename = command(
+        "rename",
+        &accounts[1],
+        &initial["revision"],
+        Some("  Work  "),
+    );
+    let selected = command("default", &accounts[1], &read()["revision"], None);
+    let removed = command("remove", &accounts[0], &read()["revision"], None);
+    assert!(
+        [&rename, &selected, &removed]
+            .iter()
+            .all(|reply| reply.starts_with("HTTP/1.1 200 ")),
+        "rename: {rename}\ndefault: {selected}\nremove: {removed}",
+    );
+    assert_eq!(read()["revision"], 4);
+    let document = || {
+        query(
+            "model_routing.get",
+            json!({"owner_user_id":1,"tenant_id":""}),
+        )["document"]
+            .clone()
+    };
+    let load_secret = |reference: &str| {
+        query(
+            "model_routing.secret.get",
+            json!({"owner_user_id":1,"tenant_id":"","secret_reference":reference}),
+        )
+    };
+    let rows = document()[ACCOUNT_FIELD].as_array().unwrap().clone();
+    assert!(rows.contains(&retained));
+    assert!(rows.iter().any(|row| row["account_id"] == accounts[1]
+        && row["alias"] == "Work"
+        && row["is_default"] == true));
+    assert!(load_secret(&references[0]).is_null());
+    assert_eq!(
+        load_secret(&references[1])["secret_reference"],
+        references[1]
+    );
+    json_response(&command("remove", &accounts[1], &json!(3), None), 409);
+    json_response(&command("remove", &accounts[1], &json!(4), None), 200);
+    let after = document();
+    assert_eq!(after[ACCOUNT_FIELD], json!([retained]));
+    assert_eq!(after["providers"].as_array().unwrap().len(), 1);
+    assert_eq!(after["providers"][0]["provider_id"], "fixture");
+    assert_eq!(after["models"].as_array().unwrap().len(), 1);
+    assert!(load_secret(&references[1]).is_null());
+    assert_eq!(load_secret(FIRST_SECRET)["secret_reference"], FIRST_SECRET);
+    drop(server);
+    let reopened = start_server_at_connection(root, connection, |_, _| {});
+    let cold = json_response(&get(reopened.address, inventory_path), 200)["data"].clone();
+    assert_eq!(cold["revision"], 5);
+    assert!(cold["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|row| row["method"] != "api_key"));
 }
 
 fn verify(

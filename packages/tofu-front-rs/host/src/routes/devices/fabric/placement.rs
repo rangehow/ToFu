@@ -13,7 +13,7 @@ use tofu_resource_fabric::{
     native_workspace::EXEC_SERVICES_NAMED_HTTP_VERSION,
     network::{http_service, tcp_service, NetworkPlacementMode, NetworkServiceExport, NetworkTopology},
     registered::config_list,
-    workspace_execution::{CommandServiceReview, NamedServiceReview},
+    workspace_execution::{CommandServiceReview, CommandServiceReviews, NamedServiceReview},
     NodeId, ServiceId,
     placement_advice::{self, AdviceRequest, SharedRouteAdvice, SharedRouteTarget},
     Inventory,
@@ -281,7 +281,7 @@ impl NativeRoutes {
             if !service_reviews.is_empty() {
                 let execution = &mut advice.summary["execution"];
                 execution["state"] = json!("approval_required");
-                execution["service_reviews"] = json!(service_reviews.iter().map(CommandServiceReview::advice).collect::<Vec<_>>());
+                execution["service_reviews"] = json!(CommandServiceReviews::advice(&service_reviews));
             }
         }
         if let Some(route) = advice.shared_route {

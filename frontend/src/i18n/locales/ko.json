@@ -5959,6 +5959,9 @@
   "tool.notStarted": "시작 안 됨",
   "tool.resourcesRequireApproval": "승인이 필요한 리소스가 있습니다.",
   "tool.namedServiceConsumerApprovalRequired": "이 페어링 노드에서 공유 서비스를 사용하려면 승인이 필요합니다.",
+  "tool.choosePublicWebScope": "페어링된 노드의 접근 범위 선택",
+  "tool.shareRequestedPages": "요청한 페이지만",
+  "tool.shareEntireSite": "전체 사이트",
   "tool.chooseNamedServiceEndpoint": "접속 주소 선택",
   "tool.namedServiceShareApprovalRequired": "이 서비스를 공유하려면 승인이 필요합니다.",
   "tool.publicWebShareApprovalRequired": "이 공개 페이지를 공유하려면 승인이 필요합니다.",
@@ -7493,7 +7496,7 @@
   "trading.assetName": "자산 이름",
   "trading.holdingActions": "작업",
   "trading.confirmRemoveHolding": "이 보유 종목을 제거하고 거래 내역에 매도를 기록할까요?",
-  "trading.marketHistory": "시세 기록",
+  "trading.marketHistory": "과거 시세",
   "trading.startDate": "시작일",
   "trading.endDate": "종료일",
   "trading.navOrClose": "종가 또는 순자산가치",
@@ -7540,5 +7543,12 @@
   "trading.replayEquity": "최종 순자산",
   "trading.replayReturn": "총수익률",
   "trading.replayDrawdown": "최대 낙폭",
-  "trading.replayDailyEquity": "순자산"
+  "trading.replayDailyEquity": "순자산",
+  "trading.marketSource": "시세 출처",
+  "trading.marketArchive": "로컬 보관소",
+  "trading.marketShanghai": "상하이 증권거래소",
+  "trading.marketShenzhen": "선전 증권거래소",
+  "trading.marketFund": "개방형 펀드",
+  "trading.marketPublishedNav": "둥팡차이푸 · 공시 기준가",
+  "trading.marketRawClose": "둥팡차이푸 · 무수정 거래소 가격"
 }

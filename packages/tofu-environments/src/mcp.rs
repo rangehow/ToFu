@@ -3,6 +3,7 @@
 use crate::jobs::{JobProviders, JobService};
 use crate::repository::{error, Actor, OperationRepository};
 use crate::service::{EnvironmentProviders, EnvironmentService};
+pub use rmcp::model::RequestId as EnvironmentCallId;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, ErrorData,
     Implementation, InitializeResult, ListToolsResult, PaginatedRequestParams, ServerCapabilities,
@@ -17,7 +18,7 @@ use tofu_ops_tools::environments::schemas::{mcp_filter_schemas, mcp_validate_inv
 use tofu_ops_tools::error::RpcResult;
 use tokio::sync::Notify;
 
-type Authorize = dyn Fn(&Actor, &str, &Value) -> RpcResult<bool> + Send + Sync;
+type Authorize = dyn Fn(&Actor, &EnvironmentCallId, &str, &Value) -> RpcResult<bool> + Send + Sync;
 type Cleanup = dyn Fn() + Send + Sync;
 
 pub struct McpBinding {
@@ -51,9 +52,13 @@ impl McpBinding {
         self
     }
 
+    /// The gateway consumes its approval for this binding, protocol call ID, tool and exact validated arguments.
     pub fn with_approval(
         mut self,
-        authorize: impl Fn(&Actor, &str, &Value) -> RpcResult<bool> + Send + Sync + 'static,
+        authorize: impl Fn(&Actor, &EnvironmentCallId, &str, &Value) -> RpcResult<bool>
+            + Send
+            + Sync
+            + 'static,
     ) -> Self {
         self.authorize = Some(Arc::new(authorize));
         self
@@ -76,8 +81,30 @@ impl McpBinding {
         mcp_filter_schemas(&self.services())
     }
 
+    /// Invoke a local read or plan when no trusted call identity was assigned.
     pub fn invoke(
         &self,
+        name: &str,
+        arguments: &Value,
+        cancelled: impl Fn() -> bool,
+    ) -> RpcResult<Value> {
+        self.invoke_inner(None, name, arguments, cancelled)
+    }
+
+    /// Invoke an operation with the identity supplied by the trusted gateway.
+    pub fn invoke_for_call(
+        &self,
+        call_id: &EnvironmentCallId,
+        name: &str,
+        arguments: &Value,
+        cancelled: impl Fn() -> bool,
+    ) -> RpcResult<Value> {
+        self.invoke_inner(Some(call_id), name, arguments, cancelled)
+    }
+
+    fn invoke_inner(
+        &self,
+        call_id: Option<&EnvironmentCallId>,
         name: &str,
         arguments: &Value,
         cancelled: impl Fn() -> bool,
@@ -95,9 +122,9 @@ impl McpBinding {
         let args = &invocation["args"];
         let field = |name| args[name].as_str().unwrap_or_default();
         let actor = &self.actor;
-        let approve = |authorized_actor: &Actor, digest: &str| match &self.authorize {
-            Some(approval) if digest == field("plan_hash") && !cancelled() => {
-                approval(authorized_actor, name, args)
+        let approve = |authorized_actor: &Actor, digest: &str| match (&self.authorize, call_id) {
+            (Some(approval), Some(call_id)) if digest == field("plan_hash") && !cancelled() => {
+                approval(authorized_actor, call_id, name, args)
             }
             _ => Ok(false),
         };
@@ -295,11 +322,12 @@ impl ServerHandler for EnvironmentMcp {
         let binding = self.binding.clone();
         let name = request.name.into_owned();
         let arguments = Value::Object(request.arguments.unwrap_or_default());
+        let call_id = context.id;
         let token = context.ct;
         let is_write = external_write(&name);
         let outcome = tokio::task::spawn_blocking(move || {
             let _invocation = invocation;
-            binding.invoke(&name, &arguments, || token.is_cancelled())
+            binding.invoke_for_call(&call_id, &name, &arguments, || token.is_cancelled())
         })
         .await;
         let (value, is_error) = match outcome {
@@ -440,6 +468,49 @@ mod tests {
         assert_eq!(provider.writes.load(Ordering::SeqCst), 0);
     }
 
+    #[test]
+    fn approval_is_bound_to_the_exact_typed_call_and_consumed_once() {
+        let project = tempfile::tempdir().unwrap();
+        let actor = Actor::new(7, "3".into(), project.path()).unwrap();
+        let provider = Arc::new(Provider::default());
+        let binding = McpBinding::new(actor, Arc::new(MemoryRepository::default()))
+            .with_environments(provider.clone());
+        let plan = binding
+            .invoke("environment_plan", &plan_args(), || false)
+            .unwrap();
+        let args = json!({
+            "operation_id":plan["operation_id"], "plan_hash":plan["plan_hash"], "plan":plan["plan"],
+        });
+        let exact_arguments = args.clone();
+        let unused = std::sync::atomic::AtomicBool::new(true);
+        let binding = binding.with_approval(move |actor, id, name, arguments| {
+            Ok(actor.owner_id() == 7
+                && actor.tenant_id() == "3"
+                && id == &EnvironmentCallId::Number(42)
+                && name == "environment_apply"
+                && arguments == &exact_arguments
+                && unused.swap(false, Ordering::AcqRel))
+        });
+        let invoke = |id| binding.invoke_for_call(&id, "environment_apply", &args, || false);
+        let anonymous = binding
+            .invoke("environment_apply", &args, || false)
+            .unwrap_err();
+        assert_eq!(anonymous.code.as_deref(), Some("approval_required"));
+        for other in [
+            EnvironmentCallId::String("42".into()),
+            EnvironmentCallId::Number(43),
+        ] {
+            let error = invoke(other).unwrap_err();
+            assert_eq!(error.code.as_deref(), Some("approval_required"));
+        }
+        assert_eq!(provider.writes.load(Ordering::SeqCst), 0);
+        let current = EnvironmentCallId::Number(42);
+        assert_eq!(invoke(current.clone()).unwrap()["phase"], "image_created");
+        let second = invoke(current).unwrap_err();
+        assert_eq!(second.code.as_deref(), Some("approval_required"));
+        assert_eq!(provider.writes.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn mcp_transport_checks_owner_approval_and_waits_for_inflight_calls() {
         let project = tempfile::tempdir().unwrap();
@@ -453,7 +524,8 @@ mod tests {
         *provider.release.lock().unwrap() = Some(wait);
         let binding = McpBinding::new(actor, Arc::new(MemoryRepository::default()))
             .with_environments(provider.clone())
-            .with_approval(move |actor, name, arguments| {
+            .with_approval(move |actor, call_id, name, arguments| {
+                assert!(matches!(call_id, EnvironmentCallId::Number(_)));
                 assert_eq!(actor.owner_id(), 7);
                 assert_eq!(actor.tenant_id(), "3");
                 assert_eq!(name, "environment_apply");

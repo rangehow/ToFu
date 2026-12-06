@@ -6,7 +6,10 @@ use sha2::{Digest, Sha256};
 
 const OWNED: &str = "optimizer-owned-proposal";
 const FOREIGN: &str = "optimizer-other-proposal";
+const UNCONFIRMED: &str = "optimizer-unconfirmed-proposal";
+const ALREADY_REVERTED: &str = "optimizer-proposal-with-reverted-action";
 const OWNER_TOKEN: &str = "tofu_live_optimizer_fixture_owner";
+const VIEWER_TOKEN: &str = "tofu_live_optimizer_fixture_viewer";
 const TENANT_TOKEN: &str = "tofu_live_optimizer_fixture_other_tenant";
 const LIST: &str = "/api/v4/optimizer/proposals";
 
@@ -36,9 +39,39 @@ fn sqlite_optimizer_reads_saved_owner_proposal_and_action() {
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
-            .env("TOFU_PROCESS_ROLE", "api");
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_OPTIMIZER_ENABLED");
     });
     assert_statuses(&server);
+    seed_unconfirmed_actions(seed);
+    assert_action_receipts(&server);
+    let cross_tenant = json_response(
+        &request_with_body(
+            server.address,
+            "POST",
+            &format!("{LIST}/{OWNED}/approve"),
+            Some(TENANT_TOKEN),
+            "{}",
+        ),
+        403,
+    );
+    assert!(cross_tenant["detail"]
+        .as_str()
+        .unwrap()
+        .contains("different storage scope"));
+    let optimizer_reads_before_run = || {
+        sidecar
+            .authority
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(op, _)| op.starts_with("optimizer."))
+            .count()
+    };
+    let before_run = optimizer_reads_before_run();
+    assert_run_now_refusal(&server);
+    assert_eq!(optimizer_reads_before_run(), before_run);
     let detail = format!("{LIST}/{OWNED}");
     json_response(
         &request_with_token(server.address, "GET", &detail, Some(TENANT_TOKEN)),
@@ -107,9 +140,17 @@ fn tofudb_optimizer_reads_saved_owner_proposal_and_action() {
     let server = start_server_at_connection(root, connection, |_, command| {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
-            .env("TOFU_PROCESS_ROLE", "api");
+            .env("TOFU_PROCESS_ROLE", "api")
+            .env_remove("TOFU_OPTIMIZER_ENABLED");
     });
     assert_statuses(&server);
+    seed_unconfirmed_actions(|op, data, receipt| {
+        client
+            .command(op, data.as_object(), Some(receipt), None)
+            .unwrap()
+    });
+    assert_action_receipts(&server);
+    assert_run_now_refusal(&server);
 }
 
 fn credential(id: &str, token: &str, tenant: &str) -> Value {
@@ -146,6 +187,9 @@ fn seed_owned_proposals(seed: impl Fn(&str, Value, &str) -> Value) {
         credential("optimizer-owned", OWNER_TOKEN, ""),
         "optimizer-owned",
     );
+    let mut viewer = credential("optimizer-viewer", VIEWER_TOKEN, "");
+    viewer["scopes"] = json!(["conversations"]);
+    seed("credential.create", viewer, "optimizer-viewer");
     seed_proposal(1, OWNED, "Owned applied proposal", "applied", &seed);
     seed_proposal(
         1,
@@ -181,6 +225,132 @@ fn seed_owned_proposals(seed: impl Fn(&str, Value, &str) -> Value) {
         }),
         "optimizer-latest-outcome",
     );
+}
+
+fn seed_unconfirmed_actions(seed: impl Fn(&str, Value, &str) -> Value) {
+    seed_proposal(
+        1,
+        UNCONFIRMED,
+        "Applied status without a receipt",
+        "applied",
+        &seed,
+    );
+    seed_proposal(
+        1,
+        ALREADY_REVERTED,
+        "Applied status with a reverted receipt",
+        "applied",
+        &seed,
+    );
+    seed(
+        "optimizer.action.record",
+        json!({
+            "user_id":1,"proposal_id":ALREADY_REVERTED,"log_id":"optimizer-reverted-action",
+            "applied_at":"2026-08-14T11:00:00Z","expires_at":"2026-08-15T11:00:00Z",
+            "pre_metric":"{}",
+        }),
+        "optimizer-reverted-action",
+    );
+    seed(
+        "optimizer.action.revert",
+        json!({
+            "user_id":1,"log_id":"optimizer-reverted-action",
+            "reverted_at":"2026-08-15T11:00:00Z","reason":"Explicit fixture revert",
+        }),
+        "optimizer-revert-receipt",
+    );
+}
+
+fn assert_action_receipts(server: &RunningServer) {
+    let post = |proposal: &str, verb: &str, token: Option<&str>| {
+        request_with_body(
+            server.address,
+            "POST",
+            &format!("{LIST}/{proposal}/{verb}"),
+            token,
+            "{}",
+        )
+    };
+    let get = |proposal: &str| {
+        json_response(
+            &request_with_token(
+                server.address,
+                "GET",
+                &format!("{LIST}/{proposal}"),
+                Some(OWNER_TOKEN),
+            ),
+            200,
+        )["data"]
+            .clone()
+    };
+    let config_dir = server.data_dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    let config_file = config_dir.join("server_config.json");
+    let config =
+        br#"{"search":{"fetch_skip_domains":["fixture.example","manual.fixture.example"]}}"#;
+    std::fs::write(&config_file, config).unwrap();
+
+    let pending = get("optimizer-pending");
+    let applied = get(OWNED);
+    json_response(&post(OWNED, "approve", None), 401);
+    json_response(&post(OWNED, "approve", Some(VIEWER_TOKEN)), 403);
+    json_response(&post(FOREIGN, "approve", Some(OWNER_TOKEN)), 404);
+    for _ in 0..2 {
+        let replay = json_response(&post(OWNED, "approve", Some(OWNER_TOKEN)), 200);
+        assert_eq!(
+            replay["data"],
+            json!({"status":"applied","detail":"already applied"})
+        );
+    }
+    for proposal in [UNCONFIRMED, ALREADY_REVERTED] {
+        let conflict = json_response(&post(proposal, "approve", Some(OWNER_TOKEN)), 409);
+        assert_eq!(conflict["code"], "optimizer_action_unconfirmed");
+    }
+    for (proposal, verb) in [("optimizer-pending", "approve"), (OWNED, "revert")] {
+        let refusal = json_response(&post(proposal, verb, Some(OWNER_TOKEN)), 501);
+        assert_eq!(refusal["code"], "optimizer_action_unavailable");
+    }
+    json_response(&post("optimizer-pending", "revert", Some(OWNER_TOKEN)), 400);
+    assert_eq!(get("optimizer-pending"), pending);
+    assert_eq!(get(OWNED), applied);
+    assert_eq!(std::fs::read(config_file).unwrap(), config);
+}
+
+fn assert_run_now_refusal(server: &RunningServer) {
+    let post = |token: Option<&str>, body: Value| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/optimizer/run-now",
+            token,
+            &body.to_string(),
+        )
+    };
+    json_response(&post(None, json!({})), 401);
+    json_response(&post(Some(VIEWER_TOKEN), json!({})), 403);
+    json_response(&post(Some(OWNER_TOKEN), json!({"dry_run":"true"})), 400);
+    json_response(&post(Some(OWNER_TOKEN), json!({"window_hours":337})), 400);
+    for input in [
+        json!({}),
+        json!({"dry_run":true,"window_hours":12}),
+        json!({"dry_run":false,"window_hours":336}),
+    ] {
+        let result = json_response(&post(Some(OWNER_TOKEN), input), 501);
+        assert_eq!(result["code"], "optimizer_execution_unavailable");
+        assert!(result["data"].is_null(), "{result}");
+    }
+    let config_dir = server.data_dir.join("config");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.json"),
+        r#"{"optimizer_enabled":false}"#,
+    )
+    .unwrap();
+    let disabled = json_response(&post(Some(OWNER_TOKEN), json!({})), 403);
+    assert!(disabled["detail"]
+        .as_str()
+        .unwrap()
+        .contains("Daily Optimizer is disabled"));
 }
 
 fn assert_statuses(server: &RunningServer) {

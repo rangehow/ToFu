@@ -103,6 +103,7 @@ enum DevicesRoute {
     Fabric,
     FabricObservations,
     FabricNetworkRoute,
+    FabricWorkspaceMove,
     FabricConfig,
     FabricPeerPublicPage,
     #[cfg(unix)]
@@ -121,6 +122,7 @@ fn match_route(path: &str) -> Option<DevicesRoute> {
         "/api/v4/devices/fabric" | "/api/v4/resources" => Some(DevicesRoute::Fabric),
         "/api/v4/resources/observations" => Some(DevicesRoute::FabricObservations),
         "/api/v4/resources/network-route" => Some(DevicesRoute::FabricNetworkRoute),
+        "/api/v4/resources/workspace-move" => Some(DevicesRoute::FabricWorkspaceMove),
         "/api/v4/devices/fabric/config" => Some(DevicesRoute::FabricConfig),
         PEER_PAGE_PATH => Some(DevicesRoute::FabricPeerPublicPage),
         #[cfg(unix)]
@@ -292,6 +294,10 @@ pub(crate) async fn handle(
             Some(fabric::get_network_route(routes, method, path, query, principal, request_id).await)
         }
         DevicesRoute::FabricNetworkRoute => None,
+        DevicesRoute::FabricWorkspaceMove if matches!(method, &Method::GET | &Method::HEAD) => {
+            Some(fabric::get_workspace_move(routes, method, path, query, principal, request_id).await)
+        }
+        DevicesRoute::FabricWorkspaceMove => None,
         DevicesRoute::FabricConfig => {
             if *method != Method::PUT {
                 return None;

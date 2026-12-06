@@ -7493,7 +7493,7 @@
   "trading.assetName": "Название актива",
   "trading.holdingActions": "Действия",
   "trading.confirmRemoveHolding": "Удалить эту позицию и записать продажу в журнале?",
-  "trading.marketHistory": "Архив котировок",
+  "trading.marketHistory": "История котировок",
   "trading.startDate": "Дата начала",
   "trading.endDate": "Дата окончания",
   "trading.navOrClose": "Цена закрытия или СЧА",
@@ -7535,5 +7535,12 @@
   "trading.clearHoldingsResult": "Закрыто: {deleted}. Требуют проверки: {conflicts}.",
   "trading.assetSearch": "Поиск инструментов",
   "trading.assetSearchPartial": "Один из рыночных каталогов недоступен.",
-  "trading.assetSearchEmpty": "Инструменты не найдены."
+  "trading.assetSearchEmpty": "Инструменты не найдены.",
+  "trading.marketSource": "Источник котировок",
+  "trading.marketArchive": "Локальный архив",
+  "trading.marketShanghai": "Шанхайская биржа",
+  "trading.marketShenzhen": "Шэньчжэньская биржа",
+  "trading.marketFund": "Открытый фонд",
+  "trading.marketPublishedNav": "Eastmoney · опубликованная стоимость чистых активов",
+  "trading.marketRawClose": "Eastmoney · нескорректированные биржевые цены"
 }

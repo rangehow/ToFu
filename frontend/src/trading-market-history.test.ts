@@ -37,3 +37,36 @@ it('reads the chosen archived date range through the mounted application and ren
   ]);
   expect(fetch).toHaveBeenCalledTimes(1);
 });
+
+it('requests an exact fund market and renders published NAV without an opening price', async () => {
+  window.history.replaceState(null, '', '/proxy/15000/trading.html');
+  const markup = new DOMParser().parseFromString(shell, 'text/html');
+  document.body.replaceChildren(...markup.body.childNodes);
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    expect(String(input)).toBe(
+      '/proxy/15000/api/v4/trading/market/history?code=000001&market=fund&start_date=2024-01-05&end_date=2024-01-08',
+    );
+    expect(init?.method).toBe('GET');
+    return new Response(JSON.stringify({data: {
+      code: '000001', market: 'fund', source: 'eastmoney', price_basis: 'published_nav',
+      history: [{date: '2024-01-08', nav: 1.2, open: null, acc_nav: 1.7, change_pct: -0.2}],
+    }, meta: {requestId: 'market-provider-test'}}), {headers: {'Content-Type': 'application/json'}});
+  });
+  vi.stubGlobal('fetch', fetch);
+  mountTradingMarketHistory(document.getElementById('tradingReplay')!, createPluginHost(document));
+  document.querySelector<HTMLDetailsElement>('#tradingMarketHistory')!.open = true;
+  const form = document.querySelector<HTMLFormElement>('#tradingMarketHistoryQuery')!;
+  const source = form.querySelector<HTMLSelectElement>('select[name="market"]')!;
+  source.value = 'fund';
+  source.dispatchEvent(new Event('change', {bubbles: true}));
+  expect(form.querySelector<HTMLInputElement>('input[name="start_date"]')?.required).toBe(true);
+  form.querySelector<HTMLInputElement>('input[name="code"]')!.value = '000001';
+  form.querySelector<HTMLInputElement>('input[name="start_date"]')!.value = '2024-01-05';
+  form.querySelector<HTMLInputElement>('input[name="end_date"]')!.value = '2024-01-08';
+  form.dispatchEvent(new Event('submit', {bubbles: true, cancelable: true}));
+  await vi.waitFor(() => expect(document.getElementById('tradingMarketHistoryContent')?.hidden).toBe(false));
+  expect(Array.from(document.querySelectorAll('#tradingMarketHistoryRows td'), cell => cell.textContent)).toEqual([
+    '2024-01-08', '1.2', '—',
+  ]);
+  expect(document.getElementById('tradingMarketHistoryStatus')?.textContent).toBeTruthy();
+});

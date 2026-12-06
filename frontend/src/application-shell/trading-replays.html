@@ -83,8 +83,17 @@
       </div>
     </details>
     <details id="tradingMarketHistory" class="trading-panel">
-      <summary class="ui-disclosure" data-i18n="trading.marketHistory">归档行情</summary>
+      <summary class="ui-disclosure" data-i18n="trading.marketHistory">历史行情</summary>
       <form id="tradingMarketHistoryQuery" class="trading-replay-query">
+        <label>
+          <span data-i18n="trading.marketSource">行情来源</span>
+          <select name="market">
+            <option value="" data-i18n="trading.marketArchive">本地归档</option>
+            <option value="SH" data-i18n="trading.marketShanghai">上交所</option>
+            <option value="SZ" data-i18n="trading.marketShenzhen">深交所</option>
+            <option value="fund" data-i18n="trading.marketFund">开放式基金</option>
+          </select>
+        </label>
         <label><span data-i18n="trading.asset">标的</span><input name="code" type="text" required></label>
         <label><span data-i18n="trading.startDate">开始日期</span><input name="start_date" type="date"></label>
         <label><span data-i18n="trading.endDate">结束日期</span><input name="end_date" type="date"></label>
@@ -92,7 +101,7 @@
       </form>
       <p id="tradingMarketHistoryStatus" role="status"></p>
       <div class="trading-table" id="tradingMarketHistoryContent" hidden>
-        <table aria-label="归档行情" data-i18n-aria-label="trading.marketHistory">
+        <table aria-label="历史行情" data-i18n-aria-label="trading.marketHistory">
           <thead>
             <tr>
               <th scope="col" data-i18n="trading.transactionDate">交易日期</th>

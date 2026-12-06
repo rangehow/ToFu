@@ -7493,7 +7493,7 @@
   "trading.assetName": "자산 이름",
   "trading.holdingActions": "작업",
   "trading.confirmRemoveHolding": "이 보유 종목을 제거하고 거래 내역에 매도를 기록할까요?",
-  "trading.marketHistory": "시세 기록",
+  "trading.marketHistory": "과거 시세",
   "trading.startDate": "시작일",
   "trading.endDate": "종료일",
   "trading.navOrClose": "종가 또는 순자산가치",
@@ -7535,5 +7535,12 @@
   "trading.clearHoldingsResult": "제거됨 {deleted}개, 확인 필요 {conflicts}개.",
   "trading.assetSearch": "종목 검색",
   "trading.assetSearchPartial": "시장 검색 서비스 중 하나를 사용할 수 없습니다.",
-  "trading.assetSearchEmpty": "일치하는 종목이 없습니다."
+  "trading.assetSearchEmpty": "일치하는 종목이 없습니다.",
+  "trading.marketSource": "시세 출처",
+  "trading.marketArchive": "로컬 보관소",
+  "trading.marketShanghai": "상하이 증권거래소",
+  "trading.marketShenzhen": "선전 증권거래소",
+  "trading.marketFund": "개방형 펀드",
+  "trading.marketPublishedNav": "둥팡차이푸 · 공시 기준가",
+  "trading.marketRawClose": "둥팡차이푸 · 무수정 거래소 가격"
 }

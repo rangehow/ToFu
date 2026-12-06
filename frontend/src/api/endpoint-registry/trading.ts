@@ -65,6 +65,14 @@ export interface TradingMarketObservation {
   change_pct: number | null;
 }
 
+export interface TradingProviderMarketHistory {
+  code: string;
+  market: TradingAssetMatch['market'];
+  source: 'eastmoney';
+  price_basis: 'unadjusted_close' | 'published_nav';
+  history: TradingMarketObservation[];
+}
+
 export interface TradingMarketHistory {
   code: string;
   source: 'retained_archive';
@@ -236,6 +244,14 @@ export function createTradingEndpoints(ports: EndpointPorts) {
       `${_TRADING_BASE}/search?${new URLSearchParams({q: term})}`,
       {method: 'GET', parse: 'json', signal},
     ),
+    providerMarketHistory: (
+      code: string, market: TradingAssetMatch['market'], start: string, end: string, signal?: AbortSignal,
+    ) => {
+      const query = new URLSearchParams({code, market, start_date: start, end_date: end});
+      return request<TradingProviderMarketHistory>(`${_TRADING_BASE}/market/history?${query}`, {
+        method: 'GET', parse: 'json', signal,
+      });
+    },
     marketHistory: (code: string, start: string, end: string, signal?: AbortSignal) => {
       const query = new URLSearchParams({code});
       if (start) query.set('start_date', start);

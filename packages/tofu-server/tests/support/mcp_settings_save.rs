@@ -60,7 +60,6 @@ fn verify(root: PathBuf, connection: Value) {
         command
             .env("TOFU_AUTH_MODE", "multi-user")
             .env("TOFU_PROCESS_ROLE", "api")
-            .env("TOFU_DISABLE_EXECUTION_HOST", "1")
             .env_remove("TOFU_EXECUTION_HOST")
             .env_remove("TOFU_EXECUTION_CONTROL_URL");
     });

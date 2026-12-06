@@ -4,7 +4,9 @@
 use super::{Arc, Duration, Instant, Mutex, Path, Read, TcpListener, TcpStream, Value, Write};
 use super::{FakeAuthority, PausedStorageCommand, TOKEN};
 use sha2::{Digest, Sha256};
+use std::net::Shutdown;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use tofu_sql_authority::{
     backend::{Backend, Config},
@@ -66,6 +68,33 @@ impl Sidecar {
                     thread::spawn(move || {
                         let mut socket = socket;
                         let mut authority = TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+                        // Read authority replies independently so an idle upstream close
+                        // reaches the caller before it reuses the downstream socket.
+                        let (requests, replies) = mpsc::channel();
+                        let (forwarded, observed) = mpsc::sync_channel(0);
+                        let mut upstream = authority.try_clone().unwrap();
+                        let mut downstream = socket.try_clone().unwrap();
+                        let forward = thread::spawn(move || {
+                            while let Ok(response) = read_frame(&mut upstream) {
+                                let Ok(drop_selected_reply) = replies.recv() else {
+                                    break;
+                                };
+                                // A retry must observe the actual committed receipt.
+                                if drop_selected_reply
+                                    && serde_json::from_slice::<Value>(&response[4..])
+                                        .is_ok_and(|reply| reply["ok"] == true)
+                                    && !lost_reply.swap(true, Ordering::AcqRel)
+                                {
+                                    break;
+                                }
+                                if downstream.write_all(&response).is_err()
+                                    || forwarded.send(()).is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            let _ = downstream.shutdown(Shutdown::Both);
+                        });
                         while let Ok(request) = read_frame(&mut socket) {
                             let request_value: Value =
                                 serde_json::from_slice(&request[4..]).unwrap();
@@ -76,33 +105,30 @@ impl Sidecar {
                                 .push((operation.to_owned(), payload.clone()));
                             let command = request_value["command_id"].as_str().map(str::to_owned);
                             if super::pause_before_command(&pause, operation, payload, command) {
-                                return;
+                                break;
                             }
-                            if authority.write_all(&request).is_err() {
-                                return;
-                            }
-                            let Ok(response) = read_frame(&mut authority) else {
-                                return;
-                            };
-                            // Only discard a reply after the selected command has a
-                            // successful SQLite receipt. A retry observes the same commit.
-                            if lose_once == Some(operation)
-                                && serde_json::from_slice::<Value>(&response[4..])
-                                    .is_ok_and(|reply| reply["ok"] == true)
-                                && !lost_reply.swap(true, Ordering::AcqRel)
+                            if requests.send(lose_once == Some(operation)).is_err()
+                                || authority.write_all(&request).is_err()
+                                || observed.recv().is_err()
                             {
-                                return;
-                            }
-                            if socket.write_all(&response).is_err() {
-                                return;
+                                break;
                             }
                         }
+                        drop(requests);
+                        drop(observed);
+                        let _ = authority.shutdown(Shutdown::Both);
+                        forward.join().unwrap();
                     });
                 }
             })
         };
         Self {
-            authority: FakeAuthority { port, seen, pause, listener: None },
+            authority: FakeAuthority {
+                port,
+                seen,
+                pause,
+                listener: None,
+            },
             backend,
             server,
             server_port,
@@ -150,16 +176,15 @@ impl Sidecar {
         command: &str,
     ) -> Result<Value, StorageError> {
         let spec = &tofu_sql_authority::ops::registry()[operation];
-        self.backend
-            .command(
-                operation,
-                &format!("{:x}", Sha256::digest(payload.to_string())),
-                Some(command),
-                &|session| (spec.handler)(session, payload.as_object().unwrap()),
-                Instant::now() + Duration::from_secs(10),
-                spec.receipt_required,
-                spec.transaction_timeout_s,
-            )
+        self.backend.command(
+            operation,
+            &format!("{:x}", Sha256::digest(payload.to_string())),
+            Some(command),
+            &|session| (spec.handler)(session, payload.as_object().unwrap()),
+            Instant::now() + Duration::from_secs(10),
+            spec.receipt_required,
+            spec.transaction_timeout_s,
+        )
     }
 }
 
@@ -194,22 +219,25 @@ fn sidecar_relay_propagates_idle_authority_eof() {
         stream
             .set_read_timeout(Some(super::HTTP_RESPONSE_TIMEOUT))
             .unwrap();
-        let deadline = SystemTime::now().duration_since(UNIX_EPOCH).unwrap()
-            + super::HTTP_RESPONSE_TIMEOUT;
+        let deadline =
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + super::HTTP_RESPONSE_TIMEOUT;
         let request = serde_json::json!({
             "protocol": "storage.v1",
             "auth": TOKEN,
             "request_id": "sqlite-idle-eof",
             "deadline_unix_ms": deadline.as_millis() as u64,
-            "kind": "query",
+            "kind": "health",
             "operation": "system.health",
             "payload": {},
             "keep_alive": true,
         });
         let message = serde_json::to_vec(&request).unwrap();
-        stream.write_all(&(message.len() as u32).to_be_bytes()).unwrap();
+        stream
+            .write_all(&(message.len() as u32).to_be_bytes())
+            .unwrap();
         stream.write_all(&message).unwrap();
-        let response: Value = serde_json::from_slice(&read_frame(&mut stream).unwrap()[4..]).unwrap();
+        let response: Value =
+            serde_json::from_slice(&read_frame(&mut stream).unwrap()[4..]).unwrap();
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(
             response["keep_alive"]["idle_timeout_ms"],
@@ -223,7 +251,9 @@ fn sidecar_relay_propagates_idle_authority_eof() {
     let mut byte = [0];
     assert_eq!(direct.read(&mut byte).unwrap(), 0);
     assert_eq!(
-        relayed.read(&mut byte).expect("relay should forward idle authority EOF"),
+        relayed
+            .read(&mut byte)
+            .expect("relay should forward idle authority EOF"),
         0
     );
 }

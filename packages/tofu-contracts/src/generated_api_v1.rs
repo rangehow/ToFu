@@ -12523,6 +12523,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/market/history"),
+        rule: "/api/v4/trading/market/history",
+        operation_id: Some("getTradingProviderMarketHistory"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_provider_history.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/nav_history"),
         rule: "/api/v4/trading/nav_history",
         operation_id: Some("getTradingNavHistory"),
@@ -13991,6 +14007,16 @@ pub struct TradingSimJournal {
     pub journal: Vec<TradingSimJournalEntry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingAssetMarket {
+    #[serde(rename = "SH")]
+    SH,
+    #[serde(rename = "SZ")]
+    SZ,
+    #[serde(rename = "fund")]
+    Fund,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TradingAssetMatch {
@@ -14001,17 +14027,7 @@ pub struct TradingAssetMatch {
     #[serde(rename = "type")]
     pub r#type: String,
     #[serde(rename = "market")]
-    pub market: TradingAssetMatchMarket,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum TradingAssetMatchMarket {
-    #[serde(rename = "SH")]
-    SH,
-    #[serde(rename = "SZ")]
-    SZ,
-    #[serde(rename = "fund")]
-    Fund,
+    pub market: TradingAssetMarket,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -14050,17 +14066,46 @@ pub enum TradingMarketHistorySource {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TradingProviderMarketHistory {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "market")]
+    pub market: TradingAssetMarket,
+    #[serde(rename = "source")]
+    pub source: TradingProviderMarketHistorySource,
+    #[serde(rename = "price_basis")]
+    pub price_basis: TradingProviderMarketHistoryPriceBasis,
+    #[serde(rename = "history")]
+    pub history: Vec<TradingMarketObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingProviderMarketHistorySource {
+    #[serde(rename = "eastmoney")]
+    Eastmoney,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingProviderMarketHistoryPriceBasis {
+    #[serde(rename = "unadjusted_close")]
+    UnadjustedClose,
+    #[serde(rename = "published_nav")]
+    PublishedNav,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TradingMarketObservation {
     #[serde(rename = "date")]
     pub date: String,
     #[serde(rename = "nav")]
-    pub nav: serde_json::Number,
+    pub nav: Option<serde_json::Number>,
     #[serde(rename = "open")]
-    pub open: serde_json::Number,
+    pub open: Option<serde_json::Number>,
     #[serde(rename = "acc_nav")]
-    pub acc_nav: serde_json::Number,
+    pub acc_nav: Option<serde_json::Number>,
     #[serde(rename = "change_pct")]
-    pub change_pct: serde_json::Number,
+    pub change_pct: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59545,6 +59590,51 @@ pub type SearchTradingSimulationAssetsResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/sim/search`.
 pub type SearchTradingSimulationAssetsResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/market/history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingProviderMarketHistoryParams {
+    #[serde(rename = "code")]
+    pub code: String,
+    #[serde(rename = "market")]
+    pub market: TradingAssetMarket,
+    #[serde(rename = "start_date")]
+    pub start_date: String,
+    #[serde(rename = "end_date")]
+    pub end_date: String,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/market/history`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingProviderMarketHistoryResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingProviderMarketHistory,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/market/history`.
+pub type GetTradingProviderMarketHistoryResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/nav_history`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

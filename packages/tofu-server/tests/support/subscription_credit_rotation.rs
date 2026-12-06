@@ -14,6 +14,7 @@ const ADMIN: &str = "tofu_live_credit_rotation_admin_fixture";
 const ACCOUNT: &str = "oa_ae5328e9a59e921e664c9ac69d1fa663";
 const OLD_REFERENCE: &str = "mrs_credit_rotation_prior_fixture";
 const NEW_KEY: &str = "credit-rotation-new-synthetic-only";
+const ADD_KEY: &str = "credit-add-new-synthetic-only";
 const RACE_KEY: &str = "credit-rotation-race-synthetic-only";
 const WRONG_WIRE_KEY: &str = "credit-rotation-wrong-wire-synthetic-only";
 const BASE: &str = "https://api.openai.com/v1";
@@ -43,6 +44,9 @@ fn sqlite_subscription_credit_rotation() {
     assert!(opened
         .iter()
         .any(|(id, key)| id == "credit-credential" && key == NEW_KEY));
+    assert!(opened
+        .iter()
+        .any(|(id, key)| id != "credit-credential" && key == ADD_KEY));
     let nonce = "a".repeat(32);
     let reference = format!("mrs_{nonce}");
     let rotation = format!(
@@ -276,6 +280,7 @@ fn verify(
             !response.contains(NEW_KEY)
                 && !response.contains(RACE_KEY)
                 && !response.contains(WRONG_WIRE_KEY)
+                && !response.contains(ADD_KEY)
         );
         response
     };
@@ -354,13 +359,88 @@ fn verify(
         tofu_oauth::accounts::credit_subject_fingerprint("codex", NEW_KEY, BASE)
     );
     assert_eq!(after, expected);
+    let attach = |api_key: &str, revision: i64| {
+        json!({"action":"add","provider":"codex","method":"api_credit",
+        "api_key":api_key,"alias":" Backup credit ","expected_revision":revision})
+    };
+    let added = send(attach(ADD_KEY, 3), Some(ADMIN));
+    assert!(!added.contains(ADD_KEY));
+    let receipt = json_response(&added, 200);
+    assert_eq!(receipt["data"]["revision"], 4);
+    let new_account = receipt["data"]["account_id"].as_str().unwrap();
+    assert_ne!(new_account, ACCOUNT);
+    let attached = raw();
+    for field in [
+        "providers",
+        "provider_accesses",
+        "connections",
+        "offerings",
+        "deployments",
+        "models",
+        "creators",
+    ] {
+        assert_eq!(attached[field], expected[field]);
+    }
+    assert_eq!(attached["credentials"][0], expected["credentials"][0]);
+    assert_eq!(
+        attached["subscription_accounts"][0],
+        expected["subscription_accounts"][0]
+    );
+    assert_eq!(
+        attached["subscription_accounts"][1]["account_id"],
+        new_account
+    );
+    assert_eq!(
+        attached["subscription_accounts"][1]["alias"],
+        "Backup credit"
+    );
+    assert_eq!(attached["subscription_accounts"][1]["is_default"], false);
+    let next_reference = attached["credentials"][1]["secret_reference"]
+        .as_str()
+        .unwrap();
+    assert!(stored_secret(next_reference)["ciphertext"]
+        .as_str()
+        .unwrap()
+        .starts_with("gAAAA"));
+    assert_ne!(next_reference, reference);
+    assert_eq!(catalog.calls(), "unrelated\nrace\naccepted\nadded\n");
+    json_response(&send(attach(ADD_KEY, 4), Some(ADMIN)), 409);
+    assert_eq!(catalog.calls(), "unrelated\nrace\naccepted\nadded\n");
+    assert_eq!(raw(), attached);
     drop(server);
 
     let cold = start();
     let stored = read(&cold);
-    assert_eq!(stored["revision"], 3);
+    assert_eq!(stored["revision"], 4);
     assert_eq!(stored["accounts"][0]["account_id"], ACCOUNT);
     assert_eq!(stored["accounts"][0]["alias"], "Updated concurrently");
     assert_eq!(stored["accounts"][0]["is_default"], true);
+    assert_eq!(stored["accounts"][1]["account_id"], new_account);
     assert!(!stored.to_string().contains(reference));
+    let mut multiple_wires = attached;
+    let mut unverified_wire = multiple_wires["deployments"][0].clone();
+    unverified_wire["deployment_id"] = json!("unverified-companion-deployment");
+    unverified_wire["wire_model_id"] = json!("unverified-companion-wire");
+    multiple_wires["deployments"]
+        .as_array_mut()
+        .unwrap()
+        .push(unverified_wire);
+    multiple_wires["revision"] = json!(5);
+    let committed = commit(
+        "model_routing.commit",
+        json!({"owner_user_id":1,"tenant_id":tenant,
+        "document":multiple_wires,"expected_revision":4,"updated_at":3.0}),
+        "credit-add-multiple-wires",
+    );
+    assert_eq!(committed["revision"], 5);
+    let refusal = request_with_body(
+        cold.address,
+        "POST",
+        ACTIONS,
+        Some(ADMIN),
+        &attach("credit-add-unverified-synthetic-only", 5).to_string(),
+    );
+    json_response(&refusal, 400);
+    assert_eq!(raw(), multiple_wires);
+    assert_eq!(catalog.calls(), "unrelated\nrace\naccepted\nadded\n");
 }

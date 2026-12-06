@@ -94,7 +94,10 @@ impl Binding {
             Err(error) => return Some(refused(error)),
         };
         if previous == content.as_bytes() {
-            return None;
+            return Some(ToolRun::Finished {
+                output: "The file already contains the requested content.".into(),
+                is_error: false,
+            });
         }
         let Some(root) = tools.workspace.to_str() else {
             return Some(refused(io::Error::other(
@@ -129,18 +132,25 @@ impl Binding {
             return Some(ToolRun::Cancelled { entered: false });
         }
         let stage_name = format!(".tofu_atomic_{operation_id}");
+        let mut durably_prepared = false;
         let result = fs.replace_journaled_file(
             path,
             &previous,
             content.as_bytes(),
             root_identity,
             &stage_name,
-            &mut |staged_identity| journal.prepare(&stage_name, staged_identity),
+            &mut |staged_identity| {
+                journal.prepare(&stage_name, staged_identity)?;
+                durably_prepared = true;
+                Ok(())
+            },
         );
         if let Err(error) = result {
-            if error.get_ref().is_some_and(|error| {
-                error.is::<tofu_resource_fabric::migration::FileDurabilityError>()
-            }) {
+            if durably_prepared
+                || error.get_ref().is_some_and(|error| {
+                    error.is::<tofu_resource_fabric::migration::FileDurabilityError>()
+                })
+            {
                 return Some(ToolRun::LostAfterEntry {
                     detail: error.to_string(),
                 });

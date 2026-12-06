@@ -1,7 +1,7 @@
 //! Live managed write receipt through HTTP, a resident, and the selected authority.
 use super::checkpoint_continue::wait_for_resident_attempt;
 use super::knowledge_batch_upload::json_response;
-use super::plan_execution::start_plan_resident;
+use super::plan_execution::{start_plan_resident, start_plan_resident_with};
 use super::swarm_dispatch::{connect_authority, read_request, send};
 use super::*;
 use sha2::{Digest, Sha256};
@@ -108,6 +108,17 @@ fn tofudb_managed_create_preserves_concurrent_target() {
     verify(false, Confirmation::CreateConflict);
 }
 
+#[test]
+fn sqlite_managed_create_cancelled_before_ack_stays_absent() {
+    verify(true, Confirmation::CreateCancelled);
+}
+
+#[test]
+#[ignore = "requires the standalone TofuDB authority"]
+fn tofudb_managed_create_cancelled_before_ack_stays_absent() {
+    verify(false, Confirmation::CreateCancelled);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Confirmation {
     Normal,
@@ -119,13 +130,17 @@ enum Confirmation {
     RedoRestart,
     Create,
     CreateConflict,
+    CreateCancelled,
 }
 
 fn verify(sqlite: bool, confirmation: Confirmation) {
-    let cancel_before_ack = confirmation == Confirmation::Cancelled;
+    let cancel_before_ack = matches!(
+        confirmation,
+        Confirmation::Cancelled | Confirmation::CreateCancelled
+    );
     let creates = matches!(
         confirmation,
-        Confirmation::Create | Confirmation::CreateConflict
+        Confirmation::Create | Confirmation::CreateConflict | Confirmation::CreateCancelled
     );
     let create_conflict = confirmation == Confirmation::CreateConflict;
     let root = scratch("managed-file-write-history");
@@ -222,7 +237,13 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
         );
         reported.send(result).unwrap();
     });
-    let (mut resident, log) = start_plan_resident(&root, address);
+    let (mut resident, log) = if let Some(executable) =
+        std::env::var_os("TOFU_MANAGED_FILE_RESIDENT_CERTIFICATION_BIN")
+    {
+        start_plan_resident_with(&PathBuf::from(executable), &root, address, "resident")
+    } else {
+        start_plan_resident(&root, address)
+    };
     let conversation = "managed-file-history";
     let reply = request_with_body(
         server.address, "POST", &format!("/api/v4/conversations/{conversation}/turns"), Some(token),
@@ -318,7 +339,11 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             );
             thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        if creates {
+            assert!(!file.exists());
+        } else {
+            assert_eq!(std::fs::read(&file).unwrap(), b"original fixture line\n");
+        }
         let turn = read_turn_record(&client, 1, conversation, turn_id).unwrap();
         assert!(turn["projection"]["fileChanges"].is_null(), "{turn}");
         return;

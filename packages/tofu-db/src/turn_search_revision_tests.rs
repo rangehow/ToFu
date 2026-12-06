@@ -26,7 +26,7 @@ const WRITERS: &[(&str, &str, Revision)] = &[
     ("turn.rs", "clone_conversation_turns", Revision::Creates),
     (
         "turn.rs",
-        "append_settled_with_receipt_proof",
+        "append_settled_with_config",
         Revision::Creates,
     ),
     ("turn.rs", "stage_created_turn", Revision::Creates),

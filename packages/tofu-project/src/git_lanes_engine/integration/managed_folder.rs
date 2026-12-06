@@ -92,6 +92,24 @@ fn os_error(error: std::io::Error) -> ProjectError {
     ProjectError::os(format!("Managed project folder: {error}"))
 }
 
+struct FolderPreparationLock<'a>(&'a File);
+
+impl<'a> FolderPreparationLock<'a> {
+    fn acquire(folder: &'a File) -> ProjectResult<Self> {
+        FileExt::try_lock_exclusive(folder).map_err(|error| {
+            ProjectError::workspace_busy(format!("Managed folder preparation is held: {error}"))
+        })?;
+        Ok(Self(folder))
+    }
+}
+
+impl Drop for FolderPreparationLock<'_> {
+    fn drop(&mut self) {
+        // A concurrent fork can hold a duplicate until exec closes it.
+        let _ = FileExt::unlock(self.0);
+    }
+}
+
 fn path_text(path: &Path) -> ProjectResult<&str> {
     path.to_str()
         .ok_or_else(|| lane_err("Managed project folder paths must be UTF-8"))
@@ -721,10 +739,11 @@ pub fn prepare_managed_folder(
     }
     let root_handle = File::open(&root).map_err(os_error)?;
     let env = git_environment();
+    let _apply_lock = options
+        .apply
+        .then(|| FolderPreparationLock::acquire(&root_handle))
+        .transpose()?;
     if options.apply {
-        root_handle.try_lock_exclusive().map_err(|error| {
-            ProjectError::workspace_busy(format!("Managed folder preparation is held: {error}"))
-        })?;
         if managed_adoption::pending(&root) {
             let commit = managed_adoption::recover(&root, &env, || {
                 validate_root_identity(&root, &root_handle)?;
@@ -887,4 +906,27 @@ fn prepare_adoption_config(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preparation_releases_lock_while_a_duplicate_descriptor_is_open() {
+        let temp = TempDirGuard::new("tofu-folder-lock-").unwrap();
+        let root = File::open(temp.path()).unwrap();
+        let unrelated_duplicate = root.try_clone().unwrap();
+        let competing_open = File::open(temp.path()).unwrap();
+        {
+            let _guard = FolderPreparationLock::acquire(&root).unwrap();
+            assert!(matches!(
+                FolderPreparationLock::acquire(&competing_open),
+                Err(ProjectError::WorkspaceBusy(_))
+            ));
+        }
+        drop(root);
+        let _another_preparation = FolderPreparationLock::acquire(&competing_open).unwrap();
+        assert!(unrelated_duplicate.metadata().unwrap().is_dir());
+    }
 }

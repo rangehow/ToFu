@@ -372,8 +372,8 @@ fn paper_cache_read(operation: &str) -> bool {
     )
 }
 
-fn paper_library_write(operation: &str) -> bool {
-    matches!(operation, "paper.library.put" | "paper.library.delete")
+fn paper_library_or_document_write(operation: &str) -> bool {
+    matches!(operation, "paper.library.put" | "paper.library.delete" | "paper.document.register")
 }
 
 fn paper_podcast_write(operation: &str) -> bool {
@@ -429,7 +429,7 @@ fn supported_kind(
         "system.health" => Some("health"),
         "system.metrics" => Some("metrics"),
         operation if paper_library_read(operation) || paper_cache_read(operation) => Some("query"),
-        operation if paper_library_write(operation) || paper_podcast_write(operation) => Some("command"),
+        operation if paper_library_or_document_write(operation) || paper_podcast_write(operation) => Some("command"),
         operation if conversation_lifecycle_write(operation) => Some("command"),
         "system.schema_version"
         | "credential.exists"
@@ -1223,6 +1223,16 @@ impl SessionTransport for SqlSession {
         command_id: Option<&str>,
         deadline_unix_ms: u64,
     ) -> TransportResult<WireResponse> {
+        if operation == "paper.document.register"
+            && payload.get("source").and_then(Value::as_object)
+                .and_then(|source| source.get("source"))
+                .and_then(Value::as_str) != Some("local")
+        {
+            return Ok(refusal(
+                "database_unsupported",
+                "SQL Sidecar can register an owned local paper source only",
+            ));
+        }
         use tofu_db::account_patch::{
             AccountPatch, AdminUserCreate, AdminUserKeyMint, ADMIN_USER_CREATE, ADMIN_USER_CREATE_PROOF_FIELD,
             ADMIN_USER_KEY_MINT, ADMIN_USER_KEY_MINT_PROOF_FIELD,
@@ -2301,12 +2311,12 @@ impl SessionTransport for SqlSession {
                     .and_then(Value::as_str)
                     .is_some_and(|id| !id.is_empty()))
             || (manual_record && record_digest.is_none())
-            || ((paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation))
+            || ((paper_library_or_document_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation))
                 && payload.get("user_id").and_then(Value::as_u64) != Some(self.owner))
             || (conversation_lifecycle_write(operation)
                 && (payload.get("user_id").and_then(Value::as_u64) != Some(self.owner)
                     || payload.get("tenant_id").is_some_and(|tenant| tenant != "")))
-            || ((paper_library_read(operation) || paper_library_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
+            || ((paper_library_read(operation) || paper_library_or_document_write(operation) || paper_podcast_write(operation) || paper_cache_read(operation) || operation == "turn.image.get")
                 && payload.get("tenant_id").is_some_and(|tenant| tenant != ""))
             || (operation == "record.get"
                 && scheduled_compaction.is_none()

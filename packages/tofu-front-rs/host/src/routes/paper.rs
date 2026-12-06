@@ -4748,6 +4748,7 @@ async fn handle_document_select(
     );
     let mut reg_payload = Map::new();
     reg_payload.insert("user_id".to_owned(), Value::from(owner_id));
+    reg_payload.insert("tenant_id".to_owned(), Value::String(super::tenant_id_str(principal)));
     reg_payload.insert("source".to_owned(), selected_doc);
     let registered = match routes
         .command("paper.document.register", reg_payload, Some(cmd_id))

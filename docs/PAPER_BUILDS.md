@@ -267,6 +267,9 @@ selection or singleton candidate in all three cases. Discovery reads no MCP
 credentials and starts no remote calls for local results.
 The SQL Sidecar resolves existing paper identities only for the configured
 owner and its supported tenant scope. Discovery never creates an identity.
+Selecting a local file registers its exact source through that same scope.
+Re-selecting the source reuses the registered identity and applies the
+selection through the existing conversation settings compare-and-set.
 
 Discovery is recursive but bounded to 32 roots, depth 32, 4,096 entries,
 64 candidates, 1 MiB per TeX file and 16 MiB aggregate reads. Hidden,

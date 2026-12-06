@@ -1160,8 +1160,11 @@ maintained creator recipe, release, pricing, context and reasoning evidence.
 The membership Offering retains the plan's 262,144-token context limit.
 The owner/tenant routing CAS publishes the Model, ProviderAccess, credential
 and Settings account together, retaining the encrypted key in the routing
-vault. Existing Kimi Code supply is revision-fenced. Additional plan rosters,
-second keys and credential rotation are outside this native command.
+vault. Adding a second key and rotating a known account require that same
+maintained membership supply, verify the new key, and leave its roster intact.
+Rotation preserves account identity and grants while retiring the previous
+encrypted generation after the commit. Other plan rosters require separate
+admission evidence.
 
 **Plan-key templates.** A template of category `subscription` is a vendor's own
 plan-bound coding endpoint reached with a plan API key

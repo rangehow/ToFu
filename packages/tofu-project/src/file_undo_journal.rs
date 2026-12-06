@@ -58,21 +58,43 @@ impl UndoQuote {
         data_root: &Path,
         reference: &Value,
     ) -> io::Result<Option<Value>> {
-        if !self.matches_write(reference) {
+        let Some(commands) = self.open_retained_commands(data_root, reference)? else {
             return Ok(None);
-        }
-        let access = history_session(data_root, &self.workspace, false)
-            .and_then(|session| history_directory(&session, "undo-commands-v1", false));
-        let commands = match access {
-            Ok(commands) => commands,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
         };
         let operation = self.id()?;
         if self.read_reservation(&commands, &operation)?.is_none() {
             return Ok(None);
         }
         self.read_applied(&commands, &operation)
+    }
+
+    /// Read the exact pending block from the private command reservation.
+    pub fn read_pending_reservation(
+        &self,
+        data_root: &Path,
+        reference: &Value,
+    ) -> io::Result<Option<Value>> {
+        let Some(commands) = self.open_retained_commands(data_root, reference)? else {
+            return Ok(None);
+        };
+        self.read_reservation(&commands, &self.id()?)
+    }
+
+    fn open_retained_commands(
+        &self,
+        data_root: &Path,
+        reference: &Value,
+    ) -> io::Result<Option<File>> {
+        if !self.matches_write(reference) {
+            return Ok(None);
+        }
+        let access = history_session(data_root, &self.workspace, false)
+            .and_then(|session| history_directory(&session, "undo-commands-v1", false));
+        match access {
+            Ok(commands) => Ok(Some(commands)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     fn read_reservation(&self, commands: &File, operation: &str) -> io::Result<Option<Value>> {

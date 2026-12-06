@@ -31,6 +31,19 @@ the Rust manager manifest as its checkout sentinel. Manager reload compares
 the executable on disk with the running image and re-executes the recorded
 launch path when a new image has been installed.
 
+Restart preparation reports one `restart preparation:` log line with the
+seconds spent in server preparation, storage-engine preflight, frontend
+preflight, resident-service preparation, storage probe, executable verify and
+state persistence, plus one `restart drain:` line for worker shutdown. These
+are the authoritative stage timings when a restart is slow.
+
+Binary SHA-256 values are cached in
+`data/manager-binary-fingerprints.json`, keyed by canonical path and the
+complete file identity (device, inode, size, mtime, ctime). Any replacement or
+write invalidates the entry, so a hit cannot describe different bytes. The
+file is a reconstructible manager cache containing digests only, is rewritten
+atomically and is created with mode 0600.
+
 ## Published server releases and application readiness
 
 A checkout build output is a development artifact: any concurrent build or

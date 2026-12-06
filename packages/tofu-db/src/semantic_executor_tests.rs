@@ -4791,6 +4791,44 @@
     }
 
     #[test]
+    fn optimizer_fetch_rules_admit_only_the_reviewed_domain_and_stop_at_expiry() {
+        use tofu_contracts::optimizer_fetch_quality as quality;
+        let mut db = simulated_database(prepared_vfs());
+        let mut proposal = optimizer_proposal_create("fetch-quality-proposal");
+        let mut payload: Value = serde_json::from_slice(&proposal.payload).unwrap();
+        payload["action_type"] = json!(quality::ACTION_TYPE);
+        payload["action_args"] = json!(r#"{"domain":"reviewed.example","ttl_days":1}"#);
+        proposal.payload = serde_json::to_vec(&payload).unwrap();
+        let born = 1_000;
+        execute(&mut db, &proposal, born).unwrap();
+        let approve = request(
+            quality::APPLY, 11,
+            json!({"user_id":11,"proposal_id":"proposal-a",(quality::FLAG):true}),
+            Some("approve-fetch-quality"),
+        );
+        let active = request(quality::ACTIVE, 11, json!({"user_id":11,(quality::FLAG):true}), None);
+        assert_eq!(execute(&mut db, &active, born).unwrap(), json!([]));
+        let applied = execute(&mut db, &approve, born + 1).unwrap();
+        assert_eq!(applied["status"], "applied");
+        assert_eq!(execute(&mut db, &approve, born + 2).unwrap(), applied);
+        let expiry = born + 1 + 86_400_000;
+        assert_eq!(execute(&mut db, &active, expiry - 1).unwrap(), json!(["reviewed.example"]));
+        assert_eq!(execute(&mut db, &active, expiry).unwrap(), json!([]));
+        let foreign = request(quality::ACTIVE, 12, json!({"user_id":12,(quality::FLAG):true}), None);
+        assert_eq!(execute(&mut db, &foreign, born + 1).unwrap(), json!([]));
+        let revoke = request(
+            quality::REVERT, 11,
+            json!({"user_id":11,"proposal_id":"proposal-a",(quality::FLAG):true}),
+            Some("revoke-fetch-quality"),
+        );
+        let reverted = execute(&mut db, &revoke, expiry).unwrap();
+        assert_eq!(reverted["status"], "reverted");
+        assert_eq!(reverted["log_id"], applied["log_id"]);
+        assert_eq!(execute(&mut db, &revoke, expiry + 1).unwrap(), reverted);
+        assert_eq!(execute(&mut db, &active, expiry + 1).unwrap(), json!([]));
+    }
+
+    #[test]
     fn optimizer_large_fields_are_complete_after_reopen_and_offline_restore() {
         let directory = tempfile::tempdir().unwrap();
         let mut database = AuthorityDatabase::initialize(directory.path()).unwrap();

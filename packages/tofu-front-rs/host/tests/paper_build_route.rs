@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use tofu_front_host::auth::AuthContext;
 use tofu_front_host::routes::execution::{
-    LocalPaperBuildControl, LocalPaperBuildExecutionRequest, PaperBuildExecutionRequest, TaskExecutionFailure,
+    PaperBuildControl, LocalPaperBuildExecutionRequest, PaperBuildExecutionRequest, TaskExecutionFailure,
     TaskExecutionPort,
 };
 use tofu_front_host::routes::{ApiStoragePort, NativeRoutes, RouteStorageError};
@@ -195,7 +195,7 @@ impl TaskExecutionPort for FakeExecution {
     fn run_local_paper_build(
         &self,
         request: &LocalPaperBuildExecutionRequest,
-        control: &LocalPaperBuildControl,
+        control: &PaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
         assert_eq!(request.owner_user_id, 7);
         assert_eq!(request.conversation_id, "conv-paper");
@@ -238,9 +238,9 @@ impl TaskExecutionPort for FakeExecution {
     fn run_paper_build(
         &self,
         request: &PaperBuildExecutionRequest,
-        viewer_task_id: &str,
+        control: &PaperBuildControl,
     ) -> Result<Value, TaskExecutionFailure> {
-        assert!(tofu_contracts::paper_build_viewer::valid_task_id(viewer_task_id));
+        assert!(tofu_contracts::paper_build_viewer::valid_task_id(&control.task_id));
         if let Some(release) = &self.release_build {
             release.lock().unwrap().recv().unwrap();
         }

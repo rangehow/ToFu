@@ -1388,7 +1388,7 @@ fn verify_model_file_effect(
         let (mut wire, returned) = receive();
         send(
             &mut wire,
-            json!({"content":"File publication evidence checked."}),
+            json!({"content":"File publication evidence checked.\n[END_TURN: done]"}),
             "stop",
         );
         (schema, returned)

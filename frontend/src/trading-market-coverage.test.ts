@@ -3,6 +3,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import shell from './application-shell/trading-replays.html?raw';
 import { ready } from './i18n';
+import locale from './i18n/generated/zh.generated.json';
 import { createPluginHost } from './plugins/ports';
 import { mountTradingCoverage } from './trading-market-coverage';
 
@@ -13,7 +14,6 @@ afterEach(() => {
 });
 
 it('fetches the selected archive range on demand and displays unknown dates and intelligence coverage', async () => {
-  await ready();
   window.history.replaceState(null, '', '/proxy/15000/trading.html');
   const markup = new DOMParser().parseFromString(shell, 'text/html');
   document.body.replaceChildren(...markup.body.childNodes);
@@ -32,7 +32,11 @@ it('fetches the selected archive range on demand and displays unknown dates and 
       intel: {total_items: 3, dates_covered: 2, total_days: 5, coverage_pct: 40, avg_items_per_day: 1.5},
     }});
   });
-  vi.stubGlobal('fetch', fetch);
+  vi.stubGlobal('fetch', (url: RequestInfo | URL, init?: RequestInit) =>
+    String(url).includes('/i18n/generated/')
+      ? Promise.resolve(Response.json(locale))
+      : fetch(url, init));
+  await ready();
   const root = document.getElementById('tradingReplay')!;
   mountTradingCoverage(root, createPluginHost(document));
   expect(fetch).not.toHaveBeenCalled();

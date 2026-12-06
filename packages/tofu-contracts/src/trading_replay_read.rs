@@ -98,7 +98,7 @@ impl<'a> Projection<'a> {
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .ok_or(INVALID)?;
-        let row = if self == Self::PerformanceSteps {
+        let row = if let Self::PerformanceSteps(expected_run) = self {
             let date = source.get("date").and_then(Value::as_str).ok_or(INVALID)?;
             let encoded = source
                 .get("receipt")

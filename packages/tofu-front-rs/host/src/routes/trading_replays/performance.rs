@@ -21,14 +21,31 @@ pub(super) async fn read(
     header: &Value,
     version: u64,
 ) -> Result<Value, ReadError> {
+    let status = match header["state"]["status"].as_str() {
+        Some("complete") => TerminalStatus::Complete,
+        Some("cancelled") => TerminalStatus::Cancelled,
+        _ => return Err(ReadError::InvalidReceipt),
+    };
+    let observed = settled_observations(routes, owner, run_id, header, version).await?;
+    let report = summarize(run_id, status, &observed).ok_or(ReadError::InvalidReceipt)?;
+    serde_json::to_value(report).map_err(|_| ReadError::InvalidReceipt)
+}
+
+pub(super) async fn settled_observations(
+    routes: &NativeRoutes,
+    owner: u64,
+    run_id: &str,
+    header: &Value,
+    version: u64,
+) -> Result<Vec<EquityObservation>, ReadError> {
     let status = header["state"]["status"]
         .as_str()
         .ok_or(ReadError::InvalidReceipt)?;
     // The header has one version for creation, one per accepted day, and
     // one extra for cancellation when it freezes the settled frontier.
-    let (terminal, lifecycle_writes) = match status {
-        "complete" => (TerminalStatus::Complete, 1),
-        "cancelled" => (TerminalStatus::Cancelled, 2),
+    let lifecycle_writes = match status {
+        "complete" => 1,
+        "cancelled" => 2,
         _ => return Err(ReadError::InvalidReceipt),
     };
     let expected_days = version
@@ -92,8 +109,7 @@ pub(super) async fn read(
     {
         return Err(ReadError::InvalidReceipt);
     }
-    let report = summarize(run_id, terminal, &observed).ok_or(ReadError::InvalidReceipt)?;
-    serde_json::to_value(report).map_err(|_| ReadError::InvalidReceipt)
+    Ok(observed)
 }
 
 fn summarize(

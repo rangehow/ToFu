@@ -12635,6 +12635,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/replays/{run_id}/benchmark"),
+        rule: "/api/v4/trading/replays/<run_id>/benchmark",
+        operation_id: Some("getTradingReplayBenchmark"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replays.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replays/{run_id}/days/{date}"),
         rule: "/api/v4/trading/replays/<run_id>/days/<date>",
         operation_id: Some("getTradingReplayDay"),
@@ -13846,6 +13862,46 @@ pub struct TradingStrategyAggregate {
     pub with_performance_data: i64,
     #[serde(rename = "avg_win_rate")]
     pub avg_win_rate: Option<serde_json::Number>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBenchmark {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "index_id")]
+    pub index_id: String,
+    #[serde(rename = "index_name")]
+    pub index_name: String,
+    #[serde(rename = "source")]
+    pub source: TradingReplayBenchmarkSource,
+    #[serde(rename = "benchmark_return_pct")]
+    pub benchmark_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "replay_return_pct")]
+    pub replay_return_pct: Option<serde_json::Number>,
+    #[serde(rename = "alpha_pct")]
+    pub alpha_pct: Option<serde_json::Number>,
+    #[serde(rename = "curve")]
+    pub curve: Vec<TradingReplayBenchmarkDay>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingReplayBenchmarkSource {
+    #[serde(rename = "retained_archive")]
+    RetainedArchive,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingReplayBenchmarkDay {
+    #[serde(rename = "date")]
+    pub date: String,
+    #[serde(rename = "equity")]
+    pub equity: serde_json::Number,
+    #[serde(rename = "index_close")]
+    pub index_close: serde_json::Number,
+    #[serde(rename = "index_equity")]
+    pub index_equity: Option<serde_json::Number>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -60105,6 +60161,53 @@ pub type GetTradingReplayResponseN502 = Problem;
 
 /// `503` JSON response of `GET /api/v4/trading/replays/{run_id}`.
 pub type GetTradingReplayResponseN503 = Problem;
+
+/// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayBenchmarkParams {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "index", default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<String>,
+}
+
+/// `200` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GetTradingReplayBenchmarkResponseN200 {
+    #[serde(rename = "data")]
+    pub data: TradingReplayBenchmark,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN403 = Problem;
+
+/// `404` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN404 = Problem;
+
+/// `409` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN409 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replays/{run_id}/benchmark`.
+pub type GetTradingReplayBenchmarkResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replays/{run_id}/performance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

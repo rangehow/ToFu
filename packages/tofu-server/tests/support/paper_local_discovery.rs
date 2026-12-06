@@ -167,4 +167,45 @@ Paper discovery fixture.
         .unwrap();
     assert_eq!(settings["mcpEnabled"], true);
     assert!(settings.get("paperDocument").is_none());
+    std::fs::write(project.join("second.tex"), tex_body).unwrap();
+    let select = |project_root: &Path, file: &str| {
+        request_with_body(
+            server.address,
+            "POST",
+            "/api/v4/paper/documents/select",
+            Some(bearer),
+            &json!({"conv_id":"paper-mcp-on","project_root":project_root,"path":file}).to_string(),
+        )
+    };
+    let refused = select(&unrelated, "second.tex");
+    assert_eq!(json_response(&refused, 400)["code"], "project_root");
+    let picked = json_response(&select(&project, "second.tex"), 200);
+    let selected = &picked["data"]["selected"];
+    let selected_id = selected["document_id"]
+        .as_str()
+        .expect("selected paper identity");
+    assert_eq!(selected_id.len(), 64);
+    assert_ne!(selected_id, document_id);
+    assert_eq!(selected["main_file"], "second.tex");
+    let again = json_response(&select(&project, "second.tex"), 200);
+    assert_eq!(&again["data"]["selected"], selected);
+    let found = json_response(&discover(json!({"conv_id":"paper-mcp-on"})), 200);
+    assert_eq!(&found["data"]["selected"], selected);
+    assert_eq!(found["data"]["documents"].as_array().unwrap().len(), 2);
+    let stored = client
+        .query(
+            "conversation.get",
+            json!({"conv_id":"paper-mcp-on","user_id":1}).as_object(),
+            None,
+            None,
+        )
+        .unwrap();
+    let settings = stored
+        .get("metadata")
+        .unwrap_or(&stored)
+        .get("settings")
+        .unwrap();
+    assert_eq!(&settings["paperDocument"], selected);
+    assert_eq!(settings["mcpEnabled"], true);
+    assert_eq!(settings["projectPath"], json!(project));
 }

@@ -192,7 +192,8 @@ fn verify(sqlite: bool, confirmation: Confirmation) {
             let job = client
                 .query("worker_job.get", task.as_object(), None, None)
                 .unwrap();
-            if job["status"] == "cancelled" && job["claimOwner"] == "" {
+            if job["status"] == "cancelled" && job["terminalAtMs"].is_number() {
+                assert_eq!(job["cancelReason"], "attempt_stopped_by_user");
                 break;
             }
             assert!(

@@ -290,6 +290,8 @@ mod timer_model_payer;
 mod ui_language;
 #[path = "support/folder_metadata.rs"]
 mod folder_metadata;
+#[path = "support/project_router_replacement.rs"]
+mod project_router_replacement;
 #[path = "support/project_router_bootstrap.rs"]
 mod project_router_bootstrap;
 #[path = "support/timer_literal.rs"]

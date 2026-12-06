@@ -997,7 +997,10 @@ pub fn codex_apply_refresh_success(
         .unwrap_or(refresh_tok)
         .to_owned();
     let id_token = py_str_or_empty(data.get("id_token"));
-    let expires_in_val = data.get("expires_in").cloned().unwrap_or_else(|| json!(3600));
+    let expires_in_val = data
+        .get("expires_in")
+        .cloned()
+        .unwrap_or_else(|| json!(3600));
     let expires_in_f = safe_expiry_f64(Some(&expires_in_val));
 
     let mut out = stored.cloned().unwrap_or_default();

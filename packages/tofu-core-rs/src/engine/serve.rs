@@ -114,6 +114,8 @@ mod trading_replay;
 mod coordinator_deadline_recovery;
 pub(super) use scheduled_compaction::verify_hint as verify_scheduled_compaction_hint;
 mod attachment_input;
+#[cfg(unix)]
+pub use attachment_input::load_claimed_knowledge_image;
 const WORKER_EXECUTION_CONFIG_KEY: &str = "_conversationWorkerExecution";
 const MAX_HISTORY_CHAIN_STEPS: usize = 2048;
 
@@ -870,7 +872,7 @@ impl LiveProjection {
 impl StorageProjection for LiveProjection {
     fn prepare(
         &self,
-        _identity: &StorageIdentity,
+        identity: &StorageIdentity,
         event: &Value,
         terminal: Option<&Value>,
     ) -> Result<PreparedTurnEvent, StoreError> {
@@ -930,10 +932,12 @@ impl StorageProjection for LiveProjection {
                 let effect = &event["executionEffect"];
                 let state = effect["state"].as_str().unwrap_or("");
                 let reference = &effect["reconciliation"];
-                let journaled = event["toolName"] == "write_file" && reference["kind"] == "project_file_write";
+                let file_tool = event["toolName"].as_str()
+                    .is_some_and(tofu_contracts::project_file_write::supports_managed_replacement);
+                let journaled = file_tool && reference["kind"] == "project_file_write";
                 if effect["recovery"] != "read_only" {
                     let operation = effect["operationId"].as_str().filter(|id| !id.is_empty());
-                    if event["toolName"] != "write_file" || operation.is_none()
+                    if !file_tool || operation.is_none()
                         || guard.file_undo_operation.as_deref().is_some_and(|known| Some(known) != operation)
                     {
                         guard.file_undo_exclusive = false;
@@ -943,8 +947,9 @@ impl StorageProjection for LiveProjection {
                 }
                 if journaled && state == "entered" {
                     guard.tool_rounds.push(json!({
-                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":"write_file",
-                        "taskId":reference["taskId"],"executionEffect":effect,"status":"running",
+                        "roundNum":event["roundNum"],"toolCallId":event["toolCallId"],"toolName":event["toolName"],
+                        "taskId":reference["taskId"],"attemptId":identity.attempt_id,
+                        "executionEffect":effect,"status":"running",
                     }));
                 }
                 if journaled && state == "returned" && event["isError"] == false {
@@ -2190,7 +2195,7 @@ fn build_provider_with_context_window(
         if let [route] = resolved_list.as_slice() {
             if fallback_model.is_none_or(|fallback| fallback.is_empty() || fallback == model) {
                 let output = config_max.or(route.max_output_tokens).unwrap_or(default_max_tokens);
-                context.scheduled_quote = route.scheduled_summary_context(output).and_then(|window| {
+                context.scheduled_quote = route.local_zero_price_context(output).and_then(|window| {
                     let mut budget = ContextBudgetConfig::new(conversation_id, window, output);
                     budget.tool_schema_tokens = estimate_tool_schemas_tokens(tools.as_deref());
                     let ceiling = super::compaction::AdmissionBudget::resolve(window, output).hard_ceiling;
@@ -4558,7 +4563,7 @@ pub fn run_serve(config: &ServeConfig) -> Result<(), String> {
         record.insert("implementation".into(), json!("rust"));
         if cfg!(unix) {
             record.insert("nativeCapabilities".into(),
-                json!([tofu_core_utils::antigravity::RESIDENT_CAPABILITY]));
+                json!([tofu_oauth::antigravity::RESIDENT_CAPABILITY]));
         }
         record.insert("state".into(), json!("ready"));
         record.insert("error".into(), json!(""));

@@ -676,7 +676,7 @@ impl ToolPort for ProductionToolPort {
 
     fn requires_live_events(&self, name: &str) -> bool {
         #[cfg(unix)]
-        if name == "write_file" && self.managed_file_write.is_some() {
+        if tofu_contracts::project_file_write::supports_managed_replacement(name) && self.managed_file_write.is_some() {
             return true;
         }
         self.client_tools.contains_key(name)

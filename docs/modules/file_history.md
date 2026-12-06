@@ -1,9 +1,8 @@
 # File history
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 This domain owns bounded, per-project copy backups and round snapshots used by
 undo, redo, external-edit detection, and commit-round file attribution. It does
@@ -27,12 +26,12 @@ and recovery obligations.
 
 | Concern | Owner |
 |---|---|
-| Public snapshot, history, diff, undo, redo API | `lib/file_history/api.py` |
-| Backup blobs, indexes, JSONL durability, compaction | `lib/file_history/store.py` |
-| Pure full-anchor/delta representation | `lib/file_history/snapshot_codec.py` |
-| Authorized project paths and undo/redo routing | `lib/project_mod/modifications.py` |
-| Descriptor-anchored restoration, deletion, editor notification and metadata | `lib/project_mod/undo_filesystem.py` |
-| Atomic task-end snapshot and attribution window | `lib/tasks_pkg/commit_round/_commit.py` |
+| Public snapshot, history, diff, undo, redo API | lib/file_history/api.py |
+| Backup blobs, indexes, JSONL durability, compaction | lib/file_history/store.py |
+| Pure full-anchor/delta representation | lib/file_history/snapshot_codec.py |
+| Authorized project paths and undo/redo routing | `packages/tofu-project/` |
+| Descriptor-anchored restoration, deletion, editor notification and metadata | `packages/tofu-project/` |
+| Atomic task-end snapshot and attribution window | `packages/tofu-tasks-handlers/` |
 
 The store always receives `base_path` explicitly. It holds no process-global
 user or tenant identity; authentication and project-root authority stay at the
@@ -57,7 +56,6 @@ whenever delta JSON would not save 128 bytes.
 
 ## Disk layout and authority
 
-```text
 <project>/.tofu/file-history/
   snapshots.jsonl       authoritative retained round history
   tracked.json           authoritative current path/version index
@@ -163,12 +161,8 @@ size, not API traffic or physical-device block reclamation.
 
 ## Verification
 
-```bash
-pytest -q tests/file_history/test_file_history_snapshot_log.py
-pytest -q tests/project_mod/test_project_undo_path_boundary.py
-pytest -q tests/file_history/test_file_history_compaction.py tests/file_history/test_file_history_external_edit_guards.py
-pytest -q tests/tasks_pkg/test_commit_round_daemon.py tests/project_mod/test_project_undo_redo_concurrent_resolution.py
-pytest -q tests/file_history/test_file_history_redo_round_scope.py tests/conversation/test_conversation_file_change_undo_outcome.py tests/conversation/test_conversation_file_change_fault_boundary.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 The snapshot-log tests pin legacy/v2 parity, byte reduction, anchors, corrupt

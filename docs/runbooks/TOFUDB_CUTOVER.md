@@ -28,7 +28,6 @@ settlement, with no server or sidecar using the copy. The SQL authority CLI
 reports pending Attempts and projection checkpoints on an absolute database
 path. Its explicit execute mode settles interrupted work on the copy.
 
-```bash
 tofu sql-authority settle-source --db "$sqlite_test_copy" --json
 tofu sql-authority settle-source --db "$sqlite_test_copy" --json --execute
 ```
@@ -36,7 +35,6 @@ tofu sql-authority settle-source --db "$sqlite_test_copy" --json --execute
 Run the source admission check on the closed, checkpointed copy before any
 transfer:
 
-```bash
 tofu sql-authority preflight-import-source --db "$sqlite_test_copy" --json
 ```
 
@@ -75,7 +73,6 @@ or completion evidence.
 For one point check in the v29 generic records domain, add both source record
 selectors to preflight.
 
-```bash
 tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
   --record-namespace "$namespace" --record-key "$record_key" --json
 ```
@@ -96,7 +93,6 @@ Namespace catalog and complete domain verification remain separate steps.
 For one v29 conversation header, provide both the conversation ID and its
 persisted SQLite owner ID.
 
-```bash
 tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
   --conversation-id "$conversation_id" --conversation-owner-id "$owner_id" --json
 ```
@@ -111,7 +107,6 @@ Turn history and independent catalog coverage require separate checks.
 
 For one settled active Turn, use its Turn ID and persisted SQLite owner ID.
 
-```bash
 tofu sql-authority preflight-import-source --db "$sqlite_test_copy" \
   --turn-id "$turn_id" --turn-owner-id "$owner_id" --json
 ```
@@ -129,7 +124,6 @@ Turns, and wide-payload transfer require independent verification.
 For a closed, independent TofuDB authority, the native verifier checks the
 control and WAL state plus reachable stored data.
 
-```bash
 tofu db verify --data-dir "$tofudb_test_copy"
 ```
 

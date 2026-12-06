@@ -19,10 +19,10 @@ limits into bounded model messages. Durable transcript authority remains
 | Request Inspector projection | `packages/tofu-tasks-runtime/src/context_composer/`, `packages/tofu-tasks-core/src/request_inspector.rs` |
 | Compaction budgets, L1/L2 transforms, summaries and receipts | `packages/tofu-compaction/src/` |
 | Automatic compaction admission and handoff | `packages/tofu-core-rs/src/engine/compaction.rs`, `session.rs` |
-| Token counting | `packages/tofu-runtime/src/token_count*` |
+| Token counting | `packages/tofu-runtime/src/token_rank_counter.rs`, `token_ranks/` |
 | Message sanitization and lineage | `packages/tofu-core-utils/src/llm_sanitize/` |
 | Working facts and long-term memory | `packages/tofu-memory/src/`, `docs/contracts/WORKING_FACTS.md` |
-| Conversation message construction | `packages/tofu-tasks-handlers/src/conv_message_builder/` |
+| Conversation message construction | `packages/tofu-tasks-handlers/src/conv_message_builder.rs` |
 | Provider request/replay | `packages/tofu-llm/src/`, `packages/tofu-core-rs/src/engine/provider_wire.rs` |
 
 Contracts: `contracts/context_lineage_v1.schema.json`,
@@ -132,7 +132,6 @@ unconsumed tool batch is protected until a model response proves consumption.
 
 ## Verification
 
-```sh
 cargo test --locked --offline --manifest-path packages/tofu-tasks-runtime/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-compaction/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-memory/Cargo.toml

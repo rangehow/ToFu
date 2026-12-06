@@ -39,6 +39,8 @@ tofu-core-lib = { path = "../tofu-core-lib" }
 tofu-core-utils = { path = "../tofu-core-utils" }
 tofu-mcp = { path = "../tofu-mcp", features = ["provider-streaming"] }
 tofu-business-domains = { path = "../tofu-business-domains" }
+tofu-knowledge-studio = { path = "../tofu-knowledge-studio" }
+tofu-model-routing = { path = "../tofu-model-routing" }
 sha2 = "0.10"
 tofu-browser = { path = "../tofu-browser" }
 tofu-media-studio = { path = "../tofu-media-studio" }

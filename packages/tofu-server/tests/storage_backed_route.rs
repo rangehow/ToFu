@@ -204,6 +204,9 @@ mod artifact_pptx_preview;
 mod paper_library_reads;
 #[path = "support/paper_local_discovery.rs"]
 mod paper_local_discovery;
+#[cfg(target_os = "linux")]
+#[path = "support/paper_reading_state.rs"]
+mod paper_reading_state;
 #[path = "support/paper_report_cache.rs"]
 mod paper_report_cache;
 #[path = "support/paper_podcast_reads.rs"]
@@ -290,6 +293,10 @@ mod timer_model_payer;
 mod ui_language;
 #[path = "support/folder_metadata.rs"]
 mod folder_metadata;
+#[path = "support/project_router_replacement.rs"]
+mod project_router_replacement;
+#[path = "support/project_router_bootstrap.rs"]
+mod project_router_bootstrap;
 #[path = "support/timer_literal.rs"]
 mod timer_literal;
 #[path = "support/timer_due.rs"]

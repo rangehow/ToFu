@@ -1225,7 +1225,8 @@ fn knowledge_asset_claim(session: &Session<'_>, payload: &Payload) -> OpResult<V
     if !settings_get(session, payload)?.1 {
         return Ok(Value::Null);
     }
-    let stale_before = now_seconds() - (30.0 * 60.0);
+    let stale_before =
+        now_seconds() - tofu_contracts::knowledge_enrichment::CLAIM_LEASE_SECONDS as f64;
     let row = session.fetch_one(
         "SELECT a.*,d.name AS document_name FROM storage_knowledge_assets a \
          JOIN storage_knowledge_documents d \
@@ -1283,6 +1284,19 @@ fn knowledge_asset_update(session: &Session<'_>, payload: &Payload) -> OpResult<
     let Some(current) = asset_get(session, payload)? else {
         return Ok(json!({"updated": false}));
     };
+    if let Some(value) = payload.get("expected_claim_updated_at") {
+        let expected = value.as_f64().filter(|timestamp| timestamp.is_finite() && *timestamp > 0.0)
+            .ok_or_else(|| protocol_error("Invalid knowledge asset claim timestamp"))?;
+        if current["enrichment_status"] != "running"
+            || current["updated_at"].as_f64() != Some(expected)
+        {
+            return Err(StorageError::new(
+                "database_conflict",
+                "Knowledge asset claim changed before settlement",
+            )
+            .into());
+        }
+    }
     let current_document_id = match current.get("document_id") {
         Some(Value::String(document_id)) => document_id.clone(),
         _ => return internal("KeyError: document_id"),

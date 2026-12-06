@@ -21,11 +21,24 @@ use crate::rpc::RoutingError;
 use crate::selection::CompiledAuthority;
 use crate::traversal::{compile_candidates, CompileOptions};
 
-const NATIVE_PROTOCOLS: &[&str] = &["openai", "local", "anthropic", "openai_responses"];
+const NATIVE_PROTOCOLS: &[&str] = &[
+    "openai",
+    "local",
+    "local_serve",
+    "anthropic",
+    "openai_responses",
+];
 const NATIVE_HEADER_NAME_MAX_BYTES: usize = (1 << 16) - 1;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
-const CHAT_PROTOCOLS: &[&str] = &["openai", "openai_responses", "anthropic", "local"];
+/// Wire protocols that materialize a Chat completion (see `ProviderDialect`).
+const CHAT_PROTOCOLS: &[&str] = &[
+    "openai",
+    "openai_responses",
+    "anthropic",
+    "local",
+    "local_serve",
+];
 const OPENAI_OP_PROTOCOLS: &[&str] = &["openai", "local"];
 
 fn native_err(kind: &str) -> RoutingError {
@@ -886,5 +899,49 @@ mod tests {
         ]))
         .unwrap();
         assert!(stripped[0]["function"].get("x-tofu-freeform").is_none());
+    }
+
+    #[test]
+    fn capability_routes_include_local_serve_vision_connections() {
+        let authority = CompiledAuthority::from_normalized(json!({
+            "revision": 1,
+            "contract_version": "tofu.model-routing/v2",
+            "creators": [{"creator_id": "local", "name": "Local"}],
+            "models": [{"creator_id": "local", "model_id": "vision",
+                "capabilities": ["vision"], "context_window": 16384}],
+            "providers": [{"provider_id": "ollama", "name": "Ollama", "scope": "local"}],
+            "provider_accesses": [{"provider_access_id": "local", "provider_id": "ollama",
+                "enabled": true}],
+            "connections": [{"connection_id": "local", "provider_access_id": "local",
+                "base_url": "http://127.0.0.1:1/v1", "protocol": "local_serve",
+                "priority": 1, "enabled": true}],
+            "credentials": [{"credential_id": "local", "provider_access_id": "local",
+                "kind": "local_identity", "enabled": true, "secret_reference": "",
+                "authorization": {"connection_ids": ["local"],
+                    "models": [{"creator_id": "local", "model_id": "vision"}]},
+                "quota_policy": {}}],
+            "offerings": [{"offering_id": "local", "provider_access_id": "local",
+                "identity_state": "confirmed",
+                "model": {"creator_id": "local", "model_id": "vision"},
+                "capabilities": ["vision"], "context_window": 16384, "enabled": true,
+                "stale": false, "priority": 1,
+                "actual_pricing": {"currency": "USD", "unit": "per_million_tokens",
+                    "input": 0, "output": 0, "cache_read": 0, "cache_write": 0}}],
+            "deployments": [{"deployment_id": "local", "offering_id": "local",
+                "connection_id": "local", "wire_model_id": "vision-wire", "priority": 1,
+                "max_output_tokens": 256, "identity_confidence": "high",
+                "probe_status": "passed"}],
+            "revocation_history": []
+        }))
+        .unwrap();
+        let protocols = [
+            "openai".to_owned(),
+            "local".to_owned(),
+            "local_serve".to_owned(),
+        ];
+        let routes =
+            capability_routes_for_authority(&authority, "vision", &protocols, 100.0).unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0]["offering_id"], "local");
     }
 }

@@ -32,7 +32,7 @@ retains its explanation/reasoning/tools while stripping machine verdict tokens.
 Completed-phase persistence sends only the newly completed suffix, with stable
 offset identities and idempotent retry. It does not retransmit prior phase
 documents. The current live projection baseline is task-local and released at
-phase settlement or terminal task cleanup. `tests/goals/test_goal_context_window.py`
+phase settlement or terminal task cleanup. the owning crate's test suite
 measures fixed-size input and linear transmission over the 64-iteration cap;
 the storage contract tests cover streaming, reload and cancellation parity.
 

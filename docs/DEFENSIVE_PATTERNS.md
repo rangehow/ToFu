@@ -13,7 +13,7 @@ raised a second exception while the tool executor was reporting the first.
 The model lost recovery classification, and completed-Future collection could
 also fail while logging that error. Decision: common tool failure projection,
 handler diagnostics and collection logging use the existing pure `text_value`
-formatter from `lib/logging_pkg/log_record_values.py`. An explicit unprintable
+formatter from `packages/tofu-server-platform/src/logging_pkg/`. An explicit unprintable
 marker preserves the original type; diagnostic formatting never supplies a new
 replay policy or successful verdict. Handler logs, fingerprints and model feedback
 reuse the same rendered detail. Argument previews retain their existing bound.
@@ -38,9 +38,9 @@ condition that admits. Holders in a wait cycle stop releasing and so cross the
 bound, which makes the order rule unable to sustain a cycle. The bound is a
 hardware-independent constant, never sized from load or capacity.
 Alternatives rejected: writer preference, strict FIFO, per-key counters.
-Anchor: `_queued_ahead` in `lib/project_mod/workspace_lease.py`; decision
+Anchor: `_queued_ahead` in `packages/tofu-project/`; decision
 record "Admission order" in `docs/runbooks/GIT_WORKSPACE_GUARD.md`; verify
-`tests/project_mod/test_workspace_lease_conflict_model.py`.
+the owning crate's test suite.
 
 ## A tool call's edit is atomic per file, never across calls
 
@@ -58,13 +58,13 @@ checkout, and re-validate the target and the observed version after acquiring
 it. All tool calls of a model round may run in parallel on top of it.
 Alternatives rejected: finer-grained claims; file leases that wait behind
 commands; serializing a round's mutating calls. Anchor:
-`lib/project_mod/file_edit_mutex.py`; decision record "Tool calls take no
+`packages/tofu-project/`; decision record "Tool calls take no
 workspace leases" in `docs/runbooks/GIT_WORKSPACE_GUARD.md`; verify
-`tests/project_mod/test_tool_calls_take_no_workspace_lease.py`.
+the owning crate's test suite.
 
 ## Atomic file writers retain sole descriptor ownership
 
-Problem: `lib/json_store.py` removed its staging file after interrupted chmod
+Problem: lib/json_store.py removed its staging file after interrupted chmod
 or failed stream construction, but left the `mkstemp` descriptor open.
 Decision: the writer owns that descriptor throughout; `fdopen(closefd=False)`
 only borrows it. A `finally` closes it before publication, including after a
@@ -72,7 +72,7 @@ setup failure. Failure removes the staging file and leaves the published
 destination intact. Alternatives rejected: unlink alone does not close a
 descriptor; switching ownership after stream construction leaves a cancellation
 window where a later stream close can close an unrelated file that reused the
-descriptor. Specs: `tests/json_store/test_atomic_writer_lifecycle.py`, including
+descriptor. Specs: the owning crate's test suite, including
 cancellation immediately after stream creation.
 
 Text and bytes publication share this lifecycle in `_write_payload_atomic`.
@@ -103,7 +103,7 @@ Residual: a process still running pre-change code does not lock its staging
 file, so until every process restarts a sweep can, in a microseconds window,
 remove such a writer's in-flight file and make that one write raise.
 `atomic_output_path` (`.output-*.tmp`) is not swept. Spec:
-`tests/json_store/test_abandoned_staging_reclaim.py`.
+the owning crate's test suite.
 
 ## Files under the config tree are owner-only
 
@@ -112,11 +112,11 @@ took its caller's default 0644, and dozens of `data/config` writers pass no
 mode (daily reports and `auth_sources.json` cookies were created 0644).
 Decision: `_publication_mode` drops group/other bits for every path under
 `lib.config_dir.CONFIG_DIR`; credential writers (daily reports,
-`lib/auth_sources.py`, settings save, vault, OAuth token store) also pass
+lib/auth_sources.py, settings save, vault, OAuth token store) also pass
 `mode=0o600` so they stay private wherever their store lives. Alternatives
 rejected: `mode=0o600` at every call site alone (about forty writers; the next
 one forgets); inheriting the parent directory's mode (a fresh tree created
-under umask 022 is 0755). Spec: `tests/json_store/test_private_config_files.py`.
+under umask 022 is 0755). Spec: the owning crate's test suite.
 
 ## A missing store is decided under its writers' lock
 
@@ -126,7 +126,7 @@ and after (29 of 2000 opens measured). `read_json`/`read_text` turned that
 into `default`, so one read of the in-force owner delegation, a restart
 cooldown stamp, an auth mode or an allowlist saw an empty store; readers that
 cache or write back the default made it last or persisted it.
-Decision: `lib/json_store.read_json` and `read_text` keep the lock-free read
+Decision: lib/json_store.read_json and `read_text` keep the lock-free read
 of an existing file and decide absence only under the writers' lock
 ("Consistent absence" in that module): after a FileNotFoundError they take the
 path's thread lock and, when `<path>.lock` exists, its flock, then read once
@@ -169,15 +169,13 @@ The same rule covers stores that are not read through `read_json`:
   the record and the record no longer names the path, and `_retire` removes a
   retired record's markers. An unreadable record costs one lookup's advice,
   never the index entry.
-Specs: `tests/json_store/test_replace_window_reads.py` (the window is
-reproduced by `tests/support/replace_window.py`, which also observes stdlib
-flock readers), `tests/server/test_manager_state_replace_window.py`,
-`tests/file_history/test_tracked_index_replace_window.py`, the replace-window
-cases in `tests/project_mod/test_integration_radar.py`,
-`tests/project_mod/test_managed_repository.py` and
-`tests/storage/test_storage_sidecar_backup_policy.py`,
-`tests/lifecycle_approval/test_lifecycle_persistence.py::test_restart_cooldown_holds_while_its_stamp_is_being_replaced`,
-`tests/key_stats/test_key_stats_persistence.py::test_store_missing_mid_replace_keeps_the_loaded_decisions`.
+Specs: the owning crate's test suite (the window is
+reproduced by the owning crate's test suite, which also observes stdlib
+flock readers), the owning crate's test suite, the replace-window
+cases in the owning crate's test suite and
+the owning crate's test suite,
+`tests/::test_restart_cooldown_holds_while_its_stamp_is_being_replaced`,
+`tests/::test_store_missing_mid_replace_keeps_the_loaded_decisions`.
 
 ## Process-global locks guard one-time work, never reads
 
@@ -200,15 +198,15 @@ never took this lock (they serialize on per-record file-lock shards in
 Alternatives rejected: a reader/writer lock still parks every scan behind each
 migration attempt; per-root locks do not cover the shared server stores; a
 faster scan under the same lock keeps the convoy on any slow filesystem.
-Anchor: `lib/memory/storage/_dirs.py::run_storage_migrations`; specs:
-`tests/memory/test_memory_scan_locking.py`.
+Anchor: `packages/tofu-memory/::run_storage_migrations`; specs:
+the owning crate's test suite.
 
 ## Coalesced reads share only reads that start after arrival
 
 Problem: without the global lock, N identical task-startup listings each paid
 a full corpus scan, yet handing a caller an in-flight scan would return a
 snapshot older than its arrival and miss a memory written just before its call.
-Decision: `lib/memory/queued_read_coalescer.py::QueuedReadCoalescer` keeps,
+Decision: `packages/tofu-memory/::QueuedReadCoalescer` keeps,
 per key, at most one running read and one queued read. Callers that arrive
 while a read runs join the queued read, which starts only after the running one
 settles, so
@@ -225,9 +223,9 @@ running read serves stale state; `BurstReadCoalescer` closes its gather after a
 fixed window before the read starts, so a multi-second scan is never shared and
 the window is a tuning knob; a result TTL is a knob that serves stale rows;
 starting the queued read immediately lets sustained arrivals stack overlapping
-scans of one key. Anchor: `lib/memory/storage/_crud.py::list_all_memories`;
-specs: `tests/memory/test_queued_read_coalescer.py` and
-`tests/memory/test_memory_listing_coalescing.py`.
+scans of one key. Anchor: `packages/tofu-memory/::list_all_memories`;
+specs: the owning crate's test suite and
+the owning crate's test suite.
 
 ## Startup reads a resident memory listing
 
@@ -241,7 +239,7 @@ walk: on 2026-11-12 a fresh process's first listing took 0.5-3.1 s, a warm one
 0.1-0.6 s (load 20-140 on 70 CPUs), and nine concurrent child listings
 0.3-2.3 s each.
 
-Decision: `lib/memory/storage/_resident_listing.py` keeps one process-wide
+Decision: `packages/tofu-memory/` keeps one process-wide
 resident listing per store directory: the retrieval records of its latest walk
 and each flat memory's stat fingerprint (`_files._list_entries_in_dir`).
 `run_memory_prefetch` reads it through `list_prefetch_corpus` and
@@ -269,7 +267,7 @@ the pass that later loads the directory re-reads the entries it wrote. An
 accepted ordinary attempt whose configuration opens the
 prefetch gate (`_memory_prefetch.accepted_memory_prefetch_roots`) reads its
 roots at acceptance on the context-provider executor
-(`lib/tasks_pkg/memory_listing.py::prepare_memory_listing`), so a first load
+(`packages/tofu-tasks-core/::prepare_memory_listing`), so a first load
 overlaps the rest of the start; the listing is process-owned and the task
 holds nothing to release. `memory_list` completions report `listing`
 (`resident`, `persisted` or `walked`) and `snapshotAgeMs` (docs/LOGGING.md).
@@ -282,7 +280,7 @@ before it writes. Missing IDs return HTTP 400 in request order. Unreadable
 sources and pending legacy migration return a distinct conflict. Either
 preflight error preserves the original files and destination state.
 
-Freshness, the specified contract (`tests/memory/test_resident_memory_listing.py`):
+Freshness, the specified contract (the owning crate's test suite):
 1. A write through this process's memory repository is listed by every read
    that starts after it returns (a held snapshot applies it; a load re-reads
    it).
@@ -339,10 +337,9 @@ of all five store directories 36-172 ms wall and 17-41 ms of CPU; the first
 refresh after a load reads every file, 1.7-2.4 s wall and 0.54-0.60 s of CPU,
 once per process. Retention (3.9 MiB resident, 1.4 MiB persisted for this
 corpus): docs/RESOURCE_CONTROL.md, "Resident memory listing retention".
-Anchor: `lib/memory/storage/_resident_listing.py`; specs:
-`tests/memory/test_resident_memory_listing.py`,
-`tests/tasks_pkg/test_memory_listing_preparation.py` and
-`tests/tasks_pkg/test_startup_timing_anchors.py`.
+Anchor: `packages/tofu-memory/`; specs:
+the owning crate's test suite and
+the owning crate's test suite.
 
 ## A large memory directory overlaps its per-file round trips
 
@@ -355,7 +352,7 @@ work it is hidden behind, so new conversations waited 5-22 s in
 12-16 s.
 Decision: `_list_memories_in_dir` reads a directory of at least
 `IO_GROUP_MIN_ITEMS` entries in the eight ordered physical I/O groups of
-`lib/observability.map_in_io_groups`, the one definition shared with
+lib/observability.map_in_io_groups, the one definition shared with
 content-shadow validation ([INDEX_FASTPATH.md](INDEX_FASTPATH.md)), on a
 per-listing demand executor joined before the listing returns. Each entry runs
 exactly the reader it ran before, with the same fingerprint, eligibility and
@@ -369,7 +366,7 @@ background refreshes on one thread instead: nobody waits for them.)
 Measurement (production corpus on the project volume, warm frontmatter cache,
 same process, four interleaved rounds, identical output each round): sequential
 median 14.04 s (13.0-16.6 s), grouped 2.16 s (1.3-2.9 s); a cold listing fell
-from 39-55 s to 15.9 s. `tests/memory/test_memory_directory_enumeration.py`
+from 39-55 s to 15.9 s. the owning crate's test suite
 holds the overlap, order, single-scan and residency specifications.
 
 ## Cold project-index readers share their build
@@ -397,7 +394,7 @@ thread. The alternative of starting every cold query with a full index build
 was rejected: an early `fd` answer on a small tree must not become a mandatory
 whole-tree wait.
 
-Specifications: `tests/project_mod/test_tree_index_cold_wait.py`,
+Specifications: the owning crate's test suite,
 `test_find_files_parallel.py`, and the complete neighboring tree-index,
 scan-pressure and batch-demand suites.
 
@@ -416,8 +413,8 @@ admission blocks user tasks; eagerly submitting every directory creates a
 thread storm. Measurement: synthetic 4,096-directory walks preserve every file
 at window sizes 2 and 8, with active scans bounded to the window and physical
 threads bounded to twice it, including Future callback occupancy. Owner:
-`lib/project_mod/tree_index.py::_walk_tree`; specs:
-`tests/project_mod/test_tree_index_scan_pressure.py`.
+`packages/tofu-project/::_walk_tree`; specs:
+the owning crate's test suite.
 
 ## Heartbeat persistence cannot block the serving loop
 
@@ -428,8 +425,8 @@ activity cannot refresh a stalled loop's liveness. Stop still joins that exact
 thread; no worker or timer is added. Alternatives rejected: awaiting write I/O
 in the heartbeat task delays liveness observation; writing the watchdog's
 current timestamp masks an actual loop stall. Owner:
-`lib/server/server_loop_watchdog.py::_persist_loop_heartbeat`; specs:
-`tests/server/test_heartbeat_persistence_isolation.py` inject blocked storage,
+lib/server/server_loop_watchdog.py::_persist_loop_heartbeat; specs:
+the owning crate's test suite inject blocked storage,
 prove loop progress, preserve stale timestamps, and verify joined teardown.
 
 ## Response delivery before close
@@ -443,8 +440,8 @@ No count-admission queue or rejection remains; only proven worker-creation
 failure returns a pre-dispatch error from the accept loop. Unknown command
 delivery still uses receipt/reconciliation authority. Immediate full close and
 unbounded client waits are rejected alternatives. Anchor:
-`lib/storage_sidecar/server.py::_wait_for_peer_close`; regression:
-`tests/storage/test_storage_server_overload.py`, including a client that holds its
+`packages/tofu-storage-client/::_wait_for_peer_close`; regression:
+the owning crate's test suite, including a client that holds its
 socket open. The native storage.v2 and embedded lifecycle remain independently
 owned by Tofu-DB.
 
@@ -469,7 +466,7 @@ callbacks share one isolated invocation path before/after close. Rejected:
 catch-by-catch cleanup leaves the next setup step unprotected; per-page retries
 create another recovery owner. No additional poller, queue or durable state.
 Specs: `core/conversation-sync.test.ts`, `core/connection-health.test.ts`,
-`tests/conversation/test_conversation_stream_{setup,ownership}.py` and the
+`tests/{setup,ownership}.py` and the
 real-EventSource/Surface browser test `test_visual_conversation_sync_recovery.py`.
 Permanent EventSource closure uses that same timer and snapshot barrier; native
 CONNECTING errors retain browser retry. Snapshot success does not reset stream
@@ -539,21 +536,21 @@ mutate the world. Kill, then await exit. Close listeners, subscriptions, and
 notification registries before killing their producers so a completion that
 arrives during teardown stays silent. A worker that cannot be killed
 cooperatively is waited out, never abandoned while still holding task state.
-Anchors: `lib/agent_core/execution_session.py` (private resource stack
-settlement), `lib/tasks_pkg/tool_dispatch/_pipeline.py`
+Anchors: `packages/tofu-agent-core/` (private resource stack
+settlement), `packages/tofu-tasks-runtime/src/tool_dispatch/`
 (`_drain_cancelled_tool_workers`).
 
 Storage comparison phases follow the same boundary in
-`scripts/tofudb_workloads/workers.py`: a failed start releases accepted workers,
+`scripts/`: a failed start releases accepted workers,
 timeout stops subsequent operations, and callback completion plus joined
 teardown precede engine disposal. Thread liveness after an interrupted join is
 not a session-cleanup receipt. The benchmark policy and alternatives live in
 `STORAGE_PERFORMANCE_CHARTER.md`; fault specs are
-`tests/tofudb/test_comparison_phase_lifecycle.py`.
+the owning crate's test suite.
 
 Linux process-group settlement also checks the thread count: a zombie leader
 can retain live native threads and inherited descriptors. The common
-`lib/project_mod/process_group.py` owner treats that group as live and escalates
+`packages/tofu-project/` owner treats that group as live and escalates
 termination before claiming quiescence. State-only zombie exclusion is rejected
 because it can release resources while writers remain. The independent native
 thread fixture in `test_process_group_thread_quiescence.py` verifies observation
@@ -629,7 +626,7 @@ bytes after settlement while all receipts remain. This measures ownership, not R
 ### A finalizer never waits; an interrupted close leaves the resource open
 
 Problem: `EmbeddedRuntime._stop` marked the runtime closing, then waited for
-active calls. An interrupt raised in that wait (pytest-timeout's signal,
+active calls. An interrupt raised in that wait (the test suite-timeout's signal,
 KeyboardInterrupt) left it closing forever: every call was refused although
 the native handle stayed open, and every later close waited for a closer that
 no longer existed. Its `__del__` called that close, so collecting such a
@@ -644,8 +641,8 @@ object has no callers, so a busy or closing state there is leftover state.
 Alternatives rejected: a timeout on the finalizer's wait still stalls an
 arbitrary allocation site and adds a tuning constant; removing the finalizer
 leaks every native handle whose owner forgets to close it. Anchor:
-`tofu_db/embedded.py` (`_stop`, `__del__`); regression:
-`tests/tofudb/test_embedded_runtime_lifecycle.py` (interrupted close, finalizer
+`packages/tofu-db/` (`_stop`, `__del__`); regression:
+the owning crate's test suite (interrupted close, finalizer
 on mid-close and busy runtimes).
 
 ## Report orthogonal outcomes independently
@@ -655,14 +652,14 @@ Report each from its own observation; never derive one from another's branch,
 and never let a branch that handles one outcome swallow the evidence of
 another. A result that was both slow and cancelled says so; a result that
 timed out is not rewritten into a generic failure. Anchor:
-`lib/tasks_pkg/tool_dispatch/_pipeline.py` (`round_entry['status']` carries
+`packages/tofu-tasks-runtime/src/tool_dispatch/` (`round_entry['status']` carries
 `timeout` / `aborted` / `error` as distinct terminal values).
 
 A command's outcome and its process-group retirement are orthogonal as well:
 a group that cannot be confirmed quiescent after SIGKILL adds a typed warning
 to the decided result and keeps the group's record, and never replaces the
 output, exit status or interrupt verdict. Anchor:
-`lib/project_mod/run_command.py` (`_retire_command_group`); decision record
+`packages/tofu-project/` (`_retire_command_group`); decision record
 "A finished command's result survives its group's retirement" in
 `docs/runbooks/GIT_WORKSPACE_GUARD.md`.
 
@@ -673,8 +670,8 @@ dispatch, hook fan-out, and registry notification catch per-callback, log with
 the callback's identity, and continue with the remaining subscribers. The
 inverse is equally required: callbacks that must succeed (durable writes,
 settlement) are not dispatched as fire-and-forget observers; they are awaited
-pipeline steps. Anchor: `lib/agent_core/events.py` keeps emission separate
-from durability (`lib/tasks_pkg/event_log.py` raises `EventDurabilityError`
+pipeline steps. Anchor: `packages/tofu-agent-core/` keeps emission separate
+from durability (`packages/tofu-tasks-core/` raises `EventDurabilityError`
 instead of observing).
 
 ## Commit wakeups publish after the writer's critical section
@@ -687,9 +684,9 @@ that every conversation's frames share; a stall dump showed task-event
 delivery threads parked on that pool's lock while holding
 `_turnProjectionStateLock`, so one task's durable write waited on push
 encoding for every conversation. Decision: `defer_committed_events(order)` in
-`lib/storage/commit_events.py` holds the committing thread's notices in a
+`packages/tofu-storage-client/` holds the committing thread's notices in a
 per-writer `CommittedEventOrder` until the outermost scope exits, and
-`lib/turn_lifecycle.py::_task_projection_critical_section` enters it outside
+`packages/tofu-turn-lifecycle/::_task_projection_critical_section` enters it outside
 the projection lock, so publication starts after the release. Every Turn write
 of a task commits under that lock and the client hands its notices over before
 `command()` returns, so the order receives them in commit order. One thread at
@@ -703,8 +700,8 @@ later writer publish first; relying on the task's delivery-lane FIFO misses
 Flow output checkpoints and terminal-debt maintenance, which record outside
 the lane; an O(1) hook inside the lock still runs broker, bus (Redis
 `PUBLISH`) and listener work in the critical section. Specs:
-`tests/storage/test_committed_event_order.py`;
-`tests/turn_lifecycle/test_commit_wakeup_publication.py` instruments the real
+the owning crate's test suite;
+the owning crate's test suite instruments the real
 SQLite record path and proves that no `push_event`, deep copy (`prepare`) or
 frame-pool submission runs while the projection lock is held, and that an
 interleaved second writer cannot publish first. Measurement, synthetic fixture
@@ -722,7 +719,7 @@ observations on a shared host, not production latency.
 
 ## Native TeX compilation runs only behind the paper-build supervisor
 
-Every `latexmk`/engine invocation goes through `lib/paper/builds/process.py`
+Every `latexmk`/engine invocation goes through `packages/tofu-paper-build/`
 (POSIX rlimits, parent-sampled RSS, process-group kill, Windows Job Object,
 subreaper) with frozen input snapshots, disk-bounded logs, shell-escape
 disabled, and independent PDF structure validation before publication. Raw
@@ -753,7 +750,7 @@ same to any such spawn.
 
 Decision: a self-contained helper (standard library or installed packages
 only) is spawned from `PinnedHelperSource.path()` in
-`lib/runtime/pinned_helper_source.py`, created at import by the module that
+`packages/tofu-server-platform/src/runtime/`, created at import by the module that
 builds the helper's arguments. The bytes are read once. `path()` returns an
 immutable file named by their SHA-256 under `tofu-pinned-helpers-<uid>` in the
 system temporary directory; the directory is created 0o700 and refused when it
@@ -786,7 +783,7 @@ the PDF parser's spawn-context pool, the cp splice helper importing
 `tofu_workers`) keep backward-compatible arguments until they become
 self-contained. The storage sidecar checks its `storage.v1` handshake, and
 restart helpers deliberately run the target checkout's code. Lazy in-process
-imports follow the next section. Verify `tests/runtime_pinned_helper_source/`
+imports follow the next section. Verify the owning crate's test suite
 and each adopter's "changed on disk" spec.
 
 ## Lazy imports load the source pinned at boot
@@ -795,14 +792,14 @@ Problem: most application imports are function-local, so a module first
 imported after boot compiled whatever the checkout held at that moment against
 the modules loaded at boot. Merge 048be1056 landed d95ceee52 a day after the
 worker booted; it added `stop_on_authority_failure` to
-`lib/project_dispatch/admission.py` together with a caller in
-`lib/tasks_pkg/compaction/_summary_accounting.py`. The first L2 summary after
+`packages/tofu-project/` together with a caller in
+`packages/tofu-compaction/`. The first L2 summary after
 the merge compiled the new caller against the boot-loaded `admission`; the
 ImportError ended the task as "Internal error" and broke every later summary
 in that worker until a restart.
 
 Decision: `server.py` (as `__main__`) and `asgi.py` install
-`PinnedImportSource` from `lib/runtime/pinned_import_source.py` for the roots
+`PinnedImportSource` from `packages/tofu-server-platform/src/runtime/` for the roots
 they put on `sys.path` (the checkout, the tofu-search source and installed
 first-party distributions served from the checkout, see
 [environment providers](ENVIRONMENT_PROVIDERS.md#installation-and-opt-in)). The finder
@@ -830,7 +827,7 @@ worker from a copy of the source breaks every `__file__`-relative path to
 data, logs and static assets; restarting after each merge interrupts running
 tasks; reading boot revisions back from Git cannot serve files that were
 uncommitted at boot and puts a subprocess in imports; pinning every package in
-a root (including `tests/`) took 71 s of cold reads for code a server never
+a root (including the owning crate's test suite) took 71 s of cold reads for code a server never
 imports.
 
 Not covered: a merge that lands while the boot imports and the sweep are still
@@ -843,7 +840,7 @@ their source JSON does not hot-reload a running server's defaults.
 The generated defaults add 57,970 source bytes (3,531 compressed bytes) to the
 boot pin in the measured catalogue, with no per-request or uptime growth.
 The Supervisor and lifecycle manager
-processes do not install the finder. Verify `tests/runtime_pinned_import_source/`.
+processes do not install the finder. Verify the owning crate's test suite.
 
 Frozen execution admission distinguishes an application's import root from an
 environment merely stored beneath it. Problem: a lexical checkout-path prefix
@@ -893,10 +890,9 @@ descriptor limit (the ceiling is FD_SETSIZE, not RLIMIT_NOFILE); keeping
 descriptor numbers low (any long-lived process with transient bursts
 numbers new descriptors past it); a sleep on the error path alone (the
 output would still never drain). Verify
-`tests/tasks_pkg/test_run_command_descriptor_ceiling.py`, the
+the owning crate's test suite, the
 `TestPipeWaitAboveSelectCeiling` specs, the exchange and discovery specs that
-use `tests/support/descriptor_ceiling.py`, and
-`tests/meta/test_descriptor_wait_ceiling.py`, which rejects new
+use the owning crate's test suite, which rejects new
 `select.select()` calls in long-lived packages.
 
 ## Closed unions end in assert-never
@@ -922,9 +918,9 @@ rejected by name rather than ignored. Anchor: `runtime_guards.py`
 Problem: a GUI/service can have a minimal PATH even when a working toolchain
 exists in a custom installation; shell-only lookup makes restart repeatedly
 fail after source edits and an unavailable release download. Decision:
-`serverctl_pkg/native_engine.resolve_cargo` is the one Rust toolchain
+`packages/tofu-manager/` is the one Rust toolchain
 discovery for every Tofu-driven Cargo build (restart preparation, the test
-engine in `tests/support/tofudb_binary.py`, `scripts/tofudb_bench.py`). It
+engine in the owning crate's test suite, `scripts/`). It
 selects an explicit `CARGO_HOME/bin` first, then `cargo` on PATH, then
 `HOME/.cargo/bin`, and prepends the selected proxy directory to the build
 child's PATH so sibling rustc/rustup remain available. Custom `CARGO_HOME`
@@ -969,7 +965,7 @@ Alternatives rejected: a pre-write cancellation check leaves a race; capability
 locks create a second terminal owner; repurposing `terminal_persist` changes
 known artifact failure into its distinct pending-durability repair protocol.
 The commit adds no worker, cache or retry setting. Verify
-`tests/tasks_pkg/test_task_completion_commit.py`, execution-session cleanup,
+the owning crate's test suite, execution-session cleanup,
 terminal-candidate retries and the capability's publication fault tests.
 
 ## Observe worker exit separately from primary completion
@@ -1031,9 +1027,9 @@ acknowledgment are unchanged.
 the registry lock through fan-out can block lifecycle control and reentrant
 listeners. This fence is local and does not replace durable attempt CAS or add
 an incarnation to the push wire protocol. Verify the report/recommend
-interleavings in `tests/paper/test_paper_batch_progress_events.py` and the
-shared `tests/tasks_pkg/test_task_runtime.py` and
-`tests/tasks_pkg/test_task_finish_publication.py` controls.
+interleavings in the owning crate's test suite and the
+shared the owning crate's test suite and
+the owning crate's test suite controls.
 
 ## Optional terminal durability before visibility
 
@@ -1065,8 +1061,8 @@ recovery authority for detached durability debt.
 Alternatives rejected: assuming a lost ACK means no write, cleaning a claim in
 `adopt`, persisting after push, retaining caller aliases or replacing the
 candidate with a storage-error outcome. Anchor:
-`lib/agent_core/task_runtime.py::finish`; specs: `test_terminal_candidate_retry.py`,
-`test_task_terminal_adoption.py` and `tests/research/test_research_action_terminal.py`.
+`packages/tofu-agent-core/::finish`; specs: `test_terminal_candidate_retry.py`,
+`test_task_terminal_adoption.py` and the owning crate's test suite.
 
 ## Worker startup transactions
 
@@ -1079,7 +1075,7 @@ boundary: the preceding job's Future waited 200.327ms in the original kernel,
 while the revised kernel completed it in 0.030ms under the same start stall.
 This is a component fault test, not a live latency or native-storage SLO claim.
 
-Decision: `tofu_workers/executor.py` never holds the scheduler condition across
+Decision: `packages/tofu-execution-host/` never holds the scheduler condition across
 `Thread.start()`. Registration and startup reservations share one condition
 hold. New pending items remain provisional and non-consumable until their own
 physical startup succeeds (ownership rules below; targeted wake-ups:
@@ -1163,12 +1159,12 @@ starter per executor would itself be started on the loop thread at every idle
 replacement; more idle carriers is a capacity knob, and bursts still start
 carriers. `resize` and `abandon_task` keep synchronous starts; their callers
 run off the loop. Measurement
-(`benchmarks/conversation_change_page_stall.py`, four streams catching up
+(`benchmarks/`, four streams catching up
 3,000 changes each on the production sync pool, three alternating runs per
 arm): 6–7 carrier starts on the loop thread costing 43–113 ms in
 `Thread.start()` became 0; loop lag p99/max went from 12–21/41–54 ms (change-page
 projection fixed alone) to 10–13/14–24 ms. Spec:
-`tests/agent_core/test_worker_loop_submit.py`.
+the owning crate's test suite.
 
 Problem: one transient physical startup failure could terminate an otherwise
 productive native task or discard one independent search result. Decision:
@@ -1194,10 +1190,10 @@ commit events hold references only until startup or physical cleanup resolves;
 their cardinality follows the executor's existing carrier demand rather than
 introducing a second thread budget.
 
-Tests live in `tests/agent_core/test_worker_startup_transaction.py` alongside
+Tests live in the owning crate's test suite alongside
 `test_agent_worker_executor.py`; private seam names follow reservation ownership.
 Packaged search/trading worker copies are regenerated only from the stdlib owner
-by `scripts/gen_packaged_demand_workers.py`; fresh isolated-process imports verify
+by `scripts/`; fresh isolated-process imports verify
 both copies run the same 32-way rendezvous without booting the application.
 
 
@@ -1231,10 +1227,10 @@ SIGTERMs in a row (`ShardPool.join` signals twice, `ResidentService.stop` once
 more); on 2026-11-18 one hung for good, three nested `request_stop` frames deep
 in `Condition.__enter__`, orphaned after its primary exited.
 
-Decision: the resident host's handler (`serverctl_pkg/execution_host.py`,
+Decision: the resident host's handler (`packages/tofu-manager/`,
 `SignalStop`) only writes a byte to a non-blocking pipe; a watcher thread runs
 the stop request, which may then take locks freely. Spec:
-`tests/server/test_execution_host_signal_stop.py` (the handler returns while
+the owning crate's test suite (the handler returns while
 the request's lock is held; a burst of 500 real SIGTERMs stops once).
 
 Alternatives considered: an `is_set()` guard before `set()` still leaves the
@@ -1248,11 +1244,11 @@ Problem: each layer had its own fault specs, but nothing proved that a real
 session survives a fault across the seams: provider stream, tool process, MCP
 child, execution host, API host, storage host, medium and client. Unit specs
 also missed defects that exist only between the two processes (the MCP bridge
-split below). Decision: `tests/chaos/` drives real Turns through an isolated
-two-process instance (`tests/chaos/instance.py`: resident storage host,
+split below). Decision: the owning crate's test suite drives real Turns through an isolated
+two-process instance (the owning crate's test suite: resident storage host,
 resident execution host and a separate API host, each with its own data root,
 port, `TMPDIR` and environment allowlist) against a scripted Anthropic provider
-(`tests/chaos/fake_provider.py`). It injects one fault per test and asserts the
+(the owning crate's test suite). It injects one fault per test and asserts the
 contract below. Every role runs from a private export of the checkout's
 runtime source taken when the instance starts: run from the checkout itself,
 a recovered execution host refused the generation whenever a writer edited or
@@ -1285,7 +1281,7 @@ any mapping in the process when a root is set, and `FAULTFS_STATS` names a file
 that the library creates or truncates independently of that root. These are
 limits of the restored library, not proof that arbitrary callers or paths are
 isolated. The direct medium and root-refusal specifications are
-`tests/chaos/test_faultfs_medium.py` and `tests/chaos/test_faultfs_safety.py`.
+the owning crate's test suite and the owning crate's test suite.
 
 Every fault must leave:
 
@@ -1318,18 +1314,18 @@ uv orphan exist only between real processes); a manager-driven instance (it
 couples the suite to restart preparation and engine certification, which have
 their own gates); retrying or skipping a failing scenario (a flaky chaos test
 hides exactly the faults it exists to show). Findings and fixes:
-[robustness audit 2026-11-17](ROBUSTNESS_AUDIT_20261117.md). Specs:
-`tests/chaos/test_chaos_faults.py`.
+robustness audit 2026-11-17. Specs:
+the owning crate's test suite.
 
 ### Nodes and the node↔Home link
 
-`tests/chaos/test_chaos_nodes.py` runs real node processes (the one node
+the owning crate's test suite runs real node processes (the one node
 program, `python -m lib.desktop_agent`, on simulated host identities) against
 an isolated Home started in the production project topology
 (`ChaosInstance(shared_project=True)`: the manager, API host and execution
 host share one project, the instance's export of the runtime source, so the bridge
 relay records they publish under `<project>/data` are found by every role).
-Nodes reach the Home only through a network edge (`tests/chaos/edge.py`): an
+Nodes reach the Home only through a network edge (the owning crate's test suite): an
 HTTP proxy for an origin the node cannot resolve plus a CodeLab-style
 `/proxy/<port>` prefix, which can partition, heal and follow a moved Home.
 Desktop commands run from scripted Turns through execution host → bridge relay

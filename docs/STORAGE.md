@@ -11,7 +11,6 @@ policy above the repository layer.
 
 ## One authority
 
-```text
 route / application service / worker
   -> owner-scoped repository or semantic operation
   -> StorageClient query | command            (packages/tofu-storage-client/)
@@ -197,7 +196,6 @@ reports a wedged holder; the manager's liveness path is the recycler.
 
 ## Operations and verification
 
-```sh
 make test-tofudb
 make test-sql-authority
 make test-storage-recovery

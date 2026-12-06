@@ -1,9 +1,8 @@
 # Authentication, providers, and billing
 
-> **Cutover note (2026-12-06):** paths under `lib/`, `routes/` and
-> `tests/` in this map name the retired Python implementation. Current
-> owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify a
-> path with `git ls-files` before following it.
+> **Cutover note (2026-12-07):** Python-era paths in this map are historical.
+> Current owners are the crates in [`../PACKAGE_MAP.md`](../PACKAGE_MAP.md); verify
+> a path with `git ls-files` before following it.
 
 ## Tofu-DB wallet and ledger authority
 
@@ -55,29 +54,29 @@ saved snapshot intact. The read does not start or rerun a probe.
 
 | Concern | Owner |
 |---|---|
-| Request authentication boundary | `routes/api_v1/auth.py`, `lib/auth_mode.py` |
-| Principal and ownership types | `lib/identity.py` |
-| API credential verification/CRUD | `lib/api_keys/` |
-| HTTP/WebSocket credential selection | `lib/api_keys/transport.py` |
-| Model/provider authority | `lib/model_routing/repository.py`, `domain.py` |
-| Request route resolution/lifecycle | `lib/model_routing/routing.py`, `dispatch_adapter.py` |
-| Storage-free run authority for child invocations | `lib/model_routing/request_authority.py` |
-| Caller-controlled egress policy | `lib/byo/byo_egress.py` |
-| Subscription OAuth | `lib/oauth/` |
+| Request authentication boundary | `packages/tofu-front-rs/host/src/routes/`, lib/auth_mode.py |
+| Principal and ownership types | `packages/tofu-front-rs/host/` |
+| API credential verification/CRUD | `packages/tofu-front-rs/host/` |
+| HTTP/WebSocket credential selection | `packages/tofu-front-rs/host/` |
+| Model/provider authority | `packages/tofu-model-routing/`, `domain.py` |
+| Request route resolution/lifecycle | `packages/tofu-model-routing/`, `dispatch_adapter.py` |
+| Storage-free run authority for child invocations | `packages/tofu-model-routing/` |
+| Caller-controlled egress policy | lib/byo/byo_egress.py |
+| Subscription OAuth | `packages/tofu-oauth/` |
 | Unified subscription identity, companion API credits, and channel tiers | `packages/tofu-model-routing/src/subscriptions.rs`, `subscriptions_py.rs` |
 | Kimi Code plan-key connection and retained OAuth status | `frontend/src/features/settings/oauth-accounts.ts`, `packages/tofu-core-rs/src/engine/oauth.rs` |
 | Codex device login | `packages/tofu-front-rs/host/src/routes/oauth_device.rs` |
-| Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, `lib/provider/provider_template_recipes.py` |
-| Codex account usage / earned resets | `lib/oauth/codex_usage.py` |
-| Provider-specific outbound identity | `lib/oauth/outbound.py` |
-| Pricing and cost math | `lib/pricing/`, `lib/cost.py` |
-| Dynamic charge conversion / shared charge result | `lib/billing/cost.py`, `cost_types.py` |
-| Frozen native invoice and child fee witnesses | `lib/billing/native_cost.py` |
-| Wallet and ledger | `lib/billing/wallet.py`, `ledger.py` |
-| Reserve/settle choreography | `lib/billing/request_flow.py` |
-| Task-backed HTTP billing preparation | `routes/api_v1/_task_billing.py` |
-| Rate limiting | `lib/rate_limit/rate_limit_api.py`, `rate_limit_store.py` |
-| HTTP adapters | `routes/api_v1/auth.py`, `keys.py`, `providers.py`, `oauth.py`, `billing.py` |
+| Coding-plan key templates (`subscription` category) | `lib/model_info/data/*.json`, lib/provider/provider_template_recipes.py |
+| Codex account usage / earned resets | `packages/tofu-oauth/` |
+| Provider-specific outbound identity | `packages/tofu-oauth/` |
+| Pricing and cost math | lib/pricing/, lib/cost.py |
+| Dynamic charge conversion / shared charge result | `packages/tofu-business-domains/`, `cost_types.py` |
+| Frozen native invoice and child fee witnesses | `packages/tofu-business-domains/` |
+| Wallet and ledger | `packages/tofu-business-domains/`, `ledger.py` |
+| Reserve/settle choreography | `packages/tofu-business-domains/` |
+| Task-backed HTTP billing preparation | `packages/tofu-front-rs/host/src/routes/` |
+| Rate limiting | lib/rate_limit/rate_limit_api.py, `rate_limit_store.py` |
+| HTTP adapters | `packages/tofu-front-rs/host/src/routes/`, `keys.py`, `providers.py`, `oauth.py`, `billing.py` |
 
 ## Unified subscription & companion API credit ("API 增金") authority
 
@@ -97,13 +96,13 @@ Alternatives rejected:
 - Authoring a new Python backend registry or parallel subscription-credit endpoint (violates the Rust-first backend decision and fragments revision CAS / account inventory semantics).
 - Requiring users to manually create standalone BYO providers and hand-tune numeric priorities (loses subscription linkage, fails automatic primary-to-credit overflow, and adds configuration friction).
 
-Specifications: `packages/tofu-model-routing` unit tests (`cargo test`), `tests/oauth/test_subscription_api_credits.py`, `tests/model_routing/test_candidate_traversal_native_parity.py`, `frontend/src/features/settings/subscription-api-credit.test.ts`, and `frontend/src/features/settings/provider-source.test.ts`.
+Specifications: `packages/tofu-model-routing` unit tests (`cargo test`), the owning crate's test suite, `frontend/src/features/settings/subscription-api-credit.test.ts`, and `frontend/src/features/settings/provider-source.test.ts`.
 
 ## Personal Antigravity subscription login
 
-**Settings → Subscription Login → Antigravity** is a first-class subscription account, represented by the `local_cli` method in `lib/oauth/subscriptions.py`. It is not a model-provider route. Google's [official FAQ](https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login) states that third-party software using an Antigravity login violates its Terms of Service, that no third-party OAuth configuration exists, and that `cloudcode-pa.googleapis.com` rejects external clients. The only supported credential path is therefore the [official Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp): the Google OAuth session and keyring remain with `agy`, and Tofu never copies a token.
+**Settings → Subscription Login → Antigravity** is a first-class subscription account, represented by the `local_cli` method in `packages/tofu-oauth/`. It is not a model-provider route. Google's [official FAQ](https://antigravity.google/docs/faq#why-cant-i-use-third-party-software-such-as-claude-code-openclaw-or-opencode-with-my-antigravity-login) states that third-party software using an Antigravity login violates its Terms of Service, that no third-party OAuth configuration exists, and that `cloudcode-pa.googleapis.com` rejects external clients. The only supported credential path is therefore the [official Antigravity CLI](https://antigravity.google/docs/ide/extensions/acp): the Google OAuth session and keyring remain with `agy`, and Tofu never copies a token.
 
-**Account model.** A verification opens one authenticated ACP `session/new` through `agy acp --sandbox`; success is possession proof of the CLI's Google credential and returns that account's `models.availableModels` catalog. The owner-only `POST /api/v4/oauth/antigravity/verify` records one `local_cli` row (provider, opaque account id, last-verified time) in the revisioned routing aggregate. The row has no `secret_reference` and no `credential_id`; `lib/model_routing/subscription_accounts.py` rejects either on a `local_cli` row. Directory connectivity and readiness come from that row. Sign-out calls the ACP `logout` capability the CLI advertises, then removes the row; a CLI that does not advertise it reports unavailable and keeps the row. The browser-facing ACP login/verify operations are same-origin owner actions, and the card never accepts a login code or token.
+**Account model.** A verification opens one authenticated ACP `session/new` through `agy acp --sandbox`; success is possession proof of the CLI's Google credential and returns that account's `models.availableModels` catalog. The owner-only `POST /api/v4/oauth/antigravity/verify` records one `local_cli` row (provider, opaque account id, last-verified time) in the revisioned routing aggregate. The row has no `secret_reference` and no `credential_id`; `packages/tofu-model-routing/` rejects either on a `local_cli` row. Directory connectivity and readiness come from that row. Sign-out calls the ACP `logout` capability the CLI advertises, then removes the row; a CLI that does not advertise it reports unavailable and keeps the row. The browser-facing ACP login/verify operations are same-origin owner actions, and the card never accepts a login code or token.
 
 **What does not fit.** Antigravity exposes one host profile per OS user, so this subscription has no multi-account rotation, no verified email or plan-tier claim, and no machine-readable quota. The official product exposes quota only in the interactive [`agy /usage` panel](https://antigravity.google/docs/cli/commands/usage), and its FAQ prohibits third-party quota access. The verify response therefore carries `quota.status = unavailable` with `reason = cli_usage_only`, and the card states that Tofu neither reads nor estimates a number. Do not add a quota scraper, a zero/estimate, or a second credential store.
 
@@ -124,7 +123,7 @@ The native `POST /api/v4/oauth/antigravity/login` uses the same-origin personal 
 The prompt deadline and disconnect handling also cover a full CLI stdin pipe.
 The owned runtime retires its child process before joining the blocked writer.
 
-**Decision.** Direct OAuth using the CLI's embedded client id (as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/auth/antigravity/auth.go) does) was rejected: the official FAQ treats third-party Antigravity login as a Terms violation and reports external clients receiving `403 SERVICE_DISABLED`/`PERMISSION_DENIED`. Copying the CLI keyring was rejected as an undocumented secret duplication with no supported refresh or revocation. The chosen local-CLI binding keeps the credential with its owner, makes possession proof observable through an authenticated session, and uses the protocol's own logout. Verify with `tests/oauth/test_subscription_cli_install.py`, `tests/mcp_protocol/test_antigravity_local.py`, `tests/oauth/test_subscription_account_lifecycle.py`, and the Antigravity browser journeys.
+**Decision.** Direct OAuth using the CLI's embedded client id (as [CLIProxyAPI](https://github.com/router-for-me/CLIProxyAPI/blob/main/internal/auth/antigravity/auth.go) does) was rejected: the official FAQ treats third-party Antigravity login as a Terms violation and reports external clients receiving `403 SERVICE_DISABLED`/`PERMISSION_DENIED`. Copying the CLI keyring was rejected as an undocumented secret duplication with no supported refresh or revocation. The chosen local-CLI binding keeps the credential with its owner, makes possession proof observable through an authenticated session, and uses the protocol's own logout. Verify with the owning crate's test suite, and the Antigravity browser journeys.
 
 **Automatic CLI preparation.** Opening the directory only reads status. Entering Antigravity detail with a missing CLI starts one same-origin personal administrator install (`POST /api/v4/oauth/antigravity/install`), displays progress, then reports the version and path and rechecks readiness. A failed attempt offers explicit retry. The Rust server uses the [Google installer manifest and SHA-512 scheme](https://antigravity.google/cli/install.sh) on Linux and macOS amd64/arm64, including Linux musl. It downloads through the owner-bound subscription network policy with redirects disabled. It checks the release URL, verifies the full payload digest, copies only the regular `antigravity` archive member, and publishes `~/.local/bin/agy` atomically. A destination lock serializes installers across processes and an existing executable returns `already`. Accepted installs settle if Settings closes. Downloads have a 900-second deadline, a bounded manifest body, and temporary payload cleanup.
 
@@ -151,8 +150,7 @@ it must present a credential like private mode. Safe cross-site reads, whose
 responses CORS already withholds, and headless clients are unchanged.
 Alternatives rejected: a `Host` allowlist (would also stop DNS rebinding, but
 breaks forwarded-port and proxy hosts without new operator configuration) and
-blocking every cross-site request (breaks links and navigations into the UI). Tests: `tests/api_keys/test_open_mode_cross_site.py`,
-`tests/api_keys/test_push_ws_auth.py`.
+blocking every cross-site request (breaks links and navigations into the UI). Tests: the owning crate's test suite.
 
 Problem: behind a path-prefixed IDE gateway (`https://<id>-vscode-….mlp.internal.example.com/proxy/15000`)
 the gateway rewrites `Host` (code-server there needs `--trusted-origins` for the
@@ -183,9 +181,9 @@ so one leak would disable this protection until the secret rotates); a query
 value (recorded by access, gateway and history logs); a per-socket ticket
 endpoint (a new request and store for the same guarantee); and the nonce
 cookie alone (same-site pages on other ports send it, which the `Origin`
-check refuses today). Tests: `tests/api_keys/test_push_ws_auth.py` (session
+check refuses today). Tests: the owning crate's test suite (session
 binding, real Hypercorn handshake and access log),
-`tests/frontend/test_frontend_push_socket_reading.py`.
+the owning crate's test suite.
 
 No current-user global enters domain/repository code. Tests, desktop bridges,
 and headless adapters cross the production auth or capability boundary.
@@ -193,7 +191,7 @@ and headless adapters cross the production auth or capability boundary.
 ## Secret storage
 
 Problem: Settings, OAuth and local endpoint removal can drift when each owns a
-Provider dependency cascade. Decision: `lib/model_routing/managed_provider.py`
+Provider dependency cascade. Decision: `packages/tofu-model-routing/`
 owns the shared candidate transformation. It removes the Provider, accesses,
 connections, credentials, offerings and referencing deployments; independent
 Creator/Model catalog entries remain. Callers retain their owner boundary,
@@ -241,10 +239,10 @@ rejected: snapshot-only filtering leaves the race;
 locking every secret put on the aggregate would serialize independent writes;
 a separate reference index adds a second consistency obligation. This guard
 does not change aggregate admission or authorize future references to missing
-secrets. Verification: `tests/model_routing/test_secret_lifecycle.py` and
-`tests/storage_authority_sql/test_model_routing_secret_fences.py`.
+secrets. Verification: the owning crate's test suite and
+the owning crate's test suite.
 
-Credential and OAuth secrets use owner-scoped Sidecar operations. Model-routing secrets are authenticated ciphertext via `lib/secret_envelope.py`; only request route materialization decrypts them, and HTTP projections expose hints. Importing provider metadata or the secret-envelope contract does not initialize Fernet or touch the personal key file. Cryptography and the deployment key load only at an explicit seal/open/bound-payload operation; binding validation and failure behavior remain identical there. The personal key file is read once per file identity (device, inode, size, mtime, ctime) and reused while one stat still reports that identity, so a route group decrypting several credentials pays one stat each instead of a directory check, an exclusive-create attempt, a read and a permission stat on the data volume; replacing, rewriting, re-permissioning or deleting the file reads or creates it again (`tests/startup/test_secret_envelope_key_file.py`).
+Credential and OAuth secrets use owner-scoped Sidecar operations. Model-routing secrets are authenticated ciphertext via lib/secret_envelope.py; only request route materialization decrypts them, and HTTP projections expose hints. Importing provider metadata or the secret-envelope contract does not initialize Fernet or touch the personal key file. Cryptography and the deployment key load only at an explicit seal/open/bound-payload operation; binding validation and failure behavior remain identical there. The personal key file is read once per file identity (device, inode, size, mtime, ctime) and reused while one stat still reports that identity, so a route group decrypting several credentials pays one stat each instead of a directory check, an exclusive-create attempt, a read and a permission stat on the data volume; replacing, rewriting, re-permissioning or deleting the file reads or creates it again (the owning crate's test suite).
 
 ProviderAccess aggregates and credential references are owner/tenant keyed;
 Provider IDs are locators, not authorization. Aggregate mutations use revision
@@ -261,7 +259,7 @@ Every outbound use of a caller-controlled `base_url` passes
 `validate_egress_url` at use time. Registration-time validation improves UX but
 cannot replace the use-time check because DNS may change.
 
-The guard resolves every address and always denies metadata/link-local, multicast, reserved, and unspecified destinations, including the metadata endpoints outside link-local space (Alibaba Cloud `100.100.100.200`, AWS IPv6 `fd00:ec2::254`). Private and loopback model servers are supported for self-hosted installs; multi-user deployments should enable `TOFU_BYO_BLOCK_PRIVATE` (every non-global address, including RFC 6598 shared space) and `TOFU_BYO_BLOCK_LOOPBACK`. The public-only `lib/safe_fetch.py` policy accepts only globally routable addresses. An allow-list is an explicit operator decision, not an automatic fallback. Exact HTTPS origins in `lib.proxy.SUBSCRIPTION_HOSTS` (port 443, no URL userinfo) may defer failed local DNS to the existing subscription proxy/owner desktop egress boundary. Resolved dangerous addresses still fail; arbitrary BYO hosts require local validation. Local DNS failure alone must not remove a subscription model.
+The guard resolves every address and always denies metadata/link-local, multicast, reserved, and unspecified destinations, including the metadata endpoints outside link-local space (Alibaba Cloud `100.100.100.200`, AWS IPv6 `fd00:ec2::254`). Private and loopback model servers are supported for self-hosted installs; multi-user deployments should enable `TOFU_BYO_BLOCK_PRIVATE` (every non-global address, including RFC 6598 shared space) and `TOFU_BYO_BLOCK_LOOPBACK`. The public-only lib/safe_fetch.py policy accepts only globally routable addresses. An allow-list is an explicit operator decision, not an automatic fallback. Exact HTTPS origins in `lib.proxy.SUBSCRIPTION_HOSTS` (port 443, no URL userinfo) may defer failed local DNS to the existing subscription proxy/owner desktop egress boundary. Resolved dangerous addresses still fail; arbitrary BYO hosts require local validation. Local DNS failure alone must not remove a subscription model.
 
 Provider discovery, balance probes, ephemeral dispatch slots, and custom-tool
 webhooks must reuse this policy. Adding a new network path without the guard is
@@ -289,7 +287,7 @@ The native direct-stream relay follows the same steps without persisting a Turn:
 Problem: a subscription login could provision an old authored roster and wait
 for a later worker sweep; only Codex had an owner-initiated `/models` refresh,
 while Claude, Kimi and plan-key subscriptions kept stale first-run templates.
-Decision: `lib/provider/subscription_catalog.py` is the common owner. Every
+Decision: lib/provider/subscription_catalog.py is the common owner. Every
 successful OAuth login settles that provider's authenticated catalog before its
 readiness response; the one explicit owner-initiated status read from opening
 Settings settles every connected OAuth subscription. Coding-plan Connect probes
@@ -327,12 +325,9 @@ Alternatives rejected: shortening the background poll, refreshing on every
 status repoll, adding a browser-owned discovery timer, writing tracked source
 templates at runtime, widening unscoped Codex grants, and treating a cached
 listing as registration or consent evidence.
-Specifications: `tests/providers/test_subscription_catalog_baseline.py`,
-`tests/oauth/test_codex_subscription_discovery.py`,
-`tests/providers/test_subscription_settings_cards.py`, and
-`tests/frontend/test_settings_load_lifecycle.py`.
+Specifications: the owning crate's test suite.
 
-Subscription OAuth follows a separate token lifecycle but converges on the same LLM transport. `provider_ready` requires an eligible OAuth route from the owner-scoped candidate compiler; catalog counts, token validity and live health remain separate facts. `lib/oauth/outbound.py` is the sole owner of upstream identity headers; control-plane and request routes must not copy those rules. Codex refresh tokens rejected with a terminal OAuth code are cleared atomically and not retried; the access token is kept only until its recorded expiry, and later requests require a fresh project sign-in. The browser accepts a relayed `oauth_callback` only from the loopback relay origin of a pending flow echoing its state nonce; `exchange_code` requires an exact state match, the manual-paste path (`manual: true`, implied by `callback_url`) being the sole state-fallback exception.
+Subscription OAuth follows a separate token lifecycle but converges on the same LLM transport. `provider_ready` requires an eligible OAuth route from the owner-scoped candidate compiler; catalog counts, token validity and live health remain separate facts. `packages/tofu-oauth/` is the sole owner of upstream identity headers; control-plane and request routes must not copy those rules. Codex refresh tokens rejected with a terminal OAuth code are cleared atomically and not retried; the access token is kept only until its recorded expiry, and later requests require a fresh project sign-in. The browser accepts a relayed `oauth_callback` only from the loopback relay origin of a pending flow echoing its state nonce; `exchange_code` requires an exact state match, the manual-paste path (`manual: true`, implied by `callback_url`) being the sole state-fallback exception.
 Native execution serializes automatic OAuth refreshes within each process by
 owner, tenant and secret reference. A request that waited reads the sealed token
 again before sending a refresh exchange. Successful rotation is therefore
@@ -384,7 +379,7 @@ and proves a snapshot never outlives its response.
 
 Optional Deployment probes start tasks and requested cells on demand. The fixed `TOOL_MAX_PARALLEL_WORKERS` hint governs idle reuse, with no active call or matrix-size quota. Idle workers retire; unsaved terminal outcomes remain available as secret-free fallbacks. Results update a Deployment through its owner CAS aggregate, preserving authorization and enabled state.
 
-Daily key health: HTTP 402 stops the provider account key; an ambiguous `insufficient_quota` 429 stops only the observing key/model pair so one vendor behind an aggregate gateway cannot poison siblings. Settings manual ON wins for attended dispatch over per-model stops and success-rate disables, but a KEY-WIDE 402 stop recorded after that manual ON wins under both admission policies. Re-enabling a key clears that day's stops, so a stop still recorded under an override is necessarily the provider's NEWER statement that this key cannot pay — the newest explicit statement wins, not the older one (2026-11-09: a persistent manual ON on one gateway credential made the durable stop inert and six waiting tasks re-charged a live 402 at the same second). The override row is preserved; explicit re-enable or the recovery rules below can restore capacity, and the Settings key card renders the paused key with the stop reason and its `exhausted_at` time instead of a healthy manual-ON badge. `sticky_cooldown_remaining_s` never treats a billing-stopped key as a warm hold. A recorded key/model billing stop is never last-resort promoted, under either admission policy; credential-health (success-rate) disables keep that promotion. Optional background work may enter request-local strict admission where recorded key/model billing stops beat a stale manual ON; a wholly rejected pool raises `DispatchNoAdmissibleSlot` (projected retryable `no_slot`/503). A planner choosing credentials for such work reads the same refusal before minting a slot through `is_key_refused_for_optional_work` (owner-wide auxiliary summaries: `docs/CONTEXT_BUDGET_POLICY.md`, recorded billing stops); ordinary dispatch reads it with `honor_override=True`, so a manual ON restores capacity exactly as `is_key_enabled` does for per-model stops and success-rate disables — but never for a key-wide 402 stop. `LLMDispatcher.has_capable_slots` treats a recorded billing stop as durable disqualifying evidence under ordinary admission too, never as healable cooldown, so the no-slot branch cannot poll a pool only an owner or a provider reset can unblock. Every dispatcher picker reads that one key admission (`_KeyAdmission`): the conversation picker and request-scoped route groups (fallback rounds included), racing (`pick_top_n`), model discovery (`pick_best_slots`) and key rotation (`pick_key_for_model`); specs `tests/llm_dispatch/test_billing_stop_every_picker.py`. Legacy per-model stops are day-scoped. A legacy key-wide 402 stop crosses the day boundary as `probe_due` (`_state._carried_billing_stops`): the gateway's credit (`您的Credit已耗尽`) refills daily at an instant its responses do not state, so every request stays refused except one real request at a time, which only a reserving dispatcher pick sends (`LLMDispatcher` billing probes, `billing_stop_probe_due`). Served ends the stop durably (`record_outcome`); a 402 records it again for the rest of the day; any other outcome leaves it due for the next real request, so there is no probe loop and no timer. Explicit re-enable clears the stop.
+Daily key health: HTTP 402 stops the provider account key; an ambiguous `insufficient_quota` 429 stops only the observing key/model pair so one vendor behind an aggregate gateway cannot poison siblings. Settings manual ON wins for attended dispatch over per-model stops and success-rate disables, but a KEY-WIDE 402 stop recorded after that manual ON wins under both admission policies. Re-enabling a key clears that day's stops, so a stop still recorded under an override is necessarily the provider's NEWER statement that this key cannot pay — the newest explicit statement wins, not the older one (2026-11-09: a persistent manual ON on one gateway credential made the durable stop inert and six waiting tasks re-charged a live 402 at the same second). The override row is preserved; explicit re-enable or the recovery rules below can restore capacity, and the Settings key card renders the paused key with the stop reason and its `exhausted_at` time instead of a healthy manual-ON badge. `sticky_cooldown_remaining_s` never treats a billing-stopped key as a warm hold. A recorded key/model billing stop is never last-resort promoted, under either admission policy; credential-health (success-rate) disables keep that promotion. Optional background work may enter request-local strict admission where recorded key/model billing stops beat a stale manual ON; a wholly rejected pool raises `DispatchNoAdmissibleSlot` (projected retryable `no_slot`/503). A planner choosing credentials for such work reads the same refusal before minting a slot through `is_key_refused_for_optional_work` (owner-wide auxiliary summaries: `docs/CONTEXT_BUDGET_POLICY.md`, recorded billing stops); ordinary dispatch reads it with `honor_override=True`, so a manual ON restores capacity exactly as `is_key_enabled` does for per-model stops and success-rate disables — but never for a key-wide 402 stop. `LLMDispatcher.has_capable_slots` treats a recorded billing stop as durable disqualifying evidence under ordinary admission too, never as healable cooldown, so the no-slot branch cannot poll a pool only an owner or a provider reset can unblock. Every dispatcher picker reads that one key admission (`_KeyAdmission`): the conversation picker and request-scoped route groups (fallback rounds included), racing (`pick_top_n`), model discovery (`pick_best_slots`) and key rotation (`pick_key_for_model`); specs the owning crate's test suite. Legacy per-model stops are day-scoped. A legacy key-wide 402 stop crosses the day boundary as `probe_due` (`_state._carried_billing_stops`): the gateway's credit (`您的Credit已耗尽`) refills daily at an instant its responses do not state, so every request stays refused except one real request at a time, which only a reserving dispatcher pick sends (`LLMDispatcher` billing probes, `billing_stop_probe_due`). Served ends the stop durably (`record_outcome`); a 402 records it again for the rest of the day; any other outcome leaves it due for the next real request, so there is no probe loop and no timer. Explicit re-enable clears the stop.
 
 Problem (2026-11-12 10:24–15:18): after a key-wide 402 stop on …5409, ten more live 402s on the same key, from task rounds, request-scoped route groups of Opus content-filter fallback rounds and Fetch:Extract. All of them read the one key admission; the deployed `_raw_enabled_unlocked` returned the persistent manual ON before the stop (6d028dc5d8 reverted by cc34c56eb9; re-landed by 214650e681, live from the 15:53 restart). On 11-13 the 06:17:42 stop held on every path. Racing, model discovery and key rotation still skipped key admission entirely. The day boundary then re-admitted every request at once; on 11-12 and 11-13 the credit was available by the first requests after midnight, but the retained logs do not establish the refill instant.
 
@@ -407,12 +402,12 @@ Decision: a billing stop is the provider's own statement that this credential ca
 
 Alternatives rejected: a longer slot-local quota cooldown (does not survive the next request's fresh route group, and is a tuning knob); keeping last-resort promotion for a sole billing-dead key (reproduces the measured one-402-per-request burn); enabling strict billing-stop admission for all attended dispatch (would also drop the retained credential-health last-resort reprieve and let a stale manual ON outrank a fresh stop); leaving capacity key-health-blind outside strict admission (the indefinite poll).
 
-Verification: `tests/llm_dispatch/test_billing_stop_no_last_resort.py` (failing first on the previous lib: re-pick of a stopped credential, healable capacity, endless no-slot polling, one more provider call), `test_key_stats_model_exhaustion.py` (promotion expectations rewritten with the incident, manual-ON and strict-admission precedence), `test_key_stats_no_429_auto_disable.py`, `test_credential_health_attribution.py`, `tests/key_stats/` and `test_gateway_errors_accounting.py`.
+Verification: the owning crate's test suite (failing first on the previous lib: re-pick of a stopped credential, healable capacity, endless no-slot polling, one more provider call), `test_key_stats_model_exhaustion.py` (promotion expectations rewritten with the incident, manual-ON and strict-admission precedence), `test_key_stats_no_429_auto_disable.py`, `test_credential_health_attribution.py`, the owning crate's test suite and `test_gateway_errors_accounting.py`.
 
 
 Daily credential attribution: `PermissionError_.is_credential_error` identifies 401 rejection (excluding missing-credential delivery errors) and explicit invalid/revoked/expired credentials in a 403. A model/region/policy 403, harness failure, unknown exception, network outage, 5xx or ordinary 429 cannot disable a key. `credential_failures` alone joins successes in the existing minimum attempt / health-rate gate; `failure` remains request telemetry. Historical failures without that evidence stay informational. Picker and Settings share one predicate; the displayed disable reason retains the credential rejection even after unrelated failures. Billing stops, day rollover, manual overrides and the last-resort guard retain their existing scopes.
 
-Problem: aggregate request failure rate attributed harness/transport faults to credentials. Decision: require typed, positive credential evidence and persist its own counter/reason. Alternatives: adding exception-string exclusions still misclassifies future harness failures; treating every 403 as key-wide poisons models the credential can access. Verification: `tests/llm_dispatch/test_credential_health_attribution.py` and key-stats suites.
+Problem: aggregate request failure rate attributed harness/transport faults to credentials. Decision: require typed, positive credential evidence and persist its own counter/reason. Alternatives: adding exception-string exclusions still misclassifies future harness failures; treating every 403 as key-wide poisons models the credential can access. Verification: the owning crate's test suite and key-stats suites.
 
 ### Key-health persistence
 
@@ -431,12 +426,12 @@ override must name a provider inside it and is otherwise refused with 403.
 Slot telemetry filters `get_slots_info()` rows by their explicit
 `owner_user_id` before aggregation. The stores keep their process-wide shape
 and full provider id; a direct in-process caller must pass the slot's
-`key_stats_provider_id()` (`lib/llm_dispatch/slot.py`).
+`key_stats_provider_id()` (`packages/tofu-llm-dispatch/`).
 Alternatives rejected: adding an owner parameter to the JSON store (a second
 authority beside the already owner-prefixed pair key), and accepting a bare
 provider id by prefixing the caller's owner (it would keep an ambiguous write
 path alive after the frontend already sends the full namespace).
-Specs: `tests/api/test_api_v1_key_stats_owner.py`.
+Specs: the owning crate's test suite.
 
 `data/config/key_stats.json` holds two classes of data. Health telemetry (success, failure and credential-failure counts, 429 and gateway counts, the 429 streak and the last errors) is reconstructible: the next requests re-observe it. Manual overrides and billing stops are admission decisions: an override is durable user state, and a lost stop costs a live 402 per model to rediscover.
 
@@ -481,7 +476,7 @@ Alternatives rejected:
 - An append-only telemetry journal adds a format and a compaction owner for
   reconstructible data.
 
-Spec: `tests/key_stats/test_key_stats_telemetry_durability.py`.
+Spec: the owning crate's test suite.
 
 Alternatives rejected:
 - Per-success writes without fsync still rewrite the store and take the flock on the request path, serialized under `_lock`.
@@ -491,11 +486,11 @@ Alternatives rejected:
 - A launch knob for the interval: it is a fixed bound, not tuning.
 - Deriving the interval from hardware is forbidden (`docs/RESOURCE_CONTROL.md`).
 
-Measurement: a synthetic microbenchmark on local xfs on the shared host, with interleaved before/after runs with and without 40 ms of emulated fsync latency, 200 sequential successes, 8 threads × 25 success+pick, and a 174,769-byte synthetic server config. Per-success latency fell from a 72.8–108 ms mean to 5.4–9.3 µs, and `_lock` hold per success from 72.8–108 ms to 2.0–3.6 µs. A pick right after a success fell from 2.0–2.2 ms to 6.4–11.5 µs, because our own commit no longer forces a reload. The concurrent mean fell from 470–1,212 ms to 0.25–0.31 ms, and wall time for 200 calls from 12.1–30.6 s to 7–9 ms. The first dispatch of a cold process fell from 31–115 ms to 6.4–9.1 ms. One background commit took 13–208 ms, dominated by fsync while the disk was shared with concurrent test runs. An earlier, quieter run measured 7.4 ms per success before the change (51.8 ms with 40 ms of emulated FUSE fsync latency). Every run persisted exactly 605 of 605 successes. FUSE writes were not measured; the per-read freshness `stat` costs 2.4 µs p50 there. Verification: `tests/key_stats/test_key_stats_persistence.py`, whose failing-first spec is `test_success_recording_never_waits_for_store_io`, and the production shutdown order in `tests/server/test_server_shutdown_lifecycle.py`.
+Measurement: a synthetic microbenchmark on local xfs on the shared host, with interleaved before/after runs with and without 40 ms of emulated fsync latency, 200 sequential successes, 8 threads × 25 success+pick, and a 174,769-byte synthetic server config. Per-success latency fell from a 72.8–108 ms mean to 5.4–9.3 µs, and `_lock` hold per success from 72.8–108 ms to 2.0–3.6 µs. A pick right after a success fell from 2.0–2.2 ms to 6.4–11.5 µs, because our own commit no longer forces a reload. The concurrent mean fell from 470–1,212 ms to 0.25–0.31 ms, and wall time for 200 calls from 12.1–30.6 s to 7–9 ms. The first dispatch of a cold process fell from 31–115 ms to 6.4–9.1 ms. One background commit took 13–208 ms, dominated by fsync while the disk was shared with concurrent test runs. An earlier, quieter run measured 7.4 ms per success before the change (51.8 ms with 40 ms of emulated FUSE fsync latency). Every run persisted exactly 605 of 605 successes. FUSE writes were not measured; the per-read freshness `stat` costs 2.4 µs p50 there. Verification: the owning crate's test suite, whose failing-first spec is `test_success_recording_never_waits_for_store_io`, and the production shutdown order in the owning crate's test suite.
 
 ### Key-health exit flush
 
-Problem: interpreter exit ran `shutdown_key_stats` with a 5 s deadline that no contract recorded (production shutdown has its own process backstop, `TOFU_SHUTDOWN_HARD_SECS` in `lib/server/server_shutdown.py`). Processes that record and exit together queue their exit commits on the store's flock, and every commit also read the server config, and on a first commit imported the face module, while holding it. Once that queue outlasted the deadline the exiting thread stopped joining the flush worker, could not take `_persist_lock` from the worker's commit in progress, returned False, and the process died with the worker's batch and everything recorded after it. `test_cross_process_counters_and_overrides_do_not_lose_updates` flaked about once in 20 runs on a loaded host.
+Problem: interpreter exit ran `shutdown_key_stats` with a 5 s deadline that no contract recorded (production shutdown has its own process backstop, `TOFU_SHUTDOWN_HARD_SECS` in lib/server/server_shutdown.py). Processes that record and exit together queue their exit commits on the store's flock, and every commit also read the server config, and on a first commit imported the face module, while holding it. Once that queue outlasted the deadline the exiting thread stopped joining the flush worker, could not take `_persist_lock` from the worker's commit in progress, returned False, and the process died with the worker's batch and everything recorded after it. `test_cross_process_counters_and_overrides_do_not_lose_updates` flaked about once in 20 runs on a loaded host.
 
 Decision: delete the deadline. Exit never abandons a commit it can still complete ("Joined producers" in [DEFENSIVE_PATTERNS.md](../DEFENSIVE_PATTERNS.md)): `shutdown_key_stats` joins the worker however long its commit waits for the flock, then commits what was recorded after that commit took its batch. The flock covers only reading, applying, folding and the atomic fsync'd write: `_namespace_fold_map` (the config read and import) runs before it. A failed commit still returns False after one attempt and keeps its mutations pending; production shutdown stays bounded by its hard deadline.
 
@@ -505,7 +500,7 @@ Alternatives rejected:
 - Per-process journal files merged by a later commit: a new file format and recovery owner for reconstructible telemetry.
 - Skipping fsync for telemetry commits: the same document carries manual overrides, which are durable user state.
 
-Measurement (shared host, `/tmp` on local md RAID, 20 rounds per tree alternating base/fix, every round a fresh process set released by one barrier and exiting without a flush): with the flaky spec's shape (8 recording plus 5 override processes) neither tree lost an update in these quieter rounds; the slowest round took 5.39 s from release to the last exit before and 4.05 s after (means 1.57 s and 1.36 s). With a slow volume emulated by holding the flock 0.75 s longer per commit (8 processes, 3 successes and one 429 each), the old exit path lost counters in 20 of 20 rounds, 144 of 480 successes, two or three processes' counters entirely per round; the new one lost none in 20 of 20 rounds, at 6.3–10.7 s per round. Verification: `test_processes_that_record_and_exit_at_once_lose_no_counters` (the slow-volume case is `slow`-marked), `test_shutdown_waits_out_an_in_flight_commit_and_persists_what_follows` and `test_store_commit_runs_no_import_or_config_read_under_the_flock` in `tests/key_stats/test_key_stats_persistence.py`.
+Measurement (shared host, `/tmp` on local md RAID, 20 rounds per tree alternating base/fix, every round a fresh process set released by one barrier and exiting without a flush): with the flaky spec's shape (8 recording plus 5 override processes) neither tree lost an update in these quieter rounds; the slowest round took 5.39 s from release to the last exit before and 4.05 s after (means 1.57 s and 1.36 s). With a slow volume emulated by holding the flock 0.75 s longer per commit (8 processes, 3 successes and one 429 each), the old exit path lost counters in 20 of 20 rounds, 144 of 480 successes, two or three processes' counters entirely per round; the new one lost none in 20 of 20 rounds, at 6.3–10.7 s per round. Verification: `test_processes_that_record_and_exit_at_once_lose_no_counters` (the slow-volume case is `slow`-marked), `test_shutdown_waits_out_an_in_flight_commit_and_persists_what_follows` and `test_store_commit_runs_no_import_or_config_read_under_the_flock` in the owning crate's test suite.
 
 ### Key-health admission reads
 
@@ -513,7 +508,7 @@ Problem: a dispatcher pick reads one `is_key_enabled` verdict per candidate slot
 
 Decision: an admission read never stats the store while holding `_lock`. It fingerprints the store first (`_observe_store`) and compares under the lock, reloading only when the store changed. `key_admission_batch()` lets the reads of one selection share one freshness check: entering the block checks once, before the caller takes its own locks, and the reads inside use the in-memory snapshot, which already holds this process's decisions and telemetry, so a decision recorded inside the block is still seen and a commit by another process is seen by the next batch. The batch is a context variable, local to its execution context. The flush worker is claimed under `_lock` and started after the lock is released; shutdown tolerates a claimed worker that has not started yet, because its own final flush persists everything that worker would have written. The dispatcher's use of the batch is described in [llm_io.md](llm_io.md) ("Slot pool scopes").
 
-Alternatives rejected: a time-based freshness cache adds a staleness window to tune; an inotify watcher adds a thread and a platform dependency; starting the worker at import keeps an idle thread in every process. Verification: `tests/key_stats/test_key_admission_batch.py`.
+Alternatives rejected: a time-based freshness cache adds a staleness window to tune; an inotify watcher adds a thread and a platform dependency; starting the worker at import keeps an idle thread in every process. Verification: the owning crate's test suite.
 
 ### Key-health siblings
 
@@ -523,11 +518,11 @@ Decision: `SlotPool` keeps an exact index of live credentials per key-health nam
 
 Alternatives rejected: a shorter TTL (a staleness knob, still a periodic full walk under the dispatcher lock); invalidating the cache on publication and withdrawal (a full rebuild per route-group mint); a credential set without counts (withdrawing one of several slots sharing a credential would drop a live credential).
 
-Measurement (scratch harness, shared host, fresh processes alternating base/fix, 1,600 live slots in 30 route groups of 53 plus 10 configured, real key admission on an isolated store, 8 CPU-bound threads, one thread doing pinned picks): steady-state picks stayed within noise, p50 0.37–0.39 ms before and 0.39–0.40 ms after (3,000 picks per run, three runs each; p99 about 5.6 ms, one GIL switch interval, in five of the six runs). The pick that paid the 30 s rebuild before took p50 1.8–6.7 ms, mean 17–24 ms and up to 0.4–0.9 s; it no longer exists. `benchmarks/dispatch_contention.py` (four pinned and one unpinned picker, a group minter, 8 CPU-bound threads, 65 s, four alternating runs per tree) cannot resolve the change: its pinned p50 is bimodal on both trees, 0.25–0.29 ms or 0.9–1.2 s (two of four runs slow before, one of four after), and its unpinned picks and group mints take 0.2–1.5 s at p50 on both. Verification: `test_pinned_pick_never_walks_the_live_pool`, `test_key_health_siblings_follow_route_group_mint_and_withdrawal` and `test_key_health_siblings_follow_reload_and_list_edits` in `tests/llm_dispatch/test_slot_pool_scopes.py`.
+Measurement (scratch harness, shared host, fresh processes alternating base/fix, 1,600 live slots in 30 route groups of 53 plus 10 configured, real key admission on an isolated store, 8 CPU-bound threads, one thread doing pinned picks): steady-state picks stayed within noise, p50 0.37–0.39 ms before and 0.39–0.40 ms after (3,000 picks per run, three runs each; p99 about 5.6 ms, one GIL switch interval, in five of the six runs). The pick that paid the 30 s rebuild before took p50 1.8–6.7 ms, mean 17–24 ms and up to 0.4–0.9 s; it no longer exists. `benchmarks/` (four pinned and one unpinned picker, a group minter, 8 CPU-bound threads, 65 s, four alternating runs per tree) cannot resolve the change: its pinned p50 is bimodal on both trees, 0.25–0.29 ms or 0.9–1.2 s (two of four runs slow before, one of four after), and its unpinned picks and group mints take 0.2–1.5 s at p50 on both. Verification: `test_pinned_pick_never_walks_the_live_pool`, `test_key_health_siblings_follow_route_group_mint_and_withdrawal` and `test_key_health_siblings_follow_reload_and_list_edits` in the owning crate's test suite.
 
 ### Codex model catalogue lifecycle
 
-`lib/oauth/codex_catalog.py` keeps a private, reconstructible last-good personal
+`packages/tofu-oauth/` keeps a private, reconstructible last-good personal
 catalogue: normalized rows, account fingerprint, and ETag, never a token. The worker carries its resolved owner and tenant through every refresh and provisioning path, including cache hits, pending admission and fallback; account fingerprints remain a separate credential-switch fence. Login
 or row changes reset to three minutes; stable 200/304 responses and errors back
 off 6→12→24→48→60 minutes. Logout ends it; unauthenticated launch creates none. `codex_version.py` returns a pinned floor/last-good version without waiting for npm. One demand-driven owned worker coalesces refreshes, with a monotonic 60-second failure backoff and reset/shutdown publication fences; no executor or timer is added. Problem: cold/stale request preflight blocked on registry latency and concurrent calls duplicated work. Decision: background cache refresh; alternatives rejected: synchronous npm checks or one worker per request. Spec: `test_codex_version.py` (24 concurrent callers, one fetch).
@@ -548,7 +543,7 @@ The subscription is still usable directly through the Codex backend.
 ChatGPT OAuth bearer and `chatgpt-account-id`; the same bearer is rejected by
 `api.openai.com` for missing API scopes. Settings → 订阅登录 → Codex
 subscription → 连接 ChatGPT (browser or device code) is the only user action:
-the discovered roster passes `lib/model_routing/registration.py` and becomes
+the discovered roster passes `packages/tofu-model-routing/` and becomes
 selectable supply without a pasted API key. A missing or expired login is
 `authenticated: false` with an `auth_issue`, and request preparation raises
 `SubscriptionLoginRequiredError` naming the absent OAuth token; it never falls
@@ -557,7 +552,7 @@ rate-limit reset (`rate_limit_reset_credits`), owned by the existing reset-offer
 command and distinct from both API credit and the Codex usage-credit balance.
 
 Evidence and live probe output:
-[`../evidence/codex-subscription-api-20261126/`](../evidence/codex-subscription-api-20261126/README.md).
+`../evidence/codex-subscription-api-20261126/`.
 
 ## Codex account usage and earned resets
 
@@ -565,7 +560,7 @@ Quota-window rollover and manually redeemable reset credits are distinct.
 Their owner-scoped cache, refresh, Push, logout, and notification lifecycle is
 specified in [`../CODEX_ACCOUNT_USAGE.md`](../runbooks/CODEX_ACCOUNT_USAGE.md).
 The same runbook owns the per-login local usage projection
-(`GET /api/v4/oauth/usage`, `lib/oauth/account_usage.py`): one witnessed scan
+(`GET /api/v4/oauth/usage`, `packages/tofu-oauth/`): one witnessed scan
 feeds both the Codex account attribution and the subscription-directory
 provider/plan totals with their public-price token equivalents. The scan
 pipelines cold/changed conversations through the shared bounded history read;
@@ -580,7 +575,7 @@ vendor before showing the local record.
 ## Subscription plan tiers and value ranking
 
 Effective unit cost is the monthly price divided by the last 30 days of local
-tokens; the price catalogue is `lib/oauth/subscription_pricing.py`. It contains
+tokens; the price catalogue is `packages/tofu-oauth/`. It contains
 only vendor-published monthly tiers with an official HTTPS source and check
 date. A subscription with one published tier is unambiguous; a multi-tier
 subscription stays unranked until the owner records the tier they purchased.
@@ -608,13 +603,12 @@ The collapsed ranking row shows the subscription and account count, unit cost,
 calculation, official source link and check date, plus the existing tier
 controls. The methodology fold carries the definition and exchange rate.
 Owner and provider sources retain their evidence. Verify with
-`tests/oauth/test_subscription_pricing.py`,
-`tests/oauth/test_subscription_tiers.py`, `tests/api/test_oauth_usage_api.py`,
+the owning crate's test suite,
 `frontend/src/features/settings/subscription-usage.test.ts`, and
-`tests/frontend/test_settings_subscription_directory_browser.py` and
+the owning crate's test suite and
 `test_settings_subscription_progressive_browser.py`; viewport screenshots live
-under `docs/evidence/subscription-tier-ranking-20261125/` and
-`docs/evidence/subscription-detail-progressive-20261126/`.
+under Git history and
+Git history
 
 ## Plan quota: the vendor's own meters
 
@@ -628,7 +622,7 @@ usage route remains independent of vendor reads.
 
 
 A coding plan's remaining allowance is provider accounting, never a local
-estimate: `lib/provider/plan_quota.py` holds the one registry that maps a
+estimate: lib/provider/plan_quota.py holds the one registry that maps a
 subscription provider id to the reader that asks that vendor, and
 `GET /api/v4/oauth/usage/quotas` publishes its answer as `planQuotas` beside
 the local `$/Tokens/Requests` record. That route may spend seconds on vendor
@@ -667,7 +661,7 @@ is 404 or the chat handler's 400. OpenCode Go is the readable counterpart
 readable plan: the same Bearer key reads `GET /alpha/whoami?limits=1` and then
 `GET /alpha/billing/credits?orgId=…`, whose `credits.windowLimits` states the
 rolling 5-hour (`fiveHour`) and `weekly` meters as used/cap credit values with
-an epoch-millisecond `resetAt`; `lib/provider/command_code_usage.py` publishes
+an epoch-millisecond `resetAt`; lib/provider/command_code_usage.py publishes
 exactly those two windows and never a monthly percentage, because the payload
 states remaining credits rather than the plan's monthly pool. OpenDesign is
 the second `account_credential_required` case: its plan key authenticates the
@@ -675,12 +669,9 @@ the second `account_credential_required` case: its plan key authenticates the
 while `GET amr-api.open-design.ai/api/v1/wallet/balance` requires the
 signed-in console control key. The probe log, the per-provider audit and the
 minimal account-credential plan are in
-`docs/evidence/subscription-quota-20261125/`.
+Git history
 
-Verify with `tests/providers/test_plan_quota.py`,
-`tests/providers/test_opencode_go_usage.py`,
-`tests/providers/test_command_code_usage.py`,
-`tests/api/test_oauth_usage_api.py`,
+Verify with the owning crate's test suite,
 `frontend/src/features/settings/quota-reason.test.ts` and the plan-account
 browser journey.
 
@@ -694,7 +685,7 @@ The SQLite sidecar verifies its configured owner and the account binding for
 ordinary payment reads before applying status filters and pagination.
 
 `lib.cost.compute_cost` is the rate engine used by charging and user-visible
-cost projection. Model rates come from `lib/pricing/`; do not add a second live
+cost projection. Model rates come from lib/pricing/; do not add a second live
 rate table under billing. Static pricing import does not initialize the shared
 HTTP stack; only an explicit online refresh owns that lazy dependency.
 
@@ -710,7 +701,7 @@ the CNY table may declare its own cache rates per row (the two rows without a
 model row keep the 1.0 write rate the translator always applied).
 Alternative rejected: copying cache rates into every tier row, a second
 declaration of the same fact that drifts. Specification:
-`tests/pricing/test_declared_cache_rates.py`.
+the owning crate's test suite.
 
 FRIDAY (the YourProvider AIGC gateway, `your-llm-gateway.example.com`) bills Claude cache
 tokens by its own multipliers of the model's base input. Problem: every
@@ -724,7 +715,7 @@ profile (`bundles/yourprovider/gateway_profiles/friday.json`, `docs/PUBLIC_CORE.
 D3) declares those multipliers once (`claude_cache_multipliers`) and its exact
 provider ids (`yourprovider`, which a fresh install of the YourProvider template
 creates, and `example-corp`, the deployment's provider imported by the v1→v2
-cutover); `lib/pricing/_provider.py` installs, at import, one provider row per
+cutover); lib/pricing/_provider.py installs, at import, one provider row per
 Claude-family `MODEL_PRICING` row for each of them. A core with no overlay
 installs none. The row keeps the creator's base
 input/output, currency, tiers and their evidence and replaces only the cache
@@ -749,9 +740,9 @@ Offering price into the registry (reprices 62 unrelated live offerings); a
 resolver-only overlay (registry snapshot readers such as compaction's verified
 lookup would not see it); binding provider ids from the routing authority at
 route time (processes that price before reading it would disagree).
-Specification: `tests/pricing/test_friday_claude_cache_billing.py`.
+Specification: the owning crate's test suite.
 
-For billed requests, `lib/billing/request_flow.py` owns the full sequence:
+For billed requests, `packages/tofu-business-domains/` owns the full sequence:
 
 1. estimate and reserve before dispatch;
 2. settle the reservation against terminal usage;
@@ -759,7 +750,7 @@ For billed requests, `lib/billing/request_flow.py` owns the full sequence:
 4. reclaim abandoned reservations through one durably claimed scheduler task.
 
 Problem: task-backed chat and agent-run routes duplicated reservation, HTTP
-refusal and lifecycle binding. Decision: `routes/api_v1/_task_billing.py` owns
+refusal and lifecycle binding. Decision: `packages/tofu-front-rs/host/src/routes/` owns
 that concrete HTTP preparation over `request_flow` and `ExecutionSession`, with
 explicit account, session, task, conversation, final messages, config, completion
 hint and model lookup. Empty accounts skip estimation, conversion, reservation
@@ -784,7 +775,7 @@ reads); reusing `quota` (it names a provider key, recovered in Settings → Keys
 Alternatives rejected: a generic billing/dependency framework obscures the
 existing owners; copying the block permits financial error paths to drift;
 folding in the direct relay changes its invoice and thread-placement contract.
-`tests/api/test_task_billing_preparation.py` exercises both handlers without
+the owning crate's test suite exercises both handlers without
 storage or services. Empty accounts retain zero estimate/reserve/bind/wallet
 calls; billed preparation retains one prompt estimate, one reserve and one bind,
 including zero holds, with no extra wallet read. Positive holds still make one
@@ -797,7 +788,7 @@ Direct paid relays use `request_settlement.py` and the shared `reservation_admis
 
 `wallet_janitor.py` alone queries bounded stale reserves, skips known-running requests, and uses settlement's idempotent release; `janitor.py` is thread-free compatibility. Its durable five-minute task runs only for multi-user billing, so open/private/BYO-only modes poll zero times. `TOFU_BILLING_JANITOR=0` and the legacy TTL alias remain. Distributed scheduling invents no owner; `TODO(enterprise)` requires owner enumeration and durable in-flight leases.
 
-Native billed roots with positive holds acknowledge one zero-value `native_admission` ledger entry before model dispatch. Registered children resolve that exact live root through the shared execution account; they do not invent a second wallet. `lib/billing/native_admission.py` owns this barrier and its root-local ACK cache. The ledger kind and guard vocabulary are generated from `contracts/tofudb_ir_v1.json`; the existing wallet transaction and immutable ledger remain the authority on both SQL and Tofu-DB.
+Native billed roots with positive holds acknowledge one zero-value `native_admission` ledger entry before model dispatch. Registered children resolve that exact live root through the shared execution account; they do not invent a second wallet. `packages/tofu-business-domains/` owns this barrier and its root-local ACK cache. The ledger kind and guard vocabulary are generated from `contracts/tofudb_ir_v1.json`; the existing wallet transaction and immutable ledger remain the authority on both SQL and Tofu-DB.
 
 Problem: a Flow child may incur paid fees before its root has a terminal result or a native ROOT checkpoint. Best-effort task-result metadata can be absent or replaced, causing a cold janitor to classify the hold as legacy and refund it. Decision: wallet admission and every standalone release serialize on the same wallet authority. Admission requires the original positive, unreleased reservation and no terminal debit. A protected hold can only be released by exact settlement; generic ledger append cannot bypass the barrier or manufacture an admission. Missing native invoice evidence stays unresolved even if task/conversation records are deleted. The admission entry never claims a price, usage or completed result.
 
@@ -853,14 +844,14 @@ minor amounts, zero rounded credits and signed 64-bit overflow refuse before
 storage. The accepted payment row freezes its credit amount for settlement.
 **Alternatives rejected:** rounding through floats retains precision loss;
 substituting a default for invalid configuration silently changes the purchase.
-Verify `tests/billing/test_payment_amounts.py` and payment concurrency tests.
+Verify the owning crate's test suite and payment concurrency tests.
 
 ### Stripe webhook admission
 
 **Problem:** checkout completion can precede payment, while separate event
 handlers could credit the same transfer under a session ID and a PaymentIntent
 ID. Signature dictionaries also discarded valid signatures during key rotation.
-**Decision:** `lib/billing/payments/stripe_events.py` authenticates the unchanged body
+**Decision:** `packages/tofu-business-domains/` authenticates the unchanged body
 against every v1 signature with one unambiguous timestamp and the existing
 five-minute tolerance. It admits received nonnegative integer amounts and
 explicit currency/owner facts. Checkout events require one-time payment mode
@@ -1073,7 +1064,7 @@ selection at its current revision leaves that revision intact. A clear is
 stored explicitly so the pricing projection can distinguish it from a plan
 that has never been selected.
 
-**Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `lib/oauth/subscriptions.py` is the single catalogue of this vocabulary; `lib/oauth/accounts.py` owns account lifecycle for every method.
+**Vocabulary.** A *subscription* is the upstream product the owner buys, identified by its model-routing provider id (`codex`, `claude`, `kimi`, `opencode_go`, `bailian_token_plan`, …). Its *access methods* say how an account authenticates and which execution engine may use it: `oauth` (browser/device sign-in owned by Tofu), `plan_key` (a plan-scoped API key), or `local_cli` (the vendor's installed CLI owns the credential). An *account* is one authorized credential or verified host-CLI profile of that subscription; a subscription has one or more. The *default account* is preferred by ranking, and changing it never grants or revokes supply. `packages/tofu-oauth/` is the single catalogue of this vocabulary; `packages/tofu-oauth/` owns account lifecycle for every method.
 
 **One subscription, several access methods.** `SubscriptionSpec.accesses` publishes each method with `supported_runtimes`, `credential_owner` (`tofu`, `vendor_cli`, `plan_credential`) and `availability`; `method` remains the primary method for older clients. `/api/v4/oauth/subscriptions` additionally returns `access_methods` from `contracts/oauth_accounts_v1.schema.json`. ChatGPT therefore stays one `codex` subscription with two `available` paths: `oauth` executed by the ToFu runtime, and `local_cli` executed by `codex_app_server`. `bind_local_cli` accepts any subscription that publishes the method, records one verified host profile, and never creates a second subscription, a fake OAuth credential or a copied token. A mixed Codex directory counts Tofu-owned OAuth rows and CLI possession proofs separately.
 
@@ -1083,9 +1074,9 @@ Direct OAuth is account-scoped for Codex and singleton for Claude/Kimi. Desktop 
 
 **Problem.** A server-side code exchange can complete after another login replaced its flow or logout cancelled it. **Decision.** Bind the final credential write to the same pending provider, owner and flow generation. This fences the local write, not the upstream grant. **Alternatives rejected.** A pre-network check alone leaves the publication race open; separate account files would introduce another credential authority.
 
-The internal `lib/oauth/accounts.py` lifecycle service stores private subscription metadata in the existing owner/tenant model-routing aggregate and encrypted token generations in its existing vault. Every account row carries `method` (`browser`, `device`, or `api_key`) and, for a plan-key account, `credential_id`; OAuth rows own a `oauth_…` token generation and plan-key rows keep an empty `secret_reference` because the routing credential owns the key. Legacy OAuth rows without these fields upgrade as `browser` on the next normalized write. A metadata revision fences management commands; a different, immutable secret reference fences the authorization generation. Rename and default changes do not replace a generation. Removing the default clears the selection rather than choosing another account. Generic routing projections do not advertise account records or resolve their vault references. SQL and native commit paths check staged reference existence inside the commit fence; cleanup retains references in the current aggregate. Obsolete and abandoned staged references are reclaimed by the existing orphan collector. The internal Codex account flow completes a browser PKCE exchange with exact state or polls a bound device grant. It requires the returned bearer to prove the same upstream account as its token metadata and writes only through the account lifecycle service. Python request groups expand each scoped grant into one candidate per authorized account generation (default first, stable order) from their issuing routing snapshot and bind the selected generation per slot; native application routes pin the exact generation from their issuing routing snapshot. An aggregate without Codex OAuth account rows keeps legacy behavior even when the unified inventory holds other subscriptions' plan-key rows; a Codex-scoped aggregate without a default refuses the Codex route. Python checks the bound generation again at wire dispatch. A caller-pinned binding treats a rejection as terminal rather than invoking the legacy refresh or rotating credentials; a router-selected binding (`subscription_account_rotation`) retires only the rejected generation and rotates to a sibling account authorized by the same scoped grant, never to the legacy singleton or another provider. The admin-scoped `/api/v4/oauth/subscriptions` directory lists every subscription with its method, connection state, account counts, default and model count. `/api/v4/oauth/accounts?provider=<id>` lists any subscription's accounts and accepts exact revisioned management via `/commands`; `/flows/{flow_id}` reads one owner/tenant-bound flow. `contracts/oauth_accounts_v1.schema.json` owns both generated clients; `scripts/gen_oauth_accounts.py --check` rejects drift. Plan-key `add` verifies the key against the plan's authenticated `/models` listing, rejects a duplicate fingerprint, and creates or reuses the ProviderAccess with one new credential whose authorization covers every confirmed Offering. `reauth` with `method=api_key` replaces that credential's secret generation without changing the account id. `remove` deletes the credential; removing the last account removes the provider and disconnects the subscription. Alias and default commands create the private row lazily for a legacy connected key, so no migration pass is required. Browser completion requires the code and state (paste the full callback URL in the UI); device flow uses explicit poll commands at the returned interval. Linking an account neither imports the legacy credential nor selects a default, and removing the default never falls back. The explicit `admit_supply` command can initialize a clean owner's Codex route from a fresh first-party catalog for the named account. Only observed, visible wires matching maintained official model identities gain exact account/wire grants through normal registration and revision CAS. Scoped catalog requests require server-side subscription egress: the shared route authority refuses desktop relay routes before the vault credential is read, and catalog HTTP does not follow redirects. Linkage or changing the default does not grant supply; this initial-admission command refuses to replace an existing provider. Legacy catalog reconciliation cannot rewrite scoped Codex supply. Scoped credentials require explicit reauthorization when expired or rejected (a Python or settled native HTTP 401 marks only the selected generation). The native path neither retries, refreshes, nor switches accounts on that rejection; Python's router-selected path excludes the retired generation's slots and serves the unchanged request from a sibling account or an API-key route, while a caller-pinned Python binding surfaces the rejection unchanged. Legacy singleton refresh is unchanged.
+The internal `packages/tofu-oauth/` lifecycle service stores private subscription metadata in the existing owner/tenant model-routing aggregate and encrypted token generations in its existing vault. Every account row carries `method` (`browser`, `device`, or `api_key`) and, for a plan-key account, `credential_id`; OAuth rows own a `oauth_…` token generation and plan-key rows keep an empty `secret_reference` because the routing credential owns the key. Legacy OAuth rows without these fields upgrade as `browser` on the next normalized write. A metadata revision fences management commands; a different, immutable secret reference fences the authorization generation. Rename and default changes do not replace a generation. Removing the default clears the selection rather than choosing another account. Generic routing projections do not advertise account records or resolve their vault references. SQL and native commit paths check staged reference existence inside the commit fence; cleanup retains references in the current aggregate. Obsolete and abandoned staged references are reclaimed by the existing orphan collector. The internal Codex account flow completes a browser PKCE exchange with exact state or polls a bound device grant. It requires the returned bearer to prove the same upstream account as its token metadata and writes only through the account lifecycle service. Python request groups expand each scoped grant into one candidate per authorized account generation (default first, stable order) from their issuing routing snapshot and bind the selected generation per slot; native application routes pin the exact generation from their issuing routing snapshot. An aggregate without Codex OAuth account rows keeps legacy behavior even when the unified inventory holds other subscriptions' plan-key rows; a Codex-scoped aggregate without a default refuses the Codex route. Python checks the bound generation again at wire dispatch. A caller-pinned binding treats a rejection as terminal rather than invoking the legacy refresh or rotating credentials; a router-selected binding (`subscription_account_rotation`) retires only the rejected generation and rotates to a sibling account authorized by the same scoped grant, never to the legacy singleton or another provider. The admin-scoped `/api/v4/oauth/subscriptions` directory lists every subscription with its method, connection state, account counts, default and model count. `/api/v4/oauth/accounts?provider=<id>` lists any subscription's accounts and accepts exact revisioned management via `/commands`; `/flows/{flow_id}` reads one owner/tenant-bound flow. `contracts/oauth_accounts_v1.schema.json` owns both generated clients; `scripts/ --check` rejects drift. Plan-key `add` verifies the key against the plan's authenticated `/models` listing, rejects a duplicate fingerprint, and creates or reuses the ProviderAccess with one new credential whose authorization covers every confirmed Offering. `reauth` with `method=api_key` replaces that credential's secret generation without changing the account id. `remove` deletes the credential; removing the last account removes the provider and disconnects the subscription. Alias and default commands create the private row lazily for a legacy connected key, so no migration pass is required. Browser completion requires the code and state (paste the full callback URL in the UI); device flow uses explicit poll commands at the returned interval. Linking an account neither imports the legacy credential nor selects a default, and removing the default never falls back. The explicit `admit_supply` command can initialize a clean owner's Codex route from a fresh first-party catalog for the named account. Only observed, visible wires matching maintained official model identities gain exact account/wire grants through normal registration and revision CAS. Scoped catalog requests require server-side subscription egress: the shared route authority refuses desktop relay routes before the vault credential is read, and catalog HTTP does not follow redirects. Linkage or changing the default does not grant supply; this initial-admission command refuses to replace an existing provider. Legacy catalog reconciliation cannot rewrite scoped Codex supply. Scoped credentials require explicit reauthorization when expired or rejected (a Python or settled native HTTP 401 marks only the selected generation). The native path neither retries, refreshes, nor switches accounts on that rejection; Python's router-selected path excludes the retired generation's slots and serves the unchanged request from a sibling account or an API-key route, while a caller-pinned Python binding surfaces the rejection unchanged. Legacy singleton refresh is unchanged.
 
-Router-selected account generations also rotate on quota exhaustion: a subscription-quota 429 records a `subscription_account`-scoped cooldown in the requesting owner's health table, honoring the provider-named reset window (`RateLimitError.retry_after_s`), and durably excludes only that generation's slots for the call. The compiler skips expired sign-ins and cooled accounts, so the next request selects a sibling account or an API-key route without re-contacting the exhausted window. One account's credential-source outage excludes only slots bound to that same account; bound and legacy-unbound slots are different sources. A verified provider success clears only its own account fact. Quota snapshots are recorded per account through `account_quota_cache_key` (`oauth_codex:<account_id>` for Codex, `subscription:<provider>:<account_id>` for a plan key), never a provider-wide key that would conflate linked accounts; the compiler ranks fresher accounts above nearly-spent ones and skips an account whose window is fully spent with a future reset, while stale or rolled projections are ignored. A plan key's account identity is deterministic from its credential, so legacy connected plans project one account without a row. Provider usage readers return one reading per account and publish the same secret-free snapshot routing consumes; one key's 401/403/shape drift stays an explicit unavailable entry beside its siblings. Specs: `tests/model_routing/test_subscription_account_rotation.py`, `tests/providers/test_opencode_go_usage.py`, `tests/api/test_oauth_accounts_api.py`, `tests/oauth/test_codex_binding_evidence.py`, `tests/model_routing/test_codex_account_bound_execution.py`.
+Router-selected account generations also rotate on quota exhaustion: a subscription-quota 429 records a `subscription_account`-scoped cooldown in the requesting owner's health table, honoring the provider-named reset window (`RateLimitError.retry_after_s`), and durably excludes only that generation's slots for the call. The compiler skips expired sign-ins and cooled accounts, so the next request selects a sibling account or an API-key route without re-contacting the exhausted window. One account's credential-source outage excludes only slots bound to that same account; bound and legacy-unbound slots are different sources. A verified provider success clears only its own account fact. Quota snapshots are recorded per account through `account_quota_cache_key` (`oauth_codex:<account_id>` for Codex, `subscription:<provider>:<account_id>` for a plan key), never a provider-wide key that would conflate linked accounts; the compiler ranks fresher accounts above nearly-spent ones and skips an account whose window is fully spent with a future reset, while stale or rolled projections are ignored. A plan key's account identity is deterministic from its credential, so legacy connected plans project one account without a row. Provider usage readers return one reading per account and publish the same secret-free snapshot routing consumes; one key's 401/403/shape drift stays an explicit unavailable entry beside its siblings. Specs: the owning crate's test suite.
 
 ### Account attribution evidence boundary
 
@@ -1106,7 +1097,7 @@ router-selected rotation stays inside the same scoped grant's authorized
 generations and is stamped per dispatch attempt, never resolved from the
 current default at render time.
 
-`tests/oauth/test_codex_binding_evidence.py` is an executable boundary proof:
+the owning crate's test suite is an executable boundary proof:
 two independently issued routes have identical route semantics/digests while
 the production resolver returns different synthetic A/B credentials, and an
 already-issued A remains A after selecting B. It covers rename, removal,
@@ -1260,7 +1251,7 @@ account) ÷ tokens actually used in the local record over the plan's 30-day
 billing period; the dollar amount stays the existing public-API-price
 equivalent, never provider billing. Quota utilization is the provider's own
 meter for the tightest account in its longest window. Prices live in
-`lib/oauth/subscription_pricing.py`, which admits only an unambiguous official
+`packages/tofu-oauth/`, which admits only an unambiguous official
 list price (Bailian Pro ¥200/month). A plan that publishes several tiers
 (OpenCode Go, Tencent) is `ambiguous`; a plan with no published price is
 `unknown`; a published price with no connected account is
@@ -1269,20 +1260,20 @@ and never enter the ranking. CNY prices use the shared display exchange rate
 (`lib.pricing`) and the rate travels with the projection; a missing rate is
 explicit rather than guessed. Multi-account subscriptions sum their local
 usage and use the tightest account's quota; the per-account rows remain under
-a disclosure. Specs: `tests/oauth/test_subscription_pricing.py`,
+a disclosure. Specs: the owning crate's test suite,
 `frontend/src/features/settings/subscription-usage.test.ts` and
-`tests/frontend/test_settings_subscription_directory_browser.py`.
+the owning crate's test suite.
 
 OpenCode publishes each Go plan's own meters at
 `GET https://opencode.ai/inference/go/v1/usage` with the plan's API key as a
 `Bearer` credential: `rolling` (5-hour), `weekly` and `monthly` each state
-`status`, the used `percent` and `resetsAt`. `lib/provider/opencode_go_usage.py`
+`status`, the used `percent` and `resetsAt`. lib/provider/opencode_go_usage.py
 reads them for the connected plan on a Settings open and
 `GET /api/v4/oauth/usage/quotas` returns them as `planQuotas`; the plan card renders
 these provider meters beside the local record. A missing key (401), an
 uncovered key (403), an unreachable endpoint or a drifted body stays an
 explicit `unavailable` reason — never a zero or a local estimate. Specs:
-`tests/providers/test_opencode_go_usage.py`, `tests/api/test_oauth_usage_api.py`.
+the owning crate's test suite.
 
 Not integrated: Zhipu's GLM Coding Plan, whose terms name the permitted tools
 (Tofu is not one; outside them the plan quota does not apply and the account
@@ -1339,25 +1330,20 @@ inference identity are covered by the loopback test in
 
 | Change | Start here | Required neighbors |
 |---|---|---|
-| Principal/scope semantics | `lib/identity.py`, auth middleware | `contracts/identity_v1.yaml`, API contract |
-| API-key lifecycle | `lib/api_keys/` | Sidecar identity operations, redaction tests |
-| Model-routing entity/policy | `lib/model_routing/` | v2 contract, Sidecar operation, API and migration tests |
-| New provider network call | `lib/byo/byo_egress.py` | use-time guard tests and failure redaction |
-| OAuth wire behavior / Codex earned-reset signal | focused `lib/oauth/` module, `codex_usage.py` | `outbound.py`, provider integration tests, OAuth status projection, logout lifecycle, typed notification tests |
-| Subscription account lifecycle | `lib/oauth/subscriptions.py`, `accounts.py`, `plan_accounts.py` | `contracts/oauth_accounts_v1.schema.json`, compiler/dispatch quota ranking, account API and Settings browser tests |
-| Daily key health/admission | `lib/key_stats/` | dispatcher picker and optional-work policy tests, key-stats persistence specs |
-| Model rate / wallet/ledger mutation | `lib/pricing/`, `lib/billing/` | `lib/cost.py` tests, billing settlement, idempotency, rollback, janitor tests |
-| Rate policy | `lib/rate_limit/rate_limit_api.py` | shared store and response headers |
+| Principal/scope semantics | `packages/tofu-front-rs/host/`, auth middleware | `contracts/identity_v1.yaml`, API contract |
+| API-key lifecycle | `packages/tofu-front-rs/host/` | Sidecar identity operations, redaction tests |
+| Model-routing entity/policy | `packages/tofu-model-routing/` | v2 contract, Sidecar operation, API and migration tests |
+| New provider network call | lib/byo/byo_egress.py | use-time guard tests and failure redaction |
+| OAuth wire behavior / Codex earned-reset signal | focused `packages/tofu-oauth/` module, `codex_usage.py` | `outbound.py`, provider integration tests, OAuth status projection, logout lifecycle, typed notification tests |
+| Subscription account lifecycle | `packages/tofu-oauth/`, `accounts.py`, `plan_accounts.py` | `contracts/oauth_accounts_v1.schema.json`, compiler/dispatch quota ranking, account API and Settings browser tests |
+| Daily key health/admission | lib/key_stats/ | dispatcher picker and optional-work policy tests, key-stats persistence specs |
+| Model rate / wallet/ledger mutation | lib/pricing/, `packages/tofu-business-domains/` | lib/cost.py tests, billing settlement, idempotency, rollback, janitor tests |
+| Rate policy | lib/rate_limit/rate_limit_api.py | shared store and response headers |
 
 ## Test map
 
-```bash
-pytest -q tests/identity/test_identity_contract.py tests/api/test_api_keys.py tests/model_routing/test_model_routing_contract.py tests/byo_egress/test_byo_egress.py tests/startup/test_secret_envelope_startup_boundary.py
-pytest -m unit -q tests/oauth/test_oauth_outbound.py tests/oauth/test_oauth_exchange_errors.py tests/oauth/test_codex_usage_reset.py tests/oauth/test_codex_usage_reset_notice.py tests/llm_dispatch/test_key_stats_model_exhaustion.py tests/llm_dispatch/test_key_stats_no_429_auto_disable.py tests/key_stats/test_key_stats_persistence.py
-pytest -q tests/cost/test_cost.py tests/billing/test_billing.py tests/storage_authority_sql/test_rate_limit_store.py
-pytest -m unit -q tests/oauth/test_kimi_oauth.py tests/oauth/test_kimi_subscription.py tests/providers/test_subscription_plan_templates.py tests/providers/test_subscription_settings_cards.py
-pytest -q tests/model_routing/test_subscription_account_rotation.py tests/api/test_oauth_accounts_api.py tests/providers/test_opencode_go_usage.py
-pytest -q tests/frontend/test_settings_subscription_directory_browser.py tests/frontend/test_settings_plan_accounts_browser.py tests/frontend/test_settings_oauth_account_api_browser.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Use `rg --files tests | rg '(identity|api_key|model_routing|oauth|billing|cost|rate_limit)'`
@@ -1387,7 +1373,7 @@ the earlier stamper could fill an unpriced native row from today's catalog.
 Python requests retain their request-bound pricing policy. **Alternative
 rejected:** filling the gap with a current price invents a historical quote and
 can change subsequent native aggregation. Verify
-`tests/orchestration/test_flow_child_accounting.py` and native cost projection.
+the owning crate's test suite and native cost projection.
 
 ### Native credits into existing wallet settlement
 

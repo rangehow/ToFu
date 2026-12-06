@@ -6,6 +6,7 @@
 
 pub mod account_usage;
 pub mod accounts;
+pub mod antigravity;
 pub mod cloaking;
 pub mod codex_catalog;
 pub mod codex_native;

@@ -14,7 +14,7 @@ Edit these trees:
 - `contracts/` — machine-readable wire and storage contracts;
 - `docs/` — current-state authorities;
 - `clients/` — public SDKs;
-- `tests/` — retained cross-crate fixtures and Node harnesses;
+- the owning crate's test suite — retained cross-crate fixtures and Node harnesses;
 - `scripts/` — generators and build/release tooling;
 - `designs/`, `evaluations/`, `benchmarks/` — design/evaluation inputs.
 
@@ -39,7 +39,7 @@ Do not delete these to "clean up Python". Do not add a new Python module under
 
 ## Live undo store
 
-`lib/.project_sessions/` is the current per-project undo/redo store used by
+lib/.project_sessions/ is the current per-project undo/redo store used by
 `packages/tofu-project/src/file_write_journal.rs`. It is durable user state, not
 Python residue. It is intentionally gitignored and must not be moved, deleted
 or committed. A project root gets its own `project_sessions` history directory;
@@ -49,14 +49,14 @@ the repository checkout is one such project.
 
 These are reconstructible and may be deleted at any time:
 
-- `__pycache__/`, `*.pyc`, `scripts/__pycache__/`, `tests/__pycache__/`;
-- `.pytest_cache/`, `.ruff_cache/`, `.hypothesis/`;
+- `__pycache__/`, `*.pyc`, `scripts/`, the owning crate's test suite;
+- `.the test suite_cache/`, `.ruff_cache/`, `.hypothesis/`;
 - `tofu_agent.egg-info/`;
 - Rust `target/` and `packages/*/target/`;
 - `node_modules/` (reinstall from the lockfile).
 
 `make clean-caches` removes the Python-era caches only; it never touches
-`lib/.project_sessions`, `data/`, `logs/`, `uploads/`, `output/` or a Rust
+lib/.project_sessions, `data/`, `logs/`, `uploads/`, `output/` or a Rust
 target directory. A Rust target is large and shared; delete it only when no
 concurrent build is using it.
 
@@ -72,12 +72,11 @@ same filesystem):
   `ToFu-current-architecture-src-2026-12-04-*.zip` exports.
 
 Also removed: 2,754 ignored `.pyc` files and 368 empty Python-era directories
-under `lib/`, `routes/`, `serverctl_pkg/`, `tofu_agent/`, `tofu_db/`,
-`tofu_workers/` and `bootstrap_pkg/`. `lib/.project_sessions` was kept.
+under `lib/`, `packages/tofu-front-rs/host/src/routes/`, `packages/tofu-manager/`, `packages/tofu-agent-runtime/`, `packages/tofu-db/`,
+`packages/tofu-execution-host/` and `packages/tofu-cli/`. lib/.project_sessions was kept.
 
 Restore a moved item with:
 
-```sh
 mv data/legacy/2026-12-07/venv .venv
 mv data/legacy/2026-12-07/root-scratch/<name> .
 ```
@@ -87,7 +86,6 @@ does not contain it.
 
 ## Recurring check
 
-```sh
 git status --short                 # source changes only
 git ls-files --others --ignored --exclude-standard 'lib/**' | grep -v '^lib/.project_sessions/'
 ```

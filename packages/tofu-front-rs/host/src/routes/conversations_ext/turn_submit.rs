@@ -20,7 +20,7 @@ use tofu_conversation_sync::workspace::resolve_workspace_config;
 use super::turn_references::owned_references;
 use super::*;
 use crate::routes::{sha256_hex, v4_json_response, v4_problem_with_code};
-use tofu_core_utils::antigravity;
+use tofu_oauth::antigravity;
 
 fn identity_contract() -> &'static IdentityContract {
     static CONTRACT: OnceLock<IdentityContract> = OnceLock::new();
@@ -87,6 +87,14 @@ fn text_input(parsed: &Map<String, Value>) -> Option<TextInput<'_>> {
             | "replyQuotes" | "convRefs" | "attachments" | "videos" => false,
             "role" => value != "user",
             "type" => value != "text" && value != "message",
+            // The composer stamps the selected sidebar folder on the message;
+            // persistence reads the resolved settings, so this is bounded
+            // presentation metadata rather than a second workspace authority.
+            "folderId" => match value {
+                Value::Null => false,
+                Value::String(id) => id.is_empty() || id.chars().count() > 256,
+                _ => true,
+            },
             "images" => meaningful(value) && value.as_array().is_none_or(|entries| {
                 entries.iter().any(|entry| entry["kind"] != "image" || entry.get("base64").is_some())
             }),
@@ -470,17 +478,17 @@ pub(super) async fn submit(
     let raw_settings = requested_defaults
         .and_then(|defaults| defaults.get("settings"))
         .and_then(Value::as_object);
-    if config.get("autoTranslate") == Some(&Value::Bool(true))
-            && text.chars().any(
-                |character| matches!(character, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}'),
-            )
-        || [
-            "tools",
-            "_explicitToolSchemas",
-            "providerRoute",
-        ]
-        .iter()
-        .any(|key| config.get(*key).is_some_and(meaningful))
+    // `autoTranslate` is a presentation preference, not an execution owner:
+    // the submitted turn keeps the user's text and the conversation's setting.
+    // Refusing CJK input here made every ordinary Chinese message a 501 while
+    // the identical preference was already accepted on resume/regenerate.
+    if [
+        "tools",
+        "_explicitToolSchemas",
+        "providerRoute",
+    ]
+    .iter()
+    .any(|key| config.get(*key).is_some_and(meaningful))
     {
         return unsupported(
             "Project, agent and specialized Turns require their declared admission owner",
@@ -967,6 +975,34 @@ mod tests {
         assert!(writes[2].1["expected_conversation_revision"].is_null());
         assert_eq!(writes[2].1["require_new_conversation"], true);
         std::fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn folder_scoped_chinese_message_with_auto_translate_is_an_ordinary_send() {
+        let store = Arc::new(Store {
+            settings: json!({}),
+            tenant: 37,
+            writes: Mutex::default(),
+        });
+        let data_dir = std::env::temp_dir().join(format!(
+            "tofu-turn-submit-cjk-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let routes = NativeRoutes::with_store(store.clone()).with_data_dir(&data_dir);
+        let mut body = browser_body();
+        body["message"]["text"] = json!("你好，先检查发送链路");
+        body["message"]["folderId"] = json!("f_2104c76c6590cb17b78562f2");
+        let (status, response) = request(&routes, "new-conversation", "chat", None, body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+        let writes = store.writes.lock().unwrap();
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            writes[0].1["input_projection"]["content"],
+            "你好，先检查发送链路"
+        );
+        drop(writes);
+        let _ = std::fs::remove_dir_all(data_dir);
     }
 
     #[tokio::test]

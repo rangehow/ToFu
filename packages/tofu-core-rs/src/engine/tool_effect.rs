@@ -743,6 +743,90 @@ pub struct OccurrenceRow {
     pub effect: Option<ExecutionEffect>,
 }
 
+fn effect_from_projection(effect: &Value) -> Option<ExecutionEffect> {
+    let operation_id = effect.get("operationId")?.as_str()?.to_owned();
+    let state = match effect.get("state")?.as_str()? {
+        "entered" => EffectState::Entered,
+        "returned" => EffectState::Returned,
+        "unknown" => EffectState::Unknown,
+        "not_started" => EffectState::NotStarted,
+        _ => return None,
+    };
+    let recovery = match effect.get("recovery")?.as_str()? {
+        "read_only" => RecoveryPolicy::ReadOnly,
+        "idempotent" => RecoveryPolicy::Idempotent,
+        "reconcile" => RecoveryPolicy::Reconcile,
+        _ => return None,
+    };
+    let scope = match effect.get("scope")?.as_str()? {
+        "attempt" => EffectScope::Attempt,
+        "invocation" => EffectScope::Invocation,
+        "process" => EffectScope::Process,
+        _ => return None,
+    };
+    let inspection = if let Some(reference) = effect.get("inspection") {
+        Some(InspectionRef {
+            conversation_id: reference.get("conversationId")?.as_str()?.to_owned(),
+            locator: InspectionLocator::Turn(reference.get("turnId")?.as_str()?.to_owned()),
+            operation_id: reference.get("operationId")?.as_str()?.to_owned(),
+            owner_scope: reference.get("ownerScope")?.as_str()?.to_owned(),
+        })
+    } else if let Some(reference) = effect.get("invocationInspection") {
+        Some(InspectionRef {
+            conversation_id: reference.get("conversationId")?.as_str()?.to_owned(),
+            locator: InspectionLocator::Invocation(
+                reference.get("invocationId")?.as_str()?.to_owned(),
+            ),
+            operation_id: reference.get("operationId")?.as_str()?.to_owned(),
+            owner_scope: reference.get("ownerScope")?.as_str()?.to_owned(),
+        })
+    } else {
+        None
+    };
+    Some(ExecutionEffect {
+        operation_id,
+        state,
+        recovery,
+        scope,
+        reconciliation: effect.get("reconciliation").cloned(),
+        inspection,
+    })
+}
+
+/// Parse one `toolRounds` row for the stored-occurrence policies.
+pub fn occurrence_from_projection(row: &Value) -> OccurrenceRow {
+    OccurrenceRow {
+        tool_name: row
+            .get("toolName")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        task_id: row
+            .get("taskId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        attempt_id: row
+            .get("attemptId")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        status: row
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        has_captured_response: row
+            .get("toolContent")
+            .is_some_and(|content| !content.is_null())
+            || row
+                .get("toolModelContent")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty()),
+        provider_attempt_discarded: row.get("_providerAttemptDiscarded")
+            == Some(&Value::Bool(true)),
+        effect: row.get("executionEffect").and_then(effect_from_projection),
+    }
+}
+
 fn lower_hex(value: &str, size: usize) -> bool {
     value.len() == size
         && value
@@ -763,9 +847,10 @@ pub struct InterruptionReceipt {
 }
 
 /// `record_interrupted_file_effects`: only a unique current task/attempt
-/// `write_file` occurrence with attempt-scoped `reconcile` policy, state
-/// `entered`/`unknown`, matching inspection/publication identity and no
-/// captured response gets a non-retryable `tool_effect_unknown` receipt.
+/// managed file replacement (`write_file`/`edit_file`) occurrence with
+/// attempt-scoped `reconcile` policy, state `entered`/`unknown`, matching
+/// inspection/publication identity and no captured response gets a
+/// non-retryable `tool_effect_unknown` receipt.
 pub fn interrupted_write_receipts(
     rows: &[OccurrenceRow],
     conversation_id: &str,
@@ -790,7 +875,7 @@ pub fn interrupted_write_receipts(
     };
     let mut receipts = Vec::new();
     for (index, row) in rows.iter().enumerate() {
-        if row.tool_name != "write_file"
+        if !tofu_contracts::project_file_write::supports_managed_replacement(&row.tool_name)
             || row.task_id.as_deref() != Some(task_id)
             || row.attempt_id.as_deref() != Some(attempt_id)
             || row.has_captured_response
@@ -846,6 +931,43 @@ pub fn interrupted_write_receipts(
         });
     }
     receipts
+}
+
+/// `record_interrupted_file_effects`: rewrite qualified `toolRounds` rows in a
+/// retirement projection with their lost-executor receipt.
+pub fn record_interrupted_file_effects(
+    projection: &mut Map<String, Value>,
+    conversation_id: &str,
+    turn_id: &str,
+    attempt_id: &str,
+    task_id: &str,
+) {
+    let Some(Value::Array(rounds)) = projection.get_mut("toolRounds") else {
+        return;
+    };
+    let rows: Vec<OccurrenceRow> = rounds.iter().map(occurrence_from_projection).collect();
+    let receipts = interrupted_write_receipts(
+        &rows,
+        conversation_id,
+        turn_id,
+        attempt_id,
+        task_id,
+    );
+    for receipt in receipts {
+        let Some(Value::Object(row)) = rounds.get_mut(receipt.index) else {
+            continue;
+        };
+        let content = json!({
+            "code": receipt.error.code,
+            "message": receipt.error.message,
+            "nextAction": receipt.error.next_action,
+            "retryable": receipt.error.retryable,
+            "status": "error",
+        });
+        row.insert("toolContent".into(), Value::String(content.to_string()));
+        row.insert("status".into(), json!(receipt.status));
+        row.insert("executionEffect".into(), receipt.effect.to_json());
+    }
 }
 
 /// A decoded `ConversationToolEffectInspection`/`InvocationToolEffectInspection`.
@@ -1516,6 +1638,13 @@ mod tests {
             ("tool_effect_unknown", false, "aborted")
         );
         assert_eq!(receipt.effect.state, EffectState::Unknown);
+        let mut edit = row.clone();
+        edit.tool_name = "edit_file".into();
+        let edit_receipts =
+            interrupted_write_receipts(std::slice::from_ref(&edit), "conv", "turn", "att", "task");
+        assert_eq!(edit_receipts.len(), 1);
+        assert_eq!(edit_receipts[0].error.code, "tool_effect_unknown");
+        assert_eq!(edit_receipts[0].effect.state, EffectState::Unknown);
         assert_eq!(
             receipt.error.next_action,
             format!(
@@ -1535,6 +1664,42 @@ mod tests {
             "task"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn retirement_projection_rewrites_managed_edit_rows() {
+        let mut projection = Map::from_iter([(
+            "toolRounds".to_owned(),
+            json!([{
+                "toolName": "edit_file",
+                "taskId": "task",
+                "attemptId": "att",
+                "status": "running",
+                "roundNum": 1,
+                "toolCallId": "edit-1",
+                "executionEffect": {
+                    "operationId": OP,
+                    "state": "entered",
+                    "recovery": "reconcile",
+                    "scope": "attempt",
+                    "reconciliation": {"kind": "project_file_write", "taskId": "task"},
+                    "inspection": {
+                        "conversationId": "conv",
+                        "turnId": "turn",
+                        "operationId": OP,
+                        "ownerScope": SCOPE,
+                    },
+                },
+            }]),
+        )]);
+        record_interrupted_file_effects(&mut projection, "conv", "turn", "att", "task");
+        let row = &projection["toolRounds"][0];
+        assert_eq!(row["status"], "aborted");
+        assert_eq!(row["executionEffect"]["state"], "unknown");
+        assert_eq!(row["executionEffect"]["operationId"], OP);
+        let content: Value = serde_json::from_str(row["toolContent"].as_str().unwrap()).unwrap();
+        assert_eq!(content["code"], "tool_effect_unknown");
+        assert_eq!(content["retryable"], false);
     }
 
     fn file_scenario(state: EffectState) -> (OccurrenceRow, NewWrite<'static>) {

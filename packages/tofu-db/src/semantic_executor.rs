@@ -6741,6 +6741,9 @@ fn compile_knowledge(
             crate::knowledge::KnowledgeRequest::AssetUpdate {
                 asset_id: required_text(&payload, "asset_id", 128)?.to_owned(),
                 updates,
+                expected_claim_updated_at: payload.get("expected_claim_updated_at").map(|value| {
+                    value.as_f64().ok_or(SemanticExecutionError::InvalidPayload)
+                }).transpose()?,
                 chunk_content: optional_chunk_text("chunk_content")?,
                 chunk_search_text: optional_chunk_text("chunk_search_text")?,
                 now_unix_ms,

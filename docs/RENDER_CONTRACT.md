@@ -26,7 +26,7 @@ reload are deterministic.
 
 The architecture contract is
 `contracts/frontend_conversation_architecture_v1.json`; the sync wire contract
-is [`contracts/CONVERSATION_SYNC_V3.md`](contracts/CONVERSATION_SYNC_V3.md).
+is [CONVERSATION_SYNC_V3.md](contracts/CONVERSATION_SYNC_V3.md).
 
 ## Two-zone geometry
 
@@ -173,12 +173,11 @@ come from the owning server contract.
 
 ## Verification
 
-```sh
 npm run check:frontend
 npm run test:unit -- frontend/src/conversation
 npm run typecheck:modules
 ```
 
-Browser/visual changes also run the relevant browser harness under `tests/` and
+Browser/visual changes also run the relevant browser harness under the owning crate's test suite and
 the visual gate. A change to a generated runtime section or stylesheet runs the
 matching `npm run check:runtime` / `check:styles` before the browser gate.

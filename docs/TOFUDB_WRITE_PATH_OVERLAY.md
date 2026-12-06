@@ -24,7 +24,7 @@ An empty overlay starts a new cursor at the current durable head, so old pruned
 history is not accidentally required again. Legacy complete roots keep lazy
 history reads. Regression tests reproduce an acknowledged value disappearing
 when a no-cursor root's WAL is entirely retired, then cover pending/partial/full
-merge crashes and pruning. See the [experiment record](TOFUDB_PERFORMANCE_EXPERIMENTS.md).
+merge crashes and pruning. See the experiment record.
 
 
 Each committed delta is indexed twice over shared immutable records: by

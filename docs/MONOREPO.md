@@ -82,7 +82,7 @@ or Unicode delivery. **Decision:** the shared native SSE framer retains its
 existing implementation. `packages/tofu-runtime/tests/sse.rs` verifies exact
 payload ownership, empty multiline fields, byte budgets and resynchronization;
 512 malformed/oversized fixtures compare eight transport chunkings with bytewise
-delivery. The retained `benchmarks/sse_framing.rs` probe validates every event
+delivery. The retained `benchmarks/` probe validates every event
 and measures seven workloads, including one-byte and Unicode fragments.
 
 Build locked dependencies with `cargo test --locked -p tofu-runtime --test sse`,
@@ -120,7 +120,7 @@ that boundary. Keep the original text, tool metadata, ordering, classification
 precedence and empty-argument defaults. The generated Python contract remains
 the classification authority. No pool, queue, dependency or durable format changes.
 
-`tests/provider.rs` verifies scalar boundaries, cancellation/finish/tool precedence,
+the owning crate's test suite verifies scalar boundaries, cancellation/finish/tool precedence,
 large arguments and compact retained capacity after multiple deltas; neighboring
 Anthropic/Responses/HTTP tests exercise the same completion owner. Verify default
 and `--no-default-features` provider tests because JSON map ordering differs.
@@ -153,7 +153,7 @@ without releasing growth slack retains more memory after fragmented responses.
 ## Native runtime artifact boundary
 
 Problem: the Rust runtime was executable only from build/checkouts. Decision:
-`scripts/build_native_runtime.py` produces a standalone transient runtime archive
+`scripts/` produces a standalone transient runtime archive
 from the locked Cargo workspace. Root VERSION names the application artifact;
 member Cargo.toml names its internal crate version. Contracts and licenses travel
 with the binary; deterministic member hashes and installed native checks guard
@@ -222,7 +222,7 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 
 | Source owner | Distribution | Runtime role | Version authority |
 |---|---|---|---|
-| repository root, `tofu_agent/`, selected `lib/` | `tofu-agent` | application source composition plus embeddable/headless agent | root `pyproject.toml` and `VERSION` |
+| repository root, `packages/tofu-agent-runtime/`, selected `lib/` | `tofu-agent` | application source composition plus embeddable/headless agent | root `pyproject.toml` and `VERSION` |
 | `packages/tofu-db/` | `tofu-db` | certified, selectable personal storage engine (not the default backend) | member `Cargo.toml` |
 | `packages/tofu-storage-client/` | standalone client crate, not shipped | storage.v2 client plus pure retry/deadline decision tables; not wired into the serving app | member `Cargo.toml` |
 | `packages/tofu-search/` | `tofu-search` | standalone, lazily loaded search/fetch capability | member `pyproject.toml` |
@@ -238,10 +238,10 @@ see [SDK project retirement](DEVELOPER_RUNTIME.md) for the lifetime boundary.
 | `packages/tofu-workspace/` | standalone prototype | native immutable workspace revisions, WIP and checkout; no application/Git dependency | [`NATIVE_WORKSPACE.md`](NATIVE_WORKSPACE.md) |
 | `packages/tofu-runtime/` | `tofu-native` archive | transient native GNU/Linux agent/stdin composition | root `VERSION`; member crate `Cargo.toml` |
 | `packages/tofu-agent-runtime/` | `tofu-agent-runtime` | external vendor agent runtime contracts, context handoff and Codex app-server / ACP adapters; no conversation or storage authority | member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-agent-runtime/AGENTS.md) |
-| `packages/tofu-desktop/` | `tofu-desktop-cli` binary | desktop bridge state authority: agent registration/liveness, command queue and claims, pending long-poll ordering, result/stream settlement, device listing/matching/resolution, permission refusal plans, disconnect/lost-claim settlement and session stream frames; `lib/desktop/bridge.py` is its thin JSON-lines RPC facade | member `Cargo.toml`; [remote execution](modules/remote_execution.md) |
+| `packages/tofu-desktop/` | `tofu-desktop-cli` binary | desktop bridge state authority: agent registration/liveness, command queue and claims, pending long-poll ordering, result/stream settlement, device listing/matching/resolution, permission refusal plans, disconnect/lost-claim settlement and session stream frames; `packages/tofu-runtime-ops/` is its thin JSON-lines RPC facade | member `Cargo.toml`; [remote execution](modules/remote_execution.md) |
 | `packages/tofu-resource-fabric/` | `tofu-fabric` binary | Resource Fabric 2.0 Rust authority: 7-dimension manifest & delta sync, Network Fabric reachability/exports, Resource Graph projection, 5D joint placement, `tofu://` workspace resolution, SSH execution/discovery, service topology, file-version checks and execution receipts; no second registry or task authority | member `Cargo.toml`; [resource fabric](modules/resource_fabric.md) |
 | `packages/tofu-cli/` | `tofu` binary | unified single Rust CLI binary: in-process `tofu manager` lifecycle supervisor, native `tofu ctl` (`serverctl.py` replacement) & `tofu doctor` (`healthcheck.py` replacement), `tofu version`, and fail-closed `exec` dispatcher for standalone Rust subsystem binaries | root `VERSION`; member `Cargo.toml`; [`AGENTS.md`](../packages/tofu-cli/AGENTS.md) |
-| `packages/tofu-overleaf-mcp/` | `tofu-overleaf-mcp` | optional isolated Overleaf artifact producer | package `pyproject.toml` |
+| packages/tofu-overleaf-mcp/ | `tofu-overleaf-mcp` | optional isolated Overleaf artifact producer | package `pyproject.toml` |
 | `packages/tofu-environments/` | `tofu-environments` | optional generic image/workspace SDK and native plugin | package `pyproject.toml` |
 | `plugins/tofu-trading/` | `tofu-trading` | optional application plugin discovered through entry points | member `pyproject.toml` |
 
@@ -283,7 +283,7 @@ and source snapshot. Its sibling dependencies retain their own workspace
 inheritance. Alternatives rejected: deleting ancestor manifests can affect
 unowned files; rewriting only the staged manifest breaks source attestation.
 Real Cargo workspace-discovery regressions cover clean and legacy cache layouts
-in `tests/server/test_native_engine_root_inputs.py`.
+in the owning crate's test suite.
 Problem: Cargo assigns a crate to the nearest ancestor `[workspace]` that does
 not exclude it, so the root manifest claimed third-party crates that uv builds
 from sdists under the launcher cache (`data/mcp-cache/uv/sdists-*`, e.g.
@@ -295,7 +295,7 @@ prefix). Alternatives rejected: an empty `[workspace]` per sdist would edit
 third-party sources inside a reconstructible cache; moving launcher caches out
 of `data/` would change the writable-cache contract that MCP and commands
 share; per-launcher Cargo environment overrides would leave command builds
-captured. `tests/mcp_protocol/test_mcp_launcher_cargo_workspace.py` runs real
+captured. the owning crate's test suite runs real
 `cargo metadata` over the actual root manifest for both layouts.
 The runtime foundation is a development artifact; its [guide](../packages/tofu-runtime/README.md)
 names the implemented physical executor and remaining domain integrations.
@@ -309,10 +309,10 @@ with their own member `Cargo.toml`; the Python retirement removed their optional
 PyO3 bindings. Its standard-library-only C ABI
 loads on the first repository-ranking call and retains one immutable binding.
 The application prefers a verified installed wheel and uses the dependency-free
-Python kernel (`lib/repo_map/_python_rank.py`) when the component is absent or
+Python kernel (`lib/repo_map/`) when the component is absent or
 invalid. Graphs and Rust buffers are call-local.
 Build and install a wheel into an isolated target, then run the native graph
-oracle and `tests/repo_map/test_native_rank.py` with that target on `PYTHONPATH`.
+oracle and the owning crate's test suite with that target on `PYTHONPATH`.
 Docker builds compile this standalone wheel once and install it into all three
 role environments. Compiler tools stay in the builder; final images carry only
 the wheel and `libgcc-s1`. `python -m tofu_repo_kernel` certifies the installed
@@ -323,10 +323,8 @@ application's lazy selector to activate the native backend.
 Published metadata continues to contain normal version ranges, so every wheel
 remains independently installable. Run the smallest member tests first:
 
-```text
-uv run --package tofu-search pytest packages/tofu-search/tests
-uv run --package tofu-trading pytest plugins/tofu-trading/tests
-python3 scripts/check_monorepo.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 Release/build commands in Makefile, package scripts, CI workflows and the
@@ -404,7 +402,7 @@ metadata. Alternatives rejected: changing only tags or package metadata leaves
 installed clients reporting another release; `export.py --bump` alone updates
 only `VERSION` and cannot prepare a complete release.
 
-`scripts/check_monorepo.py` owns the shared `check_release_identity(root, tag=...)`
+`scripts/` owns the shared `check_release_identity(root, tag=...)`
 gate. Its normal repository check, public artifact tests, frozen export gate and
 developer-runtime release workflow use that same owner. It compares `VERSION`
 with application and SDK metadata, both SDK runtime constants, the root
@@ -414,7 +412,7 @@ workspace packages with independent release versions are outside this group.
 Malformed, missing or ambiguous identity inputs fail with their source path.
 SDK identity leaf modules contain only documentation and one literal constant.
 After preparing the metadata, run
-`python3 scripts/check_monorepo.py --release-identity --tag v<version>`, build and
+`python3 scripts/ --release-identity --tag v<version>`, build and
 test installed SDK artifacts, then commit before freezing the source ref.
 Alternatives rejected: separate inline CI assertions already omitted runtime
 and lockfile identities; silently synchronizing during export would alter the
@@ -495,7 +493,7 @@ linearizing full branch snapshots silently reverts unrelated branch changes.
 
 Release publication prepares and commits all version metadata first. Use
 `export.py --release` for the prepared version, never a late `--bump` after a
-source SHA or candidate gate was frozen. `scripts/release_open.sh` publishes the
+source SHA or candidate gate was frozen. `scripts/` publishes the
 same gated candidate, and push/tag failures remain failures; immutable published
 tags are not moved to repair metadata drift. Publication disables implicit
 follow-tags so only the explicitly admitted branch and release-tag refspecs
@@ -511,7 +509,7 @@ coordination check skips when its deliberately unshipped export package is absen
 tests stay with their excluded adapters; portable measurement and qualification
 helpers remain available to the public tests that exercise them.
 The export test-surface gate (`export_pkg/_verify.py`, mirrored by
-`tests/export/test_export_open_surface_projection.py`) follows module-scope
+the owning crate's test suite) follows module-scope
 imports and literal repository-root `importlib.util.spec_from_file_location`
 loads. Problem: measurement self-checks read their helper at fixture setup, so
 six shipped tests path-loaded dropped `benchmarks/` files that only an
@@ -552,7 +550,7 @@ whose specs predate it, so the link kept `-dynamic-linker` while still using
 musl's `rcrt1.o`: the kernel then also mapped `ld-musl` over the self-relocating
 crt and `_start_c` faulted before `main` (x86_64-musl release smoke, exit -11;
 aarch64 musl and macOS never linked that way). Decision:
-`scripts/build_tofudb_prebuilt.py` pins
+`scripts/` pins
 `-C target-feature=+crt-static -C relocation-model=static` for every musl triple
 and refuses to package an artifact whose ELF header still declares a program
 interpreter. Alternatives: upgrading the runner's musl leaves every other 1.2.2
@@ -620,7 +618,6 @@ checkout-local `.tofu_env.json`; if that marker deliberately selects an
 external Conda environment, keep it only when that environment does not carry
 editable installs from the retired sibling repositories.
 
-```text
 python3 scripts/migrate_checkout_path.py --old-root /old/chatui --new-root /new/tofu
 python3 scripts/migrate_checkout_path.py --old-root /old/chatui --new-root /new/tofu --apply
 git worktree repair
@@ -637,15 +634,15 @@ Public exports retain benchmark helpers imported by shipped tests and build
 generators referenced by package scripts. Remaining benchmark experiments and
 maintainer diagnostics stay private through the export keeper registry.
 Public exports retain the frontend build checks and generators referenced by `package.json`;
-`tests/desktop/test_desktop_release_prerequisites.py` verifies their inclusion.
+the owning crate's test suite verifies their inclusion.
 
-`tofu_workers/` ships with the Python wheel under the existing `tofu*` package rule. It owns the standard-library-only demand thread lifecycle used by the agent adapter and independent copy helper; it has no storage/configuration imports.
+`packages/tofu-execution-host/` ships with the Python wheel under the existing `tofu*` package rule. It owns the standard-library-only demand thread lifecycle used by the agent adapter and independent copy helper; it has no storage/configuration imports.
 
 
 Standalone search worker ownership — Problem: fixed library pools and MCP's
 four-call limiter queued independent requests, while importing the app worker
 adapter would break standalone installation. Decision: the standard-library
-`tofu_workers/executor.py` also owns the standalone facade; a deterministic
+`packages/tofu-execution-host/` also owns the standalone facade; a deterministic
 generator emits a private, namespaced copy inside `tofu-search`, checked for
 byte drift and shipped with the existing MIT notice. There is one maintained
 implementation and no runtime path outside the package. All eligible engine,

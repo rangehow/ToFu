@@ -60,7 +60,8 @@ pub fn read_desktop_codex_reference(
         return None;
     }
     let stored = read_codex_store(config)?;
-    let checked = codex_shared_validate_reference(&stored["codex_shared_reference"], personal_owner);
+    let checked =
+        codex_shared_validate_reference(&stored["codex_shared_reference"], personal_owner);
     if checked["ok"] != true || checked["kind"] != "desktop" {
         return None;
     }

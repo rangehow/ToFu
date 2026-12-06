@@ -6,7 +6,10 @@
 checkpoints and compaction admission. The production execution host
 (`packages/tofu-execution-host`) invokes the engine for a storage-owned
 attempt. `src/engine/serve.rs` composes the worker, provider transport,
-active Turn registry and private command-control interface.
+active Turn registry and private command-control interface. Personal
+Antigravity execution (`src/engine/serve/antigravity.rs`) uses
+`tofu_oauth::antigravity` for the non-secret CLI/account checks; the OAuth
+crate owns that provider metadata.
 
 - `session.rs` owns ordered model and tool rounds. Keep execution effects,
   cancellation, receipts and replay in that owner.

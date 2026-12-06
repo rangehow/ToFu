@@ -8,7 +8,7 @@ use crate::{
     network::{http_service, place_network, public_page::PublicPage, service_exports::DataClassification, NetworkPlacementRequest},
     placement::{PlacementDecision, PlacementRequest},
     policy::{OperationKind, PlacementPolicy},
-    workspace::{locate, logical_workspace_uri, resolve_workspace_uri_for, LocatedPath, WorkspaceMode, WorkspaceRequirements, WorkspaceSelector},
+    workspace::{locate, logical_workspace_uri, parse_workspace_uri, resolve_workspace_uri_for, LocatedPath, WorkspaceMode, WorkspaceRequirements, WorkspaceSelector},
     workspace_execution::WorkspaceExecutionApproval,
     Inventory, NodeId, ResourceId, ServiceId, WorkspaceId,
 };
@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 pub fn schema() -> Value {
     let mut workspace_move = WorkspaceMoveSelection::schema(
-        "Check a move and its execution prerequisites. Omit destination_node to find a different node that meets all required runtimes and services. The automatic search accepts workspace, alias and workspace_exec. If workspace_move.state is network_approval_required, review the destination's service access and repeat the same placement request after approval. Use workspace_move.review_request when present to open the move review.",
+        "Check a move and its execution prerequisites. Omit destination_node to find a different node that meets all required runtimes and services. The automatic search accepts workspace, alias and workspace_exec. When network access needs approval, use workspace_move.recheck to keep the same placement and requirements after approval. Use workspace_move.review_request when present to open the move review.",
     );
     workspace_move["required"] = json!(["workspace"]);
     json!({
@@ -110,6 +110,17 @@ impl WorkspaceMoveRequirements<'_> {
             None => saved.command_services(),
         }
     }
+
+    pub fn recheck(&self, pinned_selection: Value) -> Value {
+        let mut request = json!({"workspace_move": pinned_selection});
+        if let Some(runtimes) = self.runtimes {
+            request["runtimes"] = json!(runtimes);
+        }
+        if let Some(services) = &self.services {
+            request["services"] = json!(services.addresses());
+        }
+        request
+    }
 }
 
 pub struct WorkspaceAlternatives {
@@ -149,6 +160,27 @@ impl AdviceRequest {
     pub fn parse(input: &Value) -> Result<Self> {
         serde_json::from_value(input.clone())
             .map_err(|_| FabricError::invalid("Invalid resource placement requirements."))
+    }
+
+    pub fn parse_workspace_move_recheck(input: &Value) -> Result<Self> {
+        let request = Self::parse(input)?;
+        let invalid = || FabricError::invalid("Use the pinned recheck from the workspace move preflight.");
+        let Some(WorkspaceMovePlacement::Selected(selection)) = request.workspace_move.as_ref() else {
+            return Err(invalid());
+        };
+        if selection.placement_digest.as_ref().is_none_or(|digest| {
+            digest.len() != 64 || !digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+            || selection.destination_directory.as_ref().is_none_or(|id| crate::ids::validate_alias(id).is_err())
+            || crate::ids::validate_alias(&selection.destination_node).is_err()
+            || !parse_workspace_uri(&selection.workspace).is_ok_and(|(_, _, path)| path.is_empty())
+            || selection.destination_path.is_some()
+            || selection.alias.is_some()
+        {
+            return Err(invalid());
+        }
+        request.workspace_move()?;
+        Ok(request)
     }
 
     pub fn has_shared_network_requirements(&self, config: &serde_json::Map<String, Value>) -> bool {

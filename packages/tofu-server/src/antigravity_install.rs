@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha512};
 use tempfile::{NamedTempFile, TempDir};
-use tofu_core_utils::antigravity::find_cli;
+use tofu_oauth::antigravity::find_cli;
 use tofu_oauth::flow_manager::parse_antigravity_release;
 use tokio::{io::AsyncWriteExt, time::Instant};
 

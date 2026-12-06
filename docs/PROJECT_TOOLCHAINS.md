@@ -1,9 +1,9 @@
 # Project toolchains: persistent, declared, automatic
 
-Owner: `lib/project_mod/toolchains.py`. Applied by
-`lib/project_mod/run_command.py::_get_cmd_env` next to the shared tool paths
+Owner: `packages/tofu-project/`. Applied by
+`packages/tofu-project/::_get_cmd_env` next to the shared tool paths
 (`process_environment.apply_tool_paths`), after `bind_runtime_base`.
-Specifications: `tests/project_mod/test_project_toolchains.py` and
+Specifications: the owning crate's test suite and
 `test_verification_toolchains.py`.
 
 Isolated `make test` / landing verification applies the **frozen checkout's**
@@ -30,7 +30,6 @@ Commit the file: a Worker's isolated checkout carries it, so Workers get the
 same PATH without knowing the project. Example (the knowledge project's
 `texlive2026` + `poppler` is the first migration; install paths elided here):
 
-```json
 {
   "version": 1,
   "toolchains": {
@@ -133,7 +132,7 @@ For offline provisioning from an existing verified cache, use
 No test downloads or repairs the persistent fixture. Missing or corrupt assets
 fail rather than disabling embedding checks.
 
-`tests/slides/conftest.py` verifies all pins and copies bytes (never hardlinks)
+the owning crate's test suite verifies all pins and copies bytes (never hardlinks)
 into a disposable per-session cache, then redirects the font cache owner for
 slide tests. Production cache paths are neither read nor written by tests.
 This keeps real MiSans embedding/rendering checks without vendoring 19.5 MB
@@ -160,14 +159,8 @@ an excuse to install into the task's TMPDIR.
 
 Portable use from a checkout with its declared Python dependencies:
 
-```sh
-# Set the registry's location to this host's existing persistent TeX Live prefix.
-PYTHONPATH="$PWD" .venv/bin/python3 -m lib.project_mod.toolchains install texlive2026
-# Or target that same persistent prefix explicitly:
-PYTHONPATH="$PWD" .venv/bin/python3 scripts/install_document_tex_packages.py \
-  --location /your/persistent/toolchains/texlive2026
-PYTHONPATH="$PWD" .venv/bin/python3 -m pytest -q -rs \
-  tests/paper/test_latex_layout.py tests/project_mod/test_document_tex_install.py
+> Historical Python verification command (retired 2026-12-04).
+> Use the owning crate's `cargo test` command from `PACKAGE_MAP.md`.
 ```
 
 For a genuinely new host, bootstrap TeX Live once using the already-provisioned
@@ -181,7 +174,7 @@ not require or pretend to install proprietary Windows SimSun/KaiTi fonts.
 
 The production launcher's model-free slide integration fixture also copies the
 same verified MiSans assets to its own test cache. This covers isolated launcher
-verification as well as tests under `tests/slides/`.
+verification as well as tests under the owning crate's test suite.
 
 Measured provisioning footprint (2026-11-18): the three MiSans fixture files
 occupy 19,530,468 bytes; the 51 staged CTAN package archives occupy 96,916,264

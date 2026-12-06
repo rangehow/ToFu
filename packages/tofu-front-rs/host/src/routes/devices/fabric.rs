@@ -688,11 +688,12 @@ pub(super) async fn get_network_route(
 }
 
 /// Check the saved dependencies against a proposed workspace destination.
-pub(super) async fn get_workspace_move(
+pub(super) async fn workspace_move_preflight(
     routes: &NativeRoutes,
     method: &Method,
     path: &str,
     query: Option<&str>,
+    input: Option<(&HeaderMap, &[u8])>,
     principal: Option<&AuthContext>,
     request_id: &str,
 ) -> Response<BoxBody> {
@@ -705,33 +706,43 @@ pub(super) async fn get_workspace_move(
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (routes, owner, query);
+        let _ = (routes, owner, query, input);
         v4_problem_with_code(method, StatusCode::NOT_IMPLEMENTED, "no_access_path",
             "Workspace move checks require a Linux Home.", path, request_id)
     }
     #[cfg(target_os = "linux")]
     {
         use tofu_resource_fabric::{error::codes, placement_advice::AdviceRequest, workspace::parse_workspace_uri};
-        let invalid = || v4_bad_request(method, "Provide one workspace binding address and optional destination.",
-            path, request_id);
-        let mut selector = Map::new();
-        for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
-            let value = match (key.as_ref(), value.trim()) {
-                ("workspace", uri) if parse_workspace_uri(uri).is_ok_and(|(_, _, relative)| relative.is_empty()) => json!(uri),
-                ("destination_node", node) if !node.is_empty() => json!(node),
-                ("workspace_exec", "true") => json!(true),
-                ("workspace_exec", "false") => json!(false),
-                _ => return invalid(),
+        let request = if let Some((headers, body)) = input {
+            let payload = match parse_json_body(body, headers, true, true, Some(&["workspace_move", "runtimes", "services"])) {
+                Ok(value) => value,
+                Err(message) => return v4_bad_request(method, &message, path, request_id),
             };
-            if selector.insert(key.into_owned(), value).is_some() {
+            AdviceRequest::parse_workspace_move_recheck(&Value::Object(payload))
+        } else {
+            let invalid = || v4_bad_request(method, "Provide one workspace binding address and optional destination.",
+                path, request_id);
+            let mut selector = Map::new();
+            for (key, value) in url::form_urlencoded::parse(query.unwrap_or_default().as_bytes()) {
+                let value = match (key.as_ref(), value.trim()) {
+                    ("workspace", uri) if parse_workspace_uri(uri).is_ok_and(|(_, _, relative)| relative.is_empty()) => json!(uri),
+                    ("destination_node", node) if !node.is_empty() => json!(node),
+                    ("workspace_exec", "true") => json!(true),
+                    ("workspace_exec", "false") => json!(false),
+                    _ => return invalid(),
+                };
+                if selector.insert(key.into_owned(), value).is_some() {
+                    return invalid();
+                }
+            }
+            if !selector.contains_key("workspace") {
                 return invalid();
             }
-        }
-        if !selector.contains_key("workspace") {
-            return invalid();
-        }
-        let Ok(request) = AdviceRequest::parse(&json!({"workspace_move": selector})) else {
-            return invalid();
+            AdviceRequest::parse(&json!({"workspace_move": selector}))
+        };
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => return v4_bad_request(method, &error.message, path, request_id),
         };
         match routes.advise_resource_placement(owner, request).await {
             Ok(mut result) => {
@@ -741,6 +752,7 @@ pub(super) async fn get_workspace_move(
                 };
                 if !principal.is_some_and(|p| p.has_scope("admin")) {
                     movement.remove("review_request");
+                    movement.remove("recheck");
                     if let Some(network) = movement.get_mut("network").and_then(Value::as_object_mut) {
                         network.remove("service_reviews");
                     }

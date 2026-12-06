@@ -111,7 +111,7 @@ channel forces one structural write before later deltas use text-only patches.
 Otherwise a missing block can cause a render gap or a full-snapshot loop.
 
 An admitted Goal phase seals its own live `segments` and `toolRounds` through
-`lib/agent_core/output_settlement.py`, rather than rebuilding streamed history
+`packages/tofu-agent-core/`, rather than rebuilding streamed history
 from a bounded completion preview. Recorded reasoning, narration, full results,
 and block identities survive resets and terminal settlement; completion may
 append genuinely new output or extend a cumulative prefix. Occurrences match
@@ -208,7 +208,7 @@ conversation identity. Streams subscribe before their first replay. An unchanged
 watch cursor needs no replay query: quiet stream heartbeats report the last
 delivered cursor, while reconnect and invalidation resume canonical replay.
 
-The offline specification `tests/chaos/test_client_transcript_continuation.py`
+The offline specification the owning crate's test suite
 opens and closes a client read stream before a benign local fixture tool runs,
 then reconnects with `Last-Event-ID` after settlement. Applying retained patches
 must reproduce the canonical snapshot with one ordered tool occurrence and one
@@ -218,14 +218,14 @@ Messages, Chat Completions and Responses through the same public-v4/disposable
 SQLite composition and assertions. This does not certify server successor recovery,
 browser rendering, real provider behavior, or extension acknowledgements.
 
-The test-only [`ScriptedProvider`](../../tests/chaos/fake_provider.py) and
-[route installer](../../tests/chaos/client.py) accept an explicit protocol while
+The test-only `ScriptedProvider` and
+route installer accept an explicit protocol while
 preserving Anthropic as their default. Chat/Responses support is deliberately
 limited to ordinary streaming text, tool and held pre-tool steps; the existing
 Anthropic fault matrix is not cross-transport evidence. The held Chat/Responses
 connection writes an SSE comment, not a premature completion, before release.
 Their ordinary wire encoder is extracted from and shared with the
-[CLI fixture](../../tests/tofu_agent/test_headless_protocol_file_parity.py), not a
+CLI fixture, not a
 second agent or sync harness. Request observations retain deep-copied wire bodies
 and protocol-normalized tool outputs. The initial subscription must not change the
 held request history; after settlement exactly two model calls (hold, final text)
@@ -235,7 +235,7 @@ and local; production adapters, deterministic selection and release gates are
 unchanged.
 
 This fixture requires `npm run build:frontend` in its executing checkout before
-running `.venv/bin/python3 -m pytest -q tests/chaos/test_client_transcript_continuation.py`.
+running the owning crate's test suite.
 The named-file `landing_verification record` entrypoint executes a private committed
 checkout rather than that built checkout; its current dependency bridge does not
 carry the ignored frontend graph. A missing-graph setup error from that entrypoint
@@ -260,14 +260,13 @@ publishes `recovering` with retry evidence instead of returning to
 `connecting`; the Surface therefore shows the recovery notice and the server's
 recorded reason rather than an empty pane that looks like a slow load. A
 successful snapshot clears that failure. The cold-open probe and its before /
-after numbers live in `docs/evidence/frontend-experience-20261126/`.
+after numbers live in Git history
 
 Verify `test_conversation_sync_diagnostic_payload.py`,
 `test_conversation_stream_heartbeat.py`, `conversation-sync.test.ts`, and
 `conversation-activity.test.ts`, alongside Inspector wire/detail and stream
 ownership tests.
 
-```text
 generated command DTO
   → routes/conversation_sync_v3.py
   → ConversationTurnCommandService
@@ -312,9 +311,9 @@ Memory scales with loaded entities/lanes, not the number of streamed events.
 Rejected: full copies (linear writes), mutable state (lost isolation), and
 prototype/event chains (history retention or compaction stalls).
 Specs: `entity-record.test.ts`, `turn-state-sharing.test.ts`, `view-model/selection-deltas.test.ts`;
-browser: `tests/visual/test_visual_streaming_state.py`.
-Paired offline diagnostics: `benchmarks/turn_state_measure.mjs`,
-`benchmarks/turn_selection_measure.mjs`, `benchmarks/turn_index_measure.mjs`.
+browser: the owning crate's test suite.
+Paired offline diagnostics: `benchmarks/`,
+`benchmarks/`, `benchmarks/`.
 Client DOM measurements and shell receipt caching: [rendering performance](../TURN_RENDERING_PERFORMANCE.md); offline reducer clocks alone never admit DOM/startup/I/O latency.
 
 Live patch mirrors share one string. Problem: a live patch carries every
@@ -368,7 +367,7 @@ tried to advance the grant backward and repeatedly failed its predecessor fence.
 Decision: both pair creation and attempt creation bind only a current replay;
 fresh acceptance still binds before dispatch. Relaxing the repository evidence
 fence would allow stale commands to replace live execution. Spec:
-`tests/project_mod/test_project_dispatch_runtime.py`.
+the owning crate's test suite.
 
 An owner-originated successor of a dispatched Worker Turn resolves and validates
 the existing assignment through `admission.turn_dispatch` before acceptance,
@@ -378,7 +377,7 @@ task. This also repairs association after an older unbound browser attempt.
 Synthetic callers retain their identity and must match the explicit grant.
 Request-only config and guidance-response validation precedes binding lookup,
 preserving authored 400 errors even when the requested Turn does not exist.
-Spec: `tests/conversation/test_worker_attempt_real_start.py`.
+Spec: the owning crate's test suite.
 
 Stop commits cancellation before acknowledging it. Unentered work settles
 without constructing an executor or requiring an execution grant that may
@@ -411,8 +410,7 @@ read at those three entry points. Alternatives rejected: reusing that watermark
 (every attempt Stop moves it, which would fence queued turns), forwarding the
 fence over execution control (lost on restart and held per process), and a
 time-bounded sweep (keeps the scan and still kills attempts started inside the
-window). Specs: `tests/conversation/test_durable_default_dispatch.py`,
-`tests/conversation/test_conversation_command_abort.py`.
+window). Specs: the owning crate's test suite.
 
 **Alternatives considered:** spawning locally after a missing acknowledgement
 can duplicate effects; retaining a separate conversation queue duplicates the
@@ -423,14 +421,14 @@ common owners.
 | Concern | Owner |
 |---|---|
 | Paths, DTOs, events, retries, health policy | `contracts/conversation_sync_v3.yaml` |
-| Contract generation | `scripts/gen_conversation_sync_contract.py` |
-| HTTP/auth adapter | `routes/conversation_sync_v3.py` |
-| Command policy | `lib/conversation_sync/command_service.py` |
-| Proposed-plan and execution-handoff documents | `lib/plan_contract.py` |
-| Snapshot/replay service | `lib/conversation_sync/service.py` |
-| Repository protocol | `lib/conversation_sync/repository.py` |
-| Atomic durable operations | `lib/storage_authority_sql/operations_pkg/_turns.py` (facade over `_turns_{core,read,write,lifecycle,events,branch}.py`) |
-| Post-commit wake | `lib/conversation_sync/broker.py` |
+| Contract generation | `scripts/` |
+| HTTP/auth adapter | `packages/tofu-front-rs/host/src/routes/` |
+| Command policy | `packages/tofu-conversation-sync/` |
+| Proposed-plan and execution-handoff documents | lib/plan_contract.py |
+| Snapshot/replay service | `packages/tofu-conversation-sync/` |
+| Repository protocol | `packages/tofu-conversation-sync/` |
+| Atomic durable operations | `packages/tofu-sql-authority/` (facade over `_turns_{core,read,write,lifecycle,events,branch}.py`) |
+| Post-commit wake | `packages/tofu-conversation-sync/` |
 | Browser cursor/SSE/recovery | `frontend/src/core/conversation-sync.ts` |
 | Browser page-wide stream transport | `frontend/src/core/conversation-event-multiplexer.ts` |
 | Browser authenticated owner lifecycle | `frontend/src/core/current-user.ts` |
@@ -578,7 +576,7 @@ progress the reader actually wanted to keep.
 **Decision:** the conversation continues; the *receipt* is what stays
 incomplete. Every turn the conversation command dispatches — ordinary chat,
 Goal Mode and Flow, including their continuations, recoveries and resumes —
-carries `_unknownUsagePolicy: 'continue'` (`lib/conversation_sync.command_service`),
+carries `_unknownUsagePolicy: 'continue'` (`packages/tofu-conversation-sync/`),
 and `ExecutionBudget` reads it: unconfirmed consumption keeps its paid lower
 bound, stays `usage_complete: false` in every receipt and allowance snapshot,
 and no longer blocks `reserve_model`, dispatch validation or tool admission.
@@ -602,7 +600,7 @@ separate decision).
 Settlement therefore advertises the ordinary resumes for an incomplete turn,
 including one whose conversation account recorded
 `execution_token_usage_unknown` (`source: execution-budget`): that refusal
-cannot recur. `lib/turn_lifecycle._settlement` hides them only for producers
+cannot recur. `packages/tofu-turn-lifecycle/` hides them only for producers
 that refuse independently of the policy — the native model account
 (`source: native`) and delegated swarm recovery (`source: swarm-recovery`) —
 where a resume would die on its first call again. `UsageRecoveryBudget` and this
@@ -659,8 +657,8 @@ than inventing an error, and historical retry/compaction rows never receive it.
 **Alternatives rejected:** resuming the unknown checkpoint bypasses its financial
 fence; ordinary createTurn lacks source-revision/confirmation policy; a second
 recovery queue or ledger duplicates existing ownership. Specs:
-`tests/conversation/test_usage_recovery.py`, renderer `usage-recovery-notice.test.ts`
-and `tests/visual/test_visual_usage_recovery_actions.py`.
+the owning crate's test suite, renderer `usage-recovery-notice.test.ts`
+and the owning crate's test suite.
 
 ### Live human-guidance acceptance
 
@@ -744,7 +742,7 @@ status, command, result preview, and truncation flag. Finished does not imply
 exit success. Queue membership means delivery is not yet confirmed. Model-facing
 content remains unchanged; the browser renders typed evidence instead of its
 notification wrapper. Both queue-list and snapshot readers use the shared pure
-`lib/background_command_projection.py` projection. Specs include
+lib/background_command_projection.py projection. Specs include
 `test_background_completion_queue_projection.py` and `test_background_completion_ui.py`.
 New completion rows have passive `background_receipt` kind and never start a
 Turn individually. Earlier `workflow_step` completion rows remain readable and
@@ -901,18 +899,18 @@ explicit, and Sidecar includes its repair delta in the next committed structural
 patch. Settled legacy reads keep their existing compatibility normalization.
 Specs: `test_live_snapshot_and_command_bases_replay_without_duplicate_narration`
 checks every replay revision from early snapshots, with stale text/thinking mirrors
-and cold producer caches. `tests/e2e/test_e2e_pending_narration.py` holds the early
+and cold producer caches. the owning crate's test suite holds the early
 command and tool-execution windows open in Chromium, then checks cold reload.
 It is included in `make test-e2e`, not just the wider visual tier.
 
 Persisted turns decode fail-closed: a stored shape the schema no longer
 accepts raises `ContractViolation` instead of silently mis-rendering.
 Declared legacy shapes cross the boundary only through
-`TURN_READ_ADAPTERS` in `lib/conversation_sync/service.py` — the explicit,
+`TURN_READ_ADAPTERS` in `packages/tofu-conversation-sync/` — the explicit,
 ordered registry of copy-on-write lifts (today: pre-`attemptId` client
 observations). Every registered adapter is pinned by a legacy fixture
 under `contracts/fixtures/sync_v3/` that must fail raw decode and pass
-after adaptation (`tests/conversation_sync/test_wire_fixtures.py`); a shape without a
+after adaptation (the owning crate's test suite); a shape without a
 fixture is not an adapter.
 
 The endpoint defaults to `segmentPayload=full` and a complete Turn set for
@@ -1050,7 +1048,7 @@ the Store render that carries the page: the idle boundary painted over the old
 window first (a 34 px jump at the top) and a reader frame queued in between
 requested the page just read again. On a synthetic 28-Turn agent history read
 upward at 2400 px/s with the measured production latency profile
-(`tests/visual/test_visual_history_paging_latency.py`), the reader waited 3.3-3.4 s
+(the owning crate's test suite), the reader waited 3.3-3.4 s
 of 7.8-7.9 s at the loaded top across 27 one-Turn requests and saw 13 jumps.
 Small-Turn chats were unaffected only because the former rule (fetch once at most
 20 loaded Turns remain unmounted) happened to leave about 13 viewports above the
@@ -1108,7 +1106,7 @@ stream was down would stay visible); widening the recovery window server-side
 byte budget); holding the old DOM in the Surface (the display would disagree
 with the Store). Specifications: `frontend/src/core/turn-state.test.ts`,
 `frontend/src/core/turn-runtime-history-recovery.test.ts` and
-`tests/visual/test_visual_recovery_keeps_history.py`.
+the owning crate's test suite.
 
 **A retained range converges.** Problem: the re-read ran once, right after
 the snapshot, and returned unless a stream was open at that instant; a failed
@@ -1239,9 +1237,9 @@ SSE frames without dropping operations inside omitted keys leaves positional
 patches aimed at keys the base lacks (the reason this was rejected before); a
 second patch representation minted at commit would have to be produced and
 retained by both storage authorities. Specs:
-`tests/turn_lifecycle/test_turn_projection_provider_replay.py` (including
+the owning crate's test suite (including
 2,400 seeded random edits whose view patches apply to view bases) and
-`tests/conversation/test_conversation_sync_provider_replay.py`. The stream
+the owning crate's test suite. The stream
 transform costs about 3 us per text-delta change and 10 us per round append;
 that append's event fell from 63.5 to 25.3 KB in a 12 KB-signature sample.
 
@@ -1399,7 +1397,7 @@ the later tail into a branch lane rewrites lane/ordinal identity of settled
 rows in two stores and still hides them from the main view; refusing Continue
 whenever later Turns exist strands the interrupted Turn; a confirmation dialog
 over the delete keeps a destructive default one click away. Specs:
-`tests/storage_authority_sql/test_turns_delta_sync.py`
+the owning crate's test suite
 (`test_resume_preserves_later_lane_and_only_regenerate_discards_it`) and
 native `turn_tests.rs`
 (`resume_preserves_later_lane_and_only_regenerate_discards_it`).
@@ -1436,11 +1434,11 @@ refs are keyed by Turn, so it is a separate change on both stores; regenerating
 in place while keeping the later Turns leaves them answering replaced content;
 refusing every non-tail regenerate strands a legitimate edit of an older
 message; a browser-only dialog leaves every API and synthetic caller deleting
-silently. Specs: `tests/storage_authority_sql/test_turns_delta_sync.py`
+silently. Specs: the owning crate's test suite
 (`test_non_tail_attempt_*`, `test_turn_added_after_the_confirmation_*`), native
 `turn_tests.rs` (`non_tail_attempt_without_acknowledgement_never_loses_a_later_turn`,
 `attempt_refuses_an_acknowledgement_of_another_later_turn_closure`) and
-`semantic_executor_tests.rs`, `tests/conversation/test_nontail_resume_no_loss.py`
+`semantic_executor_tests.rs`, the owning crate's test suite
 and `frontend/src/conversation/application/later-turns-discard.test.ts`.
 
 Checkpoint settlement and resume use the same causal replay boundary as cold
@@ -1506,8 +1504,8 @@ merge (another conversation changing, tab return, reconnect) see a changed
 body for every visited conversation larger than its window, re-arm
 `_turnSnapshotRequired` and download the whole window again on the next click.
 A newer catalog revision still requires one snapshot. Specs:
-`tests/conversation_sync/test_catalog_hydrated_window_count.py` and the warm
-revisit budget in `tests/visual/test_visual_conversation_switch_paint.py`.
+the owning crate's test suite and the warm
+revisit budget in the owning crate's test suite.
 
 Server snapshot arrivals with the same explicit owner, conversation, and Turn
 window also share one Sidecar read and stable-segment projection inside an 8 ms
@@ -1580,7 +1578,7 @@ then reuses its exact UTF-8 JSON length plus the compact object wrapper. Existin
 minimum-size, net-savings, ambiguity and active-Turn rules remain unchanged.
 **Alternatives rejected:** TTL snapshots weaken freshness; skipping validation
 weakens integrity; character counts mismeasure escaped/Unicode wire bytes.
-`benchmarks/conversation_snapshot_cpu.py` compares frozen source with current
+`benchmarks/` compares frozen source with current
 code on synthetic data only. Its component timings exclude production storage,
 HTTP scheduling and durability and are not production latency certification.
 After generated-schema validation, the snapshot HTTP adapter uses compact
@@ -1647,8 +1645,8 @@ from an omitted field hides completeness; caching snapshots by Turn revision
 alone misses queue/settings/activity changes outside that projection version.
 Existing burst sharing continues to read fresh authority rather than adding
 such a cache. Verification lives in
-`tests/conversation/test_conversation_lazy_tool_results.py` and
-`tests/visual/test_visual_conversation_navigation_performance.py`.
+the owning crate's test suite and
+the owning crate's test suite.
 
 ## Atomic ordering
 
@@ -1675,7 +1673,7 @@ still interrupts the reader and releases its exact resources once.
 Alternative considered: coalescing only inside the loop callback leaves the
 loop's own callback queue unbounded; dropping durable changes is unacceptable.
 
-`benchmarks/conversation_wake.py --commits 10000` measures this lane offline
+`benchmarks/ --commits 10000` measures this lane offline
 with the observer loop paused, using disposable state and Python allocation
 tracing. On Python 3.12.13, a controlled before/after run scheduled 10,000 → 1
 wake callbacks, with peak traced allocation 2,403,333 → 804 bytes and hint
@@ -1705,7 +1703,7 @@ a silent replace instead of a conflict error. `ta_sync` measures ~8 µs/op
 after the change.
 
 Alternatives rejected: (a) slim events that reference the turn document —
-replay (`turn.sync.changes`), `lib/conversation_sync/service.py::changes`,
+replay (`turn.sync.changes`), `packages/tofu-conversation-sync/::changes`,
 and the browser reducer (`frontend/src/core/conversation-sync.ts`) all
 require the full `payload.turns` bytes on the hot path, so the payload is
 contractual; (c) deferring or batching the event write — replay cursors and
@@ -1741,7 +1739,7 @@ Head-only detection re-sent every later row there: one eviction in a full
 the run now restores; the scan stays linear. **Rejected:** a separate
 ring-buffer operation would change every consumer; general minimal edit
 scripts cost quadratic producer time on the hot path. Specs:
-`tests/turn_lifecycle/test_turn_projection_patch_windows.py` and the native
+the owning crate's test suite and the native
 `turn_projection_patch` tests.
 
 The two replay surfaces do not imply two durable AttemptEvent bodies. New
@@ -1800,7 +1798,7 @@ activity timeline by this fold; the original task event retains its preexisting
 owner-scoped payload and retention. Alternative rejected: using item text for
 deduplication merges repeated queries and can retain credentials; replaying only
 the latest progress tick loses failures after coalescing or reconnect. Specs:
-`tests/turn_lifecycle/test_batch_progress_projection.py` and
+the owning crate's test suite and
 `frontend/src/conversation/presentation/view-model/batch-progress.test.ts`.
 
 `projection.activityTimeline` is the bounded execution-history sidecar for one
@@ -1828,7 +1826,7 @@ tool loop erased the only transcript marker of an archived context while
 keeping display-filtered tool rows (a sampled three-hour Turn folded 541 rows,
 kept 96 hidden tool rows and dropped its single receipt). **Decision:** a full
 window evicts the oldest row of the lowest rank in
-`lib/turn_activity_timeline.py::_eviction_rank`: routine info status/model
+lib/turn_activity_timeline.py::_eviction_rank: routine info status/model
 beats, then the other display-filtered info rows, then rendered warnings, then
 errors and failed/switched outcomes, and compaction receipts (with the
 `compacting` beat they replace) last. The row/byte bounds and `droppedCount`
@@ -1836,7 +1834,7 @@ accounting are unchanged. **Rejected:** a separate receipt list outside the
 window adds a second sidecar and fold path for one row kind; exempting receipts
 from the byte budget makes the bound depend on the compaction count. Specs:
 the rank, byte-budget and long tool-loop cases in
-`tests/turn_lifecycle/test_turn_activity_timeline.py`.
+the owning crate's test suite.
 
 The per-generation-attempt timing document is the separate user-perceived
 latency authority; `projection.timingTrace` is its terminal mirror on the
@@ -1868,8 +1866,8 @@ execution's create-pair replay
 temporarily carries the handoff once. Thus the Plan-protocol peak is bounded by
 six worst-case plan texts plus small envelopes; both replay logs are TTL-pruned,
 and derived turn search is separately capped at 10,000 bytes. The executable
-Unicode serialization budget test is in `tests/tasks_pkg/test_plan_mode.py`; replay
-retention/reclaim contracts are in `tests/storage_authority_sql/test_attempt_event_retention.py`.
+Unicode serialization budget test is in the owning crate's test suite; replay
+retention/reclaim contracts are in the owning crate's test suite.
 
 ## Proposed plan and execution handoff
 
@@ -1948,7 +1946,7 @@ silently until some later snapshot. The same skip hit a live stream whose
 storage authority restarted underneath the API host, because the stream
 re-read from its in-memory sequence. WRITE-AMP-1's kill tests found it, and it
 reproduced on both authorities
-(`tests/conversation/test_conversation_sync_cursor_identity.py`). The engine
+(the owning crate's test suite). The engine
 fix, readers seeing only acknowledged commits, closes this one source. A
 restore, failover or a future gap can still reuse a sequence.
 
@@ -2081,7 +2079,7 @@ keep unbounded replay.
 every reconnect re-downloads the window on each transient proxy reconnect;
 compacted replay would add a second Turn-state representation; a client-side
 cutoff cannot see the server head and pays the backlog before deciding. Specs:
-`tests/conversation/test_conversation_sync_catch_up.py` and the catch-up
+the owning crate's test suite and the catch-up
 budget cases in `frontend/src/core/conversation-sync.test.ts`.
 
 Stream requests carry page-scoped `streamClientId` and monotonic
@@ -2129,7 +2127,7 @@ budget makes the seventh conversation wait; a WebSocket adds a second transport
 and lifecycle; a POST-created stream session adds server-side session state
 that this request-scoped response avoids. The bound is the request line, about
 185 URL-encoded bytes per stream with a lineage cursor: dozens of live
-conversations fit common 8 KB proxy limits. Specs: `tests/conversation/test_conversation_sync_multiplex.py`
+conversations fit common 8 KB proxy limits. Specs: the owning crate's test suite
 and `frontend/src/core/conversation-event-multiplexer.test.ts`.
 
 Conversation SSE has no per-principal count quota or shared capacity lease; new conversations
@@ -2195,12 +2193,12 @@ content is never read, and diagnostic evidence is never rewritten.
 every node; memoizing the walk per event needs a bound and still pays each
 first read; a smaller page moves the same cost into more pages.
 
-Measurement (`benchmarks/conversation_change_page_stall.py`, 300 Turns with
+Measurement (`benchmarks/`, 300 Turns with
 24 tool rounds each, 29,100 changes, 206 MB): per 500-change catch-up page
 the walk visited 53,228 values and rebuilt 13,252 containers, 26-28 ms of CPU
 (max 259 ms); after the change 0 and 0, 3-4 ms. One whole-log pass ran
 2,040/186/1 gen-0/1/2 collections before and 1,003/91/0 after. Specs:
-`tests/conversation/test_conversation_change_projection_work.py`.
+the owning crate's test suite.
 
 ### Settled-Turn projection reuse (not cached)
 
@@ -2256,8 +2254,7 @@ is never replayed or waited out, and no later read is dispatched. A response
 that had already arrived when the client left is still decoded (bounded by
 the page bound); commit watches rely on that delivery. Cancelled reads count
 as the `cancelled` storage RPC outcome, not as errors. Specs:
-`tests/conversation/test_conversation_change_page_bytes.py`,
-`tests/conversation/test_conversation_stream_page_cancellation.py`.
+the owning crate's test suite.
 
 **Alternatives rejected:** a fixed smaller row limit is a tuning number and
 stays unbounded in bytes; slicing pages in the API host still decodes the
@@ -2373,7 +2370,7 @@ conversation's live task has authoritative frames withheld on storage retries
 live authority inside the storage client, per the
 [client retry contract](../STORAGE.md#client-retry-contract)), the withheld
 frames themselves can never report it, so
-`routes/conversation_sync_v3.py` polls
+`packages/tofu-front-rs/host/src/routes/` polls
 `lib.tasks_pkg.manager.runtime.push_withheld_for_conv` and marks heartbeats
 `degraded` with reason `storage-write-wedged` (distinct from the read-side
 `storage-read-degraded`). The browser folds the flag into `TurnState`
@@ -2405,17 +2402,14 @@ Pin: `test_sync_events_stream_degrades_on_wedge_read_failures` and
 1. Edit `contracts/conversation_sync_v3.yaml`.
 2. Add or change the semantic storage operation and atomic change capture.
 3. Update `ConversationTurnCommandService`; keep routes stateless.
-4. Regenerate with `python3 scripts/gen_conversation_sync_contract.py`.
+4. Regenerate with `make contracts`.
 5. Consume only generated browser methods and types.
 6. Test wrong-owner access, CAS, idempotency, atomic replay, bounded payloads,
    reset recovery, cancellation, and disposal.
 7. Run generator check, TypeScript check, focused backend/browser tests, then
    the production frontend build.
 
-Executable contracts live primarily in `tests/conversation/test_conversation_sync_v3.py`,
-`tests/frontend/test_frontend_attempt_stream_vite.py`,
-`tests/turn_lifecycle/test_turn_command.py`, and
-`tests/storage/test_storage_authority_sql_contract.py`.
+Executable contracts live primarily in the owning crate's test suite.
 
 ## Conversation settings vocabulary
 
@@ -2440,7 +2434,7 @@ TypeScript type alone cannot check the retained JavaScript adopter or the
 Python resolver; deriving the vocabulary from the resolver would hide
 server-authored keys; keeping dead keys for compatibility keeps shipping state
 that no producer maintains. Specs:
-`tests/conversation/test_conversation_settings_contract.py` (resolver
+the owning crate's test suite (resolver
 vocabulary, catalog derivation, declared writers, private keys) and
 `frontend/src/conversation/application/conversation-settings-contract.test.ts`
 (snapshot keys, adopter reads, cache keys, reload round trip, partial/full
@@ -2448,7 +2442,7 @@ clearing).
 
 ## Catalog deletion evidence
 
-Sidebar reconciliation evicts an absent persisted shell only when the current response supplies a nonnegative safe-integer total equal to its valid, unique row count. A missing or malformed total, duplicate/invalid row, or partial page cannot prove deletion; an earlier response’s total is never reused for this decision. Local drafts remain. Confirmed deletion disposes the Turn runtime and cached metadata, then selects a remaining conversation or opens a fresh chat. `tests/conversation_sync/test_sync_digest_ghost_eviction.py` exercises the shipped catalog/invalidation adapters; `tests/conversation/test_conversation_catalog_load_runtime.py` checks response-local completeness evidence.
+Sidebar reconciliation evicts an absent persisted shell only when the current response supplies a nonnegative safe-integer total equal to its valid, unique row count. A missing or malformed total, duplicate/invalid row, or partial page cannot prove deletion; an earlier response’s total is never reused for this decision. Local drafts remain. Confirmed deletion disposes the Turn runtime and cached metadata, then selects a remaining conversation or opens a fresh chat. the owning crate's test suite exercises the shipped catalog/invalidation adapters; the owning crate's test suite checks response-local completeness evidence.
 
 Queue activation/cancellation are idempotent by durable re-execution, not by
 retaining the first full Turn response in the bounded command-receipt store.
@@ -2465,7 +2459,7 @@ request. Disposal aborts the active fetch, clears the backoff/deadline timer,
 releases single-flight waiters even if a port ignores cancellation, and blocks
 late catalog/cache publication. The typed loader owns these timers; the
 retained adapter forwards its signal without adding another timeout owner.
-`tests/conversation/test_conversation_catalog_lifetime.py` fault-injects stalled requests,
+the owning crate's test suite fault-injects stalled requests,
 stalled JSON, oversized retry headers, disposal and 304 recovery budgets.
 
 ## Authoring-round reasoning evidence
@@ -2487,7 +2481,7 @@ effort claim. See [rendering contract](../RENDER_CONTRACT.md#finish-tag-reasonin
 
 **Problem:** Studio/project setup and navigation restoration made filesystem
 capability depend on a mutable UI environment. **Decision:**
-`lib/conversation_sync/workspace.py` resolves explicit chat intent before Turn
+`packages/tofu-conversation-sync/` resolves explicit chat intent before Turn
 acceptance and retry acceptance; existing Attempt config is the sole durable
 execution snapshot. Empty chat bindings get owner/conversation-scoped private
 roots under the writable runtime data root. Explicit scalar/list-only selections,

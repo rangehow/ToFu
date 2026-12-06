@@ -25,10 +25,11 @@ separate owners; the wire contracts decide what reaches the model.
 | Web search and extraction | `packages/tofu-search/rust/` |
 | Project/file tools | `packages/tofu-project/`; `packages/tofu-core-rs/src/engine/tools/project_files.rs` |
 
-The public tool contracts are `contracts/tool_execution_policy` (policy),
-`contracts/tool_result_query_v1.json` (result reads), `contracts/
-tool_search_execution_gateway` (search/execute) and `contracts/
-tool_plugins` (plugins). Change the contract first and regenerate consumers.
+The public tool contracts are `docs/contracts/TOOL_EXECUTION_POLICY.md`
+(policy), `contracts/tool_result_query_v1.json` (result reads),
+`docs/contracts/TOOL_SEARCH_EXECUTION_GATEWAY.md` (search/execute) and
+`docs/contracts/TOOL_PLUGINS.md` (plugins). Change the contract first and
+regenerate consumers.
 
 ## Execution flow
 
@@ -111,8 +112,8 @@ result to satisfy a display budget.
 
 ## Test map
 
-- `packages/tofu-tools/tests/` — registry, schema, search gateway, result and
-  contract tests.
+- Registry, schema, search-gateway, result and contract tests are co-located
+  with their modules under `packages/tofu-tools/src/`.
 - `packages/tofu-core-rs/tests/` — engine tool rounds, effects, settlement and
   provider/tool wire.
 - `packages/tofu-mcp/tests/` — rmcp transports, stdio sessions and MCP
@@ -123,7 +124,6 @@ result to satisfy a display budget.
 
 ## Verification
 
-```sh
 make test-mcp
 cargo test --locked --offline --manifest-path packages/tofu-tools/Cargo.toml
 cargo test --locked --offline --manifest-path packages/tofu-core-rs/Cargo.toml

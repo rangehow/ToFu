@@ -1196,7 +1196,9 @@ export function createToolResultPresentation(
     const reviewButton = (request: ToolResourceReviewRequest | null, accessibleLabel?: string,
       label = translate('devicesPage.change.review')) => {
       const attribute = request ? 'data-tool-resource-review' : 'data-tool-resource-offer-review';
-      return `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" ${attribute}="${escapeHtmlText(JSON.stringify(request ?? reviewPlan))}"${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(label)}</button>`;
+      const continuation = move?.recheck && request?.operation !== 'move_workspace'
+        ? ` data-tool-workspace-move-recheck="${escapeHtmlText(JSON.stringify(move.recheck))}"` : '';
+      return `<button type="button" class="ui-btn ui-btn--secondary ui-btn--sm" ${attribute}="${escapeHtmlText(JSON.stringify(request ?? reviewPlan))}"${continuation}${accessibleLabel ? ` aria-label="${escapeHtmlText(accessibleLabel)}"` : ''}>${escapeHtmlText(label)}</button>`;
     };
     const groupedLabel = grouped ? translate('tool.resourcesRequireApproval') : undefined;
     const reviewHtml = hasChoices || !fixedReviews.length ? '' : grouped

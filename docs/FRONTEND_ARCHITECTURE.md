@@ -4,7 +4,7 @@ lifecycles, and the rules for extending the browser application. Boot status use
 
 Task-time reads follow visible demand and explicit invalidation: forced paints amplified unchanged reads; paint force now preserves settled reads while server wake hints refresh them. A throttle was rejected because it still amplifies requests and delays updates. The machine-readable ownership and shrinking-debt authority is
 `contracts/frontend_conversation_architecture_v1.json`. The one-hop map for
-conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; `tests/visual/test_visual_update_spacing.py` verifies all themes and narrow layouts.
+conversation browser work is `frontend/src/conversation/README.md`. Update status cards use component-scoped `--space-4` sibling spacing in `02-update-shell.css`: the local-code restart notice and release verdict remain separate without global badge margins; the owning crate's test suite verifies all themes and narrow layouts.
 
 ## Declarative lit-html surfaces & LLM-debuggable provenance
 
@@ -44,7 +44,7 @@ and bring `frontend/src/main.ts` down to ~601.5 KiB gzip (26.5 KiB headroom
 below the 628 KiB strict ceiling). `diag_collect.js` deliberately stays eager as
 the wedged Android WebView rollback collector. Shell landmarks in `index.html`
 also carry `data-surface` / `data-surface-owner` attributes so
-`designs/ui-lab/audit.py` can map any visual finding directly back to its owning
+`designs/ui-lab/` can map any visual finding directly back to its owning
 source file.
 
 **Alternatives rejected:** Adopting React/Vue/Svelte would duplicate build
@@ -66,8 +66,8 @@ Its authoring digest covers bundle inputs only: test and spec sources
 (`*.test.*`, `*.spec.*`) under `frontend/src` are excluded because Vite never
 imports them, so test-only commits do not force a full graph rebuild.
 `plugin.ts` loads shared fonts and hands `PluginHostV1` ports to the same-mount
-module declared by the page. `plugins/ports.ts` composes the existing endpoint
-registry/transport and locked Markdown parser/sanitizer; `plugins/page.ts`
+module declared by the page. `plugins/` composes the existing endpoint
+registry/transport and locked Markdown parser/sanitizer; `plugins/`
 awaits `mount(host)` and exposes loading, ready and visible failure states.
 The async `tofu_plugin_assets()` Jinja helper uses the existing manifest owner.
 Trading binds these ports before its feature modules and initialization run.
@@ -219,7 +219,7 @@ Another poller, fabricated full transcripts and per-message activity chrome dupl
 Surface commits and the rail track pass (info-rail.js) remount the section into the rail's
 sticky card from the same snapshot without reads.
 Specs: `agent-sidebar-dock.test.ts`, `agent-sidebar-dock-projection.test.ts` and
-`tests/visual/test_visual_agent_sidebar_dock.py`.
+the owning crate's test suite.
 
 ## Folder configuration and workspace defaults
 
@@ -243,10 +243,10 @@ Rejected: copying legacy modal DOM would lose native focus/lifecycle ownership;
 truncating stored paths would lose directory identity; disclosure-gated recents
 hid the primary pick surface behind an extra click.
 
-Browser specification: `tests/visual/test_visual_folder_settings.py` covers
+Browser specification: the owning crate's test suite covers
 three themes, Chinese/English, long paths, 390px layout, native focus/Escape,
 name-only creation and directory selection using the existing local HTTP fixture.
-API/store journeys remain in `tests/e2e/test_folder_settings.py`.
+API/store journeys remain in the owning crate's test suite.
 
 Saving a display name or color for a linked folder sends the current project
 roots and read-only selections with `expectedRevision`. The Rust folder owner
@@ -290,7 +290,7 @@ active conversation's project apply path); two controllers sharing only CSS
 (they drift); HTML-string rows with global actions (not reusable by typed
 dialogs and they force runtime action exports).
 Specs: `folder-browser.test.ts`, `folder-settings.test.ts`,
-`tests/frontend/test_frontend_project_folder_browser_bridge.py`.
+the owning crate's test suite.
 
 ### Shared workspace rail
 
@@ -319,7 +319,7 @@ Rejected: giving the folder editor's own renderer the Co-Pilot classes (two
 controllers drift again); opening the Co-Pilot modal for folder defaults
 (couples sidebar defaults to the active conversation's apply path).
 Specs: `workspace-rail.test.ts`, `folder-settings.test.ts`,
-`tests/frontend/test_frontend_project_folder_browser_bridge.py`.
+the owning crate's test suite.
 
 
 **Problem:** repeated outlined project cards overwhelmed navigation, and only
@@ -333,7 +333,7 @@ slots; compact rails retain icon-only navigation and context access. Zero
 counts remain omitted by the existing renderer. **Rejected:** badge pills imply
 unread urgency; permanently separate desktop menu columns waste name space;
 hiding touch menus excludes discoverable configuration access.
-Spec: `tests/visual/test_visual_project_rail_list.py`.
+Spec: the owning crate's test suite.
 
 Rail colors consume theme surfaces and primary/secondary text tokens, never the
 legacy beige gradient or brown/amber text overrides. Selection uses weight,
@@ -406,8 +406,8 @@ phase-keying the outer shell destroys focused code; showing raw measurements in
 the summary makes pure computation look like failure; rewriting stored rounds to
 drop the stale edge mutates durable user state for a presentation concern.
 Specs: `program-execution-card.test.ts`, tool-group contracts,
-`tests/visual/test_visual_program_execution_surfaces.py` and
-`tests/visual/test_visual_tool_artifact_readability.py` (real Chromium).
+the owning crate's test suite and
+the owning crate's test suite (real Chromium).
 
 ## Composer recent models
 
@@ -425,20 +425,20 @@ introduced. **Alternatives rejected:** a page-load snapshot is stale; reading li
 composer config after asynchronous send acceptance can record a different
 conversation's model; server synchronization is a separate cross-device feature,
 not another authority for this browser preference. Specs: `tests/model_picker.test.cjs`
-and `tests/model_routing/test_recent_models_browser.py`; full-app integration
+and the owning crate's test suite; full-app integration
 also lives in `test_model_picker_startup_browser.py`.
 
 ## Shared agent machine-token sanitation
 
 Problem: historical virtual-user settlement comparison copied the Python token
-regex grammar into the browser. Decision: `scripts/gen_agent_machine_tokens.py`
-reads the registry in `lib/agent_verdict/_handoff.py` through selected AST
+regex grammar into the browser. Decision: `scripts/`
+reads the registry in lib/agent_verdict/_handoff.py through selected AST
 declarations (no application import), generating the TypeScript sanitizer and
 native Rust pattern constants. Unicode digit, whitespace and case-fold semantics
 are translated mechanically; unchanged text retains its exact outer whitespace.
 `npm run generate:agent-machine-tokens` regenerates both outputs;
 `npm run check:agent-machine-tokens` is part of the frontend drift gate.
-`tests/agent_verdict/test_generated_machine_tokens.py` compares the real Python
+the owning crate's test suite compares the real Python
 strip function with bundled generated TypeScript. Hand-maintained browser/native
 regex copies were rejected because protocol additions would silently drift.
 
@@ -449,7 +449,7 @@ Problem: independently maintained artifact files and export CDN literals can
 keep an older renderer after the application dependency is upgraded. Decision:
 `scripts/frontend_vendor_assets.mjs` validates the installed lockfile version,
 captures its renderer, stylesheet and complete referenced font closure, then
-generates the static delivery files and `lib/http_transport/generated_frontend_vendor.py`.
+generates the static delivery files and `packages/tofu-server-platform/src/http_transport/`.
 The artifact adapter is authored in `frontend/src/artifacts/`; its static copy
 is generated. Report exports consume the generated versioned CDN URLs and
 SHA-384 integrity values. They still require CDN access or a browser cache.
@@ -457,20 +457,20 @@ SHA-384 integrity values. They still require CDN access or a browser cache.
 `npm run generate:vendor` updates declared outputs; the frontend gate and direct
 build both reject drift. Generation preflights inputs, atomically replaces each
 changed file, publishes metadata last and leaves unowned files alone.
-`lib/http_transport/frontend_vendor.py` gives diagnostics exact byte verification without a
+`packages/tofu-server-platform/src/http_transport/` gives diagnostics exact byte verification without a
 Node installation. Size thresholds and separate manually pinned versions were
 rejected because neither proves that the tested dependency is the one served.
 DOMPurify is a runtime dependency because `vendor-runtime.ts` bundles it into
 the application. The artifact/export CSP and opaque-origin sandbox remain the
 delivery boundary; dependencies do not gain access to application state.
 
-Public font responses in `lib/static_serving.py` include anonymous CORS headers
+Public font responses in lib/static_serving.py include anonymous CORS headers
 on full, range and conditional responses. Opaque artifact origins need that
 permission to use fonts; allowing same-origin frames or relaxing script CSP
 would unnecessarily expose application state. Other static assets do not gain
 this header.
 
-Report Markdown math belongs to `lib/paper/report_markup.py`. Its preprocessor
+Report Markdown math belongs to `packages/tofu-paper/`. Its preprocessor
 runs after whitespace normalization and fenced-code extraction, before HTML
 block parsing, and uses Python-Markdown's own HTML stash. The previous external
 control-character placeholders were erased during normalization and leaked as
@@ -484,7 +484,6 @@ complete static dependency graph, not a cache or a new runtime retention policy.
 Verify generation/drift, dependency trust handling, actual preview/export math,
 fonts and sandbox isolation through the frontend vendor and browser specs.
 
-```text
 frontend/src/api + core + features + lifecycle
                     │ typed imports
                     ▼
@@ -601,7 +600,7 @@ itself stays with the release-drift work. Alternatives rejected: landing the
 i18n sources without a rebuild (breaks startup artifact validation); trimming
 unrelated drifted sources to shave bytes (cross-owner, hides the drift);
 holding the fix until the drift is resolved (blocks an unrelated delivery).
-The separate `scripts/frontend_budget.py` CI ceilings (561/1026/1270/142/120)
+The separate `scripts/` CI ceilings (561/1026/1270/142/120)
 are stale against the committed graph at baseline and belong to that same
 release-drift repair, not to this decision.
 
@@ -644,7 +643,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
 - Fetch-like response projection into the status-preserving `{ok, status, data}` envelope and canonical result-error recovery live in `frontend/src/core/http-result.ts`. Retained orchestration consumers receive its immutable `HTTP_RESULT` port as a static lexical dependency; it is not a browser global or a second transport owner.
 - The typed HTTP transport assembles public error `message`, `detail`, and `hint` into `ApiError.message` so Toast callers retain the backend's useful diagnosis. Event errors use `errorEnvelopeMessage`, which appends public occurrence detail to the localized category title and falls back to localized log guidance when an internal event has no detail. A 500 includes its request ID for log correlation even when the server publishes no safe occurrence detail. The transport never promotes an arbitrary private exception body into a public response; the API boundary owns disclosure. Toast text is escaped before DOM insertion.
 
-- **Problem:** the chat-send catch preferred `body.error.message` over `ApiError.message`, discarding the transport's 500 request ID and providing no conversation ID. **Decision:** the typed send-failure presenter retains the public transport message, appends the full request ID if absent and the full conversation ID, and projects them as selectable multiline escaped text in the error toast. No server exception body is newly disclosed. **Alternative rejected:** truncating IDs or relying on a sidebar badge prevents pasted toast text from identifying the failed conversation. Executable specs: `tests/send_failure_message.test.cjs`, `tests/frontend/test_frontend_toast_error_display.py`.
+- **Problem:** the chat-send catch preferred `body.error.message` over `ApiError.message`, discarding the transport's 500 request ID and providing no conversation ID. **Decision:** the typed send-failure presenter retains the public transport message, appends the full request ID if absent and the full conversation ID, and projects them as selectable multiline escaped text in the error toast. No server exception body is newly disclosed. **Alternative rejected:** truncating IDs or relying on a sidebar badge prevents pasted toast text from identifying the failed conversation. Executable specs: `tests/send_failure_message.test.cjs`, the owning crate's test suite.
 - Lazy features use the private runtime service registry. A retained feature that is not needed for application readiness belongs to a manifest-declared lazy runtime; the composer validates its imports and service dependencies. Core owners are static imports and are not republished as mutable globals.
 - A typed feature that still consumes a retained presentation island names an explicit `runtimeScope` service; optional property access is not service registration. `npm run check:runtime` rejects closed, unreachable chains of top-level retained callables in every generated runtime, as well as stale composition and missing lazy dependencies.
 - Every listener, timer, EventSource, observer, and subscription has a declared scope and disposal path.
@@ -671,7 +670,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
 - Browser-console flush timing lives in the browser-global-free `frontend/src/core/client-log-flush-scheduler.ts` owner. It resolves the direct/constrained-proxy 15/60-second profiles, coalesces repeated log demand behind one asynchronous flush, and owns a timer plus visibility subscription only while the bounded relay queue is non-empty. Hidden demand releases its timer and keeps one resume signal; empty settlement, kill-switch clearing, and teardown release both. The retained adapter remains the sole owner of console patching, its 400-line / 200-entry / 800-character bounds, the never-amplify drop policy, and the existing pagehide beacon.
 - The per-turn MCP context rail owns no transport or tool-schema cache. Its bounded server/count projection piggybacks on the already-required `server-config` first-screen response, then on MCP catalog and per-tool mutation responses while Settings is active. `applyMcpToolSummary` replaces the projection synchronously; a page that never opens Settings issues zero `/api/v4/mcp/tools` requests merely to count tools, and opening a server's tool-toggle panel remains the only browser demand for full schema rows.
 
-- **Problem:** a fixed 232px per-turn context rail leaves unused gutter in a wide chat pane. **Decision:** `runtime/sections/main.js` resolves its width against the actual `.chat-container` pane: consume surplus space up to 480px, squeeze the rail below 232px before prose would fall under its 700px measure floor, and mirror the resolved width/gap into both the chat grid and composer. The `chatpane` query still grants the rail only when there is room; its 48px grid inset cap applies only in rail-granted panes, so narrow panes retain the compact fold and the composer's old centering. The geometry sweep in `tests/turn_lifecycle/test_turn_ctx_rail_geometry.py` covers sidebar/drawer states and keeps the rail contained. A narrow `chatpane` query forces zero rail furniture even if the observer still carries the previous wide-pane inline grant for one frame; otherwise the hidden rail's stale track can reduce the compact fold to 0px in a ~244px pane. **Alternative rejected:** a percentage or container-query width inside the rail grid track resolves cyclically against `.chat-inner` and can enlarge the track beyond the pane.
+- **Problem:** a fixed 232px per-turn context rail leaves unused gutter in a wide chat pane. **Decision:** `runtime/sections/main.js` resolves its width against the actual `.chat-container` pane: consume surplus space up to 480px, squeeze the rail below 232px before prose would fall under its 700px measure floor, and mirror the resolved width/gap into both the chat grid and composer. The `chatpane` query still grants the rail only when there is room; its 48px grid inset cap applies only in rail-granted panes, so narrow panes retain the compact fold and the composer's old centering. The geometry sweep in the owning crate's test suite covers sidebar/drawer states and keeps the rail contained. A narrow `chatpane` query forces zero rail furniture even if the observer still carries the previous wide-pane inline grant for one frame; otherwise the hidden rail's stale track can reduce the compact fold to 0px in a ~244px pane. **Alternative rejected:** a percentage or container-query width inside the rail grid track resolves cyclically against `.chat-inner` and can enlarge the track beyond the pane.
 - **Problem:** in a wide rail, the model label's growing flex item pushes its effort badge to the far edge; for a long label, a merely shrinkable item can instead wrap the badge away. **Decision:** the header renders model and effort as one non-growing, shrinkable flex group: short names keep the badge beside the name, long names truncate within the group, and other mode badges may still wrap separately. **Alternative rejected:** changing only the model label's `flex-grow` fixes short names but leaves long labels and their badge on separate lines.
 - Deployment-flag loading lives in the DOM-free `frontend/src/core/feature-flags-loader.ts` owner. The normal first screen consumes the bounded snapshot carried by `server-config` and issues no `/api/v4/features` request. The owner accepts at most 256 valid boolean keys, requires the core debug/optimizer flags, ignores only API-envelope metadata, and commits only a changed snapshot. Missing/invalid piggyback data (including an older server) activates one shared compatibility request; concurrent callers join it and settlement immediately releases it. It owns no timer or page-lifetime cache. The retained adapter alone projects a committed change to badges, launch visibility, the sidebar, and the active conversation with `forceScroll:false`.
 - Confirm, alert, prompt, and multi-option choice dialogs share the lazy typed
@@ -731,7 +730,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   transient lookup failure remains an observable open failure, never permission
   to substitute another chat; recency is only a no-saved-ID fallback. A second
   restore store or waiting for catalog freshness would duplicate identity ownership.
-- A folder can bind DEFAULT project roots (`folder.projectPaths[]`, each ≤512 chars, ≤32 roots, schema-validated by `routes/api_v1/folders.py` create/update; the legacy scalar `projectPath` is kept mirroring the primary root for back-compat). The create and rename dialogs use a multi-root picker (`_buildFolderPathsPicker` in `main_folders_mobile.js`): a removable-chip list (first = primary) fed by the server-persisted recent-projects list plus a manual add-row — no forced absolute-path typing. The retained `folderDefaultProjectPaths(folderId)` resolver in `core/folders.js` returns the ordered, de-duplicated roots. A brand-new conversation created inside a folder inherits every root (first = primary, rest = extra roots): `newChat` pre-attaches them to the empty draft via `_conversationProjectController.chooseDraft` (so the project bar shows them immediately and the user can still change or clear them), and the send pipeline in `main_send_pipeline.js` stamps them onto the new conversation's empty workspace before the first submission binds roots. An explicit composer/project-modal attachment always wins — the folder default only fills an empty workspace, and existing conversations already in the folder keep their current binding. Clearing all roots removes the binding. Specs: `tests/frontend/test_frontend_folder_project_path.py` (resolver) and `tests/frontend/test_frontend_folder_paths_picker.py` (picker interactions); round-trip covered by `test_api_v1_integration.py::test_folders_crud_full_lifecycle`.
+- A folder can bind DEFAULT project roots (`folder.projectPaths[]`, each ≤512 chars, ≤32 roots, schema-validated by `packages/tofu-front-rs/host/src/routes/` create/update; the legacy scalar `projectPath` is kept mirroring the primary root for back-compat). The create and rename dialogs use a multi-root picker (`_buildFolderPathsPicker` in `main_folders_mobile.js`): a removable-chip list (first = primary) fed by the server-persisted recent-projects list plus a manual add-row — no forced absolute-path typing. The retained `folderDefaultProjectPaths(folderId)` resolver in `core/folders.js` returns the ordered, de-duplicated roots. A brand-new conversation created inside a folder inherits every root (first = primary, rest = extra roots): `newChat` pre-attaches them to the empty draft via `_conversationProjectController.chooseDraft` (so the project bar shows them immediately and the user can still change or clear them), and the send pipeline in `main_send_pipeline.js` stamps them onto the new conversation's empty workspace before the first submission binds roots. An explicit composer/project-modal attachment always wins — the folder default only fills an empty workspace, and existing conversations already in the folder keep their current binding. Clearing all roots removes the binding. Specs: the owning crate's test suite (resolver) and the owning crate's test suite (picker interactions); round-trip covered by `test_api_v1_integration.py::test_folders_crud_full_lifecycle`.
 - Composer Option+Enter (macOS) and Alt+Enter (Windows/Linux) insert a newline
   at the caret, replacing selected text and emitting the normal input event,
   in both Enter-send and Ctrl+Enter-send modes. IME candidate confirmation takes
@@ -753,7 +752,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Desktop/mobile share off/low/medium/high/xhigh/max (default medium); the current level renders once, beside the heading, with no scale or explanatory footer.
   A 24px capsule groove carries a solid fill with a two-tone tick dot at each stop; a 26px card-colored knob overlaps the groove, and the fill reaches both rail ends, with 44/48px hit targets. Captured pointers bypass native touch slop; one geometry read per gesture preserves grab offset, fractional thumb/fill/label movement, no DOM reconstruction or saves while dragging.
   Release snaps and commits a changed level once through `selectThinkingDepth`; keyboard remains native integer range. Cancel/blur/focus loss/model sync release capture without saves, and a fresh keyboard gesture clears cancelled ownership even without pointerup. Teardown releases capture/listeners.
-  Locale/ARIA and legacy ultra→Max are display-only; provider mapping stays backend-owned. Specs: `tests/thinking_depth_slider.test.cjs`, isolated real-Chromium `tests/application_shell_fragments/test_thinking_depth_slider_browser.py`.
+  Locale/ARIA and legacy ultra→Max are display-only; provider mapping stays backend-owned. Specs: `tests/thinking_depth_slider.test.cjs`, isolated real-Chromium the owning crate's test suite.
 - Pre-send translating/connecting presentation lives in
   `frontend/src/conversation/application/send-preparation-overlay.ts`. It owns
   one stable transient Turn and remembers the initiating conversation so a
@@ -838,7 +837,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Rendering the calendar never fetches: one month load per month and page is
   in flight at a time. A render that also fetched turned the IndexedDB month
   paint into one more calendar request per cache read, the 2026-11-08 request
-  storm (`tests/myday/test_myday_calendar_single_flight.py`).
+  storm (the owning crate's test suite).
   `frontend/src/features/background.ts` has no presenter import: cache-first
   digest refresh and reminders can preload without parsing the panel. The
   board's styles are the deferred `16-my-day-goals.css` of the same chunk.
@@ -916,8 +915,8 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   outline and logs open on demand; verified build locations can follow edits.
   See [Paper builds](PAPER_BUILDS.md#chat-preview) for bounds and verification.
 - Settings retained presenters are demand-loaded as the manifest-owned `settings-presenters` runtime. `frontend/src/features/settings.ts` evaluates the typed Settings owners before that retained island, so every declared typed service is present when the generated runtime closes its dependency boundary. The shell routes `openSettings`, `closeSettings`, `saveSettings`, `switchSettingsTab`, and onboarding's immediate `_oauthLogin` through the feature bridge. Saving keeps its busy latch until feature-toggle writes are acknowledged; a rejected, missing, or failed acknowledgement reaches the footer error and leaves Settings open for retry. Routing-authority reads are coalesced and retried before dependent speech/routing persistence. Reassignable shell state and Settings working copies cross the private registry through live accessors; a captured array, set, boolean, or cache reference is not an acceptable lazy-runtime dependency. Optional panel presentation follows the same residency boundary: the Tools inventory owns its complete base/comfort rules in `tools-inventory.css`, and shared modal-only refinements live in `settings-comfort.css`. A manifest-generated CSS entry imports ordered base sections before those refinements; Vite waits for CSS before invocation. The project-folder remote-device picker stays eager because it can render without opening Settings.
-- The composer has one compact **conversation bar**, owned by `features/conversation-bar/{project-context,context-meter,turn-navigation}.ts` and `25-conversation-bar.css`. Project location is the left segment of a content-sized project cluster: Auto stays beside the names. Idle width lives in the strip between Auto and the meter, not inside a stretched trigger. Names that fit that leftover (strip minus Auto/meter/turns/chrome) join with a middle dot; `+N` only counts names that do not. Labels are measured at `max-content` so ellipsis stretch cannot collapse a fit to `+N`. A ResizeObserver on the strip/bar (and sibling mutations) refits the list and is disconnected on destroy. A literal context meter and fixed previous/count/next follow it. There is no pet, scene, pocket, separate project card or ornamental sphere. Native buttons open shared nonmodal `disclosure.ts` panels for full paths and permissions, context counts/compaction actions, and a TurnStore jump list. Named container queries compact labels by actual pane width, not only screen width. Narrow panes move Auto/Manual into project details; the bar never wraps. Panels become fixed before anchor measurement so body flex cannot shift the UI. Escape returns focus; native outside click/focus wins, and resize/scroll/ hidden-page dismissal releases the panel's temporary listeners. Retained project/context/turn adapters inject existing command and accounting ports, not another store. Exact rank jumps hydrate stable IDs through the v3 coordinator, then the Surface mounts its bounded 80-turn window and aligns through the viewport owner. Instant alignment and one cancellable layout correction replace competing native smooth scrolling; lazy-history frames are invalidated before a jump. The directory shows the authoritative round total and mounts at most 50 rows with numeric/first/last access, not loaded-body arithmetic. Late history responses are fenced by view generation; project permission/clear completion shares the project controller's navigation generation. Manual compaction is single-flight per page and its progress is visible only in the originating conversation. UI previews cap text at 24,000 characters; durable summaries stay server-owned. Specs: `node --test tests/context_meter.test.cjs tests/turn_navigation.test.cjs tests/project_location.test.cjs`, `tests/conversation/test_conversation_bar_browser.py`, Surface window/reveal tests and `tests/visual/test_visual_turn_jump_scroll.py`.
-- Timer creation settles an immutable `timerReceipt` through ordinary tool-result metadata; typed cards describe the background handoff after reload without a waiting-task spinner or browser timer. Live panel rows distinguish code predicates, ready dispatch, fired, failed and expired states; desktop/mobile evidence lives in `tests/visual/test_visual_timer_panel.py`. Update, Timer, and Optimizer retained presenters are one demand-loaded
+- The composer has one compact **conversation bar**, owned by `features/conversation-bar/{project-context,context-meter,turn-navigation}.ts` and `25-conversation-bar.css`. Project location is the left segment of a content-sized project cluster: Auto stays beside the names. Idle width lives in the strip between Auto and the meter, not inside a stretched trigger. Names that fit that leftover (strip minus Auto/meter/turns/chrome) join with a middle dot; `+N` only counts names that do not. Labels are measured at `max-content` so ellipsis stretch cannot collapse a fit to `+N`. A ResizeObserver on the strip/bar (and sibling mutations) refits the list and is disconnected on destroy. A literal context meter and fixed previous/count/next follow it. There is no pet, scene, pocket, separate project card or ornamental sphere. Native buttons open shared nonmodal `disclosure.ts` panels for full paths and permissions, context counts/compaction actions, and a TurnStore jump list. Named container queries compact labels by actual pane width, not only screen width. Narrow panes move Auto/Manual into project details; the bar never wraps. Panels become fixed before anchor measurement so body flex cannot shift the UI. Escape returns focus; native outside click/focus wins, and resize/scroll/ hidden-page dismissal releases the panel's temporary listeners. Retained project/context/turn adapters inject existing command and accounting ports, not another store. Exact rank jumps hydrate stable IDs through the v3 coordinator, then the Surface mounts its bounded 80-turn window and aligns through the viewport owner. Instant alignment and one cancellable layout correction replace competing native smooth scrolling; lazy-history frames are invalidated before a jump. The directory shows the authoritative round total and mounts at most 50 rows with numeric/first/last access, not loaded-body arithmetic. Late history responses are fenced by view generation; project permission/clear completion shares the project controller's navigation generation. Manual compaction is single-flight per page and its progress is visible only in the originating conversation. UI previews cap text at 24,000 characters; durable summaries stay server-owned. Specs: `node --test tests/context_meter.test.cjs tests/turn_navigation.test.cjs tests/project_location.test.cjs`, the owning crate's test suite, Surface window/reveal tests and the owning crate's test suite.
+- Timer creation settles an immutable `timerReceipt` through ordinary tool-result metadata; typed cards describe the background handoff after reload without a waiting-task spinner or browser timer. Live panel rows distinguish code predicates, ready dispatch, fired, failed and expired states; desktop/mobile evidence lives in the owning crate's test suite. Update, Timer, and Optimizer retained presenters are one demand-loaded
   `utility-panels` runtime behind `frontend/src/features/utility-panels.ts`.
   Their five pre-land entries have one feature domain, and the shell prepares
   that domain from its existing idle callback so ambient badges and pollers
@@ -1001,7 +1000,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   `contracts/device_routing_v1.schema.json` and owner decision 7).
   Specs: `frontend/src/features/devices/wizard.test.ts`,
   `frontend/src/features/devices-pill.test.ts` and
-  `tests/frontend/test_frontend_browser_extension_dialog.py`.
+  the owning crate's test suite.
 - **Devices workspace: computer control returns as a device capability**
   ([multi-device design](MULTI_DEVICE_NETWORK_DESIGN.md) §9, decision 4).
   Problem: the removal above left pairing, fleet health and permissions with
@@ -1027,7 +1026,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   announced as a restart. Settings → Devices keeps only the default device
   per kind and pending device waits, plus a link to the page. The browser no
   longer sends `desktopEnabled`: the Home decides device tools for the owner's
-  attended turn (`lib/conv_config/_resolve.py`, Home ceiling ∩ device switch).
+  attended turn (lib/conv_config/_resolve.py, Home ceiling ∩ device switch).
   The node's `#tofu-agent-relay` deep link starts the browser relay
   (`features/devices/relay.ts`, broker protocol unchanged) and lands on the
   page. Devices keeps a sticky return-to-chat action that restores the
@@ -1060,9 +1059,9 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   Before: Home health is keyed as `self` with the browser-visible host address
   and a process boot ID; desktop rows have `node_id` and optional credential ID;
   browser rows have `client_id`. There is a current classification discrepancy:
-  `lib/bridge_auth.py` assigns the packaged agent the nonempty key ID
+  lib/bridge_auth.py assigns the packaged agent the nonempty key ID
   `process:desktop-agent`, poll registration and the bridge listing retain it,
-  and `routes/api_v1/desktop.py::_node_row` classifies any nonempty key ID as
+  and `packages/tofu-front-rs/host/src/routes/::_node_row` classifies any nonempty key ID as
   `attachment: paired`, even without a pairing record or stored credential.
   `attachment: process` requires all three to be absent; that schema-valid
   example is not the current authenticated packaged-agent listing. Consequently
@@ -1083,7 +1082,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   of each existing service identity to it; neither is in the current canonical
   fleet read model. This is a contract gap, not a request to change producers,
   protocols, pairing, permission policy or action routing. The inert real-browser
-  fixture `tests/frontend/test_devices_identity_gap_browser.py` validates its
+  fixture the owning crate's test suite validates its
   producer-derived nodes against `NodeListing` and its complete defaults
   (all three kinds plus revision) against `DefaultsResponse`. It renders that
   synthetic read model, which contains no physical binding. Same-machine
@@ -1325,7 +1324,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   are not new extension points. `languages.json` is also the only list of UI
   languages: picker order, BCP 47 `<html lang>` tags, endonyms, the default
   and the fallback; the server cookie whitelist and i18n digest read it
-  through `lib/http_transport/ui_languages.py`. Settings shows one native
+  through `packages/tofu-server-platform/src/http_transport/`. Settings shows one native
   language select styled like its neighbouring fields; the i18n owner renders
   its options from the manifest, each led by the endonym and, for the other
   languages, followed by the name in the active UI language from
@@ -1334,7 +1333,7 @@ requesting the application preserves the waterfall. Tests: `main.test.ts`,
   languages, and the markup duplicated the manifest. Alternatives rejected: a
   pill grid that grows with every language, and a custom popup that
   re-implements native select keyboard, focus and dismissal. Derived locales (ja, ko, fr, de, ru) are
-  produced by `scripts/translate_i18n_locales.py` from both sources with a
+  produced by `scripts/` from both sources with a
   shared glossary, cross-family model review and mechanical checks; source
   fingerprints in `translation-sources.json` mark edited copy stale. A derived
   entry may use each placeholder at most as often as the sources, because some
@@ -1644,16 +1643,16 @@ sufficient.
 | Server-projected chat-model capability taxonomy and ordered capability-toggle list | `frontend/src/core/model-capability-taxonomy.ts` |
 | Model vendor grouping and group labels | `frontend/src/core/model-group.ts` |
 | Model brand detection | `frontend/src/core/model-brand-detection.ts` |
-| Model brand SVG/color presentation (mono currentColor only — no url(#…) paint-server refs; every template/vendor key must resolve, enforced by `tests/providers/test_provider_template_brand_icons.py`) | `frontend/src/core/model-brand-icons.ts` |
+| Model brand SVG/color presentation (mono currentColor only — no url(#…) paint-server refs; every template/vendor key must resolve, enforced by the owning crate's test suite) | `frontend/src/core/model-brand-icons.ts` |
 | Model/provider display names and natural ordering | `frontend/src/core/model-display-names.ts` |
 | Conversation role-avatar snippets | `frontend/src/core/role-avatar-icons.ts` |
 | Alias/family model display projection | `frontend/src/core/model-display-fold.ts` |
 | Bounded recent-model persistence | `frontend/src/core/recent-models.ts` |
 | Settings 服务商 (Providers) tab: provider-scoped supply only — ProviderAccess summary with in-card Connection/Credential editor and per-provider 模型管理 dialog (Offering enable/alias/remove, no tabs); classic two-row key card (hint-only secret + today's per-key stats/override toggle) fed by `GET /api/v4/dispatch/key-stats` (`key_namespace` composes the owner-scoped provider id that override writes must target). Never re-renders the 模型 tab. | `runtime/sections/settings/provider_render.js::_renderModelRoutingProvidersTab` + `_renderV2KeyCardStats` |
-| Provider template catalog: searchable official/third-party/local groups of compact brand+name tiles (endpoint host on the tooltip; seed metadata powers search only, never renders), single-flight fresh reads, keyboard/teardown lifecycle, credential-first empty-inventory discovery; never infers account availability from template membership. Specs: `tests/provider_template_picker.test.cjs`, `tests/providers/test_provider_template_picker_browser.py`. | `frontend/src/features/settings/provider-template-picker.ts` + API adapter in `frontend/src/features/settings.ts`; retained `_stageModelRoutingProviderBundle` owns the existing CAS create path |
+| Provider template catalog: searchable official/third-party/local groups of compact brand+name tiles (endpoint host on the tooltip; seed metadata powers search only, never renders), single-flight fresh reads, keyboard/teardown lifecycle, credential-first empty-inventory discovery; never infers account availability from template membership. Specs: `tests/provider_template_picker.test.cjs`, the owning crate's test suite. | `frontend/src/features/settings/provider-template-picker.ts` + API adapter in `frontend/src/features/settings.ts`; retained `_stageModelRoutingProviderBundle` owns the existing CAS create path |
 | Settings 模型 (Models) tab: global, read-only Creator/Model registry grouped by model developer — kept up-to-date by world-catalogue sync + subscription sync; provider supply, credentials, offerings, deployments, aliases, routes never render here (the Creator/Model-only projection handed to the feature is the data boundary, not a view convention). Flows that reload the v2 authority or mutate creators/models repaint both tabs via `_renderModelRoutingTabs()`. | `runtime/sections/settings/model_catalog_tab.js::_renderModelCatalogTab` + `frontend/src/features/model-catalog/panel.ts` |
 | Owner-scoped model-routing v2 Settings load/CAS/secret replacement | `frontend/src/features/settings/model-routing-authority.ts` + `save-export.ts`; reads coalesce, Save joins authority readiness, and committed responses enter the common picker projection |
-| 本地部署 page: live hardware strip, curated catalog ranked against it (purpose-filtered, fit-tiered, download-hint cards that hand off to the chat agent), DeepSeek V4 Flash cloud escape hatch deep-linking the template wizard, managed-instance ledger with failure diagnosis → agent repair handoff, then the engine preset chooser / batch endpoint probe-and-stage / managed model-path handoff | `runtime/sections/settings/local_deploy.js::addLocalProvider` (read-only `Api.localServe` → `routes/api_v1/local_serve.py`; staging via `provider_render.js::_stageModelRoutingProviderBundle`) |
+| 本地部署 page: live hardware strip, curated catalog ranked against it (purpose-filtered, fit-tiered, download-hint cards that hand off to the chat agent), DeepSeek V4 Flash cloud escape hatch deep-linking the template wizard, managed-instance ledger with failure diagnosis → agent repair handoff, then the engine preset chooser / batch endpoint probe-and-stage / managed model-path handoff | `runtime/sections/settings/local_deploy.js::addLocalProvider` (read-only `Api.localServe` → `packages/tofu-front-rs/host/src/routes/`; staging via `provider_render.js::_stageModelRoutingProviderBundle`) |
 | Provider-first chat picker, automatic Provider choice, and provider-scoped pending identity | `runtime/sections/main/main_toolbar_ui.js::_modelRoutingDropdownModels` |
 | Chat picker startup, committed routing projection and readiness recovery | `frontend/src/features/model-catalog/model-picker-startup.ts` + the retained toolbar bridge |
 | Model visibility/default projection from enabled v2 Offerings | `runtime/sections/settings/core_panel.js::_getAllModels` + `runtime/sections/settings/visibility_defaults.js` |
@@ -1693,7 +1692,7 @@ Status rows use `data-i18n` for delayed locale repaint. Catalog arrival refreshe
 provisional display into selection or overwriting offering identity. Teardown aborts reads/timers/listeners and ignores late results.
 **Alternatives rejected:** global transport retries/forced reloads hide unrelated failures, lose state and spin on failed boot;
 one-shot retry-only recovery misses disconnects and delayed responses. Specs: `tests/model_picker_startup.test.cjs`,
-`tests/thinking_depth_slider.test.cjs`, `tests/model_routing/test_model_picker_startup_browser.py` (real browser).
+`tests/thinking_depth_slider.test.cjs`, the owning crate's test suite (real browser).
 The adapter in `runtime/sections/main/conversation_turn_store.js` injects
 cache, toolbar, settings, and DOM-host callbacks into the typed owners. It
 holds no transcript, attempt, phase, transport, or renderer state.
@@ -1723,7 +1722,7 @@ refresh its authoritative status without sending another abort. Unconfirmed
 requests can be retried; an old timeout or rejection cannot clear a later
 request. A settled, removed or replaced attempt releases the control only
 after applying the canonical projection. See `frontend/src/core/turn-stop-feedback.ts`
-and `tests/e2e/test_e2e_journeys.py::test_abort_halts_stream_and_keeps_partial`.
+and `tests/::test_abort_halts_stream_and_keeps_partial`.
 
 Published artifacts form one **related-files list per conversation**, not a
 chip row under each Turn. `runtime/sections/artifacts.js` keeps the active
@@ -1736,8 +1735,8 @@ when artifact metadata arrives. Alternatives rejected: a strip pinned at the
 transcript end (still reads as part of the last Turn) and a Surface-owned
 conversation block (adds a non-Turn entry to the windowed transcript). The
 per-Turn file-changes receipt stays, because it owns that Turn's undo/redo.
-Executable specifications: `tests/frontend/test_frontend_artifacts_filter.py`
-and `tests/visual/test_visual_terminal_render_convergence.py`.
+Executable specifications: the owning crate's test suite
+and the owning crate's test suite.
 A new artifact open synchronously hides and clears the previous version selector
 before awaiting metadata. Otherwise a pending or failed open retains another
 artifact's options; clearing only after a versions read misses metadata failures.
@@ -1746,8 +1745,8 @@ successes and failures apply only while both artifact identity and the panel's
 navigation epoch still match; returning to the same artifact does not admit an
 earlier preview session's rejection. A current versions error still hides and
 clears the selector without replacing the document. Synthetic component coverage:
-`tests/frontend/test_frontend_artifact_version_race.py`; offline Chromium coverage:
-`tests/visual/test_visual_artifact_version_navigation.py`.
+the owning crate's test suite; offline Chromium coverage:
+the owning crate's test suite.
 
 Artifact preview reads are not equivalent materializations: the conversation
 list selects latest-per-path entries, metadata authorizes the selected row and
@@ -1770,9 +1769,9 @@ issued keeps its original ID, but its late response cannot repaint a later
 navigation, including a same-ID revisit. Reading mutable current identity after
 an await was rejected because it changes the selected action's owner. These
 checks add no reads or caches and leave fresh explicit-open reads unchanged.
-Offline in-memory controls: `tests/frontend/test_frontend_artifact_action_ownership.py`.
-Specs: `tests/artifacts/test_artifacts_versioning.py` exercises this counterexample
-through disposable-storage API reads; `tests/frontend/test_artifact_repeated_open.py`
+Offline in-memory controls: the owning crate's test suite.
+Specs: the owning crate's test suite exercises this counterexample
+through disposable-storage API reads; the owning crate's test suite
 counts synthetic two-project reader activation/open hooks and checks revision,
 withdrawal and successful late-response fencing. Its logical API counts and
 local jsdom materialization measurements are not network or online latency proof.
@@ -1886,7 +1885,7 @@ cannot invent network timing. Existing retention remains 64 receive clocks and
 128 mounted identities. `perception-recorder.ts` still owns paint scheduling,
 receipt queues and retries. **Alternative rejected:** moving receipt delivery into
 the renderer would duplicate retry/lifecycle ownership and couple DOM presentation
-to transport. Specs: `tests/turn_lifecycle/test_turn_runtime_perception_commit.py`.
+to transport. Specs: the owning crate's test suite.
 Healthy heartbeat callback deduplication applies only after the active Surface has
 acknowledged its graph. A pending or failed commit retains the existing heartbeat's
 repair demand; inactive or converged surfaces still avoid redundant paints. Ordered
@@ -1900,7 +1899,7 @@ graph; a renderer error retains canonical repair demand and withdraws convergenc
 badges, endless RAF retries, or adding a transcript poller creates false success,
 unbounded work or a competing authority. Specs: `turn-runtime-ingestion.test.ts`,
 `conversation-surface-controller.test.ts`, `animation-frame-scheduler.test.ts` and
-`tests/visual/test_visual_terminal_render_convergence.py`.
+the owning crate's test suite.
 Initial catalog boot is metadata-only: inactive shells issue zero Turn snapshot requests, so startup network/memory concurrency does not grow with sidebar size. Opening a conversation owns one on-demand snapshot: no second settings request or fallback to archived bodies or IndexedDB transcripts.
 
 Settled Turns normally carry their authoritative cost stamp in that snapshot.
@@ -1910,7 +1909,7 @@ in-flight fingerprints, and request one authoritative repaint only after the
 aligned result lands. The browser never emits one pricing request per Turn,
 caches a partial response as no-charge, or performs pricing arithmetic.
 
-The finish footer and lazy cost popover share `frontend/src/token-usage.ts` for **token presentation only**, mirroring `lib/cost.py`. Problem: partial/missing pricing formerly fabricated zero input. Decision: prefer explicit cost counts (including zero), fall back to usage, otherwise show localized “unknown”; money stays pending. Reject `Number(value) || 0` and price availability as evidence of token usage. Provider read/write totals remain distinct from estimated allocations (including unmarked legacy records); all structured reasons retain evidence strength, not provider causality. Verify with `token-usage.test.ts`, finish-info harnesses and `tests/visual/test_visual_cache_accounting.py` against the isolated app.
+The finish footer and lazy cost popover share `frontend/src/token-usage.ts` for **token presentation only**, mirroring lib/cost.py. Problem: partial/missing pricing formerly fabricated zero input. Decision: prefer explicit cost counts (including zero), fall back to usage, otherwise show localized “unknown”; money stays pending. Reject `Number(value) || 0` and price availability as evidence of token usage. Provider read/write totals remain distinct from estimated allocations (including unmarked legacy records); all structured reasons retain evidence strength, not provider causality. Verify with `token-usage.test.ts`, finish-info harnesses and the owning crate's test suite against the isolated app.
 `TurnState.historyByLane` owns the server total, `hasMore`, and exclusive older
 ordinal for each loaded lane. `ConversationSyncCoordinator.loadTurnPage()`
 requires the currently applied `syncSeq`, shares only an identical in-flight
@@ -1953,8 +1952,8 @@ Problem: hashlib releases the GIL for every update of 2,048 bytes or more, so be
 busy threads each message waited about a switch interval, twice; projecting a 3.8 MB
 history took 6.0 s next to two CPU-bound threads while other tasks queued behind the
 process-wide projector lock. Decision: both digests feed hashlib slices below that
-threshold (`lib/utils.py` `update_holding_gil`); digests and rows stay byte-identical, and the same
-projection took 51 ms (`benchmarks/round_prep_body.py`). Alternatives: a cheaper
+threshold (lib/utils.py `update_holding_gil`); digests and rows stay byte-identical, and the same
+projection took 51 ms (`benchmarks/`). Alternatives: a cheaper
 non-cryptographic fingerprint changes the retained digest contract; per-task locks would
 stop the queueing but leave every scan as slow.
 Raw archives are lazy blocks on the selected diagnostic Turn. Each block retains one
@@ -2116,7 +2115,7 @@ and adding another observer/scheduler. Verification and measurements live in
   near the loaded top. The Surface anchors and reveals prepended Turns without
   creating a second render path. Durable authority remains in storage; no
   transcript copy enters IndexedDB. Specs: `conversation-surface-history.test.ts`,
-  `surface-windowing.test.ts`, `tests/visual/test_visual_history_paging_latency.py`.
+  `surface-windowing.test.ts`, the owning crate's test suite.
 - Catalog fingerprints are invalidation metadata only. They contain no content
   document and cannot suppress a Surface commit for the active conversation.
 - Backend-authored live phase stays in TurnState. There is no phase Map,
@@ -2205,7 +2204,6 @@ exact plan command.
 
 ## Build and checks
 
-```bash
 npm run generate:runtime
 npm run generate:styles
 npm run generate:conversation-sync
@@ -2230,12 +2228,12 @@ progressing for a whole window fails with that reason; a page error or fatal
 boot console error is reported instead. Alternatives rejected: a larger fixed
 deadline still refuses a slower healthy boot; evaluating readiness in a poll
 loop hangs exactly when the page is too busy. Specification:
-`tests/frontend/test_frontend_bundle_canary.py` (slow, hung and broken boots in
+the owning crate's test suite (slow, hung and broken boots in
 a real Chromium page).
 
 **The canary's browser is provided, never assumed (2026-11-16).** Problem: on
 a moved CodeLab whose `~/.cache/ms-playwright` had not been restored (the owner
-ran `python server.py` instead of `scripts/migrate_host.py --start`), the canary
+ran `python server.py` instead of `scripts/ --start`), the canary
 found no Chromium, so every startup build failed with a Node stack trace from
 `build_frontend.mjs`. A colleague's fresh laptop would fail the same way.
 Decision: `chromium_env.ensure_headless_shell()` is the one authority that
@@ -2256,8 +2254,7 @@ weakening the canary without a browser (publishes an unjudged graph); a setting
 or env flag to disable the install (a knob on a correctness gate); failing
 early without installing (every fresh host would need a manual step the build
 can do itself). Specification: the on-demand install tests in
-`tests/browser/test_chromium_env.py`, `tests/frontend/test_frontend_bundle_canary.py`,
-`tests/server/test_frontend_preparation_lock.py` and `tests/deploy/test_migrate_host.py`.
+the owning crate's test suite and the owning crate's test suite.
 
 **A lifecycle rebuild follows sources that change under it (2026-11-16).**
 Problem: an in-app restart found the graph stale and rebuilt it; a landing
@@ -2275,7 +2272,7 @@ count (a tuning knob; a fixed count still refuses a busy landing sequence and
 retries a genuinely broken build); taking the landing lock during builds
 (couples lifecycle to `git_land.py` and misses uncommitted edits by other
 writers). Specification: the rebuild cases in
-`tests/server/test_frontend_preparation_lock.py`.
+the owning crate's test suite.
 
 ## Extension checklist
 
@@ -2353,7 +2350,7 @@ to `chat`; `ui/optional-project-attachment.ts` paints the optional attachment ac
 without changing model, Plan, Goal or Flow controls. Automatic private output
 roots are server-owned accepted-attempt configuration, never saved user attachments.
 Specs: `conversation-project.test.ts`, `test_conversation_project_restore.py`,
-`tests/conversation/test_automatic_workspace.py` and the workspace browser journey.
+the owning crate's test suite and the workspace browser journey.
 
 `conversation/application/conversation-model.ts` applies the same draft rule to models/presets, provider references and thinking depth. Only explicit model/depth choices and send commit selection; navigation/settings capture never do. Cold hydration checks selection identity and navigation generation. Catalog refresh never substitutes unavailable models; legacy preset aliases resolve at paint.
 
@@ -2361,7 +2358,7 @@ Authoring source demand — Problem: preflight read only a CPU/memory-sized thre
 
 ## Composer translation wait receipt
 
-**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. A send command now acknowledges before its input translation runs, so the receipt covers command acceptance; a later translation verdict arrives on the input Turn and renders as the durable `translation-failed` tag under the human bubble. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and `tests/visual/test_visual_composer_translation_status.py`.
+**Problem:** send translation was represented only by an assistant placeholder, conflating provider execution with command acceptance and storage waits. **Decision:** `conversation/application/composer-translation-status.ts` projects a compact, wrapping receipt inside the composer for send and manual Turn translations. The existing demand-scoped presentation ticker owns its one visible-demand timer and visibility listener; settlement, navigation away, and composition teardown release scheduling. Only pending operations and one terminal receipt are retained, never history. Elapsed seconds mean browser waiting (queueing/translation/saving/poll delivery), not provider execution duration. Actual returned model labels are shown on success; missing labels remain explicitly unknown. Cancellation and failure are distinct, terminal duplicate deliveries are idempotent, and task IDs fence stale terminal pushes. No transport or durable Turn write is added. A send command now acknowledges before its input translation runs, so the receipt covers command acceptance; a later translation verdict arrives on the input Turn and renders as the durable `translation-failed` tag under the human bubble. **Alternatives rejected:** showing the cheap-pool candidate as the actual model is misleading; calling the whole HTTP round-trip model execution time hides storage contention. Provider execution duration for historical turns is unavailable and is not fabricated. Specs: `composer-translation-status.test.ts` and the owning crate's test suite.
 
 ### Active Goal/flow progress context
 
@@ -2395,7 +2392,7 @@ exact machine-token sanitizer equivalence to a canonical completion is hidden.
 
 Executable evidence: `conversation-activity.test.ts`, `live-phase.test.ts`,
 `view-model/{goal-progress,terminal-segment-presentation}.test.ts` and Chromium
-`tests/visual/test_visual_goal_progress.py`: run/actor fences, phase parity,
+the owning crate's test suite: run/actor fences, phase parity,
 rich-round retention, narrow EN/ZH context, sidebar rate limits and settled cleanup.
 
 ## Committed model-routing projection
@@ -2454,7 +2451,7 @@ dirty-check readers test the sentinel for truthiness); re-rendering plan cards
 on every later adoption (papers over the refused load and leaves other
 preserveDraft readers, e.g. Catpaw, broken on a fresh page). Specification:
 `plans_refresh_loads_authority_when_none_staged` in
-`tests/providers/test_subscription_settings_cards.py`.
+the owning crate's test suite.
 
 Alternatives rejected: another whole-catalog GET wastes the successful PUT
 response; painting only the model list leaves reasoning controls stale; sharing
@@ -2462,8 +2459,7 @@ the mutable draft with the composer publishes unsaved changes; dropping every
 older-started read would also drop a provably newer server revision.
 
 Specifications: `tests/model_picker_startup.test.cjs`,
-`tests/frontend/test_settings_routing_projection.py`, and
-`tests/model_routing/test_model_reasoning_settings_browser.py`. The browser
+the owning crate's test suite. The browser
 journey verifies model/provider inheritance and no extra catalog GET after Save.
 
 ### Credential replacement settlement
@@ -2498,8 +2494,7 @@ clearing the map only at batch completion replays successful rotations after a
 later failure; assigning a partial receipt's revision to the draft risks writing
 stale secret references; replacing the entire Provider DOM loses active edits.
 
-Specifications: `tests/frontend/test_settings_credential_replacement.py`,
-`tests/providers/test_provider_credentials_view.py`, and the Provider browser
+Specifications: the owning crate's test suite, and the Provider browser
 credential replacement journeys exercise real edits during and after Save.
 
 ### Catpaw connection lifetime
@@ -2545,7 +2540,7 @@ reimport; a second Catpaw queue races the routing editor; resetting an import
 latch during rendering confuses observation with user intent; persistent local
 storage would introduce another owner/authentication-policy authority.
 
-Specifications: `tests/providers/test_catpaw_connection_lifecycle.py` exercises
+Specifications: the owning crate's test suite exercises
 the actual native adapter, shared authority and controls; Provider mutation
 contracts cover confirmation targets and atomic deletion. Backend local-import
 tests remain the service-policy authority.
@@ -2624,9 +2619,9 @@ rebuilding a bundle just to toggle can discard grants, probe evidence and
 sibling accesses; a browser credential cache creates a second secret store;
 a new global setting duplicates the existing owner route-availability policy.
 
-Specifications: `tests/providers/test_speech_routing_lifecycle.py`,
+Specifications: the owning crate's test suite,
 `test_speech_provider_persist.py`, `test_speech_settings_browser.py`, and
-`tests/frontend/test_frontend_stt_settings.py` cover ordering, unchanged saves,
+the owning crate's test suite cover ordering, unchanged saves,
 late edits, receipts, secret retirement and the live Settings registry boundary.
 
 ### Provider Settings read projection
@@ -2654,7 +2649,7 @@ The projection adds only render-local indexes, with no retained cache or timers.
 
 Verification: `tests/provider_settings_projection.test.cjs` specifies identity,
 source indices, access isolation, legacy duplicates, pricing and picker
-eligibility. `tests/providers/test_provider_model_add.py` covers the retained
+eligibility. the owning crate's test suite covers the retained
 integration; the request-name, reasoning and manual-probe browser journeys cover
 the rendered surface. A seeded comparison against the pre-extraction readers
 matched 203 documents. Paired Node 22 measurements (3 warmups, 15 samples) for
@@ -2696,7 +2691,7 @@ made while a request was pending; incremental mutation plus rollback duplicates
 every changed field and can miss a later failure; independent face resolvers
 would let alias and model-add routing rules diverge.
 
-Specifications: `tests/providers/test_provider_model_staging.py` reproduces the
+Specifications: the owning crate's test suite reproduces the
 11 failure/concurrency cases before the fix. The native connection/model staging
 tests cover pure preparation, fault injection, policy preservation and failed
 Save semantics. The request-name browser journey adds a disabled-face model,
@@ -2736,7 +2731,7 @@ durability contract. Replacing the existing overlay with a native top-layer
 dialog would also alter styling and its relationship with retained error dialogs,
 so this change keeps the current view rather than introducing a second modal API.
 
-Specifications: `tests/providers/test_provider_model_picker.py` exercises pending
+Specifications: the owning crate's test suite exercises pending
 Save, refused preparation, reopened sessions, focus and retired DOM events using
 the actual retained view and native staging owner. Settings close/save tests
 cover disposal wiring; the Provider browser journey covers the registered actions.
@@ -2796,7 +2791,7 @@ older write response does not order the actual backend commands; a provider-ID
 guess or arbitrary matching bucket is not owner evidence; serializing every
 credential behind one queue would delay independent work.
 
-Specifications: `tests/providers/test_provider_credentials_view.py` covers
+Specifications: the owning crate's test suite covers
 retirement, draft replacement, staged edits, focus, failed reads, namespace
 selection, ordered writes and independent targets. The Provider browser journey
 reproduces a reveal response arriving after the real Settings close action.
@@ -2846,7 +2841,7 @@ treating every post-write refresh problem as write failure invites duplicate
 secrets; merging a partial receipt into an arbitrary newer draft would invent a
 conflict resolution policy without the full committed write response.
 
-Specifications: `tests/providers/test_provider_mutations.py` covers input
+Specifications: the owning crate's test suite covers input
 retirement, confirmation identity, retry and ordering, draft/CAS preservation,
 secret replacements and acknowledged refresh failures. The Provider browser
 credential editor journey exercises real cancel, Enter, refusal, retry and
@@ -2879,11 +2874,11 @@ write-origin field in the push contract and leaves the receipt racing opening
 and other-tab reads; waiting for live sync to settle adds a timing policy;
 rebasing a kept draft onto the new authority invents a merge policy.
 
-Specifications: `tests/providers/test_provider_mutations.py` drives the real
+Specifications: the owning crate's test suite drives the real
 live-sync and authority owners through both read orders, draft/secret
 preservation and write-chain admission;
-`tests/frontend/test_settings_routing_projection.py` pins the refresh rule; and
-`tests/e2e/test_provider_template_add.py` holds the receipt in real Chromium so
+the owning crate's test suite pins the refresh rule; and
+the owning crate's test suite holds the receipt in real Chromium so
 the wake-hint read is provably in flight while the new card opens.
 
 ### Surface projection and retirement ownership
@@ -2949,7 +2944,7 @@ Alternatives rejected: scanning or serializing the complete summary map on every
 streaming frame repeats work; a renderer force-refresh masks stale projection
 and adds another invalidation path. No new cache, event, poll or transcript state
 is introduced. Specs: `presentation/view-model/selection-deltas.test.ts` and
-`tests/frontend/test_frontend_conversation_surface_vite.py`.
+the owning crate's test suite.
 
 ### Composer voice capabilities and media lifetime
 
@@ -3029,7 +3024,7 @@ Desktop installer links share the mobile card styling, but put version, size
 and the recommendation below the installer name. The grid fits columns to
 available card width and lets installer details wrap without clipping them or
 the localized download action. The Chromium specification is
-`tests/visual/test_visual_settings_desktop_downloads.py`.
+the owning crate's test suite.
 
 ### Settings save input and feedback ownership
 
@@ -3116,7 +3111,7 @@ pollers would preserve overlapping requests and duplicate cleanup. Resetting the
 editor from the login response would discard user work and bypass routing's
 committed-state authority.
 
-Verification: `tests/frontend/test_settings_import_oauth_lifecycle.py` exercises
+Verification: the owning crate's test suite exercises
 retired reads, confirmations, accepted writes, flow replacement, captured PKCE
 parameters, shared requests, timer release and retained drafts. Existing OAuth
 gate/exchange/reset/fallback specifications retain their real authorization code;
@@ -3202,9 +3197,9 @@ the committed routing authority, and close retires a pending catalogue read. The
 retained OAuth section keeps only action bridges into both owners. Alternatives
 rejected: a dedicated plan-key endpoint duplicates Provider creation; a browser
 plan list drifts from the templates. Verification:
-`tests/providers/test_subscription_settings_cards.py` (real `oauth.html`
+the owning crate's test suite (real `oauth.html`
 markup, synthetic transport) and the Kimi device scenarios of
-`tests/frontend/test_settings_import_oauth_lifecycle.py`.
+the owning crate's test suite.
 
 
 ### Settings independent tab activation and MCP reads
@@ -3540,7 +3535,7 @@ The rules that keep it a status board:
   benches, floor lamps, credenzas, bordered rugs), signs, clocks, tags, bubbles, the alarm ring, steam and
   confetti are drawn procedurally in the same style. Room floors are quiet (carpet tiles a 4.5 % tone apart,
   narrow boards close in tone, sparse terrazzo, faint broadloom bands), so the people and signals on them
-  carry the contrast. Every asset is original to Tofu (generated by `scripts/gen_world_art.py` or drawn in
+  carry the contrast. Every asset is original to Tofu (generated by `scripts/` or drawn in
   code; no third-party art; no licence to record).
 - **Camera and composition**: the whole office still fits the view. Rooms in a row share its height (a
   window taller than the plan gives its spare height to the rooms, `layout.ts`) and the head desk and pods sit
@@ -3662,9 +3657,9 @@ stage's spatial focus and view-fit camera `office-game/testing/engine.test.cjs`;
 card, answer binding, marker and status clearing, paging and per-lead questions `question-card.test.ts`; the office
 brief's timeline, files, hint re-read, Worker steps and classic hand-off `office-brief.test.ts`;
 `conversation/application/question-focus.test.ts`, the question target in `conversation-viewport.test.ts`, the
-real-browser reveal, highlight and reply chip `tests/visual/test_visual_answer_in_conversation.py`; the cold office
+real-browser reveal, highlight and reply chip the owning crate's test suite; the cold office
 read and loading state through the real transport (`live-office-read.test.ts`, `app.test.ts`); the shell,
-send and held-office-read journeys `tests/e2e/test_e2e_world_office.py`. Live read-only review uses
+send and held-office-read journeys the owning crate's test suite. Live read-only review uses
 `scripts/browser_crash_repro/readonly_proxy.mjs --frontend-upstream` (page from a scratch server running
 the candidate, API reads and push from production, every write refused and logged), or `--frontend-dir`
 for a frontend-only candidate build.

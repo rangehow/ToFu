@@ -100,7 +100,7 @@ impl WorkspaceMoveReview {
         view
     }
 
-    pub fn review_request(&self) -> Value {
+    pub fn pinned_selection(&self) -> Value {
         let mut selection = json!({
             "workspace":self.address,
             "destination_node":self.destination.node,
@@ -110,7 +110,11 @@ impl WorkspaceMoveReview {
         if self.selection.workspace_exec {
             selection["workspace_exec"] = json!(true);
         }
-        json!({"operation":"move_workspace", "selection":selection})
+        selection
+    }
+
+    pub fn review_request(&self) -> Value {
+        json!({"operation":"move_workspace", "selection":self.pinned_selection()})
     }
 
     fn placement_digest(&self) -> String {

@@ -1121,7 +1121,9 @@ other command prerequisites under one configuration revision. The scope
 choice creates no rows and sends no probes. Selecting the entire site
 updates its existing audience and uses one existing review receipt.
 A single requested page, separate origins, and a consumer denial use
-the existing per-page placement rules.
+the existing per-page placement rules. For the fixture's two delegated
+pages, the compact service review array is 644 bytes with one scope choice
+and was 801 bytes with two individual reviews.
 
 **Alternatives considered.** Expanding the site automatically would make
 a request for two pages grant every path. Repeating the choice for each

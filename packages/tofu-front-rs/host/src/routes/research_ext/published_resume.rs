@@ -5,7 +5,7 @@ use super::RUNS_NAMESPACE;
 use crate::routes::execution::DurableJobAvailability;
 use crate::routes::{
     now_millis, random_hex, v4_internal_error, v4_json_response, v4_not_found,
-    v4_problem_with_code, v4_storage_problem, NativeRoutes,
+    v4_problem_with_code, v4_storage_problem, NativeRoutes, RouteStorageError,
 };
 use crate::BoxBody;
 use http::{Method, Response, StatusCode};
@@ -392,20 +392,10 @@ async fn resume_survey(
     task: &str,
     record: &Value,
 ) -> Response<BoxBody> {
-    let phase = match select_survey_phase(routes, owner, task, record).await {
-        Ok(Some(phase)) => phase,
+    let (phase, job_state) = match select_survey_phase(routes, owner, task, record).await {
+        Ok(Some(selection)) => selection,
         Ok(None) => return unsupported(method, path, request_id),
-        Err(SurveySelectionError::GroupChanged) => {
-            return conflict(method, path, request_id, "The retained Survey reduction group changed");
-        }
-        Err(SurveySelectionError::ProbeUnavailable) => return v4_problem_with_code(
-            method,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "research_survey_runtime_unavailable",
-            "Cannot confirm the live Research Survey execution owner. Resume can be retried.",
-            path,
-            request_id,
-        ),
+        Err(error) => return survey_selection_problem(method, path, request_id, error),
     };
     let field = match phase {
         SurveyPhase::Map | SurveyPhase::MapBatch(_) => "survey_map",
@@ -436,32 +426,19 @@ async fn resume_survey(
         &json!({"task_id":task,"stage":"survey",(field):"queued","queued":true,"deduped":deduped}),
         request_id,
     );
+    if job_state == Some(SurveyJobState::Active) {
+        return queued(true);
+    }
     if !state.is_null() {
-        let payload = json!({"user_id":owner,"task_id":job_id});
-        let active = routes.query("worker_job.get", payload.as_object().cloned().expect("job lookup")).await;
-        return match active {
-            Ok(job) if matches!(job["status"].as_str(), Some("queued" | "running")) => queued(true),
-            Err(error) => v4_storage_problem(method, &error, path, request_id, false),
+        return match survey_job_state(routes, owner, task, phase).await {
+            Ok(SurveyJobState::Active) => queued(true),
+            Err(error) => survey_selection_problem(method, path, request_id, error),
             Ok(_) if reread_recorded().await => recorded(),
             _ => conflict(method, path, request_id, "The Survey phase cannot be retried from its retained model evidence"),
         };
     }
-    let mut worker_payload = json!({"researchTaskId":task});
-    if let SurveyPhase::MapBatch(ordinal) = phase {
-        worker_payload["surveyBatchOrdinal"] = json!(ordinal);
-    }
-    if let SurveyPhase::Reduce(ordinal) = phase {
-        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
-    }
-    if let SurveyPhase::ReduceGroup { ordinal, group } = phase {
-        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
-        worker_payload["surveyReduceGroup"] = json!(group);
-    }
-    if let SurveyPhase::MultiSynthesis(ordinal) = phase {
-        worker_payload["surveySynthesisOrdinal"] = json!(ordinal);
-    }
     let payload = json!({"task_id":job_id,"user_id":owner,"task_kind":phase.kind(),
-        "idempotency_key":job_id,"now_ms":now_millis(),"payload":worker_payload});
+        "idempotency_key":job_id,"now_ms":now_millis(),"payload":survey_worker_payload(phase, task)});
     let command = match random_hex(16) {
         Ok(nonce) => format!("{}-enqueue:{nonce}", phase.kind()),
         Err(_) => return v4_internal_error(method, "Cannot identify Research Survey dispatch", path, request_id),
@@ -478,9 +455,91 @@ async fn resume_survey(
     }
 }
 
+fn survey_worker_payload(phase: SurveyPhase, task: &str) -> Value {
+    let mut worker_payload = json!({"researchTaskId":task});
+    if let SurveyPhase::MapBatch(ordinal) = phase {
+        worker_payload["surveyBatchOrdinal"] = json!(ordinal);
+    }
+    if let SurveyPhase::Reduce(ordinal) = phase {
+        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
+    }
+    if let SurveyPhase::ReduceGroup { ordinal, group } = phase {
+        worker_payload["surveyReduceOrdinal"] = json!(ordinal);
+        worker_payload["surveyReduceGroup"] = json!(group);
+    }
+    if let SurveyPhase::MultiSynthesis(ordinal) = phase {
+        worker_payload["surveySynthesisOrdinal"] = json!(ordinal);
+    }
+    worker_payload
+}
+
 enum SurveySelectionError {
     GroupChanged,
+    JobChanged,
     ProbeUnavailable,
+    Storage(RouteStorageError),
+}
+
+fn survey_selection_problem(
+    method: &Method,
+    path: &str,
+    request_id: &str,
+    error: SurveySelectionError,
+) -> Response<BoxBody> {
+    match error {
+        SurveySelectionError::GroupChanged => {
+            conflict(method, path, request_id, "The retained Survey reduction group changed")
+        }
+        SurveySelectionError::JobChanged => {
+            conflict(method, path, request_id, "The retained Survey job identity changed")
+        }
+        SurveySelectionError::ProbeUnavailable => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "research_survey_runtime_unavailable",
+            "Cannot confirm the live Research Survey execution owner. Resume can be retried.",
+            path,
+            request_id,
+        ),
+        SurveySelectionError::Storage(error) => v4_storage_problem(method, &error, path, request_id, false),
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum SurveyJobState {
+    Missing,
+    Active,
+    Inactive,
+}
+
+async fn survey_job_state(
+    routes: &NativeRoutes,
+    owner: i64,
+    task: &str,
+    phase: SurveyPhase,
+) -> Result<SurveyJobState, SurveySelectionError> {
+    let job_id = phase.job_id(owner as u64, task);
+    let payload = Map::from_iter([
+        ("user_id".into(), json!(owner)),
+        ("task_id".into(), json!(job_id)),
+    ]);
+    let job = routes.query("worker_job.get", payload).await.map_err(SurveySelectionError::Storage)?;
+    if job.is_null() {
+        return Ok(SurveyJobState::Missing);
+    }
+    if job["taskId"] != job_id
+        || job["userId"] != owner
+        || job["taskKind"] != phase.kind()
+        || job["idempotencyKey"] != job_id
+        || job["payload"] != survey_worker_payload(phase, task)
+    {
+        return Err(SurveySelectionError::JobChanged);
+    }
+    if matches!(job["status"].as_str(), Some("queued" | "running")) {
+        Ok(SurveyJobState::Active)
+    } else {
+        Ok(SurveyJobState::Inactive)
+    }
 }
 
 async fn select_survey_phase(
@@ -488,7 +547,7 @@ async fn select_survey_phase(
     owner: i64,
     task: &str,
     record: &Value,
-) -> Result<Option<SurveyPhase>, SurveySelectionError> {
+) -> Result<Option<(SurveyPhase, Option<SurveyJobState>)>, SurveySelectionError> {
     let valid_synthesis_input = survey_map::synthesis_input(task, record).is_some_and(|input| {
         let summaries = [input["summary"].clone()];
         tofu_research::research::survey::reduce_groups(&summaries)["needed"] == false
@@ -507,7 +566,11 @@ async fn select_survey_phase(
     ];
     for phase in candidates.into_iter().flatten() {
         if !phase.retained(record).is_null() {
-            return Ok(Some(phase));
+            return Ok(Some((phase, None)));
+        }
+        let job = survey_job_state(routes, owner, task, phase).await?;
+        if job == SurveyJobState::Active {
+            return Ok(Some((phase, Some(job))));
         }
         let availability = if let Some(port) = routes.task_execution().cloned() {
             tokio::task::spawn_blocking(move || port.survey_worker_availability(owner, phase.kind()))
@@ -518,7 +581,7 @@ async fn select_survey_phase(
         };
         match availability {
             DurableJobAvailability::Available => {
-                return Ok(Some(phase));
+                return Ok(Some((phase, Some(job))));
             }
             DurableJobAvailability::Unsupported => {}
             DurableJobAvailability::ProbeUnavailable => return Err(SurveySelectionError::ProbeUnavailable),
@@ -536,17 +599,9 @@ pub(in crate::routes) async fn survey_resume_ready(
     if record["schema_version"] != 1 || survey_map::admission(task, record).is_none() {
         return false;
     }
-    let Ok(Some(phase)) = select_survey_phase(routes, owner, task, record).await else {
-        return false;
-    };
-    if !phase.retained(record).is_null() {
-        return false;
-    }
-    let job_id = phase.job_id(owner as u64, task);
-    let query = json!({"user_id":owner,"task_id":job_id});
     matches!(
-        routes.query("worker_job.get", query.as_object().cloned().expect("Survey job lookup")).await,
-        Ok(Value::Null)
+        select_survey_phase(routes, owner, task, record).await,
+        Ok(Some((_, Some(SurveyJobState::Missing))))
     )
 }
 

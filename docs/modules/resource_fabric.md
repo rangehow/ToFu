@@ -1093,9 +1093,13 @@ live pairing, device policy and provider manifest reads. Named HTTP admission
 could also read permissions from different configuration revisions within one
 command.
 
-**Decision.** Each command admission evaluates approved named HTTP services
-and requested public URLs using the command's configuration snapshot, one
-live web provider view, and one reachability index. URLs covered by the same
+**Decision.** Approved named HTTP services, requested public URLs and TCP
+dependencies requiring a preflight share the command's configuration
+snapshot, live provider view and reachability index. TCP keeps its own
+approved audience and requires the provider's TCP feature. Each route uses
+the declaration, delegation and reachability rules for its transport. The
+paired-node fixture dispatches a command using both an authorized public URL
+and a named TCP service from one candidate decision. URLs covered by the same
 site use one projection of its grant. Each service or URL still checks its own
 permissions and route evidence, and missing access keeps its existing review
 or refusal. The native paired-node fixture places two approved named HTTP

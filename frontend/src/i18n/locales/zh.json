@@ -1967,6 +1967,8 @@
   "optimizer.blockSearchDomain": "屏蔽搜索域名",
   "optimizer.disabled": "每日优化器已禁用。可在 设置 → 功能模块 中启用。",
   "optimizer.empty": "每日优化器还没有提出任何建议。它每晚 03:30 本地时间自动运行，分析日志并可能提出或自动应用小改进。",
+  "optimizer.evidenceButton": "查看已保存的证据",
+  "optimizer.evidenceSummary": "调度历史有 {failing} 项反复失败，{idle} 项长期未执行。最新成本日期 {date}，近期动作回执 {actions} 条。",
   "optimizer.lastRefresh": "最近刷新：",
   "optimizer.loading": "加载中…",
   "optimizer.olderProposals": "更早的建议",

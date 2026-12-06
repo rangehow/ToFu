@@ -1958,7 +1958,6 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
             "/api/v4/desktop/build",
             &br#"{"os":"linux"}"#[..],
         ),
-        (Method::POST, "/api/v4/optimizer/run-now", &b"{}"[..]),
         (
             Method::GET,
             "/api/v4/model-intelligence/openrouter-pricing",
@@ -1989,6 +1988,26 @@ async fn wave8_paper_pipeline_external_and_conditional_routes() {
             r.status()
         );
     }
+
+    let optimizer = routes
+        .handle(
+            &Method::POST,
+            "/api/v4/optimizer/run-now",
+            None,
+            &json_hdr,
+            Bytes::from_static(b"{}"),
+            Some(&admin),
+            "optimizer-unbound",
+        )
+        .await
+        .expect("native optimizer route");
+    assert_eq!(optimizer.status(), StatusCode::NOT_IMPLEMENTED);
+    let body = http_body_util::BodyExt::collect(optimizer.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let problem: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(problem["code"], "optimizer_execution_unavailable");
 
     // auth-sources login returns structured 503 unavailable natively (never None).
     let r = routes

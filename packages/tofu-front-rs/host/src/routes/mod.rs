@@ -78,6 +78,7 @@ pub mod myday;
 pub mod non_v4;
 pub mod oauth;
 pub mod oauth_accounts;
+pub mod plan_quota_network;
 mod oauth_codex_store;
 mod oauth_device;
 pub mod oauth_ext;
@@ -363,6 +364,7 @@ pub struct NativeRoutes {
     trading_asset_search: Option<Arc<dyn trading_asset_search::TradingAssetSearchPort>>,
     trading_provider_history: Option<Arc<dyn trading_provider_history::TradingProviderHistoryPort>>,
     colab_transport: Option<Arc<dyn colab::ColabTransport>>,
+    plan_quota_network: Option<Arc<dyn plan_quota_network::PlanQuotaNetwork>>,
     resource_endpoint_probe: Option<Arc<dyn resource_endpoint_probe::ResourceEndpointProbe>>,
     oauth_device: oauth_device::Flights,
     antigravity_installer: Option<Arc<oauth::AntigravityInstaller>>,
@@ -494,6 +496,7 @@ impl NativeRoutes {
             trading_asset_search: None,
             trading_provider_history: None,
             colab_transport: None,
+            plan_quota_network: None,
             resource_endpoint_probe: None,
             oauth_device: oauth_device::Flights::default(),
             antigravity_installer: None,
@@ -656,6 +659,16 @@ impl NativeRoutes {
     pub fn with_colab_transport(mut self: Arc<Self>, transport: Arc<dyn colab::ColabTransport>) -> Arc<Self> {
         Arc::get_mut(&mut self).expect("Colab transport attaches before routes are shared")
             .colab_transport = Some(transport);
+        self
+    }
+
+    pub fn with_plan_quota_network(
+        mut self: Arc<Self>,
+        transport: Arc<dyn plan_quota_network::PlanQuotaNetwork>,
+    ) -> Arc<Self> {
+        Arc::get_mut(&mut self)
+            .expect("plan quota network attaches before routes are shared")
+            .plan_quota_network = Some(transport);
         self
     }
 

@@ -614,9 +614,12 @@ under `docs/evidence/subscription-tier-ranking-20261125/` and
 ## Plan quota: the vendor's own meters
 
 The Rust quota route reads connected plan accounts from the owner's routing
-document. It returns an account-level explanation when a vendor requires
-console credentials, a stored plan key is missing, or a live reader is
-unavailable. The local usage route remains independent of these meters.
+document. OpenCode Go and Command Code meters use first-party GET requests
+through the shared subscription network. Each request revalidates the routing
+revision and key before sending. Responses retain the existing 30-second
+per-request deadline and 1 MiB body limit. Plans that require console
+credentials or lack a connected key return account-level reasons. The local
+usage route remains independent of vendor reads.
 
 
 A coding plan's remaining allowance is provider accounting, never a local

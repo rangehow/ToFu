@@ -138,13 +138,19 @@ pub(super) async fn enroll(
     let Some(probe) = &routes.resource_endpoint_probe else {
         return network_unavailable();
     };
-    let headers = [
-        (
-            "User-Agent".to_owned(),
-            format!("Tofu/{}", env!("CARGO_PKG_VERSION")),
-        ),
-        ("X-Msh-Platform".to_owned(), "tofu".to_owned()),
-    ];
+    // A console key has no OAuth device record. Send the shared Tofu client
+    // identity without claiming any device-specific headers.
+    let headers: Vec<_> = tofu_oauth::providers::kimi_identity_headers(
+        include_str!("../../../../../../VERSION").trim(),
+        "",
+        "",
+        "",
+        "",
+    )
+    .into_iter()
+    .filter(|(key, _)| matches!(key.as_str(), "User-Agent" | "X-Msh-Platform"))
+    .filter_map(|(key, value)| Some((key, value.as_str()?.to_owned())))
+    .collect();
     match probe
         .has_model(ModelCatalogProbe {
             owner: owner.try_into().expect("validated owner"),

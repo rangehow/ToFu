@@ -421,6 +421,27 @@ outside the review. Raw node URLs would tie each caller to the service's
 placement and require callers to know where the private address is valid.
 
 
+**Problem.** Reading a newly advertised named HTTP service in chat produced a
+connection error. The user or model needed a separate placement query to find
+an approval before retrying the read.
+
+**Decision.** The authenticated Home stream can return an approval alongside
+its existing response and unavailable outcomes. Home uses the same live
+offer selection as command placement, restricted to HTTP(S) for this entry
+point. A single usable endpoint produces a pinned review. Several usable
+endpoints appear in the conversation's existing address selector.
+`web_fetch`, `fetch_url` and `download_file` surface these reviews for the
+current user. The review starts with Home as its audience. Actual reads
+still require a current grant, and a download awaiting approval publishes
+no destination file. Creating the advice sends no GET and writes no
+configuration or review records. Named reads obtain their content through
+the current route and skip public archive recovery.
+
+**Alternatives considered.** Retrying through placement after a generic
+stream error would add a second Home request and could offer a TCP
+destination in an HTTP read. Serving a cached response after denial would
+bypass the current grant.
+
 A registered destination uses its current binding when publication begins.
 Home applies the same writable path grants, paired node ceilings and
 migration lease as other file writes. The byte transport works with local

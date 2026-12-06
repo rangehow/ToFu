@@ -30,7 +30,7 @@ use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use rustls::pki_types::ServerName;
 use serde_json::{json, Value};
 use tofu_resource_fabric::network::public_page::is_forbidden_hostname;
-use tofu_resource_fabric::{changes::PublicWebReview, network::public_page::PublicWebRead};
+use tofu_resource_fabric::{network::public_page::PublicWebRead, workspace_execution::CommandServiceReview};
 pub use tofu_resource_fabric::network::public_page::is_forbidden_ip;
 use tofu_search_native::evidence::EvidencePage;
 use tofu_search_native::passages::select_relevant_passages;
@@ -321,7 +321,7 @@ pub enum HttpFetchError {
     Refused(String),
     Cancelled,
     Network(String),
-    SharedRouteApproval { direct_failure: String, review: PublicWebReview },
+    SharedRouteApproval { direct_failure: String, review: CommandServiceReview },
 }
 
 impl fmt::Display for HttpFetchError {
@@ -864,12 +864,15 @@ fn fetch_body<T>(
         if method != "GET" || !extra_headers.is_empty() || body.is_some() {
             return Err(HttpFetchError::Refused("Named HTTP resources support GET without caller headers or a body.".into()));
         }
-        let PublicWebRead::Response((headers, Some(body))) = receive_shared_web_stream(
-            config, SharedWebTarget::Service(&id), cancel, &mut receive,
-        )? else {
-            return Err(HttpFetchError::Network("No authorized paired node can read this HTTP service.".into()));
+        let reply = receive_shared_web_stream(config, SharedWebTarget::Service(&id), cancel, &mut receive)?;
+        let direct_failure = || "No authorized paired node can read this HTTP service.".to_owned();
+        return match reply {
+            PublicWebRead::Response((headers, Some(body))) => Ok((url.to_owned(), headers, body)),
+            PublicWebRead::ApprovalRequired { review } => Err(HttpFetchError::SharedRouteApproval {
+                direct_failure: direct_failure(), review,
+            }),
+            _ => Err(HttpFetchError::Network(direct_failure())),
         };
-        return Ok((url.to_owned(), headers, body));
     }
     let allow_private = config.allow_private_ips || allow_private_override;
     let proxy = match &config.proxy_url {
@@ -1002,7 +1005,7 @@ fn fetch_body<T>(
                             PublicWebRead::Response((headers, result))
                         }
                         PublicWebRead::Unavailable => PublicWebRead::Unavailable,
-                        PublicWebRead::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review },
+                        PublicWebRead::ApprovalRequired { review } => PublicWebRead::ApprovalRequired { review: review.into() },
                     }
                 };
                 match shared {
@@ -1079,7 +1082,7 @@ fn receive_shared_web_stream<T>(
     target: SharedWebTarget<'_>,
     cancel: &CancelToken,
     receive: &mut impl FnMut(&ResponseHeaders, &mut dyn Read, bool) -> Result<T, HttpFetchError>,
-) -> Result<PublicWebRead<(ResponseHeaders, Option<T>)>, HttpFetchError> {
+) -> Result<PublicWebRead<(ResponseHeaders, Option<T>), CommandServiceReview>, HttpFetchError> {
     #[cfg(target_os = "linux")]
     {
         use tofu_resource_fabric::network::relay_socket;
@@ -1092,8 +1095,10 @@ fn receive_shared_web_stream<T>(
         let cancel_stream = stream.try_clone().map_err(|e| HttpFetchError::Network(e.to_string()))?;
         let _cancel = cancel.on_cancel(move || { let _ = cancel_stream.shutdown(Shutdown::Both); });
         let reply = match target {
-            SharedWebTarget::PublicPage(page) => relay_socket::request_public_stream_with_review(stream, endpoint.owner, page),
-            SharedWebTarget::Service(id) => relay_socket::request_http_service(stream, endpoint.owner, id).map(PublicWebRead::from),
+            SharedWebTarget::PublicPage(page) => relay_socket::request_public_stream_with_review(stream, endpoint.owner, page)
+                .map(|reply| reply.map_review(CommandServiceReview::PublicWeb)),
+            SharedWebTarget::Service(id) => relay_socket::request_http_service_with_review(stream, endpoint.owner, id)
+                .map(|reply| reply.map_review(CommandServiceReview::Named)),
         };
         if cancel.is_cancelled() {
             return Err(HttpFetchError::Cancelled);
@@ -1815,7 +1820,7 @@ fn fetch_single_url(
     max_chars: usize,
     cancel: &CancelToken,
     feeds: Option<&HashMap<String, PublicFeed>>,
-    pending_review: &mut Option<PublicWebReview>,
+    pending_review: &mut Option<CommandServiceReview>,
 ) -> ToolRun {
     if let Some(posting) = AshbyPosting::from_url(url) {
         let local = PublicFeed::new();
@@ -1833,12 +1838,17 @@ fn fetch_single_url(
             return project_published_posting(url, &posting.feed, evidence, query, max_chars);
         }
     }
-    let archive = EvidenceArchive::open(config);
+    let is_named_service = tofu_resource_fabric::network::http_service::parse_address(url).is_some();
+    let archive = (!is_named_service).then(|| EvidenceArchive::open(config)).flatten();
     let cached = archive.as_ref().and_then(|archive| archive.get(url));
     let headers = cached
         .as_ref()
         .map(ArchivedPage::conditional_headers)
         .unwrap_or_default();
+    let recover_public_page = || {
+        if is_named_service { return None; }
+        super::web_evidence::fallback_page(config, url, "", "", cancel)
+    };
     let resp = match http_fetch(config, "GET", url, &headers, None, false, cancel) {
         Ok(r) if r.status == 304 => {
             if let Some(cached) = cached {
@@ -1862,7 +1872,7 @@ fn fetch_single_url(
                 }
                 return project_cached_page(cached, query, max_chars, cancel);
             }
-            if let Some(page) = super::web_evidence::fallback_page(config, url, "", "", cancel) {
+            if let Some(page) = recover_public_page() {
                 return project_evidence_page(&page, query, max_chars, cancel);
             }
             if cancel.is_cancelled() {
@@ -1889,7 +1899,7 @@ fn fetch_single_url(
     } = &run
     {
         if should_recover_fetch_error(output) {
-            if let Some(page) = super::web_evidence::fallback_page(config, url, "", "", cancel) {
+            if let Some(page) = recover_public_page() {
                 return project_evidence_page(&page, query, max_chars, cancel);
             }
         }
@@ -2727,7 +2737,7 @@ mod evidence_tests {
         use std::net::TcpListener;
         use std::os::unix::net::UnixListener;
         use tofu_resource_fabric::{
-            changes::PublicWebReviewReason,
+            changes::{PublicWebReview, PublicWebReviewReason},
             network::{public_page::{PublicPage, PublicPageReply}, relay_socket::socket_address},
             NodeId,
         };
@@ -2787,6 +2797,71 @@ mod evidence_tests {
                 tool_web_fetch(&config, &json!({"url":url}), &cancel, can_review),
                 ToolRun::Finished { output, is_error: true } if !output.contains("review_request"),
             ));
+        }
+        peer.join().unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn named_http_read_exposes_only_the_requested_home_review() {
+        use std::os::unix::net::UnixListener;
+        use tofu_resource_fabric::{
+            network::relay_socket::{socket_address, PUBLIC_STREAM_FRAME, PUBLIC_STREAM_REVIEW_STATUS},
+            workspace_execution::NamedServiceReview,
+            NodeId, ServiceId,
+        };
+
+        let root = archive_root("named-http-review");
+        std::fs::create_dir_all(&root).unwrap();
+        let relay = UnixListener::bind_addr(&socket_address(&root).unwrap()).unwrap();
+        let service = "tofu://service/fixtures";
+        let id = ServiceId::parse("fixtures").unwrap();
+        let review = NamedServiceReview::for_offer(id.clone(), NodeId::parse("home").unwrap(), "a".repeat(64));
+        let other = NamedServiceReview::for_offer(id, NodeId::parse("other").unwrap(), "a".repeat(64));
+        let expected = review.advice();
+        let peer = thread::spawn(move || {
+            for reply in [&review, &review, &review, &other] {
+                let (mut socket, _) = relay.accept().unwrap();
+                socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut header = [0; 10];
+                socket.read_exact(&mut header).unwrap();
+                assert_eq!(u64::from_be_bytes(header[..8].try_into().unwrap()), 7);
+                let mut request = vec![0; u16::from_be_bytes(header[8..].try_into().unwrap()) as usize];
+                socket.read_exact(&mut request).unwrap();
+                assert_eq!(request[0], PUBLIC_STREAM_FRAME);
+                assert_eq!(&request[1..], service.as_bytes());
+                socket.write_all(&[PUBLIC_STREAM_REVIEW_STATUS]).unwrap();
+                serde_json::to_writer(socket, reply).unwrap();
+            }
+        });
+        let config = WebToolConfig {
+            home_resources: Some(HomeResourceEndpoint { data_dir: root.clone(), owner: 7 }),
+            ..WebToolConfig::default()
+        };
+        EvidenceArchive::open(&config).unwrap().record(
+            service, service, "Fixture title", "", "Former private response", "fixture", "", "shared", "",
+        ).unwrap();
+        let cancel = CancelToken::new();
+        let ToolRun::Finished { output, is_error: true } =
+            tool_web_fetch(&config, &json!({"url":service}), &cancel, true)
+        else { panic!("The read must wait for the owner"); };
+        let result: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["code"], "web_read_approval_required");
+        assert_eq!(result["service_reviews"], json!([expected]));
+        assert!(!output.contains("Former private response"));
+
+        let mut staged = Vec::new();
+        let Err(HttpFetchError::SharedRouteApproval { review, .. }) =
+            download_to(&config, service, &mut staged, &cancel)
+        else { panic!("The download must wait for the owner"); };
+        assert_eq!(review.advice(), expected);
+        assert!(staged.is_empty());
+        for can_review in [false, true] {
+            let ToolRun::Finished { output, is_error: true } =
+                tool_web_fetch(&config, &json!({"url":service}), &cancel, can_review)
+            else { panic!("A review is not a response"); };
+            assert!(!output.contains("review_request"));
         }
         peer.join().unwrap();
         std::fs::remove_dir_all(root).unwrap();
@@ -3172,7 +3247,7 @@ pub fn tool_web_fetch(
                 }
             }
         }
-        return public_web_read_result(sections.join("\n\n"), all_err, reviews);
+        return web_read_result(sections.join("\n\n"), all_err, reviews);
     }
 
     let Some(url) = args
@@ -3189,24 +3264,35 @@ pub fn tool_web_fetch(
     let mut review = None;
     let run = fetch_single_url(config, url, query, max_chars, cancel, None, &mut review);
     match run {
-        ToolRun::Finished { output, is_error } if exposes_reviews => public_web_read_result(output, is_error, review),
+        ToolRun::Finished { output, is_error } if exposes_reviews => web_read_result(output, is_error, review),
         other => other,
     }
 }
 
-pub(super) fn public_web_read_result(
-    output: String, is_error: bool, reviews: impl IntoIterator<Item = PublicWebReview>,
+pub(super) fn web_read_result(
+    output: String, is_error: bool, reviews: impl IntoIterator<Item = CommandServiceReview>,
 ) -> ToolRun {
     let reviews = reviews.into_iter()
-        .map(|review| (review.target().to_owned(), review))
+        .map(|review| {
+            let address = match &review {
+                CommandServiceReview::PublicWeb(page) => page.target().to_owned(),
+                CommandServiceReview::Named(service) => tofu_resource_fabric::network::http_service::address(service.service_id()),
+            };
+            (address, review)
+        })
         .collect::<std::collections::BTreeMap<_, _>>();
     let output = if reviews.is_empty() {
         output
     } else {
+        let code = if reviews.values().any(|review| matches!(review, CommandServiceReview::Named(_))) {
+            "web_read_approval_required"
+        } else {
+            "public_web_approval_required"
+        };
         json!({
-            "code": "public_web_approval_required",
+            "code": code,
             "state": "approval_required",
-            "service_reviews": reviews.values().map(PublicWebReview::advice).collect::<Vec<_>>(),
+            "service_reviews": reviews.values().map(CommandServiceReview::advice).collect::<Vec<_>>(),
             "output": output,
         }).to_string()
     };

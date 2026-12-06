@@ -7559,5 +7559,12 @@
   "trading.marketShenzhen": "Shenzhen Exchange",
   "trading.marketFund": "Open-end fund",
   "trading.marketPublishedNav": "Eastmoney · published NAV",
-  "trading.marketRawClose": "Eastmoney · unadjusted exchange prices"
+  "trading.marketRawClose": "Eastmoney · unadjusted exchange prices",
+  "trading.annualizedReturn": "Annualized return",
+  "trading.annualizedVolatility": "Annualized volatility",
+  "trading.sharpeRatio": "Sharpe ratio",
+  "trading.sortinoRatio": "Sortino ratio",
+  "trading.calmarRatio": "Calmar ratio",
+  "trading.profitFactor": "Profit factor",
+  "trading.winRate": "Win rate"
 }

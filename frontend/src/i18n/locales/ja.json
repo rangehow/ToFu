@@ -7559,5 +7559,12 @@
   "trading.marketShenzhen": "深圳証券取引所",
   "trading.marketFund": "オープンエンド型ファンド",
   "trading.marketPublishedNav": "東方財富 · 公表基準価額",
-  "trading.marketRawClose": "東方財富 · 調整前の取引所価格"
+  "trading.marketRawClose": "東方財富 · 調整前の取引所価格",
+  "trading.annualizedReturn": "年率リターン",
+  "trading.annualizedVolatility": "年率ボラティリティ",
+  "trading.sharpeRatio": "シャープレシオ",
+  "trading.sortinoRatio": "ソルティノレシオ",
+  "trading.calmarRatio": "カルマーレシオ",
+  "trading.profitFactor": "プロフィットファクター",
+  "trading.winRate": "勝率"
 }

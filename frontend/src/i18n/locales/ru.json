@@ -7559,5 +7559,12 @@
   "trading.marketShenzhen": "Шэньчжэньская биржа",
   "trading.marketFund": "Открытый фонд",
   "trading.marketPublishedNav": "Eastmoney · опубликованная стоимость чистых активов",
-  "trading.marketRawClose": "Eastmoney · нескорректированные биржевые цены"
+  "trading.marketRawClose": "Eastmoney · нескорректированные биржевые цены",
+  "trading.annualizedReturn": "Годовая доходность",
+  "trading.annualizedVolatility": "Годовая волатильность",
+  "trading.sharpeRatio": "Коэффициент Шарпа",
+  "trading.sortinoRatio": "Коэффициент Сортино",
+  "trading.calmarRatio": "Коэффициент Калмара",
+  "trading.profitFactor": "Фактор прибыли",
+  "trading.winRate": "Доля прибыльных сделок"
 }

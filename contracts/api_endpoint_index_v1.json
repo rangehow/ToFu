@@ -12876,6 +12876,24 @@
     },
     {
       "method": "GET",
+      "path": "/api/v4/trading/replay-jobs",
+      "transport": "http",
+      "responseContract": "tofu.api/v4",
+      "summary": "List active historical replay jobs",
+      "tags": [
+        "trading"
+      ],
+      "scope": "tasks",
+      "requiredScopes": [
+        "tasks"
+      ],
+      "public": false,
+      "documented": true,
+      "owner": "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+      "handler": "handle"
+    },
+    {
+      "method": "GET",
       "path": "/api/v4/trading/replay-jobs/<run_id>",
       "transport": "http",
       "responseContract": "tofu.api/v4",

@@ -7526,6 +7526,8 @@
   "trading.coverageLast": "最後の日付",
   "trading.coverageIntel": "日付付きニュース",
   "trading.coverageIntelDays": "{days} 日中 {covered} 日分のニュースがあります（{percentage}%）。",
+  "trading.activeReplayJobs": "進行中のリプレイ",
+  "trading.activeReplayEmpty": "進行中のリプレイはありません",
   "trading.clearHoldings": "表示中の保有銘柄を削除",
   "trading.resumeClearHoldings": "保有銘柄の削除を再開",
   "trading.confirmClearHoldings": "表示中の {count} 件の保有銘柄を削除し、売却を記録しますか？",

@@ -7526,6 +7526,8 @@
   "trading.coverageLast": "Последняя дата",
   "trading.coverageIntel": "Датированные новости",
   "trading.coverageIntelDays": "Новости сохранились за {covered} из {days} дней ({percentage}%).",
+  "trading.activeReplayJobs": "Активные прогоны",
+  "trading.activeReplayEmpty": "Нет активных прогонов",
   "trading.clearHoldings": "Закрыть показанные позиции",
   "trading.resumeClearHoldings": "Продолжить закрытие позиций",
   "trading.confirmClearHoldings": "Закрыть эти позиции ({count}) и записать продажи?",

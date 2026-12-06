@@ -39826,6 +39826,10 @@ paths:
                     type: string
                     format: uri
                     description: Exact advertised endpoint if several destinations use the same ID.
+                  offer_digest:
+                    type: string
+                    pattern: '^[a-f0-9]{64}$'
+                    description: Exact endpoint selection from a verified command placement. Copy the value from its review request when present.
                   paired_nodes:
                     type: boolean
                     default: false
@@ -77642,6 +77646,90 @@ paths:
         documented: true
         owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
         handler: handle
+  /api/v4/trading/replay-jobs:
+    get:
+      operationId: listTradingReplayJobs
+      tags: [trading]
+      summary: List active historical replay jobs
+      description: Returns the owner’s queued or running jobs, newest first. Suspended replay jobs remain in the queued state.
+      responses:
+        '200':
+          description: Owned active historical replay jobs.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [data, meta]
+                properties:
+                  data:
+                    type: object
+                    additionalProperties: false
+                    required: [jobs]
+                    properties:
+                      jobs:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/TradingActiveReplayJob'
+                  meta:
+                    $ref: '#/components/schemas/ResponseMeta'
+        '400':
+          description: Invalid request
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '401':
+          description: Unauthorized
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '403':
+          description: Forbidden
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '429':
+          description: Too Many Requests
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '500':
+          description: Internal Server Error
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '502':
+          description: Invalid storage receipt
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '503':
+          description: Service or replay worker unavailable
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      security:
+      - bearerAuth: [tasks]
+      x-tofu-http-response-contract: tofu.api/v4
+      x-tofu-route:
+        rule: /api/v4/trading/replay-jobs
+        transport: http
+        responseContract: tofu.api/v4
+        summary: List active historical replay jobs
+        tags: [trading]
+        scope: tasks
+        requiredScopes: [tasks]
+        public: false
+        documented: true
+        owner: packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs
+        handler: handle
   /api/v4/trading/replay-jobs/{run_id}:
     get:
       operationId: getTradingReplayJob
@@ -97394,6 +97482,14 @@ components:
         open: { type: number, nullable: true }
         acc_nav: { type: number, nullable: true }
         change_pct: { type: number, nullable: true }
+    TradingActiveReplayJob:
+      type: object
+      additionalProperties: false
+      required: [run_id, status, created_at_ms]
+      properties:
+        run_id: { type: string, format: uuid }
+        status: { type: string, enum: [queued, running] }
+        created_at_ms: { type: integer, format: int64, minimum: 0 }
     TradingReplayJob:
       type: object
       additionalProperties: false
@@ -97408,17 +97504,21 @@ components:
       required: [run_id, config]
       oneOf:
       - required: [bars]
+        properties:
+          bars: { type: array }
       - required: [archive_symbols]
+        properties:
+          archive_symbols: { type: array }
       properties:
         run_id: { type: string, format: uuid }
         config:
           $ref: '#/components/schemas/TradingReplayConfiguration'
         bars:
-          type: array
+          type: [array, 'null']
           items:
             $ref: '#/components/schemas/TradingReplayBar'
         archive_symbols:
-          type: array
+          type: [array, 'null']
           items: { type: string, minLength: 1 }
         decisions:
           type: object

@@ -636,6 +636,9 @@ the exact preview budget and source projection revision. It creates an ordinary
 human/assistant pair with finite token/tool/time limits and a `usageRecovery`
 confirmation receipt. Source revision, idle lane, lane tail and pending-human
 fences commit in the existing `turn.create_pair` transaction on both stores.
+Public settled imports omit the server-owned confirmation field. A projection
+edit preserves any committed confirmation within its revision-checked transaction,
+even when the client omits it or submits a replacement.
 The old Turn/Attempt and unknown accounting are unchanged. Only user-facing
 preferences cross into the new config, including write-approval/readonly
 restrictions and the selected browser device; old checkpoint, wallet, Goal and

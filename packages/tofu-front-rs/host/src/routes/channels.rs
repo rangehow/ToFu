@@ -1801,17 +1801,28 @@ async fn handle_outbox_attachment(
         ));
     };
     #[cfg(unix)]
-    if source.contains_key("path") && source.contains_key("project") {
-        let result = if principal.is_some_and(|actor| actor.tenant_id.is_none()) {
-            registered_workspace::read(routes, owner_id, source, record).await
-        } else {
-            Err("attachment_project_unknown")
+    if source.contains_key("path")
+        && (source.contains_key("worker") || source.contains_key("project"))
+    {
+        let worker = source.contains_key("worker");
+        let personal = principal.is_some_and(|actor| actor.tenant_id.is_none());
+        let result = match (worker, personal) {
+            (true, true) => {
+                registered_workspace::read_worker(routes, owner_id, &item["origin"], source, record)
+                    .await
+            }
+            (true, false) => Err(registered_workspace::UNKNOWN_WORKER),
+            (false, true) => registered_workspace::read(routes, owner_id, source, record).await,
+            (false, false) => Err("attachment_project_unknown"),
         };
         return Some(match result {
             Ok((bytes, mime)) => attachment_bytes_response(method, bytes, &mime),
             Err(code) => {
                 let name = record.get("name").and_then(Value::as_str).unwrap_or("");
                 let detail = match code {
+                    registered_workspace::UNKNOWN_WORKER => {
+                        "The attachment's Worker checkout is no longer registered to its Coordinator".to_owned()
+                    }
                     "attachment_project_unknown" => {
                         "The attachment's project is not registered under this owner".to_owned()
                     }

@@ -7,6 +7,23 @@ pub const PLANNER_JOB_KIND: &str = "conversation-planner";
 pub const PLANNER_JOB_CONTRACT: &str = "tofu.conversation-planner-job/v1";
 pub const CONVERSATION_JOB_KIND: &str = "conversation-attempt";
 pub const CONVERSATION_JOB_CONTRACT: &str = "tofu.conversation-attempt-job/v1";
+pub const USAGE_RECOVERY_CONFIRMATION_FIELD: &str = "usageRecovery";
+pub const OWNER_SCOPED_SETTLED_EDIT_CAPABILITY: &str = "ownerScopedSettledTurnEdit";
+
+/// A projection edit must preserve the confirmation committed when the Turn was created.
+pub fn retain_usage_recovery_confirmation(
+    previous: &Map<String, Value>,
+    updated: &mut Map<String, Value>,
+) {
+    match previous.get(USAGE_RECOVERY_CONFIRMATION_FIELD) {
+        Some(confirmation) => {
+            updated.insert(USAGE_RECOVERY_CONFIRMATION_FIELD.into(), confirmation.clone());
+        }
+        None => {
+            updated.remove(USAGE_RECOVERY_CONFIRMATION_FIELD);
+        }
+    }
+}
 
 pub fn managed_planner(plan_mode: &Value, actor: &str, kind: &str) -> bool {
     plan_mode == &Value::Bool(true) && actor == "planner" && kind == "plan"

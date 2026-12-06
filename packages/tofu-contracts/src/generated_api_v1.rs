@@ -12539,6 +12539,22 @@ pub static OPERATIONS: &[Operation] = &[
     },
     Operation {
         method: "GET",
+        path: Some("/api/v4/trading/replay-jobs"),
+        rule: "/api/v4/trading/replay-jobs",
+        operation_id: Some("listTradingReplayJobs"),
+        transport: Transport::Http,
+        response_contract: Some("tofu.api/v4"),
+        raw_success: false,
+        scope: Some("tasks"),
+        public: Some(false),
+        required_scopes: Some(&["tasks"]),
+        bridge: false,
+        documented: true,
+        owner: "packages/tofu-front-rs/host/src/routes/trading_replay_jobs.rs",
+        handler: "handle",
+    },
+    Operation {
+        method: "GET",
         path: Some("/api/v4/trading/replay-jobs/{run_id}"),
         rule: "/api/v4/trading/replay-jobs/<run_id>",
         operation_id: Some("getTradingReplayJob"),
@@ -13957,6 +13973,25 @@ pub struct TradingMarketObservation {
     pub acc_nav: serde_json::Number,
     #[serde(rename = "change_pct")]
     pub change_pct: serde_json::Number,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TradingActiveReplayJob {
+    #[serde(rename = "run_id")]
+    pub run_id: String,
+    #[serde(rename = "status")]
+    pub status: TradingActiveReplayJobStatus,
+    #[serde(rename = "created_at_ms")]
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TradingActiveReplayJobStatus {
+    #[serde(rename = "queued")]
+    Queued,
+    #[serde(rename = "running")]
+    Running,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -59433,6 +59468,44 @@ pub type SubmitTradingReplayResponseN502 = Problem;
 
 /// `503` JSON response of `POST /api/v4/trading/replays`.
 pub type SubmitTradingReplayResponseN503 = Problem;
+
+/// `200` JSON response of `GET /api/v4/trading/replay-jobs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingReplayJobsResponseN200 {
+    #[serde(rename = "data")]
+    pub data: ListTradingReplayJobsResponseN200Data,
+    #[serde(rename = "meta")]
+    pub meta: ResponseMeta,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListTradingReplayJobsResponseN200Data {
+    #[serde(rename = "jobs")]
+    pub jobs: Vec<TradingActiveReplayJob>,
+}
+
+/// `400` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN400 = Problem;
+
+/// `401` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN401 = Problem;
+
+/// `403` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN403 = Problem;
+
+/// `429` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN429 = Problem;
+
+/// `500` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN500 = Problem;
+
+/// `502` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN502 = Problem;
+
+/// `503` JSON response of `GET /api/v4/trading/replay-jobs`.
+pub type ListTradingReplayJobsResponseN503 = Problem;
 
 /// Path and query parameters of `GET /api/v4/trading/replay-jobs/{run_id}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

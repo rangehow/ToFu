@@ -7526,6 +7526,8 @@
   "trading.coverageLast": "末条日期",
   "trading.coverageIntel": "有日期的资讯",
   "trading.coverageIntelDays": "{days} 天中有 {covered} 天留存了资讯（{percentage}%）。",
+  "trading.activeReplayJobs": "正在处理的回放",
+  "trading.activeReplayEmpty": "没有正在处理的回放",
   "trading.clearHoldings": "清空当前持仓",
   "trading.resumeClearHoldings": "继续清空持仓",
   "trading.confirmClearHoldings": "移除这 {count} 项持仓并记入卖出流水？",

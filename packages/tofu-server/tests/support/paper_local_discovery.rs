@@ -101,10 +101,19 @@ Paper discovery fixture.
         .as_str()
         .expect("registered paper identity");
     if sqlite {
+        let owned = client
+            .query(
+                "paper.document.resolve",
+                json!({"sources":[paper_source]}).as_object(),
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(owned, json!([document_id]));
         for payload in [
             json!({"user_id":2,"sources":[paper_source]}),
             json!({"user_id":1,"tenant_id":"2","sources":[paper_source]}),
-            json!({"sources":[paper_source]}),
+            json!({"user_id":null,"sources":[paper_source]}),
         ] {
             let denied = client
                 .query("paper.document.resolve", payload.as_object(), None, None)

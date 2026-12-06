@@ -31,7 +31,11 @@ Within an existing managed directory, the native writer can also record a
 new file. It confirms the target has no directory entry, obtains the normal
 journal acknowledgment and records verified absence in the prepared
 intent. The existing descriptor boundary publishes the staged inode with
-an exclusive link. An intervening entry causes a conflict. The completed
+an exclusive link. An intervening entry causes a conflict. If the atomic link reports a name
+collision after preparation, the writer archives the original intent bytes
+under the same path lock and syncs the journal directory. The refusal then
+leaves later writes eligible, while the original command identity stays
+reserved. The completed
 journal records explicit creation and the Turn displays the existing
 structured file receipt. The live fixture records 795 bytes for one created
 file with no previous image. Creation receipts keep file removal unavailable

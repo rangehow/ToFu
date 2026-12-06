@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use tofu_project::file_write_journal::{Replacement, MAX_IMAGE_BYTES};
-use tofu_resource_fabric::migration::{FileAccess, ScopedFilesystem};
+use tofu_resource_fabric::migration::{FileAccess, FileCreationConflict, ScopedFilesystem};
 
 use super::super::ports::{ToolEventPublisher, FILE_WRITE_PREPARED};
 use super::super::storage_v2::{
@@ -161,6 +161,20 @@ impl Binding {
         };
         if let Err(error) = result {
             if durably_prepared
+                && error
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<FileCreationConflict>())
+            {
+                return match journal.archive_unpublished_creation() {
+                    Ok(()) => Some(refused(error)),
+                    Err(archive_error) => Some(ToolRun::LostAfterEntry {
+                        detail: format!(
+                            "{error}. Could not archive the write intent: {archive_error}"
+                        ),
+                    }),
+                };
+            }
+            if durably_prepared
                 || error.get_ref().is_some_and(|error| {
                     error.is::<tofu_resource_fabric::migration::FileDurabilityError>()
                 })
@@ -178,8 +192,9 @@ impl Binding {
         }
         let mut output = format!("wrote {} bytes to {path}", content.len());
         if previous.is_none() {
-            output = tofu_project::modifications_cmd_core::created_file_receipt(&reference, &output)
-                .to_string();
+            output =
+                tofu_project::modifications_cmd_core::created_file_receipt(&reference, &output)
+                    .to_string();
         }
         Some(ToolRun::Finished {
             output,

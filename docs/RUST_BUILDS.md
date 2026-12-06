@@ -29,6 +29,15 @@ worktrees. A supplied
 The front-host readiness test builds a private shell fixture and checks both
 missing and present entry assets. The frontend target checks the real Vite
 bundle separately.
+
+The CLI Chromium and integration tests create executable fixtures in helper
+processes. A concurrent test fork cannot inherit a writable descriptor from
+those helpers and block the native probe or delegation from starting.
+The CLI's Wasmtime repair holds the manager's flock lease through publication
+and releases it explicitly when the repair scope ends. The lock test keeps
+an inherited-equivalent descriptor open across that release and verifies
+that a new repair can acquire the lease while its own competitors remain
+excluded.
 The front-host Turn fixture exercises retained legacy projections through
 Rust and checks that every route in the fixture stays on the native host.
 The composed server fixture closes its in-process storage listener at the end

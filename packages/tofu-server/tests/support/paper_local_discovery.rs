@@ -76,6 +76,42 @@ Paper discovery fixture.
             )
             .unwrap();
     }
+    let paper_source = json!({
+        "source":"local","project_root":project,"path":"main.tex",
+        "main_file":"main.tex","label":"main.tex"
+    });
+    let register = json!({"user_id":1,"source":paper_source});
+    let registered = if let Some(sql) = &sql {
+        sql.seed(
+            "paper.document.register",
+            register,
+            "register-paper-fixture",
+        )
+    } else {
+        client
+            .command(
+                "paper.document.register",
+                register.as_object(),
+                Some("register-paper-fixture"),
+                None,
+            )
+            .unwrap()
+    };
+    let document_id = registered["document_id"]
+        .as_str()
+        .expect("registered paper identity");
+    if sqlite {
+        for payload in [
+            json!({"user_id":2,"sources":[paper_source]}),
+            json!({"user_id":1,"tenant_id":"2","sources":[paper_source]}),
+            json!({"sources":[paper_source]}),
+        ] {
+            let denied = client
+                .query("paper.document.resolve", payload.as_object(), None, None)
+                .unwrap_err();
+            assert_eq!(denied.code, "database_forbidden", "{payload}");
+        }
+    }
     let server = start_server_at_connection(root.clone(), connection, |_, command| {
         command
             .env("TOFU_PROCESS_ROLE", "api")
@@ -99,6 +135,7 @@ Paper discovery fixture.
         assert_eq!(data["documents"].as_array().unwrap().len(), 1);
         assert_eq!(data["documents"][0]["source"], "local");
         assert_eq!(data["documents"][0]["path"], "main.tex");
+        assert_eq!(data["documents"][0]["document_id"], document_id);
         assert_eq!(data["selected"], data["documents"][0]);
     }
     let unrelated = root.join("unrelated");

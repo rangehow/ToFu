@@ -28,7 +28,6 @@ use std::sync::OnceLock;
 const OAUTH_SPECS_JSON: &str = include_str!("oauth_subscription_specs.json");
 const DEFAULT_USD_TO_CNY: f64 = 7.24;
 const HOST_OAUTH_TOKEN_FILES: &[&str] = &["claude.json", "codex.json", "kimi.json"];
-const CLAUDE_KIMI_TOKEN_FILES: &[&str] = &["claude.json", "kimi.json"];
 
 fn specs_doc() -> &'static Value {
     static DOC: OnceLock<Value> = OnceLock::new();
@@ -297,9 +296,6 @@ pub async fn handle(
                     path,
                     request_id,
                 ));
-            }
-            if has_host_oauth_token_files(routes, principal, CLAUDE_KIMI_TOKEN_FILES) {
-                return None;
             }
             let mut payload = Map::new();
             payload.insert("owner_user_id".to_owned(), Value::from(owner));

@@ -1,5 +1,7 @@
 //! Submit, inspect and cancel owner-bound scripted historical replay jobs.
 
+mod provider_snapshot;
+
 use http::{HeaderMap, Method, Response, StatusCode};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -25,6 +27,7 @@ const SCENARIO_FIELDS: &[&str] = &[
     "config",
     "bars",
     "archive_symbols",
+    "provider_assets",
     "decisions",
     "zero_cost",
     "fee_schedules",
@@ -62,6 +65,10 @@ enum JobError {
     NotFound,
     Conflict,
     Unavailable,
+    ProviderUnavailable,
+    ProviderIntegrity,
+    ProviderUnsupported,
+    ProviderEmpty,
     Storage(RouteStorageError),
 }
 
@@ -157,6 +164,38 @@ pub(super) async fn handle(
             path,
             request_id,
         ),
+        Err(JobError::ProviderUnavailable) => v4_problem_with_code(
+            method,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "trading_provider_unavailable",
+            "The market history provider is unavailable",
+            path,
+            request_id,
+        ),
+        Err(JobError::ProviderIntegrity) => v4_problem_with_code(
+            method,
+            StatusCode::BAD_GATEWAY,
+            "trading_provider_history_invalid",
+            "The provider returned incomplete or invalid historical bars",
+            path,
+            request_id,
+        ),
+        Err(JobError::ProviderUnsupported) => v4_problem_with_code(
+            method,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "trading_provider_instrument_unsupported",
+            "The selected exchange code has no supported listed instrument in the catalogue",
+            path,
+            request_id,
+        ),
+        Err(JobError::ProviderEmpty) => v4_problem_with_code(
+            method,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "trading_provider_history_empty",
+            "At least one selected security has no trading bars in the requested dates",
+            path,
+            request_id,
+        ),
         Err(JobError::Unavailable) => v4_problem_with_code(
             method,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -213,22 +252,27 @@ fn read_submission(headers: &HeaderMap, body: &[u8]) -> Option<(String, Value)> 
     let mut fields = parse_json_body(body, headers, false, true, Some(SCENARIO_FIELDS)).ok()?;
     // Both entry points interpret an explicit null market source as absent.
     // Store the same durable input for omitted and explicit null fields.
-    for field in ["bars", "archive_symbols"] {
+    for field in ["bars", "archive_symbols", "provider_assets"] {
         if fields.get(field).is_some_and(Value::is_null) {
             fields.remove(field);
         }
     }
-    let bars = fields.get("bars");
-    let archive = fields.get("archive_symbols");
-    if !fields.get("config").is_some_and(Value::is_object)
-        || !matches!(
-            (bars, archive),
-            (Some(Value::Array(_)), None) | (None, Some(Value::Array(_)))
-        )
+    let provider = match (
+        fields.get("bars"),
+        fields.get("archive_symbols"),
+        fields.get("provider_assets"),
+    ) {
+        (Some(Value::Array(_)), None, None) | (None, Some(Value::Array(_)), None) => false,
+        (None, None, Some(Value::Array(_))) => true,
+        _ => return None,
+    };
+    let (run, task) = replay_job::payload(fields)?;
+    if !task["scenario"]["config"].is_object()
+        || (provider && !provider_snapshot::valid(&task["scenario"]))
     {
         return None;
     }
-    replay_job::payload(fields)
+    Some((run, task))
 }
 
 struct OwnedJob<'a> {
@@ -310,7 +354,7 @@ async fn submit(
     let existing = get_job(routes, &job).await?;
     if !existing.is_null() {
         let accepted = job.project(&existing)?;
-        return if existing["payload"] == task_payload {
+        return if provider_snapshot::matches_request(&existing["payload"], &task_payload) {
             Ok(accepted)
         } else {
             Err(JobError::Conflict)
@@ -328,13 +372,14 @@ async fn submit(
     if available != DurableJobAvailability::Available {
         return Err(JobError::Unavailable);
     }
+    let snapshot = provider_snapshot::resolve(routes, owner, task_payload.clone()).await?;
     let mut payload = job.selector();
     payload.extend([
         ("tenant_id".into(), json!(job.tenant)),
         ("task_kind".into(), json!(replay_job::kind())),
         ("idempotency_key".into(), json!(job.task)),
         ("now_ms".into(), json!(now_millis())),
-        ("payload".into(), task_payload.clone()),
+        ("payload".into(), snapshot),
     ]);
     let nonce = random_hex(16).map_err(|_| JobError::Unavailable)?;
     let receipt = routes
@@ -343,11 +388,24 @@ async fn submit(
             payload,
             Some(format!("trading-submit:{nonce}")),
         )
-        .await?;
-    if receipt["job"]["payload"] != task_payload {
-        return Err(JobError::Integrity);
+        .await;
+    let accepted = match receipt {
+        Ok(mut receipt) if receipt["job"].is_object() => receipt["job"].take(),
+        Ok(_) => return Err(JobError::Integrity),
+        Err(error) if error.code == "database_conflict" => {
+            let existing = get_job(routes, &job).await?;
+            if existing.is_null() {
+                return Err(error.into());
+            }
+            existing
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let view = job.project(&accepted)?;
+    if !provider_snapshot::matches_request(&accepted["payload"], &task_payload) {
+        return Err(JobError::Conflict);
     }
-    job.project(&receipt["job"])
+    Ok(view)
 }
 
 async fn request_cancellation(

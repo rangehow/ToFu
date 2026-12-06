@@ -7511,6 +7511,7 @@
   "trading.openPrice": "Eröffnungskurs",
   "trading.historyEmpty": "Keine archivierten Kurse in diesem Zeitraum",
   "trading.startReplay": "Historische Simulation starten",
+  "trading.replayProviderHint": "Zum Abrufen der Kurse für die gewählten Daten Börse und Wertpapiercode unter provider_assets angeben. In Entscheidungen ein Symbol wie SH.600000 verwenden.",
   "trading.scenarioFile": "Szenariodatei (JSON)",
   "trading.refreshReplay": "Status aktualisieren",
   "trading.replayQueued": "In der Warteschlange",

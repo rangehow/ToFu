@@ -86,8 +86,8 @@ fn sqlite_channel_downloads_a_dispatched_worker_workspace_original() {
     let sidecar = manual_compaction_sql::Sidecar::start(&root);
     let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
         "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
-    verify_worker(root, connection, |op, payload, receipt| {
-        sidecar.seed(op, payload, receipt);
+    verify_worker(root, connection, false, |op, payload, receipt| {
+        sidecar.seed(op, payload, receipt)
     });
 }
 
@@ -100,10 +100,38 @@ fn tofudb_channel_downloads_a_dispatched_worker_workspace_original() {
     let connection = json!({"host":"127.0.0.1","port":daemon.address.port(),"token":TOKEN,
         "ownerId":1,"tenantId":1});
     let client = swarm_dispatch::connect_authority(&root, &connection);
-    verify_worker(root, connection, |op, payload, receipt| {
+    verify_worker(root, connection, false, |op, payload, receipt| {
         client
             .command(op, payload.as_object(), Some(receipt), None)
-            .unwrap();
+            .unwrap()
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sqlite_channel_downloads_a_global_router_worker_original() {
+    let root = scratch("sqlite-global-worker-outbox-original");
+    let sidecar = manual_compaction_sql::Sidecar::start(&root);
+    let connection = json!({"host":"127.0.0.1","port":sidecar.authority.port,"token":TOKEN,
+        "ownerId":1,"backend":"sqlite","protocol":"storage.v1"});
+    verify_worker(root, connection, true, |op, payload, receipt| {
+        sidecar.seed(op, payload, receipt)
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires a standalone tofu-db in TOFUDB_CERTIFICATION_BIN"]
+fn tofudb_channel_downloads_a_global_router_worker_original() {
+    let root = scratch("tofudb-global-worker-outbox-original");
+    let daemon = start_native_authority(&root, false);
+    let connection = json!({"host":"127.0.0.1","port":daemon.address.port(),
+        "token":TOKEN,"ownerId":1,"tenantId":1});
+    let client = swarm_dispatch::connect_authority(&root, &connection);
+    verify_worker(root, connection, true, |op, payload, receipt| {
+        client
+            .command(op, payload.as_object(), Some(receipt), None)
+            .unwrap()
     });
 }
 
@@ -172,17 +200,26 @@ fn verify_bound(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &st
 }
 
 #[cfg(unix)]
-fn verify_worker(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &str)) {
-    let project = root.join("worker-parent-project");
+fn verify_worker(
+    root: PathBuf,
+    connection: Value,
+    global_router: bool,
+    seed: impl Fn(&str, Value, &str) -> Value,
+) {
+    let project = root.join(if global_router {
+        "data/router/1"
+    } else {
+        "worker-parent-project"
+    });
     let checkout = root.join("registered-worker-checkout");
     let coordinator = "workspace-outbox-coordinator-1";
     let assignment = "channel-outbox-worker";
     let task = "channel-worker-task";
-    let turn = "channel-worker-turn";
-    let attempt = "channel-worker-attempt";
-    std::fs::create_dir(&project).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
     let (file, original) = workspace_image(&checkout);
-    seed_project_binding(&project, 1, &seed);
+    seed_project_binding(&project, 1, |op, payload, receipt| {
+        seed(op, payload, receipt);
+    });
     let recipient = "channel-worker-conversation";
     seed(
         "conversation.create",
@@ -190,15 +227,38 @@ fn verify_worker(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &s
             "settings":{"projectPath":project}}),
         "channel-worker-conversation",
     );
-    seed(
-        "project.dispatch.commit",
-        json!({"user_id":1,"project_path":project,"expected_revision":0,"head":{},"changes":[
-            {"collection":"assignments","id":assignment,"expected_version":0,"value":{
-                "id":assignment,"request":{"projectPath":project,"recipientId":recipient,"coordinatorId":coordinator},
-                "grant":{"owner":1,"tenant":null,"revision":1},
-                "execution":{"taskId":task,"turnId":turn,"attemptId":attempt},
-            }},
-        ]}),
+    let pair = seed(
+        "turn.create_pair",
+        json!({"user_id":1,"conversation_id":recipient,"command_id":"worker-outbox-pair",
+            "input_projection":{"content":"Create the Worker image fixture."},
+            "config":{"_projectDispatchAdmission":{"version":1,"owner":1,"tenant":null,
+                "projectPath":project,"assignmentId":assignment,"revision":1,"recipientId":recipient}}}),
+        "worker-outbox-pair",
+    );
+    let turn = pair["turn"]["turnId"].as_str().unwrap();
+    let attempt = pair["attempt"]["attemptId"].as_str().unwrap();
+    let bound = seed(
+        "turn.attempt.bind",
+        json!({"user_id":1,"attempt_id":attempt,"task_id":task}),
+        "channel-worker-bind-attempt",
+    );
+    assert_eq!(bound["taskId"], task);
+    let save_assignment = |revision, execution, receipt| {
+        seed(
+            "project.dispatch.commit",
+            json!({"user_id":1,"project_path":project,"expected_revision":revision,"head":{},"changes":[
+                {"collection":"assignments","id":assignment,"expected_version":revision,"value":{
+                    "id":assignment,"request":{"projectPath":project,"recipientId":recipient,"coordinatorId":coordinator},
+                    "grant":{"owner":1,"tenant":null,"revision":1},
+                    "execution":execution,
+                }},
+            ]}),
+            receipt,
+        )
+    };
+    save_assignment(
+        0,
+        json!({"taskId":task,"turnId":turn,"attemptId":attempt}),
         "channel-worker-assignment",
     );
     seed(
@@ -233,6 +293,20 @@ fn verify_worker(root: PathBuf, connection: Value, seed: impl Fn(&str, Value, &s
     });
     let route = |index| format!("/api/v4/channels/outbox/{WORKER_OUTBOX}/attachments/{index}");
     verify_image(server.address, &route(0));
+    if global_router {
+        eprintln!("Global Router original verified with an explicit assignment task ID");
+        let historical = json!({"turnId":turn,"attemptId":attempt});
+        save_assignment(1, historical.clone(), "channel-worker-attempt-only-record");
+        verify_image(server.address, &route(0));
+        save_assignment(
+            2,
+            json!({"turnId":"unrelated-turn","attemptId":attempt}),
+            "channel-worker-wrong-turn",
+        );
+        let wrong = json_response(&get(server.address, &route(0)), 409);
+        assert_eq!(wrong["code"], "attachment_worker_unknown");
+        save_assignment(3, historical, "channel-worker-attempt-restored");
+    }
     for wrong in [
         route(1),
         route(2),

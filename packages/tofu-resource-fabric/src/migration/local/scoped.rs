@@ -151,7 +151,7 @@ impl<'a> ScopedFilesystem<'a> {
         })
     }
 
-    fn root_identity(&self) -> io::Result<[u64; 2]> {
+    pub fn root_identity(&self) -> io::Result<[u64; 2]> {
         let root = fstat(&self.directory)?;
         Ok([root.st_dev as u64, root.st_ino as u64])
     }
@@ -187,6 +187,14 @@ impl<'a> ScopedFilesystem<'a> {
     }
 
     pub fn read_edit_preimage(&self, relative: &str) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, None)
+    }
+
+    pub fn read_edit_preimage_bounded(&self, relative: &str, bound: usize) -> io::Result<Vec<u8>> {
+        self.read_edit_preimage_with_limit(relative, Some(bound))
+    }
+
+    fn read_edit_preimage_with_limit(&self, relative: &str, bound: Option<usize>) -> io::Result<Vec<u8>> {
         self.require(FileAccess::Write(relative))?;
         let (parent, name) = self.parent(relative, false)?;
         let mut file = open_regular_file(&parent, name)?;
@@ -195,7 +203,14 @@ impl<'a> ScopedFilesystem<'a> {
             return Err(invalid("A scoped edit requires a file with one link"));
         }
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        if let Some(bound) = bound {
+            file.take((bound as u64).saturating_add(1)).read_to_end(&mut bytes)?;
+            if bytes.len() > bound {
+                return Err(io::ErrorKind::FileTooLarge.into());
+            }
+        } else {
+            file.read_to_end(&mut bytes)?;
+        }
         self.require(FileAccess::Write(relative))?;
         self.check_parent(relative, &parent)?;
         let current = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
@@ -212,6 +227,22 @@ impl<'a> ScopedFilesystem<'a> {
         content: &[u8],
     ) -> io::Result<String> {
         super::mutation::replace_scoped_edit(self, relative, previous, content)
+    }
+
+    /// The project journal persists the exact staged inode before replacement.
+    pub fn replace_journaled_file(
+        &self,
+        relative: &str,
+        previous: &[u8],
+        content: &[u8],
+        root_identity: [u64; 2],
+        stage_name: &str,
+        before_publish: &mut dyn FnMut([u64; 2]) -> io::Result<()>,
+    ) -> io::Result<String> {
+        self.require_root(root_identity)?;
+        super::mutation::replace_journaled_file(
+            self, relative, previous, content, stage_name, before_publish,
+        )
     }
 
     pub(super) fn require(&self, access: FileAccess<'_>) -> io::Result<()> {
